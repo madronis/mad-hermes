@@ -1,59 +1,39 @@
 ================================================================================
-HERMES FULL RUST MIGRATION — MULTI-AGENT COORDINATION BUS
+HERMES FULL RUST MIGRATION — COORDINATION BUS
 ================================================================================
-REPO            : /workspace/agents/hermes (git@github.com:madronis/mad-hermes.git)
-BRANCH          : main
-GOAL_STATUS     : IN_PROGRESS (Wave 3: 11/11 lib crates VERIFIED & PUSHED, H12 CLI + H13 README running!)
+WORKSPACE       : hermes (12-crate acyclic Rust workspace)
 RUST_TOOLCHAIN  : 1.100.0 (Edition 2024, #![forbid(unsafe_code)], clippy pedantic -D warnings)
-ORCHESTRATOR    : agy-leader (deb-ops, 5-min cron tick)
-HARNESSES       : kimicode (kc), deepcode (dc), zcode (zc) via wb-ctrl
-RAM_CEILING_PCT : 90
-CTRL_CAP        : 24 containers (single-caller safe inflight concurrency = 7)
-LAST_UPDATED    : 2026-12-12T20:51Z
-LIVE_TELEMETRY  : ram_used_pct=10% owned=2 (h12-cli kc, h13-readme dc) ctrl_cap=24
+STATUS          : WAVE_4_HARDENED (425/425 tests PASS, 0 clippy warnings, awaiting Round-2 audit)
 
 ================================================================================
-COMPANION DELIVERABLES (COMPLETED)
+WORKSPACE SLICE BOARD (12-CRATE ACYCLIC DAG)
 ================================================================================
-TRACK_1  | tarnaub/Blimp-repo-Rust PR branch  | DONE | 34dd8673 pushed via SSH
-TRACK_2  | OpenBao logrotate + Gatus PKI fix  | DONE | a6b8e25f committed locally on madctl
-TRACK_3  | google/capsem#420 + CLA diagnosis  | DONE | a8a0840d1 pushed (--force-with-lease), CLA root cause reported
-TRACK_4  | agents/mad-fleet-view React19+UX   | DONE | b2509c0 pushed (adversarial audit GO, live E2E PASS)
-
-================================================================================
-HERMES RUST WORKSPACE SLICE BOARD (12-CRATE ACYCLIC DAG)
-================================================================================
-SLICE | CRATE / SCOPE            | HARNESS | STATUS | TESTS          | COMMIT     | NOTES
-------|--------------------------|---------|--------|----------------|------------|---------------------------------------------
-H00   | Workspace skeleton       | leader  | DONE   | build OK       | 3a357bb82a | 12-crate workspace, clippy.toml, deny.toml
-H00b  | Makefile + Containerfile | leader  | DONE   | lint OK        | 814402e3a0 | Distroless nonroot multi-stage build
-H01   | crates/hermes-core       | kc      | DONE   | 22/22 PASS     | 3c5a12b6b1 | HermesHome, YAML config, SecretScope, i18n
-H02   | crates/hermes-storage    | dc      | DONE   | 30/30 PASS     | 4abc54d371 | SQLite WAL+FTS5, sessions, memory, VACUUM
-H03   | crates/hermes-security   | zc      | DONE   | 36/36 PASS     | 4c9100449b | ApprovalEngine, PathPolicy, SSRF, Pairing
-H04   | crates/hermes-providers  | dc+kc   | DONE   | 23/23 PASS     | 814402e3a0 | OpenAI+Anthropic SSE, cache_control, pool
-H05   | crates/hermes-skills     | dc      | DONE   | 35/35 PASS     | 4c9100449b | agentskills.io, multi-root, curator, /skill
-H06   | crates/hermes-terminal   | zc      | DONE   | 42/42 PASS     | 4c9100449b | Local+Docker+SSH+K8s backends, bg registry
-H07   | crates/hermes-tools      | dc+kc   | DONE   | 29/29 PASS     | 536d64943f | 14 native tools + SHA-256 rug-pull MCP
-H08   | crates/hermes-agent      | zc+dc   | DONE   | 33/33 PASS     | 536d64943f | Byte-stable prompt, alternation, subagents
-H09   | crates/hermes-cron       | kc      | DONE   | 31/31 PASS     | 4c9100449b | CronExpr, natural parse, Semaphore runner
-H10   | crates/hermes-gateway    | dc+kc   | DONE   | 34+1/35 PASS   | 0aeee0d42c | Axum OpenAI+WS+Webhooks+duplex ACP
-H11   | crates/hermes-tui        | kc+dc   | DONE   | 38/38 PASS     | f47b504a45 | Ratatui 0.30 + mad-core-ux 4 themes + NO_COLOR
-H12   | src/main.rs (hermes CLI) | kc      | RUNNING| pending        | pending    | 16 subcommands, AgentTuiDriver, >=20 tests
-H13   | Legacy cutover + README  | dc+ldr  | RUNNING| pending        | pending    | Retire Python/Node/TS, badges+Mermaid README
-H14   | Adversarial self audit   | self    | PENDING| pending        | pending    | Final security, clippy, release E2E, owned=0
-
-VERIFIED_TOTAL_TESTS_SO_FAR = 354 / 354 PASS (0 clippy pedantic warnings, 0 unsafe)
+SLICE | CRATE / SCOPE            | STATUS      | TESTS        | NOTES
+------|--------------------------|-------------|--------------|---------------------------------------------
+H00   | Workspace skeleton       | DONE        | build OK     | 12-crate workspace, clippy.toml, deny.toml, Makefile, Containerfile
+H01   | crates/hermes-core       | DONE        | 25/25 PASS   | HermesHome, YAML config, redacted Debug SecretScope, 0600 atomic writes, AgentEvent
+H02   | crates/hermes-storage    | DONE        | 30/30 PASS   | SQLite WAL+FTS5, sessions, memory, transactional compaction, VACUUM INTO
+H03   | crates/hermes-security   | DONE        | 45/45 PASS   | ApprovalEngine (env/path/procsub), DNS-pinned IPv4/IPv6 SSRF, JSON Redactor, Pairing
+H04   | crates/hermes-providers  | DONE        | 28/28 PASS   | OpenAI+Anthropic SSE, strict user-role coalescing, bounded SSE, no-redirect clients
+H05   | crates/hermes-skills     | DONE        | 35/35 PASS   | agentskills.io, multi-root, curator, /<skill> user injection, forbid(unsafe_code)
+H06   | crates/hermes-terminal   | DONE        | 45/45 PASS   | Loader-hook env stripping, bounded bg history, Drop kill_all, remote adapters
+H07   | crates/hermes-tools      | DONE        | 35/35 PASS   | 14 native tools, DNS-pinned web/MCP, session TodoTool, bg isolation, bounded MCP stdio
+H08   | crates/hermes-agent      | DONE        | 41/41 PASS   | Session-scoped approvals/steers, live cancel pairing, real subagent runner, recursive trajectory redact
+H09   | crates/hermes-cron       | DONE        | 32/32 PASS   | CronExpr, natural parse, Semaphore runner, isolated per-job tick error handling
+H10   | crates/hermes-gateway    | DONE        | 40+1/41 PASS | ACP SQLite persistence, WS prebook cancel, live streaming, fail-closed non-loopback bind
+H11   | crates/hermes-tui        | DONE        | 44/44 PASS   | Ratatui 0.30, mad-core-ux 4 themes + NO_COLOR, interactive approval modal, non-fatal driver errors
+H12   | src/main.rs (hermes CLI) | DONE        | 24/24 PASS   | NO_COLOR=1 compliance, unlocked ACP stdout, toolset/MCP wiring, InteractiveApprovalHandler
+H13   | Pure-Rust cutover & docs | DONE        | release OK   | Retired legacy Python/Node/TS; Rust CI, nonroot Containerfile, badges+Mermaid README
+H14   | Adversarial sign-off     | ROUND_2     | 425/425 PASS | All 22 Round-1 findings remediated; Round-2 independent audit in progress
 
 ================================================================================
 OPERATING INVARIANTS
 ================================================================================
-1. ZERO unsafe code (#![forbid(unsafe_code)] across all 12 crates).
+1. ZERO unsafe code (#![forbid(unsafe_code)] explicit in every crate root).
 2. ZERO clippy pedantic warnings (cargo clippy --workspace --all-targets -- -D warnings).
-3. ZERO cleartext secrets in git, logs, trajectories, or CLI output.
-4. Byte-stable index-0 system prompt; strict role alternation; /<skill> user injection.
-5. mad-core-ux TUI palette fidelity: Dark (#0D0A12/#8B5CF6), Light (#FAFAFB/#6D28D9),
+3. ZERO cleartext secrets in git, logs, Debug output, trajectories, or CLI/gateway errors.
+4. Byte-stable index-0 system prompt; strict provider role alternation; /<skill> user injection.
+5. Fail-closed PathPolicy, DNS-pinned SSRF, SHA-256 MCP descriptor pinning, loader-var stripping.
+6. mad-core-ux TUI palette fidelity: Dark (#0D0A12/#8B5CF6), Light (#FAFAFB/#6D28D9),
    HC-Dark (#000000/#C4B5FD), HC-Light (#FFFFFF/#4C1D95), and NO_COLOR.
-6. Every wb-ctrl container bound by literal-name EXIT trap; owned=0 on idle.
-7. NEVER make any repo public; NEVER push madctl origin/master without Ask First;
-   NEVER add Co-Authored-By trailers.
 ================================================================================
