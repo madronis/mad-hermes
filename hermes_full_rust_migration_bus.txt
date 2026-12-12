@@ -1,0 +1,52 @@
+################################################################################
+# HERMES FULL RUST MIGRATION — MULTI-AGENT COORDINATION BUS
+# Repository: git@github.com:madronis/mad-hermes.git (agents/hermes)
+# Superproject: madronis/madctl (agents/hermes submodule)
+# Architecture: 12-Crate Acyclic Rust Workspace + mad-core-ux Ratatui TUI
+# Toolchain: Rust 1.100.0 (Edition 2024, #![forbid(unsafe_code)])
+################################################################################
+
+[METADATA]
+GOAL_STATUS: IN_PROGRESS
+BRANCH: main
+UPDATED_UTC: 2026-12-12T19:47:00Z
+HOST_RESOURCES: 24 CPU cores | 48,137 MiB RAM | RAM_CEILING=90% (~43,323 MiB) | WB_CTRL_CAP=24 containers
+HARNESS_POOL: kimicode (kc), deepcode (dc), zcode (zc) + Antigravity central verifier & adversarial auditor
+PUSH_POLICY: Push verified milestones to git@github.com:madronis/mad-hermes.git (PRIVATE ONLY; NEVER public; 0 Co-Authored-By trailers; awops identity)
+
+[INVARIANTS — NEVER VIOLATE]
+I1. Acyclic 12-crate Cargo DAG: L0(core) -> L1(storage, security) -> L2(providers, skills, terminal) -> L3(tools, agent, cron) -> L4(gateway, tui) -> L5(bin hermes).
+I2. #![forbid(unsafe_code)] workspace-wide; zero clippy warnings (-D warnings); cargo fmt --all --check clean.
+I3. Prompt-caching invariant: System prompt is byte-stable for the life of a conversation; skill/hint injections ride user or tool messages; only sanctioned context compression mutates history.
+I4. Strict role alternation: system -> user -> assistant(tool_calls) -> tool -> ...; /steer injects a standalone user message after tool results.
+I5. Multi-profile isolation: NEVER hardcode ~/.hermes; resolve all paths via HermesHome::resolve(); per-profile SecretScope with zeroize::Zeroizing (never leak secrets into process env or INFO+ logs).
+I6. mad-core-ux TUI fidelity: Exact OKLCH->TrueColor/256-color palettes from libs/mad-core-ux tokens (Dark #0D0A12/#151224/#1C1833 + Violet #8B5CF6; Light #FAFAFB/#FFFFFF/#F4F5F9 + Violet #6D28D9; High-Contrast Dark/Light; NO_COLOR/ANSI-16 fallback); crisp 1px box hairlines, flat surfaces, restrained accent, TestBackend snapshot tests.
+I7. Zero secrets, zero internal org leaks, zero Co-Authored-By trailers; every worker slice strictly disjoint; every worker container destroyed via literal-name EXIT trap; owned=0 when idle.
+
+[COMPANION TRACKS IN THIS /GOAL]
+T1_BLIMP_UPSTREAM_PR     | STATUS: FINALIZING_PUSH | tarnaub/Blimp-repo-Rust feat/workspace-architecture-and-security-hardening
+T2_OPENBAO_GATUS_MADCTL  | STATUS: DONE (a6b8e25)  | infrastructure/madctl OpenBao audit.log logrotate + Gatus openbao-pki (17/17 corpus, 185/185 contract, 249/249 unit)
+T3_CAPSEM_PR_420         | STATUS: COMMIT_PUSHED   | awops/capsem:feat/kubernetes-backend @ a8a0840d1 (<=72-char subject; awaiting user Google CLA + PR body paste)
+T4_MAD_FLEET_VIEW_UX     | STATUS: IN_PROGRESS     | agents/mad-fleet-view React 19.3.1 + Vite 8 + Tailwind v4 + 13/13 vendored @madronis/* packages installed
+
+[HERMES RUST WORKSPACE SLICE BOARD]
+ID  | CRATE / PATH                  | LAYER | HARNESS  | STATUS      | COMMIT | SUMMARY & ACCEPTANCE CRITERIA
+----+-------------------------------+-------+----------+-------------+--------+--------------------------------------------------------------------------
+H00 | Workspace skeleton & Cargo.lock | L0-L5 | controller | IN_PROGRESS | -      | Root Cargo.toml, rust-toolchain.toml, clippy.toml, deny.toml, Makefile, 12 crates compile
+H01 | crates/hermes-core            | L0    | kimicode | READY       | -      | HermesHome profiles, config.yaml loader/get/set, SecretScope (.env + Zeroizing), i18n, SOUL/AGENTS context loader, error types, >=20 unit tests
+H02 | crates/hermes-storage         | L1    | deepcode | READY       | -      | SQLite WAL + FTS5 session search, append-only messages, lineage/compression pointers, curated memory/user_profile with nudges, backup/restore, >=20 unit tests
+H03 | crates/hermes-security        | L1    | zcode    | READY       | -      | Approval engine (safe/ask/smart/yolo), threat patterns, path confinement, SSRF URL validator, DM pairing & allowlists, log/secret redactor, >=25 unit tests
+H04 | crates/hermes-providers       | L2    | kimicode | READY       | -      | Async streaming LLM clients (OpenAI Chat/Responses, Anthropic Messages, OpenRouter, Nous Portal, local/compatible), model catalog, credential pool, backoff retry, aux routing, mock HTTP tests >=20
+H05 | crates/hermes-skills          | L2    | zcode    | READY       | -      | agentskills.io YAML frontmatter parser, multi-root discovery, search/install/create/patch, learning-loop curator nudges, /<skill> user-msg injection, >=18 unit tests
+H06 | crates/hermes-terminal        | L2    | deepcode | READY       | -      | TerminalBackend trait, local PTY/process-group execution with bounded output & bg process registry + completion events, docker/ssh/k8s(kubsem)/cloud adapters, >=18 unit tests
+H07 | crates/hermes-tools           | L3    | kimicode | BLOCKED(H01-H06) | - | Registry + Toolsets, core tools (read/write/patch/search_files/terminal/web_fetch/web_search/todo/memory/session_search/skills/cronjob/delegate_task/clarify) + MCP JSON-RPC 2.0 client (stdio+HTTP/SSE, tool pinning), >=25 unit tests
+H08 | crates/hermes-agent           | L3    | deepcode | BLOCKED(H01-H07) | - | AIAgent turn loop (byte-stable cached prompt, strict role alternation, /steer, parallel tools, inline interceptors, iteration/token budget + grace turn, ContextCompressor + deterministic fallback, subagent delegation + lineage, trajectories), >=25 unit tests
+H09 | crates/hermes-cron            | L3    | zcode    | BLOCKED(H01-H03) | - | 5-field + macro cron parser, natural-language schedule helpers, persistent job scheduler, missed-run recovery, bounded concurrency, delivery routing, >=18 unit tests
+H10 | crates/hermes-gateway         | L4    | deepcode | BLOCKED(H07-H09) | - | Axum HTTP + WS /api/ws hermes-gateway-v1 JSON-RPC 2.0 + OpenAI /v1/chat/completions, two-layer message guards, prefix-stable streaming contract, server->client prompts, Telegram/Discord/Slack/Webhook adapters + ACP stdio server, >=20 unit tests
+H11 | crates/hermes-tui             | L4    | kimicode | BLOCKED(H01-H09) | - | mad-core-ux Ratatui TUI (Dark/Light/HC-Dark/HC-Light/NO_COLOR tokens from libs/mad-core-ux), streaming Markdown + code highlight, collapsible tool cards, Approval/Clarify/Secret modals, slash palette, Ctrl+K command palette, session picker, subagent rail, TestBackend snapshot tests >=25
+H12 | src/main.rs (hermes CLI)      | L5    | zcode    | BLOCKED(H07-H11) | - | Unified clap CLI: interactive TUI, --prompt headless, chat/model/tools/config/sessions/skills/memory/cron/gateway/acp/mcp/doctor/setup/theme/version, CLI integration tests >=20
+H13 | Legacy cutover & README       | ALL   | controller | BLOCKED(H12)   | - | Retire redundant Python/Node/TS implementation cleanly, keep skills/optional-skills/locales/assets/SOUL.md/LICENSE, polish README with badges & Mermaid architecture diagram, Containerfile + release binary
+H14 | Final adversarial audit       | ALL   | subagent(inherit) | BLOCKED(H13) | - | Full workspace fmt/clippy/test/audit/TUI snapshot/CLI E2E + zero-secret + zero-trailer sign-off + final GitHub push
+
+[WAVE LOG & RAM TELEMETRY]
+- 2026-12-12T19:47Z | Init | RAM: 5,633 / 48,137 MiB (11.7%) | Owned containers: 0 / 24 | Bus initialized; scaffolding H00 workspace skeleton.
