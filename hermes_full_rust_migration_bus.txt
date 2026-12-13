@@ -4,7 +4,7 @@ HERMES FULL RUST MIGRATION + BLIMP 0.2.5 — COORDINATION BUS
 WORKSPACE       : hermes (17-crate acyclic Rust workspace + React 19 web/) & blimp (8-crate workspace)
 RUST_TOOLCHAIN  : 1.100.0 (Edition 2024, #![forbid(unsafe_code)], clippy pedantic -D warnings)
 SCALING_CRON    : task-23538 (*/5 * * * *, host RAM < 90%, wb-ctrl fleet <= 6 siblings)
-STATUS          : PHASE_2_WAVE_1_LAUNCHING (Phase 1 12-crate GO @ b90c28e0d7; scaling B1 + P1..P5)
+STATUS          : PHASE_2_WAVE_1_RUNNING (6 wb-ctrl fleet workers active: B1 + P1..P5)
 
 ================================================================================
 PHASE 1 — CORE 12-CRATE PURE-RUST RUNTIME (COMPLETED — VERDICT: GO @ b90c28e0d7)
@@ -18,20 +18,20 @@ TRACK A — BLIMP 0.2.5 UPSTREAM FIX & MAD-BLIMP SYNC (agents/blimp)
 ================================================================================
 SLICE | SCOPE                                | WORKER   | STATUS  | NOTES
 ------|--------------------------------------|----------|---------|---------------------------------------------
-B1    | Upstream 1e61be9 (0.2.5) audit/fix   | kimicode | READY   | Fix tests/tours.rs 1-ULP timestamp flake + verify tests/web.rs + push PR branch
-B2    | Sync 0.2.0-0.2.5 into mad-blimp      | PENDING  | BLOCKED | Merge upstream 0.2.5 preserving mad-router/VaultFile/OIDC/Playwright/CI + push
+B1    | Upstream 1e61be9 (0.2.5) audit/fix   | kimicode | DONE    | Pushed abd9cd5 (serde_json float_roundtrip + regression test; 627/627 PASS, 0 clippy)
+B2    | Sync 0.2.0-0.2.5 into mad-blimp      | self     | RUNNING | Merge upstream abd9cd5 (0.2.5) preserving mad-router/VaultFile/OIDC/Playwright/CI
 
 ================================================================================
 TRACK B — HERMES PHASE 2 FULL-PARITY RUST EXPANSION (agents/hermes)
 ================================================================================
 SLICE | CRATE / DIR               | WORKER   | STATUS  | NOTES
 ------|---------------------------|----------|---------|---------------------------------------------
-P1    | crates/hermes-browser     | kimicode | READY   | CDP client, SSRF URL policy, DOM/screenshot/dialog/vault preview, BrowserTool + ComputerUseTool
-P2    | crates/hermes-media       | deepcode | READY   | TTS (OpenAI/ElevenLabs/Cmd), STT (OpenAI/Cmd), VoiceController, ImageGen + VideoGen tools
-P3    | crates/hermes-sandbox     | zcode    | READY   | CodeExecutionKernel + CodeExecutionTool; Modal, Daytona & VercelSandbox TerminalBackends
-P4    | crates/hermes-ecosystem   | vibe     | READY   | SkillsHub, OAuth PKCE/Device, PluginManager, Kanban, Worktree, UpdateGuard, EvalRunner
-P5    | crates/hermes-platforms   | apex     | READY   | WhatsApp Cloud API + MS Graph/Teams adapters, DeliveryLedger, MediaSniffer, chunking
-P6    | web/ (React 19 Dashboard) | PENDING  | READY   | React 19 + Vite 8 + Tailwind v4 + Biome + mad-core-ux SPA + Vitest axe-core
+P1    | crates/hermes-browser     | kimicode | RUNNING | CDP client, SSRF URL policy, DOM/screenshot/dialog/vault preview, BrowserTool + ComputerUseTool
+P2    | crates/hermes-media       | deepcode | RUNNING | TTS (OpenAI/ElevenLabs/Cmd), STT (OpenAI/Cmd), VoiceController, ImageGen + VideoGen tools
+P3    | crates/hermes-sandbox     | zcode    | DONE    | 46/46 PASS, 0 clippy: CodeExecutionKernel + Tool; Modal/Daytona/Vercel backends (SSRF-pinned)
+P4    | crates/hermes-ecosystem   | self     | RUNNING | SkillsHub, OAuth PKCE/Device, PluginManager, Kanban, Worktree, UpdateGuard, EvalRunner (reassigned from stalled vibe)
+P5    | crates/hermes-platforms   | apex     | RUNNING | WhatsApp Cloud API + MS Graph/Teams adapters, DeliveryLedger, MediaSniffer, chunking
+P6    | web/ (React 19 Dashboard) | self     | DONE    | 12/12 Vitest+axe-core PASS, Biome 0 err, tsc 0 err, vite build OK (mad-core-ux Dark+Light)
 P7    | Workspace/CLI/GW Wiring   | PENDING  | BLOCKED | Wire P1..P6 into hermes-tools, hermes-gateway, hermes-terminal, src/main.rs, README
 P8    | Final Adversarial GO      | self     | BLOCKED | Independent Round-Final adversarial sign-off VERDICT: GO on BOTH blimp & hermes
 
