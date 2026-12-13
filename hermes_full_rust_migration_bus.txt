@@ -27,7 +27,7 @@ TRACK B — HERMES PHASE 2 FULL-PARITY RUST EXPANSION (agents/hermes)
 SLICE | CRATE / DIR               | WORKER   | STATUS  | NOTES
 ------|---------------------------|----------|---------|---------------------------------------------
 P1    | crates/hermes-browser     | kimicode | RUNNING | CDP client, SSRF URL policy, DOM/screenshot/dialog/vault preview, BrowserTool + ComputerUseTool
-P2    | crates/hermes-media       | deepcode | RUNNING | TTS (OpenAI/ElevenLabs/Cmd), STT (OpenAI/Cmd), VoiceController, ImageGen + VideoGen tools
+P2    | crates/hermes-media       | deepcode | DONE    | 27/27 PASS, 0 clippy: Audio/VAD/WakeWord, OpenAI+ElevenLabs+Cmd TTS/STT, VoiceController, Image/VideoGen tools
 P3    | crates/hermes-sandbox     | zcode    | DONE    | 46/46 PASS, 0 clippy: CodeExecutionKernel + Tool; Modal/Daytona/Vercel backends (SSRF-pinned)
 P4    | crates/hermes-ecosystem   | self     | RUNNING | SkillsHub, OAuth PKCE/Device, PluginManager, Kanban, Worktree, UpdateGuard, EvalRunner (reassigned from stalled vibe)
 P5    | crates/hermes-platforms   | apex     | DONE    | 36/36 PASS, 0 clippy: WhatsApp Cloud API + MS Graph/Teams adapters, DeliveryLedger, MediaSniffer
