@@ -29,10 +29,10 @@ SLICE | CRATE / DIR               | WORKER   | STATUS  | NOTES
 P1    | crates/hermes-browser     | kimicode | DONE    | 25/25 PASS, 0 clippy: CDP WS client, SSRF BrowserUrlPolicy, VaultPreviewRedactor, BrowserTool + ComputerUseTool
 P2    | crates/hermes-media       | deepcode | DONE    | 27/27 PASS, 0 clippy: Audio/VAD/WakeWord, OpenAI+ElevenLabs+Cmd TTS/STT, VoiceController, Image/VideoGen tools
 P3    | crates/hermes-sandbox     | zcode    | DONE    | 46/46 PASS, 0 clippy: CodeExecutionKernel + Tool; Modal/Daytona/Vercel backends (SSRF-pinned)
-P4    | crates/hermes-ecosystem   | self     | RUNNING | SkillsHub, OAuth PKCE/Device, PluginManager, Kanban, Worktree, UpdateGuard, EvalRunner (reassigned from stalled vibe)
+P4    | crates/hermes-ecosystem   | self     | DONE    | 36/36 PASS, 0 clippy: SkillsHub+Scanner, OAuth PKCE/Device, Plugins, Kanban, Worktree, Updater, Evals
 P5    | crates/hermes-platforms   | apex     | DONE    | 36/36 PASS, 0 clippy: WhatsApp Cloud API + MS Graph/Teams adapters, DeliveryLedger, MediaSniffer
 P6    | web/ (React 19 Dashboard) | self     | DONE    | 12/12 Vitest+axe-core PASS, Biome 0 err, tsc 0 err, vite build OK (mad-core-ux Dark+Light)
-P7    | Workspace/CLI/GW Wiring   | PENDING  | BLOCKED | Wire P1..P6 into hermes-tools, hermes-gateway, hermes-terminal, src/main.rs, README
+P7    | Workspace/CLI/GW Wiring   | self     | RUNNING | Wire P1..P6 into hermes-gateway, src/ CLI (22 tools, 22+ subcommands), README/Makefile/Containerfile/CI
 P8    | Final Adversarial GO      | self     | BLOCKED | Independent Round-Final adversarial sign-off VERDICT: GO on BOTH blimp & hermes
 
 ================================================================================
