@@ -4,7 +4,7 @@ HERMES FULL RUST MIGRATION + BLIMP 0.2.5 — COORDINATION BUS
 WORKSPACE       : hermes (17-crate acyclic Rust workspace + React 19 web/) & blimp (8-crate workspace)
 RUST_TOOLCHAIN  : 1.100.0 (Edition 2024, #![forbid(unsafe_code)], clippy pedantic -D warnings)
 SCALING_CRON    : task-23538 (*/5 * * * *, host RAM < 90%, wb-ctrl fleet <= 6 siblings)
-STATUS          : PHASE_2_WAVE_1_RUNNING (6 wb-ctrl fleet workers active: B1 + P1..P5)
+STATUS          : PHASE_2_P8_ADVERSARIAL_AUDIT (614/614 Rust + 12/12 Web PASS, 0 clippy, release E2E PASS)
 
 ================================================================================
 PHASE 1 — CORE 12-CRATE PURE-RUST RUNTIME (COMPLETED — VERDICT: GO @ b90c28e0d7)
@@ -19,7 +19,7 @@ TRACK A — BLIMP 0.2.5 UPSTREAM FIX & MAD-BLIMP SYNC (agents/blimp)
 SLICE | SCOPE                                | WORKER   | STATUS  | NOTES
 ------|--------------------------------------|----------|---------|---------------------------------------------
 B1    | Upstream 1e61be9 (0.2.5) audit/fix   | kimicode | DONE    | Pushed abd9cd5 (serde_json float_roundtrip + regression test; 627/627 PASS, 0 clippy)
-B2    | Sync 0.2.0-0.2.5 into mad-blimp      | self     | RUNNING | Merge upstream abd9cd5 (0.2.5) preserving mad-router/VaultFile/OIDC/Playwright/CI
+B2    | Sync 0.2.0-0.2.5 into mad-blimp      | self     | DONE    | VERDICT: GO (635/635 Rust + 13/13 Playwright PASS, deny.toml polished, pushed to mad-blimp)
 
 ================================================================================
 TRACK B — HERMES PHASE 2 FULL-PARITY RUST EXPANSION (agents/hermes)
@@ -32,8 +32,8 @@ P3    | crates/hermes-sandbox     | zcode    | DONE    | 46/46 PASS, 0 clippy: C
 P4    | crates/hermes-ecosystem   | self     | DONE    | 36/36 PASS, 0 clippy: SkillsHub+Scanner, OAuth PKCE/Device, Plugins, Kanban, Worktree, Updater, Evals
 P5    | crates/hermes-platforms   | apex     | DONE    | 36/36 PASS, 0 clippy: WhatsApp Cloud API + MS Graph/Teams adapters, DeliveryLedger, MediaSniffer
 P6    | web/ (React 19 Dashboard) | self     | DONE    | 12/12 Vitest+axe-core PASS, Biome 0 err, tsc 0 err, vite build OK (mad-core-ux Dark+Light)
-P7    | Workspace/CLI/GW Wiring   | self     | RUNNING | Wire P1..P6 into hermes-gateway, src/ CLI (22 tools, 22+ subcommands), README/Makefile/Containerfile/CI
-P8    | Final Adversarial GO      | self     | BLOCKED | Independent Round-Final adversarial sign-off VERDICT: GO on BOTH blimp & hermes
+P7    | Workspace/CLI/GW Wiring   | self     | DONE    | 614/614 Rust + 12/12 Web PASS, 0 manifest/clippy warnings, 22 tools, 17 crates, live Web+CSP E2E PASS
+P8    | Final Adversarial GO      | self     | RUNNING | Blimp 0.2.5 VERDICT: GO (424545b); Hermes Phase-2 independent adversarial audit running (5aed3335)
 
 ================================================================================
 OPERATING INVARIANTS
