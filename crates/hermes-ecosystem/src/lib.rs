@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod evals;
+pub mod evolve;
 pub mod importer;
 pub mod kanban;
 pub mod oauth;
@@ -30,6 +31,10 @@ pub mod updater;
 pub mod worktree;
 
 pub use evals::{BatchRunner, EvalCase, EvalReport, EvalResult, EvalRunner};
+pub use evolve::{
+    EvolveBinaryInfo, EvolveBridgeConfig, EvolveRunOutcome, EvolveSubcommand,
+    resolve_evolve_binary, run_evolve,
+};
 pub use importer::{
     HomeImporter, ImportApplyReport, ImportArtifactKind, ImportDisposition, ImportItem,
     ImportOptions, ImportPlan, ImportSource, PythonSessionImportReport, import_python_sessions,
