@@ -1330,7 +1330,11 @@ impl HermesHomeForError {
     }
 }
 
-/// Run the selected command and translate failures into a process exit code.
+fn process_exit_code(exit_code: i32) -> u8 {
+    u8::try_from(exit_code).unwrap_or(1)
+}
+
+/// Run the selected command and translate its outcome into a process exit code.
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -1349,7 +1353,7 @@ async fn main() -> ExitCode {
         );
     }
     match commands::execute(&cli, &mut output).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(exit_code) => ExitCode::from(process_exit_code(exit_code)),
         Err(error) => {
             report_error(&cli, &error);
             ExitCode::FAILURE
