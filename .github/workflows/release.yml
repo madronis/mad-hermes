@@ -1,0 +1,440 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (vX.Y.Z). Manual runs must be dispatched from ref refs/tags/<tag>.'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+    env:
+      TARGET: ${{ matrix.target }}
+      METADATA_JSON: cargo-metadata.json
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Validate release tag binding (fail-closed)
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if [ "$GITHUB_REF" != "refs/tags/${tag}" ]; then
+            echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; dispatch manual runs from ref refs/tags/<tag> so GitHub OIDC claims, the cosign certificate identity, and gh attestation verify --source-ref stay consistent"
+            exit 1
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release tag '${tag}' is not a semantic version tag (vX.Y.Z)"
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null; then
+            echo "::error::release tag '${tag}' does not exist in git"
+            exit 1
+          fi
+          tag_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
+          if ! git cat-file -e "${GITHUB_SHA}" 2>/dev/null; then
+            echo "::error::commit ${GITHUB_SHA} that triggered this run is not reachable from tag '${tag}'"
+            exit 1
+          fi
+          run_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          if [ "$tag_commit" != "$run_commit" ]; then
+            echo "::error::tag '${tag}' resolves to ${tag_commit}, but this run was triggered for ${GITHUB_SHA}"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "Release tag ${tag} is bound to commit ${run_commit}."
+
+      - name: Install cross-compilation toolchain (aarch64-linux)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          printf 'CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc\n' >> "$GITHUB_ENV"
+          printf 'AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar\n' >> "$GITHUB_ENV"
+          printf 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc\n' >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain pinned by rust-toolchain.toml
+        run: |
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          if [ -z "$channel" ]; then
+            echo "::error::rust-toolchain.toml does not pin a channel"
+            exit 1
+          fi
+          echo "Installing pinned toolchain ${channel}"
+          rustup toolchain install "$channel" --profile minimal
+          rustup target add --toolchain "$channel" "$TARGET"
+          rustc --version
+
+      - name: Restore cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-cargo-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin hermes --target "$TARGET"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Read workspace version
+        run: |
+          version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::unexpected workspace version '${version}'"
+            exit 1
+          fi
+          if [ "v${version}" != "$RELEASE_TAG" ]; then
+            echo "::error::release tag '${RELEASE_TAG}' does not match Cargo workspace version ${version}"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Generate CycloneDX SBOM
+        run: |
+          cargo metadata --format-version 1 --locked --filter-platform "${TARGET}" > "${METADATA_JSON}"
+          python scripts/generate_cyclonedx_sbom.py --target "$TARGET" --metadata "${METADATA_JSON}" --output sbom.cdx.json
+          python -m json.tool sbom.cdx.json > /dev/null
+
+      - name: Enforce SBOM guarantees (fail-closed)
+        run: bash benchmarks/verify_sbom_guarantees.sh sbom.cdx.json
+
+      - name: Package release archive and checksums
+        run: |
+          if [[ "$TARGET" == *-msvc || "$TARGET" == *-windows-* ]]; then
+            binary="target/${TARGET}/release/hermes.exe"
+          else
+            binary="target/${TARGET}/release/hermes"
+          fi
+          if [ ! -f "$binary" ]; then
+            echo "::error::release binary not found at ${binary}"
+            exit 1
+          fi
+          python scripts/package_archive.py \
+            --binary "$binary" \
+            --sbom sbom.cdx.json \
+            --target "$TARGET" \
+            --version "$VERSION" \
+            --dist dist
+          if [[ "$TARGET" == *-msvc || "$TARGET" == *-windows-* ]]; then
+            echo "ARCHIVE=dist/hermes-${VERSION}-${TARGET}.zip" >> "$GITHUB_ENV"
+          else
+            echo "ARCHIVE=dist/hermes-${VERSION}-${TARGET}.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.5'
+
+      - name: Keyless-sign archive, SBOM, and checksums (Sigstore OIDC)
+        run: |
+          files=(
+            "$ARCHIVE"
+            "dist/sbom-${TARGET}.cdx.json"
+            "dist/SHA256SUMS-${TARGET}"
+          )
+          for file in "${files[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "::error::missing artifact ${file}"
+              exit 1
+            fi
+            cosign sign-blob --yes --bundle "${file}.bundle" "$file"
+          done
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ env.ARCHIVE }}
+            dist/sbom-${{ env.TARGET }}.cdx.json
+            dist/SHA256SUMS-${{ env.TARGET }}
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: verify
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+      ISSUER: https://token.actions.githubusercontent.com
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Validate release tag binding (fail-closed)
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if [ "$GITHUB_REF" != "refs/tags/${tag}" ]; then
+            echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; dispatch manual runs from ref refs/tags/<tag> so GitHub OIDC claims, the cosign certificate identity, and gh attestation verify --source-ref stay consistent"
+            exit 1
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release tag '${tag}' is not a semantic version tag (vX.Y.Z)"
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null; then
+            echo "::error::release tag '${tag}' does not exist in git"
+            exit 1
+          fi
+          tag_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
+          if ! git cat-file -e "${GITHUB_SHA}" 2>/dev/null; then
+            echo "::error::commit ${GITHUB_SHA} that triggered this run is not reachable from tag '${tag}'"
+            exit 1
+          fi
+          run_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          if [ "$tag_commit" != "$run_commit" ]; then
+            echo "::error::tag '${tag}' resolves to ${tag_commit}, but this run was triggered for ${GITHUB_SHA}"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "Release tag ${tag} is bound to commit ${run_commit}."
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.5'
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Download all target artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Read workspace version
+        run: |
+          version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::unexpected workspace version '${version}'"
+            exit 1
+          fi
+          if [ "v${version}" != "$RELEASE_TAG" ]; then
+            echo "::error::release tag '${RELEASE_TAG}' does not match Cargo workspace version ${version}"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Assert complete artifact set (fail-closed)
+        run: |
+          targets=(
+            x86_64-unknown-linux-gnu
+            aarch64-unknown-linux-gnu
+            aarch64-apple-darwin
+            x86_64-pc-windows-msvc
+          )
+          for target in "${targets[@]}"; do
+            if [[ "$target" == *-msvc ]]; then
+              archive="hermes-${VERSION}-${target}.zip"
+            else
+              archive="hermes-${VERSION}-${target}.tar.gz"
+            fi
+            for file in "$archive" "sbom-${target}.cdx.json" "SHA256SUMS-${target}"; do
+              for suffix in '' .bundle; do
+                if [ ! -f "dist/${file}${suffix}" ]; then
+                  echo "::error::missing dist/${file}${suffix}"
+                  exit 1
+                fi
+              done
+            done
+          done
+          echo "All expected archives, SBOMs, checksums, and signature bundles are present."
+
+      - name: Enforce SBOM guarantees (fail-closed)
+        run: |
+          for sbom in dist/sbom-*.cdx.json; do
+            bash benchmarks/verify_sbom_guarantees.sh "$sbom"
+          done
+
+      - name: Verify Sigstore keyless signatures (cosign verify-blob)
+        run: |
+          primary=()
+          for entry in dist/*; do
+            case "$entry" in
+              *.bundle) ;;
+              *) primary+=("$entry") ;;
+            esac
+          done
+          if [ "${#primary[@]}" -ne 12 ]; then
+            echo "::error::expected 12 primary artifacts, found ${#primary[@]}"
+            exit 1
+          fi
+          for file in "${primary[@]}"; do
+            echo "Verifying ${file}"
+            cosign verify-blob \
+              --bundle "${file}.bundle" \
+              --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer "$ISSUER" \
+              "$file"
+          done
+
+      - name: Verify checksums (sha256sum -c)
+        run: |
+          for sums in dist/SHA256SUMS-*; do
+            (cd dist && sha256sum -c "$(basename "$sums")")
+          done
+
+      - name: Verify SLSA attestations (gh attestation verify)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for entry in dist/*; do
+            case "$entry" in
+              *.bundle) ;;
+              *)
+                echo "Verifying attestations for ${entry}"
+                gh attestation verify "$entry" \
+                  --repo "${GITHUB_REPOSITORY}" \
+                  --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+                  --source-ref "refs/tags/${RELEASE_TAG}" \
+                  --source-digest "${GITHUB_SHA}"
+                ;;
+            esac
+          done
+
+  publish:
+    name: publish
+    needs: [build, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Download all target artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Resolve and validate release tag (fail-closed)
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if [ "$GITHUB_REF" != "refs/tags/${tag}" ]; then
+            echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; dispatch manual runs from ref refs/tags/<tag> so GitHub OIDC claims, the cosign certificate identity, and gh attestation verify --source-ref stay consistent"
+            exit 1
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release tag '${tag}' is not a semantic version tag (vX.Y.Z)"
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null; then
+            echo "::error::release tag '${tag}' does not exist in git"
+            exit 1
+          fi
+          tag_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
+          if ! git cat-file -e "${GITHUB_SHA}" 2>/dev/null; then
+            echo "::error::commit ${GITHUB_SHA} that triggered this run is not reachable from tag '${tag}'"
+            exit 1
+          fi
+          run_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          if [ "$tag_commit" != "$run_commit" ]; then
+            echo "::error::tag '${tag}' resolves to ${tag_commit}, but this run was triggered for ${GITHUB_SHA}"
+            exit 1
+          fi
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [ "v${version}" != "$tag" ]; then
+            echo "::error::tag ${tag} does not match Cargo workspace version ${version}"
+            exit 1
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Create GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="$(mktemp)"
+          {
+            printf 'hermes %s\n\n' "$TAG"
+            printf 'Release artifacts per target: archive, CycloneDX SBOM, SHA256SUMS,\n'
+            printf 'Sigstore keyless signature bundles (.bundle), and SLSA\n'
+            printf 'build-provenance attestations.\n\n'
+            printf 'Verification instructions: SECURITY.md, "Release Artifact Verification".\n'
+          } > "$notes"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::release ${TAG} already exists; releases are immutable. Delete it explicitly before re-publishing."
+            exit 1
+          fi
+          gh release create "$TAG" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "hermes ${TAG}" \
+            --notes-file "$notes"
+          gh release view "$TAG"

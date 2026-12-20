@@ -347,3 +347,88 @@ that:
   security@nousresearch.com.
 - **Credit:** reporters are credited in release notes unless
   anonymity is requested.
+
+---
+
+## 6. Release Artifact Verification
+
+Every published release of `hermes` is built from a tagged commit by
+the `release.yml` workflow, signed keyless with Sigstore (OIDC
+identity of the workflow run), covered by SLSA build-provenance
+attestations, and checksummed. Verify every download before
+extracting or running anything.
+
+Each release carries, per target:
+
+| File | Purpose |
+|---|---|
+| `hermes-X.Y.Z-<target>.tar.gz` or `.zip` | release archive (binary, `LICENSE`, `README.md`) |
+| `sbom-<target>.cdx.json` | CycloneDX 1.5 SBOM of the target's resolved runtime dependencies, generated deterministically from `Cargo.lock` and per-target `cargo metadata` |
+| `SHA256SUMS-<target>` | SHA-256 checksums for that target's archive and SBOM |
+| `*.bundle` | Sigstore bundle (keyless signature, certificate, and transparency-log entry) for each file above |
+
+The supported targets are `x86_64-unknown-linux-gnu`,
+`aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and
+`x86_64-pc-windows-msvc`.
+
+Download a release from
+`https://github.com/madronis/mad-hermes/releases`, then verify it.
+The examples use tag `vX.Y.Z` on `x86_64-unknown-linux-gnu`;
+substitute the tag and target you downloaded. Verification requires
+[cosign](https://github.com/sigstore/cosign) and the
+[GitHub CLI](https://cli.github.com/) (`gh`).
+
+```bash
+# 1. Sigstore keyless signature bundle (signature, certificate, and
+#    transparency-log entry)
+cosign verify-blob \
+  --bundle hermes-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz.bundle \
+  --certificate-identity "https://github.com/madronis/mad-hermes/.github/workflows/release.yml@refs/tags/vX.Y.Z" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  hermes-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz
+
+# 2. SLSA build provenance
+TAG=vX.Y.Z
+TAG_COMMIT="$(git rev-parse "${TAG}^{commit}")"
+gh attestation verify hermes-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
+  --repo madronis/mad-hermes \
+  --signer-workflow madronis/mad-hermes/.github/workflows/release.yml \
+  --source-ref "refs/tags/${TAG}" \
+  --source-digest "${TAG_COMMIT}"
+
+# 3. Archive and SBOM integrity
+sha256sum -c SHA256SUMS-x86_64-unknown-linux-gnu
+
+# 4. SBOM inspection
+python3 -m json.tool sbom-x86_64-unknown-linux-gnu.cdx.json
+jq -r '.components[].purl' sbom-x86_64-unknown-linux-gnu.cdx.json | sort
+```
+
+Notes:
+
+- Every archive, SBOM, and `SHA256SUMS` file is individually signed
+  and attested; repeat steps 1-2 for each file you rely on, not just
+  the archive.
+- The certificate identity embeds the tag ref the release was built
+  from. Both tag pushes and manual `workflow_dispatch` re-runs execute
+  from `refs/tags/<tag>` (the workflow fails closed otherwise), so
+  the certificate identity `...@refs/tags/vX.Y.Z`,
+  `--source-ref "refs/tags/<tag>"`, and `--source-digest "<commit>"`
+  always match.
+- The SBOM lists every crate in the target's resolved runtime
+  dependency graph — normal and build dependencies, with
+  dev-dependencies and other targets' dependencies excluded — with
+  its package URL. Every external registry crate carries its
+  `Cargo.lock` SHA-256 checksum; local workspace crates do not carry
+  external registry hashes. The release gate additionally
+  enforces that it contains zero banned telemetry SDKs (checked
+  against the policy denylist in the checker) and zero Python or
+  Node.js runtime dependencies. Both claims are scoped to the
+  resolved runtime dependency SBOM of the shipped Rust release
+  binary; build- and skill-helper scripts that exist only in the
+  source repository are outside them. You can re-check any SBOM
+  against that guarantee from a checkout of this repository:
+
+```bash
+bash benchmarks/verify_sbom_guarantees.sh sbom-x86_64-unknown-linux-gnu.cdx.json
+```

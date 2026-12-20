@@ -18,6 +18,10 @@ cli-config.yaml
 logs/
 tmp/
 
+# Python bytecode caches
+__pycache__/
+*.pyc
+
 # OS & editor files
 .DS_Store
 .vscode/
