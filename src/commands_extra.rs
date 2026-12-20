@@ -1594,17 +1594,17 @@ fn render_evolve_status(
     Ok(())
 }
 
-/// Dispatch `hermes evolve` subcommands.
+/// Dispatch `hermes evolve` subcommands and preserve the bridge's process status.
 pub(crate) fn run_evolve_command(
     cli: &Cli,
     command: &EvolveCommand,
     printer: &mut Printer<'_>,
-) -> HermesResult<()> {
+) -> HermesResult<i32> {
     let environment = Environment::load(cli)?;
     let config = evolve_bridge_config(&environment);
     let subcommand = match command {
         EvolveCommand::Status => {
-            return render_evolve_status(&environment, &config, printer);
+            return render_evolve_status(&environment, &config, printer).map(|()| 0);
         }
         EvolveCommand::Version => EvolveSubcommand::Version,
         EvolveCommand::Continuation => EvolveSubcommand::Continuation,
@@ -1664,13 +1664,7 @@ pub(crate) fn run_evolve_command(
             printer.text(&stderr)?;
         }
     }
-    if outcome.exit_code != 0 {
-        let exit_code = outcome.exit_code;
-        return Err(HermesError::Tool(format!(
-            "evolve command exited with status {exit_code}"
-        )));
-    }
-    Ok(())
+    Ok(outcome.status.code())
 }
 
 fn audit_one_line(text: &str) -> String {
@@ -3206,6 +3200,8 @@ pub(crate) fn load_delivery_ledger(path: &Path) -> HermesResult<(DeliveryLedger,
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use hermes_ecosystem::evolve::EvolveExitStatus;
+
     use super::{
         Cli, EvalCommand, HermesError, Printer, SecretScope, SkillHubEntry, UpdateCommand,
         agents_summary, audit_one_line, filter_agent_rows_to_lineage, format_gateway_url,
@@ -3219,6 +3215,20 @@ mod tests {
     use crate::Command;
     use clap::Parser as _;
     use serde_json::{Value, json};
+
+    #[test]
+    fn preserves_evolve_statuses_at_process_boundary() {
+        for (status, expected) in [
+            (EvolveExitStatus::Success, 0),
+            (EvolveExitStatus::DomainError, 1),
+            (EvolveExitStatus::Usage, 2),
+            (EvolveExitStatus::NoImprovement, 3),
+            (EvolveExitStatus::EvaluationSkipped, 4),
+            (EvolveExitStatus::BudgetExhausted, 5),
+        ] {
+            assert_eq!(i32::from(crate::process_exit_code(status.code())), expected);
+        }
+    }
 
     #[test]
     fn audit_one_line_escapes_terminal_controls_and_backslashes() {

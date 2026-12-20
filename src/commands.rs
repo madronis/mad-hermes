@@ -119,10 +119,10 @@ const MAX_BACKUP_YAML_DEPTH: usize = 64;
 /// Maximum YAML values visited while scanning a backup `config.yaml`.
 const MAX_BACKUP_YAML_NODES: usize = 100_000;
 
-/// Execute parsed CLI arguments using `output` for all normal command output.
-pub(crate) async fn execute(cli: &Cli, output: &mut dyn Write) -> HermesResult<()> {
+/// Execute parsed CLI arguments and return the successful command's process status.
+pub(crate) async fn execute(cli: &Cli, output: &mut dyn Write) -> HermesResult<i32> {
     let mut printer = Printer::new(output, cli.json);
-    match &cli.command {
+    let outcome = match &cli.command {
         None => run_chat(cli, None, &mut printer).await,
         Some(Command::Chat(arguments)) => run_chat(cli, Some(arguments), &mut printer).await,
         Some(Command::Model(command)) => run_model(cli, command, &mut printer),
@@ -151,7 +151,7 @@ pub(crate) async fn execute(cli: &Cli, output: &mut dyn Write) -> HermesResult<(
         }
         Some(Command::Eval(command)) => commands_extra::run_eval(cli, command, &mut printer).await,
         Some(Command::Evolve(command)) => {
-            commands_extra::run_evolve_command(cli, command, &mut printer)
+            return commands_extra::run_evolve_command(cli, command, &mut printer);
         }
         Some(Command::Update(command)) => {
             commands_extra::run_update(cli, command, &mut printer).await
@@ -184,7 +184,8 @@ pub(crate) async fn execute(cli: &Cli, output: &mut dyn Write) -> HermesResult<(
         Some(Command::Setup) => run_setup(cli, &mut printer),
         Some(Command::Theme(command)) => run_theme(cli, command, &mut printer),
         Some(Command::Version) => run_version(&mut printer),
-    }
+    };
+    outcome.map(|()| 0)
 }
 
 async fn run_chat(

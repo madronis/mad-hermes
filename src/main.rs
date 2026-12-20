@@ -1344,9 +1344,9 @@ fn is_lost_stdout_error(error: &HermesError) -> bool {
 }
 
 /// Translate a command result into a process exit code, reporting real failures.
-fn exit_code_for_command_result(cli: &Cli, result: hermes_core::HermesResult<()>) -> ExitCode {
+fn exit_code_for_command_result(cli: &Cli, result: hermes_core::HermesResult<i32>) -> ExitCode {
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(exit_code) => ExitCode::from(process_exit_code(exit_code)),
         Err(error) if is_lost_stdout_error(&error) => ExitCode::SUCCESS,
         Err(error) => {
             report_error(cli, &error);
@@ -1385,7 +1385,11 @@ impl HermesHomeForError {
     }
 }
 
-/// Run the selected command and translate failures into a process exit code.
+fn process_exit_code(exit_code: i32) -> u8 {
+    u8::try_from(exit_code).unwrap_or(1)
+}
+
+/// Run the selected command and translate its outcome into a process exit code.
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -1452,5 +1456,17 @@ mod command_result_tests {
                 ExitCode::FAILURE
             );
         }
+    }
+
+    #[test]
+    fn successful_commands_pass_through_exit_codes() {
+        assert_eq!(
+            exit_code_for_command_result(&cli(), Ok(0)),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            exit_code_for_command_result(&cli(), Ok(2)),
+            ExitCode::from(2)
+        );
     }
 }
