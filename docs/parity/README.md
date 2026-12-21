@@ -114,3 +114,14 @@ See [`docs/AUDIT.md`](../AUDIT.md) for the claim-by-claim audit of the baseline 
 (43 fixtures / 1,673 cases at the audited baseline; live [`PARITY.md`](../../PARITY.md) and
 [`tests/parity/README.md`](../../tests/parity/README.md) hold 45 fixtures / 1,786 cases), and
 [`docs/llms.txt`](../llms.txt) for the full documentation map.
+
+## Generated parity row views
+
+[`scripts/gen-parity-pages.sh`](../../scripts/gen-parity-pages.sh) regenerates the two
+pages below from the [`PARITY.md`](../../PARITY.md) rows; run it with `--check` to fail
+when either page is stale.
+
+- [`by-status.md`](by-status.md) — every capability row grouped by status, with the parity
+  formula and per-status counts.
+- [`by-area.md`](by-area.md) — the same capability rows grouped by crate domain, with
+  per-area verified and total counts.
