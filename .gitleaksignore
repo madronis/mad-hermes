@@ -1,0 +1,4 @@
+# Placeholder literals from an upstream Python file discarded by the
+# Rust-workspace sync; the file is absent here and neither value is a secret.
+7c55a190cd568fde995cd565a874f9dfed16d48d:hermes_cli/provider_auth_health.py:generic-api-key:35
+2c5a71de7f1c114bef992919da62396583ce6715:hermes_cli/provider_auth_health.py:generic-api-key:411
