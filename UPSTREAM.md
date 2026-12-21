@@ -2,6 +2,8 @@
 
 This repository is a Rust port of [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent).
 The `upstream/main` remote carries the original implementation this port tracks.
+The current synced upstream commit is `7945d567ccb`
+(`7945d567ccbad1a314e2318894da7edb4fb3e165`, `2026-12-21`).
 
 ## How this branch relates to upstream
 
@@ -17,6 +19,7 @@ The `upstream/main` remote carries the original implementation this port tracks.
 
 | Upstream range | Commits / files | Disposition | Summary and Rust exposure note |
 |---|---|---|---|
+| `b938355219d..7945d567ccb` | 73 commits, 124 files (`apps/desktop/*`, `hermes_cli/*`, `gateway/*`, `agent/*`, `tests/*`) | `ported` / `tracked` / `N/A` | Provider auth-health OAuth core (`crates/hermes-providers/src/auth_health.rs`), home-credential file media skip (`00a2a374317`), Claude Opus/Sonnet 5.6 catalog with mandatory-thinking omission (`f586bcb245c`), and `input_id` cancel with principal-isolated pre-admission tombstones (`8d1d4914d52`) are ported; Docker attachment pinning and incomplete-send reporting (`56f4a4363a3`), manual compression goal/loop carry (`2d1afdef788`), and the `llm_http_response` plugin hook observer (`19bc33670d1`) are tracked for Rust follow-up in `PARITY.md`; Electron desktop (`0e2ea7f77a7`, `03c0e52ea2a`, `7945d567ccb`), Python bare-`rg` caching (`32287442bf4`), and the external plugin catalog bump (`d02acbd7034`) are `N/A` with zero Python runtime files added. |
 | `6d7a800b0cf..b938355219d` | 8 commits, 48 files (`apps/desktop/*`, `scripts/run_tests_parallel.py`) | `N/A` | Electron/React desktop Playwright E2E and desktop store commits (47 files under `apps/desktop/*`) plus Python test-runner harness (`scripts/run_tests_parallel.py`). None touch the Rust workspace runtime; zero Rust exposure and zero Python runtime files added. |
 | `43bc3bc3834c..6d7a800b0cf` | 64 commits, 108 files (`locales/_keys.desktop.json`, `apps/desktop/*`, `hermes_cli/*`, `gateway/*`, `persistence/*`, `agent/*`, `scripts/releases/*`, `tests/*`) | `N/A` / `tracked` | Desktop React/Electron goal-dialog UI and release-log helper commits are `N/A` to the pure-Rust workspace; `locales/_keys.desktop.json` is mirrored verbatim (`+3` lines, zero Python files added); dashboard plain-HTTP auth gating (`fc4f36c73b9`), `session.control` `expected_created_at` goal-round guards, update/SQLite state compatibility checks, and vision/video history-budget updates are tracked for Rust follow-up in `PARITY.md`. |
 | `e3498dc77c6c..43bc3bc3834c` | 13 commits, 16 files (`.github/*`, `scripts/ci/*`, `apps/desktop/e2e/core/*`, `agent/stream_delivery.py`, `tests/*`) | `N/A` / `tracked` | Twelve Playwright desktop E2E deflake CI commits are `N/A` to the pure-Rust workspace (required status check `All required checks pass (v2)` unchanged); superseded stream-callback fencing for tool-gen, commentary, and reasoning-flag mutations (`43bc3bc3834`, `agent/stream_delivery.py`) is tracked for Rust follow-up in `PARITY.md` with zero Python runtime files added. |

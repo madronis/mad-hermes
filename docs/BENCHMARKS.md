@@ -17,10 +17,11 @@ from another machine, or a number quoted from third-party documentation.
 
 The measured implementation is the shipped Rust release binary. Its resolved
 runtime dependency SBOM is additionally checked at release time for zero banned
-telemetry SDKs (against the policy denylist in
-`benchmarks/verify_sbom_guarantees.sh`) and zero Python or Node.js runtime
-dependencies; build- and skill-helper scripts that exist only in the source
-repository are outside those supply-chain claims.
+telemetry SDKs (against the `TELEMETRY_PACKAGES` policy denylist in
+`xtask/src/sbom.rs`, wrapped by `benchmarks/verify_sbom_guarantees.sh`) and
+zero Python or Node.js runtime dependencies; build- and skill-helper scripts
+that exist only in the source repository are outside those supply-chain
+claims.
 
 ## What is measured
 

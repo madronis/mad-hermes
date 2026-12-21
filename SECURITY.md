@@ -457,6 +457,12 @@ git checkout of the release tag: `git rev-parse` resolves the tag commit,
 and `benchmarks/verify_sbom_guarantees.sh` lives in the repository
 checkout rather than inside the downloaded binary archive.
 
+The SBOM guarantee check (`benchmarks/verify_sbom_guarantees.sh`) delegates to
+the native Rust `xtask` checker:
+`cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom`, or a
+prebuilt `hermes-xtask` binary via `HERMES_XTASK_BIN`. It therefore requires a
+Rust toolchain or the prebuilt binary rather than Python.
+
 ```bash
 # 1. Archive and SBOM integrity
 sha256sum -c SHA256SUMS-x86_64-unknown-linux-gnu
