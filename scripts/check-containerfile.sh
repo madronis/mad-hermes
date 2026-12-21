@@ -23,7 +23,8 @@
 #      recursive a+rX grant — read and traversal for every user, no
 #      write bits — after their COPY in the final stage;
 #   7. when a rust-toolchain.toml sits next to the Containerfile, its
-#      channel major.minor matches the Rust builder base image tag.
+#      full MAJOR.MINOR.PATCH channel matches the Rust builder base
+#      image tag.
 #
 # The Containerfile text is parsed by the stdlib python3 embedded
 # below: bash alone cannot reliably join Dockerfile continuations and
@@ -444,24 +445,28 @@ if os.path.isfile(toolchain_path):
                       toolchain_text, re.MULTILINE)
     if match:
         channel = match.group(1)
-if channel and re.fullmatch(r'\d+\.\d+(\.\d+)?', channel):
-    wanted = '.'.join(channel.split('.')[:2])
-    for lineno, keyword, rest in instructions:
-        if keyword != 'FROM':
-            continue
-        image, _, _ = from_parts(rest)
-        if image is None or image_base(image) != 'rust':
-            continue
-        tag = image_tag(image)
-        match = re.match(r'v?\d+\.\d+', tag or '')
-        if not match:
-            violation(lineno, 'cannot determine the Rust version of '
-                      'the builder image tag: %s' % tag)
-        elif match.group(0) != wanted:
-            violation(lineno, 'rust-toolchain.toml channel %s does not '
-                      'match Rust builder image tag %s (major.minor)'
-                      % (channel, tag))
-        break
+if channel:
+    if not re.fullmatch(r'\d+\.\d+\.\d+', channel):
+        violation(1, 'rust-toolchain.toml channel must be '
+                  'MAJOR.MINOR.PATCH, got: %s' % channel)
+    else:
+        for lineno, keyword, rest in instructions:
+            if keyword != 'FROM':
+                continue
+            image, _, _ = from_parts(rest)
+            if image is None or image_base(image) != 'rust':
+                continue
+            tag = image_tag(image)
+            match = re.fullmatch(
+                r'v?(\d+\.\d+\.\d+)(?:[-+][0-9A-Za-z.-]+)?', tag or '')
+            if not match:
+                violation(lineno, 'cannot determine the full Rust version '
+                          'of the builder image tag: %s' % tag)
+            elif match.group(1) != channel:
+                violation(lineno, 'rust-toolchain.toml channel %s does not '
+                          'match Rust builder image tag %s '
+                          '(MAJOR.MINOR.PATCH)' % (channel, tag))
+            break
 
 # ---- report ------------------------------------------------------------
 if violations:
@@ -499,6 +504,20 @@ work = Path(sys.argv[2])
 
 def write(name, text):
     (work / name).write_text(text, encoding='utf-8')
+
+
+def toolchain_fixture(name, channel):
+    out = work / name
+    out.mkdir()
+    (out / 'Containerfile').write_text(source, encoding='utf-8')
+    (out / 'rust-toolchain.toml').write_text(
+        '[toolchain]\nchannel = "%s"\n' % channel, encoding='utf-8')
+
+
+builder = re.search(r'rust:(\d+)\.(\d+)\.(\d+)', source)
+if builder is None:
+    raise SystemExit('self-test: cannot derive the Rust builder version')
+major, minor, patch = (int(part) for part in builder.groups())
 
 
 # unpinned and malformed digests
@@ -598,12 +617,14 @@ write('missing-arx', re.sub(r'^RUN chmod -R a\+rX.*$', '',
 write('chown-runtime-uid', source.replace(
     'COPY --chown=0:0 skills /usr/share/hermes/skills',
     'COPY --chown=65532:65532 skills /usr/share/hermes/skills'))
-# toolchain channel drifting away from the pinned builder image
-drift = work / 'toolchain-drift'
-drift.mkdir()
-(drift / 'Containerfile').write_text(source, encoding='utf-8')
-(drift / 'rust-toolchain.toml').write_text(
-    '[toolchain]\nchannel = "1.101.0"\n', encoding='utf-8')
+# toolchain channel drifting away from the pinned builder image, plus a
+# truncated two-part channel; the cases prove the full MAJOR.MINOR.PATCH
+# version is enforced.
+toolchain_fixture('toolchain-patch-drift',
+                  '%d.%d.%d' % (major, minor, patch + 1))
+toolchain_fixture('toolchain-minor-drift',
+                  '%d.%d.%d' % (major, minor + 1, patch))
+toolchain_fixture('toolchain-two-part', '%d.%d' % (major, minor))
 PY
 
     local total=0 failed=0
@@ -706,8 +727,14 @@ PY
     run_case fail 'missing file exits non-zero' '' \
         -- "$work/absent-Containerfile"
     run_case fail 'unknown flag exits non-zero' '' -- --bogus
-    run_case fail 'toolchain channel drift fails closed' 'channel' \
-        -- "$work/toolchain-drift/Containerfile"
+    run_case fail 'toolchain patch drift fails closed' \
+        'MAJOR.MINOR.PATCH' \
+        -- "$work/toolchain-patch-drift/Containerfile"
+    run_case fail 'toolchain minor drift fails closed' 'channel' \
+        -- "$work/toolchain-minor-drift/Containerfile"
+    run_case fail 'two-part toolchain channel fails closed' \
+        'channel must be MAJOR.MINOR.PATCH' \
+        -- "$work/toolchain-two-part/Containerfile"
 
     rm -rf "$work"
     trap - EXIT

@@ -50,6 +50,11 @@ enum MockBehavior {
     Reply(&'static str),
     /// Fail every request with HTTP 500.
     InternalServerError,
+    /// Request one long-running terminal command, then answer with a reply.
+    TerminalToolCall {
+        command: &'static str,
+        reply: &'static str,
+    },
 }
 
 /// Loopback OpenAI-compatible endpoint: `(address, requests, bearer, server)`.
@@ -96,7 +101,7 @@ async fn mock_chat_completions(
     State((requests, bearer, behavior)): State<MockState>,
     headers: HeaderMap,
 ) -> Response {
-    requests.fetch_add(1, Ordering::SeqCst);
+    let request_index = requests.fetch_add(1, Ordering::SeqCst);
     if let Some(value) = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -105,7 +110,27 @@ async fn mock_chat_completions(
         *guard = value.to_owned();
     }
     match behavior {
-        MockBehavior::Reply(reply) => Json(json!({
+        MockBehavior::TerminalToolCall { command, .. } if request_index == 0 => Json(json!({
+            "id": "chatcmpl-e2e-cli-tool",
+            "object": "chat.completion",
+            "model": "local-model",
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                "message": {"role": "assistant", "content": "",
+                    "tool_calls": [{
+                        "id": "call_e2e_terminal",
+                        "type": "function",
+                        "function": {
+                            "name": "terminal",
+                            "arguments": json!({
+                                "command": command,
+                                "timeout_secs": 60
+                            }).to_string()
+                        }
+                    }]}}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+        }))
+        .into_response(),
+        MockBehavior::Reply(reply) | MockBehavior::TerminalToolCall { reply, .. } => Json(json!({
             "id": "chatcmpl-e2e-cli",
             "object": "chat.completion",
             "model": "local-model",
@@ -186,6 +211,18 @@ fn write_config(home: &Path, llm_port: u16) -> TestResult<()> {
         "provider: local\nmodel: local-model\nbase_url: \"http://127.0.0.1:{llm_port}/v1\"\n\
          display:\n  streaming: false\nsecurity:\n  allow_private_urls: true\n\
          toolsets:\n  enabled:\n    - filesystem"
+    );
+    std::fs::write(home.join("config.yaml"), config)?;
+    Ok(())
+}
+
+/// Point the profile at a loopback endpoint with terminal execution enabled.
+fn write_terminal_config(home: &Path, llm_port: u16) -> TestResult<()> {
+    let config = format!(
+        "provider: local\nmodel: local-model\nbase_url: \"http://127.0.0.1:{llm_port}/v1\"\n\
+         display:\n  streaming: false\nsecurity:\n  allow_private_urls: true\n\
+         approval:\n  mode: yolo\n\
+         toolsets:\n  enabled:\n    - terminal"
     );
     std::fs::write(home.join("config.yaml"), config)?;
     Ok(())
@@ -656,6 +693,212 @@ async fn version_and_doctor_json_reports_are_secret_free() -> TestResult<()> {
     assert!(
         !doctor.stderr.contains(E2E_API_KEY),
         "credential leaked to stderr"
+    );
+    Ok(())
+}
+
+/// Return whether a Unix process group still has at least one member.
+#[cfg(unix)]
+fn process_group_exists(pgid: u32) -> TestResult<bool> {
+    let output = std::process::Command::new("kill")
+        .arg("-0")
+        .arg("--")
+        .arg(format!("-{pgid}"))
+        .env("LC_ALL", "C")
+        .output()?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("No such process") || stderr.contains("ESRCH") {
+        return Ok(false);
+    }
+    Err(format!("kill -0 for process group {pgid} failed unexpectedly: {stderr}").into())
+}
+
+/// RAII guard that tears down the tool's process group when the test exits
+/// early by panic or timeout, before Hermes can reap it.
+#[cfg(unix)]
+#[derive(Default)]
+struct ToolProcessGroupGuard {
+    pgid: Option<u32>,
+    disarmed: bool,
+}
+
+#[cfg(unix)]
+impl ToolProcessGroupGuard {
+    fn arm(&mut self, pgid: u32) {
+        self.pgid = Some(pgid);
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ToolProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let Some(pgid) = self.pgid else {
+            return;
+        };
+        let target = format!("-{pgid}");
+        let _ = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg("--")
+            .arg(&target)
+            .status();
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = std::process::Command::new("kill")
+            .arg("-KILL")
+            .arg("--")
+            .arg(&target)
+            .status();
+    }
+}
+
+/// SIGTERM during a running tool call cancels the turn, exits non-zero, and
+/// reaps the tool's dedicated process group with no orphaned child processes.
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_sigterm_cancels_turn_and_reaps_tool_process_group() -> TestResult<()> {
+    const PROMPT: &str = "cli-e2e sigterm cancellation prompt";
+    const TOOL_COMMAND: &str =
+        "printf '%s\\n' \"$$\" > tool.pid.tmp; mv tool.pid.tmp tool.pid; sleep 30";
+    const FINAL_REPLY: &str = "cli-e2e sigterm final reply";
+
+    let llm = MockLlm::spawn(MockBehavior::TerminalToolCall {
+        command: TOOL_COMMAND,
+        reply: FINAL_REPLY,
+    })
+    .await?;
+    let (_dir, home, workspace) = isolated_profile()?;
+    write_terminal_config(&home, llm.0.port())?;
+    // The execution backend starts each command as its own process-group
+    // leader, so the shell PID written here is also its PGID.
+    let pid_file = workspace.join("tool.pid");
+    let mut tool_guard = ToolProcessGroupGuard::default();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .args(["-p", PROMPT])
+        .current_dir(&workspace)
+        .env_clear()
+        .env("HOME", &workspace)
+        .env("HERMES_HOME", &home)
+        .env("NO_COLOR", "1")
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .spawn()?;
+    let hermes_pid = child.id().ok_or("missing hermes process id")?;
+
+    let start_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let tool_pgid = loop {
+        if let Some(raw) = std::fs::read_to_string(&pid_file).ok()
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("hermes exited before the tool process started ({status})").into());
+        }
+        if tokio::time::Instant::now() >= start_deadline {
+            return Err("tool process did not start within 15s".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    tool_guard.arm(tool_pgid);
+
+    let signalled = Command::new("kill")
+        .arg("-TERM")
+        .arg(hermes_pid.to_string())
+        .status()
+        .await?;
+    if !signalled.success() {
+        return Err(format!("failed to send SIGTERM to hermes pid {hermes_pid}").into());
+    }
+
+    let started = tokio::time::Instant::now();
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .map_err(|_| "hermes did not exit within 5s of SIGTERM")??;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "hermes took {elapsed:?} to exit after SIGTERM"
+    );
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "SIGTERM cancellation must exit non-zero"
+    );
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("operation cancelled"),
+        "expected a clean cancellation error\nstderr:\n{stderr}"
+    );
+
+    let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while process_group_exists(tool_pgid)? {
+        if tokio::time::Instant::now() >= reap_deadline {
+            return Err(format!("tool process group {tool_pgid} survived cancellation").into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tool_guard.disarm();
+    assert!(llm.request_count() >= 1, "endpoint saw no requests");
+    Ok(())
+}
+
+/// An unauthenticated non-loopback bind is refused before any profile layout
+/// creation, so an unwritable home still reports the bind policy failure.
+#[tokio::test]
+async fn gateway_non_loopback_bind_refused_before_profile_layout() -> TestResult<()> {
+    let (_dir, home, workspace) = isolated_profile()?;
+    // A regular file where `ensure_layout` must create a directory keeps the
+    // layout unwritable even for privileged test runners.
+    std::fs::write(home.join("skills"), b"layout sentinel")?;
+    let port = free_port()?.to_string();
+
+    let outcome = run_hermes(
+        &home,
+        &workspace,
+        &[
+            "gateway",
+            "serve",
+            "--bind",
+            "0.0.0.0",
+            "--port",
+            port.as_str(),
+        ],
+        StdinMode::Null,
+    )
+    .await?;
+    assert!(
+        !outcome.success,
+        "gateway must fail closed\nstdout:\n{}\nstderr:\n{}",
+        outcome.stdout, outcome.stderr
+    );
+    assert_ne!(outcome.code, Some(0));
+    assert_eq!(outcome.stdout.len(), 0, "refusal must not print to stdout");
+    assert!(
+        outcome
+            .stderr
+            .contains("refusing unauthenticated non-loopback gateway bind on 0.0.0.0"),
+        "missing bind refusal\nstderr:\n{}",
+        outcome.stderr
+    );
+    assert!(
+        !home.join("logs").exists(),
+        "profile layout was created before the bind policy check"
+    );
+    assert!(
+        !home.join("state.db").exists(),
+        "database was opened before the bind policy check"
     );
     Ok(())
 }

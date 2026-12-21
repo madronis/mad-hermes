@@ -1,5 +1,5 @@
-# Multi-stage hardened OCI build for Hermes Agent (Rust 1.100 + React 19 Web Dashboard, non-root runtime).
-FROM docker.io/library/rust:1.100.0-slim-trixie@sha256:e9d95b74296f7126a83ae3d041aeaba1ff4c478f13abc5cc034fcf7c131c3d4a AS builder
+# Multi-stage hardened OCI build for Hermes Agent (Rust 1.100.1 + React 19 Web Dashboard, non-root runtime).
+FROM docker.io/library/rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS builder
 
 WORKDIR /src
 RUN apt-get update \

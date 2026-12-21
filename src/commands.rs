@@ -206,11 +206,27 @@ async fn run_chat_loaded(
             &runtime.config,
             &workspace_root,
         )?;
-        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let outcome = runtime
-            .agent
-            .run_turn(&session.id, prompt, cancel_rx)
-            .await?;
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cancel_check = cancel_rx.clone();
+        let cancel_task = tokio::spawn(async move {
+            match shutdown_signal().await {
+                Ok(()) => {
+                    let _ = cancel_tx.send(true);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "failed to install cancellation signal handlers");
+                }
+            }
+        });
+        let outcome = runtime.agent.run_turn(&session.id, prompt, cancel_rx).await;
+        cancel_task.abort();
+        let _ = cancel_task.await;
+        if *cancel_check.borrow() {
+            return Err(HermesError::Cancelled(
+                "agent turn cancelled by user".to_owned(),
+            ));
+        }
+        let outcome = outcome?;
         if printer.json {
             let mut value = json!({
                 "session_id": outcome.session_id,
@@ -3471,6 +3487,34 @@ pub(crate) fn build_gateway_slack_socket(
     Ok(Some(Arc::new(runner)))
 }
 
+/// Validate the effective gateway bind and authentication policy.
+///
+/// This mirrors the runtime guard and runs before any profile directory is
+/// created or database is opened, so an unwritable home still fails closed on
+/// the bind policy first.
+fn validate_gateway_bind_auth(config: &GatewayConfig, secrets: &SecretScope) -> HermesResult<()> {
+    let address = config.bind.parse::<std::net::IpAddr>().map_err(|error| {
+        HermesError::Config(format!(
+            "invalid gateway bind address '{}': {error}",
+            config.bind
+        ))
+    })?;
+    if address.is_loopback() {
+        return Ok(());
+    }
+    let bearer_configured = secrets
+        .get("HERMES_GATEWAY_BEARER_TOKEN")
+        .is_some_and(|value| !value.trim().is_empty());
+    let explicitly_allowed =
+        std::env::var("HERMES_GATEWAY_ALLOW_UNAUTHENTICATED").is_ok_and(|value| value == "1");
+    if bearer_configured || explicitly_allowed {
+        return Ok(());
+    }
+    Err(HermesError::Security(format!(
+        "refusing unauthenticated non-loopback gateway bind on {address}; configure a bearer token or set HERMES_GATEWAY_ALLOW_UNAUTHENTICATED=1"
+    )))
+}
+
 /// Start the shared HTTP/WebSocket/Webhook gateway and cron scheduler until Ctrl+C.
 pub(crate) async fn serve_gateway(
     cli: &Cli,
@@ -3494,16 +3538,6 @@ async fn serve_gateway_loaded(
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
     let effective_config = environment.effective_config(cli)?;
-    let approval_broker = Arc::new(GatewayApprovalBroker::new());
-    let approval_handler: Arc<dyn ApprovalHandler> =
-        if effective_config.approval.mode == ApprovalMode::Yolo {
-            Arc::new(AllowAllApprovalHandler)
-        } else {
-            Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>
-        };
-    let (runtime, cron_agent) = environment
-        .build_agent_with_cron(cli, approval_handler)
-        .await?;
     let mut config = apply_gateway_env_settings(
         effective_config.gateway.clone(),
         environment.secrets.as_ref(),
@@ -3520,6 +3554,17 @@ async fn serve_gateway_loaded(
         config.port = port;
     }
     config_port_is_valid(config.port)?;
+    validate_gateway_bind_auth(&config, environment.secrets.as_ref())?;
+    let approval_broker = Arc::new(GatewayApprovalBroker::new());
+    let approval_handler: Arc<dyn ApprovalHandler> =
+        if effective_config.approval.mode == ApprovalMode::Yolo {
+            Arc::new(AllowAllApprovalHandler)
+        } else {
+            Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>
+        };
+    let (runtime, cron_agent) = environment
+        .build_agent_with_cron(cli, approval_handler)
+        .await?;
     let a2a = resolve_gateway_a2a(&config, environment.secrets.as_ref())?;
     let cron = Arc::new(
         CronScheduler::new(Arc::clone(&runtime.store), 4, MissedRunPolicy::RunOnce)?
@@ -3621,7 +3666,7 @@ async fn serve_gateway_loaded(
         telegram_task,
         slack_task,
         shutdown_tx,
-        gateway_shutdown_signal(),
+        shutdown_signal(),
         GATEWAY_SHUTDOWN_GRACE,
         environment.secrets.as_ref(),
     )
@@ -3654,12 +3699,12 @@ fn print_gateway_startup_banner(
 }
 
 /// Resolve the first shutdown signal: Ctrl+C, or `SIGTERM` where supported.
-async fn gateway_shutdown_signal() -> std::io::Result<()> {
-    gateway_platform_shutdown_signal().await
+async fn shutdown_signal() -> std::io::Result<()> {
+    platform_shutdown_signal().await
 }
 
 #[cfg(unix)]
-async fn gateway_platform_shutdown_signal() -> std::io::Result<()> {
+async fn platform_shutdown_signal() -> std::io::Result<()> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         result = tokio::signal::ctrl_c() => result,
@@ -3668,7 +3713,7 @@ async fn gateway_platform_shutdown_signal() -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-async fn gateway_platform_shutdown_signal() -> std::io::Result<()> {
+async fn platform_shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 

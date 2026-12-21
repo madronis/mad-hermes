@@ -209,7 +209,7 @@ workspace tests, provenance, `cargo audit`, `cargo deny check`, `cargo vet --loc
 
 ### Hardened container
 
-`Containerfile` runs a three-stage hardened build (`rust:1.100.0-slim-trixie` +
+`Containerfile` runs a three-stage hardened build (`rust:1.100.1-slim-trixie` +
 `node:26.13.1-trixie` -> `debian:trixie-20261104-slim`, each stage pinned by `sha256`
 digest) whose Debian slim runtime executes as non-root UID/GID `65532:65532`, with the
 compiled Web Dashboard pre-installed at `/usr/share/hermes/web`.
