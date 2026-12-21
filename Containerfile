@@ -53,6 +53,12 @@ COPY --chmod=0644 SOUL.md cli-config.yaml.example /etc/hermes/
 COPY --chown=0:0 skills /usr/share/hermes/skills
 COPY --chown=0:0 optional-skills /usr/share/hermes/optional-skills
 COPY --chown=0:0 locales /usr/share/hermes/locales
+# The non-root runtime UID 65532 must always be able to read the bundled
+# skills, optional-skills, locales, and web assets even when the build
+# context carries restrictive modes, while the trees stay root-owned
+# read-only: a+rX adds read and directory traversal without granting any
+# write bit or newly marking plain files executable.
+RUN chmod -R a+rX /usr/share/hermes/skills /usr/share/hermes/optional-skills /usr/share/hermes/locales /usr/share/hermes/web
 
 USER 65532:65532
 EXPOSE 8642

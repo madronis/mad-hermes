@@ -82,6 +82,41 @@ jobs:
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
           echo "Release tag ${tag} is bound to commit ${run_commit}."
 
+      - name: Release preflight (fail-closed)
+        # A tagged release must never publish with unresolved owner
+        # placeholders or a version/tag mismatch. Manual workflow_dispatch
+        # runs are dry-runs and skip this preflight; they also never publish
+        # a GitHub Release.
+        if: github.event_name != 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          failed=0
+          for doc in SECURITY.md CODE_OF_CONDUCT.md GOVERNANCE.md README.md; do
+              if [ ! -f "${doc}" ]; then
+                  echo "::error::required release document ${doc} is missing; it must exist and carry no unresolved TODO(owner): markers before a release is tagged"
+                  failed=1
+                  continue
+              fi
+              if grep -n 'TODO(owner):' "${doc}"; then
+                  echo "::error::${doc} still carries unresolved TODO(owner): markers; resolve them before tagging a release"
+                  failed=1
+              fi
+          done
+          version="$(awk '/^\[workspace\.package\]$/ { in_workspace_package = 1; next }
+                         /^\[/ { in_workspace_package = 0 }
+                         in_workspace_package && $1 == "version" { gsub(/"/, "", $3); print $3; exit }' Cargo.toml)"
+          if [ -z "${version}" ]; then
+              echo "::error::could not read the workspace version from Cargo.toml"
+              failed=1
+          elif [ "v${version}" != "${RELEASE_TAG}" ]; then
+              echo "::error::Cargo workspace version ${version} does not match release tag ${RELEASE_TAG}"
+              failed=1
+          fi
+          if [ "${failed}" -ne 0 ]; then
+              exit 1
+          fi
+          echo "Release preflight passed: no unresolved TODO(owner): markers and Cargo workspace version ${version} matches ${RELEASE_TAG}."
+
       - name: Install cross-compilation toolchain (aarch64-linux)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
@@ -362,6 +397,11 @@ jobs:
   publish:
     name: publish
     needs: [build, verify]
+    # workflow_dispatch runs are dry-runs: the build and verify jobs
+    # reconstruct and fully check every archive, SBOM, checksum, and
+    # signature, but no GitHub Release is created and no tag or repository
+    # state is mutated. Only a pushed v*.*.* tag publishes.
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

@@ -18,7 +18,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      # One actions/checkout pin for every workflow in this repository: the
+      # commit the v7.0.1 tag points at (the same SHA release.yml pins; this
+      # workflow previously pinned a different, post-v7.0.1 main-branch
+      # commit under the same v7.0.1 comment).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -54,12 +58,13 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      # Same single actions/checkout pin as the rust job (the v7.0.1 tag commit).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # 7.0.0
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 26
           cache: npm
@@ -80,19 +85,132 @@ jobs:
       - name: Build production bundle
         run: npx vite build
 
+  supply-chain:
+    name: Supply chain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Digest-pinned prebuilt tool archives (x86_64-linux). Every archive is
+      # verified against its SHA-256 on every run, whether it came from the
+      # actions cache or a fresh download; bumping a version here (and its
+      # digest) rotates the cache key automatically.
+      CARGO_AUDIT_VERSION: '0.23.0'
+      CARGO_AUDIT_URL: 'https://github.com/rustsec/cargo-audit/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz'
+      CARGO_AUDIT_SHA256: '4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811'
+      CARGO_DENY_VERSION: '0.22.3'
+      CARGO_DENY_URL: 'https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz'
+      CARGO_DENY_SHA256: 'f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c'
+      CARGO_VET_VERSION: '0.10.5'
+      CARGO_VET_URL: 'https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-x86_64-unknown-linux-gnu.tar.xz'
+      CARGO_VET_SHA256: 'b4f365ae6acf5f4600e3d4f39102e1ea01228e8b91690ca928324a0aadc267ae'
+    steps:
+      # Same single actions/checkout pin as the rust job (the v7.0.1 tag commit).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Restore pinned supply-chain tool archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo-supply-chain
+          key: supply-chain-tools-${{ runner.os }}-audit-${{ env.CARGO_AUDIT_VERSION }}-deny-${{ env.CARGO_DENY_VERSION }}-vet-${{ env.CARGO_VET_VERSION }}
+
+      - name: Install pinned cargo-audit, cargo-deny, and cargo-vet
+        run: |
+          set -euo pipefail
+          tools_home="${HOME}/.cargo-supply-chain"
+          tools_bin="${tools_home}/bin"
+          mkdir -p "${tools_home}/archives" "${tools_bin}"
+
+          fetch_pinned() {
+              # fetch_pinned <tool> <version> <expected-sha256> <url>
+              local tool="$1" version="$2" expected="$3" url="$4" archive
+              archive="${tools_home}/archives/$(basename "${url}")"
+              if [ -f "${archive}" ]; then
+                  echo "${tool} ${version}: archive restored from the actions cache."
+              else
+                  echo "${tool} ${version}: downloading ${url}"
+                  curl -fsSL --retry 3 --proto '=https' --tlsv1.2 -o "${archive}" "${url}"
+              fi
+              printf '%s  %s\n' "${expected}" "${archive}" | sha256sum -c -
+          }
+
+          extract_tool() {
+              # extract_tool <tool> <url>; each archive holds one top-level
+              # directory containing the <tool> binary.
+              local tool="$1" url="$2" archive extract_dir
+              archive="${tools_home}/archives/$(basename "${url}")"
+              extract_dir="$(mktemp -d)"
+              case "${archive}" in
+                  *.tar.gz|*.tgz) tar -xzf "${archive}" -C "${extract_dir}" ;;
+                  *.tar.xz) tar -xJf "${archive}" -C "${extract_dir}" ;;
+                  *) echo "::error::unsupported archive format for ${tool}: ${archive}"; return 1 ;;
+              esac
+              mv "${extract_dir}"/*/"${tool}" "${tools_bin}/${tool}"
+              rm -rf "${extract_dir}"
+              if [ ! -x "${tools_bin}/${tool}" ]; then
+                  echo "::error::${tool} binary missing after extracting ${archive}"
+                  return 1
+              fi
+          }
+
+          fetch_pinned cargo-audit "${CARGO_AUDIT_VERSION}" "${CARGO_AUDIT_SHA256}" "${CARGO_AUDIT_URL}"
+          fetch_pinned cargo-deny "${CARGO_DENY_VERSION}" "${CARGO_DENY_SHA256}" "${CARGO_DENY_URL}"
+          fetch_pinned cargo-vet "${CARGO_VET_VERSION}" "${CARGO_VET_SHA256}" "${CARGO_VET_URL}"
+
+          extract_tool cargo-audit "${CARGO_AUDIT_URL}"
+          extract_tool cargo-deny "${CARGO_DENY_URL}"
+          extract_tool cargo-vet "${CARGO_VET_URL}"
+
+          echo "${tools_bin}" >> "${GITHUB_PATH}"
+
+      - name: cargo audit
+        # RUSTSEC-2024-0449 (unmaintained unsafe-libyaml 0.2.11) is a known,
+        # reviewed advisory that the pinned cargo-audit reports as an allowed
+        # warning without failing; vulnerabilities and yanked crates still
+        # fail the gate.
+        run: cargo audit
+
+      - name: cargo deny check
+        run: cargo deny check
+
+      - name: cargo vet
+        run: cargo vet --locked
+
+      - name: Enforce local repository hygiene gates
+        # These mirror scripts/ci-local.sh so CI enforces the exact local
+        # gates; the two scripts land separately and run when present.
+        run: |
+          set -euo pipefail
+          git diff --check
+          if [ -x scripts/check-no-python.sh ]; then
+              scripts/check-no-python.sh
+          else
+              echo "scripts/check-no-python.sh is not executable; skipping (not yet present in this branch)."
+          fi
+          if [ -x scripts/gen-stats.sh ]; then
+              scripts/gen-stats.sh --check
+          else
+              echo "scripts/gen-stats.sh is not executable; skipping (not yet present in this branch)."
+          fi
+
   all-required-checks:
     name: All required checks pass (v2)
-    needs: [rust, web]
+    needs: [rust, web, supply-chain]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Verify Rust and Web jobs succeeded
+      - name: Verify Rust, Web, and supply-chain jobs succeeded
         env:
           RUST_RESULT: ${{ needs.rust.result }}
           WEB_RESULT: ${{ needs.web.result }}
+          SUPPLY_CHAIN_RESULT: ${{ needs.supply-chain.result }}
         run: |
-          if [ "$RUST_RESULT" != "success" ] || [ "$WEB_RESULT" != "success" ]; then
-            echo "Required checks did not all succeed (rust=$RUST_RESULT, web=$WEB_RESULT)" >&2
+          if [ "$RUST_RESULT" != "success" ] || [ "$WEB_RESULT" != "success" ] || [ "$SUPPLY_CHAIN_RESULT" != "success" ]; then
+            echo "Required checks did not all succeed (rust=$RUST_RESULT, web=$WEB_RESULT, supply-chain=$SUPPLY_CHAIN_RESULT)" >&2
             exit 1
           fi

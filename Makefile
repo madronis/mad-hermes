@@ -14,7 +14,7 @@ fmt-check:
 	CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) $(CARGO) fmt --all --check
 
 clippy:
-	CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) $(CARGO) clippy --workspace --all-targets -- -D warnings
+	CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) $(CARGO) clippy --workspace --all-targets --locked -- -D warnings
 
 test:
 	CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) $(CARGO) test --workspace --locked
