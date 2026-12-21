@@ -162,7 +162,8 @@ async fn run_chat(
 ) -> HermesResult<()> {
     // `clap` does not enforce `conflicts_with` on a subcommand argument when the
     // conflicting `global = true` option is parsed before the subcommand
-    // (`hermes -p a chat -q b`), so re-check the combination here.
+    // (`hermes -p a chat -q b`, including the `--oneshot` / `-z` aliases), so
+    // re-check the combination here.
     if cli.prompt.is_some() && arguments.is_some_and(|args| args.query.is_some()) {
         return Err(HermesError::Validation(
             "cannot combine --prompt with chat -q/--query".to_owned(),

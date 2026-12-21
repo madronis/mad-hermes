@@ -1475,7 +1475,7 @@ fn count_assets(assets_dir: &Path) -> usize {
     })
 }
 
-/// Dispatch `hermes gateway platforms` listing all 10 supported chat platforms,
+/// Dispatch `hermes gateway platforms` listing every mounted chat-platform route,
 /// pairing readiness, and `DeliveryLedger` state.
 pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
@@ -1496,6 +1496,7 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
             "platform": "telegram",
             "crate": "hermes-gateway",
             "webhook": "POST /webhooks/telegram",
+            "route": "POST /webhooks/telegram",
             "configured": environment.secrets.get("TELEGRAM_BOT_TOKEN").is_some(),
             "auth": "HMAC-SHA256 + PairingGate",
         }),
@@ -1503,6 +1504,7 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
             "platform": "discord",
             "crate": "hermes-gateway",
             "webhook": "POST /webhooks/discord",
+            "route": "POST /webhooks/discord",
             "configured": environment.secrets.get("DISCORD_BOT_TOKEN").is_some(),
             "auth": "HMAC-SHA256 + PairingGate",
         }),
@@ -1510,6 +1512,7 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
             "platform": "slack",
             "crate": "hermes-gateway",
             "webhook": "POST /webhooks/slack",
+            "route": "POST /webhooks/slack",
             "configured": environment.secrets.get("SLACK_BOT_TOKEN").is_some(),
             "auth": "HMAC-SHA256 + PairingGate",
         }),
@@ -1519,6 +1522,7 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
             "platform": "webhook",
             "crate": "hermes-gateway",
             "webhook": "POST /webhooks/webhook",
+            "route": "POST /webhooks/webhook",
             "configured": environment.secrets.get("HERMES_GATEWAY_WEBHOOK_SECRET").is_some(),
             "auth": "HMAC-SHA256 + PairingGate",
         }),
@@ -1526,6 +1530,19 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
         matrix_status,
         mattermost_status,
         signal_status,
+        inspect_line(&environment.secrets),
+        inspect_bluebubbles(&environment.secrets),
+        inspect_email(&environment.secrets),
+        inspect_home_assistant(&environment.secrets),
+        inspect_feishu(&environment.secrets),
+        inspect_wecom(&environment.secrets),
+        inspect_weixin(&environment.secrets),
+        inspect_qq(&environment.secrets),
+        inspect_sms(&environment.secrets),
+        inspect_google_chat(&environment.secrets),
+        inspect_dingtalk(&environment.secrets),
+        inspect_irc(&environment.secrets),
+        inspect_simplex(&environment.secrets),
     ];
 
     let value = json!({
@@ -1552,10 +1569,13 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
         printer.line("Supported gateway chat platforms:")?;
         for item in &platforms {
             printer.line(&format!(
-                "  {:<10} {:<18} {:<44} configured={}",
+                "  {:<14} {:<18} {:<44} configured={}",
                 item["platform"].as_str().unwrap_or(""),
                 item["crate"].as_str().unwrap_or(""),
-                item["webhook"].as_str().unwrap_or("outbound-only"),
+                item["webhook"]
+                    .as_str()
+                    .or_else(|| item["route"].as_str())
+                    .unwrap_or("outbound-only"),
                 item["configured"].as_bool().unwrap_or(false)
             ))?;
         }
@@ -1610,6 +1630,7 @@ fn inspect_whatsapp(secrets: &SecretScope) -> Value {
         "platform": "whatsapp",
         "crate": "hermes-platforms",
         "webhook": "GET/POST /webhooks/whatsapp",
+        "route": "GET/POST /webhooks/whatsapp",
         "configured": configured,
         "api_base": api_base,
         "validation_error": validation_error,
@@ -1652,6 +1673,7 @@ fn inspect_msgraph(secrets: &SecretScope) -> Value {
         "platform": "msgraph",
         "crate": "hermes-platforms",
         "webhook": "POST /webhooks/msgraph?validationToken=...",
+        "route": "POST /webhooks/msgraph",
         "configured": configured,
         "api_base": api_base,
         "validation_error": validation_error,
@@ -1689,6 +1711,7 @@ fn inspect_ntfy(secrets: &SecretScope) -> Value {
         "platform": "ntfy",
         "crate": "hermes-platforms",
         "webhook": Value::Null,
+        "route": "POST /webhooks/ntfy",
         "configured": configured,
         "has_server_url": server_url.is_some(),
         "has_auth_token": auth_token.is_some(),
@@ -1721,6 +1744,7 @@ fn inspect_matrix(secrets: &SecretScope) -> Value {
         "platform": "matrix",
         "crate": "hermes-platforms",
         "webhook": Value::Null,
+        "route": "POST /webhooks/matrix",
         "configured": configured,
         "has_homeserver_url": homeserver_url.is_some(),
         "has_access_token": access_token.is_some(),
@@ -1752,6 +1776,7 @@ fn inspect_mattermost(secrets: &SecretScope) -> Value {
         "platform": "mattermost",
         "crate": "hermes-platforms",
         "webhook": Value::Null,
+        "route": "POST /webhooks/mattermost",
         "configured": configured,
         "has_server_url": server_url.is_some(),
         "has_bot_token": bot_token.is_some(),
@@ -1788,12 +1813,159 @@ fn inspect_signal(secrets: &SecretScope) -> Value {
         "platform": "signal",
         "crate": "hermes-platforms",
         "webhook": Value::Null,
+        "route": "POST /webhooks/signal",
         "configured": configured,
         "has_bridge_url": bridge_url.is_some(),
         "has_account": account.is_some(),
         "validation_error": validation_error,
         "auth": "Optional Bearer token or basic auth (outbound-only)",
     })
+}
+
+/// Transport mode reported for platforms mounted as webhook ingress routes.
+const WEBHOOK_TRANSPORT_MODE: &str = "webhook";
+
+/// Report webhook-token presence for a mounted platform without reading the token.
+fn inspect_webhook_token(
+    secrets: &SecretScope,
+    platform: &str,
+    secret_name: &str,
+    route: &str,
+) -> Value {
+    let has_token = secrets.get(secret_name).is_some();
+    json!({
+        "platform": platform,
+        "crate": "hermes-platforms",
+        "route": route,
+        "transport_mode": WEBHOOK_TRANSPORT_MODE,
+        "configured": has_token,
+        "has_token": has_token,
+    })
+}
+
+/// Report webhook-secret presence for a mounted platform without reading the secret.
+fn inspect_webhook_secret(
+    secrets: &SecretScope,
+    platform: &str,
+    secret_name: &str,
+    route: &str,
+) -> Value {
+    let has_secret = secrets.get(secret_name).is_some();
+    json!({
+        "platform": platform,
+        "crate": "hermes-platforms",
+        "route": route,
+        "transport_mode": WEBHOOK_TRANSPORT_MODE,
+        "configured": has_secret,
+        "has_secret": has_secret,
+    })
+}
+
+fn inspect_line(secrets: &SecretScope) -> Value {
+    inspect_webhook_secret(
+        secrets,
+        "line",
+        "LINE_CHANNEL_SECRET",
+        "POST /webhooks/line",
+    )
+}
+
+fn inspect_bluebubbles(secrets: &SecretScope) -> Value {
+    inspect_webhook_token(
+        secrets,
+        "bluebubbles",
+        "BLUEBUBBLES_WEBHOOK_TOKEN",
+        "POST /webhooks/bluebubbles",
+    )
+}
+
+fn inspect_email(secrets: &SecretScope) -> Value {
+    let has_token = secrets.get("EMAIL_WEBHOOK_TOKEN").is_some();
+    let has_trust_from_header = secrets.get("EMAIL_TRUST_FROM_HEADER").is_some();
+    json!({
+        "platform": "email",
+        "crate": "hermes-platforms",
+        "route": "POST /webhooks/email",
+        "transport_mode": WEBHOOK_TRANSPORT_MODE,
+        "configured": has_token,
+        "has_token": has_token,
+        "has_trust_from_header": has_trust_from_header,
+    })
+}
+
+fn inspect_home_assistant(secrets: &SecretScope) -> Value {
+    inspect_webhook_token(
+        secrets,
+        "home_assistant",
+        "HOME_ASSISTANT_WEBHOOK_TOKEN",
+        "POST /webhooks/home_assistant",
+    )
+}
+
+fn inspect_feishu(secrets: &SecretScope) -> Value {
+    inspect_webhook_token(
+        secrets,
+        "feishu",
+        "FEISHU_WEBHOOK_TOKEN",
+        "POST /webhooks/feishu",
+    )
+}
+
+fn inspect_wecom(secrets: &SecretScope) -> Value {
+    inspect_webhook_token(
+        secrets,
+        "wecom",
+        "WECOM_WEBHOOK_TOKEN",
+        "POST /webhooks/wecom",
+    )
+}
+
+fn inspect_weixin(secrets: &SecretScope) -> Value {
+    inspect_webhook_token(
+        secrets,
+        "weixin",
+        "WEIXIN_WEBHOOK_TOKEN",
+        "POST /webhooks/weixin",
+    )
+}
+
+fn inspect_qq(secrets: &SecretScope) -> Value {
+    inspect_webhook_token(secrets, "qq", "QQ_WEBHOOK_TOKEN", "POST /webhooks/qq")
+}
+
+fn inspect_sms(secrets: &SecretScope) -> Value {
+    inspect_webhook_token(secrets, "sms", "SMS_WEBHOOK_TOKEN", "POST /webhooks/sms")
+}
+
+fn inspect_google_chat(secrets: &SecretScope) -> Value {
+    inspect_webhook_token(
+        secrets,
+        "google_chat",
+        "GOOGLE_CHAT_WEBHOOK_TOKEN",
+        "POST /webhooks/google_chat",
+    )
+}
+
+fn inspect_dingtalk(secrets: &SecretScope) -> Value {
+    inspect_webhook_token(
+        secrets,
+        "dingtalk",
+        "DINGTALK_WEBHOOK_TOKEN",
+        "POST /webhooks/dingtalk",
+    )
+}
+
+fn inspect_irc(secrets: &SecretScope) -> Value {
+    inspect_webhook_token(secrets, "irc", "IRC_WEBHOOK_TOKEN", "POST /webhooks/irc")
+}
+
+fn inspect_simplex(secrets: &SecretScope) -> Value {
+    inspect_webhook_token(
+        secrets,
+        "simplex",
+        "SIMPLEX_WEBHOOK_TOKEN",
+        "POST /webhooks/simplex",
+    )
 }
 
 /// Maximum permitted size for a persisted delivery ledger JSON file (16 MiB).
@@ -1819,12 +1991,13 @@ mod tests {
     use super::{
         Cli, EvalCommand, HermesError, Printer, SecretScope, SkillHubEntry, UpdateCommand,
         audit_one_line, count_assets, format_gateway_url, import_fragment, inspect_msgraph,
-        inspect_whatsapp, run_eval, run_update, skills_hub_client, skills_hub_entry_line,
-        skills_hub_search_value, update_signature_policy, validate_manifest_download_url,
-        validate_worktree_ref, web_bundle_available,
+        inspect_whatsapp, run_eval, run_gateway_platforms, run_update, skills_hub_client,
+        skills_hub_entry_line, skills_hub_search_value, update_signature_policy,
+        validate_manifest_download_url, validate_worktree_ref, web_bundle_available,
     };
     use crate::Command;
     use clap::Parser as _;
+    use serde_json::Value;
 
     #[test]
     fn audit_one_line_escapes_terminal_controls_and_backslashes() {
@@ -2083,6 +2256,196 @@ mod tests {
             .unwrap();
         let msgraph = inspect_msgraph(&scope);
         assert_eq!(msgraph["configured"], true);
+        assert_eq!(msgraph["api_base"], "https://[REDACTED]/v1.0");
+    }
+
+    fn gateway_platforms_json_output(home: &std::path::Path) -> String {
+        let cli = Cli::try_parse_from([
+            "hermes",
+            "--home",
+            home.to_str().unwrap(),
+            "gateway",
+            "platforms",
+            "--json",
+        ])
+        .unwrap();
+        let mut output = Vec::new();
+        let mut printer = Printer::new(&mut output, true);
+        run_gateway_platforms(&cli, &mut printer).unwrap();
+        String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn gateway_platforms_json_lists_every_mounted_route() {
+        let home = tempfile::tempdir().unwrap();
+        let raw = gateway_platforms_json_output(home.path());
+        let report: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(report["count"], 23);
+        let platforms = report["platforms"].as_array().unwrap();
+        assert_eq!(platforms.len(), 23);
+
+        let mounted_routes: &[(&str, &str)] = &[
+            ("telegram", "POST /webhooks/telegram"),
+            ("discord", "POST /webhooks/discord"),
+            ("slack", "POST /webhooks/slack"),
+            ("whatsapp", "GET/POST /webhooks/whatsapp"),
+            ("msgraph", "POST /webhooks/msgraph"),
+            ("webhook", "POST /webhooks/webhook"),
+            ("ntfy", "POST /webhooks/ntfy"),
+            ("matrix", "POST /webhooks/matrix"),
+            ("mattermost", "POST /webhooks/mattermost"),
+            ("signal", "POST /webhooks/signal"),
+            ("line", "POST /webhooks/line"),
+            ("bluebubbles", "POST /webhooks/bluebubbles"),
+            ("email", "POST /webhooks/email"),
+            ("home_assistant", "POST /webhooks/home_assistant"),
+            ("feishu", "POST /webhooks/feishu"),
+            ("wecom", "POST /webhooks/wecom"),
+            ("weixin", "POST /webhooks/weixin"),
+            ("qq", "POST /webhooks/qq"),
+            ("sms", "POST /webhooks/sms"),
+            ("google_chat", "POST /webhooks/google_chat"),
+            ("dingtalk", "POST /webhooks/dingtalk"),
+            ("irc", "POST /webhooks/irc"),
+            ("simplex", "POST /webhooks/simplex"),
+        ];
+        for &(name, route) in mounted_routes {
+            let Some(entry) = platforms.iter().find(|entry| entry["platform"] == name) else {
+                panic!("missing gateway platform route for {name}");
+            };
+            assert_eq!(entry["route"], route, "unexpected route for {name}");
+            assert!(
+                entry["configured"].is_boolean(),
+                "configured must be a boolean for {name}"
+            );
+        }
+
+        let mut names: Vec<&str> = platforms
+            .iter()
+            .map(|entry| entry["platform"].as_str().unwrap_or_default())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), platforms.len(), "duplicate platform entry");
+    }
+
+    #[test]
+    fn gateway_platforms_json_redacts_platform_secrets() {
+        let home = tempfile::tempdir().unwrap();
+        let mut scope = SecretScope::load(&home.path().join(".env"), false).unwrap();
+        let configured_secrets: &[(&str, &str)] = &[
+            ("TELEGRAM_BOT_TOKEN", "telegram-bot-token-sentinel"),
+            ("DISCORD_BOT_TOKEN", "discord-bot-token-sentinel"),
+            ("SLACK_BOT_TOKEN", "slack-bot-token-sentinel"),
+            (
+                "HERMES_GATEWAY_WEBHOOK_SECRET",
+                "gateway-webhook-secret-sentinel",
+            ),
+            ("WHATSAPP_PHONE_NUMBER_ID", "1234567890"),
+            ("WHATSAPP_ACCESS_TOKEN", "wa-access-token-sentinel"),
+            ("WHATSAPP_APP_SECRET", "graph.facebook.com"),
+            ("WHATSAPP_VERIFY_TOKEN", "wa-verify-token-sentinel"),
+            ("MSGRAPH_TENANT_ID", "graph.microsoft.com"),
+            ("MSGRAPH_ACCESS_TOKEN", "ms-access-token-sentinel"),
+            ("MSGRAPH_CLIENT_STATE", "ms-client-state-sentinel"),
+            (
+                "EMAIL_TRUST_FROM_HEADER",
+                "email-trust-from-header-sentinel",
+            ),
+            ("EMAIL_API_BASE", "https://email-api-base.example.invalid"),
+            (
+                "HOME_ASSISTANT_API_BASE",
+                "https://home-assistant-api-base.example.invalid",
+            ),
+            ("LINE_CHANNEL_SECRET", "line-channel-secret-sentinel"),
+            (
+                "BLUEBUBBLES_WEBHOOK_TOKEN",
+                "bluebubbles-webhook-token-sentinel",
+            ),
+            ("EMAIL_WEBHOOK_TOKEN", "email-webhook-token-sentinel"),
+            (
+                "HOME_ASSISTANT_WEBHOOK_TOKEN",
+                "home-assistant-webhook-token-sentinel",
+            ),
+            ("FEISHU_WEBHOOK_TOKEN", "feishu-webhook-token-sentinel"),
+            ("WECOM_WEBHOOK_TOKEN", "wecom-webhook-token-sentinel"),
+            ("WEIXIN_WEBHOOK_TOKEN", "weixin-webhook-token-sentinel"),
+            ("QQ_WEBHOOK_TOKEN", "qq-webhook-token-sentinel"),
+            ("SMS_WEBHOOK_TOKEN", "sms-webhook-token-sentinel"),
+            (
+                "GOOGLE_CHAT_WEBHOOK_TOKEN",
+                "google-chat-webhook-token-sentinel",
+            ),
+            ("DINGTALK_WEBHOOK_TOKEN", "dingtalk-webhook-token-sentinel"),
+            ("IRC_WEBHOOK_TOKEN", "irc-webhook-token-sentinel"),
+            ("SIMPLEX_WEBHOOK_TOKEN", "simplex-webhook-token-sentinel"),
+        ];
+        for &(name, value) in configured_secrets {
+            scope.set(name, value).unwrap();
+        }
+        scope.save_atomic().unwrap();
+
+        let raw = gateway_platforms_json_output(home.path());
+
+        for &(name, value) in configured_secrets {
+            assert!(
+                !raw.contains(value),
+                "gateway platform report leaked {name}"
+            );
+        }
+        assert!(!raw.contains("graph.facebook.com"), "{raw}");
+        assert!(!raw.contains("graph.microsoft.com"), "{raw}");
+
+        let report: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(report["count"], 23);
+        let platforms = report["platforms"].as_array().unwrap();
+        assert_eq!(platforms.len(), 23);
+
+        let webhook_presence_fields: &[(&str, &str)] = &[
+            ("line", "has_secret"),
+            ("bluebubbles", "has_token"),
+            ("email", "has_token"),
+            ("home_assistant", "has_token"),
+            ("feishu", "has_token"),
+            ("wecom", "has_token"),
+            ("weixin", "has_token"),
+            ("qq", "has_token"),
+            ("sms", "has_token"),
+            ("google_chat", "has_token"),
+            ("dingtalk", "has_token"),
+            ("irc", "has_token"),
+            ("simplex", "has_token"),
+        ];
+        for &(name, presence_field) in webhook_presence_fields {
+            let Some(entry) = platforms.iter().find(|entry| entry["platform"] == name) else {
+                panic!("missing gateway platform entry for {name}");
+            };
+            assert_eq!(entry["configured"], true, "{name} should be configured");
+            assert_eq!(
+                entry[presence_field], true,
+                "{name} should report {presence_field}"
+            );
+            assert_eq!(entry["transport_mode"], "webhook");
+        }
+
+        let Some(email) = platforms.iter().find(|entry| entry["platform"] == "email") else {
+            panic!("missing email platform entry");
+        };
+        assert_eq!(email["has_trust_from_header"], true);
+
+        let Some(whatsapp) = platforms
+            .iter()
+            .find(|entry| entry["platform"] == "whatsapp")
+        else {
+            panic!("missing whatsapp platform entry");
+        };
+        assert_eq!(whatsapp["api_base"], "https://[REDACTED]/v21.0");
+        let Some(msgraph) = platforms
+            .iter()
+            .find(|entry| entry["platform"] == "msgraph")
+        else {
+            panic!("missing msgraph platform entry");
+        };
         assert_eq!(msgraph["api_base"], "https://[REDACTED]/v1.0");
     }
 

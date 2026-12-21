@@ -68,7 +68,14 @@ pub(crate) struct Cli {
     pub(crate) json: bool,
 
     /// Run one headless prompt, or provide the prompt for `cron add`.
-    #[arg(short = 'p', long, global = true, value_name = "TEXT")]
+    #[arg(
+        short = 'p',
+        long,
+        visible_alias = "oneshot",
+        visible_short_alias = 'z',
+        global = true,
+        value_name = "TEXT"
+    )]
     pub(crate) prompt: Option<String>,
 
     /// Override the tool approval policy for this invocation.

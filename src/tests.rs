@@ -120,6 +120,82 @@ mod cli_tests {
         }
     }
 
+    #[test]
+    fn parses_oneshot_and_short_prompt_aliases_identically() {
+        let baseline = Cli::try_parse_from(["hermes", "-p", "hi"]).unwrap();
+        assert_eq!(baseline.prompt.as_deref(), Some("hi"));
+        assert!(baseline.command.is_none());
+
+        for args in [
+            vec!["hermes", "--prompt", "hi"],
+            vec!["hermes", "--oneshot", "hi"],
+            vec!["hermes", "-z", "hi"],
+        ] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap();
+            assert_eq!(
+                cli.prompt.as_deref(),
+                Some("hi"),
+                "prompt mismatch for {args:?}"
+            );
+            assert!(
+                cli.command.is_none(),
+                "unexpected command for {args:?}: {:?}",
+                cli.command
+            );
+        }
+
+        for args in [
+            vec!["hermes", "chat", "--prompt", "hi"],
+            vec!["hermes", "chat", "--oneshot", "hi"],
+            vec!["hermes", "chat", "-z", "hi"],
+        ] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap();
+            assert_eq!(
+                cli.prompt.as_deref(),
+                Some("hi"),
+                "prompt mismatch for {args:?}"
+            );
+            assert!(
+                matches!(
+                    cli.command,
+                    Some(Command::Chat(ref arguments)) if arguments.query.is_none()
+                ),
+                "unexpected command for {args:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_chat_query_conflicts_for_oneshot_aliases() {
+        for args in [
+            ["hermes", "chat", "--oneshot", "a", "-q", "b"],
+            ["hermes", "chat", "-z", "a", "--query", "b"],
+        ] {
+            let error = Cli::try_parse_from(args).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{error}"
+            );
+        }
+
+        let home = tempdir().unwrap();
+        for args in [
+            ["--oneshot", "a", "chat", "-q", "b"],
+            ["-z", "a", "chat", "--query", "b"],
+        ] {
+            let error = invoke_result(&home, &args).await.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    hermes_core::HermesError::Validation(message)
+                        if message.contains("cannot combine --prompt with chat -q/--query")
+                ),
+                "unexpected error for {args:?}: {error}"
+            );
+        }
+    }
+
     // `clap` 4.6 only rejects the conflict at parse time when both flags follow
     // the subcommand; a `global = true` `--prompt` parsed before `chat` slips
     // through, so `run_chat` re-validates that combination.
@@ -1118,7 +1194,7 @@ mod cli_tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn gateway_platforms_reports_all_ten_platforms_pairing_and_delivery_ledger() {
+    async fn gateway_platforms_reports_every_mounted_platform_pairing_and_delivery_ledger() {
         let home = tempdir().unwrap();
         let mut scope = SecretScope::load(&home.path().join(".env"), false).unwrap();
         scope.set("WHATSAPP_PHONE_NUMBER_ID", "1234567890").unwrap();
@@ -1158,7 +1234,7 @@ mod cli_tests {
         assert!(!raw.contains("https://signal.example.org"), "{raw}");
         assert!(!raw.contains("+15551234567"), "{raw}");
         let report = decoded(&raw);
-        assert_eq!(report["count"], 10);
+        assert_eq!(report["count"], 23);
         let platforms = report["platforms"].as_array().unwrap();
         for name in [
             "telegram",
@@ -1171,6 +1247,19 @@ mod cli_tests {
             "matrix",
             "mattermost",
             "signal",
+            "line",
+            "bluebubbles",
+            "email",
+            "home_assistant",
+            "feishu",
+            "wecom",
+            "weixin",
+            "qq",
+            "sms",
+            "google_chat",
+            "dingtalk",
+            "irc",
+            "simplex",
         ] {
             assert!(
                 platforms.iter().any(|entry| entry["platform"] == name),
@@ -1245,7 +1334,7 @@ mod cli_tests {
         assert!(!raw.contains("http://matrix.example.invalid"));
         assert!(!raw.contains("http://signal.example.invalid"));
         let report = decoded(&raw);
-        assert_eq!(report["count"], 10);
+        assert_eq!(report["count"], 23);
         let platforms = report["platforms"].as_array().unwrap();
         let ntfy = platforms
             .iter()
@@ -1295,7 +1384,7 @@ mod cli_tests {
     async fn gateway_platforms_reports_mattermost_configuration_states() {
         let unconfigured_home = tempdir().unwrap();
         let report = decoded(&invoke(&unconfigured_home, &["gateway", "platforms"]).await);
-        assert_eq!(report["count"], 10);
+        assert_eq!(report["count"], 23);
         let mattermost = mattermost_status(&report);
         assert_eq!(mattermost["configured"], false);
         assert_eq!(mattermost["has_server_url"], false);
