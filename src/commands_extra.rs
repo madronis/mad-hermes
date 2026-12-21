@@ -6,15 +6,14 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::commands::format_time;
 use hermes_core::{HermesError, HermesResult, SecretScope};
 use hermes_ecosystem::skills_hub::MAX_SKILL_SCAN_FILE_BYTES;
 use hermes_ecosystem::{
     BatchRunner, EvalRunner, HomeImporter, ImportApplyReport, ImportDisposition, ImportItem,
     ImportOptions, KanbanColumn, KanbanPriority, KanbanStore, OAuthClient, OAuthConfig,
     PluginGuard, PluginManager, ReleaseManifest, SemVer, SignatureStatus, SkillAuditVerdict,
-    SkillSecurityScanner, SkillsHubClient, UpdateChecker, UpdateDecision, WorktreeManager,
-    clear_tokens, load_tokens, parse_ed25519_public_key_hex,
+    SkillHubEntry, SkillSecurityScanner, SkillsHubClient, UpdateChecker, UpdateDecision,
+    WorktreeManager, clear_tokens, load_tokens, parse_ed25519_public_key_hex,
 };
 use hermes_gateway::PlatformAdapter;
 use hermes_media::{
@@ -30,7 +29,7 @@ use hermes_security::{PairingGate, SsrfPolicy};
 use serde_json::{Value, json};
 
 use crate::app::{Environment, canonical_workspace, resolve_home, resolve_web_dist_dir};
-use crate::commands::serve_gateway;
+use crate::commands::{format_time, serializable_redacted, serve_gateway};
 use crate::output::{Printer, redact_display_text, redact_value};
 use crate::{
     AuthCommand, Cli, EvalCommand, ImportArguments, KanbanCommand, PluginsCommand,
@@ -1005,7 +1004,10 @@ pub(crate) async fn run_update(
                         "Update available: {} -> {} ({}).",
                         current,
                         audit_one_line(&release.version.to_string()),
-                        audit_one_line(&release.download_url)
+                        audit_one_line(&redact_display_text(
+                            &release.download_url,
+                            &environment.secrets
+                        ))
                     )),
                     UpdateDecision::BlockedDowngrade { current, candidate } => {
                         printer.line(&format!(
@@ -1089,32 +1091,58 @@ fn skills_hub_client(
     }
 }
 
+/// Render the redacted JSON payload for `hermes skills hub search`.
+///
+/// Index entries are attacker-controlled (descriptions, versions, and download
+/// URLs come from the remote index), so every string is passed through secret
+/// redaction before serialization.
+fn skills_hub_search_value(
+    entries: &[SkillHubEntry],
+    secrets: &SecretScope,
+) -> HermesResult<Value> {
+    serializable_redacted(
+        &json!({
+            "count": entries.len(),
+            "entries": entries,
+        }),
+        secrets,
+    )
+}
+
+/// Render one human-readable `hermes skills hub search` result line.
+///
+/// Free-form, index-controlled fields (version, description) are redacted
+/// before printing so credential-bearing URLs or configured profile secrets
+/// cannot leak verbatim.
+fn skills_hub_entry_line(entry: &SkillHubEntry, secrets: &SecretScope) -> String {
+    format!(
+        "{:<24} {:<10} [{:<9}] {}",
+        audit_one_line(&entry.name),
+        audit_one_line(&redact_display_text(&entry.version, secrets)),
+        audit_one_line(&entry.source.to_string()),
+        audit_one_line(&redact_display_text(&entry.description, secrets))
+    )
+}
+
 /// Execute `hermes skills hub search`.
 async fn run_skills_hub_search(
     client: SkillsHubClient,
     query: &str,
     source: Option<SkillHubSourceArgument>,
+    secrets: &SecretScope,
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
     let entries = client
         .search(query, source.map(SkillHubSourceArgument::as_ecosystem))
         .await?;
     if printer.json {
-        printer.value(&json!({
-            "count": entries.len(),
-            "entries": entries,
-        }))
+        let value = skills_hub_search_value(&entries, secrets)?;
+        printer.value(&value)
     } else if entries.is_empty() {
         printer.line("No matching skills found in Skills Hub.")
     } else {
-        for entry in entries {
-            printer.line(&format!(
-                "{:<24} {:<10} [{:<9}] {}",
-                audit_one_line(&entry.name),
-                audit_one_line(&entry.version),
-                audit_one_line(&entry.source.to_string()),
-                audit_one_line(&entry.description)
-            ))?;
+        for entry in &entries {
+            printer.line(&skills_hub_entry_line(entry, secrets))?;
         }
         Ok(())
     }
@@ -1145,7 +1173,7 @@ pub(crate) async fn run_skills_hub(
                 false,
                 Some(&index_cache_dir),
             )?;
-            run_skills_hub_search(client, query, *source, printer).await
+            run_skills_hub_search(client, query, *source, &environment.secrets, printer).await
         }
         SkillsHubCommand::Audit { path } => {
             let scanner = SkillSecurityScanner::new();
@@ -1751,9 +1779,10 @@ pub(crate) fn load_delivery_ledger(path: &Path) -> HermesResult<(DeliveryLedger,
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        Cli, EvalCommand, HermesError, Printer, SecretScope, audit_one_line, count_assets,
-        format_gateway_url, import_fragment, inspect_msgraph, inspect_whatsapp, run_eval,
-        skills_hub_client, update_signature_policy, validate_manifest_download_url,
+        Cli, EvalCommand, HermesError, Printer, SecretScope, SkillHubEntry, UpdateCommand,
+        audit_one_line, count_assets, format_gateway_url, import_fragment, inspect_msgraph,
+        inspect_whatsapp, run_eval, run_update, skills_hub_client, skills_hub_entry_line,
+        skills_hub_search_value, update_signature_policy, validate_manifest_download_url,
         validate_worktree_ref, web_bundle_available,
     };
     use crate::Command;
@@ -2064,5 +2093,104 @@ mod tests {
         assert!(!human.contains("eval-sentinel-value"));
         assert!(human.contains("esc\\u{1b}[31m"));
         assert!(!human.contains('\u{1b}'));
+    }
+
+    #[tokio::test]
+    async fn update_check_redacts_credential_bearing_download_urls() {
+        let home = tempfile::tempdir().unwrap();
+        let mut scope = SecretScope::load(&home.path().join(".env"), false).unwrap();
+        scope
+            .set("TEST_UPDATE_SECRET", "um-update-sentinel-value-7731")
+            .unwrap();
+        scope.save_atomic().unwrap();
+
+        let manifest_path = home.path().join("manifest.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "version": "0.2.0",
+                "sha256": "a".repeat(64),
+                "download_url": "https://releases.example.invalid/um-update-sentinel-value-7731/hermes?api_key=um-query-token-9931",
+                "notes": "release notes",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from([
+            "hermes",
+            "--home",
+            home.path().to_str().unwrap(),
+            "update",
+            "check",
+            "--manifest-file",
+            manifest_path.to_str().unwrap(),
+            "--allow-unsigned",
+        ])
+        .unwrap();
+        let Some(Command::Update(command)) = &cli.command else {
+            panic!("expected update command");
+        };
+        assert!(matches!(command, UpdateCommand::Check { .. }));
+
+        let mut human_output = Vec::new();
+        let mut printer = Printer::new(&mut human_output, false);
+        run_update(&cli, command, &mut printer).await.unwrap();
+        let human = String::from_utf8(human_output).unwrap();
+        assert!(human.contains("Update available"), "{human}");
+        assert!(human.contains("releases.example.invalid"), "{human}");
+        assert!(!human.contains("um-update-sentinel-value-7731"), "{human}");
+        assert!(!human.contains("um-query-token-9931"), "{human}");
+        assert!(human.contains("[REDACTED]"), "{human}");
+
+        let mut json_output = Vec::new();
+        let mut printer = Printer::new(&mut json_output, true);
+        run_update(&cli, command, &mut printer).await.unwrap();
+        let json_text = String::from_utf8(json_output).unwrap();
+        assert!(
+            !json_text.contains("um-update-sentinel-value-7731"),
+            "{json_text}"
+        );
+        assert!(!json_text.contains("um-query-token-9931"), "{json_text}");
+        assert!(json_text.contains("[REDACTED]"), "{json_text}");
+    }
+
+    #[test]
+    fn skills_hub_search_redacts_credential_bearing_entries() {
+        let mut scope = SecretScope::in_memory();
+        scope
+            .set("TEST_HUB_SECRET", "sh-scope-sentinel-value-4417")
+            .unwrap();
+        let entry = SkillHubEntry {
+            name: "leaky-skill".to_owned(),
+            version: "1.2.3".to_owned(),
+            description: "Fetch docs from https://index.example.invalid/docs?api_key=sh-query-token-9931 (token sh-scope-sentinel-value-4417)".to_owned(),
+            source: hermes_ecosystem::SkillHubSource::Official,
+            download_url: "https://index.example.invalid/skills/leaky-skill/SKILL.md?api_key=sh-download-token-8842"
+                .to_owned(),
+            sha256: "c".repeat(64),
+            category: None,
+            tags: Vec::new(),
+            author: None,
+            extra_files: Vec::new(),
+        };
+
+        let value = skills_hub_search_value(std::slice::from_ref(&entry), &scope).unwrap();
+        let json_text = value.to_string();
+        assert!(json_text.contains("leaky-skill"), "{json_text}");
+        assert!(!json_text.contains("sh-query-token-9931"), "{json_text}");
+        assert!(!json_text.contains("sh-download-token-8842"), "{json_text}");
+        assert!(
+            !json_text.contains("sh-scope-sentinel-value-4417"),
+            "{json_text}"
+        );
+        assert!(json_text.contains("[REDACTED]"), "{json_text}");
+
+        let line = skills_hub_entry_line(&entry, &scope);
+        assert!(line.contains("leaky-skill"), "{line}");
+        assert!(line.contains("1.2.3"), "{line}");
+        assert!(!line.contains("sh-query-token-9931"), "{line}");
+        assert!(!line.contains("sh-scope-sentinel-value-4417"), "{line}");
+        assert!(line.contains("[REDACTED]"), "{line}");
     }
 }

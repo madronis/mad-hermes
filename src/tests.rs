@@ -2967,20 +2967,16 @@ mod driver_tests {
         }
 
         secrets.set("SLACK_ALLOWED_CHANNELS", "").unwrap();
+        assert!(matches!(
+            commands::build_slack_clicker_allowlist(&secrets),
+            Err(hermes_core::HermesError::Config(_))
+        ));
+        secrets.set("SLACK_ALLOWED_CHANNELS", "C_SECRET").unwrap();
         secrets.set("SLACK_ALLOWED_TEAMS", ", ,").unwrap();
-        let allowlist = commands::build_slack_clicker_allowlist(&secrets).unwrap();
-        assert!(
-            allowlist
-                .allowed_channels
-                .as_ref()
-                .is_some_and(std::collections::BTreeSet::is_empty)
-        );
-        assert!(
-            allowlist
-                .allowed_teams
-                .as_ref()
-                .is_some_and(std::collections::BTreeSet::is_empty)
-        );
+        assert!(matches!(
+            commands::build_slack_clicker_allowlist(&secrets),
+            Err(hermes_core::HermesError::Config(_))
+        ));
     }
 
     #[tokio::test]
