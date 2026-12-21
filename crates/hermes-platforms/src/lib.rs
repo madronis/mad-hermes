@@ -72,8 +72,13 @@
 //!   [`Redactor::constant_time_eq`] so they do not leak timing information;
 //! - inbound senders are admitted only through a per-platform
 //!   [`PairingGate`].
+//!
+//! [`registry`] is the canonical typed catalog of all twenty-three mounted
+//! gateway platforms: transport tiers, capability flags, default runtime and
+//! parity status, webhook paths, and required configuration keys.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 pub mod adapter;
 /// BlueBubbles Private/REST outbound adapter.
@@ -102,6 +107,8 @@ pub mod msgraph;
 pub mod ntfy;
 /// QQ Bot Open API v2 adapter.
 pub mod qq;
+/// Canonical typed registry of mounted gateway platforms.
+pub mod registry;
 /// signal-cli REST bridge adapter.
 pub mod signal;
 /// SimpleX Chat bridge adapter.
@@ -151,6 +158,10 @@ pub use mattermost::{MattermostAdapter, MattermostConfig};
 pub use msgraph::{MsGraphAdapter, MsGraphConfig};
 pub use ntfy::{NtfyAdapter, NtfyConfig};
 pub use qq::{QqAdapter, QqConfig};
+pub use registry::{
+    MAX_PLATFORM_LOOKUP_BYTES, ParityTier, PlatformCapabilities, PlatformDescriptor,
+    PlatformParityTier, PlatformRegistry, PlatformRuntimeStatus, PlatformTransportTier,
+};
 pub use signal::{SignalAdapter, SignalConfig};
 pub use simplex::{SimpleXAdapter, SimpleXConfig};
 pub use sms::{SmsAdapter, SmsConfig};
