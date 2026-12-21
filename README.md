@@ -27,7 +27,7 @@ Every claim below is backed by a file in this repository; the claim-by-claim aud
 | Regression anchors | 45 deterministic golden fixture families with 1,786 cases under `tests/parity/`, provenance-checked by the `parity_provenance` suite. See [`tests/parity/README.md`](tests/parity/README.md) and [`docs/parity/README.md`](docs/parity/README.md). |
 | Supply chain | `cargo audit` (one allowed unmaintained advisory: `RUSTSEC-2024-0449`), `cargo deny check`, and `cargo vet --locked` (350 locked exemptions) run in CI and in [`scripts/ci-local.sh`](scripts/ci-local.sh). |
 | Release | Signing is **configured** in [`.github/workflows/release.yml`](.github/workflows/release.yml) (`cosign` bundles verified with `cosign verify-blob`, SLSA provenance, per-target CycloneDX SBOM, `SHA256SUMS`). No `v0.1.0` release tag has been published yet, so **published artifacts are `UNVERIFIED` until tagged and measured**. |
-| Benchmarks | Methodology and recorded numbers live in [`BENCHMARKS.md`](BENCHMARKS.md); reproducible measurements are marked `UNVERIFIED` until taken at a tagged release. |
+| Benchmarks | Methodology and recorded numbers live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md); reproducible measurements are marked `UNVERIFIED` until taken at a tagged release. |
 
 ## Architecture
 
@@ -398,7 +398,7 @@ fail-closed tag/version binding preflight, and immutable GitHub Release creation
 Honest status: **no `v0.1.0` release tag has been pushed yet, so published artifacts and
 installers are `UNVERIFIED` until tagged and independently verified.** There is no
 crates.io, Homebrew, or GHCR distribution today (all packages set `publish = false`).
-[`BENCHMARKS.md`](BENCHMARKS.md) defines the measurement methodology and records results
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) defines the measurement methodology and records results
 taken at specific commits; reproducible `v0.1.0` benchmark measurements are `UNVERIFIED`
 until taken at a tagged release.
 
@@ -425,7 +425,7 @@ until taken at a tagged release.
 | [`UPSTREAM.md`](UPSTREAM.md) / [`UPSTREAM_CHANGELOG.md`](UPSTREAM_CHANGELOG.md) / [`SYNC_STATE`](SYNC_STATE) | Upstream relationship, disposition log, and the pinned merge-base. |
 | [`SECURITY.md`](SECURITY.md) | Rust workspace security policy, trust boundaries, artifact verification commands, and private vulnerability reporting. |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Build, verification, and pull request workflow. |
-| [`BENCHMARKS.md`](BENCHMARKS.md) | Benchmark methodology, reproduction commands, and recorded results. |
+| [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Benchmark methodology, reproduction commands, and recorded results. |
 | [`docs/AUDIT.md`](docs/AUDIT.md) | Claim-by-claim truth audit of this repository. |
 | [`docs/LAUNCH_PLAN.md`](docs/LAUNCH_PLAN.md) | Prioritized launch checklist. |
 | [`docs/OWNER_ACTIONS.md`](docs/OWNER_ACTIONS.md) | Owner-only approvals register for naming, contacts, and release batches. |

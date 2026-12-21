@@ -51,7 +51,7 @@
 - [scripts/ci-local.sh](../scripts/ci-local.sh): One-command local reproduction of the CI gate, including the supply-chain checks when installed.
 - [scripts/install.sh](../scripts/install.sh): Fail-closed release installer (Linux x86_64/aarch64, macOS aarch64): SHA-256 checksum plus archive/`SHA256SUMS` signature verification.
 - [scripts/install.ps1](../scripts/install.ps1): Fail-closed Windows installer: checksum plus `cosign verify-blob` pinned to the release workflow identity.
-- [BENCHMARKS.md](../BENCHMARKS.md): Benchmark metric definitions, reproduction commands, reporting rules, and recorded results.
+- [docs/BENCHMARKS.md](BENCHMARKS.md): Benchmark metric definitions, reproduction commands, reporting rules, and recorded results.
 - [benchmarks/bench_hermes.sh](../benchmarks/bench_hermes.sh): Measures binary size, cold startup, and peak RSS.
 
 ## Code layout (17 workspace crates)

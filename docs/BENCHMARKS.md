@@ -1,15 +1,26 @@
 # Benchmarks
 
-This document defines how local, hardware-matched measurements of the `hermes`
-release binary and optional comparison targets are taken, reproduced, and
-recorded. It documents `benchmarks/bench_hermes.sh`, the release binary SBOM
-guarantee check in `benchmarks/verify_sbom_guarantees.sh`, and the workspace
-test count workflow.
+This document is the single authoritative benchmark reference for this
+repository. It defines how local, hardware-matched measurements of the `hermes`
+release binary and comparison targets are taken, reproduced, and recorded, and
+provides the table template results are recorded in. The reference comparison
+is between the Rust workspace at a release tag and the upstream implementation
+at the merge-base pinned by `SYNC_STATE` (or `SYNC_STATE.toml` when present)
+for that release. It documents `benchmarks/bench_hermes.sh`, the release binary
+SBOM guarantee check in `benchmarks/verify_sbom_guarantees.sh`, and the
+workspace test count workflow.
 
 Only values captured on the host and commit being reported are valid
 measurements. Where a host capture has not yet been taken, the recorded value
 must remain `pending local measurement` — never an estimate, a value copied
 from another machine, or a number quoted from third-party documentation.
+
+The measured implementation is the shipped Rust release binary. Its resolved
+runtime dependency SBOM is additionally checked at release time for zero banned
+telemetry SDKs (against the policy denylist in
+`benchmarks/verify_sbom_guarantees.sh`) and zero Python or Node.js runtime
+dependencies; build- and skill-helper scripts that exist only in the source
+repository are outside those supply-chain claims.
 
 ## What is measured
 
@@ -48,9 +59,13 @@ from another machine, or a number quoted from third-party documentation.
   `pending local measurement`. Do not replace an unmeasured cell with `0`, a
   range, or a guess. Change a row's status to measured only after capturing
   every cell from actual command output.
-- **Raw values, no derived claims.** Report the measured values as captured.
-  Do not add speedup multiples, "faster than" claims, or superlatives that are
+- **Measured values only.** Report the measured values as captured — no derived
+  claims, no speedup multiples, "faster than" claims, or superlatives that are
   not direct outputs of the measurement commands.
+- **Commit and environment attribution.** Every published number names the
+  commit it was taken at and the environment it was taken on. Any number in a
+  results table must be reproducible by following the commands in this
+  document, in order, on a matching environment.
 - **Comparison command semantics.** `--compare LABEL=COMMAND` is split with
   Python `shlex.split` and executed with `shell=False`; no shell is invoked,
   so pipes, redirection, globbing, variable expansion, and command chaining
@@ -63,6 +78,23 @@ from another machine, or a number quoted from third-party documentation.
   `cpu_count`, and optional `git_sha` for the environment. It never stores
   hostnames, usernames, absolute filesystem paths, comparison command strings,
   or timestamps.
+
+## Environment recording
+
+Record the environment alongside every measurement:
+
+```bash
+uname -srm
+nproc
+rustup show active-toolchain
+rustc --version
+```
+
+For the upstream side, record the upstream project's own documented build
+prerequisites and versions in the same place. The `--output-json` artifact
+records the anonymized subset (`os`, `arch`, `cpu_count`, optional `git_sha`);
+the commands above capture the full host and toolchain context for the
+measurement notes.
 
 ## Prerequisites
 
@@ -107,6 +139,18 @@ section when `--compare` is supplied, `test pass rate:`, and
 `upstream pin age:`. With `--json` it also prints one single-line JSON summary
 of the primary target after the text report.
 
+For a direct binary-size check of the same build:
+
+```bash
+stat -c %s target/release/hermes        # Linux
+stat -f %z target/release/hermes        # macOS
+```
+
+The release archive and its byte size are produced by
+`cargo run --manifest-path xtask/Cargo.toml --locked -- package` during the release workflow. For the upstream
+row, apply the same binary-size measurement to the entry-point artifact
+upstream documents for distribution.
+
 ### Side-by-side comparison with another local binary
 
 Build or place the other binary on the same host and pass its full command
@@ -141,7 +185,9 @@ PYTHON_REFERENCE="python3 -m <upstream_module> --version"
 Both targets are measured with the same process-cold method on the same host.
 For the Python reference, interpreter startup is part of the measured process
 wall time; record the result as measured alongside the exact command used and
-do not transform it into a derived claim.
+do not transform it into a derived claim. For the upstream row of a results
+table, apply the same process-cold procedure to upstream's entry-point
+invocation of equivalent cost (a version or help flag), at the pinned commit.
 
 ### SBOM guarantee verification
 
@@ -152,7 +198,7 @@ TARGET="$(rustc -vV | awk '/^host:/ { print $2 }')"
 cargo metadata --format-version 1 --locked --filter-platform "$TARGET" \
   > "${TMPDIR:-/tmp}/hermes-metadata.json"
 
-./scripts/generate_cyclonedx_sbom.py \
+cargo run --manifest-path xtask/Cargo.toml --locked -- sbom \
   --target "$TARGET" \
   --metadata "${TMPDIR:-/tmp}/hermes-metadata.json" \
   --output "${TMPDIR:-/tmp}/hermes.cdx.json"
@@ -168,11 +214,32 @@ runtime components. It fails closed on missing files, invalid JSON, unsupported
 `specVersion`, missing metadata, empty components, purl-less or mismatched
 components, and malformed nested entries.
 
+### Upstream pin age
+
+Days between the upstream merge-base commit date recorded in `SYNC_STATE`
+(or `SYNC_STATE.toml` when present) and the commit being measured:
+
+```bash
+# for a release binary plus the repo it was built from:
+bash benchmarks/bench_hermes.sh --binary <path-to-hermes> --pin-age
+
+# git-only equivalent:
+base="$(awk '$1 == "hermes" { print $3; exit }' SYNC_STATE)"
+git show -s --format='%cI' "$base"   # pinned upstream commit date
+git show -s --format='%cI' HEAD      # measured commit date
+```
+
+For the upstream row of a results table, the value is `0` by construction
+(upstream is measured at its own tip).
+
 ### Workspace test count and pass rate
 
 ```bash
 # Tracked workspace test/suite counts (run from the repository root).
 ./scripts/gen-stats.sh
+
+# Direct workspace test run.
+cargo test --workspace --locked
 
 # Release-run pass rate from the full workspace test suite.
 ./benchmarks/bench_hermes.sh \
@@ -180,9 +247,13 @@ components, and malformed nested entries.
   --with-tests
 ```
 
-If a checkout does not yet contain `scripts/gen-stats.sh`, record the same
-suite/pass counts from `cargo test --workspace --locked` output and note the
-fallback in the measurement notes.
+Report the fraction of the workspace test suite that passes as
+`passed; failed; ignored` and the rate over `passed + failed`. If a checkout
+does not yet contain `scripts/gen-stats.sh`, record the same suite/pass counts
+from `cargo test --workspace --locked` output and note the fallback in the
+measurement notes. For the upstream row, run the upstream project's own test
+suite at the pinned commit, following its documentation, and report the same
+shape.
 
 ### Script self-test
 
@@ -372,14 +443,37 @@ of measured runs (warm-up excluded); `peak_rss_kib` is the maximum per-child
 }
 ```
 
-## Local Reference Measurement
+## Results table template
 
-The Rust release binary row below records a real local capture built with
+Copy this table for each measurement session; fill cells with measured values
+or leave `—` where a metric was not taken. Do not edit definitions to fit
+results. Record the measurement date and the environment from the
+`Environment recording` commands alongside the copied table. In the baseline
+table below, unmeasured cells are labeled `pending local measurement` instead
+of `—`.
+
+| Implementation | Commit / tag | Status | Environment (`os`, `arch`, `cpu_count`) | Binary size (bytes) | Cold startup median / min / max (ms) | Peak RSS (KiB) | Runs / warmup | Workspace test count / pass rate | Upstream pin age (days) |
+|---|---|---|---|---|---|---|---|---|---|
+| Rust port (`hermes`) | `<tag or commit>` | `unmeasured` | `—` | `—` | `—` | `—` | `—` | `—` | `—` |
+| Upstream at pin | `<merge-base>` | `unmeasured` | `—` | `—` | `—` | `—` | `—` | `—` | `0` |
+
+## Single-host Linux `x86_64` baseline
+
+The table below is a **single-host Linux `x86_64` baseline** captured on the
+host environment recorded in the row. It is not a cross-implementation
+comparison: cross-implementation rows against the upstream Python reference
+implementation or any other Rust port remain **unmeasured**
+(`pending local measurement`) until each is run on the same host, in the same
+session, at pinned SHAs (upstream at the merge-base recorded in `SYNC_STATE`,
+each Rust port at its reported commit), with the same `--runs`, `--warmup`, and
+`benchmarks/bench_hermes.sh --compare` invocation. Third-party figures are
+never copied or estimated.
+
+The Rust release binary row records a real local capture built with
 `cargo build --release --locked --bin hermes` and stripped with `strip`,
 measured on commit `3d19ced4139` using `benchmarks/bench_hermes.sh --runs 25 --warmup 3 --pin-age --output-json`.
 The Python reference row remains explicitly **unmeasured** (`pending local measurement`)
-until captured on the same host with `--compare`; third-party figures are never
-copied or estimated.
+until captured on the same host with `--compare`.
 
 | Implementation | Commit / tag | Status | Environment (`os`, `arch`, `cpu_count`) | Binary size (bytes) | Cold startup median / min / max (ms) | Peak RSS (KiB) | Runs / warmup | Workspace test count / pass rate | Upstream pin age (days) |
 |---|---|---|---|---|---|---|---|---|---|

@@ -81,7 +81,7 @@ against any SBOM.
 
 `benchmarks/bench_hermes.sh` measures binary size, cold startup, and
 peak RSS for a built binary. Methodology and reporting rules live in
-`BENCHMARKS.md`; include its output when a change is expected to affect
+`docs/BENCHMARKS.md`; include its output when a change is expected to affect
 them.
 
 ## Commit and pull request conventions
