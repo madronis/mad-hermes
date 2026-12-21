@@ -927,6 +927,77 @@ fn scrub_irc_error(raw: &str, config: &IrcConfig) -> String {
     redacted.chars().take(crate::MAX_ERROR_BODY_CHARS).collect()
 }
 
+/// Parse an authenticated IRC relay message or bounded `messages` batch.
+///
+/// Nicknames, channels, text, timestamps, and message IDs are required. The
+/// message ID is scoped by canonical conversation for replay protection.
+///
+/// # Errors
+/// Returns `TooManyItems` when a batch exceeds the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    let mut messages = Vec::new();
+    if let Some(items) = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .or_else(|| payload.as_array())
+    {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        for item in items {
+            if let Some(message) = parse_gateway_message(item) {
+                messages.push(message);
+                if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                    break;
+                }
+            }
+        }
+    } else {
+        messages.extend(parse_gateway_message(payload));
+    }
+    Ok(messages)
+}
+
+fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    let sender_id = payload
+        .get("nick")
+        .or_else(|| payload.get("sender"))
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_nick(raw).ok())?;
+    let target = payload
+        .get("channel")
+        .or_else(|| payload.get("target"))
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_irc_target(raw).ok())?;
+    let is_channel = target.starts_with('#') || target.starts_with('&');
+    let channel_id = if is_channel { target } else { sender_id };
+    let chat_type = if is_channel { "group" } else { "dm" };
+    let text = crate::webhook::bounded_text(payload.get("text"))?;
+    if text.chars().count() > MAX_WEBHOOK_TEXT_CHARS || text.chars().any(char::is_control) {
+        return None;
+    }
+    let timestamp = crate::webhook::strict_unix_seconds_or_rfc3339(
+        payload.get("timestamp").or_else(|| payload.get("time")),
+    )?;
+    let provider_id = payload
+        .get("msgid")
+        .or_else(|| payload.get("msg_id"))
+        .or_else(|| payload.get("message_id"))
+        .and_then(Value::as_str)?
+        .trim();
+    let provider_id = Value::String(provider_id.to_owned());
+    let event_id = crate::webhook::scoped_event_id(channel_id, Some(&provider_id))?;
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id.to_owned()),
+        channel_id: Some(channel_id.to_owned()),
+        chat_type: Some(chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {

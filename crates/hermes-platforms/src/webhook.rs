@@ -120,6 +120,23 @@ pub(crate) fn strict_unix_seconds(raw: Option<&Value>) -> Option<OffsetDateTime>
     strict_unix_timestamp(raw, 1)
 }
 
+/// Parse strict Unix seconds or RFC3339, canonicalized to whole seconds.
+pub(crate) fn strict_unix_seconds_or_rfc3339(raw: Option<&Value>) -> Option<OffsetDateTime> {
+    if let Some(timestamp) = strict_unix_seconds(raw) {
+        return Some(timestamp);
+    }
+    let parsed = OffsetDateTime::parse(
+        raw?.as_str()?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    let seconds = parsed.unix_timestamp();
+    if seconds < 0 {
+        return None;
+    }
+    OffsetDateTime::from_unix_timestamp(seconds).ok()
+}
+
 /// Reason a plain-text webhook echo value is unsafe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EchoTokenError {

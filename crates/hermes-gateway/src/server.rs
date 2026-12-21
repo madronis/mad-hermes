@@ -1451,6 +1451,16 @@ pub struct GatewayState {
     pub weixin_webhook_token: Option<Zeroizing<String>>,
     /// Optional QQ callback token for `/webhooks/qq`.
     pub qq_webhook_token: Option<Zeroizing<String>>,
+    /// Optional SMS callback token for `/webhooks/sms`.
+    pub sms_webhook_token: Option<Zeroizing<String>>,
+    /// Optional email callback token for `/webhooks/email`.
+    pub email_webhook_token: Option<Zeroizing<String>>,
+    /// Optional IRC callback token for `/webhooks/irc`.
+    pub irc_webhook_token: Option<Zeroizing<String>>,
+    /// Optional SimpleX callback token for `/webhooks/simplex`.
+    pub simplex_webhook_token: Option<Zeroizing<String>>,
+    /// Optional Home Assistant callback token for `/webhooks/home_assistant`.
+    pub home_assistant_webhook_token: Option<Zeroizing<String>>,
     /// Optional interactive approval broker shared with the gateway's [`AIAgent`].
     pub approval_broker: Option<Arc<GatewayApprovalBroker>>,
     /// Health of the outbound Telegram poller when that connector is enabled.
@@ -1491,6 +1501,11 @@ pub(crate) struct RuntimeState {
     wecom_webhook_token: Option<Zeroizing<String>>,
     weixin_webhook_token: Option<Zeroizing<String>>,
     qq_webhook_token: Option<Zeroizing<String>>,
+    sms_webhook_token: Option<Zeroizing<String>>,
+    email_webhook_token: Option<Zeroizing<String>>,
+    irc_webhook_token: Option<Zeroizing<String>>,
+    simplex_webhook_token: Option<Zeroizing<String>>,
+    home_assistant_webhook_token: Option<Zeroizing<String>>,
     pub(crate) redaction_secrets: Arc<SecretScope>,
     pub(crate) approval_broker: Option<Arc<GatewayApprovalBroker>>,
     pub(crate) telegram_health: Option<Arc<TelegramPollerHealth>>,
@@ -3202,6 +3217,11 @@ fn runtime_from_gateway(
     let wecom_webhook_token = normalize_secret(state.wecom_webhook_token.clone());
     let weixin_webhook_token = normalize_secret(state.weixin_webhook_token.clone());
     let qq_webhook_token = normalize_secret(state.qq_webhook_token.clone());
+    let sms_webhook_token = normalize_secret(state.sms_webhook_token.clone());
+    let email_webhook_token = normalize_secret(state.email_webhook_token.clone());
+    let irc_webhook_token = normalize_secret(state.irc_webhook_token.clone());
+    let simplex_webhook_token = normalize_secret(state.simplex_webhook_token.clone());
+    let home_assistant_webhook_token = normalize_secret(state.home_assistant_webhook_token.clone());
     let redaction_secrets = Arc::new(build_gateway_secret_scope(&[
         ("HERMES_GATEWAY_BEARER_TOKEN", bearer_token.as_ref()),
         ("HERMES_GATEWAY_WEBHOOK_SECRET", webhook_secret.as_ref()),
@@ -3232,6 +3252,14 @@ fn runtime_from_gateway(
         ("WECOM_WEBHOOK_TOKEN", wecom_webhook_token.as_ref()),
         ("WEIXIN_WEBHOOK_TOKEN", weixin_webhook_token.as_ref()),
         ("QQ_WEBHOOK_TOKEN", qq_webhook_token.as_ref()),
+        ("SMS_WEBHOOK_TOKEN", sms_webhook_token.as_ref()),
+        ("EMAIL_WEBHOOK_TOKEN", email_webhook_token.as_ref()),
+        ("IRC_WEBHOOK_TOKEN", irc_webhook_token.as_ref()),
+        ("SIMPLEX_WEBHOOK_TOKEN", simplex_webhook_token.as_ref()),
+        (
+            "HOME_ASSISTANT_WEBHOOK_TOKEN",
+            home_assistant_webhook_token.as_ref(),
+        ),
     ]));
     Arc::new(RuntimeState {
         agent: state.agent.clone(),
@@ -3256,6 +3284,11 @@ fn runtime_from_gateway(
         wecom_webhook_token,
         weixin_webhook_token,
         qq_webhook_token,
+        sms_webhook_token,
+        email_webhook_token,
+        irc_webhook_token,
+        simplex_webhook_token,
+        home_assistant_webhook_token,
         redaction_secrets,
         approval_broker: state.approval_broker.clone(),
         telegram_health: state.telegram_health.clone(),
@@ -3393,6 +3426,11 @@ fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
         .route("/webhooks/wecom", post(wecom_webhook))
         .route("/webhooks/weixin", post(weixin_webhook))
         .route("/webhooks/qq", post(qq_webhook))
+        .route("/webhooks/sms", post(sms_webhook))
+        .route("/webhooks/email", post(email_webhook))
+        .route("/webhooks/irc", post(irc_webhook))
+        .route("/webhooks/simplex", post(simplex_webhook))
+        .route("/webhooks/home_assistant", post(home_assistant_webhook))
         .route("/webhooks/{platform}", post(webhook))
         .with_state(state);
 
@@ -7484,6 +7522,41 @@ native_webhook_routes!(
         NativeWebhookAuth::Bearer,
         hermes_platforms::qq::parse_gateway_webhook
     ),
+    (
+        sms_webhook,
+        "sms",
+        sms_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::sms::parse_gateway_webhook
+    ),
+    (
+        email_webhook,
+        "email",
+        email_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::email::parse_gateway_webhook
+    ),
+    (
+        irc_webhook,
+        "irc",
+        irc_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::irc::parse_gateway_webhook
+    ),
+    (
+        simplex_webhook,
+        "simplex",
+        simplex_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::simplex::parse_gateway_webhook
+    ),
+    (
+        home_assistant_webhook,
+        "home_assistant",
+        home_assistant_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::home_assistant::parse_gateway_webhook
+    ),
 );
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -9356,6 +9429,11 @@ fn build_runtime_for_test_with_options(
         ("WECOM_WEBHOOK_TOKEN", None),
         ("WEIXIN_WEBHOOK_TOKEN", None),
         ("QQ_WEBHOOK_TOKEN", None),
+        ("SMS_WEBHOOK_TOKEN", None),
+        ("EMAIL_WEBHOOK_TOKEN", None),
+        ("IRC_WEBHOOK_TOKEN", None),
+        ("SIMPLEX_WEBHOOK_TOKEN", None),
+        ("HOME_ASSISTANT_WEBHOOK_TOKEN", None),
     ]));
     Ok(Arc::new(RuntimeState {
         agent,
@@ -9380,6 +9458,11 @@ fn build_runtime_for_test_with_options(
         wecom_webhook_token: None,
         weixin_webhook_token: None,
         qq_webhook_token: None,
+        sms_webhook_token: None,
+        email_webhook_token: None,
+        irc_webhook_token: None,
+        simplex_webhook_token: None,
+        home_assistant_webhook_token: None,
         redaction_secrets,
         approval_broker: options.approval_broker,
         telegram_health: options.telegram_health,
@@ -9457,6 +9540,11 @@ pub(crate) async fn serve_for_test(
         wecom_webhook_token: None,
         weixin_webhook_token: None,
         qq_webhook_token: None,
+        sms_webhook_token: None,
+        email_webhook_token: None,
+        irc_webhook_token: None,
+        simplex_webhook_token: None,
+        home_assistant_webhook_token: None,
         redaction_secrets: Arc::new(SecretScope::in_memory()),
         approval_broker: None,
         telegram_health: None,
@@ -10155,6 +10243,11 @@ mod security_hardening_tests {
             wecom_webhook_token: None,
             weixin_webhook_token: None,
             qq_webhook_token: None,
+            sms_webhook_token: None,
+            email_webhook_token: None,
+            irc_webhook_token: None,
+            simplex_webhook_token: None,
+            home_assistant_webhook_token: None,
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
@@ -13847,6 +13940,11 @@ mod tests {
             wecom_webhook_token: None,
             weixin_webhook_token: None,
             qq_webhook_token: None,
+            sms_webhook_token: None,
+            email_webhook_token: None,
+            irc_webhook_token: None,
+            simplex_webhook_token: None,
+            home_assistant_webhook_token: None,
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,

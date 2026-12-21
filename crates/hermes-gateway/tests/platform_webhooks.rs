@@ -35,6 +35,11 @@ const FEISHU_TOKEN: &str = "feishu-integration-webhook-token";
 const WECOM_TOKEN: &str = "wecom-integration-webhook-token";
 const WEIXIN_TOKEN: &str = "weixin-integration-webhook-token";
 const QQ_TOKEN: &str = "qq-integration-webhook-token";
+const SMS_TOKEN: &str = "sms-integration-webhook-token";
+const EMAIL_TOKEN: &str = "email-integration-webhook-token";
+const IRC_TOKEN: &str = "irc-integration-webhook-token";
+const SIMPLEX_TOKEN: &str = "simplex-integration-webhook-token";
+const HOME_ASSISTANT_TOKEN: &str = "home-assistant-integration-webhook-token";
 const AGENT_REPLY: &str = "shared-platform-response";
 
 struct RouterFixture {
@@ -126,6 +131,16 @@ impl RouterFixture {
                 .then(|| Zeroizing::new(WEIXIN_TOKEN.to_owned())),
             qq_webhook_token: (matrix && mattermost && signal)
                 .then(|| Zeroizing::new(QQ_TOKEN.to_owned())),
+            sms_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(SMS_TOKEN.to_owned())),
+            email_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(EMAIL_TOKEN.to_owned())),
+            irc_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(IRC_TOKEN.to_owned())),
+            simplex_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(SIMPLEX_TOKEN.to_owned())),
+            home_assistant_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(HOME_ASSISTANT_TOKEN.to_owned())),
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
@@ -145,6 +160,11 @@ impl RouterFixture {
                     "wecom:user_1".to_owned(),
                     "weixin:openid-1".to_owned(),
                     "qq:openid-1".to_owned(),
+                    "sms:+15550001".to_owned(),
+                    "email:sender@example.org".to_owned(),
+                    "irc:alice".to_owned(),
+                    "simplex:alice".to_owned(),
+                    "home_assistant:user_1".to_owned(),
                 ],
                 whatsapp_phone_number_id: Some("phone-integration".to_owned()),
                 msgraph_tenant_id: Some("tenant-integration".to_owned()),
@@ -310,6 +330,7 @@ struct NativeWebhookCase {
 fn native_webhook_cases() -> Vec<NativeWebhookCase> {
     let mut cases = base_native_webhook_cases();
     cases.extend(additional_native_webhook_cases());
+    cases.extend(relay_native_webhook_cases());
     cases
 }
 
@@ -492,6 +513,96 @@ fn additional_native_webhook_cases() -> Vec<NativeWebhookCase> {
                     "content": "hello from the shared QQ parser",
                     "timestamp": "1700000000"
                 }
+            })
+            .to_string(),
+        },
+    ]
+}
+
+fn relay_native_webhook_cases() -> Vec<NativeWebhookCase> {
+    vec![
+        NativeWebhookCase {
+            path: "/webhooks/sms",
+            platform: "sms",
+            secret: SMS_TOKEN,
+            native_header: "authorization",
+            event_id: "9:+15550001:SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            prompt: "hello from the shared SMS parser",
+            timestamp_pointer: "/DateCreated",
+            body: json!({
+                "From": "+15550001",
+                "To": "+15550002",
+                "Body": "hello from the shared SMS parser",
+                "MessageSid": "SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "DateCreated": 1_700_000_000_i64
+            })
+            .to_string(),
+        },
+        NativeWebhookCase {
+            path: "/webhooks/email",
+            platform: "email",
+            secret: EMAIL_TOKEN,
+            native_header: "authorization",
+            event_id: "18:sender@example.org:email-message-1",
+            prompt: "hello from the shared email parser",
+            timestamp_pointer: "/timestamp",
+            body: json!({
+                "from": "sender@example.org",
+                "to": "recipient@example.org",
+                "subject": "Integration message",
+                "text": "hello from the shared email parser",
+                "message_id": "email-message-1",
+                "timestamp": 1_700_000_000_i64
+            })
+            .to_string(),
+        },
+        NativeWebhookCase {
+            path: "/webhooks/irc",
+            platform: "irc",
+            secret: IRC_TOKEN,
+            native_header: "authorization",
+            event_id: "12:#integration:irc-message-1",
+            prompt: "hello from the shared IRC parser",
+            timestamp_pointer: "/timestamp",
+            body: json!({
+                "nick": "alice",
+                "channel": "#integration",
+                "text": "hello from the shared IRC parser",
+                "msgid": "irc-message-1",
+                "timestamp": 1_700_000_000_i64
+            })
+            .to_string(),
+        },
+        NativeWebhookCase {
+            path: "/webhooks/simplex",
+            platform: "simplex",
+            secret: SIMPLEX_TOKEN,
+            native_header: "authorization",
+            event_id: "6:@alice:simplex-message-1",
+            prompt: "hello from the shared SimpleX parser",
+            timestamp_pointer: "/timestamp",
+            body: json!({
+                "contact": "alice",
+                "text": "hello from the shared SimpleX parser",
+                "msg_id": "simplex-message-1",
+                "timestamp": 1_700_000_000_i64
+            })
+            .to_string(),
+        },
+        NativeWebhookCase {
+            path: "/webhooks/home_assistant",
+            platform: "home_assistant",
+            secret: HOME_ASSISTANT_TOKEN,
+            native_header: "authorization",
+            event_id: "18:notify.integration:home-assistant-event-1",
+            prompt: "hello from the shared Home Assistant parser",
+            timestamp_pointer: "/timestamp",
+            body: json!({
+                "entity_id": "notify.integration",
+                "user_id": "user_1",
+                "message": "hello from the shared Home Assistant parser",
+                "event_id": "home-assistant-event-1",
+                "timestamp": "2023-11-14T22:13:20Z"
             })
             .to_string(),
         },
@@ -1008,6 +1119,15 @@ async fn malformed_unauthenticated_json_fails_closed_with_401() {
         ("/webhooks/wecom", "wecom", "Invalid webhook signature"),
         ("/webhooks/weixin", "weixin", "Invalid webhook signature"),
         ("/webhooks/qq", "qq", "Invalid webhook signature"),
+        ("/webhooks/sms", "sms", "Invalid webhook signature"),
+        ("/webhooks/email", "email", "Invalid webhook signature"),
+        ("/webhooks/irc", "irc", "Invalid webhook signature"),
+        ("/webhooks/simplex", "simplex", "Invalid webhook signature"),
+        (
+            "/webhooks/home_assistant",
+            "home_assistant",
+            "Invalid webhook signature",
+        ),
     ] {
         let (status, response) = fixture.post(path, malformed, &[]).await;
         assert_eq!(status, 401, "{platform}: {response}");

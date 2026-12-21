@@ -3552,6 +3552,11 @@ async fn serve_gateway_loaded(
         wecom_webhook_token: environment.secrets.get("WECOM_WEBHOOK_TOKEN"),
         weixin_webhook_token: environment.secrets.get("WEIXIN_WEBHOOK_TOKEN"),
         qq_webhook_token: environment.secrets.get("QQ_WEBHOOK_TOKEN"),
+        sms_webhook_token: environment.secrets.get("SMS_WEBHOOK_TOKEN"),
+        email_webhook_token: environment.secrets.get("EMAIL_WEBHOOK_TOKEN"),
+        irc_webhook_token: environment.secrets.get("IRC_WEBHOOK_TOKEN"),
+        simplex_webhook_token: environment.secrets.get("SIMPLEX_WEBHOOK_TOKEN"),
+        home_assistant_webhook_token: environment.secrets.get("HOME_ASSISTANT_WEBHOOK_TOKEN"),
         approval_broker: Some(Arc::clone(&approval_broker)),
         telegram_health: telegram_poller.as_ref().map(|poller| poller.health()),
         web_dist_dir: web_dist_dir.clone(),
@@ -3576,22 +3581,12 @@ async fn serve_gateway_loaded(
         }
     });
 
-    if !printer.json {
-        let safe_bind = scrub_cli_text(&config.bind, &environment.secrets, true);
-        if let Some(dir) = &web_dist_dir {
-            printer.line(&format!(
-                "Starting Hermes gateway + Web Dashboard ({}) on {}:{}; press Ctrl+C to stop.",
-                scrub_cli_text(&dir.display().to_string(), &environment.secrets, true),
-                safe_bind,
-                config.port
-            ))?;
-        } else {
-            printer.line(&format!(
-                "Starting Hermes gateway on {}:{}; press Ctrl+C to stop.",
-                safe_bind, config.port
-            ))?;
-        }
-    }
+    print_gateway_startup_banner(
+        printer,
+        &config,
+        web_dist_dir.as_deref(),
+        &environment.secrets,
+    )?;
     let hermes_home = Some(environment.home.root().to_path_buf());
     let server_task = if let Some(a2a) = a2a {
         tokio::spawn(hermes_gateway::serve_with_home_and_a2a(
@@ -3618,6 +3613,31 @@ async fn serve_gateway_loaded(
         environment.secrets.as_ref(),
     )
     .await
+}
+
+fn print_gateway_startup_banner(
+    printer: &mut Printer<'_>,
+    config: &hermes_core::GatewayConfig,
+    web_dist_dir: Option<&std::path::Path>,
+    secrets: &SecretScope,
+) -> HermesResult<()> {
+    if printer.json {
+        return Ok(());
+    }
+    let safe_bind = scrub_cli_text(&config.bind, secrets, true);
+    if let Some(dir) = web_dist_dir {
+        printer.line(&format!(
+            "Starting Hermes gateway + Web Dashboard ({}) on {}:{}; press Ctrl+C to stop.",
+            scrub_cli_text(&dir.display().to_string(), secrets, true),
+            safe_bind,
+            config.port
+        ))
+    } else {
+        printer.line(&format!(
+            "Starting Hermes gateway on {}:{}; press Ctrl+C to stop.",
+            safe_bind, config.port
+        ))
+    }
 }
 
 /// Resolve the first shutdown signal: Ctrl+C, or `SIGTERM` where supported.

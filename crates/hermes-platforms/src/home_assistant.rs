@@ -908,6 +908,88 @@ fn home_assistant_timestamp(raw: Option<&Value>) -> OffsetDateTime {
     .unwrap_or_else(OffsetDateTime::now_utc)
 }
 
+/// Parse an authenticated Home Assistant relay event or bounded `events` batch.
+///
+/// Entity and user IDs, message text, event ID, and timestamp are required.
+/// The event ID is scoped by canonical entity for replay protection.
+///
+/// # Errors
+/// Returns `TooManyItems` when a batch exceeds the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    let mut messages = Vec::new();
+    if let Some(items) = payload
+        .get("events")
+        .or_else(|| payload.get("messages"))
+        .and_then(Value::as_array)
+        .or_else(|| payload.as_array())
+    {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        for item in items {
+            if let Some(message) = parse_gateway_message(item) {
+                messages.push(message);
+                if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                    break;
+                }
+            }
+        }
+    } else {
+        messages.extend(parse_gateway_message(payload));
+    }
+    Ok(messages)
+}
+
+fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    let event = payload.get("event").unwrap_or(payload);
+    let channel_id = if let Some(entity_id) = event.get("entity_id") {
+        validate_home_assistant_entity_id(entity_id.as_str()?).ok()?
+    } else {
+        event
+            .get("target")
+            .or_else(|| event.get("channel_id"))
+            .or_else(|| event.get("service"))
+            .and_then(Value::as_str)
+            .and_then(|raw| validate_home_assistant_notify_target(raw).ok())?
+    };
+    let sender_id = event
+        .get("user_id")
+        .or_else(|| event.get("sender_id"))
+        .or_else(|| event.get("sender"))
+        .or_else(|| event.pointer("/source/user_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= HOME_ASSISTANT_MAX_ID_SEGMENT_BYTES
+                && !value.chars().any(char::is_control)
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+                && !value.contains("..")
+                && !value.starts_with('.')
+                && !value.ends_with('.')
+        })?;
+    let text = crate::webhook::bounded_text(event.get("message").or_else(|| event.get("text")))?;
+    let timestamp = crate::webhook::strict_unix_seconds_or_rfc3339(event.get("timestamp"))?;
+    let provider_id = event
+        .get("event_id")
+        .or_else(|| event.get("id"))
+        .and_then(Value::as_str)?
+        .trim();
+    let provider_id = Value::String(provider_id.to_owned());
+    let event_id = crate::webhook::scoped_event_id(channel_id, Some(&provider_id))?;
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id.to_owned()),
+        channel_id: Some(channel_id.to_owned()),
+        chat_type: Some("dm".to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some("dm")),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {

@@ -986,6 +986,79 @@ fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
     sha1_digest(&outer)
 }
 
+/// Parse an authenticated SMS relay message or bounded `messages` batch.
+///
+/// Native sender, message ID, timestamp, and text fields are required;
+/// recipient values are validated when supplied. The message ID is scoped by
+/// sender for replay protection.
+///
+/// # Errors
+/// Returns `TooManyItems` when a batch exceeds the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    let mut messages = Vec::new();
+    if let Some(items) = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .or_else(|| payload.as_array())
+    {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        for item in items {
+            if let Some(message) = parse_gateway_message(item) {
+                messages.push(message);
+                if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                    break;
+                }
+            }
+        }
+    } else {
+        messages.extend(parse_gateway_message(payload));
+    }
+    Ok(messages)
+}
+
+fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    if json_has_media(payload) {
+        return None;
+    }
+    let sender_id = payload
+        .get("From")
+        .or_else(|| payload.get("from"))
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_e164(raw).ok())?;
+    if let Some(recipient) = payload.get("To").or_else(|| payload.get("to")) {
+        validate_e164(recipient.as_str()?).ok()?;
+    }
+    let text = crate::webhook::bounded_text(payload.get("Body").or_else(|| payload.get("body")))?;
+    let timestamp = crate::webhook::strict_unix_seconds_or_rfc3339(
+        payload
+            .get("DateCreated")
+            .or_else(|| payload.get("date_created"))
+            .or_else(|| payload.get("timestamp")),
+    )?;
+    let message_sid = payload
+        .get("MessageSid")
+        .or_else(|| payload.get("message_sid"))
+        .or_else(|| payload.get("sid"))
+        .and_then(Value::as_str)?
+        .trim();
+    if !validate_message_sid(message_sid) {
+        return None;
+    }
+    let provider_id = Value::String(message_sid.to_owned());
+    let event_id = crate::webhook::scoped_event_id(sender_id, Some(&provider_id))?;
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id.to_owned()),
+        channel_id: Some(sender_id.to_owned()),
+        chat_type: Some("dm".to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some("dm")),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {

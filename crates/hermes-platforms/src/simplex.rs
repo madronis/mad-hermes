@@ -725,6 +725,85 @@ fn scrub_simplex_error(raw: &str, config: &SimpleXConfig) -> String {
     redacted.chars().take(crate::MAX_ERROR_BODY_CHARS).collect()
 }
 
+/// Parse an authenticated SimpleX relay message or bounded `messages` batch.
+///
+/// Contacts and optional groups use the adapter's target validator. The
+/// message ID is scoped by canonical conversation for replay protection.
+///
+/// # Errors
+/// Returns `TooManyItems` when a batch exceeds the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    let mut messages = Vec::new();
+    if let Some(items) = payload
+        .get("messages")
+        .or_else(|| payload.get("chatItems"))
+        .and_then(Value::as_array)
+        .or_else(|| payload.as_array())
+    {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        for item in items {
+            if let Some(message) = parse_gateway_message(item) {
+                messages.push(message);
+                if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                    break;
+                }
+            }
+        }
+    } else {
+        messages.extend(parse_gateway_message(payload));
+    }
+    Ok(messages)
+}
+
+fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    if payload.get("file").is_some_and(|file| !file.is_null())
+        || payload
+            .get("attachment")
+            .is_some_and(|file| !file.is_null())
+    {
+        return None;
+    }
+    let contact = payload.get("contact")?.as_str()?.trim();
+    let contact = contact.strip_prefix('@').unwrap_or(contact);
+    let direct_target = format!("@{contact}");
+    validate_simplex_target(&direct_target).ok()?;
+    let (channel_id, chat_type) = if let Some(group) = payload.get("group") {
+        let group = group.as_str()?.trim();
+        let group = group.strip_prefix('#').unwrap_or(group);
+        let group_target = format!("#{group}");
+        validate_simplex_target(&group_target).ok()?;
+        (group_target, "group")
+    } else {
+        (direct_target, "dm")
+    };
+    let text = crate::webhook::bounded_text(payload.get("text"))?;
+    let timestamp = crate::webhook::strict_unix_seconds_or_rfc3339(
+        payload
+            .get("timestamp")
+            .or_else(|| payload.get("itemTs"))
+            .or_else(|| payload.get("created_at")),
+    )?;
+    let provider_id = payload
+        .get("msg_id")
+        .or_else(|| payload.get("msgid"))
+        .or_else(|| payload.get("message_id"))
+        .and_then(Value::as_str)?
+        .trim();
+    let provider_id = Value::String(provider_id.to_owned());
+    let event_id = crate::webhook::scoped_event_id(&channel_id, Some(&provider_id))?;
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(contact.to_owned()),
+        channel_id: Some(channel_id),
+        chat_type: Some(chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
