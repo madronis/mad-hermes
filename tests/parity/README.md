@@ -9,7 +9,7 @@ Each fixture is a UTF-8 JSON object under `tests/parity/` consumed directly by a
 
 `storage_wal_quarantine_contract.json` also carries an integer `version` field, currently `1`.
 
-The 43 checked-in fixture families contain 1673 cases; `gateway_prompt_submit_contract.json` and `gateway_ws_rpc_contract.json` use structured contract fields rather than a `cases` array:
+The 45 checked-in fixture families contain 1786 cases; `gateway_prompt_submit_contract.json` and `gateway_ws_rpc_contract.json` use structured contract fields rather than a `cases` array:
 
 | Fixture | Golden test | Covered contract |
 |---|---|---|
@@ -47,6 +47,7 @@ The 43 checked-in fixture families contain 1673 cases; `gateway_prompt_submit_co
 | `steer_ticket_contract.json` | `crates/hermes-agent/tests/parity_golden_steer_tickets.rs` | Ticketed steering queue IDs, origins, withdrawal, hold parking, FIFO draining, and limits |
 | `storage_wal_dedupe_contract.json` | `crates/hermes-storage/tests/parity_golden_wal_dedupe.rs` | Insert-once deduplication, presence lookup, timestamp pruning, key validation, and state-store quick-check contracts on an in-memory store. |
 | `storage_wal_quarantine_contract.json` | `crates/hermes-storage/tests/parity_golden_wal_quarantine.rs` | Closed-store WAL quarantine, recovery, and integrity behavior. |
+| `stream_callback_fencing_contract.json` | `crates/hermes-agent/tests/parity_golden_stream_fence.rs` | Monotonic writer-token supersession fencing for content, commentary, reasoning, and tool-gen callbacks with post-delivery commentary dedup across 32 deterministic cases. |
 | `systemd_env_decode_contract.json` | `crates/hermes-core/tests/parity_golden_systemd_env.rs` | Systemd show-environment $'...' POSIX quoting/octal decoding and UnsetEnvironment= POSIX tokenization across 51 deterministic cases. |
 | `telegram_media_contract.json` | `crates/hermes-gateway/tests/parity_golden_telegram_media.rs` | File-path validation and inbound media reference extraction contracts. |
 | `tool_registry_contract.json` | `crates/hermes-tools/tests/parity_golden_tool_registry.rs` | Canonical tool alias resolution, case-sensitive alias detection, and toolset name trim, lowercase, and legacy alias normalization. |
@@ -55,6 +56,7 @@ The 43 checked-in fixture families contain 1673 cases; `gateway_prompt_submit_co
 | `turn_policy_retry_guidance_contract.json` | `crates/hermes-agent/tests/parity_golden_turn_policy.rs` | Failed-turn suffix boundaries and exact retry or verify-effects guidance. |
 | `updater_semver_contract.json` | `crates/hermes-ecosystem/tests/parity_golden_updater_semver.rs` | Strict SemVer parsing, single lowercase `v` tag prefix stripping, and numeric component ordering. |
 | `video_and_gui_tools_contract.json` | `crates/hermes-tools/tests/parity_golden_video_tools.rs` | Video input validation, provider video support, `video_analyze` tool contract, `"video"` toolset membership, and explicit GUI/desktop tool classifications across 63 deterministic cases. |
+| `video_controls_contract.json` | `crates/hermes-media/tests/parity_golden_video_controls.rs` | Fail-closed FAL video creative controls, `resolve_visual_options` default resolution handling, Seedance edit/extension/draft rules, and FLUX keyframe timing across 81 deterministic cases. |
 | `voice_transcripts_contract.json` | `crates/hermes-core/tests/parity_golden_voice_transcripts.rs` | Bounded live-voice window overlap merging, display metadata stripping and batch folding, and budgeted user row transcript formatting across 36 deterministic cases. |
 
 Masking cases contain `input` and `expected` strings. Continuation cases contain `expected` wire strings in contract order.
