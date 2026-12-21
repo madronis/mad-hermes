@@ -436,6 +436,9 @@ impl BatchRunner {
 
     /// Execute `cases` with at most `max_concurrency` concurrent callbacks, preserving original
     /// input ordering in [`EvalReport::results`].
+    ///
+    /// Fails closed at entry when `cases` exceeds [`MAX_EVAL_CASES`], mirroring the JSONL
+    /// loader's bound for programmatically constructed suites.
     pub async fn run<F, Fut>(
         &self,
         cases: Vec<EvalCase>,
@@ -445,6 +448,11 @@ impl BatchRunner {
         F: Fn(EvalCase) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = HermesResult<String>> + Send + 'static,
     {
+        if cases.len() > MAX_EVAL_CASES {
+            return Err(HermesError::Security(format!(
+                "eval batch exceeds maximum case count ({MAX_EVAL_CASES})"
+            )));
+        }
         let mut regex_cache: HashMap<String, Arc<Regex>> = HashMap::new();
         for case in &cases {
             if case.id.trim().is_empty() {
@@ -577,6 +585,39 @@ mod tests {
             EvalRunner::parse_jsonl(&raw),
             Err(HermesError::Security(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn batch_runner_rejects_programmatic_suites_exceeding_max_eval_cases() {
+        let cases: Vec<EvalCase> = (0..=MAX_EVAL_CASES)
+            .map(|i| EvalCase {
+                id: format!("c{i}"),
+                prompt: format!("p{i}"),
+                expected_contains: Vec::new(),
+                expected_regex: None,
+                tags: Vec::new(),
+            })
+            .collect();
+        let executed = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&executed);
+        let callback = Arc::new(move |_case: EvalCase| {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok::<String, HermesError>("ok".to_owned())
+            }
+        });
+        let error = BatchRunner::new(2)
+            .unwrap()
+            .run(cases, callback)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message)
+                if message.contains("maximum case count")),
+            "{error:?}"
+        );
+        assert_eq!(executed.load(Ordering::SeqCst), 0);
     }
 
     #[test]

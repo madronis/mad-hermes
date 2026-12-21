@@ -445,7 +445,9 @@ impl UpdateChecker {
     /// Fetch and validate the remote release manifest, returning its signature status and the
     /// [`UpdateDecision`].
     ///
-    /// Signature verification is enforced before a manifest can be approved as an update.
+    /// Signature verification is enforced before any download URL or SSRF validation so an
+    /// unauthenticated manifest cannot trigger outbound URL or DNS activity, and before a
+    /// manifest can be approved as an update.
     pub async fn check_with_signature_status(
         &self,
     ) -> HermesResult<(SignatureStatus, UpdateDecision)> {
@@ -460,9 +462,11 @@ impl UpdateChecker {
         .await?;
         let mut manifest: ReleaseManifest = serde_json::from_slice(&bytes)?;
         manifest.sha256 = normalize_sha256_hex(&manifest.sha256)?;
+        // Verify the signature before any download URL or SSRF validation so an unauthenticated
+        // manifest cannot trigger URL policy checks or DNS resolution of attacker-chosen hosts.
+        let signature_status = self.verify_manifest(&manifest)?;
         enforce_https_download(&manifest.download_url, self.require_https_downloads)?;
         let _ = SsrfPolicy::validate_url(&manifest.download_url, self.allow_private)?;
-        let signature_status = self.verify_manifest(&manifest)?;
         Ok((signature_status, self.evaluate_manifest(&manifest)))
     }
 
@@ -824,6 +828,60 @@ mod tests {
             "{stage_error:?}"
         );
         assert!(!dir.path().join("stage").exists());
+    }
+
+    #[tokio::test]
+    async fn unsigned_or_forged_manifests_fail_signature_before_url_or_ssrf_validation() {
+        let keypair = test_keypair();
+        let public_key = public_key_bytes(&keypair);
+
+        // Both manifests advertise a non-HTTPS, non-loopback download URL that would fail
+        // URL validation; the signature error must surface before any URL or SSRF check.
+        let unsigned = sample_manifest("http://192.0.2.10/artifact.bin");
+        let mut badly_signed = unsigned.clone();
+        badly_signed.signature_ed25519 = Some("0".repeat(ED25519_SIGNATURE_BYTES * 2));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/unsigned.json",
+                get(move || {
+                    let manifest = unsigned.clone();
+                    async move { Json(manifest) }
+                }),
+            )
+            .route(
+                "/badly-signed.json",
+                get(move || {
+                    let manifest = badly_signed.clone();
+                    async move { Json(manifest) }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let checker = UpdateChecker::new(SemVer::new(1, 0, 0), format!("{base}/unsigned.json"))
+            .with_allow_private(true)
+            .with_trusted_public_key(public_key);
+        let unsigned_error = checker.check_with_signature_status().await.unwrap_err();
+        assert!(
+            matches!(&unsigned_error, HermesError::Security(message)
+                if message.contains("signature_ed25519") && !message.contains("non-https")),
+            "{unsigned_error:?}"
+        );
+
+        let forged_checker =
+            UpdateChecker::new(SemVer::new(1, 0, 0), format!("{base}/badly-signed.json"))
+                .with_allow_private(true)
+                .with_trusted_public_key(public_key);
+        let forged_error = forged_checker.check().await.unwrap_err();
+        assert!(
+            matches!(&forged_error, HermesError::Security(message)
+                if message.contains("signature") && !message.contains("non-https")),
+            "{forged_error:?}"
+        );
     }
 
     #[tokio::test]

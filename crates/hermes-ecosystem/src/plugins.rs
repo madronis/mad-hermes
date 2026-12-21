@@ -110,8 +110,8 @@ pub struct PluginManifest {
     /// Requested capability set enforced against [`PluginGuard`]'s allowlist.
     #[serde(default)]
     pub capabilities: Vec<PluginCapability>,
-    /// Optional SHA-256 digests for bundled files other than `plugin.json`, keyed by
-    /// slash-delimited relative path inside the plugin directory.
+    /// Optional SHA-256 digests for bundled files other than the active manifest file,
+    /// keyed by slash-delimited relative path inside the plugin directory.
     #[serde(default)]
     pub extra_files_sha256: BTreeMap<String, String>,
 }
@@ -130,9 +130,19 @@ pub struct PluginLockEntry {
     /// Granted capabilities.
     pub capabilities: Vec<PluginCapability>,
     /// Complete SHA-256 inventory of every regular file installed under the plugin directory
-    /// other than `plugin.json`, keyed by slash-delimited relative path.
+    /// other than the active manifest file, keyed by slash-delimited relative path.
     #[serde(default)]
     pub extra_files_sha256: BTreeMap<String, String>,
+    /// Filename of the active manifest (`plugin.json` or `plugin.yaml`) pinned at install
+    /// time. Optional so lockfiles without a pinned manifest remain readable; verification
+    /// enforces the pin only when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_file: Option<String>,
+    /// Lowercase hex SHA-256 digest of the pinned active manifest file. Optional so
+    /// lockfiles without a pinned manifest remain readable; verification enforces the pin
+    /// only when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
     /// Whether this plugin is currently enabled for loading.
     pub enabled: bool,
     /// UTC timestamp when the plugin was installed.
@@ -363,7 +373,10 @@ fn collect_plugin_bundle_inventory(
 ) -> HermesResult<BTreeMap<String, String>> {
     // Reject any symlink or special file hiding inside the plugin directory tree and enforce
     // entry-count, nesting-depth, file-count, cumulative-byte, and manifest size caps even when
-    // `verify_plugin_dir` is invoked directly.
+    // `verify_plugin_dir` is invoked directly. Only the single active manifest file is excluded
+    // from the bundle inventory; every other file, including an unexpected sibling manifest,
+    // must be pinned by an inventory digest.
+    let active_manifest = active_manifest_file(plugin_dir)?;
     let mut entry_count: usize = 0;
     let mut file_count: usize = 0;
     let mut total_bytes: u64 = 0;
@@ -464,7 +477,7 @@ fn collect_plugin_bundle_inventory(
                 manifest.name
             )));
         }
-        if relative_text != PLUGIN_MANIFEST_JSON {
+        if Some(relative_text.as_str()) != active_manifest {
             let digest = Redactor::sha256_hex(&bytes);
             if extra_files_sha256
                 .insert(relative_text.clone(), digest)
@@ -717,18 +730,11 @@ impl PluginManager {
         copy_directory_confined(source_dir, &staging_dir)?;
 
         // Re-load and re-verify the staged copy before touching any live plugin directory.
-        let mut staged_manifest = load_manifest_from_dir(&staging_dir)?;
-        staged_manifest.sha256 = normalize_sha256_hex(&staged_manifest.sha256)?;
-        if staged_manifest != manifest {
-            return Err(HermesError::Security(format!(
-                "plugin '{}' manifest changed during staged copy",
-                manifest.name
-            )));
-        }
+        let staged = reload_staged_manifest(&staging_dir, &manifest)?;
         let staged_inventory = verify_staged_plugin_bundle(
             &self.guard,
             &staging_dir,
-            &staged_manifest,
+            &staged.manifest,
             &source_verified.extra_files_sha256,
         )?;
 
@@ -789,6 +795,8 @@ impl PluginManager {
             sha256: manifest.sha256.clone(),
             capabilities: manifest.capabilities,
             extra_files_sha256: staged_inventory,
+            manifest_file: Some(staged.file_name),
+            manifest_sha256: Some(staged.sha256),
             enabled,
             installed_at,
         };
@@ -824,8 +832,9 @@ impl PluginManager {
 
     /// Verify an installed plugin against both its manifest and `plugins.lock.json`.
     ///
-    /// Detects post-install tampering of the manifest, entrypoint, or any auxiliary bundle file,
-    /// including file deletion or unexpected file injection.
+    /// Detects post-install tampering of the active manifest (including edits to manifest
+    /// metadata and switches between `plugin.json` and `plugin.yaml`), the entrypoint, or any
+    /// auxiliary bundle file, including file deletion or unexpected file injection.
     pub fn verify(&self, name: &str) -> HermesResult<PluginManifest> {
         validate_slug(name, "plugin")?;
         if !self.root_exists_checked()? {
@@ -846,14 +855,14 @@ impl PluginManager {
 
         let policy = PathPolicy::new(&self.plugins_root)?;
         let plugin_dir = policy.check_read(Path::new(name))?;
-        let manifest = load_manifest_from_dir(&plugin_dir)?;
-        verify_manifest_against_lock(&manifest, locked)?;
+        let loaded = load_manifest_with_source(&plugin_dir)?;
+        verify_manifest_against_lock(&loaded, locked)?;
 
         let verified = self
             .guard
-            .verify_plugin_dir_inventory(&plugin_dir, &manifest)?;
+            .verify_plugin_dir_inventory(&plugin_dir, &loaded.manifest)?;
         verify_locked_bundle_inventory(name, &verified.extra_files_sha256, locked)?;
-        Ok(manifest)
+        Ok(loaded.manifest)
     }
 
     /// Discover all valid installed plugins inside `<plugins_root>`.
@@ -920,28 +929,32 @@ impl PluginManager {
         if !has_manifest {
             return Ok(None);
         }
-        let manifest = load_manifest_from_dir(&canonical_dir)?;
-        if manifest.name != folder_name {
+        let loaded = load_manifest_with_source(&canonical_dir)?;
+        if loaded.manifest.name != folder_name {
             return Err(HermesError::Security(format!(
                 "plugin folder '{folder_name}' does not match manifest name '{}'",
-                manifest.name
+                loaded.manifest.name
             )));
         }
-        let locked = lock.plugins.get(&manifest.name);
+        let locked = lock.plugins.get(&loaded.manifest.name);
         if let Some(locked) = locked {
-            verify_manifest_against_lock(&manifest, locked)?;
+            verify_manifest_against_lock(&loaded, locked)?;
         }
         let verified = self
             .guard
-            .verify_plugin_dir_inventory(&canonical_dir, &manifest)?;
+            .verify_plugin_dir_inventory(&canonical_dir, &loaded.manifest)?;
         let enabled = if let Some(locked) = locked {
-            verify_locked_bundle_inventory(&manifest.name, &verified.extra_files_sha256, locked)?;
+            verify_locked_bundle_inventory(
+                &loaded.manifest.name,
+                &verified.extra_files_sha256,
+                locked,
+            )?;
             locked.enabled
         } else {
             false
         };
         Ok(Some(DiscoveredPlugin {
-            manifest,
+            manifest: loaded.manifest,
             dir: canonical_dir,
             entry_path: verified.entry_path,
             enabled,
@@ -1076,6 +1089,25 @@ impl Drop for PluginStagingGuard {
     }
 }
 
+/// Re-load the staged copy's manifest and confirm it still matches the source manifest.
+///
+/// The staged entrypoint digest is normalized before comparison because the source manifest
+/// was normalized the same way when first loaded.
+fn reload_staged_manifest(
+    staging_dir: &Path,
+    manifest: &PluginManifest,
+) -> HermesResult<LoadedManifest> {
+    let mut staged = load_manifest_with_source(staging_dir)?;
+    staged.manifest.sha256 = normalize_sha256_hex(&staged.manifest.sha256)?;
+    if staged.manifest != *manifest {
+        return Err(HermesError::Security(format!(
+            "plugin '{}' manifest changed during staged copy",
+            manifest.name
+        )));
+    }
+    Ok(staged)
+}
+
 fn verify_staged_plugin_bundle(
     guard: &PluginGuard,
     staging_dir: &Path,
@@ -1120,14 +1152,32 @@ fn replacement_state(
 }
 
 fn verify_manifest_against_lock(
-    manifest: &PluginManifest,
+    loaded: &LoadedManifest,
     locked: &PluginLockEntry,
 ) -> HermesResult<()> {
+    let manifest = &loaded.manifest;
     if manifest.name != locked.name {
         return Err(HermesError::Security(format!(
             "plugin manifest name '{}' diverges from lockfile entry '{}'",
             manifest.name, locked.name
         )));
+    }
+    if let Some(locked_file) = locked.manifest_file.as_deref()
+        && locked_file != loaded.file_name
+    {
+        return Err(HermesError::Security(format!(
+            "plugin '{}' active manifest file '{}' diverges from lockfile '{}'",
+            manifest.name, loaded.file_name, locked_file
+        )));
+    }
+    if let Some(locked_manifest_sha) = locked.manifest_sha256.as_deref() {
+        let locked_sha = normalize_sha256_hex(locked_manifest_sha)?;
+        if !Redactor::constant_time_eq(loaded.sha256.as_bytes(), locked_sha.as_bytes()) {
+            return Err(HermesError::Security(format!(
+                "plugin '{}' active manifest file '{}' SHA-256 diverges from lockfile",
+                manifest.name, loaded.file_name
+            )));
+        }
     }
     let manifest_sha = normalize_sha256_hex(&manifest.sha256)?;
     let locked_sha = normalize_sha256_hex(&locked.sha256)?;
@@ -1197,48 +1247,81 @@ fn verify_locked_bundle_inventory(
     Ok(())
 }
 
-fn load_manifest_from_dir(dir: &Path) -> HermesResult<PluginManifest> {
+/// A plugin manifest loaded from disk together with its active file identity.
+struct LoadedManifest {
+    /// Parsed manifest contents.
+    manifest: PluginManifest,
+    /// Active manifest filename (`plugin.json` or `plugin.yaml`).
+    file_name: String,
+    /// Lowercase hex SHA-256 digest of the raw active manifest file bytes.
+    sha256: String,
+}
+
+/// Check whether a manifest file exists in `dir`, refusing symlinks.
+fn probe_manifest_file(dir: &Path, file_name: &str) -> HermesResult<bool> {
+    let path = dir.join(file_name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(HermesError::Security(format!(
+                    "refusing symlink plugin manifest '{}'",
+                    path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(HermesError::Io(err)),
+    }
+}
+
+/// Identify the single active manifest file inside `dir`.
+///
+/// Fails closed with a validation error when both `plugin.json` and `plugin.yaml` exist: an
+/// ambiguous manifest directory must never silently prefer one file over the other. Returns
+/// `Ok(None)` when the directory holds no manifest file at all.
+fn active_manifest_file(dir: &Path) -> HermesResult<Option<&'static str>> {
+    let has_json = probe_manifest_file(dir, PLUGIN_MANIFEST_JSON)?;
+    let has_yaml = probe_manifest_file(dir, PLUGIN_MANIFEST_YAML)?;
+    match (has_json, has_yaml) {
+        (true, true) => Err(HermesError::Validation(format!(
+            "plugin directory '{}' contains both {PLUGIN_MANIFEST_JSON} and {PLUGIN_MANIFEST_YAML}; refusing ambiguous manifest",
+            dir.display()
+        ))),
+        (true, false) => Ok(Some(PLUGIN_MANIFEST_JSON)),
+        (false, true) => Ok(Some(PLUGIN_MANIFEST_YAML)),
+        (false, false) => Ok(None),
+    }
+}
+
+/// Load the active plugin manifest from `dir` together with its filename and raw-file
+/// SHA-256 digest so installs and verification pin the exact manifest bytes in force.
+fn load_manifest_with_source(dir: &Path) -> HermesResult<LoadedManifest> {
     reject_symlink(dir)?;
     let policy = PathPolicy::new(dir)?;
-    let json_path = dir.join(PLUGIN_MANIFEST_JSON);
-    match std::fs::symlink_metadata(&json_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(HermesError::Security(format!(
-                    "refusing symlink plugin manifest '{}'",
-                    json_path.display()
-                )));
-            }
-            let confined = policy.check_read(Path::new(PLUGIN_MANIFEST_JSON))?;
-            let raw =
-                read_to_string_bounded(&confined, MAX_PLUGIN_MANIFEST_BYTES, "plugin manifest")?;
-            return Ok(serde_json::from_str(&raw)?);
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(HermesError::Io(err)),
-    }
-    let yaml_path = dir.join(PLUGIN_MANIFEST_YAML);
-    match std::fs::symlink_metadata(&yaml_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(HermesError::Security(format!(
-                    "refusing symlink plugin manifest '{}'",
-                    yaml_path.display()
-                )));
-            }
-            let confined = policy.check_read(Path::new(PLUGIN_MANIFEST_YAML))?;
-            let raw =
-                read_to_string_bounded(&confined, MAX_PLUGIN_MANIFEST_BYTES, "plugin manifest")?;
-            reject_yaml_aliases(&raw)?;
-            return Ok(serde_yaml_ng::from_str(&raw)?);
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(HermesError::Io(err)),
-    }
-    Err(HermesError::NotFound(format!(
-        "no {PLUGIN_MANIFEST_JSON} or {PLUGIN_MANIFEST_YAML} found in '{}'",
-        dir.display()
-    )))
+    let active = active_manifest_file(dir)?.ok_or_else(|| {
+        HermesError::NotFound(format!(
+            "no {PLUGIN_MANIFEST_JSON} or {PLUGIN_MANIFEST_YAML} found in '{}'",
+            dir.display()
+        ))
+    })?;
+    let confined = policy.check_read(Path::new(active))?;
+    let raw = read_to_string_bounded(&confined, MAX_PLUGIN_MANIFEST_BYTES, "plugin manifest")?;
+    let manifest = if active == PLUGIN_MANIFEST_JSON {
+        serde_json::from_str(&raw)?
+    } else {
+        reject_yaml_aliases(&raw)?;
+        serde_yaml_ng::from_str(&raw)?
+    };
+    Ok(LoadedManifest {
+        manifest,
+        file_name: active.to_owned(),
+        sha256: Redactor::sha256_hex(raw.as_bytes()),
+    })
+}
+
+fn load_manifest_from_dir(dir: &Path) -> HermesResult<PluginManifest> {
+    Ok(load_manifest_with_source(dir)?.manifest)
 }
 
 fn copy_directory_confined(src_dir: &Path, dst_dir: &Path) -> HermesResult<()> {
@@ -1369,6 +1452,23 @@ mod tests {
 
     fn write_valid_plugin(dir: &Path, name: &str, version: &str, payload: &[u8]) {
         write_plugin_with_capabilities(dir, name, version, payload, vec![PluginCapability::Tools]);
+    }
+
+    fn yaml_manifest_text(name: &str, version: &str, payload: &[u8], description: &str) -> String {
+        format!(
+            "name: {name}\nversion: {version}\ndescription: \"{description}\"\nentry: entry.wasm\nsha256: {}\ncapabilities:\n  - tools\n",
+            Redactor::sha256_hex(payload)
+        )
+    }
+
+    fn write_valid_yaml_plugin(dir: &Path, name: &str, version: &str, payload: &[u8]) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("entry.wasm"), payload).unwrap();
+        std::fs::write(
+            dir.join("plugin.yaml"),
+            yaml_manifest_text(name, version, payload, "Test plugin"),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -2021,6 +2121,158 @@ mod tests {
             mgr.verify("declared-plug").unwrap_err(),
             HermesError::Security(_)
         ));
+    }
+
+    #[test]
+    fn plugin_directories_with_both_manifests_fail_closed() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        write_valid_plugin(&src, "demo", "1.0.0", b"v1");
+        std::fs::write(
+            src.join("plugin.yaml"),
+            yaml_manifest_text("demo", "1.0.0", b"v1", "Sibling manifest"),
+        )
+        .unwrap();
+
+        // Loading the ambiguous directory fails closed instead of preferring one manifest.
+        let load_error = load_manifest_from_dir(&src).unwrap_err();
+        assert!(
+            matches!(&load_error, HermesError::Validation(message)
+                if message.contains("plugin.json") && message.contains("plugin.yaml")),
+            "{load_error:?}"
+        );
+
+        // Direct bundle verification fails the same way even with an in-memory manifest.
+        let manifest = PluginManifest {
+            name: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Test plugin".to_owned(),
+            entry: "entry.wasm".to_owned(),
+            sha256: Redactor::sha256_hex(b"v1"),
+            capabilities: vec![PluginCapability::Tools],
+            extra_files_sha256: BTreeMap::new(),
+        };
+        let verify_error = PluginGuard::strict_default()
+            .verify_plugin_dir(&src, &manifest)
+            .unwrap_err();
+        assert!(
+            matches!(&verify_error, HermesError::Validation(message)
+                if message.contains("plugin.json") && message.contains("plugin.yaml")),
+            "{verify_error:?}"
+        );
+
+        // Installing the ambiguous directory refuses before touching the plugins root.
+        let mgr = PluginManager::new(dir.path().join("plugins"), PluginGuard::strict_default());
+        assert!(matches!(mgr.install(&src), Err(HermesError::Validation(_))));
+        assert!(!mgr.lock_path().exists());
+        assert!(!mgr.root().join("demo").exists());
+    }
+
+    #[test]
+    fn verify_pins_active_manifest_and_rejects_manifest_swaps() {
+        let dir = tempdir().unwrap();
+        let yaml_src = dir.path().join("yaml-src");
+        write_valid_yaml_plugin(&yaml_src, "yaml-plug", "1.0.0", b"v1");
+
+        let mgr = PluginManager::new(dir.path().join("plugins"), PluginGuard::strict_default());
+        let installed = mgr.install(&yaml_src).unwrap();
+        assert_eq!(installed.manifest_file.as_deref(), Some("plugin.yaml"));
+        let pinned_yaml = std::fs::read(mgr.root().join("yaml-plug/plugin.yaml")).unwrap();
+        assert_eq!(
+            installed.manifest_sha256.as_deref(),
+            Some(Redactor::sha256_hex(&pinned_yaml).as_str())
+        );
+        assert!(!installed.extra_files_sha256.contains_key("plugin.yaml"));
+        assert!(mgr.verify("yaml-plug").is_ok());
+
+        // Editing manifest metadata (here: `description`) is caught by the pinned digest.
+        std::fs::write(
+            mgr.root().join("yaml-plug/plugin.yaml"),
+            yaml_manifest_text("yaml-plug", "1.0.0", b"v1", "Tampered plugin"),
+        )
+        .unwrap();
+        assert!(matches!(
+            mgr.verify("yaml-plug").unwrap_err(),
+            HermesError::Security(_)
+        ));
+
+        // A rogue `plugin.json` dropped next to the active `plugin.yaml` fails closed instead
+        // of silently switching the active manifest.
+        std::fs::write(mgr.root().join("yaml-plug/plugin.yaml"), &pinned_yaml).unwrap();
+        assert!(mgr.verify("yaml-plug").is_ok());
+        let mut rogue = load_manifest_from_dir(&yaml_src).unwrap();
+        rogue.description = "Rogue sibling manifest".to_owned();
+        std::fs::write(
+            mgr.root().join("yaml-plug/plugin.json"),
+            serde_json::to_vec_pretty(&rogue).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            mgr.verify("yaml-plug").unwrap_err(),
+            HermesError::Validation(_)
+        ));
+        assert_eq!(mgr.discover().unwrap().len(), 0);
+
+        // Replacing the `plugin.yaml` outright with a `plugin.json` is caught by the pinned
+        // manifest filename instead of switching the active manifest.
+        std::fs::remove_file(mgr.root().join("yaml-plug/plugin.json")).unwrap();
+        std::fs::remove_file(mgr.root().join("yaml-plug/plugin.yaml")).unwrap();
+        std::fs::write(
+            mgr.root().join("yaml-plug/plugin.json"),
+            serde_json::to_vec_pretty(&rogue).unwrap(),
+        )
+        .unwrap();
+        let swap_error = mgr.verify("yaml-plug").unwrap_err();
+        assert!(
+            matches!(&swap_error, HermesError::Security(message)
+                if message.contains("active manifest file")),
+            "{swap_error:?}"
+        );
+
+        // The same digest pin protects `plugin.json` plugins against metadata edits.
+        let json_src = dir.path().join("json-src");
+        write_valid_plugin(&json_src, "json-plug", "1.0.0", b"j1");
+        assert!(mgr.install(&json_src).unwrap().enabled);
+        let mut json_manifest = load_manifest_from_dir(&json_src).unwrap();
+        json_manifest.description = "Tampered plugin".to_owned();
+        std::fs::write(
+            mgr.root().join("json-plug/plugin.json"),
+            serde_json::to_vec_pretty(&json_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            mgr.verify("json-plug").unwrap_err(),
+            HermesError::Security(_)
+        ));
+    }
+
+    #[test]
+    fn lockfiles_without_manifest_pins_remain_verifiable() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        write_valid_plugin(&src, "demo", "1.0.0", b"v1");
+
+        let mgr = PluginManager::new(dir.path().join("plugins"), PluginGuard::strict_default());
+        mgr.install(&src).unwrap();
+
+        // A lockfile whose entries lack the optional manifest pins stays readable.
+        let mut lock_value =
+            serde_json::to_value(PluginLockFile::load(&mgr.lock_path()).unwrap()).unwrap();
+        for entry in lock_value["plugins"].as_object_mut().unwrap().values_mut() {
+            let entry = entry.as_object_mut().unwrap();
+            entry.remove("manifest_file");
+            entry.remove("manifest_sha256");
+        }
+        std::fs::write(
+            mgr.lock_path(),
+            serde_json::to_vec_pretty(&lock_value).unwrap(),
+        )
+        .unwrap();
+
+        let lock = PluginLockFile::load(&mgr.lock_path()).unwrap();
+        assert_eq!(lock.plugins["demo"].manifest_file, None);
+        assert_eq!(lock.plugins["demo"].manifest_sha256, None);
+        assert!(mgr.verify("demo").is_ok());
     }
 
     #[test]
