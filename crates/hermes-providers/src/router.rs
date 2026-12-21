@@ -1,6 +1,6 @@
 //! Provider construction and auxiliary-model routing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -385,6 +385,69 @@ impl AuxiliaryTask {
     }
 }
 
+/// Private-provider endpoint admission policy derived from
+/// [`HermesConfig::security`].
+///
+/// A private or internal provider endpoint is admitted only when the caller
+/// opted in, `security.allow_private_urls` is true, and the target host matches
+/// an entry in `security.allowed_private_provider_hosts` after normalization.
+/// Built-in loopback presets keep their implicit access through
+/// [`allow_implicit_private_endpoint`] inside `build_provider`, while every
+/// explicit loopback override additionally requires `security.allow_private_urls`.
+/// Cloud metadata or link-local destinations are always denied.
+#[derive(Debug, Clone)]
+struct PrivateProviderPolicy {
+    caller_allow_private: bool,
+    config_allow_private_urls: bool,
+    allowed_hosts: BTreeSet<String>,
+}
+
+impl PrivateProviderPolicy {
+    fn from_config(cfg: &HermesConfig, caller_allow_private: bool) -> HermesResult<Self> {
+        let allowed_hosts = cfg
+            .security
+            .normalized_allowed_private_provider_hosts()?
+            .into_iter()
+            .collect();
+        Ok(Self {
+            caller_allow_private,
+            config_allow_private_urls: cfg.security.allow_private_urls,
+            allowed_hosts,
+        })
+    }
+
+    /// Return whether providers targeting `base_url` may be constructed with
+    /// private-address targeting enabled.
+    fn allow_private_for_url(&self, base_url: &str) -> bool {
+        if !self.caller_allow_private {
+            return false;
+        }
+        let Ok(url) = url::Url::parse(base_url.trim()) else {
+            return false;
+        };
+        // Cloud metadata and link-local targets remain unconditionally blocked
+        // even if a config lists them; the base-URL validator rejects them too.
+        if crate::is_unconditionally_blocked_provider_url(&url) {
+            return false;
+        }
+        // `security.allow_private_urls` is a hard veto for every configured
+        // endpoint. Only the built-in loopback preset defaults (whose implicit
+        // access is restored by `allow_implicit_private_endpoint` when no
+        // override was configured) keep working without it, so an explicit
+        // loopback override is denied here and fails closed downstream.
+        if !self.config_allow_private_urls {
+            return false;
+        }
+        // Explicit loopback overrides do not need to be listed as private
+        // network destinations once the opt-in is enabled.
+        if crate::is_loopback_url(&url) {
+            return true;
+        }
+        crate::normalized_provider_url_host(&url)
+            .is_some_and(|host| self.allowed_hosts.contains(&host))
+    }
+}
+
 /// Owns the primary provider and resolves per-task provider/model overrides.
 pub struct ProviderRouter {
     primary: Arc<dyn LlmProvider>,
@@ -396,11 +459,16 @@ pub struct ProviderRouter {
     compression_model: Option<String>,
     auxiliary: BTreeMap<String, AuxiliaryRouteConfig>,
     secrets: SecretScope,
-    allow_private: bool,
+    private_policy: PrivateProviderPolicy,
 }
 
 impl ProviderRouter {
     /// Build a provider router from validated Hermes configuration and scoped secrets.
+    ///
+    /// Private or internal provider endpoints require both the caller opt-in
+    /// and `security.allow_private_urls` plus an exact normalized host match in
+    /// `security.allowed_private_provider_hosts`. Built-in loopback local
+    /// presets continue to work without allowlist entries.
     pub fn from_config(
         cfg: &HermesConfig,
         secrets: &SecretScope,
@@ -415,21 +483,23 @@ impl ProviderRouter {
             cfg.model.trim().to_owned()
         };
         validate_fallbacks(&cfg.fallbacks)?;
+        let private_policy = PrivateProviderPolicy::from_config(cfg, allow_private)?;
         let base_url = configured_base_url(cfg.base_url.as_deref(), default_base_url(&provider));
+        let primary_allow_private = private_policy.allow_private_for_url(&base_url);
         let primary = build_provider(
             &provider,
             cfg.base_url.as_deref(),
             None,
             &cfg.api_mode,
             secrets,
-            allow_private,
+            primary_allow_private,
         )?;
         let primary = build_fallback_chain(
             primary,
             &cfg.fallbacks,
             &cfg.api_mode,
             secrets,
-            allow_private,
+            &private_policy,
         )?;
 
         Ok(Self {
@@ -442,7 +512,7 @@ impl ProviderRouter {
             compression_model: cfg.compression.model.clone(),
             auxiliary: cfg.auxiliary.clone(),
             secrets: secrets.clone(),
-            allow_private,
+            private_policy,
         })
     }
 
@@ -527,13 +597,17 @@ impl ProviderRouter {
             route_base_url,
             &self.secrets,
         );
+        let effective_base_url = configured_base_url(route_base_url, default_base_url(&normalized));
+        let allow_private = self
+            .private_policy
+            .allow_private_for_url(&effective_base_url);
         let provider = build_provider(
             &normalized,
             route_base_url,
             None,
             secondary_mode,
             &secrets,
-            self.allow_private,
+            allow_private,
         )?;
         Ok((provider, model))
     }
@@ -544,7 +618,7 @@ fn build_fallback_chain(
     fallbacks: &[FallbackProviderConfig],
     api_mode: &str,
     secrets: &SecretScope,
-    allow_private: bool,
+    private_policy: &PrivateProviderPolicy,
 ) -> HermesResult<Arc<dyn LlmProvider>> {
     if fallbacks.is_empty() {
         return Ok(primary);
@@ -575,6 +649,12 @@ fn build_fallback_chain(
                 secrets,
             );
             let secondary_mode = effective_secondary_api_mode(&fallback.provider, api_mode);
+            let fallback_default = canonical_provider_name(&fallback.provider);
+            let effective_base_url = configured_base_url(
+                fallback.base_url.as_deref(),
+                default_base_url(&fallback_default),
+            );
+            let allow_private = private_policy.allow_private_for_url(&effective_base_url);
             let provider = build_provider(
                 &fallback.provider,
                 fallback.base_url.as_deref(),
@@ -647,7 +727,7 @@ fn build_provider(
                     std::env::var_os(env_key)
                 })?;
             let implicit_private = if provider == "local" {
-                ImplicitPrivatePolicy::LoopbackOrTls
+                ImplicitPrivatePolicy::LoopbackOnly
             } else {
                 ImplicitPrivatePolicy::Disabled
             };
@@ -986,16 +1066,17 @@ enum ImplicitPrivatePolicy {
     Disabled,
     /// Trust only the built-in loopback default or a strictly loopback override.
     LoopbackOnly,
-    /// Also trust TLS endpoints addressed by a DNS hostname.
-    LoopbackOrTls,
 }
 
 /// Resolve whether a provider implicitly allows private endpoints.
 ///
 /// A caller opt-in always wins. Otherwise the provider's policy decides whether
-/// its built-in loopback default, a strictly loopback override, or (for the
-/// local provider only) a TLS endpoint addressed by DNS hostname inherits
-/// private access. Cloud metadata destinations remain blocked by the base-URL
+/// its built-in loopback default or a strictly loopback override inherits
+/// private access; a non-loopback host — including TLS endpoints addressed by a
+/// DNS hostname such as `https://router.internal.local/v1` — never gains
+/// implicit private access and must pass the explicit
+/// `security.allow_private_urls` + `security.allowed_private_provider_hosts`
+/// gates instead. Cloud metadata destinations remain blocked by the base-URL
 /// validator even when this returns `true`.
 fn allow_implicit_private_endpoint(
     caller_allow_private: bool,
@@ -1011,27 +1092,12 @@ fn allow_implicit_private_endpoint(
         ImplicitPrivatePolicy::LoopbackOnly => {
             configured_base_url.is_none() || is_loopback_base_url(effective_base_url)
         }
-        ImplicitPrivatePolicy::LoopbackOrTls => {
-            configured_base_url.is_none()
-                || is_loopback_base_url(effective_base_url)
-                || is_https_domain_base_url(effective_base_url)
-        }
     }
 }
 
 /// Returns whether `raw` parses as a URL with a strictly loopback host.
 fn is_loopback_base_url(raw: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|parsed| crate::is_loopback_url(&parsed))
-}
-
-/// Returns whether `raw` parses as a TLS (`https://`) URL addressed by DNS name.
-///
-/// Raw IPv4/IPv6 literals are excluded so a non-loopback private address cannot
-/// gain implicit private-endpoint access merely by switching to HTTPS.
-fn is_https_domain_base_url(raw: &str) -> bool {
-    url::Url::parse(raw).is_ok_and(|parsed| {
-        parsed.scheme() == "https" && matches!(parsed.host(), Some(url::Host::Domain(_)))
-    })
 }
 
 fn credential_pool(secrets: &SecretScope, primary_name: &str) -> CredentialPool {
@@ -1490,6 +1556,11 @@ mod tests {
             "http://169.254.169.254/latest/meta-data/",
             "https://169.254.169.254/v1",
             "http://10.0.0.10:8080/v1",
+            // Non-loopback private/internal DNS hostnames never gain implicit
+            // private access merely by using HTTPS; they must pass the
+            // allow_private_urls + allowed_private_provider_hosts gates.
+            "https://router.internal.local/v1",
+            "https://llm-router.inference.svc.cluster.local:443/v1",
         ] {
             let error = build_provider(
                 "local",
@@ -1512,11 +1583,10 @@ mod tests {
             Some("http://127.0.0.1:11434/v1"),
             Some("http://localhost:11434/v1"),
             Some("http://[::1]:11434/v1"),
-            Some("https://llm-router.inference.svc.cluster.local:443/v1"),
         ] {
             let provider =
                 build_provider("local", base_url, None, "chat_completions", &secrets, false)
-                    .expect("loopback or TLS local endpoint must construct");
+                    .expect("loopback local endpoint must construct");
             assert_eq!(provider.name(), "local");
         }
 
@@ -1813,6 +1883,8 @@ mod tests {
             base_url: Some("http://127.0.0.1:1/v1".to_owned()),
             ..HermesConfig::default()
         };
+        // Explicit loopback overrides require the private-URL opt-in.
+        foreign_cfg.security.allow_private_urls = true;
         foreign_cfg.auxiliary.insert(
             "title".to_owned(),
             AuxiliaryRouteConfig {
@@ -1833,6 +1905,8 @@ mod tests {
             base_url: Some(auxiliary_base_url.clone()),
             ..HermesConfig::default()
         };
+        // Explicit loopback overrides require the private-URL opt-in.
+        same_origin_cfg.security.allow_private_urls = true;
         same_origin_cfg.auxiliary.insert(
             "title".to_owned(),
             AuxiliaryRouteConfig {
@@ -2136,12 +2210,26 @@ mod tests {
             Err(HermesError::Security(_))
         ));
 
-        // An explicitly allowed loopback override still constructs.
+        // A caller opt-in alone no longer admits an explicit loopback preset
+        // override: `security.allow_private_urls` must also be enabled.
         let cfg = HermesConfig {
             provider: "groq".to_owned(),
             base_url: Some("http://127.0.0.1:9999/v1".to_owned()),
             ..HermesConfig::default()
         };
+        assert!(matches!(
+            ProviderRouter::from_config(&cfg, &secrets, true),
+            Err(HermesError::Security(_) | HermesError::Validation(_))
+        ));
+
+        // An explicitly allowed loopback override still constructs once the
+        // private-URL opt-in is enabled.
+        let mut cfg = HermesConfig {
+            provider: "groq".to_owned(),
+            base_url: Some("http://127.0.0.1:9999/v1".to_owned()),
+            ..HermesConfig::default()
+        };
+        cfg.security.allow_private_urls = true;
         assert!(ProviderRouter::from_config(&cfg, &secrets, true).is_ok());
     }
 
@@ -2374,6 +2462,8 @@ mod tests {
             "https://10.0.0.10:8443/v1",
             "https://192.168.1.1/v1",
             "https://[fd00::1]/v1",
+            // TLS on a DNS hostname never widens the implicit private policy.
+            "https://llm-router.inference.svc.cluster.local:443/v1",
         ] {
             let error = build_provider(
                 "local",
@@ -2384,7 +2474,7 @@ mod tests {
                 false,
             )
             .err()
-            .expect("raw private IP literal over HTTPS must fail closed");
+            .expect("private endpoint or TLS DNS hostname must fail closed");
             assert!(
                 matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
                 "{base_url}: {error}"
@@ -2392,14 +2482,145 @@ mod tests {
         }
         let allowed = build_provider(
             "local",
-            Some("https://llm-router.inference.svc.cluster.local:443/v1"),
+            Some("http://127.0.0.1:11434/v1"),
             None,
             "chat_completions",
             &secrets,
             false,
         )
-        .expect("cluster DNS endpoint over TLS must construct");
+        .expect("explicit loopback override must still construct");
         assert_eq!(allowed.name(), "local");
+    }
+
+    #[test]
+    fn local_provider_internal_dns_endpoints_require_both_gates_on_every_route() {
+        let secrets = SecretScope::in_memory();
+        let internal_url = "https://llm-router.inference.svc.cluster.local:443/v1";
+        let no_hosts: &[&str] = &[];
+        let unlisted_host: &[&str] = &["10.0.0.5"];
+
+        // Without the explicit opt-in the internal DNS endpoint fails closed,
+        // even for the provider whose built-in default is loopback.
+        for (allow_private_urls, allowed_hosts, caller) in [
+            (false, no_hosts, false),
+            (false, no_hosts, true),
+            (true, no_hosts, true),
+            (true, unlisted_host, true),
+        ] {
+            let cfg = private_allowlist_config(
+                "local",
+                Some(internal_url),
+                allow_private_urls,
+                allowed_hosts,
+            );
+            let error = ProviderRouter::from_config(&cfg, &secrets, caller)
+                .err()
+                .expect("internal DNS endpoint must fail closed without both gates");
+            assert!(
+                matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+                "allow_private_urls={allow_private_urls}, caller={caller}: {error}"
+            );
+        }
+
+        // Admitted only with the opt-in plus an exact normalized host match.
+        let admitted = private_allowlist_config(
+            "local",
+            Some(internal_url),
+            true,
+            &["LLM-Router.Inference.SVC.Cluster.Local."],
+        );
+        let router = ProviderRouter::from_config(&admitted, &secrets, true)
+            .expect("allowlisted internal DNS endpoint must construct");
+        assert_eq!(router.primary().name(), "local");
+
+        // Fallback routes face the same gates.
+        let mut fallback_cfg = private_allowlist_config(
+            "openai",
+            None,
+            true,
+            &["llm-router.inference.svc.cluster.local"],
+        );
+        fallback_cfg.fallbacks = vec![FallbackProviderConfig {
+            provider: "local".to_owned(),
+            base_url: Some(internal_url.to_owned()),
+            ..FallbackProviderConfig::default()
+        }];
+        let router = ProviderRouter::from_config(&fallback_cfg, &secrets, true)
+            .expect("allowlisted internal DNS fallback must construct");
+        assert_eq!(router.primary().name(), "openai");
+
+        fallback_cfg.security.allowed_private_provider_hosts = vec!["10.0.0.5".to_owned()];
+        let error = ProviderRouter::from_config(&fallback_cfg, &secrets, true)
+            .err()
+            .expect("unlisted internal DNS fallback must fail closed");
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "expected Security error, got {error}"
+        );
+
+        // Auxiliary routes face the same gates.
+        let mut auxiliary_cfg = private_allowlist_config(
+            "openai",
+            None,
+            true,
+            &["llm-router.inference.svc.cluster.local"],
+        );
+        auxiliary_cfg.auxiliary.insert(
+            "title".to_owned(),
+            AuxiliaryRouteConfig {
+                provider: Some("local".to_owned()),
+                model: Some("internal-model".to_owned()),
+                base_url: Some(internal_url.to_owned()),
+                ..AuxiliaryRouteConfig::default()
+            },
+        );
+        let router = ProviderRouter::from_config(&auxiliary_cfg, &secrets, true)
+            .expect("allowlisted internal DNS auxiliary route must construct");
+        let (provider, model) = router
+            .build_auxiliary_provider(AuxiliaryTask::TitleGeneration)
+            .expect("allowlisted internal DNS auxiliary route must construct");
+        assert_eq!(provider.name(), "local");
+        assert_eq!(model, "internal-model");
+
+        auxiliary_cfg.security.allowed_private_provider_hosts = vec!["10.0.0.5".to_owned()];
+        let router = ProviderRouter::from_config(&auxiliary_cfg, &secrets, true)
+            .expect("router construction stays independent of the auxiliary route");
+        let error = router
+            .build_auxiliary_provider(AuxiliaryTask::TitleGeneration)
+            .err()
+            .expect("unlisted internal DNS auxiliary route must fail closed");
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "expected Security error, got {error}"
+        );
+    }
+
+    #[test]
+    fn explicit_compatible_loopback_override_requires_allow_private_urls_veto() {
+        let secrets = compatible_private_secrets();
+        // Caller opted in, but `security.allow_private_urls == false` and the
+        // allowlist is empty: an explicit non-preset loopback override must
+        // fail closed instead of bypassing the private-host gates.
+        for base_url in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            let cfg = private_allowlist_config("compatible", Some(base_url), false, &[]);
+            let error = ProviderRouter::from_config(&cfg, &secrets, true)
+                .err()
+                .expect("explicit loopback override must respect the allow_private_urls veto");
+            assert!(
+                matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+                "{base_url}: {error}"
+            );
+
+            // The same override constructs once the opt-in is enabled; loopback
+            // hosts never need to be listed in the allowlist.
+            let admitted = private_allowlist_config("compatible", Some(base_url), true, &[]);
+            ProviderRouter::from_config(&admitted, &secrets, true)
+                .unwrap_or_else(|error| panic!("{base_url} must be admitted: {error}"));
+        }
     }
 
     #[test]
@@ -2431,5 +2652,410 @@ mod tests {
                 "{provider}: {error}"
             );
         }
+    }
+
+    fn private_allowlist_config(
+        provider: &str,
+        base_url: Option<&str>,
+        allow_private_urls: bool,
+        allowed_hosts: &[&str],
+    ) -> HermesConfig {
+        let mut cfg = HermesConfig {
+            provider: provider.to_owned(),
+            model: "internal-model".to_owned(),
+            base_url: base_url.map(str::to_owned),
+            ..HermesConfig::default()
+        };
+        cfg.security.allow_private_urls = allow_private_urls;
+        cfg.security.allowed_private_provider_hosts = allowed_hosts
+            .iter()
+            .map(|host| (*host).to_owned())
+            .collect();
+        cfg
+    }
+
+    fn compatible_private_secrets() -> SecretScope {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("COMPATIBLE_API_KEY", "fixture-private-provider-key")
+            .unwrap();
+        secrets
+    }
+
+    #[test]
+    fn private_provider_allowlist_requires_both_opt_in_and_exact_normalized_host_match() {
+        let secrets = compatible_private_secrets();
+        for (base_url, listed_host) in [
+            ("https://10.0.0.5:443/v1", "10.0.0.5"),
+            (
+                "https://router.internal.local:443/v1",
+                " Router.Internal.Local. ",
+            ),
+            ("https://[fd00::1]:8443/v1", "[FD00::1]"),
+            ("https://172.16.5.4/v1", "172.16.5.4"),
+            ("https://192.168.10.20/v1", "192.168.10.20"),
+        ] {
+            let admitted =
+                private_allowlist_config("compatible", Some(base_url), true, &[listed_host]);
+            assert!(
+                ProviderRouter::from_config(&admitted, &secrets, true).is_ok(),
+                "{base_url} must be admitted when allow_private_urls and the normalized host allowlist match"
+            );
+
+            let empty = private_allowlist_config("compatible", Some(base_url), true, &[]);
+            let error = ProviderRouter::from_config(&empty, &secrets, true)
+                .err()
+                .expect("empty allowlist must deny private endpoints");
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{base_url}: expected Security error, got {error}"
+            );
+
+            let unlisted =
+                private_allowlist_config("compatible", Some(base_url), true, &["192.168.10.99"]);
+            let error = ProviderRouter::from_config(&unlisted, &secrets, true)
+                .err()
+                .expect("unlisted private host must be denied");
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{base_url}: expected Security error, got {error}"
+            );
+
+            let disabled =
+                private_allowlist_config("compatible", Some(base_url), false, &[listed_host]);
+            let error = ProviderRouter::from_config(&disabled, &secrets, true)
+                .err()
+                .expect("allow_private_urls=false must deny even listed private hosts");
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{base_url}: expected Security error, got {error}"
+            );
+
+            let config_enabled =
+                private_allowlist_config("compatible", Some(base_url), true, &[listed_host]);
+            let error = ProviderRouter::from_config(&config_enabled, &secrets, false)
+                .err()
+                .expect("caller opt-out must deny even listed private hosts");
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{base_url}: expected Security error, got {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_provider_allowlist_keeps_local_loopback_presets_fail_closed_by_default() {
+        let secrets = SecretScope::in_memory();
+        for provider in ["local", "lm-studio"] {
+            let cfg = private_allowlist_config(provider, None, false, &[]);
+            assert!(
+                ProviderRouter::from_config(&cfg, &secrets, false).is_ok(),
+                "built-in loopback preset '{provider}' must construct without opt-in"
+            );
+        }
+
+        for base_url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            let admitted = private_allowlist_config("compatible", Some(base_url), true, &[]);
+            assert!(
+                ProviderRouter::from_config(&admitted, &secrets, true).is_ok(),
+                "{base_url} loopback override must work without an allowlist entry"
+            );
+
+            let disabled = private_allowlist_config("compatible", Some(base_url), false, &[]);
+            let error = ProviderRouter::from_config(&disabled, &secrets, false)
+                .err()
+                .expect("loopback override without opt-in must fail closed");
+            assert!(
+                matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+                "{base_url}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_provider_allowlist_unconditionally_denies_metadata_and_link_local_hosts() {
+        let secrets = compatible_private_secrets();
+        for (base_url, listed_host) in [
+            ("https://169.254.169.254/v1", "169.254.169.254"),
+            ("https://169.254.10.20/v1", "169.254.10.20"),
+            ("https://100.100.100.200/v1", "100.100.100.200"),
+            ("https://[fd00:ec2::254]/v1", "fd00:ec2::254"),
+            ("https://[fe80::1]/v1", "[fe80::1]"),
+            (
+                "https://[64:ff9b::169.254.169.254]/v1",
+                "64:ff9b::169.254.169.254",
+            ),
+            (
+                "https://[64:ff9b:1::169.254.169.254]/v1",
+                "64:ff9b:1::169.254.169.254",
+            ),
+            ("https://[64:ff9b:1::a9fe:a9fe]/v1", "64:ff9b:1::a9fe:a9fe"),
+            (
+                "https://metadata.google.internal/v1",
+                "metadata.google.internal",
+            ),
+            (
+                "https://metadata.google.internal./v1",
+                "metadata.google.internal.",
+            ),
+        ] {
+            let listed =
+                private_allowlist_config("compatible", Some(base_url), true, &[listed_host]);
+            let error = ProviderRouter::from_config(&listed, &secrets, true)
+                .err()
+                .expect("listed metadata or link-local destination must stay blocked");
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{base_url}: expected Security error, got {error}"
+            );
+
+            let unrelated =
+                private_allowlist_config("compatible", Some(base_url), true, &["10.0.0.5"]);
+            let error = ProviderRouter::from_config(&unrelated, &secrets, true)
+                .err()
+                .expect("metadata or link-local destination must stay blocked with opt-in");
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{base_url}: expected Security error, got {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_provider_allowlist_rejects_malformed_entries_fail_closed() {
+        let secrets = compatible_private_secrets();
+        for malformed in [
+            "*",
+            "",
+            "https://10.0.0.5/v1",
+            "10.0.0.5:443",
+            "10.0.0.5/v1",
+            "user@10.0.0.5",
+            "router..local",
+        ] {
+            let cfg = private_allowlist_config(
+                "compatible",
+                Some("https://10.0.0.5/v1"),
+                true,
+                &[malformed],
+            );
+            let error = ProviderRouter::from_config(&cfg, &secrets, true)
+                .err()
+                .expect("malformed allowlist entry must fail closed");
+            assert!(
+                matches!(error, HermesError::Config(_)),
+                "{malformed:?}: expected Config error, got {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_provider_allowlist_gates_fallback_and_auxiliary_endpoints() {
+        let secrets = compatible_private_secrets();
+
+        let fallback_config = || HermesConfig {
+            provider: "openai".to_owned(),
+            model: "gpt-4o".to_owned(),
+            fallbacks: vec![FallbackProviderConfig {
+                provider: "compatible".to_owned(),
+                base_url: Some("https://10.0.0.9:443/v1".to_owned()),
+                ..FallbackProviderConfig::default()
+            }],
+            ..HermesConfig::default()
+        };
+
+        let mut allowed_fallback = fallback_config();
+        allowed_fallback.security.allow_private_urls = true;
+        allowed_fallback.security.allowed_private_provider_hosts = vec!["10.0.0.9".to_owned()];
+        assert!(ProviderRouter::from_config(&allowed_fallback, &secrets, true).is_ok());
+
+        let mut denied_fallback = fallback_config();
+        denied_fallback.security.allow_private_urls = true;
+        denied_fallback.security.allowed_private_provider_hosts = vec!["10.0.0.5".to_owned()];
+        let error = ProviderRouter::from_config(&denied_fallback, &secrets, true)
+            .err()
+            .expect("unlisted fallback endpoint must fail closed");
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "expected Security error, got {error}"
+        );
+
+        let mut auxiliary_cfg = private_allowlist_config(
+            "compatible",
+            Some("https://10.0.0.5:443/v1"),
+            true,
+            &["10.0.0.5", "10.0.0.6"],
+        );
+        auxiliary_cfg.auxiliary.insert(
+            "title".to_owned(),
+            AuxiliaryRouteConfig {
+                provider: Some("compatible".to_owned()),
+                model: Some("small-model".to_owned()),
+                base_url: Some("https://10.0.0.6:443/v1".to_owned()),
+                ..AuxiliaryRouteConfig::default()
+            },
+        );
+        let router = ProviderRouter::from_config(&auxiliary_cfg, &secrets, true).unwrap();
+        assert!(
+            router
+                .build_auxiliary_provider(AuxiliaryTask::TitleGeneration)
+                .is_ok()
+        );
+
+        let mut unlisted_aux = auxiliary_cfg;
+        unlisted_aux.security.allowed_private_provider_hosts = vec!["10.0.0.5".to_owned()];
+        let router = ProviderRouter::from_config(&unlisted_aux, &secrets, true).unwrap();
+        let error = router
+            .build_auxiliary_provider(AuxiliaryTask::TitleGeneration)
+            .err()
+            .expect("unlisted auxiliary endpoint must fail closed");
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "expected Security error, got {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn private_provider_allowlist_concurrent_checks_do_not_bleed_state() {
+        let secrets = Arc::new(compatible_private_secrets());
+        let admitted = Arc::new(private_allowlist_config(
+            "compatible",
+            Some("https://10.0.0.5:443/v1"),
+            true,
+            &["10.0.0.5"],
+        ));
+        let empty = Arc::new(private_allowlist_config(
+            "compatible",
+            Some("https://10.0.0.5:443/v1"),
+            true,
+            &[],
+        ));
+        let disabled = Arc::new(private_allowlist_config(
+            "compatible",
+            Some("https://10.0.0.5:443/v1"),
+            false,
+            &["10.0.0.5"],
+        ));
+        let other = Arc::new(private_allowlist_config(
+            "compatible",
+            Some("https://10.0.0.6:443/v1"),
+            true,
+            &["10.0.0.6"],
+        ));
+
+        let mut tasks = Vec::new();
+        for index in 0..32 {
+            let secrets = Arc::clone(&secrets);
+            let admitted = Arc::clone(&admitted);
+            let empty = Arc::clone(&empty);
+            let disabled = Arc::clone(&disabled);
+            let other = Arc::clone(&other);
+            tasks.push(tokio::spawn(async move {
+                for iteration in 0..16 {
+                    assert!(
+                        ProviderRouter::from_config(&admitted, &secrets, true).is_ok(),
+                        "task {index} iteration {iteration}: admitted endpoint was denied"
+                    );
+                    let empty_error = ProviderRouter::from_config(&empty, &secrets, true)
+                        .err()
+                        .expect("empty allowlist must stay denied");
+                    assert!(
+                        matches!(empty_error, HermesError::Security(_)),
+                        "task {index} iteration {iteration}: {empty_error}"
+                    );
+                    let disabled_error = ProviderRouter::from_config(&disabled, &secrets, true)
+                        .err()
+                        .expect("disabled opt-in must stay denied");
+                    assert!(
+                        matches!(disabled_error, HermesError::Security(_)),
+                        "task {index} iteration {iteration}: {disabled_error}"
+                    );
+                    assert!(
+                        ProviderRouter::from_config(&other, &secrets, true).is_ok(),
+                        "task {index} iteration {iteration}: per-task allowlisted endpoint was denied"
+                    );
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_provider_keeps_redirects_disabled() {
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_for_handler = Arc::clone(&target_hits);
+        let target_app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let target_hits = Arc::clone(&target_hits_for_handler);
+                async move {
+                    target_hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        AUXILIARY_CHAT_COMPLETION_BODY,
+                    )
+                }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let _target_server = tokio::spawn(async move {
+            axum::serve(target_listener, target_app).await.unwrap();
+        });
+
+        let redirect_target = format!("http://{target_addr}/v1/chat/completions");
+        let redirect_app =
+            axum::Router::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let redirect_target = redirect_target.clone();
+                    async move {
+                        (StatusCode::FOUND, [(header::LOCATION, redirect_target)]).into_response()
+                    }
+                }),
+            );
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let _redirect_server = tokio::spawn(async move {
+            axum::serve(redirect_listener, redirect_app).await.unwrap();
+        });
+
+        // Addressing the listener through the DNS name `localhost` exercises
+        // the hardened client's resolve-and-pin path while keeping redirects
+        // disabled.
+        let base_url = format!("http://localhost:{}/v1", redirect_addr.port());
+        let cfg = private_allowlist_config("compatible", Some(&base_url), true, &["LOCALHOST."]);
+        let router = ProviderRouter::from_config(&cfg, &compatible_private_secrets(), true)
+            .expect("loopback provider must construct");
+        let error = router
+            .primary()
+            .complete(&request(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HermesError::Provider(_)),
+            "expected Provider error, got {error}"
+        );
+        assert!(
+            error.to_string().contains("302"),
+            "redirect response must surface as an HTTP error: {error}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "hardened provider client must not follow redirects"
+        );
     }
 }

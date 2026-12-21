@@ -344,7 +344,11 @@ impl Environment {
 }
 
 /// Build the provider router, honoring the explicit `security.allow_private_urls`
-/// opt-in while preserving the fail-closed default.
+/// opt-in together with the exact `security.allowed_private_provider_hosts`
+/// allowlist while preserving the fail-closed default.
+///
+/// These provider-only settings are deliberately not forwarded to web,
+/// browser, or other tool outbound policies, which stay fail-closed.
 fn provider_router_from_config(
     config: &HermesConfig,
     secrets: &SecretScope,
@@ -1833,23 +1837,52 @@ mod tests {
             .set("COMPATIBLE_API_KEY", "fixture-internal-router-key")
             .unwrap();
 
-        // Explicit opt-in enables internal HTTPS routers for the compatible provider.
-        for private_url in [
-            "https://10.0.0.5:443/v1",
-            "https://router.internal.local:443/v1",
+        // Explicit opt-in plus an exact normalized allowlist match admits internal
+        // HTTPS routers for the compatible provider.
+        for (private_url, listed_host) in [
+            ("https://10.0.0.5:443/v1", "10.0.0.5"),
+            (
+                "https://router.internal.local:443/v1",
+                " Router.Internal.Local. ",
+            ),
         ] {
             let yaml = format!(
-                "provider: compatible\nmodel: internal-model\nbase_url: {private_url}\nsecurity:\n  allow_private_urls: true\n"
+                "provider: compatible\nmodel: internal-model\nbase_url: {private_url}\nsecurity:\n  allow_private_urls: true\n  allowed_private_provider_hosts:\n    - \"{listed_host}\"\n"
             );
             let enabled: HermesConfig = serde_yaml_ng::from_str(&yaml).unwrap();
             assert!(enabled.security.allow_private_urls);
             enabled.validate().unwrap();
             assert!(
                 super::provider_router_from_config(&enabled, &secrets).is_ok(),
-                "{private_url} must be allowed when security.allow_private_urls is true"
+                "{private_url} must be allowed when allow_private_urls and the host allowlist both allow it"
             );
 
-            // The default fail-closed policy still rejects the same endpoint.
+            // An empty allowlist denies the same private endpoint.
+            let mut empty_allowlist = enabled.clone();
+            empty_allowlist
+                .security
+                .allowed_private_provider_hosts
+                .clear();
+            let Err(error) = super::provider_router_from_config(&empty_allowlist, &secrets) else {
+                panic!("{private_url} must fail closed with an empty allowlist");
+            };
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{private_url}: expected Security error, got {error}"
+            );
+
+            // An unlisted private host is denied even when another host is listed.
+            let mut unlisted = enabled.clone();
+            unlisted.security.allowed_private_provider_hosts = vec!["192.168.10.10".to_owned()];
+            let Err(error) = super::provider_router_from_config(&unlisted, &secrets) else {
+                panic!("{private_url} must fail closed when its host is not allowlisted");
+            };
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{private_url}: expected Security error, got {error}"
+            );
+
+            // Disabling allow_private_urls denies even a listed private host.
             let mut disabled = enabled.clone();
             disabled.security.allow_private_urls = false;
             let Err(error) = super::provider_router_from_config(&disabled, &secrets) else {
@@ -1861,10 +1894,12 @@ mod tests {
             );
         }
 
-        // Cloud metadata endpoints remain unconditionally blocked.
+        // Cloud metadata and link-local endpoints remain unconditionally blocked.
         for metadata_url in [
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254/",
+            "https://100.100.100.200/",
+            "https://[fd00:ec2::254]/",
         ] {
             let yaml = format!(
                 "provider: compatible\nmodel: internal-model\nbase_url: {metadata_url}\nsecurity:\n  allow_private_urls: true\n"
@@ -1880,6 +1915,32 @@ mod tests {
                 "{metadata_url}: expected Security error, got {error}"
             );
         }
+
+        // Listing a metadata address in the allowlist fails closed and never
+        // admits the endpoint.
+        let listed_metadata = HermesConfig {
+            provider: "compatible".to_owned(),
+            model: "internal-model".to_owned(),
+            base_url: Some("https://169.254.169.254/v1".to_owned()),
+            security: hermes_core::SecurityConfig {
+                allow_private_urls: true,
+                allowed_private_provider_hosts: vec!["169.254.169.254".to_owned()],
+                ..hermes_core::SecurityConfig::default()
+            },
+            ..HermesConfig::default()
+        };
+        let error = listed_metadata.validate().unwrap_err();
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "expected Security error, got {error}"
+        );
+        let Err(error) = super::provider_router_from_config(&listed_metadata, &secrets) else {
+            panic!("listed metadata host must remain unconditionally blocked");
+        };
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "expected Security error, got {error}"
+        );
     }
 
     #[test]

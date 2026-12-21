@@ -214,12 +214,49 @@ pub(crate) fn is_loopback_url(url: &Url) -> bool {
     }
 }
 
-fn is_forbidden_metadata_host(domain: &str) -> bool {
+/// Return the canonical lowercase host used for exact provider allowlist
+/// matching: DNS names are ASCII-lowercased with one optional trailing dot
+/// removed, and IP literals use their canonical textual form without brackets.
+pub(crate) fn normalized_provider_url_host(url: &Url) -> Option<String> {
+    match url.host()? {
+        Host::Domain(domain) => {
+            let normalized = domain
+                .strip_suffix('.')
+                .unwrap_or(domain)
+                .to_ascii_lowercase();
+            (!normalized.is_empty()).then_some(normalized)
+        }
+        Host::Ipv4(ip) => Some(ip.to_string()),
+        Host::Ipv6(ip) => Some(ip.to_string()),
+    }
+}
+
+/// Return whether `url` targets a cloud metadata or link-local destination that
+/// can never be admitted for provider endpoints, regardless of any private-host
+/// allowlist entry.
+pub(crate) fn is_unconditionally_blocked_provider_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => is_forbidden_metadata_host(domain),
+        Some(Host::Ipv4(ip)) => is_forbidden_metadata_or_link_local_v4(ip),
+        Some(Host::Ipv6(ip)) => is_forbidden_metadata_or_link_local(IpAddr::V6(ip)),
+        None => true,
+    }
+}
+
+pub(crate) fn is_forbidden_metadata_host(domain: &str) -> bool {
+    const BLOCKED: &[&str] = &[
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data.ec2.internal",
+    ];
     let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        normalized.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "metadata"
-    )
+    BLOCKED.iter().any(|blocked| {
+        normalized == *blocked
+            || normalized
+                .strip_suffix(blocked)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
 }
 
 fn is_forbidden_metadata_or_link_local_v4(ip: Ipv4Addr) -> bool {
@@ -245,6 +282,14 @@ pub(crate) fn is_forbidden_metadata_or_link_local(ip: IpAddr) -> bool {
                 return is_forbidden_metadata_or_link_local_v4(mapped);
             }
             let segments = v6.segments();
+            // RFC 8215 NAT64 local-use prefix (64:ff9b:1::/48): the locally
+            // administered translation table can map to metadata or
+            // link-local IPv4 destinations, so the entire prefix is
+            // unconditionally blocked rather than decoded for an embedded
+            // IPv4 address. This also guards resolved-address validation.
+            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+                return true;
+            }
             let embedded = match segments {
                 // IPv4-translated (::ffff:0:0/96) and NAT64 well-known (64:ff9b::/96).
                 [0, 0, 0, 0, 0xffff, 0, hi, lo] | [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] => {
@@ -261,7 +306,10 @@ pub(crate) fn is_forbidden_metadata_or_link_local(ip: IpAddr) -> bool {
     }
 }
 
-fn check_provider_host_and_ip_always_blocked(url: &Url) -> HermesResult<()> {
+/// Reject provider endpoints whose host is a cloud metadata host or a
+/// link-local, metadata, or special-use address, even when private endpoints
+/// are explicitly allowlisted.
+pub(crate) fn check_provider_host_and_ip_always_blocked(url: &Url) -> HermesResult<()> {
     match url.host() {
         Some(Host::Domain(domain)) if is_forbidden_metadata_host(domain) => {
             Err(HermesError::Security(format!(
@@ -2561,6 +2609,9 @@ mod tests {
             "https://[fe80::1]/v1",
             "https://[::ffff:169.254.169.254]/v1",
             "https://[64:ff9b::169.254.169.254]/v1",
+            "https://[64:ff9b:1::169.254.169.254]/v1",
+            "https://[64:ff9b:1::a9fe:a9fe]/v1",
+            "https://[64:ff9b:1::10.0.0.5]/v1",
             "https://100.100.100.200/v1",
             "https://metadata.google.internal/v1",
             "https://metadata.goog/v1",
@@ -2577,6 +2628,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nat64_local_use_prefix_is_unconditionally_blocked_even_with_opt_in() {
+        // The resolved-address validator (`is_forbidden_metadata_or_link_local`)
+        // runs for statically validated URL hosts and for every DNS-resolved
+        // address in `resolve_and_pin_provider_client`, so RFC 8215 local-use
+        // NAT64 destinations stay blocked even when `allow_private_urls` is
+        // true and the host is allowlisted (config normalization rejects the
+        // literal first, so it can never be listed).
+        for raw in [
+            "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1::10.0.0.5",
+            "64:ff9b:1::",
+        ] {
+            let address: IpAddr = raw.parse().expect("valid IPv6 literal");
+            assert!(
+                is_forbidden_metadata_or_link_local(address),
+                "{raw} must stay blocked during static and resolved-address validation"
+            );
+        }
+        for raw in [
+            "https://[64:ff9b:1::169.254.169.254]/v1",
+            "https://[64:ff9b:1::a9fe:a9fe]/v1",
+        ] {
+            let url = Url::parse(raw).expect("valid URL");
+            assert!(
+                is_unconditionally_blocked_provider_url(&url),
+                "{raw} must be rejected as an unconditionally blocked provider URL"
+            );
+        }
+        // The well-known NAT64 prefix keeps decoding embedded public IPv4 addresses.
+        let url = Url::parse("https://[64:ff9b::8.8.8.8]/v1").expect("valid URL");
+        assert!(!is_unconditionally_blocked_provider_url(&url));
+        assert!(!is_forbidden_metadata_or_link_local(
+            "64:ff9b::8.8.8.8".parse().unwrap()
+        ));
+    }
+
     #[tokio::test]
     async fn local_and_compatible_never_fall_back_to_openai_api_key() {
         let server =
@@ -2591,6 +2680,9 @@ mod tests {
             cfg.provider = provider_name.to_owned();
             cfg.api_mode = "chat_completions".to_owned();
             cfg.base_url = Some(server.base_url("/v1"));
+            // An explicit loopback override needs the private-URL opt-in when
+            // the caller opts in; the local preset also works without it.
+            cfg.security.allow_private_urls = allow_private;
             let router = ProviderRouter::from_config(&cfg, &secrets, allow_private).unwrap();
             let response = router
                 .primary()
@@ -2606,7 +2698,9 @@ mod tests {
             );
         }
 
-        // A configured local HTTPS endpoint with LOCAL_API_KEY succeeds with allow_private=false.
+        // A configured local HTTPS endpoint with an internal DNS hostname no
+        // longer inherits implicit private access: without both gates it fails
+        // closed, and it is admitted only with the allowlist opt-in.
         let mut local_secrets = SecretScope::in_memory();
         local_secrets
             .set("LOCAL_API_KEY", "local-scoped-token")
@@ -2616,12 +2710,23 @@ mod tests {
         local_cfg.api_mode = "chat_completions".to_owned();
         local_cfg.base_url =
             Some("https://llm-router.inference.svc.cluster.local:443/v1".to_owned());
-        assert!(ProviderRouter::from_config(&local_cfg, &local_secrets, false).is_ok());
-
-        // local still rejects cloud metadata even though it sets effective_allow_private = true.
-        local_cfg.base_url = Some("https://169.254.169.254/v1".to_owned());
         assert!(matches!(
             ProviderRouter::from_config(&local_cfg, &local_secrets, false),
+            Err(HermesError::Security(_) | HermesError::Validation(_))
+        ));
+        assert!(matches!(
+            ProviderRouter::from_config(&local_cfg, &local_secrets, true),
+            Err(HermesError::Security(_) | HermesError::Validation(_))
+        ));
+        local_cfg.security.allow_private_urls = true;
+        local_cfg.security.allowed_private_provider_hosts =
+            vec!["llm-router.inference.svc.cluster.local".to_owned()];
+        assert!(ProviderRouter::from_config(&local_cfg, &local_secrets, true).is_ok());
+
+        // local still rejects cloud metadata even with the explicit opt-in.
+        local_cfg.base_url = Some("https://169.254.169.254/v1".to_owned());
+        assert!(matches!(
+            ProviderRouter::from_config(&local_cfg, &local_secrets, true),
             Err(HermesError::Security(_))
         ));
     }

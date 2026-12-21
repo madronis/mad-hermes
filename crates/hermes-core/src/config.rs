@@ -1,6 +1,7 @@
 //! Typed `config.yaml` schema, dot-path getter/setter, and atomic persistence.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -524,7 +525,7 @@ const fn default_true() -> bool {
 }
 
 /// Security controls for externally retrieved artifacts and provider endpoints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
     /// Require HTTPS for remote downloads, while retaining HTTP loopback access
@@ -538,11 +539,32 @@ pub struct SecurityConfig {
     ///
     /// Defaults to `false`, preserving strict public-IP SSRF protection for
     /// configured provider `base_url` values. Setting this to `true` relaxes
-    /// only the private-address check: cloud metadata and link-local addresses
-    /// (`169.254.0.0/16`, `fe80::/10`) remain unconditionally blocked by
-    /// `SsrfPolicy` / `validate_provider_base_url`.
+    /// only the private-address check for loopback overrides and for hosts
+    /// that also appear in [`SecurityConfig::allowed_private_provider_hosts`]:
+    /// cloud metadata and link-local addresses (`169.254.0.0/16`,
+    /// `fe80::/10`, `fd00:ec2::254`, `100.100.100.200`,
+    /// `metadata.google.internal`, RFC 8215 local-use NAT64
+    /// `64:ff9b:1::/48`) remain unconditionally blocked by `SsrfPolicy` /
+    /// `validate_provider_base_url`. Built-in loopback preset defaults (such
+    /// as the `local` provider) keep working without this opt-in, while every
+    /// other private, internal, or explicitly overridden loopback endpoint
+    /// requires it. This opt-in applies exclusively to provider endpoints;
+    /// web, browser, and other tool outbound policies remain fail-closed.
     #[serde(default)]
     pub allow_private_urls: bool,
+    /// Exact provider endpoint hosts admitted as private/internal destinations
+    /// when [`SecurityConfig::allow_private_urls`] is also enabled.
+    ///
+    /// Entries are trimmed, ASCII-lowercased, stripped of one optional trailing
+    /// dot, and canonicalized when they are IPv4 or IPv6 literals before exact
+    /// host comparison. Empty entries, control or whitespace characters,
+    /// wildcards (`*`), schemes, paths, ports, userinfo, malformed hostnames
+    /// (including labels with leading or trailing hyphens), and
+    /// metadata/link-local literals are rejected fail-closed. Built-in
+    /// loopback presets (`localhost`, `127.0.0.1`, `::1`) continue to work
+    /// without being listed.
+    #[serde(default)]
+    pub allowed_private_provider_hosts: Vec<String>,
 }
 
 impl Default for SecurityConfig {
@@ -550,8 +572,188 @@ impl Default for SecurityConfig {
         Self {
             require_https_downloads: true,
             allow_private_urls: false,
+            allowed_private_provider_hosts: Vec::new(),
         }
     }
+}
+
+impl SecurityConfig {
+    /// Normalize and validate every `allowed_private_provider_hosts` entry.
+    ///
+    /// Each entry is trimmed, ASCII-lowercased, stripped of one optional
+    /// trailing dot, and canonicalized when it is an IPv4 or IPv6 literal.
+    /// Duplicates are dropped while preserving declaration order. Malformed
+    /// hostnames and syntax return [`HermesError::Config`]; metadata and
+    /// link-local IPv4/IPv6 literals return [`HermesError::Security`] because
+    /// they can never be allowlisted.
+    pub fn normalized_allowed_private_provider_hosts(&self) -> HermesResult<Vec<String>> {
+        normalize_allowed_private_provider_hosts(&self.allowed_private_provider_hosts)
+    }
+}
+
+/// Normalize and validate one `security.allowed_private_provider_hosts` entry.
+///
+/// Returns the canonical host form used for exact matching against provider URL
+/// hosts: trimmed, ASCII-lowercased, without one optional trailing dot, and
+/// without brackets for IPv6 literals. Empty entries, control or whitespace
+/// characters, wildcards, schemes, paths, ports, userinfo, malformed hostnames,
+/// and unconditionally blocked metadata or link-local literals fail closed.
+pub fn normalize_allowed_private_provider_host(raw: &str) -> HermesResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HermesError::Config(
+            "security.allowed_private_provider_hosts entries must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(|character| {
+        character.is_control()
+            || character.is_whitespace()
+            || matches!(character, '*' | '/' | '\\' | '@' | '?' | '#' | '%')
+    }) {
+        return Err(HermesError::Config(format!(
+            "security.allowed_private_provider_hosts entry '{trimmed}' contains forbidden characters"
+        )));
+    }
+    let (candidate, bracketed) = if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    {
+        (inner, true)
+    } else {
+        if trimmed.contains(['[', ']']) {
+            return Err(HermesError::Config(format!(
+                "security.allowed_private_provider_hosts entry '{trimmed}' is not a valid hostname or IPv6 literal"
+            )));
+        }
+        (trimmed, false)
+    };
+    if candidate.is_empty() {
+        return Err(HermesError::Config(format!(
+            "security.allowed_private_provider_hosts entry '{trimmed}' is not a valid hostname"
+        )));
+    }
+    if bracketed || candidate.contains(':') {
+        let address: Ipv6Addr = candidate.parse().map_err(|_| {
+            HermesError::Config(format!(
+                "security.allowed_private_provider_hosts entry '{trimmed}' is not a valid hostname or IPv6 literal"
+            ))
+        })?;
+        if is_forbidden_metadata_or_link_local_v6(address) {
+            return Err(HermesError::Security(format!(
+                "security.allowed_private_provider_hosts entry '{trimmed}' names a blocked link-local, metadata, or special-use address"
+            )));
+        }
+        return Ok(address.to_string());
+    }
+    let host = candidate.strip_suffix('.').unwrap_or(candidate);
+    if host.is_empty() || host.len() > 253 {
+        return Err(HermesError::Config(format!(
+            "security.allowed_private_provider_hosts entry '{trimmed}' has an invalid hostname length"
+        )));
+    }
+    if host
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        let address: Ipv4Addr = host.parse().map_err(|_| {
+            HermesError::Config(format!(
+                "security.allowed_private_provider_hosts entry '{trimmed}' is not a valid IPv4 literal or hostname"
+            ))
+        })?;
+        if is_forbidden_metadata_or_link_local_v4(address) {
+            return Err(HermesError::Security(format!(
+                "security.allowed_private_provider_hosts entry '{trimmed}' names a blocked link-local, metadata, or special-use address"
+            )));
+        }
+        return Ok(address.to_string());
+    }
+    let normalized = host.to_ascii_lowercase();
+    if normalized.split('.').any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
+    }) {
+        return Err(HermesError::Config(format!(
+            "security.allowed_private_provider_hosts entry '{trimmed}' must contain 1-63 byte labels of [a-z0-9_-] that start and end with an alphanumeric"
+        )));
+    }
+    if is_forbidden_metadata_hostname(&normalized) {
+        return Err(HermesError::Security(format!(
+            "security.allowed_private_provider_hosts entry '{trimmed}' names a blocked metadata host"
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Normalize and deduplicate every `security.allowed_private_provider_hosts` entry.
+pub fn normalize_allowed_private_provider_hosts(hosts: &[String]) -> HermesResult<Vec<String>> {
+    let mut normalized = Vec::with_capacity(hosts.len());
+    let mut seen = BTreeSet::new();
+    for raw in hosts {
+        let host = normalize_allowed_private_provider_host(raw)?;
+        if seen.insert(host.clone()) {
+            normalized.push(host);
+        }
+    }
+    Ok(normalized)
+}
+
+fn is_forbidden_metadata_hostname(hostname: &str) -> bool {
+    const BLOCKED: &[&str] = &[
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data.ec2.internal",
+    ];
+    BLOCKED.iter().any(|blocked| {
+        hostname == *blocked
+            || hostname
+                .strip_suffix(blocked)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+fn is_forbidden_metadata_or_link_local_v4(address: Ipv4Addr) -> bool {
+    address.is_link_local()
+        || address.octets()[0] == 0
+        || address.is_broadcast()
+        || address.is_multicast()
+        || address == Ipv4Addr::new(100, 100, 100, 200)
+}
+
+fn is_forbidden_metadata_or_link_local_v6(address: Ipv6Addr) -> bool {
+    if address.is_unicast_link_local()
+        || address.is_unspecified()
+        || address.is_multicast()
+        || address == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+    {
+        return true;
+    }
+    if let Some(mapped) = address.to_ipv4_mapped() {
+        return is_forbidden_metadata_or_link_local_v4(mapped);
+    }
+    let segments = address.segments();
+    // RFC 8215 NAT64 local-use prefix (64:ff9b:1::/48): the locally
+    // administered translation table can map to metadata or link-local IPv4
+    // destinations, so the entire prefix is unconditionally blocked rather
+    // than decoded for an embedded IPv4 address.
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+        return true;
+    }
+    let embedded = match segments {
+        [0, 0, 0, 0, 0xffff, 0, hi, lo] | [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] => {
+            Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+        }
+        [0, 0, 0, 0, 0, 0, hi, lo] if (hi, lo) != (0, 0) && (hi, lo) != (0, 1) => {
+            Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+        }
+        _ => None,
+    };
+    embedded.is_some_and(is_forbidden_metadata_or_link_local_v4)
 }
 
 /// UI, theme, and localization configuration.
@@ -1937,6 +2139,7 @@ impl HermesConfig {
     pub fn validate(&self) -> HermesResult<()> {
         self.validate_upstream_shadowing()?;
         reject_auxiliary_control_collisions(&self.auxiliary, &self.auxiliary_controls)?;
+        self.security.normalized_allowed_private_provider_hosts()?;
         if self.max_iterations == 0 || self.max_iterations > 2000 {
             return Err(HermesError::Config(
                 "max_iterations must be within 1..=2000".to_owned(),
@@ -3210,6 +3413,136 @@ mod tests {
             serde_yaml_ng::from_str::<HermesConfig>("security:\n  allow_private_urls: \"yes\"\n")
                 .unwrap_err();
         assert!(malformed.to_string().contains("boolean"), "{malformed}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn security_allowed_private_provider_hosts_defaults_empty_and_validates_entries()
+    -> HermesResult<()> {
+        let defaults = SecurityConfig::default();
+        assert_eq!(
+            defaults.allowed_private_provider_hosts,
+            Vec::<String>::new()
+        );
+        assert!(!defaults.allow_private_urls);
+
+        let legacy: HermesConfig = serde_yaml_ng::from_str("model: gpt-4o\n")?;
+        assert_eq!(
+            legacy.security.allowed_private_provider_hosts,
+            Vec::<String>::new()
+        );
+        let omitted: HermesConfig = serde_yaml_ng::from_str("security: {}\n")?;
+        assert_eq!(
+            omitted.security.allowed_private_provider_hosts,
+            Vec::<String>::new()
+        );
+
+        let config: HermesConfig = serde_yaml_ng::from_str(concat!(
+            "security:\n",
+            "  allow_private_urls: true\n",
+            "  allowed_private_provider_hosts:\n",
+            "    - \" Router.Internal.Local. \"\n",
+            "    - \"10.0.0.5\"\n",
+            "    - \"[fd00::1]\"\n",
+            "    - \"router.internal.local\"\n",
+        ))?;
+        assert!(config.security.allow_private_urls);
+        config.validate()?;
+        assert_eq!(
+            config
+                .security
+                .normalized_allowed_private_provider_hosts()?,
+            vec![
+                "router.internal.local".to_owned(),
+                "10.0.0.5".to_owned(),
+                "fd00::1".to_owned(),
+            ]
+        );
+
+        let yaml = serde_yaml_ng::to_string(&config)?;
+        let reparsed: HermesConfig = serde_yaml_ng::from_str(&yaml)?;
+        assert_eq!(reparsed, config);
+
+        let mut updated = HermesConfig::default();
+        updated.set_dot_path(
+            "security.allowed_private_provider_hosts",
+            r#"["Router.Internal.Local."]"#,
+        )?;
+        assert_eq!(
+            updated.security.allowed_private_provider_hosts,
+            vec!["Router.Internal.Local.".to_owned()]
+        );
+        assert!(
+            updated
+                .set_dot_path("security.allowed_private_provider_hosts", r#"["*"]"#)
+                .is_err()
+        );
+
+        for malformed in [
+            "",
+            " ",
+            "foo bar",
+            "router.local\tx",
+            "*.internal.local",
+            "10.0.0.5:443",
+            "https://10.0.0.5/v1",
+            "10.0.0.5/v1",
+            "user@10.0.0.5",
+            "router..local",
+            "router.local\\evil",
+            "-router.internal",
+            "router-.internal",
+            "-router-.internal",
+        ] {
+            let mut candidate = HermesConfig::default();
+            candidate.security.allowed_private_provider_hosts = vec![malformed.to_owned()];
+            let error = candidate.validate().unwrap_err();
+            assert!(
+                matches!(error, HermesError::Config(_)),
+                "{malformed:?}: {error}"
+            );
+        }
+
+        for blocked in [
+            "169.254.169.254",
+            "169.254.10.20",
+            "100.100.100.200",
+            "0.0.0.0",
+            "fe80::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1::a9fe:a9fe",
+            "[64:ff9b:1::a9fe:a9fe]",
+            "64:ff9b:1::",
+            "metadata.google.internal",
+            "metadata.google.internal.",
+            "metadata.goog",
+            "metadata",
+        ] {
+            let mut candidate = HermesConfig::default();
+            candidate.security.allowed_private_provider_hosts = vec![blocked.to_owned()];
+            let error = candidate.validate().unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{blocked:?}: {error}"
+            );
+        }
+
+        for allowed in [
+            "10.0.0.5",
+            "172.16.0.10",
+            "192.168.1.20",
+            "fd00::1",
+            "[fd00::1]",
+            "Router.Internal.Local.",
+        ] {
+            let mut candidate = HermesConfig::default();
+            candidate.security.allowed_private_provider_hosts = vec![allowed.to_owned()];
+            candidate.validate()?;
+        }
 
         Ok(())
     }

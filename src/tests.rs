@@ -3935,3 +3935,160 @@ mod deployment_contract_tests {
         (format!("http://{address}/mcp"), authorization)
     }
 }
+
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
+mod provider_allowlist_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use clap::Parser;
+    use hermes_browser::BrowserUrlPolicy;
+    use hermes_core::{HermesConfig, HermesError, HermesHome, SecretScope};
+    use hermes_providers::ProviderRouter;
+    use hermes_security::{ApprovalEngine, PathPolicy, SsrfPolicy};
+    use hermes_skills::SkillManager;
+    use hermes_storage::StateStore;
+    use hermes_terminal::{BackgroundProcessRegistry, LocalTerminal, TerminalBackend};
+    use hermes_tools::{Tool, ToolContext, WebFetchTool, WebSearchTool};
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    use crate::Cli;
+    use crate::app::Environment;
+
+    fn provider_allowlist_config() -> HermesConfig {
+        serde_yaml_ng::from_str(concat!(
+            "provider: compatible\n",
+            "model: internal-model\n",
+            "base_url: https://10.0.0.5:443/v1\n",
+            "security:\n",
+            "  allow_private_urls: true\n",
+            "  allowed_private_provider_hosts:\n",
+            "    - \"10.0.0.5\"\n",
+            "    - \" Router.Internal.Local. \"\n",
+        ))
+        .unwrap()
+    }
+
+    fn tool_context(root: &Path) -> ToolContext {
+        let home = HermesHome::new(root.join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::new(root.to_path_buf()));
+        ToolContext {
+            workspace_root: root.to_path_buf(),
+            hermes_home: home.clone(),
+            path_policy: PathPolicy::new(root).unwrap(),
+            approval: ApprovalEngine::new(hermes_core::ApprovalConfig {
+                mode: hermes_core::ApprovalMode::Yolo,
+                ..hermes_core::ApprovalConfig::default()
+            })
+            .unwrap(),
+            store: Arc::new(StateStore::open_in_memory().unwrap()),
+            skills: Arc::new(SkillManager::new(&home, Vec::new())),
+            terminal,
+            bg_processes: Arc::new(BackgroundProcessRegistry::new(root.to_path_buf())),
+            session_id: hermes_core::SessionId::generate(),
+            call_id: None,
+            secrets: Arc::new(SecretScope::in_memory()),
+            delegation_depth: 0,
+            max_delegation_depth: 2,
+            subagent_runner: None,
+        }
+    }
+
+    fn refused_targets() -> [&'static str; 7] {
+        [
+            "http://127.0.0.1:8080/",
+            "http://localhost:8080/",
+            "https://10.0.0.5/v1",
+            "https://router.internal.local/v1",
+            "https://[fd00::1]/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://metadata.google.internal/",
+        ]
+    }
+
+    #[tokio::test]
+    async fn app_provider_opt_in_stays_scoped_to_providers_and_outbound_policies_fail_closed() {
+        let config = provider_allowlist_config();
+        assert!(config.security.allow_private_urls);
+        config.validate().unwrap();
+
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("COMPATIBLE_API_KEY", "fixture-internal-router-key")
+            .unwrap();
+        let router = ProviderRouter::from_config(&config, &secrets, true)
+            .expect("allowlisted private provider endpoint must construct");
+        assert_eq!(router.primary().name(), "compatible");
+
+        // Full App construction path honors the provider allowlist.
+        let directory = tempdir().unwrap();
+        let home_path = directory.path().join("home");
+        let home_arg = home_path.to_str().unwrap().to_owned();
+        let home = HermesHome::new(home_path, "default").unwrap();
+        home.ensure_layout().unwrap();
+        let environment = Environment {
+            home,
+            config: config.clone(),
+            secrets: Arc::new(secrets),
+        };
+        let cli = Cli::try_parse_from(["hermes", "--home", home_arg.as_str(), "chat"]).unwrap();
+        let runtime = environment.build_agent(&cli).await.unwrap();
+        assert!(runtime.tool_names.iter().any(|name| name == "web_fetch"));
+        assert!(runtime.tool_names.iter().any(|name| name == "browser"));
+
+        // Browser outbound policy remains strictly fail-closed.
+        let browser_policy = BrowserUrlPolicy::default();
+        assert!(!browser_policy.allow_private());
+        for target in refused_targets() {
+            let error = browser_policy
+                .validate_url(target)
+                .expect_err("browser policy must refuse private targets");
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{target}: expected Security error, got {error}"
+            );
+        }
+
+        // Shared SsrfPolicy and web tools used by the App never inherit the
+        // provider-only opt-in or allowlist.
+        let ctx = tool_context(directory.path());
+        for target in refused_targets() {
+            let policy_error = SsrfPolicy::validate_url(target, false)
+                .expect_err("fail-closed SSRF policy must refuse private targets");
+            assert!(
+                matches!(policy_error, HermesError::Security(_)),
+                "{target}: expected Security error, got {policy_error}"
+            );
+
+            let fetch_tool = WebFetchTool::new();
+            assert!(!fetch_tool.allow_private());
+            let fetch_error = fetch_tool
+                .execute(json!({ "url": target }), &ctx)
+                .await
+                .expect_err("web_fetch must refuse private targets");
+            assert!(
+                matches!(fetch_error, HermesError::Security(_)),
+                "{target}: expected Security error, got {fetch_error}"
+            );
+        }
+
+        for endpoint in [
+            "http://127.0.0.1:9/search",
+            "https://10.0.0.5/search",
+            "http://169.254.169.254/latest/meta-data",
+            "http://metadata.google.internal/search",
+        ] {
+            let search_tool = WebSearchTool::new(Some(endpoint.to_owned()));
+            let search_error = search_tool
+                .execute(json!({ "query": "allowlist-scope" }), &ctx)
+                .await
+                .expect_err("web_search must refuse private endpoints");
+            assert!(
+                matches!(search_error, HermesError::Security(_)),
+                "{endpoint}: expected Security error, got {search_error}"
+            );
+        }
+    }
+}
