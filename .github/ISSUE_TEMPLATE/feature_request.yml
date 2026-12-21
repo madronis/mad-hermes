@@ -1,0 +1,62 @@
+name: Feature request
+description: Propose a capability for this port of Hermes Agent.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the proposal. This project is an unofficial Rust port of
+        Hermes Agent, so requests fall into two buckets: **parity** with
+        upstream Hermes Agent, and **port-specific** capabilities that
+        upstream does not have. Please say which one this is — it changes how
+        the request is evaluated.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do that this port does not support today?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: What you would like to happen instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Parity with upstream Hermes Agent
+        - Port-specific capability (no upstream counterpart)
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: upstream-reference
+    attributes:
+      label: >-
+        If this is parity-related, which upstream capability and which
+        `PARITY.md` row?
+      description: >-
+        Parity work is tracked row by row in `PARITY.md`. If you know the
+        upstream capability (and the row status there), reference it. Leave
+        empty for port-specific requests.
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other ways you considered solving this, including existing workarounds.
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Anything else that helps evaluate the request. No secrets or credentials.
+    validations:
+      required: false

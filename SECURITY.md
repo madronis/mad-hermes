@@ -1,234 +1,250 @@
-# Hermes Agent Security Policy
+# Security Policy
 
-This document describes Hermes Agent's trust model, names the one
-security boundary the project treats as load-bearing, and defines the
-scope for vulnerability reports.
+This document describes the security posture of **Hermes — an unofficial
+Rust port of Hermes Agent**. It names the one security boundary the
+project treats as load-bearing, defines the scope for vulnerability
+reports, describes what the CI and release pipelines actually verify, and
+gives the exact commands for verifying release artifacts. It is written
+for operators and reporters: read §2 and §3 before submitting a report.
 
 ## 1. Reporting a Vulnerability
 
-Report privately via [GitHub Security Advisories](https://github.com/NousResearch/hermes-agent/security/advisories/new)
-or **security@nousresearch.com**. Do not open public issues for
-security vulnerabilities. **Hermes Agent does not operate a bug
-bounty program.**
+Report privately to **`TODO(owner):security-contact`**. Once the owner
+enables GitHub private vulnerability reporting
+(`TODO(owner):private-vuln-reporting`), that channel is preferred for
+advisory tracking. **Do not open public issues for security
+vulnerabilities.** This project does not operate a bug bounty program.
 
 A useful report includes:
 
 - A concise description and severity assessment.
 - The affected component, identified by file path and line range
-  (e.g. `path/to/file.py:120-145`).
-- Environment details (`hermes --version`, commit SHA, OS, Python
-  version).
+  (e.g. `crates/hermes-gateway/src/server.rs:120-145`).
+- Environment details: the `hermes --version` output, the commit SHA or
+  release tag, the target triple, and how the binary was obtained
+  (release archive, self-built, container).
 - A reproduction against `main` or the latest release.
 - A statement of which trust boundary in §2 is crossed.
 
-Please read §2 and §3 before submitting. Reports that demonstrate
-limits of an in-process heuristic this policy does not treat as a
-boundary will be closed as out-of-scope under §3 — but see §3.2:
-they are still welcome as regular issues or pull requests, just not
+Reports that demonstrate limits of an in-process heuristic this policy
+does not treat as a boundary will be closed as out-of-scope under §3.2 —
+but they are still welcome as regular issues or pull requests, just not
 through the private security channel.
 
 ---
 
 ## 2. Trust Model
 
-Hermes Agent is a single-tenant personal agent. Its posture is
-layered, and the layers are not equally load-bearing. Reporters and
-operators should reason about them in the same terms.
+Hermes is a single-tenant personal agent implemented as a pure-Rust
+workspace: one native `hermes` binary composing 16 library crates, with
+`#![forbid(unsafe_code)]` in every crate. The runtime ships no interpreter;
+the bundled skills mirrored from upstream (see
+`UPSTREAM_ATTRIBUTION.md`) are data until an operator invokes them, and
+skill scripts that call Python require a host interpreter that the release
+image does not include. Rust's memory safety removes whole bug classes
+from the agent process, but it does not change the boundary analysis
+below: nothing in-process contains an adversarial model.
 
 ### 2.1 Definitions
 
-- **Agent process.** The Python interpreter running Hermes Agent,
-  including any Python modules it has loaded (skills, plugins,
-  hook handlers).
-- **Terminal backend.** A pluggable execution target for the
-  `terminal()` tool. The default runs commands directly on the host.
-  Other backends run commands inside a container, cloud sandbox, or
-  remote host.
+- **Agent process.** The native `hermes` binary the operator runs,
+  including every crate it loaded, plus any subprocesses it spawns on the
+  operator's behalf (terminal commands, code-execution kernels, MCP
+  stdio servers, skill scripts).
+- **Terminal backend.** A pluggable execution target for the `terminal()`
+  tool: `Local` (default, runs on the host), `Docker`, `SSH`,
+  `Kubernetes`, or a cloud sandbox (`Modal`, `Daytona`, `Vercel
+  Sandbox`). The `code_execution` tool runs through the sandbox backends.
 - **Input surface.** Any channel through which content enters the
-  agent's context: operator input, web fetches, email, gateway
-  messages, file reads, MCP server responses, tool results.
+  agent's context: operator input, web fetches, browser sessions, gateway
+  messages, platform messages, file reads, MCP server responses, tool
+  results, skill content.
 - **Trust envelope.** The set of resources an operator has implicitly
-  granted Hermes Agent access to by running it — typically, whatever
-  the operator's own user account can reach on the host.
-- **Stance.** An explicit statement in Hermes Agent's documentation
-  or code about how a consuming layer (adapter, UI, file writer,
-  shell) should treat agent output — e.g. "the dashboard renders
-  agent output as inert HTML."
+  granted Hermes access to by running it — typically, whatever the
+  operator's own user account can reach on the host.
+- **Stance.** An explicit statement in this project's documentation or
+  code about how a consuming layer (adapter, UI, file writer, shell)
+  should treat agent output — e.g. "the web dashboard serves agent output
+  under a strict `Content-Security-Policy`".
 
 ### 2.2 The Boundary: OS-Level Isolation
 
-**The only security boundary against an adversarial LLM is the
+**The only security boundary against an adversarial model is the
 operating system.** Nothing inside the agent process constitutes
-containment — not the approval gate, not output redaction, not any
-pattern scanner, not any tool allowlist. Any in-process component
-that screens LLM output is a heuristic operating on an
-attacker-influenced string, and this policy treats it as such.
-
-Hermes Agent supports two OS-level isolation postures. They address
-different threats and an operator should choose deliberately.
+containment — not the approval gate, not output redaction, not the
+skills scanner, not `PathPolicy`, not any tool allowlist. Any in-process
+component that screens model output is a heuristic operating on an
+attacker-influenced string, and this policy treats it as such. Hermes
+supports two OS-level isolation postures; an operator should choose
+deliberately.
 
 #### Terminal-backend isolation
 
-A non-default terminal backend runs LLM-emitted shell commands
-inside a container, remote host, or cloud sandbox. The file tools
-(`read_file`, `write_file`, `patch`) also run through this backend,
-since they are implemented on top of the shell contract — they
-cannot reach paths the backend doesn't expose.
+A non-default terminal backend runs model-emitted shell commands inside
+a container, remote host, or cloud sandbox. The native file tools
+(`read_file`, `write_file`, `patch`) are not shell-based in this port;
+they are confined in the agent process by the fail-closed `PathPolicy`
+(canonicalized workspace roots, symlink-escape rejection).
 
-What this confines: anything the agent does by issuing shell or
-file operations. What this does **not** confine: everything the
-agent does in its own Python process. That includes the
-code-execution tool (spawned as a host subprocess), MCP subprocesses
-(spawned from the agent's environment), plugin loading, hook
-dispatch, and skill loading (all imported into the agent
-interpreter).
+What this confines: anything the agent does by issuing shell operations
+through the backend, and remote code execution through the sandbox
+backends. What this does **not** confine: everything else the agent does
+in its own process and on the host it runs on — the `Local` file tools,
+MCP stdio subprocesses spawned from the agent's environment, skill
+scripts the agent invokes, and any other subprocess that is not routed
+through the sandbox backends.
 
 Terminal-backend isolation is the right posture when the concern is
-LLM-emitted destructive shell or unwanted file-tool writes, and the
-operator is otherwise trusted.
+model-emitted destructive shell or unwanted writes, and the operator is
+otherwise trusted.
 
 #### Whole-process wrapping
 
 Whole-process wrapping runs the entire agent process tree inside a
-sandbox. Every code path — shell, code-execution, MCP, file tools,
-plugins, hooks, skill loading — is subject to the same filesystem,
-network, process, and (where applicable) inference policy.
+sandbox of the operator's choosing (container runtime, VM, or sandboxing
+supervisor), so every code path — shell, code execution, MCP, file
+tools, skill scripts — is subject to the same filesystem, network, and
+process policy. The project ships a hardened `Containerfile` for this
+posture: a digest-pinned multi-stage build whose runtime image adds only
+`ca-certificates` and executes as non-root UID/GID `65532:65532`.
 
-Hermes Agent supports this in two ways:
-
-- **Hermes Agent's own Docker image and Compose setup.** Lighter-
-  weight; the agent runs in a standard container with operator-
-  configured mounts and network policy.
-- **[NVIDIA OpenShell](https://github.com/NVIDIA/OpenShell)**.
-  OpenShell provides per-session sandboxes with declarative policy
-  across filesystem, network (L7 egress), process/syscall, and
-  inference-routing layers. Network and inference policies are
-  hot-reloadable. Credentials are injected from a Provider store
-  and never touch the sandbox filesystem.
-
-Under a whole-process wrapper, Hermes Agent's in-process heuristics
-(§2.4) function as accident-prevention layered on top of a real
-boundary. This is the supported posture when the agent ingests
+Whole-process wrapping is the supported posture when the agent ingests
 content from surfaces the operator does not control — the open web,
-inbound email, multi-user channels, untrusted MCP servers — and for
-production or shared deployments.
-
-Operators running the default local backend with untrusted input
-surfaces, or running a terminal-backend sandbox and expecting it to
-contain code paths that don't go through the shell, are operating
-outside the supported security posture.
+inbound platform messages, untrusted MCP servers — and for production or
+shared deployments. Operators running the `Local` backend with untrusted
+input surfaces, or running a terminal-backend sandbox and expecting it to
+contain code paths that do not go through it, are operating outside the
+supported security posture.
 
 ### 2.3 Credential Scoping
 
-Hermes Agent filters the environment it passes to its lower-trust
-in-process components: shell subprocesses, MCP subprocesses,
-cron job scripts, and the code-execution child. Credentials like
-provider API keys and gateway tokens are stripped by default;
-variables explicitly declared by the operator or by a loaded
-skill are passed through.
+Hermes filters the environment it passes to lower-trust subprocesses:
+terminal commands and sandbox executions run under cleaned environments
+(`LD_PRELOAD`/`PATH` hygiene), and provider credentials are held in
+`Zeroizing` secret scopes and scrubbed by the `Redactor` from logs, tool
+outputs, CLI errors, voice transcripts, and persisted trajectories.
+Credential files are written with tight permissions; secrets never belong
+in the main config or in version control.
 
-This reduces casual exfiltration. It is not containment. Any
-component running inside the agent process (skills, plugins, hook
-handlers) can read whatever the agent itself can read, including
-in-memory credentials. The mitigation against a compromised
-in-process component is operator review before install (§2.4,
-§2.5), not environment scrubbing.
+This reduces casual exfiltration. It is not containment. Any component
+running inside the agent process can read whatever the agent itself can
+read, including in-memory credentials. The mitigation against a
+compromised in-process component is operator review before install
+(§2.5), not environment scrubbing.
 
 ### 2.4 In-Process Heuristics
 
-The following components screen or warn about LLM behavior. They
-are useful. They are not boundaries.
+The following components screen or warn about model behavior. They are
+useful. They are not boundaries.
 
-- The **approval gate** detects common destructive shell patterns
-  and prompts the operator before execution. Shell is Turing-
-  complete; a denylist over shell strings is structurally
+- The **approval gate** (four approval modes) detects common destructive
+  shell patterns and prompts the operator before execution. Shell is
+  Turing-complete; a denylist over shell strings is structurally
   incomplete. The gate catches cooperative-mode mistakes, not
   adversarial output.
-- **Output redaction** strips secret-like patterns from display.
-  A motivated output producer will defeat it.
-- **Skills Guard** scans installable skill content for injection
-  patterns. It is a review aid; the boundary for third-party skills
-  is operator review before install. Reviewing a skill means
-  reading its Python code and scripts, not just its SKILL.md
-  description — skills execute arbitrary Python at import time.
+- **Output redaction** strips secret-like patterns from display and
+  persistence. A motivated output producer can defeat it.
+- The **skills security scanner** statically scans installable skills
+  against a 14-plus-rule security ruleset. It is a review aid; the
+  boundary for third-party skills is operator review before install.
 
-### 2.5 Plugin Trust Model
+### 2.5 Skills and Plugins
 
-Plugins load into the agent process and run with full agent
-privileges: they can read the same credentials, call the same
-tools, register the same hooks, and import the same modules as
-anything shipped in-tree. The boundary for third-party plugins is
-operator review before install — the same rule as skills (§2.4),
-called out separately because plugins are architecturally heavier
-and often ship their own background services, network listeners,
-and dependencies.
+Skills and plugins are operator-installed content, not part of the trust
+surface:
 
-A malicious or buggy plugin is not a vulnerability in Hermes Agent
-itself. Bugs in Hermes Agent's plugin-install or plugin-discovery
-path that prevent the operator from seeing what they're installing
-are in scope under §3.1.
+- **Skills** execute scripts (including the Python files in the mirrored
+  `skills/` and `optional-skills/` trees) only when invoked, using the
+  host's interpreters. Reviewing a skill means reading its scripts, not
+  just its manifest. Skills Hub packages are SHA-256 content-addressed,
+  installs refuse symlinks, and scanner output is a review aid.
+- **Plugins** are local, capability-guarded, and recorded in a SHA-256
+  verified lockfile; they run with the agent's privileges on the
+  operator's machine.
+
+A malicious or buggy skill or plugin is not a vulnerability in Hermes
+itself. Bugs in the skill-install or plugin-install path that prevent
+the operator from seeing what they are installing are in scope under
+§3.1.
 
 ### 2.6 External Surfaces
 
-An **external surface** is any channel outside the local agent
-process through which a caller can dispatch agent work, resolve
-approvals, or receive agent output. Each surface has its own
-authorization model, but the rules below apply uniformly.
+An **external surface** is any channel outside the local agent process
+through which a caller can dispatch agent work, resolve approvals, or
+receive agent output. Each surface has its own authorization model, but
+the rules below apply uniformly.
 
-**Surfaces in Hermes Agent:**
+**Surfaces in this port:**
 
-- **Gateway platform adapters.** Most messaging integrations ship as
-  bundled plugins under `plugins/platforms/<name>/` (Telegram, Discord,
-  Slack, email, SMS, etc.). Shared base types and a smaller set of
-  legacy/direct adapters live under `gateway/platforms/`
-  (`base.py`, Signal, API server, webhooks, …), with discovery and
-  deferred loading via `gateway/platform_registry.py`.
-- **Network-exposed HTTP surfaces.** The API server adapter, the
-  dashboard plugin, the kanban plugin's HTTP endpoints, and any
-  other plugin that binds a listening socket.
-- **Editor / IDE adapters.** The ACP adapter (`acp_adapter/`) and
-  equivalent integrations that accept requests from a local client
-  process.
-- **The TUI gateway (`tui_gateway/`).** JSON-RPC backend for the
-  Ink terminal UI, reached over local IPC.
+- **The gateway** (`hermes gateway serve`): the runtime-mounted HTTP
+  surface — an OpenAI-compatible API with constant-time bearer-token
+  verification, WebSocket JSON-RPC endpoints (`/ws`, `/api/ws`), and
+  the webhook routes the running server actually mounts
+  (`/webhooks/{platform}` and `/webhooks/msgraph`, with constant-time
+  HMAC-SHA256 verification, including the WhatsApp `hub.challenge` and
+  Microsoft Graph `validationToken` endpoints).
+- **The opt-in A2A API** (`crates/hermes-gateway/src/a2a.rs`), a second
+  runtime surface: when the gateway configuration enables
+  `gateway.a2a` with a scoped bearer token, the gateway serve path
+  (`src/commands.rs:3368-3374`) mounts `POST /a2a`, a bounded
+  JSON-RPC endpoint that dispatches agent work via `tasks/send` (plus
+  `tasks/get` and `tasks/cancel` for task state), guarded by its own
+  independent bearer authentication — a token separate from the
+  gateway's — and serves the public `GET /.well-known/agent.json`
+  agent card, which advertises the authentication scheme without
+  disclosing credentials. A2A stays unmounted unless explicitly
+  enabled; enabling it without a configured token fails closed at
+  startup.
+- **Chat platform adapters**, in two distinct classes. The
+  webhook-mounted adapters (Telegram, Discord, Slack, WhatsApp Cloud
+  API, Microsoft Graph/Teams) are layered above the running gateway,
+  each behind a per-platform pairing gate with bounded, idempotent
+  delivery. The remaining `crates/hermes-platforms` adapters (ntfy,
+  Matrix, Mattermost, and the other extended platforms) are
+  library-only outbound delivery adapters with no gateway webhook
+  route mounted by the running server; `hermes gateway platforms`
+  advertises their configured status for inspection only
+  (`src/commands_extra.rs`).
+- **The web dashboard**: the React single-page application served by the
+  gateway under a strict `Content-Security-Policy` plus
+  `X-Frame-Options: DENY`, `nosniff`, and `no-referrer` headers.
+- **Editor / local-IPC surfaces**: ACP over stdio, and the terminal UI —
+  reached from the operator's own user account.
 
 **Uniform rules:**
 
-1. **Authorization is required at every surface that crosses a
-   trust boundary.** For messaging and network HTTP surfaces, the
-   boundary is the network: authorization means an operator-
-   configured caller allowlist. For editor and local-IPC surfaces
-   (ACP, TUI gateway), the boundary is the host's user account:
-   authorization means relying on OS-level access control (file
-   permissions, loopback-only binds) and not exposing the surface
-   beyond the local user without an explicit network auth layer.
-2. **An allowlist is required for every enabled network-exposed
-   adapter.** Adapters must refuse to dispatch agent work, resolve
-   approvals, or relay output until an allowlist is set. Code paths
-   that fail open when no allowlist is configured are code bugs in
-   scope under §3.1.
+1. **Authorization is required at every surface that crosses a trust
+   boundary.** For network surfaces the boundary is the network:
+   authorization means the configured bearer token, webhook signature,
+   or platform pairing. For local-IPC surfaces (ACP, TUI) the boundary
+   is the host's user account: authorization means relying on OS-level
+   access control and loopback binds, and not exposing the surface
+   beyond the local user without an explicit network authorization
+   layer.
+2. **Every enabled network-exposed surface must have its authorization
+   configured.** Code paths that fail open when authorization is
+   unconfigured are code bugs in scope under §3.1.
 3. **Session identifiers are routing handles, not authorization
-   boundaries.** Knowing another caller's session ID does not grant
-   access to their approvals or output; authorization is always
-   re-checked against the allowlist (or OS-level equivalent).
+   boundaries.** Authorization is always re-checked against the
+   configured credentials; knowing another caller's session ID grants
+   nothing.
 4. **Within the authorized set, all callers are equally trusted.**
-   Hermes Agent does not model per-caller capabilities inside a
-   single adapter. Operators who need capability separation should
-   run separate agent instances with separate allowlists.
    **Profiles are not tenants.** Every profile under one OS user is
-   inside the same trust envelope: an authorized dashboard/`serve`
-   caller, and the agent itself, can reach any sibling profile's
-   files. `serve`/`dashboard --isolated` is a routing and operations
-   convenience (a dedicated server that lists only its launch
-   profile), not an authorization boundary. Isolating users from each
-   other requires separate OS users or containers (§2.2); reports that
-   an `--isolated` server reaches a sibling profile are out of scope
-   (§3.2).
+   inside the same trust envelope: an authorized gateway caller, and the
+   agent itself, can reach any sibling profile's files. Isolating users
+   from each other requires separate OS users or containers (§2.2);
+   reports that an authorized caller reaches a sibling profile are out
+   of scope (§3.2).
 5. **Binding a local-only surface to a non-loopback interface is a
-   break-glass operator decision (§3.2).** The dashboard and other
-   plugin HTTP servers default to loopback; exposing them via
-   `--host 0.0.0.0` or equivalent makes public-exposure hardening
-   (§4) the operator's responsibility.
+   break-glass operator decision (§3.2).** The gateway and dashboard
+   default to loopback; exposing them via `--bind 0.0.0.0` or
+   equivalent makes public-exposure hardening (§4) the operator's
+   responsibility. The one shipped exception is the container image,
+   whose default command runs the gateway with `--bind 0.0.0.0` so it
+   stays reachable through container service networking; startup
+   fails closed on that non-loopback bind unless gateway bearer
+   authentication is configured, and the operator can explicitly
+   override the default.
 
 ---
 
@@ -236,127 +252,121 @@ authorization model, but the rules below apply uniformly.
 
 ### 3.1 In Scope
 
-- Escape from a declared OS-level isolation posture (§2.2): an
-  attacker-controlled code path reaching state that the posture
-  claimed to confine.
-- Unauthorized external-surface access: a caller outside the
-  configured authorization set (allowlist, or OS-level equivalent
-  for local-IPC surfaces) dispatching work, receiving output, or
-  resolving approvals (§2.6).
-- Credential exfiltration: leakage of operator credentials or
-  session authorization material to a destination outside the
-  trust envelope, via a mechanism that should have prevented it
-  (environment scrubbing bug, adapter logging, transport error
-  that flushes credentials to an upstream, etc.).
-- Trust-model documentation violations: code behaving contrary to
-  what this policy, Hermes Agent's own documentation, or reasonable
-  operator expectations would predict — including cases where
-  Hermes Agent has documented a stance about how its output should
-  be rendered by a consuming layer (dashboard, gateway adapter,
-  file writer, shell) and a code path breaks that stance.
+- **Escape from a declared OS-level isolation posture (§2.2):** an
+  attacker-controlled code path reaching state that the posture claimed
+  to confine.
+- **Unauthorized external-surface access:** a caller outside the
+  configured authorization set (§2.6) dispatching work, receiving output,
+  or resolving approvals.
+- **Credential exfiltration:** leakage of operator credentials or session
+  authorization material to a destination outside the trust envelope, via
+  a mechanism that should have prevented it (redaction bug, environment
+  scrubbing bug, adapter logging, a transport error that flushes
+  credentials to an upstream).
+- **Trust-model documentation violations:** code behaving contrary to a
+  documented stance — including the fail-closed `PathPolicy` confinement,
+  the deny-by-default SSRF validation on outbound fetches (loopback,
+  RFC 1918, link-local/IMDS, Teredo, 6to4, and IPv4-mapped IPv6 targets,
+  with redirects disabled and DNS pinning), the SHA-256 pinning of MCP
+  tool descriptors and plugin/skill lockfiles, the constant-time
+  credential comparisons, or the dashboard's published
+  `Content-Security-Policy`.
 
 ### 3.2 Out of Scope
 
-"Out of scope" here means "not a security vulnerability under this
-policy." It does not mean "not worth reporting." Improvements to the
-in-process heuristics, hardening ideas, and UX fixes are welcome as
-regular issues or pull requests — the approval gate can always catch
-more patterns, redaction can always get smarter, adapter behavior
-can always be tightened. These items just don't go through the
-private-disclosure channel and don't receive advisories.
+"Out of scope" means "not a security vulnerability under this policy," not
+"not worth reporting." Improvements to the in-process heuristics,
+hardening ideas, and UX fixes are welcome as regular issues or pull
+requests; they just do not go through the private-disclosure channel.
 
-- **Bypasses of in-process heuristics (§2.4)** — approval-gate regex
-  bypasses, redaction bypasses, Skills Guard pattern bypasses, and
-  analogous reports against future heuristics. These components are
-  not boundaries; defeating them is not a vulnerability under this
-  policy.
-- **Prompt injection per se.** Getting the LLM to emit unusual
-  output — via injected content, hallucination, training artifacts,
-  or any other cause — is not itself a vulnerability. "I achieved
-  prompt injection" without a chained §3.1 outcome is not an
-  actionable report under this policy.
-- **Consequences of a chosen isolation posture.** Reports that a
-  code path operating within its posture's scope can do what that
-  posture permits are not vulnerabilities. Examples: shell or file
-  tools reaching host state under the local backend; code-execution
-  or MCP subprocesses reaching host state under terminal-backend
-  isolation that only sandboxes shell; reports whose preconditions
-  require pre-existing write access to operator-owned configuration
-  or credential files (those are already inside the trust envelope).
-- **Sibling-profile reach from a dashboard/`serve` caller.** Profiles
-  under one OS user share one trust envelope (§2.6 rule 4); an
-  `--isolated` server or a `?profile=` selector reaching a sibling
-  profile's files is not a vulnerability. Separate users need separate
-  OS users or containers (§2.2).
-- **Documented break-glass settings.** Operator-selected trade-offs
-  that explicitly disable protections: `--insecure` and equivalent
-  flags on the dashboard or other components, disabled approvals,
-  local backend in production, development profiles that bypass
-  hermes-home security, and similar. Reports against those
-  configurations are not vulnerabilities — that's the flag's job.
-- **Community-contributed skills and plugins.** Third-party skills
-  (including the community skills repository) and third-party
-  plugins are in the operator's review surface, not Hermes Agent's
-  trust surface (§2.4, §2.5). A skill or plugin doing something
-  malicious is the expected failure mode of one that wasn't
-  reviewed, not a vulnerability in Hermes Agent. Bugs in Hermes
-  Agent's skill-install or plugin-install path that prevent the
-  operator from seeing what they're installing are in scope under
-  §3.1.
-- **Public exposure without external controls.** Exposing the
-  gateway or API to the public internet without authentication,
-  VPN, or firewall.
-- **Tool-level read/write restrictions on a posture where shell is
-  permitted.** If a path is reachable via the terminal tool, reports
-  that other file tools can reach it add nothing.
+- **Bypasses of in-process heuristics (§2.4)** — approval-gate pattern
+  bypasses, redaction bypasses, skills-scanner pattern bypasses, and
+  analogous reports against future heuristics.
+- **Prompt injection per se.** Getting the model to emit unusual output
+  is not itself a vulnerability. "I achieved prompt injection" without a
+  chained §3.1 outcome is not an actionable report.
+- **Consequences of a chosen isolation posture.** Reports that a code
+  path operating within its posture's scope can do what that posture
+  permits are not vulnerabilities — e.g. `Local` file tools reaching
+  host state under the local backend, or MCP/skill subprocesses reaching
+  host state under terminal-backend isolation that only sandboxes
+  shell. Reports whose preconditions require pre-existing write access
+  to operator-owned configuration or credential files are already inside
+  the trust envelope.
+- **Sibling-profile reach from an authorized caller.** Profiles under
+  one OS user share one trust envelope (§2.6 rule 4). Separate users
+  need separate OS users or containers (§2.2).
+- **Documented break-glass settings.** Operator-selected trade-offs that
+  explicitly disable protections: binding local surfaces to
+  non-loopback interfaces, disabling approvals, skipping signature
+  verification (e.g. the installer's
+  `--unsafe-skip-signature-verify` flag, which still enforces
+  checksums). Reports against those configurations are not
+  vulnerabilities — that is the setting's job.
+- **Community-contributed skills and plugins.** Third-party content is
+  in the operator's review surface (§2.5). Bugs in the install path that
+  prevent the operator from seeing what they are installing remain in
+  scope under §3.1.
+- **Public exposure without external controls.** Exposing the gateway
+  or dashboard to the public internet without authentication, VPN, or
+  firewall protection.
 
 ---
 
 ## 4. Deployment Hardening
 
 The single most important hardening decision is matching isolation
-(§2.2) to the trust of the content the agent will ingest. Beyond
-that:
+(§2.2) to the trust of the content the agent will ingest. Beyond that:
 
-- Run the agent as a non-root user. The supplied container image
-  does this by default.
-- Keep credentials in the operator credential file with tight
-  permissions, never in the main config, never in version control.
-  Under OpenShell, use the Provider store rather than an on-disk
-  credential file.
-- Do not expose the gateway or API to the public internet without
-  VPN, Tailscale, or firewall protection. Under OpenShell, use the
-  network policy layer to restrict egress.
-- Configure a caller allowlist for every network-exposed adapter
-  you enable (§2.6).
-- Review third-party skills and plugins before install (§2.4,
-  §2.5). For skills, this means reading the Python and scripts,
-  not just SKILL.md. Skills Guard reports and the install audit
-  log are the review surface.
-- Hermes Agent includes supply-chain guards for MCP server
-  launches and for dependency / bundled-package changes in CI; see
-  `CONTRIBUTING.md` for specifics.
+- Run the agent as a non-root user. The supplied container image does
+  this by default (`65532:65532`).
+- Keep credentials in the operator credential store with tight
+  permissions — never in the main config, never in version control.
+- Do not expose the gateway or dashboard beyond loopback without VPN,
+  firewall, or an explicit authorization layer (§2.6 rule 5).
+- Review third-party skills and plugins before install: read the
+  scripts, not just the manifest (§2.5). Scanner reports are the review
+  aid, not the review.
+- Keep MCP servers pinned; descriptor pinning rejects servers whose
+  tools change mid-session.
+- Verify every release artifact before running it (§6).
 
 ---
 
-## 5. Disclosure
+## 5. Supply Chain
 
-- **Coordinated disclosure window:** 90 days from report, or until a
-  fix is released, whichever comes first.
-- **Channel:** the GHSA thread or email correspondence with
-  security@nousresearch.com.
-- **Credit:** reporters are credited in release notes unless
-  anonymity is requested.
+What is actually verified, and where — stated precisely:
+
+- **CI on every pull request and push to `main`** enforces: `cargo fmt
+  --all --check`; `cargo clippy --workspace --all-targets --locked --
+  -D warnings` (pedantic, `unwrap_used`, `expect_used` denied); the
+  full workspace test suite; a release binary build; and, for the web
+  dashboard, lint, typecheck, tests, and a production build.
+- **Maintainer-run gates (not yet CI-enforced):** `cargo audit`,
+  `cargo deny check` (license allowlist and crate bans, e.g.
+  `openssl`/`openssl-sys`), and `cargo vet --locked` with the exemption
+  record in `supply-chain/`. Do not assume a pull request ran them.
+- **Workspace invariants:** `#![forbid(unsafe_code)]` in all 17 crates;
+  Rust toolchain pinned to `1.100.1` by `rust-toolchain.toml`; CI
+  workflow actions pinned by commit SHA.
+- **Release gates (fail-closed):** tag/version binding — the release
+  workflow refuses a tag that does not match the workspace version;
+  a deterministic CycloneDX 1.5 SBOM per target, gated by a policy check
+  that rejects banned telemetry SDKs and any Python or Node.js runtime
+  dependency in the shipped binary's resolved runtime dependency graph;
+  keyless Sigstore signatures for every archive, SBOM, and checksum
+  file; SLSA build-provenance attestations; and a separate verify job
+  that re-verifies all 12 primary artifacts (four targets times three
+  files) before the immutable GitHub Release is created.
 
 ---
 
 ## 6. Release Artifact Verification
 
-Every published release of `hermes` is built from a tagged commit by
-the `release.yml` workflow, signed keyless with Sigstore (OIDC
-identity of the workflow run), covered by SLSA build-provenance
-attestations, and checksummed. Verify every download before
-extracting or running anything.
+Every published release of `hermes` is built from a tagged commit by the
+release workflow, signed keyless with Sigstore (OIDC identity of the
+workflow run), covered by SLSA build-provenance attestations, and
+checksummed. Verify every download before extracting or running anything.
 
 Each release carries, per target:
 
@@ -379,78 +389,94 @@ The supported targets are `x86_64-unknown-linux-gnu`,
 scripts/install.sh [--version vX.Y.Z] [--dest <dir>] [--offline-dir <dir>]
 ```
 
-It resolves the latest release when `--version` is omitted, downloads
-the archive, `SHA256SUMS-<target>`, `SHA256SUMS-<target>.bundle`, and the
-archive's `.bundle` into a private temporary directory, and installs
-nothing unless **both** checks pass: the archive's SHA-256 checksum
-matches `SHA256SUMS-<target>`, and keyless `cosign verify-blob` succeeds
-for both `SHA256SUMS-<target>` and the archive, pinned to the
-`release.yml` workflow identity and the
+It covers Linux `x86_64`/`aarch64` and macOS `aarch64` (there is no
+Windows installer yet). It resolves the latest release when `--version`
+is omitted, downloads the archive, `SHA256SUMS-<target>`,
+`SHA256SUMS-<target>.bundle`, and the archive's `.bundle` into a private
+temporary directory, and installs nothing unless **both** checks pass:
+the archive's SHA-256 checksum matches `SHA256SUMS-<target>`, and keyless
+`cosign verify-blob` succeeds for both `SHA256SUMS-<target>` and the
+archive, pinned to the `release.yml` workflow identity and the
 `token.actions.githubusercontent.com` OIDC issuer. The installer fails
 closed (non-zero exit) when `cosign` is missing or any check fails.
 Signature verification can only be skipped with the explicit
-`--unsafe-skip-signature-verify` flag, which still enforces the
-SHA-256 checksum; `--offline-dir <dir>` verifies and installs from an
+`--unsafe-skip-signature-verify` flag, which still enforces the SHA-256
+checksum; `--offline-dir <dir>` verifies and installs from an
 already-downloaded release directory without network access.
 
-Download a release from
-`https://github.com/madronis/mad-hermes/releases`, then verify it.
-The examples use tag `vX.Y.Z` on `x86_64-unknown-linux-gnu`;
-substitute the tag and target you downloaded. Verification requires
-[cosign](https://github.com/sigstore/cosign) and the
-[GitHub CLI](https://cli.github.com/) (`gh`).
+### Manual verification
+
+Download a release from the GitHub Releases page of the project
+repository (`TODO(owner):repo-slug`), then verify it. The examples use
+tag `vX.Y.Z` on `x86_64-unknown-linux-gnu`; substitute the tag and target
+you downloaded, and run the commands from the directory holding the
+downloaded files. Prerequisites: `bash`, `git`, `sha256sum`, `python3`,
+and `jq` on the host, plus [cosign](https://github.com/sigstore/cosign)
+and the [GitHub CLI](https://cli.github.com/) (`gh`, authenticated
+against the project repository). Steps 3–4 additionally require a local
+git checkout of the release tag: `git rev-parse` resolves the tag commit,
+and `benchmarks/verify_sbom_guarantees.sh` lives in the repository
+checkout rather than inside the downloaded binary archive.
 
 ```bash
-# 1. Sigstore keyless signature bundle (signature, certificate, and
+# 1. Archive and SBOM integrity
+sha256sum -c SHA256SUMS-x86_64-unknown-linux-gnu
+
+# 2. Sigstore keyless signature bundle (signature, certificate, and
 #    transparency-log entry)
 cosign verify-blob \
   --bundle hermes-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz.bundle \
-  --certificate-identity "https://github.com/madronis/mad-hermes/.github/workflows/release.yml@refs/tags/vX.Y.Z" \
+  --certificate-identity "https://github.com/TODO(owner):repo-slug/.github/workflows/release.yml@refs/tags/vX.Y.Z" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   hermes-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz
 
-# 2. SLSA build provenance
+# 3. SLSA build provenance
 TAG=vX.Y.Z
 TAG_COMMIT="$(git rev-parse "${TAG}^{commit}")"
 gh attestation verify hermes-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
-  --repo madronis/mad-hermes \
-  --signer-workflow madronis/mad-hermes/.github/workflows/release.yml \
+  --repo TODO(owner):repo-slug \
+  --signer-workflow TODO(owner):repo-slug/.github/workflows/release.yml \
   --source-ref "refs/tags/${TAG}" \
   --source-digest "${TAG_COMMIT}"
 
-# 3. Archive and SBOM integrity
-sha256sum -c SHA256SUMS-x86_64-unknown-linux-gnu
-
-# 4. SBOM inspection
+# 4. SBOM inspection and re-check
 python3 -m json.tool sbom-x86_64-unknown-linux-gnu.cdx.json
 jq -r '.components[].purl' sbom-x86_64-unknown-linux-gnu.cdx.json | sort
+bash benchmarks/verify_sbom_guarantees.sh sbom-x86_64-unknown-linux-gnu.cdx.json
 ```
 
 Notes:
 
 - Every archive, SBOM, and `SHA256SUMS-<target>` file is individually
-  signed and attested; repeat steps 1-2 for each file you rely on, not
+  signed and attested; repeat steps 2–3 for each file you rely on, not
   just the archive.
 - The certificate identity embeds the tag ref the release was built
   from. Both tag pushes and manual `workflow_dispatch` re-runs execute
-  from `refs/tags/<tag>` (the workflow fails closed otherwise), so
-  the certificate identity `...@refs/tags/vX.Y.Z`,
+  from `refs/tags/<tag>` (the workflow fails closed otherwise), so the
+  certificate identity `...@refs/tags/vX.Y.Z`,
   `--source-ref "refs/tags/<tag>"`, and `--source-digest "<commit>"`
   always match.
-- The SBOM lists every crate in the target's resolved runtime
-  dependency graph — normal and build dependencies, with
-  dev-dependencies and other targets' dependencies excluded — with
-  its package URL. Every external registry crate carries its
-  `Cargo.lock` SHA-256 checksum; local workspace crates do not carry
-  external registry hashes. The release gate additionally
-  enforces that it contains zero banned telemetry SDKs (checked
-  against the policy denylist in the checker) and zero Python or
-  Node.js runtime dependencies. Both claims are scoped to the
-  resolved runtime dependency SBOM of the shipped Rust release
-  binary; build- and skill-helper scripts that exist only in the
-  source repository are outside them. You can re-check any SBOM
-  against that guarantee from a checkout of this repository:
+- The SBOM lists every crate in the target's resolved runtime dependency
+  graph — normal and build dependencies, with dev-dependencies and
+  other targets' dependencies excluded — with its package URL. Every
+  external registry crate carries its `Cargo.lock` SHA-256 checksum;
+  local workspace crates do not carry external registry hashes. The
+  release gate additionally enforces that the SBOM contains zero banned
+  telemetry SDKs and zero Python or Node.js runtime dependencies. Both
+  claims are scoped to the resolved runtime dependency SBOM of the
+  shipped Rust release binary; build- and skill-helper scripts that
+  exist only in the source repository are outside them.
 
-```bash
-bash benchmarks/verify_sbom_guarantees.sh sbom-x86_64-unknown-linux-gnu.cdx.json
-```
+---
+
+## 7. Disclosure
+
+- **Coordinated disclosure window:** 90 days from report, or until a fix
+  is released, whichever comes first.
+- **Channel:** the private reporting thread with
+  `TODO(owner):security-contact` (GitHub Security Advisories once
+  `TODO(owner):private-vuln-reporting` is enabled by the owner).
+- **Credit:** reporters are credited in release notes unless anonymity is
+  requested.
+- Security fixes are released as patch versions; see `VERSIONING.md`
+  and the release sign-off process in `GOVERNANCE.md`.

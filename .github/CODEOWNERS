@@ -1,0 +1,47 @@
+# CODEOWNERS for this repository.
+#
+# STATUS: intentionally comment-gated. No ownership rules are active yet
+# because the named maintainers have not been recorded. Every rule below
+# stays a comment until the owner resolves TODO(owner):maintainers (see
+# docs/OWNER_ACTIONS.md); uncommenting them with anything other than real
+# GitHub handles would either break CODEOWNERS parsing or silently request
+# reviews from the wrong accounts.
+#
+# When TODO(owner):maintainers is resolved:
+#   1. Replace the placeholder token in each rule with the real
+#      maintainer team or handles exactly as recorded by the owner.
+#   2. Remove the leading "# " from each rule you activate.
+#   3. Keep the security-sensitive rules requiring a non-author
+#      maintainer review aligned with GOVERNANCE.md (section 2.3).
+#
+# Default owner for everything in the repository.
+# * @TODO(owner):maintainers
+#
+# Security boundary code: changes here require a maintainer review from
+# someone who did not author the change (GOVERNANCE.md section 2.3,
+# SECURITY.md section 2).
+# /crates/hermes-security/ @TODO(owner):maintainers
+#
+# Gateway, tools, and platform surfaces (authentication, SSRF, pinning).
+# /crates/hermes-gateway/ @TODO(owner):maintainers
+# /crates/hermes-tools/ @TODO(owner):maintainers
+# /crates/hermes-platforms/ @TODO(owner):maintainers
+#
+# Release engineering and supply chain.
+# /.github/workflows/ @TODO(owner):maintainers
+# /scripts/ @TODO(owner):maintainers
+# /supply-chain/ @TODO(owner):maintainers
+# /deny.toml @TODO(owner):maintainers
+#
+# Governance and policy documents.
+# /GOVERNANCE.md @TODO(owner):maintainers
+# /SECURITY.md @TODO(owner):maintainers
+# /CODE_OF_CONDUCT.md @TODO(owner):maintainers
+# /NOTICE @TODO(owner):maintainers
+# /UPSTREAM_ATTRIBUTION.md @TODO(owner):maintainers
+#
+# Mirrored upstream trees: never edited on this branch (the sole exception
+# is locales/_keys.desktop.json); ownership exists to catch accidental edits.
+# /skills/ @TODO(owner):maintainers
+# /optional-skills/ @TODO(owner):maintainers
+# /locales/ @TODO(owner):maintainers

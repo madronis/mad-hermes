@@ -1,0 +1,12 @@
+blank_issues_enabled: false
+contact_links:
+  # The security contact link below is gated on the final repository slug.
+  # Replace TODO(owner):repo-slug with the approved slug when
+  # TODO(owner):repo-slug is resolved (see docs/OWNER_ACTIONS.md); do not
+  # guess a slug or point security reports anywhere else.
+  - name: Security vulnerability report (do not open a public issue)
+    url: https://github.com/TODO(owner):repo-slug/security/policy
+    about: >-
+      Report vulnerabilities privately through the process in SECURITY.md,
+      using TODO(owner):security-contact. Public issue forms must never be
+      used for security reports.

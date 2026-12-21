@@ -1,0 +1,65 @@
+Hermes — an unofficial Rust port of Hermes Agent
+Copyright (c) 2026 TODO(owner):maintainers
+
+This product is an unofficial Rust port of Hermes Agent. It is not the
+official Hermes Agent project, and it is not affiliated with, endorsed by,
+or sponsored by the upstream authors. It must never be presented as such.
+
+Upstream attribution (MIT License)
+==================================
+
+This port is derived from Hermes Agent by Nous Research
+(https://github.com/NousResearch/hermes-agent), which is distributed under
+the MIT License. The upstream copyright and permission notice are preserved
+verbatim in the LICENSE file of this repository and are reproduced here as
+required by that license:
+
+    Copyright (c) 2025 Nous Research
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the
+    "Software"), to deal in the Software without restriction, including
+    without limitation the rights to use, copy, modify, merge, publish,
+    distribute, sublicense, and/or sell copies of the Software, and to
+    permit persons to whom the Software is furnished to do so, subject to
+    the following conditions:
+
+    The above copyright notice and this permission notice shall be included
+    in all copies or substantial portions of the Software.
+
+The LICENSE file additionally carries the upstream fork notice: forks and
+redistributions need their own Google Cloud OAuth client and must not reuse
+the upstream Google Cloud OAuth Client ID. That notice applies to this port.
+
+Mirrored trees
+==============
+
+The following trees are mirrored byte for byte from
+NousResearch/hermes-agent and are never edited here:
+
+  - skills/        — bundled skills
+  - optional-skills/ — optional skills
+  - locales/      — locale catalogs
+
+The single file maintained by this port under those trees is
+locales/_keys.desktop.json, the locale key manifest for this port's own web
+dashboard.
+
+Some skills inside the mirrored trees carry their own MIT LICENSE files
+naming their copyright holders, including skills authored by the upstream
+project and third-party skills bundled by the upstream project. Those
+license files are preserved in place and remain the authoritative
+attribution for the corresponding skill content.
+
+Rust implementation
+===================
+
+The Rust workspace and runtime — Cargo.toml, src/, and crates/, the
+17-crate workspace (the `hermes` binary plus 16 library crates) — is a
+reimplementation in Rust written for this port, along with its tests and
+the golden parity fixtures under tests/parity/.
+
+Also written for this port, but not in Rust: the React web dashboard
+under web/ and the release packaging scripts under scripts/. See
+UPSTREAM_ATTRIBUTION.md for the full provenance record, including which
+upstream capabilities are mirrored, reimplemented, or not yet ported.

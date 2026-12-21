@@ -1,0 +1,85 @@
+name: Bug report
+description: Report incorrect behavior in this port of Hermes Agent.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        **Do not use this form for security vulnerabilities.** Report them
+        privately as described in [SECURITY.md](../blob/main/SECURITY.md)
+        (`TODO(owner):security-contact`). Issues that turn out to be
+        security-relevant will be handled through coordinated disclosure
+        instead.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: >-
+        A clear and concise description of the incorrect behavior, and what
+        you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: The smallest sequence of commands or interactions that shows the problem.
+      placeholder: |
+        1. Run `...`
+        2. Observe `...`
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: "`hermes --version` output"
+      description: The exact output of `hermes --version` for the binary you ran.
+    validations:
+      required: true
+  - type: dropdown
+    id: origin
+    attributes:
+      label: How was the binary obtained?
+      options:
+        - Release archive (verified with SHA256SUMS and signatures)
+        - Release archive (not verified)
+        - Built from source (which commit?)
+        - Container image
+        - Other / not sure
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: >-
+        Operating system and architecture, plus the release target triple if
+        you downloaded an archive (for example
+        `x86_64-unknown-linux-gnu`).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output or logs
+      description: >-
+        Paste relevant output with secrets and credentials removed. Never
+        paste API keys, tokens, or personal data.
+      render: shell
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Confirmation
+      options:
+        - label: >-
+            I have removed secrets and credentials from everything I pasted
+            above.
+          required: true
+        - label: >-
+            I checked the open issues and found no existing report for this
+            bug.
+          required: true
