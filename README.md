@@ -1,10 +1,45 @@
-# Hermes
+# Hermes — an unofficial Rust port of Hermes Agent
 
-`hermes` is a single Edition 2024 Rust binary that unifies an agent runtime, an Axum HTTP/WebSocket/ACP gateway with optional hardened static serving for the React 19 Web Dashboard, native tools, terminal and cloud-sandbox backends, chat platform integrations, a persistent cron job runner, ecosystem tooling (OAuth PKCE/Device flow, Skills Hub, Plugins, Kanban, Git Worktrees, Evals, Self-Update Guard), and a Ratatui TUI. Sessions, memory, Kanban cards, schedules, and configuration are durable and profile-scoped, while every tool and network invocation crosses explicit approval, confinement, and fail-closed SSRF boundaries.
+> **This is an unofficial, independent Rust port of
+> [Hermes Agent](https://github.com/NousResearch/hermes-agent).** It is **not
+> affiliated with, sponsored by, or endorsed by Nous Research.** The upstream
+> project's MIT license and copyright are preserved in [`LICENSE`](LICENSE),
+> and the porting relationship is documented in [`UPSTREAM.md`](UPSTREAM.md).
+
+`hermes` is a single Edition 2024 Rust binary that unifies an agent runtime, an Axum
+HTTP/WebSocket/ACP gateway with optional hardened static serving for the React 19 Web
+Dashboard, native tools, terminal and cloud-sandbox backends, chat platform integrations,
+a persistent cron job runner, ecosystem tooling (OAuth PKCE/Device flow, Skills Hub,
+Plugins, Kanban, Git Worktrees, Evals, Self-Update Guard), and a Ratatui TUI. Sessions,
+memory, Kanban cards, schedules, and configuration are durable and profile-scoped, while
+every tool and network invocation crosses explicit approval, confinement, and fail-closed
+SSRF boundaries.
+
+## Status at a glance
+
+Every claim below is backed by a file in this repository; the claim-by-claim audit is
+[`docs/AUDIT.md`](docs/AUDIT.md).
+
+| Area | Current status |
+|---|---|
+| Upstream pin | [`SYNC_STATE`](SYNC_STATE) records the tracked upstream repository and merge-base (currently `NousResearch/hermes-agent@6d7a800b0cf`). |
+| Parity | [`PARITY.md`](PARITY.md) tracks 67 subsystem rows: 59 `verified`, 2 `ported`, 3 `diverged`, 3 `todo`. This is a bootstrap inventory — **not** a claim of complete behavioral equivalence or "100% parity". |
+| Regression anchors | 45 deterministic golden fixture families with 1,786 cases under `tests/parity/`, provenance-checked by the `parity_provenance` suite. See [`tests/parity/README.md`](tests/parity/README.md) and [`docs/parity/README.md`](docs/parity/README.md). |
+| Supply chain | `cargo audit` (one allowed unmaintained advisory: `RUSTSEC-2024-0449`), `cargo deny check`, and `cargo vet --locked` (350 locked exemptions) run in CI and in [`scripts/ci-local.sh`](scripts/ci-local.sh). |
+| Release | Signing is **configured** in [`.github/workflows/release.yml`](.github/workflows/release.yml) (`cosign` bundles verified with `cosign verify-blob`, SLSA provenance, per-target CycloneDX SBOM, `SHA256SUMS`). No `v0.1.0` release tag has been published yet, so **published artifacts are `UNVERIFIED` until tagged and measured**. |
+| Benchmarks | Methodology and recorded numbers live in [`BENCHMARKS.md`](BENCHMARKS.md); reproducible measurements are marked `UNVERIFIED` until taken at a tagged release. |
 
 ## Architecture
 
-The `hermes` CLI is the composition root for all **17 workspace crates** (`hermes` binary + 16 library crates). `hermes-tui` is decoupled from `hermes-agent` through the `TuiDriver` trait (bridged by `AgentTuiDriver` in the binary); `hermes-gateway` exposes HTTP/WebSocket/Webhook/ACP surfaces and serves the compiled React 19 Web Dashboard (`web/dist`) with the `Content-Security-Policy` pinned in `crates/hermes-gateway/src/server.rs:71` plus the other hardened security headers; `hermes-platforms` layers WhatsApp Cloud API, Microsoft Graph/Teams, and the idempotent `DeliveryLedger` cleanly *above* `hermes-gateway` (preserving an acyclic DAG); and `hermes-core` anchors every crate.
+The `hermes` CLI is the composition root for all **17 workspace crates** (`hermes` binary
++ 16 library crates). `hermes-tui` is decoupled from `hermes-agent` through the
+`TuiDriver` trait (bridged by `AgentTuiDriver` in the binary); `hermes-gateway` exposes
+HTTP/WebSocket/Webhook/ACP surfaces and serves the compiled React 19 Web Dashboard
+(`web/dist`) with the `Content-Security-Policy` pinned in
+`crates/hermes-gateway/src/server.rs:74` plus the other hardened security headers;
+`hermes-platforms` layers WhatsApp Cloud API, Microsoft Graph/Teams, and the idempotent
+`DeliveryLedger` cleanly *above* `hermes-gateway` (preserving an acyclic DAG); and
+`hermes-core` anchors every crate.
 
 ```mermaid
 flowchart TB
@@ -19,7 +54,7 @@ flowchart TB
     MEDIA["hermes-media (TTS/STT + VAD/WakeWord Voice + Image/Video Gen tools)"]
     SANDBOX["hermes-sandbox (CodeExecutionKernel/Tool + Modal/Daytona/Vercel cloud sandboxes)"]
     ECOSYSTEM["hermes-ecosystem (Skills Hub + OAuth PKCE/Device + Plugins + Kanban + Worktrees + Evals + Updater)"]
-    TOOLS["hermes-tools (native tool registry + SHA-256 rug-pull-pinned MCP HTTP/stdio client)"]
+    TOOLS["hermes-tools (native tool registry + SHA-256 rug-pull-pinned MCP HTTP/stdio clients)"]
     PROVIDERS["hermes-providers (OpenAI-compatible + Anthropic prompt caching + SSE + credential pool)"]
     SKILLS["hermes-skills (agentskills.io catalog + learning curator)"]
     TERMINAL["hermes-terminal (Local + hardened Docker/SSH/Kubernetes backends + background registry)"]
@@ -76,46 +111,52 @@ flowchart TB
     SECURITY --> CORE
 ```
 
-## Feature Matrix
+## Feature matrix
 
-| Capability Area | Components | Highlights |
+| Capability area | Components | Highlights |
 |---|---|---|
 | **Native tools** | `read_file`, `write_file`, `patch_file`, `search_files`, `terminal`, `process_manage`, `web_fetch`, `web_search`, `todo`, `memory`, `session_search`, `skills`, `skill_view`, `cronjob`, `clarify`, `delegate_task`, `browser`, `browser_exec`, `computer_use`, `speak`, `transcribe`, `image_generation`, `video_generation`, `code_execution`, `kanban` — the set `hermes tools list` prints | Per-toolset enable/disable filtering; `PathPolicy` confinement; fail-closed SSRF; redacted outputs; whole-skill loading without premature previews. |
-| **7 Terminal & Cloud Sandbox Backends** | `Local`, `Docker`, `SSH`, `Kubernetes`, `Modal`, `Daytona`, `Vercel Sandbox` | Clean env filtering (`LD_PRELOAD`/`PATH` hygiene); hard timeouts; bounded head-and-tail capture; DNS-pinned cloud APIs. |
-| **6 Chat Platform Integrations** | `Telegram`, `Discord`, `Slack`, `WhatsApp Cloud API`, `Microsoft Graph / Teams`, `Signed Webhooks` | Constant-time HMAC/token verification; `GET /webhooks/whatsapp` challenge; `POST /webhooks/msgraph?validationToken=...`; per-platform `PairingGate`; bounded `DeliveryLedger`. |
-| **Network & Editor Protocols** | OpenAI `/v1/chat/completions` (SSE), WebSocket JSON-RPC 2.0 (`/ws`, `/api/ws`), stdio ACP, HTTP/stdio MCP | Constant-time bearer auth; race-free pre-booked cancellation; SHA-256 MCP descriptor rug-pull pinning. |
-| **Ecosystem & Developer Ops** | OAuth 2.0 PKCE/Device (`hermes auth`), Remote Skills Hub (`hermes skills hub`), Local Plugins (`hermes plugins`), Kanban (`hermes kanban`), Git Worktrees (`hermes worktree`), Evals (`hermes eval`), Self-Update Guard (`hermes update`) | Static 14+-rule skill security scanner; capability-guarded plugin lockfile; strict SemVer downgrade blocking; argv-only Git worktrees; bounded-concurrency JSONL evals. |
-| **Browser, Media & Voice** | CDP WebSocket client, Vault Preview Redactor, OpenAI/ElevenLabs/Command TTS, Whisper/Command STT, VAD & Wake-Word Controller, OpenAI/FAL Image & Video Gen | Session-scoped browser tabs; `about:blank` + public-HTTP(S) URL policy; sentence-aware TTS streaming chunks; bounded audio/media downloads. |
+| **7 terminal & cloud sandbox backends** | `Local`, `Docker`, `SSH`, `Kubernetes`, `Modal`, `Daytona`, `Vercel Sandbox` | Clean env filtering (`LD_PRELOAD`/`PATH` hygiene); hard timeouts; bounded head-and-tail capture; DNS-pinned cloud APIs. |
+| **Chat platforms** | Gateway-wired webhook routes (`telegram`, `discord`, `slack`, `whatsapp`, `msgraph`, generic signed `webhook`) plus 19 pure-Rust `PlatformAdapter` implementations in `crates/hermes-platforms` | Constant-time HMAC/token verification; `GET /webhooks/whatsapp` challenge; `POST /webhooks/msgraph?validationToken=...`; per-platform `PairingGate`; bounded `DeliveryLedger`. See [Platform status](#platform-status-library-adapters-vs-wired-routes). |
+| **Network & editor protocols** | OpenAI `/v1/chat/completions` (SSE), WebSocket JSON-RPC 2.0 (`/ws`, `/api/ws`), stdio ACP, **MCP clients (HTTP & stdio — client-only, no MCP server)** | Constant-time bearer auth; race-free pre-booked cancellation; SHA-256 MCP descriptor rug-pull pinning. See [MCP scope](#mcp-scope-client-only). |
+| **Ecosystem & developer workflows** | OAuth 2.0 PKCE/Device (`hermes auth`), Remote Skills Hub (`hermes skills hub`), Local Plugins (`hermes plugins`), Kanban (`hermes kanban`), Git Worktrees (`hermes worktree`), Evals (`hermes eval`), Self-Update Guard (`hermes update`) | Static 14+-rule skill security scanner; capability-guarded plugin lockfile; strict SemVer downgrade blocking; argv-only Git worktrees; bounded-concurrency JSONL evals. |
+| **Browser, media & voice** | CDP WebSocket client, Vault Preview Redactor, OpenAI/ElevenLabs/Command TTS, Whisper/Command STT, VAD & Wake-Word Controller, OpenAI/FAL Image & Video Gen | Session-scoped browser tabs; `about:blank` + public-HTTP(S) URL policy; sentence-aware TTS streaming chunks; bounded audio/media downloads. |
 | **Dual UIs** | Ratatui 0.30 TUI (`hermes`) + React 19 Web Dashboard (`web/`, `hermes web serve`) | Shared Dark / Light / HC-Dark / HC-Light semantic palettes; `NO_COLOR` TUI mode; `Content-Security-Policy: default-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'` plus `X-Frame-Options: DENY`, `nosniff`, and `no-referrer` on Web assets. |
 
-## Workspace Crate Map
+## Workspace crate map
 
-The **17-Crate Acyclic Workspace** consists of the `hermes` binary, 16 library crates, and the companion `web/` React 19 dashboard. Every Rust crate compiles under `#![forbid(unsafe_code)]`, `missing_docs`, `unwrap_used`/`expect_used` guards, and `clippy::pedantic` with `-D warnings`.
+The **17-crate acyclic workspace** consists of the `hermes` binary, 16 library crates, and
+the companion `web/` React 19 dashboard. Every first-party workspace crate compiles under
+`#![forbid(unsafe_code)]`, `missing_docs`, `unwrap_used`/`expect_used` guards, and
+`clippy::pedantic` with `-D warnings` in CI.
 
 | Module | Purpose | Key guarantees |
 |---|---|---|
 | **`hermes`** | Unified `clap 4.6` binary wiring all 16 library crates, the native tool registry, 7 terminal/sandbox backends, TUI, gateway, ACP, and ecosystem CLIs. | Composition root; `AgentTuiDriver` bridges `AIAgent` and `TuiDriver`; secret-redacted output and error reporting. |
 | **`hermes-core`** | Multi-profile `HermesHome`, YAML config, canonical domain types, `SOUL.md`/`AGENTS.md` context, and i18n. | Profile-scoped paths; `Zeroizing` `SecretScope`; deterministic context assembly; zero unsafe code. |
 | **`hermes-security`** | 4-mode approval engine, fail-closed `PathPolicy`, IPv4/IPv6 SSRF validation, HMAC-SHA256 pairing, and secret redactor. | Deny-by-default boundaries; constant-time comparisons; secrets zeroized and redacted before persistence. |
-| **`hermes-storage`** | SQLite-backed sessions, transcripts, memory, FTS5 search, and cron state. | SQLite WAL journaling; FTS5 search; transactional compaction with audit log; atomic `VACUUM INTO` backups (`0600`). |
+| **`hermes-storage`** | SQLite-backed sessions, transcripts, memory, FTS5 search, and cron state. | SQLite WAL journaling; FTS5 search; transactional compaction with audit log; atomic `VACUUM INTO` backups (`0600`); `PRAGMA application_id` ownership guard (see [Database isolation](#database-isolation-never-touch-an-upstream-statedb)). |
 | **`hermes-providers`** | OpenAI-compatible and Anthropic model clients, model catalog, credential pool, and router. | SSE streaming; Anthropic `cache_control: ephemeral`; credential rotation with cooldown; fragmented tool-call assembly. |
 | **`hermes-skills`** | `agentskills.io` YAML frontmatter parser/renderer, multi-root catalog discovery, and learning curator. | Symlink-refusing installs; SHA-256 content addressing; `/<skill>` user-message injection preserving prompt cache. |
 | **`hermes-terminal`** | Local execution plus hardened Docker, SSH, and Kubernetes backend adapters and background process registry. | Bounded output; timeout process termination; clean env filtering; broadcast completion events. |
-| **`hermes-tools`** | The native tool registry and SHA-256 pinned MCP HTTP/stdio adapters. | SHA-256 descriptor pinning with mid-session rug-pull rejection; path confinement; default-deny private-IP SSRF checks. |
+| **`hermes-tools`** | The native tool registry and SHA-256 pinned MCP HTTP/stdio **clients**. | SHA-256 descriptor pinning with mid-session rug-pull rejection; path confinement; default-deny private-IP SSRF checks. |
 | **`hermes-browser`** | Async Chrome DevTools Protocol client, session tab manager, SSRF URL policy, `BrowserTool`, and `ComputerUseTool`. | Viewport-bounded coordinates; scheme/domain allow/deny policy; vault preview redaction; 4 MiB CDP frame cap. |
 | **`hermes-media`** | TTS/STT providers, energy VAD, wake-word matcher, `VoiceModeController`, and the `speak`, `transcribe`, `image_generation`, and `video_generation` tools. | Magic-byte container sniffing; SSRF-guarded endpoints with redirects disabled; argv-only local CLI transports. |
 | **`hermes-sandbox`** | Multi-language `CodeExecutionKernel` / `CodeExecutionTool` and `ModalTerminal`, `DaytonaTerminal`, `VercelSandboxTerminal`. | Ephemeral confined session dirs; stripped loader/PATH env; hard kill-on-timeout; DNS-pinned cloud sandbox APIs. |
-| **`hermes-ecosystem`** | Remote Skills Hub + scanner, OAuth PKCE/Device flow, plugin manager, `KanbanStore`/`KanbanTool`, Git worktrees, eval runner, and update checker. | 14+-rule static security scanner; symlink-refusing `0600` atomic persistence; strict SemVer downgrade guard. |
+| **`hermes-ecosystem`** | Remote Skills Hub + scanner, OAuth PKCE/Device flow, plugin manager, `KanbanStore`/`KanbanTool`, Git worktrees, eval runner, update checker, and the read-only home importer. | 14+-rule static security scanner; symlink-refusing `0600` atomic persistence; strict SemVer downgrade guard; dry-run-by-default imports. |
 | **`hermes-agent`** | Prompt-stable turn engine, context compression, depth-capped subagent delegation, and redacted trajectory persistence. | Byte-stable index-0 system prompt; strict role alternation; single tools-disabled grace turn; deterministic compression fallback. |
 | **`hermes-cron`** | Persistent job runner with standard 5-field cron, `@macro`, interval, and natural-language schedule parsing. | `Semaphore`-bounded concurrency; explicit `MissedRunPolicy`; redacted run summaries; graceful watch shutdown. |
-| **`hermes-gateway`** | `axum 0.8` OpenAI-compatible API, WebSocket JSON-RPC (`/ws`, `/api/ws`), signed webhooks (incl. WhatsApp & MS Graph), hardened SPA static serving, and stdio ACP. | Constant-time bearer & HMAC-SHA256 verification; the `DASHBOARD_CSP` policy from `crates/hermes-gateway/src/server.rs:71` and the other hardened security headers on dashboard assets; race-free cancellation. |
-| **`hermes-platforms`** | WhatsApp Cloud API (`v21.0`) adapter, Microsoft Graph/Teams adapter, bounded `DeliveryLedger`, and polyglot-rejecting media sniffer. | Layered above `hermes-gateway` (acyclic); DNS-pinned clients with redirects disabled; constant-time webhook/clientState checks. |
+| **`hermes-gateway`** | `axum 0.8` OpenAI-compatible API, WebSocket JSON-RPC (`/ws`, `/api/ws`), signed webhooks (incl. WhatsApp & MS Graph), hardened SPA static serving, and stdio ACP. | Constant-time bearer & HMAC-SHA256 verification; the `DASHBOARD_CSP` policy pinned at `crates/hermes-gateway/src/server.rs:74` and applied at `crates/hermes-gateway/src/server.rs:3312`, with the other hardened security headers on dashboard assets; race-free cancellation. |
+| **`hermes-platforms`** | WhatsApp Cloud API (`v21.0`) adapter, Microsoft Graph/Teams adapter, bounded `DeliveryLedger`, polyglot-rejecting media sniffer, and 19 pure-Rust `PlatformAdapter` implementations in total. | Layered above `hermes-gateway` (acyclic); DNS-pinned clients with redirects disabled; constant-time webhook/clientState checks. |
 | **`hermes-tui`** | Ratatui terminal interface with Markdown rendering, streaming caret, tool cards, and modals. | `ratatui 0.30`; four semantic themes plus `NO_COLOR`; panic-safe `TerminalGuard`; `TestBackend` snapshot coverage. |
 | **`web/`** | React 19 Web Dashboard (`@hermes/web`) built with Vite 8, Tailwind v4, Biome, and Vitest. | Live WebSocket JSON-RPC client; chat/sessions/tools/approvals/Kanban/telemetry views; WCAG AA theme parity and axe-core tests. |
 
 ## TUI & Web Dashboard
 
-Running `hermes` without arguments opens the interactive terminal interface; running `hermes web serve` launches the gateway with the compiled React 19 Web Dashboard (`web/dist`). Both surfaces share a semantic palette across four themes, while `NO_COLOR` strips TUI color without losing visual hierarchy.
+Running `hermes` without arguments opens the interactive terminal interface; running
+`hermes web serve` launches the gateway with the compiled React 19 Web Dashboard
+(`web/dist`). Both surfaces share a semantic palette across four themes, while `NO_COLOR`
+strips TUI color without losing visual hierarchy.
 
 | Theme | Canvas | Accent | Behavior |
 |---|---|---|---|
@@ -138,21 +179,40 @@ Running `hermes` without arguments opens the interactive terminal interface; run
 
 ## Quickstart
 
-Hermes requires Rust `1.100+` (Edition 2024) and Node.js `22+` for building the optional React 19 Web Dashboard.
+Hermes requires Rust `1.100+` (Edition 2024; the repository pins `1.100.1` via
+`rust-toolchain.toml`). Building the optional React 19 Web Dashboard requires Node.js
+`20.19+` (the floor declared by `web/package.json` `engines`; CI and the container build
+use Node 26).
 
 ### Build and verify
 
 ```bash
-cargo build --release --locked --bin hermes
-make check          # Rust fmt-check + pedantic clippy + workspace tests
+cargo build --release --locked --bin hermes  # release binary from the committed Cargo.lock
+make check                                  # fmt-check + clippy (-D warnings) + workspace tests
+./scripts/ci-local.sh                      # core Rust workspace gates + supply-chain checks
+                                           # (cargo audit / cargo deny check / cargo vet
+                                           # --locked) when installed; --skip-supply-chain opts out
 make web-install    # npm ci inside web/
 make web-build      # Compile React 19 dashboard into web/dist
 make check-all      # Full Rust + Web (Biome lint, tsc, Vitest, Vite build) verification
 ```
 
+`./scripts/ci-local.sh` runs the core Rust workspace gates (`cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets --locked -- -D warnings`, and the workspace tests)
+plus `cargo audit`, `cargo deny check`, and `cargo vet --locked` when installed, unless
+`--skip-supply-chain` is passed. [`.github/workflows/rust-workspace.yml`](.github/workflows/rust-workspace.yml)
+additionally runs the release binary build, installs the pinned `cargo-audit`, `cargo-deny`,
+and `cargo-vet` archives, and runs the `web/` checks; locally, `make check-all` covers Rust
+and Web. The recorded clean-baseline gate results (formatting, clippy with zero warnings,
+workspace tests, provenance, `cargo audit`, `cargo deny check`, `cargo vet --locked`) are in
+[`docs/AUDIT.md`](docs/AUDIT.md).
+
 ### Hardened container
 
-`Containerfile` runs a three-stage hardened build (`rust:1.100.0-slim-trixie` + `node:26.13.1-trixie` -> `debian:trixie-20261104-slim`, each stage pinned by `sha256` digest) whose Debian slim runtime executes as non-root UID/GID `65532:65532`, with the compiled Web Dashboard pre-installed at `/usr/share/hermes/web`.
+`Containerfile` runs a three-stage hardened build (`rust:1.100.0-slim-trixie` +
+`node:26.13.1-trixie` -> `debian:trixie-20261104-slim`, each stage pinned by `sha256`
+digest) whose Debian slim runtime executes as non-root UID/GID `65532:65532`, with the
+compiled Web Dashboard pre-installed at `/usr/share/hermes/web`.
 
 ```bash
 podman build --file Containerfile --tag hermes:latest .
@@ -160,7 +220,10 @@ podman build --file Containerfile --tag hermes:latest .
 docker build --file Containerfile --tag hermes:latest .
 ```
 
-Default entrypoint is `/usr/local/bin/hermes` with command `gateway serve --bind 0.0.0.0 --port 8642` (auto-serving `/usr/share/hermes/web` via `HERMES_WEB_DIST_DIR`).
+Default entrypoint is `/usr/local/bin/hermes` with command
+`gateway serve --bind 0.0.0.0 --port 8642` (auto-serving `/usr/share/hermes/web` via
+`HERMES_WEB_DIST_DIR`). Startup fails closed on this non-loopback bind unless
+`HERMES_GATEWAY_BEARER_TOKEN` (or its `_FILE` variant) is set.
 
 ### Common commands
 
@@ -205,24 +268,169 @@ hermes update check
 hermes version
 ```
 
-## Security & Reliability Invariants
+## Security & reliability invariants
 
-- **Memory safety.** Every Rust crate enforces `#![forbid(unsafe_code)]`, `clippy::pedantic`, and `unwrap_used`/`expect_used` denial in production code via the workspace lint configuration.
-- **Secret zeroization and redaction.** `SecretScope`, OAuth token sets, platform configs, and gateway credentials wrap secrets in `Zeroizing`; `Redactor` scrubs known secrets and token patterns from logs, tool outputs, CLI errors, voice transcripts, and persisted trajectories.
-- **Prompt-cache immutability.** Index-0 system prompts remain byte-stable across turns, slash-skill injections, and context compression; Anthropic requests emit `cache_control: ephemeral` without mutating prior message bytes.
-- **Strict role alternation.** Transcript persistence, compression boundaries, steering injections, and subagent failure paths maintain valid provider message alternation and the pairing of tool results with their tool calls.
-- **Fail-closed path and SSRF boundaries.** `PathPolicy` canonicalizes and confines workspace reads/writes (rejecting symlink escapes); `SsrfPolicy` blocks loopback, RFC 1918, link-local/IMDS, Teredo, 6to4, and IPv4-mapped IPv6 targets with HTTP redirects disabled and DNS address pinning.
-- **Hardened Web Dashboard & webhook endpoints.** Dashboard static/SPA responses enforce `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and the `DASHBOARD_CSP` `Content-Security-Policy` pinned in `crates/hermes-gateway/src/server.rs:71`; WhatsApp `hub.challenge` and MS Graph `validationToken` echoes are length-bounded (`<= 512` chars) and reject control and HTML-significant characters.
-- **SHA-256 MCP & supply-chain pinning.** MCP tool descriptors, installed plugins (`plugins.lock.json`), Skills Hub packages (`skills.lock.json`), and staged self-updates are SHA-256 verified in constant time with strict SemVer downgrade blocking.
-- **Non-root hardened runtime.** Release container images execute as `65532:65532` on a digest-pinned Debian slim runtime whose only added package is `ca-certificates`.
+- **Memory safety.** All 17 first-party workspace crates enforce
+  `#![forbid(unsafe_code)]`, `clippy::pedantic`, and `unwrap_used`/`expect_used` denial
+  in production code via the workspace lint configuration.
+- **Secret zeroization and redaction.** `SecretScope`, OAuth token sets, platform
+  configs, and gateway credentials wrap secrets in `Zeroizing`; `Redactor` scrubs known
+  secrets and token patterns from logs, tool outputs, CLI errors, voice transcripts, and
+  persisted trajectories.
+- **Prompt-cache immutability.** Index-0 system prompts remain byte-stable across turns,
+  slash-skill injections, and context compression; Anthropic requests emit
+  `cache_control: ephemeral` without mutating prior message bytes.
+- **Strict role alternation.** Transcript persistence, compression boundaries, steering
+  injections, and subagent failure paths maintain valid provider message alternation and
+  the pairing of tool results with their tool calls.
+- **Fail-closed path and SSRF boundaries.** `PathPolicy` canonicalizes and confines
+  workspace reads/writes (rejecting symlink escapes); `SsrfPolicy` blocks loopback,
+  RFC 1918, link-local/IMDS, Teredo, 6to4, and IPv4-mapped IPv6 targets with HTTP
+  redirects disabled and DNS address pinning.
+- **Hardened Web Dashboard & webhook endpoints.** Dashboard static/SPA responses enforce
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, and the `DASHBOARD_CSP` `Content-Security-Policy` pinned
+  in `crates/hermes-gateway/src/server.rs:74` (applied at
+  `crates/hermes-gateway/src/server.rs:3312`); WhatsApp `hub.challenge` and MS Graph
+  `validationToken` echoes are length-bounded (`<= 512` chars) and reject control and
+  HTML-significant characters.
+- **SHA-256 MCP & supply-chain pinning.** MCP tool descriptors, installed plugins
+  (`plugins.lock.json`), Skills Hub packages (`skills.lock.json`), and staged self-updates
+  are SHA-256 verified in constant time with strict SemVer downgrade blocking.
+- **Supply-chain gates.** `cargo audit` (one allowed unmaintained warning:
+  `RUSTSEC-2024-0449`, `unsafe-libyaml 0.2.11`), `cargo deny check` (with `openssl`/
+  `openssl-sys` banned), and `cargo vet --locked` (350 third-party crates locked in
+  `supply-chain/config.toml`, with audit progression tracked in `supply-chain/audits.toml`)
+  run in CI and locally. The release SBOM gate additionally enforces **zero banned
+  telemetry SDKs** and **zero Python/Node.js runtime dependencies** on the shipped
+  binary's resolved runtime dependency SBOM (see
+  [`benchmarks/verify_sbom_guarantees.sh`](benchmarks/verify_sbom_guarantees.sh)).
+- **Non-root hardened runtime.** Release container images execute as `65532:65532` on a
+  digest-pinned Debian slim runtime whose only added package is `ca-certificates`.
+
+### Database isolation: never touch an upstream `state.db`
+
+The default profile root is `~/.hermes` (override with `HERMES_HOME`) — the same path
+convention as the upstream Python project, so an existing upstream installation may be
+present on the same machine. Two fail-closed mechanisms keep that installation safe:
+
+- **`PRAGMA application_id` ownership guard.** This port stamps its SQLite databases with
+  the application id `0x48524D53` and checks it before any DDL or migration; a database
+  owned by another application (for example, an upstream Python `state.db`) is refused
+  with a hard error instead of being migrated or rewritten in place. Legacy
+  pre-`application_id` databases are accepted only when every user table matches this
+  port's known schema.
+- **Read-only `import --from hermes`.** `hermes import --from hermes <SOURCE_DIR>` is
+  dry-run by default and strictly read-only on the source home: it plans (or, with
+  `--apply`, atomically writes) copies **into this port's profile**, never into the
+  upstream home, and refuses detected secrets unless `--redact-secrets` opts in. The same
+  command imports from other supported external homes; see `hermes import --help`.
+
+Combined, these mean pointing this port at a shared `~/.hermes` cannot corrupt an
+existing upstream `~/.hermes/state.db`: the store refuses foreign databases and the
+importer never writes to the source.
+
+## Honest scope
+
+### MCP scope: client-only
+
+This workspace implements **MCP clients only**. `hermes-tools` ships an HTTP client and a
+stdio client whose tool descriptors are SHA-256 pinned and re-verified on every call
+(rejecting mid-session descriptor rug-pulls). The `hermes mcp` CLI and the dashboard APIs
+only list and manage **configured client servers**. There is **no MCP server**, no
+gateway `/mcp` route, and no MCP Registry `server.json` (not applicable). This direction
+was verified during the repository audit ([`docs/AUDIT.md`](docs/AUDIT.md)).
+
+### Python scope: zero Python runtime, 161 files total
+
+The shipped binary is pure Rust with zero Python (and zero Node.js) runtime dependencies —
+a fail-closed release gate checks the shipped binary's SBOM for exactly this. Python
+exists in the repository in two scoped places only:
+
+- **159 bundled skill assets** under [`skills/`](skills) (52 files) and
+  [`optional-skills/`](optional-skills) (107 files), mirrored verbatim from upstream.
+  Bundled skills that call Python need an interpreter that the release image does not
+  ship.
+- **2 release-packaging helper scripts** used only by the release workflow —
+  [`scripts/generate_cyclonedx_sbom.py`](scripts/generate_cyclonedx_sbom.py) and
+  [`scripts/package_archive.py`](scripts/package_archive.py). They never ship in the
+  release binary and are excluded from the runtime SBOM supply-chain claims; they are
+  planned to be replaced by Rust tooling in the workspace.
+
+### Platform status: library adapters vs wired routes
+
+Do not read "23 platform adapters" as "23 verified platforms" or as parity with hosted
+services. The precise status:
+
+- `crates/hermes-platforms` provides **19 pure-Rust `PlatformAdapter` implementations**
+  (WhatsApp Cloud API, Microsoft Graph/Teams, Signal, Google Chat, LINE, BlueBubbles,
+  SMS, Email, IRC, SimpleX, DingTalk, Feishu, WeCom, Weixin, QQ Bot, Home Assistant,
+  Matrix, Mattermost, and ntfy), each carrying **library-level regression coverage**
+  (crate-local tests plus shared hardened primitives: DNS-pinned redirect-disabled
+  clients, constant-time auth, `PairingGate`).
+- `crates/hermes-gateway` adds 4 more adapters (Telegram, Discord, Slack, generic signed
+  webhooks) — **23 library-verified adapters in total** across the workspace.
+- **Binary-wired end-to-end routes are a smaller subset**: the gateway mounts the signed
+  webhook routes (`POST /webhooks/{telegram,discord,slack,webhook}`,
+  `GET`+`POST /webhooks/whatsapp`, `POST /webhooks/msgraph`) and the binary supervises
+  the Telegram `getUpdates` long-poller and the Slack Socket Mode runner;
+  `hermes gateway platforms` reports configuration status for WhatsApp, MS Graph, ntfy,
+  Matrix, and Mattermost.
+- A library-verified adapter is a claim about the adapter and its tests — **not** a claim
+  that the platform is wired end-to-end in the binary, and **not** a hosted-service
+  parity claim. Row-by-row status is in [`PARITY.md`](PARITY.md).
+
+### Release & benchmark status
+
+Release signing and verification are **configured** in
+[`.github/workflows/release.yml`](.github/workflows/release.yml) for four targets
+(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+`x86_64-pc-windows-msvc`): deterministic per-target CycloneDX 1.5 SBOMs gated by the
+telemetry/Python/Node policy check, `SHA256SUMS-<target>`, keyless Sigstore `cosign`
+bundles for every archive/SBOM/checksums artifact re-verified with
+`cosign verify-blob` in a separate fail-closed job, SLSA provenance attestations, a
+fail-closed tag/version binding preflight, and immutable GitHub Release creation
+(`workflow_dispatch` runs are dry-runs; only a pushed `v*.*.*` tag publishes).
+
+Honest status: **no `v0.1.0` release tag has been pushed yet, so published artifacts and
+installers are `UNVERIFIED` until tagged and independently verified.** There is no
+crates.io, Homebrew, or GHCR distribution today (all packages set `publish = false`).
+[`BENCHMARKS.md`](BENCHMARKS.md) defines the measurement methodology and records results
+taken at specific commits; reproducible `v0.1.0` benchmark measurements are `UNVERIFIED`
+until taken at a tagged release.
 
 ## What is not implemented
 
-- The WebSocket JSON-RPC dispatcher serves its own method names; only `session.create`, `session.list`, `session.history`, and `approval.respond` also exist in upstream's gateway contract.
-- The React web dashboard is a different application from upstream's.
+- The WebSocket JSON-RPC dispatcher serves its own method names; only `session.create`,
+  `session.list`, `session.history`, and `approval.respond` also exist in upstream's
+  gateway contract. Hosted billing, telemetry, and raw shell/CLI execution surfaces are
+  deliberately excluded.
+- The React web dashboard is a different application from upstream's; there is no
+  hosted-portal or Electron desktop counterpart.
 - `config.yaml` compatibility is partial; not every upstream key has a counterpart here.
 - Bundled skills that call Python need an interpreter the release image does not ship.
+- The upstream Python `pm/` virtual-environment manager, the macOS `CuaDriver.app`
+  daemon, and hosted-portal/free-tier experiments are tracked as `todo` rows in
+  [`PARITY.md`](PARITY.md), not implemented.
+
+## Documentation map
+
+| Document | Purpose |
+|---|---|
+| [`PARITY.md`](PARITY.md) | Upstream parity matrix with recorded evidence. |
+| [`docs/parity/README.md`](docs/parity/README.md) | How parity is tracked: statuses, golden fixtures, the ledger formula. |
+| [`UPSTREAM.md`](UPSTREAM.md) / [`UPSTREAM_CHANGELOG.md`](UPSTREAM_CHANGELOG.md) / [`SYNC_STATE`](SYNC_STATE) | Upstream relationship, disposition log, and the pinned merge-base. |
+| [`SECURITY.md`](SECURITY.md) | Rust workspace security policy, trust boundaries, artifact verification commands, and private vulnerability reporting. |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Build, verification, and pull request workflow. |
+| [`BENCHMARKS.md`](BENCHMARKS.md) | Benchmark methodology, reproduction commands, and recorded results. |
+| [`docs/AUDIT.md`](docs/AUDIT.md) | Claim-by-claim truth audit of this repository. |
+| [`docs/LAUNCH_PLAN.md`](docs/LAUNCH_PLAN.md) | Prioritized launch checklist. |
+| [`docs/OWNER_ACTIONS.md`](docs/OWNER_ACTIONS.md) | Owner-only approvals register for naming, contacts, and release batches. |
+| [`docs/llms.txt`](docs/llms.txt) | Machine-readable repository map for developer tools. |
+| [`VERSIONING.md`](VERSIONING.md) / [`MAINTAINERS.md`](MAINTAINERS.md) | Versioning policy and maintainer roles. |
 
 ## License
 
-Hermes is released under the MIT License. See [`LICENSE`](LICENSE).
+MIT. This port preserves the upstream project's MIT license and copyright notice; see
+[`LICENSE`](LICENSE) and [`UPSTREAM.md`](UPSTREAM.md). This project is an independent,
+unofficial port and is not affiliated with or endorsed by Nous Research.
