@@ -6,14 +6,17 @@
 //! The helper lives in its own workspace so the audited release
 //! workspace keeps its member set, lockfile, and vet store untouched.
 //! The `sbom` and `package` subcommands produce deterministic release
-//! artifacts; see their modules for the exact guarantees.
+//! artifacts; the CI helper subcommands back the GitHub workflows so
+//! they run no Python. See their modules for the exact guarantees.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod ci;
 mod package;
 mod sbom;
 
+use crate::ci::CiError;
 use crate::package::PackageCommand;
 use crate::sbom::SbomCommand;
 
@@ -21,19 +24,35 @@ use crate::sbom::SbomCommand;
 const USAGE_EXIT: u8 = 2;
 /// Exit status for a fail-closed generation error.
 const FATAL_EXIT: u8 = 1;
+/// Exit status for a retryable draft-asset verification state: the
+/// release workflow re-reads the draft release and tries again.
+const RETRY_EXIT: u8 = 10;
 
 /// Help text printed for `--help` and, with a trailing error line, for
 /// usage failures.
-const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 hermes-xtask — release helper for the hermes workspace
 
 Usage: hermes-xtask <SUBCOMMAND> [OPTIONS]
 
 Subcommands:
-  sbom      Generate the deterministic CycloneDX 1.5 SBOM for the hermes
-            release binary from the pinned release inputs.
-  package   Package the hermes release archive, staged SBOM, and
-            checksums for one target.
+  sbom                 Generate the deterministic CycloneDX 1.5 SBOM for
+                       the hermes release binary from the pinned
+                       release inputs.
+  package              Package the hermes release archive, staged SBOM,
+                       and checksums for one target.
+  workspace-version    Read a [workspace.package] field of the workspace
+                       manifest (default: version) and print it.
+  release-manifest     Hash the dist release assets and write the
+                       deterministic RELEASE-MANIFEST.json.
+  release-id           Resolve the numeric id of the draft GitHub
+                       release for a tag from a releases listing.
+  verify-draft-assets  Verify the assets of a draft GitHub release
+                       against the local release manifest.
+  parse-sync-state     Parse SYNC_STATE.toml or the legacy SYNC_STATE
+                       marker and print its fields as KEY=VALUE lines.
+  docs-check           Validate the mdBook documentation site under
+                       docs/site.
 
 Options (sbom):
   --target <TRIPLE>         Rust target triple (required)
@@ -54,6 +73,41 @@ Options (package):
   --license <PATH>          license file [default: LICENSE]
   --readme <PATH>           readme file [default: README.md]
   --help                    print this help
+
+Options (workspace-version):
+  --manifest <PATH>         workspace manifest [default: Cargo.toml]
+  --field <KEY>             [workspace.package] key to read [default: version]
+  --help                    print this help
+
+Options (release-manifest):
+  --dist <PATH>             release asset directory (required)
+  --tag <TAG>               release tag recorded in the manifest (required)
+  --commit <SHA>            release commit recorded in the manifest (required)
+  --source-date-epoch <N>   reproducible build timestamp (required)
+  --output <PATH>           manifest output path (required)
+  --dry-run                 expect the unsigned dry-run asset set
+  --help                    print this help
+
+Options (release-id):
+  --input <PATH>            releases listing, or - for standard input (required)
+  --tag <TAG>               release tag to resolve (required)
+  --help                    print this help
+
+Options (verify-draft-assets):
+  --assets-json <PATH>      release read-back, or - for standard input (required)
+  --dist <PATH>             directory holding RELEASE-MANIFEST.json (required)
+  --tag <TAG>               release tag (required)
+  --commit <SHA>            release commit (required)
+  --release-id <N>          numeric id of the draft release (required)
+  --help                    print this help
+
+Options (parse-sync-state):
+  --file <PATH>             SYNC_STATE.toml or the legacy SYNC_STATE marker (required)
+  --help                    print this help
+
+Options (docs-check):
+  --site <PATH>             documentation site root [default: docs/site]
+  --help                    print this help
 ";
 
 fn main() -> ExitCode {
@@ -67,13 +121,17 @@ fn main() -> ExitCode {
 /// Dispatches the requested subcommand.
 fn run(arguments: &[String]) -> Result<(), Failure> {
     let Some((subcommand, rest)) = arguments.split_first() else {
-        return Err(Failure::Usage(
-            "missing subcommand (expected `sbom` or `package`)".to_owned(),
-        ));
+        return Err(Failure::Usage("missing subcommand (see --help)".to_owned()));
     };
     match subcommand.as_str() {
         "sbom" => sbom::run(&parse_sbom_args(rest)?).map_err(Failure::Fatal),
         "package" => package::run(&parse_package_args(rest)?).map_err(Failure::Fatal),
+        "workspace-version"
+        | "release-manifest"
+        | "release-id"
+        | "verify-draft-assets"
+        | "parse-sync-state"
+        | "docs-check" => ci::run(subcommand, rest).map_err(Failure::from_ci),
         "--help" | "-h" | "help" => {
             print!("{USAGE}");
             Ok(())
@@ -88,13 +146,25 @@ enum Failure {
     Usage(String),
     /// Fail-closed generation error: prints the failure only.
     Fatal(String),
+    /// Retryable draft-asset verification state: the release workflow
+    /// re-reads the draft release before the assets are consistent.
+    Retryable(String),
 }
 
 impl Failure {
+    /// Wraps a CI helper failure.
+    fn from_ci(error: CiError) -> Failure {
+        match error {
+            CiError::Usage(message) => Failure::Usage(message),
+            CiError::Fatal(message) => Failure::Fatal(message),
+            CiError::Retryable(message) => Failure::Retryable(message),
+        }
+    }
+
     /// Human-readable failure text.
     fn message(&self) -> &str {
         match self {
-            Failure::Usage(text) | Failure::Fatal(text) => text,
+            Failure::Usage(text) | Failure::Fatal(text) | Failure::Retryable(text) => text,
         }
     }
 
@@ -103,6 +173,7 @@ impl Failure {
         let (status, with_usage) = match self {
             Failure::Usage(_) => (USAGE_EXIT, true),
             Failure::Fatal(_) => (FATAL_EXIT, false),
+            Failure::Retryable(_) => (RETRY_EXIT, false),
         };
         eprintln!("hermes-xtask: {}", self.message());
         if with_usage {
@@ -310,21 +381,25 @@ mod tests {
     fn usage_error(list: &[&str]) -> String {
         match parse_sbom_args(&tokens(list)) {
             Err(Failure::Usage(message)) => message,
-            Ok(_) | Err(Failure::Fatal(_)) => panic!("expected a usage error"),
+            Ok(_) | Err(Failure::Fatal(_) | Failure::Retryable(_)) => {
+                panic!("expected a usage error")
+            }
         }
     }
 
     fn parsed_package(list: &[&str]) -> PackageCommand {
-        match parse_package_args(&tokens(list)) {
-            Ok(command) => command,
-            Err(failure) => panic!("parse failed: {}", failure.message()),
-        }
+        let Ok(command) = parse_package_args(&tokens(list)) else {
+            panic!("expected package arguments to parse");
+        };
+        command
     }
 
     fn package_usage_error(list: &[&str]) -> String {
         match parse_package_args(&tokens(list)) {
             Err(Failure::Usage(message)) => message,
-            Ok(_) | Err(Failure::Fatal(_)) => panic!("expected a usage error"),
+            Ok(_) | Err(Failure::Fatal(_) | Failure::Retryable(_)) => {
+                panic!("expected a usage error")
+            }
         }
     }
 

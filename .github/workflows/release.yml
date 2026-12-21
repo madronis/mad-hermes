@@ -47,14 +47,25 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
 
+      - name: Install Rust toolchain pinned by rust-toolchain.toml
+        run: |
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          if [ -z "$channel" ]; then
+            echo "::error::rust-toolchain.toml does not pin a channel"
+            exit 1
+          fi
+          echo "Installing pinned toolchain ${channel}"
+          rustup toolchain install "$channel" --profile minimal
+          rustup target add --toolchain "$channel" "$TARGET"
+          rustc --version
+
       - name: Validate release tag binding (fail-closed)
         run: |
           set -euo pipefail
-          PYTHON_BIN="$(command -v python3 || command -v python)"
           tag="$GITHUB_REF_NAME"
           run_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            version="$("${PYTHON_BIN}" -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+            version="$(cargo run --manifest-path xtask/Cargo.toml --locked -- workspace-version)"
             tag="v${version}-dryrun"
           elif [ "$GITHUB_REF" != "refs/tags/${tag}" ]; then
             echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; real releases trigger only on pushed v* tags, while workflow_dispatch runs a non-publishing dry-run from github.sha"
@@ -89,7 +100,6 @@ jobs:
       - name: Release preflight (fail-closed)
         run: |
           set -euo pipefail
-          PYTHON_BIN="$(command -v python3 || command -v python)"
           failed=0
           severity=error
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
@@ -130,13 +140,14 @@ jobs:
                   failed=1
               fi
           done
-          repository="$("${PYTHON_BIN}" -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["repository"].removesuffix(".git"))')"
+          repository="$(cargo run --manifest-path xtask/Cargo.toml --locked -- workspace-version --field repository)"
+          repository="${repository%.git}"
           repo_slug="${repository#https://github.com/}"
           if [ "$repository" != "https://github.com/${repo_slug}" ] || [ "$repo_slug" != "$GITHUB_REPOSITORY" ]; then
               echo "::${severity}::Cargo repository '${repository}' does not match this repository '${GITHUB_REPOSITORY}'"
               failed=1
           fi
-          version="$("${PYTHON_BIN}" -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          version="$(cargo run --manifest-path xtask/Cargo.toml --locked -- workspace-version)"
           expected_tag="v${version}"
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             expected_tag="${expected_tag}-dryrun"
@@ -159,18 +170,6 @@ jobs:
           printf 'AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar\n' >> "$GITHUB_ENV"
           printf 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc\n' >> "$GITHUB_ENV"
 
-      - name: Install Rust toolchain pinned by rust-toolchain.toml
-        run: |
-          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
-          if [ -z "$channel" ]; then
-            echo "::error::rust-toolchain.toml does not pin a channel"
-            exit 1
-          fi
-          echo "Installing pinned toolchain ${channel}"
-          rustup toolchain install "$channel" --profile minimal
-          rustup target add --toolchain "$channel" "$TARGET"
-          rustc --version
-
       - name: Restore cargo cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -183,14 +182,9 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --bin hermes --target "$TARGET"
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.13'
-
       - name: Read workspace version
         run: |
-          version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          version="$(cargo run --manifest-path xtask/Cargo.toml --locked -- workspace-version)"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::unexpected workspace version '${version}'"
             exit 1
@@ -205,7 +199,6 @@ jobs:
         run: |
           cargo metadata --format-version 1 --locked --filter-platform "${TARGET}" > "${METADATA_JSON}"
           cargo run --manifest-path xtask/Cargo.toml --locked -- sbom --target "$TARGET" --metadata "${METADATA_JSON}" --output sbom.cdx.json
-          python -m json.tool sbom.cdx.json > /dev/null
 
       - name: Enforce SBOM guarantees (fail-closed)
         run: bash benchmarks/verify_sbom_guarantees.sh sbom.cdx.json
@@ -296,6 +289,17 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
 
+      - name: Install Rust toolchain pinned by rust-toolchain.toml
+        run: |
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          if [ -z "$channel" ]; then
+            echo "::error::rust-toolchain.toml does not pin a channel"
+            exit 1
+          fi
+          echo "Installing pinned toolchain ${channel}"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+
       - name: Validate release tag binding (fail-closed)
         if: github.event_name != 'workflow_dispatch'
         run: |
@@ -330,11 +334,6 @@ jobs:
         with:
           cosign-release: 'v3.1.5'
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.13'
-
       - name: Download all target artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -345,7 +344,7 @@ jobs:
       - name: Read workspace version
         run: |
           set -euo pipefail
-          version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          version="$(cargo run --manifest-path xtask/Cargo.toml --locked -- workspace-version)"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::unexpected workspace version '${version}'"
             exit 1
@@ -459,30 +458,17 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && sha256sum hermes-* sbom-* SHA256SUMS-* > SHA256SUMS && sha256sum -c SHA256SUMS)
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          files = sorted(path for path in Path("dist").iterdir() if path.is_file())
-          # Tag pushes add 12 Sigstore signature bundles to the 12 primary
-          # artifacts plus the aggregate SHA256SUMS; workflow_dispatch
-          # dry-runs produce no bundles.
-          expected_count = 13 if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" else 25
-          if len(files) != expected_count:
-              raise SystemExit(f"expected {expected_count} release assets, found {len(files)}")
-          manifest = {
-              "tag": os.environ["RELEASE_TAG"],
-              "commit_sha": os.environ["GITHUB_SHA"],
-              "source_date_epoch": int(os.environ["SOURCE_DATE_EPOCH"]),
-              "assets": [
-                  {"name": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest(), "bytes": p.stat().st_size}
-                  for p in files
-              ],
-          }
-          Path("dist/RELEASE-MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-          PY
+          manifest_args=()
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            manifest_args=(--dry-run)
+          fi
+          cargo run --manifest-path xtask/Cargo.toml --locked -- release-manifest \
+            --dist dist \
+            --tag "$RELEASE_TAG" \
+            --commit "$GITHUB_SHA" \
+            --output dist/RELEASE-MANIFEST.json \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            "${manifest_args[@]}"
 
       - name: Upload verified release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -515,6 +501,17 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
 
+      - name: Install Rust toolchain pinned by rust-toolchain.toml
+        run: |
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          if [ -z "$channel" ]; then
+            echo "::error::rust-toolchain.toml does not pin a channel"
+            exit 1
+          fi
+          echo "Installing pinned toolchain ${channel}"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+
       - name: Download verified release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -543,7 +540,7 @@ jobs:
             echo "::error::tag '${tag}' resolves to ${tag_commit}, but this run was triggered for ${GITHUB_SHA}"
             exit 1
           fi
-          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          version="$(cargo run --manifest-path xtask/Cargo.toml --locked -- workspace-version)"
           if [ "v${version}" != "$tag" ]; then
             echo "::error::tag ${tag} does not match Cargo workspace version ${version}"
             exit 1
@@ -617,25 +614,9 @@ jobs:
         run: |
           set -euo pipefail
           gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" > releases.json
-          RELEASE_ID="$(python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          releases = json.loads(Path("releases.json").read_text(encoding="utf-8"))
-          matches = [
-              release
-              for release in releases
-              if release.get("tag_name") == os.environ["TAG"] and release.get("draft") is True
-          ]
-          if len(matches) != 1:
-              raise SystemExit(f"expected exactly one draft release for {os.environ['TAG']}, found {len(matches)}")
-          release_id = matches[0].get("id")
-          if not isinstance(release_id, int) or release_id <= 0:
-              raise SystemExit("draft release has no valid numeric ID")
-          print(release_id)
-          PY
-          )"
+          RELEASE_ID="$(cargo run --manifest-path xtask/Cargo.toml --locked -- release-id \
+            --input releases.json \
+            --tag "$TAG")"
           if ! [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]; then
             echo "::error::draft release ID '${RELEASE_ID}' is not numeric"
             exit 1
@@ -648,40 +629,12 @@ jobs:
             echo "Read-back attempt ${attempt}/12 for release ID ${RELEASE_ID}."
             if gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > release.json; then
               verification_status=0
-              python3 - <<'PY' || verification_status=$?
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          manifest_path = Path("dist/RELEASE-MANIFEST.json")
-          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-          if manifest["tag"] != os.environ["TAG"] or manifest["commit_sha"] != os.environ["GITHUB_SHA"]:
-              raise SystemExit("manifest release coordinates do not match this run")
-          expected = {asset["name"]: asset for asset in manifest["assets"]}
-          expected[manifest_path.name] = {"sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(), "bytes": manifest_path.stat().st_size}
-          release = json.loads(Path("release.json").read_text(encoding="utf-8"))
-          if release.get("id") != int(os.environ["RELEASE_ID"]) or release.get("tag_name") != os.environ["TAG"] or release.get("draft") is not True:
-              raise SystemExit("release read-back does not match the resolved draft; draft remains unpublished")
-          assets = release.get("assets")
-          if not isinstance(assets, list):
-              raise SystemExit("release read-back has no asset list; draft remains unpublished")
-          actual = {asset.get("name"): asset for asset in assets}
-          if len(assets) != len(expected) or set(actual) != set(expected):
-              print("release asset names or count do not yet match the manifest")
-              raise SystemExit(10)
-          missing_digests = [name for name in expected if actual[name].get("digest") is None]
-          if missing_digests:
-              print(f"release asset digests are not yet available: {', '.join(missing_digests)}")
-              raise SystemExit(10)
-          for name, wanted in expected.items():
-              actual_asset = actual[name]
-              if actual_asset.get("size") != wanted["bytes"]:
-                  raise SystemExit(f"size mismatch for {name}; draft remains unpublished")
-              if actual_asset.get("digest") != "sha256:" + wanted["sha256"]:
-                  raise SystemExit(f"digest mismatch for {name}; draft remains unpublished")
-          print(f"Verified {len(expected)} draft assets against the manifest.")
-          PY
+              cargo run --manifest-path xtask/Cargo.toml --locked -- verify-draft-assets \
+                --assets-json release.json \
+                --dist dist \
+                --tag "$TAG" \
+                --commit "$GITHUB_SHA" \
+                --release-id "$RELEASE_ID" || verification_status=$?
               if [ "$verification_status" -eq 0 ]; then
                 verified=1
                 break

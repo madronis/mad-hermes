@@ -109,6 +109,10 @@ pub(crate) fn run(command: &SbomCommand) -> Result<(), String> {
             toolchain: &toolchain,
         },
     )?;
+    // Re-parse the rendered document before writing it so a broken
+    // generator fails closed instead of shipping invalid JSON.
+    serde_json::from_str::<Value>(&generated.document)
+        .map_err(|error| format!("generated SBOM is not valid JSON: {error}"))?;
     if command.output == "-" {
         let stdout = std::io::stdout();
         let mut handle = stdout.lock();
@@ -297,9 +301,13 @@ pub(crate) fn is_valid_target_triple(target: &str) -> bool {
     })
 }
 
-/// Extracts the `[workspace.package]` version from the workspace
-/// manifest.
-fn workspace_package_version(manifest: &str, source: &Path) -> Result<String, String> {
+/// Extracts a non-empty string field of the `[workspace.package]`
+/// table from the workspace manifest.
+pub(crate) fn workspace_package_field(
+    manifest: &str,
+    key: &str,
+    source: &Path,
+) -> Result<String, String> {
     let mut in_section = false;
     for line in manifest.lines() {
         let trimmed = line.trim();
@@ -307,14 +315,20 @@ fn workspace_package_version(manifest: &str, source: &Path) -> Result<String, St
             in_section = trimmed == "[workspace.package]";
             continue;
         }
-        if in_section && let Some(version) = quoted_value(trimmed, "version") {
-            if version.is_empty() {
+        if in_section && let Some(value) = quoted_value(trimmed, key) {
+            if value.is_empty() {
                 break;
             }
-            return Ok(version);
+            return Ok(value);
         }
     }
-    Err(fail(source, "has no workspace.package.version"))
+    Err(fail(source, &format!("has no workspace.package.{key}")))
+}
+
+/// Extracts the `[workspace.package]` version from the workspace
+/// manifest.
+fn workspace_package_version(manifest: &str, source: &Path) -> Result<String, String> {
+    workspace_package_field(manifest, "version", source)
 }
 
 /// Extracts the first `channel = "..."` pin from the toolchain file.
@@ -330,7 +344,7 @@ fn read_channel(toolchain: &str, source: &Path) -> Result<String, String> {
 }
 
 /// Computes the lowercase SHA-256 hex digest of the input bytes.
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex::encode(digest.as_slice())
 }
@@ -716,19 +730,40 @@ fn finish_lock_entry(
 }
 
 /// Extracts the quoted value of `key = "value"` from a line, when the
-/// line assigns a basic string to that exact key.
-fn quoted_value(line: &str, key: &str) -> Option<String> {
+/// line assigns a basic string to that exact key and nothing but
+/// whitespace or a comment follows the closing quote.
+pub(crate) fn quoted_value(line: &str, key: &str) -> Option<String> {
     let rest = line.strip_prefix(key)?.trim_start();
     let rest = rest.strip_prefix('=')?.trim_start();
     let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
+    let mut escaped = false;
+    let mut closing = None;
+    for (offset, character) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '"' => {
+                closing = Some(offset);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let closing = closing?;
+    let trailing = rest[closing + 1..].trim_start();
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return None;
+    }
+    Some(rest[..closing].to_owned())
 }
 
 /// Minimal JSON tree used to render the document with deterministic
 /// formatting: two-space indentation, insertion order for object keys,
 /// and ASCII-only string escaping.
-enum Node {
+pub(crate) enum Node {
     /// String value.
     Str(String),
     /// Non-negative integer value.
@@ -742,7 +777,7 @@ enum Node {
 
 impl Node {
     /// Appends this value, indented for `depth` levels.
-    fn render(&self, depth: usize, out: &mut String) {
+    pub(crate) fn render(&self, depth: usize, out: &mut String) {
         match self {
             Node::Str(text) => push_escaped(text, out),
             Node::Int(value) => {
@@ -1428,6 +1463,18 @@ checksum = "1111111111111111111111111111111111111111111111111111111111111111"
             Some("x")
         );
         assert_eq!(quoted_value("checksum = \"", "checksum"), None);
+        assert_eq!(
+            quoted_value("version = \"1.2.3\" trailing-garbage", "version"),
+            None
+        );
+        assert_eq!(
+            quoted_value("version = \"1.2.3\"trailing-garbage", "version"),
+            None
+        );
+        assert_eq!(
+            quoted_value("version = \"1.2.3\" # pinned", "version").as_deref(),
+            Some("1.2.3")
+        );
     }
 
     #[test]

@@ -8,6 +8,9 @@
 #
 # The gate fails when a .py file is tracked, or appears untracked but not
 # ignored (a candidate commit), anywhere outside those two skill trees.
+# It also fails when any GitHub workflow invokes a Python interpreter
+# (`python`, `python2`, `python3`, `python3.12`, ...) or `PYTHON_BIN` in
+# code: workflows call the Rust xtask helper instead.
 #
 # Determinism: LC_ALL=C, sorted listings, no network, no clock reads.
 #
@@ -33,7 +36,9 @@ usage() {
 usage: scripts/${PROGRAM}
 
   Fail when any .py file outside skills/ and optional-skills/ is tracked
-  or untracked-but-not-ignored.
+  or untracked-but-not-ignored, or when any GitHub workflow invokes a
+  Python interpreter (python, python2, python3, python3.12, ...) or
+  PYTHON_BIN in code.
 USAGE
     exit 2
 }
@@ -73,6 +78,66 @@ if [ "${#violations[@]}" -gt 0 ]; then
         "$PROGRAM" "${#violations[@]}" >&2
     printf '  %s\n' "${violations[@]}" >&2
     printf '%s: the runtime is Rust-only; keep Python only as skill assets under skills/ or optional-skills/\n' \
+        "$PROGRAM" >&2
+    exit 1
+fi
+
+# Workflow scope: no workflow may invoke Python. Whole-line comments and
+# inline comments outside quoted strings are out of scope; a command match
+# anywhere else fails closed.
+shopt -s nullglob
+workflow_files=(.github/workflows/*.yml .github/workflows/*.yaml)
+shopt -u nullglob
+
+workflow_violations=()
+for workflow in "${workflow_files[@]}"; do
+    while IFS= read -r hit; do
+        workflow_violations+=("$hit")
+    done < <(awk '
+        function strip_comment(line,    out, position, character, quote, escaped, previous) {
+            out = ""
+            quote = ""
+            escaped = 0
+            for (position = 1; position <= length(line); position++) {
+                character = substr(line, position, 1)
+                if (quote != "") {
+                    out = out character
+                    if (escaped) {
+                        escaped = 0
+                    } else if (character == "\\") {
+                        escaped = 1
+                    } else if (character == quote) {
+                        quote = ""
+                    }
+                    continue
+                }
+                if (character == "\"" || character == "\047") {
+                    quote = character
+                    out = out character
+                    continue
+                }
+                previous = position == 1 ? "" : substr(line, position - 1, 1)
+                if (character == "#" && (position == 1 || previous ~ /[[:space:]]/)) {
+                    break
+                }
+                out = out character
+            }
+            return out
+        }
+        {
+            code = strip_comment($0)
+            if (code ~ /(^|[^[:alnum:]_.-])(python([0-9]+(\.[0-9]+)*)?|PYTHON_BIN)([^[:alnum:]_.-]|$)/) {
+                printf "%s:%d:%s\n", FILENAME, FNR, $0
+            }
+        }
+    ' "$workflow")
+done
+
+if [ "${#workflow_violations[@]}" -gt 0 ]; then
+    printf '%s: %d workflow line(s) invoke Python:\n' \
+        "$PROGRAM" "${#workflow_violations[@]}" >&2
+    printf '  %s\n' "${workflow_violations[@]}" >&2
+    printf '%s: workflows must call the Rust xtask helper instead of a Python interpreter or PYTHON_BIN\n' \
         "$PROGRAM" >&2
     exit 1
 fi

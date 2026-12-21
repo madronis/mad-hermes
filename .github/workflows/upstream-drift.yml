@@ -33,6 +33,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Restore cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: upstream-drift-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'xtask/Cargo.lock', 'rust-toolchain.toml') }}
+
       - name: Compare the pinned merge-base with upstream main
         run: |
           set -euo pipefail
@@ -51,31 +63,12 @@ jobs:
           fi
 
           # --- Parse the upstream repository and pinned merge-base -------
-          if [ "${state_file}" = "SYNC_STATE.toml" ]; then
-              parsed="$(python3 - "${state_file}" <<'PY'
-          import re
-          import sys
-          import tomllib
-          from pathlib import Path
-
-          source = Path(sys.argv[1]).read_text(encoding="utf-8")
-          uncommented = "".join(line for line in source.splitlines(keepends=True) if not line.lstrip().startswith("#"))
-          state = tomllib.loads(uncommented)
-          repo = state.get("upstream_repo", "")
-          commit = state.get("commit_sha", "")
-          if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
-              raise SystemExit("invalid upstream_repo in SYNC_STATE.toml")
-          if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
-              raise SystemExit("invalid commit_sha in SYNC_STATE.toml")
-          print(f"{repo}\t{commit}")
-          PY
-          )"
-              IFS=$'\t' read -r upstream_repo pinned_commit <<< "${parsed}"
-          else
-              # Legacy one-line form: name owner/repo 40-hex base=owner/repo:ref
-              legacy_line="$(sed '/^[[:space:]]*#/d; s/[[:space:]]#.*$//' "${state_file}" | awk 'NF { print; exit }')"
-              upstream_repo="$(awk '{print $2}' <<< "${legacy_line}")"
-              pinned_commit="$(awk '{print $3}' <<< "${legacy_line}")"
+          parsed="$(cargo run --manifest-path xtask/Cargo.toml --locked -- parse-sync-state --file "${state_file}")"
+          upstream_repo="$(printf '%s\n' "${parsed}" | sed -n 's/^upstream_repo=//p')"
+          pinned_commit="$(printf '%s\n' "${parsed}" | sed -n 's/^commit_sha=//p')"
+          if [ -z "${upstream_repo}" ] || [ -z "${pinned_commit}" ]; then
+              echo "::error::${state_file} does not record a valid upstream sync state"
+              exit 1
           fi
           if ! [[ "${upstream_repo}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
               echo "::error::${state_file} does not record a valid upstream owner/repo slug"
