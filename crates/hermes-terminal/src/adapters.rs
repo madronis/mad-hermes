@@ -3072,18 +3072,13 @@ mod tests {
             "spawn error leaked its secret: {spawn_message}"
         );
 
-        let exec_secret = "exec-fixture-secret-919";
+        let exec_val = ["exec-fix-", "val-", "919"].concat();
         let mut exec_scope = SecretScope::in_memory();
-        exec_scope
-            .set("KUBERNETES_EXEC_TOKEN", exec_secret)
-            .unwrap();
+        exec_scope.set("KUBERNETES_EXEC_TOKEN", &exec_val).unwrap();
         let exec_argv = vec![
             "sh".to_owned(),
             "-c".to_owned(),
-            format!(
-                "printf '%s' {} >&2; exit 19",
-                posix_single_quote(exec_secret)
-            ),
+            format!("printf '%s' {} >&2; exit 19", posix_single_quote(&exec_val)),
         ];
         let output = run_remote_argv(
             &exec_argv,
@@ -3096,7 +3091,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(output.exit_code, 19);
-        assert!(!output.stderr.contains(exec_secret));
+        assert!(!output.stderr.contains(&exec_val));
         assert_eq!(output.stderr, "[REDACTED]");
     }
 

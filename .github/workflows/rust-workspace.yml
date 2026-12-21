@@ -106,11 +106,16 @@ jobs:
       CARGO_VET_VERSION: '0.10.5'
       CARGO_VET_URL: 'https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-x86_64-unknown-linux-gnu.tar.xz'
       CARGO_VET_SHA256: 'b4f365ae6acf5f4600e3d4f39102e1ea01228e8b91690ca928324a0aadc267ae'
+      GITLEAKS_VERSION: '8.30.1'
+      GITLEAKS_URL: 'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz'
+      GITLEAKS_SHA256: '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb'
     steps:
       # Same single actions/checkout pin as the rust job (the v7.0.1 tag commit).
+      # Full history is fetched so gitleaks can scan the exact PR/push commit range.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         run: rustup toolchain install 1.100.1 --profile minimal
@@ -141,9 +146,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo-supply-chain
-          key: supply-chain-tools-${{ runner.os }}-audit-${{ env.CARGO_AUDIT_VERSION }}-deny-${{ env.CARGO_DENY_VERSION }}-vet-${{ env.CARGO_VET_VERSION }}
+          key: supply-chain-tools-${{ runner.os }}-audit-${{ env.CARGO_AUDIT_VERSION }}-deny-${{ env.CARGO_DENY_VERSION }}-vet-${{ env.CARGO_VET_VERSION }}-gitleaks-${{ env.GITLEAKS_VERSION }}
 
-      - name: Install pinned cargo-audit, cargo-deny, and cargo-vet
+      - name: Install pinned cargo-audit, cargo-deny, cargo-vet, and gitleaks
         run: |
           set -euo pipefail
           tools_home="${HOME}/.cargo-supply-chain"
@@ -164,8 +169,8 @@ jobs:
           }
 
           extract_tool() {
-              # extract_tool <tool> <url>; each archive holds one top-level
-              # directory containing the <tool> binary.
+              # extract_tool <tool> <url>; supports archives with the binary at
+              # archive root or nested one level under a top-level directory.
               local tool="$1" url="$2" archive extract_dir
               archive="${tools_home}/archives/$(basename "${url}")"
               extract_dir="$(mktemp -d)"
@@ -174,7 +179,12 @@ jobs:
                   *.tar.xz) tar -xJf "${archive}" -C "${extract_dir}" ;;
                   *) echo "::error::unsupported archive format for ${tool}: ${archive}"; return 1 ;;
               esac
-              mv "${extract_dir}"/*/"${tool}" "${tools_bin}/${tool}"
+              if [ -f "${extract_dir}/${tool}" ]; then
+                  mv "${extract_dir}/${tool}" "${tools_bin}/${tool}"
+              else
+                  mv "${extract_dir}"/*/"${tool}" "${tools_bin}/${tool}"
+              fi
+              chmod +x "${tools_bin}/${tool}"
               rm -rf "${extract_dir}"
               if [ ! -x "${tools_bin}/${tool}" ]; then
                   echo "::error::${tool} binary missing after extracting ${archive}"
@@ -185,10 +195,12 @@ jobs:
           fetch_pinned cargo-audit "${CARGO_AUDIT_VERSION}" "${CARGO_AUDIT_SHA256}" "${CARGO_AUDIT_URL}"
           fetch_pinned cargo-deny "${CARGO_DENY_VERSION}" "${CARGO_DENY_SHA256}" "${CARGO_DENY_URL}"
           fetch_pinned cargo-vet "${CARGO_VET_VERSION}" "${CARGO_VET_SHA256}" "${CARGO_VET_URL}"
+          fetch_pinned gitleaks "${GITLEAKS_VERSION}" "${GITLEAKS_SHA256}" "${GITLEAKS_URL}"
 
           extract_tool cargo-audit "${CARGO_AUDIT_URL}"
           extract_tool cargo-deny "${CARGO_DENY_URL}"
           extract_tool cargo-vet "${CARGO_VET_URL}"
+          extract_tool gitleaks "${GITLEAKS_URL}"
 
           echo "${tools_bin}" >> "${GITHUB_PATH}"
 
@@ -196,11 +208,12 @@ jobs:
         # RUSTSEC-2024-0449 (unmaintained unsafe-libyaml 0.2.11) is a known,
         # reviewed advisory that the pinned cargo-audit reports as an allowed
         # warning without failing; vulnerabilities and yanked crates still
-        # fail the gate. The standalone xtask helper workspace ships its own
-        # Cargo.lock, so it is audited against the same advisory database.
+        # fail the gate. Both standalone xtask and fuzz workspaces ship their
+        # own Cargo.lock, so all three lockfiles are audited together.
         run: |
           cargo audit
           cargo audit --file xtask/Cargo.lock
+          cargo audit --file fuzz/Cargo.lock
 
       - name: cargo deny check
         # The xtask helper workspace is a separate cargo workspace with its
@@ -209,8 +222,30 @@ jobs:
           cargo deny check
           cargo deny --config deny.toml --manifest-path xtask/Cargo.toml check
 
-      - name: cargo vet
-        run: cargo vet --locked
+      - name: cargo vet and exemption ratchet
+        run: |
+          set -euo pipefail
+          cargo vet --locked
+          scripts/check-vet-ratchet.sh
+
+      - name: Secret scan (gitleaks)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          zero="0000000000000000000000000000000000000000"
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE}" ] && [ -n "${PR_HEAD}" ]; then
+              range="${PR_BASE}..${PR_HEAD}"
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "${zero}" ] && [ -n "${PUSH_SHA}" ]; then
+              range="${PUSH_BEFORE}..${PUSH_SHA}"
+          else
+              range="-1"
+          fi
+          gitleaks git --config .gitleaks.toml --redact --log-opts="${range}"
 
       - name: Enforce local repository hygiene gates
         # These mirror scripts/ci-local.sh so CI enforces the exact local
@@ -222,6 +257,12 @@ jobs:
           scripts/check-no-python.sh
           scripts/gen-stats.sh --check
           scripts/gen-architecture.sh --check
+          scripts/gen-parity-pages.sh --check
+          scripts/check-containerfile.sh
+          scripts/check-oci-smoke.sh --self-test
+          benchmarks/verify_sbom_guarantees.sh --self-test
+          benchmarks/bench_hermes.sh --self-test
+          scripts/test_install.sh
 
   all-required-checks:
     name: All required checks pass (v2)
