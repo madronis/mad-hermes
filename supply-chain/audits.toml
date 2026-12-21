@@ -1,4 +1,32 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.crypto-common]]
+who = "awops <58168744+awops@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "0.1.7"
+notes = "Reviewed the Cargo manifest and src/lib.rs. The crate forbids unsafe code; fixed-size conversions are length-checked, and optional random generation only fills buffers through caller-supplied CryptoRng + RngCore values. No build script, network, filesystem, environment, process, foreign-function call, or telemetry behavior is present."
+
+[[audits.digest]]
+who = "awops <58168744+awops@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "0.10.7"
+notes = "Reviewed the Cargo manifest, src/lib.rs, src/digest.rs, src/mac.rs, src/core_api.rs, src/core_api/{ct_variable,rt_variable,wrapper,xof_reader}.rs, src/dev.rs, and src/dev/{fixed,mac,rng,variable,xof}.rs. The crate forbids unsafe code; output lengths and truncation bounds are checked before slicing, and MAC comparisons use subtle::ConstantTimeEq. The std I/O trait impls only transform caller-provided buffers, while dev test macros embed explicit fixture paths. No ambient runtime I/O, network, environment, process, foreign-function call, or telemetry behavior is present."
+
+[[audits.secrecy]]
+who = "awops <58168744+awops@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "0.10.3"
+notes = "Reviewed the Cargo manifest and src/lib.rs. The crate forbids unsafe code; SecretBox zeroizes its boxed contents on drop, redacts Debug output, and requires explicit SerializableSecret opt-in for serialization. The generic SecretBox<S> requires CloneableSecret for cloning (src/lib.rs:147), while SecretString, the SecretBox<str> alias (src/lib.rs:214), has a separate specialized Clone implementation (src/lib.rs:228-234) without a CloneableSecret bound. Deserialization and secret access use explicit traits. No build script, network, filesystem, environment, process, foreign-function call, or telemetry behavior is present."
+
+[[audits.zeroize]]
+who = "awops <58168744+awops@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "1.9.2"
+notes = "Reviewed the Cargo manifest and src/{lib,bulk,barrier,stack,x86,aarch64}.rs. Volatile writes receive valid mutable values or exclusively borrowed byte ranges; Option is taken and dropped before byte wiping and restored to None, MaybeUninit permits arbitrary bytes, and vector/string spare capacity is wiped before clearing. Chunked writes use rounded-down in-bounds splits, flat/padding wipe pointer preconditions are documented, and the only assembly is a read-only optimization barrier over a supplied reference with a black_box fallback. No build script, ambient I/O, foreign-function call, or telemetry behavior is present."
+
+[[audits.zeroize_derive]]
+who = "awops <58168744+awops@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "1.5.0"
+notes = "Reviewed the Cargo manifest and src/lib.rs, including its token-expansion tests. The proc macro forbids unsafe code, parses only compiler-supplied DeriveInput using syn, validates zeroize attributes and inferred bounds, and emits only Zeroize, Drop, and ZeroizeOnDrop implementations through quote. It performs no network, filesystem, environment, process, foreign-function call, telemetry, or other ambient I/O, and has no build script."

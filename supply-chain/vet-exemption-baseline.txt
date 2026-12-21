@@ -30,7 +30,6 @@ cpufeatures	0.3.2	safe-to-deploy
 critical-section	1.2.0	safe-to-deploy
 crossterm	0.29.0	safe-to-deploy
 crossterm_winapi	0.9.1	safe-to-deploy
-crypto-common	0.1.7	safe-to-deploy
 csscolorparser	0.6.2	safe-to-deploy
 darling	0.24.1	safe-to-deploy
 darling_core	0.24.1	safe-to-deploy
@@ -40,7 +39,6 @@ deltae	0.3.2	safe-to-deploy
 deranged	0.5.9	safe-to-deploy
 derive_more	2.1.1	safe-to-deploy
 derive_more-impl	2.1.1	safe-to-deploy
-digest	0.10.7	safe-to-deploy
 displaydoc	0.2.7	safe-to-deploy
 either	1.19.0	safe-to-deploy
 equivalent	1.0.3	safe-to-deploy
@@ -169,7 +167,6 @@ rustversion	1.0.23	safe-to-deploy
 ryu	1.0.23	safe-to-deploy
 same-file	1.0.6	safe-to-deploy
 scopeguard	1.2.0	safe-to-deploy
-secrecy	0.10.3	safe-to-deploy
 serde	1.0.230	safe-to-deploy
 serde_core	1.0.230	safe-to-deploy
 serde_derive	1.0.230	safe-to-deploy
@@ -273,8 +270,6 @@ zerocopy	0.8.66	safe-to-deploy
 zerocopy-derive	0.8.66	safe-to-deploy
 zerofrom	0.1.8	safe-to-deploy
 zerofrom-derive	0.1.8	safe-to-deploy
-zeroize	1.9.2	safe-to-deploy
-zeroize_derive	1.5.0	safe-to-deploy
 zerotrie	0.2.5	safe-to-deploy
 zerovec	0.11.9	safe-to-deploy
 zerovec-derive	0.11.7	safe-to-deploy
