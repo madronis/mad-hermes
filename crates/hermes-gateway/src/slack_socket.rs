@@ -13,15 +13,19 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use hermes_core::{ApprovalChoice, HermesError, HermesResult};
-use hermes_security::SsrfPolicy;
+use hermes_core::{
+    ApprovalAudience, ApprovalChoice, HermesError, HermesResult, SecretScope, SessionId,
+};
+use hermes_security::{Redactor, SsrfPolicy};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::sync::watch;
+use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, client_async_tls_with_config};
+use zeroize::Zeroizing;
 
 use crate::telegram_media::sanitize_telegram_inline_text;
 
@@ -40,6 +44,21 @@ pub const MAX_SLACK_ENVELOPE_ID_BYTES: usize = 256;
 /// Default number of completed envelope acknowledgments retained for deduplication.
 pub const DEFAULT_MAX_SLACK_SEEN_ENVELOPES: usize = 1_024;
 
+/// Maximum number of native Slack turns that may execute concurrently.
+pub const MAX_CONCURRENT_SLACK_TURNS: usize = 16;
+/// Maximum number of Unicode characters in one Slack message.
+pub const MAX_SLACK_MESSAGE_CHARS: usize = 40_000;
+/// Maximum accepted response from Slack message-delivery endpoints.
+pub const MAX_SLACK_DELIVERY_RESPONSE_BYTES: usize = 64 * 1024;
+/// Slack Web API endpoint used for native message delivery.
+pub const SLACK_CHAT_POST_MESSAGE_URL: &str = "https://slack.com/api/chat.postMessage";
+
+const SLACK_NATIVE_BUSY_NOTICE: &str =
+    "Slack is busy with other requests. Please try again shortly.";
+const SLACK_NATIVE_FAILURE_NOTICE: &str = "The request could not be completed.";
+const SLACK_NATIVE_ACK_SEND_TIMEOUT: Duration = Duration::from_millis(2_500);
+const SLACK_DELIVERY_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_SLACK_RESPONSE_URL_BYTES: usize = 16 * 1024;
 const MAX_SLACK_SEEN_ENVELOPES_LIMIT: usize = 4_096;
 const MAX_SLACK_CALLBACK_TYPE_BYTES: usize = 64;
 const MAX_SLACK_ID_BYTES: usize = 256;
@@ -604,16 +623,20 @@ impl SlackClickerAllowlist {
 
     /// Whether the event's user, channel, and team satisfy this allowlist.
     pub fn is_allowed(&self, event: &SlackInteractiveEvent) -> bool {
-        let user_id = event.user_id.trim();
+        self.allows_identity(&event.user_id, &event.channel_id, &event.team_id)
+    }
+
+    fn allows_identity(&self, user_id: &str, channel_id: &str, team_id: &str) -> bool {
+        let user_id = user_id.trim();
         if user_id.is_empty() || !self.allowed_users.contains(user_id) {
             return false;
         }
         let channel_allowed = self.allowed_channels.as_ref().is_none_or(|channels| {
-            let channel_id = event.channel_id.trim();
+            let channel_id = channel_id.trim();
             !channel_id.is_empty() && channels.contains(channel_id)
         });
         let team_allowed = self.allowed_teams.as_ref().is_none_or(|teams| {
-            let team_id = event.team_id.trim();
+            let team_id = team_id.trim();
             !team_id.is_empty() && teams.contains(team_id)
         });
         channel_allowed && team_allowed
@@ -659,6 +682,191 @@ pub trait SlackActionHandler: Send + Sync {
         event: &SlackInteractiveEvent,
         action: &SlackInteractiveAction,
     ) -> HermesResult<Option<Value>>;
+}
+
+/// Authorized native Slack input prepared for an asynchronous turn.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SlackInboundTurn {
+    /// Envelope identifier, provided for observability and durable deduplication.
+    pub envelope_id: String,
+    /// Native callback kind that produced this turn.
+    pub envelope_kind: SlackEnvelopeKind,
+    /// Shared-chat-compatible session identifier.
+    pub session_id: SessionId,
+    /// Workspace identifier, or an empty string when Slack did not supply one.
+    pub team_id: String,
+    /// Conversation identifier used for delivery.
+    pub channel_id: String,
+    /// Authorized sender identifier.
+    pub user_id: String,
+    /// Message text, or the slash command followed by its arguments.
+    pub text: String,
+    /// Normalized chat kind, or `None` when it cannot be determined.
+    pub chat_type: Option<String>,
+    /// Thread timestamp to preserve during delivery.
+    pub thread_ts: Option<String>,
+    /// Audience that must be pinned before executing this turn.
+    pub approval_audience: ApprovalAudience,
+}
+
+impl fmt::Debug for SlackInboundTurn {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SlackInboundTurn")
+            .field("envelope_id", &"[REDACTED]")
+            .field("envelope_kind", &self.envelope_kind)
+            .field("session_id", &self.session_id)
+            .field("team_id", &"[REDACTED]")
+            .field("channel_id", &"[REDACTED]")
+            .field("user_id", &"[REDACTED]")
+            .field("text", &"[REDACTED]")
+            .field("chat_type", &self.chat_type)
+            .field("thread_ts", &"[REDACTED]")
+            .field("approval_audience", &self.approval_audience)
+            .finish()
+    }
+}
+
+/// Asynchronous interface for executing an authorized native Slack turn.
+///
+/// Implementations must pin [`SlackInboundTurn::approval_audience`] on
+/// [`SlackInboundTurn::session_id`] before execution and clear that pin afterward.
+/// The approval runtime attaches its configured approver list to the pinned audience.
+#[async_trait::async_trait]
+pub trait SlackTurnHandler: Send + Sync {
+    /// Execute one admitted turn and return the text to deliver to Slack.
+    async fn handle_turn(&self, turn: &SlackInboundTurn) -> HermesResult<String>;
+}
+
+/// Production native-turn adapter over the shared gateway runtime.
+pub struct SlackGatewayTurnHandler {
+    agent: Arc<dyn crate::server::GatewayAgent>,
+    controls: Arc<crate::server::TurnControls>,
+    approval_broker: Arc<crate::server::GatewayApprovalBroker>,
+}
+
+impl SlackGatewayTurnHandler {
+    /// Construct an adapter using the shared agent, turn controls, and approval broker.
+    pub fn new(
+        agent: Arc<hermes_agent::AIAgent>,
+        controls: Arc<crate::server::TurnControls>,
+        approval_broker: Arc<crate::server::GatewayApprovalBroker>,
+    ) -> Self {
+        Self {
+            agent,
+            controls,
+            approval_broker,
+        }
+    }
+}
+
+struct SlackApprovalAudienceGuard {
+    agent: Arc<dyn crate::server::GatewayAgent>,
+    session_id: SessionId,
+}
+
+impl Drop for SlackApprovalAudienceGuard {
+    fn drop(&mut self) {
+        self.agent.clear_approval_audience(&self.session_id);
+    }
+}
+
+#[async_trait::async_trait]
+impl SlackTurnHandler for SlackGatewayTurnHandler {
+    async fn handle_turn(&self, turn: &SlackInboundTurn) -> HermesResult<String> {
+        let prebooked = self.controls.begin(turn.session_id.clone())?;
+        self.agent.create_session(&turn.session_id, "slack").await?;
+        self.agent
+            .set_approval_audience(&turn.session_id, turn.approval_audience.clone());
+        let _audience_guard = SlackApprovalAudienceGuard {
+            agent: Arc::clone(&self.agent),
+            session_id: turn.session_id.clone(),
+        };
+        let output = crate::server::run_controlled_turn_prebooked_with_broker(
+            Arc::clone(&self.agent),
+            Arc::clone(&self.controls),
+            Some(Arc::clone(&self.approval_broker)),
+            turn.session_id.clone(),
+            turn.text.clone(),
+            None,
+            prebooked,
+        )
+        .await?;
+        Ok(output.content)
+    }
+}
+
+struct SlackNativeWork {
+    turn: SlackInboundTurn,
+    response_url: Option<Zeroizing<String>>,
+}
+
+struct SlackNativeTurns {
+    handler: Arc<dyn SlackTurnHandler>,
+    delivery: Arc<SlackWebClient>,
+    bot_user_id: String,
+    permits: Arc<Semaphore>,
+}
+
+/// Authenticated, redirect-disabled client for native Slack replies.
+#[derive(Clone)]
+pub struct SlackWebClient {
+    bot_token: Zeroizing<String>,
+    chat_post_message_url: reqwest::Url,
+    secret_scope: Arc<SecretScope>,
+    allow_loopback: bool,
+}
+
+impl SlackWebClient {
+    /// Construct a client for Slack's production `chat.postMessage` endpoint.
+    pub fn new(bot_token: Zeroizing<String>, secret_scope: &SecretScope) -> HermesResult<Self> {
+        let url = reqwest::Url::parse(SLACK_CHAT_POST_MESSAGE_URL)
+            .map_err(|_| slack_protocol_error("invalid Slack message-delivery endpoint"))?;
+        Self::build(bot_token, secret_scope, url, false)
+    }
+
+    /// Construct a client whose Web API base URL targets loopback for integration tests.
+    #[doc(hidden)]
+    pub fn with_loopback_api_base_for_test(
+        bot_token: Zeroizing<String>,
+        api_base: &str,
+        secret_scope: &SecretScope,
+    ) -> HermesResult<Self> {
+        let endpoint = format!(
+            "{}/api/chat.postMessage",
+            api_base.trim().trim_end_matches('/')
+        );
+        let url = validate_slack_loopback_url(&endpoint)?;
+        Self::build(bot_token, secret_scope, url, true)
+    }
+
+    fn build(
+        bot_token: Zeroizing<String>,
+        secret_scope: &SecretScope,
+        chat_post_message_url: reqwest::Url,
+        allow_loopback: bool,
+    ) -> HermesResult<Self> {
+        validate_slack_bot_token(&bot_token)?;
+        let mut delivery_scope = secret_scope.clone();
+        delivery_scope.set("SLACK_BOT_TOKEN", bot_token.as_str())?;
+        Ok(Self {
+            bot_token,
+            chat_post_message_url,
+            secret_scope: Arc::new(delivery_scope),
+            allow_loopback,
+        })
+    }
+}
+
+impl fmt::Debug for SlackWebClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SlackWebClient")
+            .field("bot_token", &"[REDACTED]")
+            .field("chat_post_message_url", &"[REDACTED]")
+            .field("allow_loopback", &self.allow_loopback)
+            .finish_non_exhaustive()
+    }
 }
 
 enum SeenEnvelope {
@@ -792,6 +1000,8 @@ async fn wait_for_acknowledgement(
 pub struct SlackSocketDispatcher {
     allowlist: SlackClickerAllowlist,
     handlers: BTreeMap<String, Arc<dyn SlackActionHandler>>,
+    native_turns: Option<SlackNativeTurns>,
+    native_starts: std::sync::Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<()>>>,
     max_seen_envelopes: usize,
     seen: std::sync::Mutex<SeenEnvelopes>,
 }
@@ -808,9 +1018,33 @@ impl SlackSocketDispatcher {
         Self {
             allowlist,
             handlers,
+            native_turns: None,
+            native_starts: std::sync::Mutex::new(BTreeMap::new()),
             max_seen_envelopes: max_seen_envelopes.clamp(1, MAX_SLACK_SEEN_ENVELOPES_LIMIT),
             seen: std::sync::Mutex::new(SeenEnvelopes::default()),
         }
+    }
+
+    /// Enable native Events API and Slash Commands turns with bounded delivery.
+    pub fn with_native_turns(
+        mut self,
+        handler: Arc<dyn SlackTurnHandler>,
+        delivery: Arc<SlackWebClient>,
+        bot_user_id: impl Into<String>,
+    ) -> HermesResult<Self> {
+        let bot_user_id = bot_user_id.into();
+        let bot_user_id = if bot_user_id.trim().is_empty() {
+            String::new()
+        } else {
+            required_sanitized_value(&bot_user_id, "bot_user_id", MAX_SLACK_ID_BYTES)?
+        };
+        self.native_turns = Some(SlackNativeTurns {
+            handler,
+            delivery,
+            bot_user_id,
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SLACK_TURNS)),
+        });
+        Ok(self)
     }
 
     /// Register or replace one action handler after sanitizing its action ID.
@@ -836,6 +1070,14 @@ impl SlackSocketDispatcher {
     /// unsupported actions, handler failures, and oversized handler responses all
     /// receive static, secret-free failure notices rather than internal errors.
     pub async fn handle_envelope_json(&self, raw: &str) -> HermesResult<Option<SlackSocketAck>> {
+        self.handle_envelope_json_inner(raw, false).await
+    }
+
+    async fn handle_envelope_json_inner(
+        &self,
+        raw: &str,
+        defer_native_start: bool,
+    ) -> HermesResult<Option<SlackSocketAck>> {
         enum DispatchAttempt {
             New(tokio::sync::watch::Sender<Option<SlackSocketAck>>),
             Retry(tokio::sync::watch::Receiver<Option<SlackSocketAck>>),
@@ -884,7 +1126,7 @@ impl SlackSocketDispatcher {
             max_seen_envelopes: self.max_seen_envelopes,
             completed: false,
         };
-        match self.dispatch_envelope(&envelope).await {
+        match self.dispatch_envelope(&envelope, defer_native_start).await {
             Ok(Some(acknowledgement)) => {
                 guard.complete(acknowledgement.clone());
                 Ok(Some(acknowledgement))
@@ -936,24 +1178,36 @@ impl SlackSocketDispatcher {
                         );
                         continue;
                     }
-                    let is_disconnect = matches!(
+                    let envelope_type =
                         parse_slack_socket_envelope(text.as_str(), MAX_SLACK_ENVELOPE_BYTES)?
-                            .envelope_type,
-                        SlackEnvelopeKind::Disconnect
+                            .envelope_type;
+                    let is_disconnect = envelope_type == SlackEnvelopeKind::Disconnect;
+                    let is_native = matches!(
+                        envelope_type,
+                        SlackEnvelopeKind::EventsApi | SlackEnvelopeKind::SlashCommands
                     );
                     let acknowledgement = tokio::select! {
                         biased;
                         () = &mut shutdown_wait => return Ok(SlackSocketStopReason::Shutdown),
-                        acknowledgement = self.handle_envelope_json(text.as_str()) => acknowledgement,
+                        acknowledgement = self.handle_envelope_json_inner(text.as_str(), is_native) => acknowledgement,
                     }?;
                     if let Some(acknowledgement) = acknowledgement {
-                        tokio::select! {
+                        let envelope_id = acknowledgement.envelope_id.clone();
+                        let result = tokio::select! {
                             biased;
-                            () = &mut shutdown_wait => return Ok(SlackSocketStopReason::Shutdown),
-                            result = socket
-                                .send(Message::Text(acknowledgement.to_json()?.into())) => result,
+                            () = &mut shutdown_wait => {
+                                self.discard_unacknowledged_envelope(&envelope_id);
+                                return Ok(SlackSocketStopReason::Shutdown);
+                            }
+                            result = send_slack_socket_ack(&mut socket, acknowledgement, is_native) => result,
+                        };
+                        if let Err(error) = result {
+                            self.discard_unacknowledged_envelope(&envelope_id);
+                            return Err(error);
                         }
-                        .map_err(|error| slack_socket_transport_error(&error))?;
+                        if is_native {
+                            self.release_native_turn(&envelope_id, true);
+                        }
                     }
                     if is_disconnect {
                         return Ok(SlackSocketStopReason::Disconnect);
@@ -986,16 +1240,177 @@ impl SlackSocketDispatcher {
     async fn dispatch_envelope(
         &self,
         envelope: &SlackSocketEnvelope,
+        defer_native_start: bool,
     ) -> HermesResult<Option<SlackSocketAck>> {
         match envelope.envelope_type {
             SlackEnvelopeKind::Interactive => self.dispatch_interactive(envelope).await,
-            SlackEnvelopeKind::EventsApi
-            | SlackEnvelopeKind::SlashCommands
-            | SlackEnvelopeKind::Unknown => {
+            SlackEnvelopeKind::EventsApi | SlackEnvelopeKind::SlashCommands => {
+                self.dispatch_native_turn(envelope, defer_native_start)
+            }
+            SlackEnvelopeKind::Unknown => {
                 build_slack_socket_ack(envelope.envelope_id.clone(), None).map(Some)
             }
             SlackEnvelopeKind::Hello | SlackEnvelopeKind::Disconnect => Ok(None),
         }
+    }
+
+    fn dispatch_native_turn(
+        &self,
+        envelope: &SlackSocketEnvelope,
+        defer_native_start: bool,
+    ) -> HermesResult<Option<SlackSocketAck>> {
+        let Some(native) = self.native_turns.as_ref() else {
+            return build_slack_socket_ack(envelope.envelope_id.clone(), None).map(Some);
+        };
+        let work = match envelope.envelope_type {
+            SlackEnvelopeKind::EventsApi => self.native_event_work(native, envelope),
+            SlackEnvelopeKind::SlashCommands => self.native_slash_work(native, envelope),
+            _ => None,
+        };
+        let Some(work) = work else {
+            return build_slack_socket_ack(envelope.envelope_id.clone(), None).map(Some);
+        };
+        let Ok(permit) = Arc::clone(&native.permits).try_acquire_owned() else {
+            return build_slack_socket_ack(
+                envelope.envelope_id.clone(),
+                Some(serde_json::json!({
+                    "ok": false,
+                    "error": "turn_busy",
+                    "text": SLACK_NATIVE_BUSY_NOTICE,
+                    "response_type": "ephemeral"
+                })),
+            )
+            .map(Some);
+        };
+        let start = defer_native_start.then(|| {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            let mut starts = match self.native_starts.lock() {
+                Ok(starts) => starts,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            starts.insert(envelope.envelope_id.clone(), sender);
+            receiver
+        });
+        tokio::spawn(run_native_turn(
+            Arc::clone(&native.handler),
+            Arc::clone(&native.delivery),
+            work,
+            start,
+            permit,
+        ));
+        build_slack_socket_ack(envelope.envelope_id.clone(), None).map(Some)
+    }
+
+    fn discard_unacknowledged_envelope(&self, envelope_id: &str) {
+        {
+            let mut seen = lock_seen(&self.seen);
+            seen.entries.remove(envelope_id);
+            seen.order.retain(|seen_id| seen_id != envelope_id);
+        }
+        self.release_native_turn(envelope_id, false);
+    }
+
+    fn release_native_turn(&self, envelope_id: &str, start: bool) {
+        let sender = {
+            let mut starts = match self.native_starts.lock() {
+                Ok(starts) => starts,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            starts.remove(envelope_id)
+        };
+        if start && let Some(sender) = sender {
+            let _ = sender.send(());
+        }
+    }
+
+    fn native_event_work(
+        &self,
+        native: &SlackNativeTurns,
+        envelope: &SlackSocketEnvelope,
+    ) -> Option<SlackNativeWork> {
+        let payload = envelope.payload.as_object()?;
+        let event = payload.get("event")?.as_object()?;
+        let event_type = event.get("type")?.as_str()?;
+        if !matches!(event_type, "message" | "app_mention")
+            || event.get("bot_id").is_some_and(|value| !value.is_null())
+            || event
+                .get("subtype")
+                .and_then(Value::as_str)
+                .is_some_and(|subtype| !subtype.is_empty() && subtype != "thread_broadcast")
+        {
+            return None;
+        }
+        let user_id = native_required_field(event, "user", MAX_SLACK_ID_BYTES)?;
+        if !native.bot_user_id.is_empty() && user_id == native.bot_user_id {
+            return None;
+        }
+        let channel_id = native_required_field(event, "channel", MAX_SLACK_ID_BYTES)?;
+        let team_id = native_optional_field(payload, "team_id", MAX_SLACK_ID_BYTES)
+            .or_else(|| native_optional_field(event, "team", MAX_SLACK_ID_BYTES))
+            .unwrap_or_default();
+        if !self
+            .allowlist
+            .allows_identity(&user_id, &channel_id, &team_id)
+        {
+            return None;
+        }
+        let text = native_required_field(event, "text", MAX_SLACK_ENVELOPE_BYTES)?;
+        let thread_ts = native_optional_field(event, "thread_ts", MAX_SLACK_CALLBACK_TYPE_BYTES);
+        let thread_ts = match thread_ts {
+            Some(timestamp) => Some(timestamp),
+            None if event_type == "app_mention" => Some(native_required_field(
+                event,
+                "ts",
+                MAX_SLACK_CALLBACK_TYPE_BYTES,
+            )?),
+            None => None,
+        };
+        let chat_type = native_chat_type(event.get("channel_type"), &channel_id);
+        Some(SlackNativeWork {
+            turn: native_turn(
+                envelope, team_id, channel_id, user_id, text, chat_type, thread_ts,
+            ),
+            response_url: None,
+        })
+    }
+
+    fn native_slash_work(
+        &self,
+        native: &SlackNativeTurns,
+        envelope: &SlackSocketEnvelope,
+    ) -> Option<SlackNativeWork> {
+        let payload = envelope.payload.as_object()?;
+        let user_id = native_required_field(payload, "user_id", MAX_SLACK_ID_BYTES)?;
+        if !native.bot_user_id.is_empty() && user_id == native.bot_user_id {
+            return None;
+        }
+        let channel_id = native_required_field(payload, "channel_id", MAX_SLACK_ID_BYTES)?;
+        let team_id =
+            native_optional_field(payload, "team_id", MAX_SLACK_ID_BYTES).unwrap_or_default();
+        if !self
+            .allowlist
+            .allows_identity(&user_id, &channel_id, &team_id)
+        {
+            return None;
+        }
+        let command = native_command(payload)?;
+        let arguments =
+            native_optional_field(payload, "text", MAX_SLACK_ENVELOPE_BYTES).unwrap_or_default();
+        let text = if arguments.is_empty() {
+            command
+        } else {
+            format!("{command} {arguments}")
+        };
+        let chat_type = native_chat_type(payload.get("channel_type"), &channel_id);
+        let response_url =
+            native_required_field(payload, "response_url", MAX_SLACK_RESPONSE_URL_BYTES)?;
+        validate_slack_response_url(&response_url, native.delivery.allow_loopback).ok()?;
+        Some(SlackNativeWork {
+            turn: native_turn(
+                envelope, team_id, channel_id, user_id, text, chat_type, None,
+            ),
+            response_url: Some(Zeroizing::new(response_url)),
+        })
     }
 
     async fn dispatch_interactive(
@@ -1057,6 +1472,347 @@ fn neutral_acknowledgement(envelope_id: &str, notice: &str) -> HermesResult<Slac
     )
 }
 
+async fn run_native_turn(
+    handler: Arc<dyn SlackTurnHandler>,
+    delivery: Arc<SlackWebClient>,
+    work: SlackNativeWork,
+    start: Option<tokio::sync::oneshot::Receiver<()>>,
+    _permit: OwnedSemaphorePermit,
+) {
+    if let Some(start) = start
+        && start.await.is_err()
+    {
+        return;
+    }
+    let reply = match handler.handle_turn(&work.turn).await {
+        Ok(reply) => reply,
+        Err(_) => SLACK_NATIVE_FAILURE_NOTICE.to_owned(),
+    };
+    if delivery.deliver_native_reply(&work, &reply).await.is_err() {
+        tracing::warn!("Slack native reply delivery failed");
+    }
+}
+
+fn native_required_field(
+    object: &Map<String, Value>,
+    field: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    let raw = object.get(field)?.as_str()?;
+    required_sanitized_value(raw, field, max_bytes).ok()
+}
+
+fn native_optional_field(
+    object: &Map<String, Value>,
+    field: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    match object.get(field) {
+        None | Some(Value::Null) => None,
+        Some(_) => native_required_field(object, field, max_bytes),
+    }
+}
+
+fn native_command(payload: &Map<String, Value>) -> Option<String> {
+    let command = native_required_field(payload, "command", MAX_SLACK_ID_BYTES)?;
+    (command.starts_with('/')
+        && command.len() > 1
+        && command
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "/_-".contains(character)))
+    .then_some(command)
+}
+
+fn normalized_native_chat_type(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > 32
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return None;
+    }
+    let lowered = value.to_ascii_lowercase();
+    Some(match lowered.as_str() {
+        "dm" | "im" | "direct" | "private" | "oneonone" | "one_on_one" => "private".to_owned(),
+        _ => lowered,
+    })
+}
+
+fn native_chat_type(raw: Option<&Value>, channel_id: &str) -> Option<String> {
+    if let Some(raw) = raw {
+        return normalized_native_chat_type(raw.as_str()?);
+    }
+    if channel_id.starts_with('D') {
+        Some("private".to_owned())
+    } else if channel_id.starts_with('C') || channel_id.starts_with('G') {
+        Some("channel".to_owned())
+    } else {
+        None
+    }
+}
+
+fn native_session_id(user_id: &str, channel_id: &str, chat_type: Option<&str>) -> SessionId {
+    let direct = chat_type.is_some_and(|kind| {
+        matches!(
+            kind.trim().to_ascii_lowercase().as_str(),
+            "dm" | "direct" | "private"
+        )
+    });
+    let digest = if direct || channel_id.trim().is_empty() {
+        Sha256::digest(format!("slack:{user_id}").as_bytes())
+    } else {
+        Sha256::digest(format!("slack:{channel_id}:{user_id}").as_bytes())
+    };
+    SessionId(format!("webhook-{}", &hex::encode(digest)[..32]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn native_turn(
+    envelope: &SlackSocketEnvelope,
+    team_id: String,
+    channel_id: String,
+    user_id: String,
+    text: String,
+    chat_type: Option<String>,
+    thread_ts: Option<String>,
+) -> SlackInboundTurn {
+    let session_id = native_session_id(&user_id, &channel_id, chat_type.as_deref());
+    let approval_audience = chat_type
+        .as_deref()
+        .map_or_default(ApprovalAudience::for_chat_type)
+        .with_requester(user_id.clone(), None);
+    SlackInboundTurn {
+        envelope_id: envelope.envelope_id.clone(),
+        envelope_kind: envelope.envelope_type,
+        session_id,
+        team_id,
+        channel_id,
+        user_id,
+        text,
+        chat_type,
+        thread_ts,
+        approval_audience,
+    }
+}
+
+impl SlackWebClient {
+    async fn deliver_native_reply(
+        &self,
+        work: &SlackNativeWork,
+        raw_reply: &str,
+    ) -> HermesResult<()> {
+        let redacted = Redactor::redact_text(raw_reply, Some(self.secret_scope.as_ref()));
+        for chunk in chunk_slack_text(&redacted) {
+            if let Some(response_url) = work.response_url.as_ref() {
+                self.post_response_url(response_url.as_str(), &chunk)
+                    .await?;
+            } else {
+                self.post_chat_message(&work.turn, &chunk).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn post_chat_message(&self, turn: &SlackInboundTurn, text: &str) -> HermesResult<()> {
+        let mut payload = Map::new();
+        payload.insert("channel".to_owned(), Value::String(turn.channel_id.clone()));
+        payload.insert("text".to_owned(), Value::String(text.to_owned()));
+        if let Some(thread_ts) = turn.thread_ts.as_ref() {
+            payload.insert("thread_ts".to_owned(), Value::String(thread_ts.clone()));
+        }
+        let response = self
+            .post_payload(
+                self.chat_post_message_url.clone(),
+                &Value::Object(payload),
+                true,
+            )
+            .await?;
+        let body = read_slack_delivery_response_body(response).await?;
+        let receipt: SlackWebApiReceipt = serde_json::from_slice(&body)
+            .map_err(|_| slack_protocol_error("Slack chat.postMessage returned malformed JSON"))?;
+        if !receipt.ok {
+            return Err(slack_provider_error(
+                "Slack chat.postMessage rejected the request",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn post_response_url(&self, raw_url: &str, text: &str) -> HermesResult<()> {
+        let url = validate_slack_response_url(raw_url, self.allow_loopback)?;
+        let payload = serde_json::json!({
+            "text": text,
+            "response_type": "ephemeral"
+        });
+        let response = self.post_payload(url, &payload, false).await?;
+        let body = read_slack_delivery_response_body(response).await?;
+        if serde_json::from_slice::<SlackWebApiReceipt>(&body).is_ok_and(|receipt| !receipt.ok) {
+            return Err(slack_provider_error(
+                "Slack response_url rejected the request",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn post_payload(
+        &self,
+        url: reqwest::Url,
+        payload: &Value,
+        authenticate: bool,
+    ) -> HermesResult<reqwest::Response> {
+        let addresses = resolve_slack_addresses(&url, self.allow_loopback).await?;
+        let client = build_slack_http_client(&url, &addresses, SLACK_DELIVERY_TIMEOUT)?;
+        let mut request = client.post(url).json(payload);
+        if authenticate {
+            request = request.bearer_auth(self.bot_token.as_str());
+        }
+        request
+            .send()
+            .await
+            .map_err(|_| slack_provider_error("Slack message-delivery transport failure"))
+    }
+}
+
+#[derive(Deserialize)]
+struct SlackWebApiReceipt {
+    ok: bool,
+}
+
+fn validate_slack_bot_token(token: &Zeroizing<String>) -> HermesResult<()> {
+    let token = token.as_str();
+    let valid = token
+        .strip_prefix("xoxb-")
+        .is_some_and(|suffix| !suffix.is_empty())
+        && token.len() <= 512
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(HermesError::Config(
+            "Slack bot token must be a valid xoxb- token".to_owned(),
+        ))
+    }
+}
+
+fn validate_slack_loopback_url(raw: &str) -> HermesResult<reqwest::Url> {
+    let malformed =
+        || HermesError::Security("Slack test delivery URL must target loopback".to_owned());
+    if raw.is_empty()
+        || raw.len() > MAX_SLACK_RESPONSE_URL_BYTES
+        || raw.trim() != raw
+        || raw.contains(['\r', '\n'])
+    {
+        return Err(malformed());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| malformed())?;
+    let loopback = url.host_str().is_some_and(|host| {
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+    });
+    let safe_parts = url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.query().is_none()
+        && matches!(url.scheme(), "http" | "https");
+    if loopback && safe_parts {
+        Ok(url)
+    } else {
+        Err(malformed())
+    }
+}
+
+fn validate_slack_response_url(raw: &str, allow_loopback: bool) -> HermesResult<reqwest::Url> {
+    if allow_loopback {
+        return validate_slack_loopback_url(raw);
+    }
+    let malformed = || {
+        HermesError::Security(
+            "Slack response_url failed scheme, host, credential, or fragment validation".to_owned(),
+        )
+    };
+    if raw.len() > MAX_SLACK_RESPONSE_URL_BYTES
+        || !raw.starts_with("https://hooks.slack.com/")
+        || raw.trim() != raw
+        || raw.contains(['\r', '\n'])
+    {
+        return Err(malformed());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| malformed())?;
+    let valid = url.scheme() == "https"
+        && url.domain() == Some("hooks.slack.com")
+        && url.port().is_none_or(|port| port == 443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.query().is_none();
+    if valid { Ok(url) } else { Err(malformed()) }
+}
+
+fn chunk_slack_text(text: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let remaining = &text[start..];
+        if remaining.chars().count() <= MAX_SLACK_MESSAGE_CHARS {
+            chunks.push(remaining.to_owned());
+            break;
+        }
+        let Some((offset, _)) = remaining.char_indices().nth(MAX_SLACK_MESSAGE_CHARS) else {
+            chunks.push(remaining.to_owned());
+            break;
+        };
+        let mut split = start + offset;
+        if let Some(offset) = remaining[..offset].rfind(char::is_whitespace) {
+            let whitespace = start + offset;
+            if whitespace > start && split - whitespace <= 128 {
+                split = whitespace + text[whitespace..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        chunks.push(text[start..split].to_owned());
+        start = split;
+    }
+    chunks
+}
+
+async fn read_slack_delivery_response_body(
+    mut response: reqwest::Response,
+) -> HermesResult<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_SLACK_DELIVERY_RESPONSE_BYTES as u64)
+    {
+        return Err(slack_protocol_error(
+            "Slack message-delivery response exceeded the size limit",
+        ));
+    }
+    let status = response.status();
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| slack_provider_error("Slack delivery response body read failed"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_SLACK_DELIVERY_RESPONSE_BYTES {
+            return Err(slack_protocol_error(
+                "Slack message-delivery response exceeded the size limit",
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        return Err(slack_provider_error(
+            "Slack message delivery returned an HTTP error",
+        ));
+    }
+    Ok(body)
+}
+
 async fn wait_for_slack_socket_shutdown(shutdown: &mut watch::Receiver<bool>) {
     loop {
         let requested = *shutdown.borrow();
@@ -1067,6 +1823,28 @@ async fn wait_for_slack_socket_shutdown(shutdown: &mut watch::Receiver<bool>) {
             return;
         }
     }
+}
+
+async fn send_slack_socket_ack<S>(
+    socket: &mut S,
+    acknowledgement: SlackSocketAck,
+    native: bool,
+) -> HermesResult<()>
+where
+    S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let message = Message::Text(acknowledgement.to_json()?.into());
+    if native {
+        tokio::time::timeout(SLACK_NATIVE_ACK_SEND_TIMEOUT, socket.send(message))
+            .await
+            .map_err(|_| HermesError::Timeout("Slack native envelope acknowledgment".to_owned()))?
+            .map_err(|error| slack_socket_transport_error(&error))?;
+        return Ok(());
+    }
+    socket
+        .send(message)
+        .await
+        .map_err(|error| slack_socket_transport_error(&error))
 }
 
 fn slack_socket_transport_error(_error: &tokio_tungstenite::tungstenite::Error) -> HermesError {
@@ -1105,11 +1883,10 @@ impl SlackActionHandler for SlackApprovalActionHandler {
         event: &SlackInteractiveEvent,
         action: &SlackInteractiveAction,
     ) -> HermesResult<Option<Value>> {
-        // Interactive callbacks do not execute turns: Slack messages enter
-        // through the signed webhook route, which pins the channel's shared
-        // audience before running the turn. Here we only settle an already
-        // parked prompt, and the broker resolves the call ID only when exactly
-        // one session owns that alias.
+        // Interactive callbacks do not execute turns. Native events carry the
+        // same shared-chat audience metadata as signed webhook turns. Here we
+        // only settle an already parked prompt, and the broker resolves the
+        // call ID only when exactly one session owns that alias.
         if event.callback_type != "block_actions"
             || event.actions.len() != 1
             || action.action_type != "button"
@@ -1542,8 +2319,8 @@ fn slack_provider_error(message: &str) -> HermesError {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use serde_json::{Value, json};
@@ -1553,6 +2330,96 @@ mod tests {
     use tokio_tungstenite::{accept_async, connect_async};
 
     use super::*;
+
+    #[derive(Default)]
+    struct ApprovalAudienceAgent {
+        audience: Mutex<Option<ApprovalAudience>>,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl ApprovalAudienceAgent {
+        fn pinned_audience(&self) -> Option<ApprovalAudience> {
+            self.audience.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::server::GatewayAgent for ApprovalAudienceAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<crate::server::EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<crate::server::TurnOutput> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(crate::server::TurnOutput {
+                content: "turn complete".to_owned(),
+                usage: hermes_core::TokenUsage::default(),
+            })
+        }
+
+        fn set_approval_audience(&self, _session_id: &SessionId, audience: ApprovalAudience) {
+            *self.audience.lock().unwrap() = Some(audience);
+        }
+
+        fn clear_approval_audience(&self, _session_id: &SessionId) {
+            *self.audience.lock().unwrap() = None;
+        }
+    }
+
+    fn slack_gateway_turn(envelope_id: &str, text: &str, requester: &str) -> SlackInboundTurn {
+        SlackInboundTurn {
+            envelope_id: envelope_id.to_owned(),
+            envelope_kind: SlackEnvelopeKind::EventsApi,
+            session_id: SessionId("slack-same-session".to_owned()),
+            team_id: "T1".to_owned(),
+            channel_id: "C1".to_owned(),
+            user_id: requester.to_owned(),
+            text: text.to_owned(),
+            chat_type: Some("channel".to_owned()),
+            thread_ts: None,
+            approval_audience: ApprovalAudience::for_chat_type("channel")
+                .with_requester(requester, None),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_same_session_turn_preserves_active_approval_audience() {
+        let agent = Arc::new(ApprovalAudienceAgent::default());
+        let handler = Arc::new(SlackGatewayTurnHandler {
+            agent: agent.clone(),
+            controls: Arc::new(crate::server::TurnControls::default()),
+            approval_broker: Arc::new(crate::server::GatewayApprovalBroker::new()),
+        });
+        let first = slack_gateway_turn("event-a", "first", "U-A");
+        let second = slack_gateway_turn("event-b", "second", "U-B");
+        let expected_audience = first.approval_audience.clone();
+
+        let active = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move { handler.handle_turn(&first).await }
+        });
+        timeout(Duration::from_secs(5), agent.started.notified())
+            .await
+            .unwrap();
+
+        let rejection = handler.handle_turn(&second).await.unwrap_err();
+        let pinned_after_rejection = agent.pinned_audience();
+        agent.release.notify_one();
+        let output = timeout(Duration::from_secs(5), active)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(output, "turn complete");
+        assert!(rejection.to_string().contains("already has a running turn"));
+        assert_eq!(pinned_after_rejection, Some(expected_audience));
+        assert_eq!(agent.pinned_audience(), None);
+    }
 
     struct TestHandler {
         calls: Arc<AtomicUsize>,

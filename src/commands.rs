@@ -3460,10 +3460,31 @@ pub(crate) fn build_slack_clicker_allowlist(
     Ok(allowlist)
 }
 
-/// Construct the production Slack Socket Mode runner when an app token is configured.
+/// Construct the interactive-only Slack Socket Mode runner when an app token is configured.
 pub(crate) fn build_gateway_slack_socket(
     secrets: &SecretScope,
     approval_broker: &Arc<GatewayApprovalBroker>,
+) -> HermesResult<Option<Arc<SlackSocketRunner>>> {
+    build_gateway_slack_socket_inner(secrets, approval_broker, None)
+}
+
+fn build_gateway_slack_socket_with_native_turns(
+    secrets: &SecretScope,
+    approval_broker: &Arc<GatewayApprovalBroker>,
+    agent: &Arc<AIAgent>,
+    controls: &Arc<TurnControls>,
+) -> HermesResult<Option<Arc<SlackSocketRunner>>> {
+    build_gateway_slack_socket_inner(
+        secrets,
+        approval_broker,
+        Some((Arc::clone(agent), Arc::clone(controls))),
+    )
+}
+
+fn build_gateway_slack_socket_inner(
+    secrets: &SecretScope,
+    approval_broker: &Arc<GatewayApprovalBroker>,
+    native_turns: Option<(Arc<AIAgent>, Arc<TurnControls>)>,
 ) -> HermesResult<Option<Arc<SlackSocketRunner>>> {
     let Some(app_token) = secrets.get_respecting_empty("SLACK_APP_TOKEN") else {
         return Ok(None);
@@ -3478,12 +3499,39 @@ pub(crate) fn build_gateway_slack_socket(
         .into_iter()
         .map(|action_id| (action_id.to_owned(), Arc::clone(&approval_handler)))
         .collect();
-    let dispatcher = Arc::new(SlackSocketDispatcher::new(
-        allowlist,
-        handlers,
-        DEFAULT_MAX_SLACK_SEEN_ENVELOPES,
-    ));
-    let runner = SlackSocketRunner::new(secrecy::SecretString::from(app_token.trim()), dispatcher)?;
+    let mut dispatcher =
+        SlackSocketDispatcher::new(allowlist, handlers, DEFAULT_MAX_SLACK_SEEN_ENVELOPES);
+    if let Some((agent, controls)) = native_turns {
+        if let Some(bot_token) = secrets
+            .get_respecting_empty("SLACK_BOT_TOKEN")
+            .filter(|token| !token.trim().is_empty())
+        {
+            let delivery = hermes_gateway::slack_socket::SlackWebClient::new(
+                zeroize::Zeroizing::new(bot_token.trim().to_owned()),
+                secrets,
+            )?;
+            let handler = hermes_gateway::slack_socket::SlackGatewayTurnHandler::new(
+                agent,
+                controls,
+                Arc::clone(approval_broker),
+            );
+            let bot_user_id = secrets
+                .get_respecting_empty("SLACK_BOT_USER_ID")
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_default();
+            dispatcher =
+                dispatcher.with_native_turns(Arc::new(handler), Arc::new(delivery), bot_user_id)?;
+            tracing::info!("enabled native Slack events and slash commands");
+        } else {
+            tracing::info!(
+                "SLACK_BOT_TOKEN is absent; Slack Socket Mode will handle interactive actions only"
+            );
+        }
+    }
+    let runner = SlackSocketRunner::new(
+        secrecy::SecretString::from(app_token.trim()),
+        Arc::new(dispatcher),
+    )?;
     Ok(Some(Arc::new(runner)))
 }
 
@@ -3584,7 +3632,12 @@ async fn serve_gateway_loaded(
         &controls,
     )
     .await?;
-    let slack_socket = build_gateway_slack_socket(environment.secrets.as_ref(), &approval_broker)?;
+    let slack_socket = build_gateway_slack_socket_with_native_turns(
+        environment.secrets.as_ref(),
+        &approval_broker,
+        &runtime.agent,
+        &controls,
+    )?;
     drop(pairing_secret);
     let state = Arc::new(GatewayState {
         agent: Arc::clone(&runtime.agent),
