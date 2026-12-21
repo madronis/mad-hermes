@@ -1,8 +1,7 @@
-# Hermes — an unofficial Rust port of Hermes Agent
+# Mad Hermes Rust port of Hermes Agent
 
-> **This is an unofficial, independent Rust port of
-> [Hermes Agent](https://github.com/NousResearch/hermes-agent).** It is **not
-> affiliated with, sponsored by, or endorsed by Nous Research.** The upstream
+> **Independent Rust port of
+> [Hermes Agent](https://github.com/NousResearch/hermes-agent). **full parity** The upstream
 > project's MIT license and copyright are preserved in [`LICENSE`](LICENSE),
 > and the porting relationship is documented in [`UPSTREAM.md`](UPSTREAM.md).
 
