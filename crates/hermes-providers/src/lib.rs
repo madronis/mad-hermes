@@ -15,6 +15,7 @@ use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 pub mod anthropic;
+pub mod auth_health;
 pub mod catalog;
 pub mod credential_reload;
 pub mod diagnostics;
@@ -27,6 +28,12 @@ pub mod router;
 pub mod types;
 
 pub use anthropic::AnthropicProvider;
+pub use auth_health::{
+    AuthEvalError, AuthHealthCommit, AuthHealthStatus, LocalGrantState, MAX_DETAIL_CHARS,
+    OAuthHealthBackend, ProbeOutcome, ProviderAuthHealth, ProviderAuthHealthStore,
+    RefreshedCredential, StaleReason, WATCHED_OAUTH_PROVIDERS, evaluate_provider_auth_health,
+    verify_and_restore_provider_auth,
+};
 pub use catalog::{
     ModelCatalog, ModelInfo, OPENAI_COMPATIBLE_PRESETS, ProviderPreset, find_provider_preset,
     list_provider_presets,
