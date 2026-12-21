@@ -1441,6 +1441,16 @@ pub struct GatewayState {
     pub bluebubbles_webhook_token: Option<Zeroizing<String>>,
     /// Optional ntfy callback token for `/webhooks/ntfy`.
     pub ntfy_webhook_token: Option<Zeroizing<String>>,
+    /// Optional DingTalk callback token for `/webhooks/dingtalk`.
+    pub dingtalk_webhook_token: Option<Zeroizing<String>>,
+    /// Optional Feishu callback token for `/webhooks/feishu`.
+    pub feishu_webhook_token: Option<Zeroizing<String>>,
+    /// Optional WeCom callback token for `/webhooks/wecom`.
+    pub wecom_webhook_token: Option<Zeroizing<String>>,
+    /// Optional Weixin callback token for `/webhooks/weixin`.
+    pub weixin_webhook_token: Option<Zeroizing<String>>,
+    /// Optional QQ callback token for `/webhooks/qq`.
+    pub qq_webhook_token: Option<Zeroizing<String>>,
     /// Optional interactive approval broker shared with the gateway's [`AIAgent`].
     pub approval_broker: Option<Arc<GatewayApprovalBroker>>,
     /// Health of the outbound Telegram poller when that connector is enabled.
@@ -1476,6 +1486,11 @@ pub(crate) struct RuntimeState {
     line_channel_secret: Option<Zeroizing<String>>,
     bluebubbles_webhook_token: Option<Zeroizing<String>>,
     ntfy_webhook_token: Option<Zeroizing<String>>,
+    dingtalk_webhook_token: Option<Zeroizing<String>>,
+    feishu_webhook_token: Option<Zeroizing<String>>,
+    wecom_webhook_token: Option<Zeroizing<String>>,
+    weixin_webhook_token: Option<Zeroizing<String>>,
+    qq_webhook_token: Option<Zeroizing<String>>,
     pub(crate) redaction_secrets: Arc<SecretScope>,
     pub(crate) approval_broker: Option<Arc<GatewayApprovalBroker>>,
     pub(crate) telegram_health: Option<Arc<TelegramPollerHealth>>,
@@ -3182,6 +3197,11 @@ fn runtime_from_gateway(
     let line_channel_secret = normalize_secret(state.line_channel_secret.clone());
     let bluebubbles_webhook_token = normalize_secret(state.bluebubbles_webhook_token.clone());
     let ntfy_webhook_token = normalize_secret(state.ntfy_webhook_token.clone());
+    let dingtalk_webhook_token = normalize_secret(state.dingtalk_webhook_token.clone());
+    let feishu_webhook_token = normalize_secret(state.feishu_webhook_token.clone());
+    let wecom_webhook_token = normalize_secret(state.wecom_webhook_token.clone());
+    let weixin_webhook_token = normalize_secret(state.weixin_webhook_token.clone());
+    let qq_webhook_token = normalize_secret(state.qq_webhook_token.clone());
     let redaction_secrets = Arc::new(build_gateway_secret_scope(&[
         ("HERMES_GATEWAY_BEARER_TOKEN", bearer_token.as_ref()),
         ("HERMES_GATEWAY_WEBHOOK_SECRET", webhook_secret.as_ref()),
@@ -3207,6 +3227,11 @@ fn runtime_from_gateway(
             bluebubbles_webhook_token.as_ref(),
         ),
         ("NTFY_WEBHOOK_TOKEN", ntfy_webhook_token.as_ref()),
+        ("DINGTALK_WEBHOOK_TOKEN", dingtalk_webhook_token.as_ref()),
+        ("FEISHU_WEBHOOK_TOKEN", feishu_webhook_token.as_ref()),
+        ("WECOM_WEBHOOK_TOKEN", wecom_webhook_token.as_ref()),
+        ("WEIXIN_WEBHOOK_TOKEN", weixin_webhook_token.as_ref()),
+        ("QQ_WEBHOOK_TOKEN", qq_webhook_token.as_ref()),
     ]));
     Arc::new(RuntimeState {
         agent: state.agent.clone(),
@@ -3226,6 +3251,11 @@ fn runtime_from_gateway(
         line_channel_secret,
         bluebubbles_webhook_token,
         ntfy_webhook_token,
+        dingtalk_webhook_token,
+        feishu_webhook_token,
+        wecom_webhook_token,
+        weixin_webhook_token,
+        qq_webhook_token,
         redaction_secrets,
         approval_broker: state.approval_broker.clone(),
         telegram_health: state.telegram_health.clone(),
@@ -3358,6 +3388,11 @@ fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
         .route("/webhooks/line", post(line_webhook))
         .route("/webhooks/bluebubbles", post(bluebubbles_webhook))
         .route("/webhooks/ntfy", post(ntfy_webhook))
+        .route("/webhooks/dingtalk", post(dingtalk_webhook))
+        .route("/webhooks/feishu", post(feishu_webhook))
+        .route("/webhooks/wecom", post(wecom_webhook))
+        .route("/webhooks/weixin", post(weixin_webhook))
+        .route("/webhooks/qq", post(qq_webhook))
         .route("/webhooks/{platform}", post(webhook))
         .with_state(state);
 
@@ -7414,6 +7449,41 @@ native_webhook_routes!(
         NativeWebhookAuth::Bearer,
         hermes_platforms::ntfy::parse_gateway_webhook
     ),
+    (
+        dingtalk_webhook,
+        "dingtalk",
+        dingtalk_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::dingtalk::parse_gateway_webhook
+    ),
+    (
+        feishu_webhook,
+        "feishu",
+        feishu_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::feishu::parse_gateway_webhook
+    ),
+    (
+        wecom_webhook,
+        "wecom",
+        wecom_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::wecom::parse_gateway_webhook
+    ),
+    (
+        weixin_webhook,
+        "weixin",
+        weixin_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::weixin::parse_gateway_webhook
+    ),
+    (
+        qq_webhook,
+        "qq",
+        qq_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::qq::parse_gateway_webhook
+    ),
 );
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -9281,6 +9351,11 @@ fn build_runtime_for_test_with_options(
         ("LINE_CHANNEL_SECRET", None),
         ("BLUEBUBBLES_WEBHOOK_TOKEN", None),
         ("NTFY_WEBHOOK_TOKEN", None),
+        ("DINGTALK_WEBHOOK_TOKEN", None),
+        ("FEISHU_WEBHOOK_TOKEN", None),
+        ("WECOM_WEBHOOK_TOKEN", None),
+        ("WEIXIN_WEBHOOK_TOKEN", None),
+        ("QQ_WEBHOOK_TOKEN", None),
     ]));
     Ok(Arc::new(RuntimeState {
         agent,
@@ -9300,6 +9375,11 @@ fn build_runtime_for_test_with_options(
         line_channel_secret: None,
         bluebubbles_webhook_token: None,
         ntfy_webhook_token: None,
+        dingtalk_webhook_token: None,
+        feishu_webhook_token: None,
+        wecom_webhook_token: None,
+        weixin_webhook_token: None,
+        qq_webhook_token: None,
         redaction_secrets,
         approval_broker: options.approval_broker,
         telegram_health: options.telegram_health,
@@ -9372,6 +9452,11 @@ pub(crate) async fn serve_for_test(
         line_channel_secret: None,
         bluebubbles_webhook_token: None,
         ntfy_webhook_token: None,
+        dingtalk_webhook_token: None,
+        feishu_webhook_token: None,
+        wecom_webhook_token: None,
+        weixin_webhook_token: None,
+        qq_webhook_token: None,
         redaction_secrets: Arc::new(SecretScope::in_memory()),
         approval_broker: None,
         telegram_health: None,
@@ -10065,6 +10150,11 @@ mod security_hardening_tests {
             line_channel_secret: None,
             bluebubbles_webhook_token: None,
             ntfy_webhook_token: None,
+            dingtalk_webhook_token: None,
+            feishu_webhook_token: None,
+            wecom_webhook_token: None,
+            weixin_webhook_token: None,
+            qq_webhook_token: None,
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
@@ -13752,6 +13842,11 @@ mod tests {
             line_channel_secret: None,
             bluebubbles_webhook_token: None,
             ntfy_webhook_token: None,
+            dingtalk_webhook_token: None,
+            feishu_webhook_token: None,
+            wecom_webhook_token: None,
+            weixin_webhook_token: None,
+            qq_webhook_token: None,
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,

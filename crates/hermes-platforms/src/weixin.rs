@@ -1536,6 +1536,79 @@ fn scrub_weixin_error(raw: &str, config: &WeixinConfig, access_token: &str) -> S
     scrub_error_preview(&stripped, "")
 }
 
+/// Parse a bounded authenticated relay callback batch for gateway dispatch.
+///
+/// Only text messages are extracted; menu and subscription events carry no
+/// user text. Each follower converses privately with the account, so every
+/// delivery is a direct message. Native IDs must be present and are scoped
+/// by account for replay protection, and invalid timestamps, identities,
+/// and text are rejected.
+///
+/// # Errors
+/// Returns `TooManyItems` when a relay batch exceeds the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    let mut messages = Vec::new();
+    if let Some(items) = payload.as_array() {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        for item in items {
+            if let Some(message) = parse_gateway_message(item) {
+                messages.push(message);
+                if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                    break;
+                }
+            }
+        }
+    } else if let Some(message) = parse_gateway_message(payload) {
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
+fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    if payload
+        .get("MsgType")
+        .or_else(|| payload.get("msg_type"))
+        .and_then(Value::as_str)
+        != Some("text")
+    {
+        return None;
+    }
+    let sender_id = payload
+        .get("FromUserName")
+        .or_else(|| payload.get("from_user_name"))
+        .or_else(|| payload.get("openid"))
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_weixin_openid(raw).ok())?;
+    let account_id = payload
+        .get("ToUserName")
+        .or_else(|| payload.get("to_user_name"))
+        .or_else(|| payload.get("account_id"))
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_weixin_account_id(raw).ok())?;
+    let text =
+        crate::webhook::bounded_text(payload.get("Content").or_else(|| payload.get("content")))?;
+    let timestamp = crate::webhook::strict_unix_seconds(
+        payload
+            .get("CreateTime")
+            .or_else(|| payload.get("create_time")),
+    )?;
+    let event_id = crate::webhook::scoped_event_id(
+        account_id,
+        payload.get("MsgId").or_else(|| payload.get("msg_id")),
+    )?;
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id.to_owned()),
+        channel_id: Some(account_id.to_owned()),
+        chat_type: Some("dm".to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some("dm")),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {

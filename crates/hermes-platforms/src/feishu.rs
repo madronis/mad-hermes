@@ -877,6 +877,97 @@ fn feishu_timestamp(raw: Option<&Value>) -> OffsetDateTime {
         .unwrap_or_else(OffsetDateTime::now_utc)
 }
 
+/// Parse one authenticated Feishu `im.message.receive_v1` callback.
+///
+/// `url_verification` challenges and foreign event types yield no messages.
+/// The header event id (or message id) is scoped by chat for replay
+/// protection, and invalid timestamps, identities, and text are rejected.
+///
+/// # Errors
+/// Returns `TooManyItems` when an event batch exceeds the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    let mut messages = Vec::new();
+    if let Some(items) = payload.as_array() {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        for item in items {
+            if let Some(message) = parse_gateway_message(item) {
+                messages.push(message);
+                if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                    break;
+                }
+            }
+        }
+    } else if let Some(message) = parse_gateway_message(payload) {
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
+fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    if payload.get("type").and_then(Value::as_str) == Some("url_verification") {
+        return None;
+    }
+    if payload
+        .pointer("/header/event_type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind != "im.message.receive_v1")
+    {
+        return None;
+    }
+    let event = payload.get("event").unwrap_or(payload);
+    let message = event.get("message")?;
+    if message.get("message_type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    let text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|content| crate::webhook::bounded_text(content.get("text")).map(str::to_owned))?;
+    let chat_id = message
+        .get("chat_id")
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_feishu_receive_id("chat_id", raw).ok())?;
+    let sender_id = event
+        .pointer("/sender/sender_id/open_id")
+        .or_else(|| event.pointer("/sender/sender_id/user_id"))
+        .or_else(|| event.pointer("/sender/sender_id/union_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= FEISHU_MAX_RECEIVE_ID_BYTES
+                && !value.chars().any(char::is_control)
+        })?;
+    let timestamp = crate::webhook::strict_unix_millis(
+        payload
+            .pointer("/header/create_time")
+            .or_else(|| event.get("create_time")),
+    )?;
+    let event_id = crate::webhook::scoped_event_id(
+        chat_id,
+        payload
+            .pointer("/header/event_id")
+            .or_else(|| message.get("message_id")),
+    )?;
+    let chat_type = match message.get("chat_type").and_then(Value::as_str) {
+        Some("p2p") => "dm",
+        Some("group") | None => "group",
+        Some(_) => return None,
+    };
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id.to_owned()),
+        channel_id: Some(chat_id.to_owned()),
+        chat_type: Some(chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
+        event_id: Some(event_id),
+        text,
+        timestamp,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {

@@ -647,6 +647,74 @@ fn dingtalk_timestamp(raw: Option<&Value>) -> OffsetDateTime {
         .unwrap_or_else(OffsetDateTime::now_utc)
 }
 
+/// Parse a bounded authenticated callback batch for gateway dispatch.
+///
+/// Native IDs must be present and are scoped by conversation for replay
+/// protection. Invalid timestamps, identities, and text are rejected.
+///
+/// # Errors
+/// Returns `TooManyItems` when a callback batch exceeds the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    let mut messages = Vec::new();
+    if let Some(items) = payload.as_array() {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        for item in items {
+            if let Some(message) = parse_gateway_message(item) {
+                messages.push(message);
+                if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                    break;
+                }
+            }
+        }
+    } else if let Some(message) = parse_gateway_message(payload) {
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
+fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    let conversation = payload
+        .get("conversationId")
+        .or_else(|| payload.pointer("/conversation/conversationId"))
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_dingtalk_conversation_id(raw).ok())?;
+    let sender_id = payload
+        .get("senderStaffId")
+        .or_else(|| payload.get("staffId"))
+        .or_else(|| payload.get("senderId"))
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_dingtalk_staff_id(raw).ok())?;
+    let text = crate::webhook::bounded_text(
+        payload
+            .get("text")
+            .and_then(|value| value.get("content"))
+            .or_else(|| payload.get("content")),
+    )?;
+    let timestamp = crate::webhook::strict_unix_millis(
+        payload.get("createAt").or_else(|| payload.get("timestamp")),
+    )?;
+    let event_id = crate::webhook::scoped_event_id(
+        conversation,
+        payload.get("msgId").or_else(|| payload.get("messageId")),
+    )?;
+    let chat_type = match payload.get("conversationType").and_then(Value::as_str) {
+        Some("1") => "dm",
+        Some("2") | None => "group",
+        Some(_) => return None,
+    };
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id.to_owned()),
+        channel_id: Some(conversation.to_owned()),
+        chat_type: Some(chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {

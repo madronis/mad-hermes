@@ -1412,6 +1412,116 @@ fn qq_timestamp(raw: Option<&Value>) -> OffsetDateTime {
         .unwrap_or_else(OffsetDateTime::now_utc)
 }
 
+/// Parse a bounded authenticated callback batch for gateway dispatch.
+///
+/// Validation-opcode challenge payloads yield no messages. Native event IDs
+/// must be present and are scoped by conversation for replay protection,
+/// and invalid timestamps, identities, and text are rejected.
+///
+/// # Errors
+/// Returns `TooManyItems` when a callback batch exceeds the total inspection
+/// cap (`MAX_WEBHOOK_INSPECTED_ITEMS`), including across nested `d` arrays.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    let mut messages = Vec::new();
+    let mut inspected = 0usize;
+    if payload.get("op").and_then(Value::as_i64) == Some(VALIDATION_OPCODE) {
+        return Ok(messages);
+    }
+    if let Some(items) = payload.as_array() {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        for item in items {
+            if item.get("op").and_then(Value::as_i64) == Some(VALIDATION_OPCODE) {
+                inspected = inspected.saturating_add(1);
+                if inspected > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+                    return Err(crate::webhook::WebhookParseError::TooManyItems);
+                }
+                continue;
+            }
+            collect_gateway_events(item.get("d").unwrap_or(item), &mut inspected, &mut messages)?;
+            if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                break;
+            }
+        }
+    } else {
+        collect_gateway_events(
+            payload.get("d").unwrap_or(payload),
+            &mut inspected,
+            &mut messages,
+        )?;
+    }
+    Ok(messages)
+}
+
+fn collect_gateway_events(
+    data: &Value,
+    inspected: &mut usize,
+    messages: &mut Vec<crate::webhook::InboundWebhook>,
+) -> Result<(), crate::webhook::WebhookParseError> {
+    let Some(events) = data.as_array() else {
+        *inspected = inspected.saturating_add(1);
+        if *inspected > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        if let Some(message) = parse_gateway_message(data) {
+            messages.push(message);
+        }
+        return Ok(());
+    };
+    if inspected.saturating_add(events.len()) > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+        return Err(crate::webhook::WebhookParseError::TooManyItems);
+    }
+    *inspected = inspected.saturating_add(events.len());
+    for event in events {
+        if let Some(message) = parse_gateway_message(event) {
+            messages.push(message);
+            if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_gateway_message(event: &Value) -> Option<crate::webhook::InboundWebhook> {
+    let text = crate::webhook::bounded_text(event.get("content"))?;
+    let sender_id = event
+        .pointer("/author/openid")
+        .or_else(|| event.pointer("/author/user_openid"))
+        .or_else(|| event.pointer("/author/id"))
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_qq_openid(raw).ok())?;
+    let group_raw = event.get("group_openid").and_then(Value::as_str);
+    let channel_raw = event.get("channel_id").and_then(Value::as_str);
+    let group = group_raw.and_then(|raw| validate_qq_group_openid(raw).ok());
+    let channel = channel_raw.and_then(|raw| validate_qq_channel_id(raw).ok());
+    if (group_raw.is_some() && group.is_none()) || (channel_raw.is_some() && channel.is_none()) {
+        return None;
+    }
+    let (channel_id, chat_type) = match (group, channel) {
+        (Some(group), _) => (format!("group:{group}"), "group"),
+        (None, Some(channel)) => (format!("channel:{channel}"), "group"),
+        (None, None) => (sender_id.to_owned(), "dm"),
+    };
+    let timestamp = crate::webhook::strict_unix_seconds(
+        event
+            .get("timestamp")
+            .or_else(|| event.get("time"))
+            .or_else(|| event.get("created_at")),
+    )?;
+    let event_id = crate::webhook::scoped_event_id(&channel_id, event.get("id"))?;
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id.to_owned()),
+        channel_id: Some(channel_id),
+        chat_type: Some(chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {

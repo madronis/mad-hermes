@@ -30,6 +30,11 @@ const GOOGLE_CHAT_TOKEN: &str = "google-chat-integration-webhook-token";
 const LINE_SECRET: &str = "line-integration-channel-secret";
 const BLUEBUBBLES_TOKEN: &str = "bluebubbles-integration-webhook-token";
 const NTFY_TOKEN: &str = "ntfy-integration-webhook-token";
+const DINGTALK_TOKEN: &str = "dingtalk-integration-webhook-token";
+const FEISHU_TOKEN: &str = "feishu-integration-webhook-token";
+const WECOM_TOKEN: &str = "wecom-integration-webhook-token";
+const WEIXIN_TOKEN: &str = "weixin-integration-webhook-token";
+const QQ_TOKEN: &str = "qq-integration-webhook-token";
 const AGENT_REPLY: &str = "shared-platform-response";
 
 struct RouterFixture {
@@ -111,6 +116,16 @@ impl RouterFixture {
                 .then(|| Zeroizing::new(BLUEBUBBLES_TOKEN.to_owned())),
             ntfy_webhook_token: (matrix && mattermost && signal)
                 .then(|| Zeroizing::new(NTFY_TOKEN.to_owned())),
+            dingtalk_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(DINGTALK_TOKEN.to_owned())),
+            feishu_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(FEISHU_TOKEN.to_owned())),
+            wecom_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(WECOM_TOKEN.to_owned())),
+            weixin_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(WEIXIN_TOKEN.to_owned())),
+            qq_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(QQ_TOKEN.to_owned())),
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
@@ -125,6 +140,11 @@ impl RouterFixture {
                     "line:Uintegration".to_owned(),
                     "bluebubbles:+15550001".to_owned(),
                     "ntfy:alerts".to_owned(),
+                    "dingtalk:staff-1".to_owned(),
+                    "feishu:ou_sender_1".to_owned(),
+                    "wecom:user_1".to_owned(),
+                    "weixin:openid-1".to_owned(),
+                    "qq:openid-1".to_owned(),
                 ],
                 whatsapp_phone_number_id: Some("phone-integration".to_owned()),
                 msgraph_tenant_id: Some("tenant-integration".to_owned()),
@@ -288,6 +308,12 @@ struct NativeWebhookCase {
 }
 
 fn native_webhook_cases() -> Vec<NativeWebhookCase> {
+    let mut cases = base_native_webhook_cases();
+    cases.extend(additional_native_webhook_cases());
+    cases
+}
+
+fn base_native_webhook_cases() -> Vec<NativeWebhookCase> {
     vec![
         NativeWebhookCase {
             path: "/webhooks/google_chat",
@@ -361,6 +387,111 @@ fn native_webhook_cases() -> Vec<NativeWebhookCase> {
                 "event": "message",
                 "topic": "alerts",
                 "message": "hello from the shared ntfy parser"
+            })
+            .to_string(),
+        },
+    ]
+}
+
+fn additional_native_webhook_cases() -> Vec<NativeWebhookCase> {
+    vec![
+        NativeWebhookCase {
+            path: "/webhooks/dingtalk",
+            platform: "dingtalk",
+            secret: DINGTALK_TOKEN,
+            native_header: "authorization",
+            event_id: "5:cid-1:dingtalk-message-1",
+            prompt: "hello from the shared DingTalk parser",
+            timestamp_pointer: "/createAt",
+            body: json!({
+                "conversationId": "cid-1",
+                "conversationType": "2",
+                "senderStaffId": "staff-1",
+                "msgId": "dingtalk-message-1",
+                "createAt": 1_700_000_000_000_i64,
+                "text": {"content": "hello from the shared DingTalk parser"}
+            })
+            .to_string(),
+        },
+        NativeWebhookCase {
+            path: "/webhooks/feishu",
+            platform: "feishu",
+            secret: FEISHU_TOKEN,
+            native_header: "authorization",
+            event_id: "9:oc_chat_1:feishu-event-1",
+            prompt: "hello from the shared Feishu parser",
+            timestamp_pointer: "/header/create_time",
+            body: json!({
+                "schema": "2.0",
+                "header": {
+                    "event_type": "im.message.receive_v1",
+                    "event_id": "feishu-event-1",
+                    "create_time": "1700000000000"
+                },
+                "event": {
+                    "sender": {"sender_id": {"open_id": "ou_sender_1"}},
+                    "message": {
+                        "message_type": "text",
+                        "chat_type": "group",
+                        "chat_id": "oc_chat_1",
+                        "content": "{\"text\":\"hello from the shared Feishu parser\"}"
+                    }
+                }
+            })
+            .to_string(),
+        },
+        NativeWebhookCase {
+            path: "/webhooks/wecom",
+            platform: "wecom",
+            secret: WECOM_TOKEN,
+            native_header: "authorization",
+            event_id: "7:ww_corp:wecom-message-1",
+            prompt: "hello from the shared WeCom parser",
+            timestamp_pointer: "/CreateTime",
+            body: json!({
+                "FromUserName": "user_1",
+                "ToUserName": "ww_corp",
+                "MsgId": "wecom-message-1",
+                "Content": "hello from the shared WeCom parser",
+                "CreateTime": 1_700_000_000_i64
+            })
+            .to_string(),
+        },
+        NativeWebhookCase {
+            path: "/webhooks/weixin",
+            platform: "weixin",
+            secret: WEIXIN_TOKEN,
+            native_header: "authorization",
+            event_id: "9:account-1:weixin-message-1",
+            prompt: "hello from the shared Weixin parser",
+            timestamp_pointer: "/CreateTime",
+            body: json!({
+                "MsgType": "text",
+                "FromUserName": "openid-1",
+                "ToUserName": "account-1",
+                "MsgId": "weixin-message-1",
+                "Content": "hello from the shared Weixin parser",
+                "CreateTime": 1_700_000_000_i64
+            })
+            .to_string(),
+        },
+        NativeWebhookCase {
+            path: "/webhooks/qq",
+            platform: "qq",
+            secret: QQ_TOKEN,
+            native_header: "authorization",
+            event_id: "8:openid-1:qq-message-1",
+            prompt: "hello from the shared QQ parser",
+            timestamp_pointer: "/d/timestamp",
+            body: json!({
+                "op": 0,
+                "id": "qq-delivery-1",
+                "d": {
+                    "id": "qq-message-1",
+                    "author": {"openid": "openid-1"},
+                    "content": "hello from the shared QQ parser",
+                    "timestamp": "1700000000"
+                }
             })
             .to_string(),
         },
@@ -868,6 +999,15 @@ async fn malformed_unauthenticated_json_fails_closed_with_401() {
             "Invalid webhook signature",
         ),
         ("/webhooks/ntfy", "ntfy", "Invalid webhook signature"),
+        (
+            "/webhooks/dingtalk",
+            "dingtalk",
+            "Invalid webhook signature",
+        ),
+        ("/webhooks/feishu", "feishu", "Invalid webhook signature"),
+        ("/webhooks/wecom", "wecom", "Invalid webhook signature"),
+        ("/webhooks/weixin", "weixin", "Invalid webhook signature"),
+        ("/webhooks/qq", "qq", "Invalid webhook signature"),
     ] {
         let (status, response) = fixture.post(path, malformed, &[]).await;
         assert_eq!(status, 401, "{platform}: {response}");

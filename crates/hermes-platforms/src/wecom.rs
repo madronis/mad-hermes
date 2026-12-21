@@ -1415,6 +1415,80 @@ fn wecom_timestamp(raw: Option<&Value>) -> OffsetDateTime {
         .unwrap_or_else(OffsetDateTime::now_utc)
 }
 
+/// Parse a bounded authenticated relay callback batch for gateway dispatch.
+///
+/// Direct deliveries addressed to the receiving account are private chats,
+/// while `chat_id`-addressed deliveries are group chats. Native IDs must be
+/// present and are scoped by conversation for replay protection, and invalid
+/// timestamps, identities, and text are rejected.
+///
+/// # Errors
+/// Returns `TooManyItems` when a relay batch exceeds the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    let mut messages = Vec::new();
+    if let Some(items) = payload.as_array() {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        for item in items {
+            if let Some(message) = parse_gateway_message(item) {
+                messages.push(message);
+                if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                    break;
+                }
+            }
+        }
+    } else if let Some(message) = parse_gateway_message(payload) {
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
+fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    let sender_id = payload
+        .get("FromUserName")
+        .or_else(|| payload.get("from_user_name"))
+        .or_else(|| payload.get("sender_id"))
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_wecom_user_id(raw).ok())?;
+    let (channel_id, chat_type) = payload
+        .get("chat_id")
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_wecom_chat_id(raw).ok())
+        .map(|channel| (channel, "group"))
+        .or_else(|| {
+            ["ToUserName", "to_user_name"]
+                .iter()
+                .find_map(|key| payload.get(*key).and_then(Value::as_str))
+                .and_then(|raw| validate_wecom_chat_id(raw).ok())
+                .map(|channel| (channel, "dm"))
+        })?;
+    let text = crate::webhook::bounded_text(
+        payload
+            .get("Content")
+            .or_else(|| payload.get("content"))
+            .or_else(|| payload.get("text")),
+    )?;
+    let timestamp = crate::webhook::strict_unix_seconds(
+        payload
+            .get("CreateTime")
+            .or_else(|| payload.get("create_time")),
+    )?;
+    let event_id = crate::webhook::scoped_event_id(
+        channel_id,
+        payload.get("MsgId").or_else(|| payload.get("msg_id")),
+    )?;
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id.to_owned()),
+        channel_id: Some(channel_id.to_owned()),
+        chat_type: Some(chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
