@@ -138,3 +138,14 @@ definitions to fit results.
 
 Measured at: `<date>`, environment: `<uname -srm>`, `<nproc>` CPUs,
 toolchain `<rustc --version>`.
+
+## Recorded measurements
+
+| Implementation | Commit / tag | Upstream pin age (days) | Test pass rate | Binary size (bytes) | Cold startup, median (ms) | Peak RSS (KiB) |
+|---|---|---|---|---|---|---|
+| Rust port (`hermes`) | `f13ae67291d` (merging `81cf2095621`) | 0 | `2979 passed; 0 failed; 1 ignored (100.0%)` across 71 suites | `38627984` (`36.8 MiB`) | `3.697` (min `3.559`, max `3.930`, 10 runs after 2 warm-ups) | `14808` |
+| Upstream at pin | `5ed9f859d02d` | 0 | — | — | — | — |
+
+Upstream pin age `0` days: `5ed9f859d02d` pinned 2026-12-20; measured 2026-12-21.
+Measured at: `2026-12-21`, environment: `Linux 6.12.118+deb13-cloud-amd64 x86_64`, `24` CPUs,
+toolchain `rustc 1.100.1 (20ddd0171 2026-11-25)`.
