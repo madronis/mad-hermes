@@ -8,7 +8,8 @@
 //!   variables such as `LD_PRELOAD`, `PYTHONPATH`, `NODE_OPTIONS`,
 //!   `BASH_ENV`, and `PATH` overrides are always stripped), argv-only
 //!   interpreter invocation, hard deadlines with kill-on-expiry, bounded
-//!   head-and-tail output capture, and secret redaction;
+//!   head-and-tail output capture, secret redaction, and optional Linux
+//!   `bwrap` OS-level isolation with a fail-closed strict policy;
 //! - [`cloud`] implements SSRF-guarded cloud sandbox terminal backends
 //!   ([`cloud::ModalTerminal`], [`cloud::DaytonaTerminal`], and
 //!   [`cloud::VercelSandboxTerminal`]) that refuse redirects, pin resolved

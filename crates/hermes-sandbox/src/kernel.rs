@@ -23,11 +23,26 @@
 //! - redacts secrets from both returned streams with
 //!   [`hermes_security::Redactor`].
 //!
-//! Network isolation is declarative: [`KernelLimits::allow_network`] is
-//! surfaced to operators and orchestration layers, while the kernel itself
-//! never injects proxy or credential variables. Actual egress isolation must be
-//! provided by the host sandbox runtime (container or namespace) executing
-//! the kernel.
+//! Network isolation is declarative unless OS-level sandboxing is active:
+//! [`KernelLimits::allow_network`] is surfaced to operators and
+//! orchestration layers, while the kernel itself never injects proxy or
+//! credential variables.
+//!
+//! OS-level isolation is opt-in and honest about its limits. On Linux,
+//! executions are wrapped in a `bwrap` (bubblewrap) namespace whenever the
+//! sandbox binary is resolvable, enforcing PID, IPC, and UTS namespaces,
+//! a network namespace whenever [`KernelLimits::allow_network`] is
+//! disabled, read-only system mounts, a writable `/work` session mount,
+//! and `--die-with-parent` orphan termination.
+//! [`KernelLimits::require_os_isolation`] fails closed with a security
+//! error before the interpreter spawns when no supported sandbox binary is
+//! available. An unavailable explicitly pinned binary also fails closed
+//! instead of falling back to `PATH`. When automatic discovery finds no
+//! `bwrap` (and with `require_os_isolation` disabled), local execution
+//! provides process-group cleanup and scratch-directory
+//! confinement only — no PID, mount, or network namespaces — and actual
+//! egress isolation must be provided by the host sandbox runtime
+//! (container or namespace) executing the kernel.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -202,15 +217,30 @@ impl FromStr for CodeLanguage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelLimits {
     /// Execution deadline ceiling in seconds; per-request values may only lower it.
+    ///
+    /// A configured value of zero is treated as one second so
+    /// `KernelLimits { timeout_secs: 0, .. }` cannot turn every execution
+    /// into an immediate timeout.
     pub timeout_secs: u64,
     /// Maximum captured bytes per output stream before head-and-tail
     /// truncation; per-request values may only lower this ceiling.
+    ///
+    /// A configured value of zero is treated as one byte so the ceiling
+    /// cannot disable capture outright.
     pub max_output_bytes: usize,
     /// Maximum accepted snippet size in bytes.
     pub max_code_bytes: usize,
-    /// Whether snippets may reach the network. Declarative: egress isolation
-    /// is enforced by the host sandbox runtime, not by the kernel process.
+    /// Whether snippets may reach the network. Enforced as a network
+    /// namespace by the OS-level sandbox when one is active; otherwise
+    /// declarative, with egress isolation provided by the host sandbox
+    /// runtime executing the kernel.
     pub allow_network: bool,
+    /// Whether executions must run inside an OS-level sandbox (Linux
+    /// `bwrap`). When true, execution fails closed with a security error
+    /// before the interpreter spawns unless a supported sandbox binary is
+    /// available; when false, OS-level isolation is applied opportunistically
+    /// whenever an unpinned binary is resolvable or a valid pin is supplied.
+    pub require_os_isolation: bool,
 }
 
 impl Default for KernelLimits {
@@ -220,6 +250,7 @@ impl Default for KernelLimits {
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_code_bytes: MAX_CODE_BYTES,
             allow_network: false,
+            require_os_isolation: false,
         }
     }
 }
@@ -272,6 +303,7 @@ pub struct CodeExecutionKernel {
     scratch_root: PathBuf,
     limits: KernelLimits,
     interpreter_path: Option<OsString>,
+    sandbox_binary: Option<PathBuf>,
     active_sessions: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
 
@@ -294,6 +326,7 @@ impl CodeExecutionKernel {
             scratch_root,
             limits,
             interpreter_path: None,
+            sandbox_binary: None,
             active_sessions: Arc::new(Mutex::new(BTreeSet::new())),
         })
     }
@@ -311,6 +344,19 @@ impl CodeExecutionKernel {
     #[must_use]
     pub fn with_interpreter_path(mut self, path: Option<OsString>) -> Self {
         self.interpreter_path = path;
+        self
+    }
+
+    /// Pin the OS-level sandbox binary (Linux `bwrap`) instead of automatic
+    /// discovery on the kernel's effective `PATH`.
+    ///
+    /// The pinned binary is used only when it resolves to an executable
+    /// regular file. Otherwise execution fails closed with a security error,
+    /// regardless of [`KernelLimits::require_os_isolation`], and never falls
+    /// back to automatic `PATH` discovery.
+    #[must_use]
+    pub fn with_sandbox_binary(mut self, binary: Option<PathBuf>) -> Self {
+        self.sandbox_binary = binary;
         self
     }
 
@@ -374,6 +420,12 @@ impl CodeExecutionKernel {
         let language = request.language;
         self.ensure_interpreter_available(language)?;
         let (timeout_secs, max_output_bytes) = self.resolve_limits(&request)?;
+        let sandbox = resolve_os_sandbox_binary(
+            self.limits.require_os_isolation,
+            self.sandbox_binary.as_deref(),
+            self.effective_path().as_deref(),
+            self.limits.allow_network,
+        )?;
         let (session_dir, _session) = self.create_session()?;
 
         let file_name = format!("snippet.{}", language.file_extension());
@@ -390,6 +442,7 @@ impl CodeExecutionKernel {
             &request.env,
             self.interpreter_path.as_deref(),
             !stdin_bytes.is_empty(),
+            sandbox.as_ref(),
         );
 
         tracing::debug!(
@@ -397,100 +450,17 @@ impl CodeExecutionKernel {
             timeout_secs,
             code_bytes = request.code.len(),
             allow_network = self.limits.allow_network,
+            os_isolated = sandbox.is_some(),
             "starting code execution"
         );
 
-        let started = Instant::now();
-        let mut child = command.spawn().map_err(|error| {
-            tracing::warn!(
-                interpreter = language.interpreter(),
-                error = %error,
-                "failed to spawn code execution interpreter"
-            );
-            HermesError::Io(std::io::Error::other(format!(
-                "failed to spawn interpreter '{}' for {} snippets: {error}",
-                language.interpreter(),
-                language.slug()
-            )))
-        })?;
-        // Declared after `child` so `cleanup` drops first on cancellation,
-        // signaling the process group before `child` can be reaped and
-        // aborting all spawned stream tasks.
-        let pgid = child
-            .id()
-            .filter(|&pid| i32::try_from(pid).is_ok_and(|raw| raw > 0));
-        let mut cleanup = ChildCleanupGuard::new(pgid);
-
-        let stdout_pipe = child
-            .stdout
-            .take()
-            .ok_or_else(|| HermesError::Tool("child stdout pipe was not available".to_owned()))?;
-        let stderr_pipe = child
-            .stderr
-            .take()
-            .ok_or_else(|| HermesError::Tool("child stderr pipe was not available".to_owned()))?;
-        let stdout_sink = Arc::new(Mutex::new(CapturedStream::default()));
-        let stderr_sink = Arc::new(Mutex::new(CapturedStream::default()));
-        let stdout_task = tokio::spawn(read_capped(
-            stdout_pipe,
-            RAW_CAPTURE_CEILING,
-            Arc::clone(&stdout_sink),
-        ));
-        let stderr_task = tokio::spawn(read_capped(
-            stderr_pipe,
-            RAW_CAPTURE_CEILING,
-            Arc::clone(&stderr_sink),
-        ));
-        let stdin_task = child
-            .stdin
-            .take()
-            .map(|pipe| tokio::spawn(write_stdin(pipe, stdin_bytes)));
-        cleanup.track_tasks(&stdout_task, &stderr_task, stdin_task.as_ref());
-
-        let (exit_status, timed_out) =
-            match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
-                Ok(Ok(status)) => {
-                    cleanup.child_reaped();
-                    (Some(status), false)
-                }
-                Ok(Err(error)) => {
-                    cleanup.kill_group();
-                    let _ = child.start_kill();
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        cleanup.child_reaped();
-                    }
-                    tracing::warn!(error = %error, "failed while waiting for code execution child");
-                    return Err(HermesError::Io(error));
-                }
-                Err(_deadline_elapsed) => {
-                    tracing::warn!(
-                        interpreter = language.interpreter(),
-                        timeout_secs,
-                        "code execution exceeded its deadline and is being killed"
-                    );
-                    cleanup.kill_group();
-                    if let Err(error) = child.start_kill() {
-                        tracing::debug!(error = %error, "failed to kill timed-out interpreter");
-                    }
-                    if matches!(
-                        tokio::time::timeout(READER_DRAIN_GRACE, child.wait()).await,
-                        Ok(Ok(_))
-                    ) || matches!(child.try_wait(), Ok(Some(_)))
-                    {
-                        cleanup.child_reaped();
-                    }
-                    (None, true)
-                }
-            };
-
-        let duration_ms = duration_millis(started.elapsed());
-        drain_readers(stdout_task, stderr_task, stdin_task).await;
-
-        let (stdout, stdout_truncated) = finish_stream(&stdout_sink, max_output_bytes, secrets);
+        let captured = spawn_and_capture(&mut command, language, timeout_secs, stdin_bytes).await?;
+        let (stdout, stdout_truncated) =
+            finish_stream(&captured.stdout_sink, max_output_bytes, secrets);
         let (stderr_text, stderr_truncated) =
-            finish_stream(&stderr_sink, max_output_bytes, secrets);
+            finish_stream(&captured.stderr_sink, max_output_bytes, secrets);
         let mut stderr = stderr_text;
-        if timed_out {
+        if captured.timed_out {
             let marker = format!(
                 "[code execution timed out after {timeout_secs}s and the interpreter was killed]"
             );
@@ -499,7 +469,8 @@ impl CodeExecutionKernel {
             }
             stderr.push_str(&marker);
         }
-        let exit_code = exit_status
+        let exit_code = captured
+            .exit_status
             .as_ref()
             .and_then(std::process::ExitStatus::code)
             .unwrap_or(-1);
@@ -507,8 +478,8 @@ impl CodeExecutionKernel {
         tracing::debug!(
             interpreter = language.interpreter(),
             exit_code,
-            timed_out,
-            duration_ms,
+            timed_out = captured.timed_out,
+            duration_ms = captured.duration_ms,
             truncated = stdout_truncated || stderr_truncated,
             "code execution finished"
         );
@@ -517,13 +488,19 @@ impl CodeExecutionKernel {
             stdout,
             stderr,
             exit_code,
-            duration_ms,
+            duration_ms: captured.duration_ms,
             truncated: stdout_truncated || stderr_truncated,
             language,
         })
     }
 
     /// Validate the request and resolve its effective `(timeout, output bound)`.
+    ///
+    /// Zero-valued kernel limits are clamped to one before per-request
+    /// overrides are applied, so a misconfigured
+    /// `KernelLimits { timeout_secs: 0, .. }` degrades to a one-second
+    /// deadline instead of an instant timeout, and an explicit per-request
+    /// output bound of zero is rejected.
     fn resolve_limits(&self, request: &CodeExecutionRequest) -> HermesResult<(u64, usize)> {
         if request.code.trim().is_empty() {
             return Err(HermesError::Validation(
@@ -545,15 +522,20 @@ impl CodeExecutionKernel {
                 stdin.len()
             )));
         }
+        // Kernel limits of zero clamp to one so `KernelLimits { timeout_secs:
+        // 0, .. }` cannot become an always-zero deadline (an instant
+        // timeout) and `max_output_bytes: 0` cannot disable capture.
+        let max_timeout_secs = self.limits.timeout_secs.max(1);
         let timeout_secs = request
             .timeout_secs
-            .unwrap_or(self.limits.timeout_secs)
+            .unwrap_or(max_timeout_secs)
             .max(1)
-            .min(self.limits.timeout_secs);
+            .min(max_timeout_secs);
+        let max_output_bytes_ceiling = self.limits.max_output_bytes.max(1);
         let max_output_bytes = request
             .max_output_bytes
-            .unwrap_or(self.limits.max_output_bytes)
-            .min(self.limits.max_output_bytes);
+            .unwrap_or(max_output_bytes_ceiling)
+            .min(max_output_bytes_ceiling);
         if max_output_bytes == 0 {
             return Err(HermesError::Validation(
                 "code execution output bound must be greater than zero".to_owned(),
@@ -586,6 +568,7 @@ impl CodeExecutionKernel {
         let mut failure: Option<std::io::Error> = None;
         if let Ok(mut sessions) = self.active_sessions.lock() {
             for path in &*sessions {
+                restore_owner_permissions_no_follow(path, PERMISSION_RESTORE_MAX_DEPTH);
                 match std::fs::remove_dir_all(path) {
                     Ok(()) => removed += 1,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => removed += 1,
@@ -601,6 +584,7 @@ impl CodeExecutionKernel {
             }
             sessions.clear();
         }
+        restore_owner_permissions_no_follow(&self.scratch_root, PERMISSION_RESTORE_MAX_DEPTH);
         match std::fs::remove_dir_all(&self.scratch_root) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -620,6 +604,114 @@ impl CodeExecutionKernel {
     }
 }
 
+struct ExecutionCapture {
+    exit_status: Option<std::process::ExitStatus>,
+    timed_out: bool,
+    duration_ms: u64,
+    stdout_sink: Arc<Mutex<CapturedStream>>,
+    stderr_sink: Arc<Mutex<CapturedStream>>,
+}
+
+async fn spawn_and_capture(
+    command: &mut Command,
+    language: CodeLanguage,
+    timeout_secs: u64,
+    stdin_bytes: Vec<u8>,
+) -> HermesResult<ExecutionCapture> {
+    let started = Instant::now();
+    let mut child = command.spawn().map_err(|error| {
+        tracing::warn!(
+            interpreter = language.interpreter(),
+            error = %error,
+            "failed to spawn code execution interpreter"
+        );
+        HermesError::Io(std::io::Error::other(format!(
+            "failed to spawn interpreter '{}' for {} snippets: {error}",
+            language.interpreter(),
+            language.slug()
+        )))
+    })?;
+    // Declared after `child` so `cleanup` drops first on cancellation,
+    // signaling the process group before `child` can be reaped and
+    // aborting all spawned stream tasks.
+    let pgid = child
+        .id()
+        .filter(|&pid| i32::try_from(pid).is_ok_and(|raw| raw > 0));
+    let mut cleanup = ChildCleanupGuard::new(pgid);
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| HermesError::Tool("child stdout pipe was not available".to_owned()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| HermesError::Tool("child stderr pipe was not available".to_owned()))?;
+    let stdout_sink = Arc::new(Mutex::new(CapturedStream::default()));
+    let stderr_sink = Arc::new(Mutex::new(CapturedStream::default()));
+    let stdout_task = tokio::spawn(read_capped(
+        stdout_pipe,
+        RAW_CAPTURE_CEILING,
+        Arc::clone(&stdout_sink),
+    ));
+    let stderr_task = tokio::spawn(read_capped(
+        stderr_pipe,
+        RAW_CAPTURE_CEILING,
+        Arc::clone(&stderr_sink),
+    ));
+    let stdin_task = child
+        .stdin
+        .take()
+        .map(|pipe| tokio::spawn(write_stdin(pipe, stdin_bytes)));
+    cleanup.track_tasks(&stdout_task, &stderr_task, stdin_task.as_ref());
+
+    let (exit_status, timed_out) =
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+            Ok(Ok(status)) => {
+                cleanup.child_reaped();
+                (Some(status), false)
+            }
+            Ok(Err(error)) => {
+                cleanup.kill_group();
+                let _ = child.start_kill();
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    cleanup.child_reaped();
+                }
+                tracing::warn!(error = %error, "failed while waiting for code execution child");
+                return Err(HermesError::Io(error));
+            }
+            Err(_deadline_elapsed) => {
+                tracing::warn!(
+                    interpreter = language.interpreter(),
+                    timeout_secs,
+                    "code execution exceeded its deadline and is being killed"
+                );
+                cleanup.kill_group();
+                if let Err(error) = child.start_kill() {
+                    tracing::debug!(error = %error, "failed to kill timed-out interpreter");
+                }
+                if matches!(
+                    tokio::time::timeout(READER_DRAIN_GRACE, child.wait()).await,
+                    Ok(Ok(_))
+                ) || matches!(child.try_wait(), Ok(Some(_)))
+                {
+                    cleanup.child_reaped();
+                }
+                (None, true)
+            }
+        };
+
+    let duration_ms = duration_millis(started.elapsed());
+    drain_readers(stdout_task, stderr_task, stdin_task).await;
+    Ok(ExecutionCapture {
+        exit_status,
+        timed_out,
+        duration_ms,
+        stdout_sink,
+        stderr_sink,
+    })
+}
+
 /// Removes the session directory and unregisters it when an execution scope
 /// ends, whether it returned, errored, or was aborted.
 struct ScratchGuard {
@@ -629,6 +721,10 @@ struct ScratchGuard {
 
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
+        // A snippet can revoke permissions on a directory it created (for
+        // example `chmod 000 sub`), which would otherwise leave the session
+        // directory unremovable and unremovable-by-descendants forever.
+        restore_owner_permissions_no_follow(&self.path, PERMISSION_RESTORE_MAX_DEPTH);
         if let Err(error) = std::fs::remove_dir_all(&self.path) {
             tracing::debug!(
                 path = %self.path.display(),
@@ -642,6 +738,52 @@ impl Drop for ScratchGuard {
     }
 }
 
+/// Maximum subdirectory depth walked when restoring owner permissions on a
+/// scratch tree before removal; deeper adversarial nesting is left for the
+/// removal attempt to report.
+const PERMISSION_RESTORE_MAX_DEPTH: usize = 64;
+
+/// Restore owner-only `0700` permissions on `root` and its nested
+/// subdirectories (bounded by `max_depth`) so a snippet that revoked
+/// permissions on a directory it created cannot permanently orphan the
+/// scratch tree.
+///
+/// The walk inspects `root` and every entry with `symlink_metadata`, so
+/// symlinks are never followed and never traversed: a symlink used as the root
+/// or planted inside a session directory can neither redirect permission
+/// restoration outside the scratch tree nor have its own link permissions
+/// restored.
+/// No-op on non-Unix platforms where directory permission bits do not gate
+/// directory traversal and removal.
+#[cfg(unix)]
+fn restore_owner_permissions_no_follow(root: &Path, max_depth: usize) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+            restore_owner_permissions_no_follow(&path, max_depth - 1);
+        }
+    }
+}
+
+/// Non-Unix platforms have no directory permission bits to restore.
+#[cfg(not(unix))]
+fn restore_owner_permissions_no_follow(_root: &Path, _max_depth: usize) {}
+
 /// Build the interpreter [`Command`] with a cleaned environment, piped I/O, and
 /// (on Unix) its own process group so timeouts and cancellations can terminate
 /// grandchildren.
@@ -651,6 +793,11 @@ impl Drop for ScratchGuard {
 /// overridden with that gated search list so the spawned interpreter and its
 /// subprocesses resolve on exactly the list that passed the availability
 /// gate, never on the ambient `PATH`.
+///
+/// When a supported OS-level sandbox (Linux `bwrap`) was resolved for this
+/// execution, the command instead invokes that binary with the pure-argv
+/// wrapper from [`build_bwrap_args`] and the working directory is taken
+/// from the wrapper's `--chdir /work` inside the sandbox.
 fn build_interpreter_command(
     language: CodeLanguage,
     file_name: &str,
@@ -658,11 +805,25 @@ fn build_interpreter_command(
     extra_env: &BTreeMap<String, String>,
     interpreter_path: Option<&OsStr>,
     has_stdin: bool,
+    sandbox: Option<&SandboxSpec>,
 ) -> Command {
-    let mut command = Command::new(language.interpreter());
+    let mut command = if let Some(spec) = sandbox {
+        let mut command = Command::new(&spec.binary);
+        for arg in build_bwrap_args(
+            session_dir,
+            spec.allow_network,
+            language.interpreter(),
+            file_name,
+        ) {
+            command.arg(arg);
+        }
+        command
+    } else {
+        let mut command = Command::new(language.interpreter());
+        command.arg(file_name).current_dir(session_dir);
+        command
+    };
     command
-        .arg(file_name)
-        .current_dir(session_dir)
         .env_clear()
         .envs(build_clean_env(&kernel_env(extra_env)));
     if let Some(path) = interpreter_path {
@@ -705,6 +866,139 @@ fn gated_child_path(path_value: &OsStr) -> Option<OsString> {
         return None;
     }
     std::env::join_paths(absolute).ok()
+}
+
+/// Name of the OS-level sandbox executable searched on the effective `PATH`.
+#[cfg(target_os = "linux")]
+const SANDBOX_BINARY_NAME: &str = "bwrap";
+
+/// Build the pure-argv `bwrap` wrapper for one interpreter execution.
+///
+/// The wrapper:
+///
+/// - dies with the kernel process (`--die-with-parent`) and starts a fresh
+///   terminal session and PID, IPC, and UTS namespaces;
+/// - unshares the network namespace whenever `allow_network` is false;
+/// - binds the system interpreter prefixes (`/usr`, `/bin`, `/lib`,
+///   `/lib64`, only those present) read-only at their original paths;
+/// - exposes the session directory as a writable `/work` mount, changes
+///   into it, and provides fresh `/tmp`, `/proc`, and `/dev` mounts; and
+/// - terminates its argv with `--` before the interpreter and snippet file
+///   names, so a snippet or file name can never be parsed as a `bwrap`
+///   flag.
+///
+/// The session directory is canonicalized for the bind source so the mount
+/// never depends on the kernel process's working directory.
+fn build_bwrap_args(
+    session_dir: &Path,
+    allow_network: bool,
+    interpreter: &str,
+    snippet_file: &str,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "--die-with-parent",
+        "--unshare-pid",
+        "--new-session",
+        "--unshare-ipc",
+        "--unshare-uts",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    if !allow_network {
+        args.push(OsString::from("--unshare-net"));
+    }
+    for prefix in ["/usr", "/bin", "/lib", "/lib64"] {
+        if Path::new(prefix).exists() {
+            args.extend([
+                OsString::from("--ro-bind"),
+                OsString::from(prefix),
+                OsString::from(prefix),
+            ]);
+        }
+    }
+    let work_source =
+        std::fs::canonicalize(session_dir).unwrap_or_else(|_| session_dir.to_path_buf());
+    args.extend([
+        OsString::from("--bind"),
+        work_source.into_os_string(),
+        OsString::from("/work"),
+        OsString::from("--chdir"),
+        OsString::from("/work"),
+        OsString::from("--tmpfs"),
+        OsString::from("/tmp"),
+        OsString::from("--proc"),
+        OsString::from("/proc"),
+        OsString::from("--dev"),
+        OsString::from("/dev"),
+        OsString::from("--"),
+        OsString::from(interpreter),
+        OsString::from(snippet_file),
+    ]);
+    args
+}
+
+/// Resolve the OS-level sandbox wrapper for one execution.
+///
+/// Returns the wrapper the interpreter must run inside when OS-level
+/// isolation is available on this host, `None` when it is not required, no
+/// binary was pinned, and no supported binary exists. Resolution fails closed
+/// with a security error before the interpreter spawns when
+/// [`KernelLimits::require_os_isolation`] is set or an explicitly pinned
+/// binary is unavailable.
+fn resolve_os_sandbox_binary(
+    require_os_isolation: bool,
+    configured: Option<&Path>,
+    path_value: Option<&OsStr>,
+    allow_network: bool,
+) -> HermesResult<Option<SandboxSpec>> {
+    match resolve_supported_sandbox_binary(configured, path_value) {
+        Some(binary) => Ok(Some(SandboxSpec {
+            binary,
+            allow_network,
+        })),
+        None if require_os_isolation => Err(HermesError::Security(
+            "OS-level sandbox isolation requested but no supported sandbox binary is available"
+                .to_owned(),
+        )),
+        None if configured.is_some() => Err(HermesError::Security(
+            "configured OS-level sandbox binary is not an executable regular file".to_owned(),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// OS-level sandbox wrapper resolved for one execution: the binary to wrap
+/// the interpreter with and the network posture to enforce inside it.
+struct SandboxSpec {
+    binary: PathBuf,
+    allow_network: bool,
+}
+
+/// Resolve the configured or auto-discovered OS-level sandbox binary.
+///
+/// Only Linux `bwrap` is supported: an explicitly configured binary is
+/// honored only when it resolves to an executable regular file. Automatic
+/// discovery searches the effective `PATH` only when no binary was configured.
+#[cfg(target_os = "linux")]
+fn resolve_supported_sandbox_binary(
+    configured: Option<&Path>,
+    path_value: Option<&OsStr>,
+) -> Option<PathBuf> {
+    configured.map_or_else(
+        || resolve_executable_on(SANDBOX_BINARY_NAME, path_value),
+        |path| is_executable_file(path).then(|| path.to_path_buf()),
+    )
+}
+
+/// Non-Linux platforms have no supported OS-level sandbox binary, so strict
+/// callers fail closed.
+#[cfg(not(target_os = "linux"))]
+fn resolve_supported_sandbox_binary(
+    _configured: Option<&Path>,
+    _path_value: Option<&OsStr>,
+) -> Option<PathBuf> {
+    None
 }
 
 /// Signals the child's dedicated process group (until reaped) and aborts any
@@ -957,26 +1251,34 @@ fn kernel_env(extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     filtered
 }
 
-/// Whether an environment key can alter process loading, command execution, or
-/// interpreter resolution, and must never reach a snippet.
+/// Whether an environment key can alter process loading, command execution,
+/// or interpreter resolution, and must never reach a snippet.
+///
+/// Beyond the loader prefixes (`LD_*`, `DYLD_*`) and exact command-hijack
+/// names, every interpreter and shell family prefix is blocked
+/// case-insensitively: `PYTHON*`, `NODE_*`, `RUST*`, `CARGO_*`, `BASH*`,
+/// and `SHELL*` cover startup files, module search paths, wrapper
+/// redirections, and shell option injection for every language the kernel
+/// executes.
 fn is_forbidden_env_key(key: &str) -> bool {
     let normalized = key.to_ascii_uppercase();
-    normalized.starts_with("DYLD_")
+    normalized.starts_with("LD_")
+        || normalized.starts_with("DYLD_")
+        || normalized.starts_with("PYTHON")
+        || normalized.starts_with("NODE_")
+        || normalized.starts_with("RUST")
+        || normalized.starts_with("CARGO_")
+        || normalized.starts_with("BASH")
+        || normalized.starts_with("SHELL")
         || matches!(
             normalized.as_str(),
             "PATH"
-                | "LD_PRELOAD"
-                | "LD_LIBRARY_PATH"
-                | "LD_AUDIT"
-                | "BASH_ENV"
                 | "ENV"
                 | "IFS"
                 | "PROMPT_COMMAND"
                 | "GIT_EXTERNAL_DIFF"
                 | "GIT_SSH_COMMAND"
                 | "GIT_EXEC_PATH"
-                | "NODE_OPTIONS"
-                | "PYTHONPATH"
                 | "PERL5OPT"
                 | "RUBYOPT"
         )
@@ -992,19 +1294,30 @@ fn is_forbidden_env_key(key: &str) -> bool {
 /// mutates the process environment; callers pass the effective `PATH`
 /// explicitly.
 fn interpreter_available_on(program: &str, path_value: Option<&OsStr>) -> bool {
-    let Some(path_value) = path_value else {
-        return false;
-    };
-    std::env::split_paths(path_value).any(|directory| {
-        if directory.as_os_str().is_empty() || !directory.is_absolute() {
-            return false;
-        }
-        let candidate = directory.join(program);
-        match std::fs::metadata(&candidate) {
-            Ok(metadata) => metadata.is_file() && is_executable(&metadata),
-            Err(_) => false,
-        }
-    })
+    resolve_executable_on(program, path_value).is_some()
+}
+
+/// Resolve `program` to an existing executable regular file on `path_value`,
+/// a `PATH`-style search list, returning its path.
+///
+/// `None` (no `PATH` to search) fails closed. Empty and relative entries
+/// (an empty `PATH`, `.`, `./bin`, or the empty segments of `a::b` and a
+/// trailing `:`) also fail closed: they resolve against the process cwd, so
+/// an interpreter-named file there could spoof availability. The lookup never
+/// mutates the process environment; callers pass the effective `PATH`
+/// explicitly.
+fn resolve_executable_on(program: &str, path_value: Option<&OsStr>) -> Option<PathBuf> {
+    let path_value = path_value?;
+    std::env::split_paths(path_value)
+        .filter(|directory| !directory.as_os_str().is_empty() && directory.is_absolute())
+        .map(|directory| directory.join(program))
+        .find(|path| is_executable_file(path))
+}
+
+/// Whether `path` resolves to an existing executable regular file,
+/// following symlinks on the final component.
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && is_executable(&metadata))
 }
 
 #[cfg(unix)]
@@ -1841,5 +2154,326 @@ wait"#;
             panic!("expected symlink scratch root to be rejected");
         };
         assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[test]
+    fn forbidden_env_keys_cover_interpreter_and_shell_hooks() {
+        for key in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "LD_DEBUG",
+            "DYLD_INSERT_LIBRARIES",
+            "PATH",
+            "ENV",
+            "IFS",
+            "PROMPT_COMMAND",
+            "GIT_SSH_COMMAND",
+            "PERL5OPT",
+            "RUBYOPT",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PYTHONHOME",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "RUSTC_WRAPPER",
+            "RUSTUP_HOME",
+            "RUST_BACKTRACE",
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "BASH_ENV",
+            "BASHOPTS",
+            "SHELL",
+            "SHELLOPTS",
+        ] {
+            assert!(is_forbidden_env_key(key), "{key} must be forbidden");
+            let lowercase = key.to_ascii_lowercase();
+            assert!(
+                is_forbidden_env_key(&lowercase),
+                "{lowercase} must be forbidden"
+            );
+        }
+        // Benign keys outside the blocked families still pass through this
+        // filter (the clean-env allowlist applies separately).
+        for key in [
+            "SANDBOX_PID_FILE",
+            "SANDBOX_KERNEL_TEST_VALUE",
+            "PATHFUL",
+            "ENVIRONMENT",
+        ] {
+            assert!(!is_forbidden_env_key(key), "{key} must be allowed");
+        }
+    }
+
+    #[test]
+    fn resolve_limits_clamps_zero_kernel_limits_to_one() {
+        let directory = tempdir().unwrap();
+        let kernel = CodeExecutionKernel::new(
+            directory.path(),
+            KernelLimits {
+                timeout_secs: 0,
+                max_output_bytes: 0,
+                ..KernelLimits::default()
+            },
+        )
+        .unwrap();
+        // A zero timeout would otherwise be an instant deadline for every
+        // execution, and a zero output bound would otherwise fail every
+        // request; both clamp to one.
+        assert_eq!(
+            kernel
+                .resolve_limits(&request(CodeLanguage::Sh, "true"))
+                .unwrap(),
+            (1, 1)
+        );
+        let mut req = request(CodeLanguage::Sh, "true");
+        req.timeout_secs = Some(30);
+        req.max_output_bytes = Some(4096);
+        assert_eq!(kernel.resolve_limits(&req).unwrap(), (1, 1));
+
+        // An explicit per-request output bound of zero is still rejected.
+        let mut req = request(CodeLanguage::Sh, "true");
+        req.max_output_bytes = Some(0);
+        let error = kernel.resolve_limits(&req).unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+    }
+
+    #[test]
+    fn build_bwrap_args_wraps_interpreter_with_namespaces_and_binds() {
+        let directory = tempdir().unwrap();
+        let session_dir = directory.path().join("session");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let render = |args: Vec<OsString>| -> Vec<String> {
+            args.iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let args = render(build_bwrap_args(
+            &session_dir,
+            false,
+            "python3",
+            "snippet.py",
+        ));
+
+        // Lifecycle and namespace flags are always present.
+        for flag in [
+            "--die-with-parent",
+            "--unshare-pid",
+            "--new-session",
+            "--unshare-ipc",
+            "--unshare-uts",
+        ] {
+            assert!(args.contains(&flag.to_owned()), "{flag} missing: {args:?}");
+        }
+
+        // The network namespace is cut unless the kernel allows network.
+        assert!(
+            args.contains(&"--unshare-net".to_owned()),
+            "--unshare-net missing: {args:?}"
+        );
+        let networked = render(build_bwrap_args(
+            &session_dir,
+            true,
+            "python3",
+            "snippet.py",
+        ));
+        assert!(
+            !networked.contains(&"--unshare-net".to_owned()),
+            "--unshare-net must be absent when network is allowed: {networked:?}"
+        );
+
+        // System interpreter prefixes are bound read-only exactly when they
+        // exist on this host.
+        for prefix in ["/usr", "/bin", "/lib", "/lib64"] {
+            let expected = Path::new(prefix).exists();
+            let bound = args.windows(3).any(|window| {
+                window[0] == "--ro-bind" && window[1] == prefix && window[2] == prefix
+            });
+            assert_eq!(bound, expected, "ro-bind mismatch for {prefix}");
+        }
+
+        // The session directory is writable at /work and becomes the cwd.
+        let canonical = std::fs::canonicalize(&session_dir).unwrap();
+        let bind_index = args
+            .iter()
+            .position(|arg| arg == "--bind")
+            .expect("--bind missing");
+        assert_eq!(args[bind_index + 1], canonical.display().to_string());
+        assert_eq!(args[bind_index + 2], "/work");
+        let chdir_index = args
+            .iter()
+            .position(|arg| arg == "--chdir")
+            .expect("--chdir missing");
+        assert_eq!(args[chdir_index + 1], "/work");
+        assert!(args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/tmp"));
+        assert!(args.windows(2).any(|w| w[0] == "--proc" && w[1] == "/proc"));
+        assert!(args.windows(2).any(|w| w[0] == "--dev" && w[1] == "/dev"));
+
+        // The argv ends with the terminator, interpreter, and snippet name.
+        let terminator = args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("-- terminator missing");
+        assert_eq!(
+            args[terminator + 1..].to_vec(),
+            vec!["python3".to_owned(), "snippet.py".to_owned()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_pinned_sandbox_never_falls_back_to_path() {
+        let directory = tempdir().unwrap();
+        let bin = directory.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        write_interpreter_stub(&bin.join("sh"), 0o755);
+        write_interpreter_stub(&bin.join("bwrap"), 0o755);
+        let path_value = std::env::join_paths([bin.as_os_str().to_owned()]).unwrap();
+        let kernel = kernel(&directory)
+            .with_interpreter_path(Some(path_value))
+            .with_sandbox_binary(Some(directory.path().join("missing-pinned-bwrap")));
+
+        let error = kernel
+            .execute(request(CodeLanguage::Sh, "echo never-runs"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("configured OS-level sandbox binary"),
+            "{error}"
+        );
+        assert_eq!(kernel.active_session_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn require_os_isolation_fails_closed_without_a_sandbox_binary() {
+        let directory = tempdir().unwrap();
+        let bin = directory.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        write_interpreter_stub(&bin.join("sh"), 0o755);
+        let path_value = std::env::join_paths([bin.as_os_str().to_owned()]).unwrap();
+        let kernel = CodeExecutionKernel::new(
+            directory.path(),
+            KernelLimits {
+                require_os_isolation: true,
+                ..KernelLimits::default()
+            },
+        )
+        .unwrap()
+        .with_interpreter_path(Some(path_value))
+        .with_sandbox_binary(Some(directory.path().join("missing-sandbox")));
+
+        let error = kernel
+            .execute(request(CodeLanguage::Sh, "echo never-runs"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("OS-level sandbox isolation requested"),
+            "{error}"
+        );
+        // The failure happened before any session directory was created.
+        assert_eq!(kernel.active_session_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_restore_does_not_follow_a_root_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempdir().unwrap();
+        let outside = directory.path().join("outside");
+        let nested = outside.join("nested");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let root = directory.path().join("root-link");
+        symlink(&outside, &root).unwrap();
+
+        restore_owner_permissions_no_follow(&root, PERMISSION_RESTORE_MAX_DEPTH);
+
+        let outside_mode = std::fs::symlink_metadata(&outside)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let nested_mode = std::fs::symlink_metadata(&nested)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(outside_mode, 0o500);
+        assert_eq!(nested_mode, 0o000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_guard_removes_zero_permission_subdirectories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let kernel = kernel(&directory);
+        let (session_dir, guard) = kernel.create_session().unwrap();
+        let locked = session_dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("payload"), "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        drop(guard);
+        assert!(
+            !session_dir.exists(),
+            "session directory with a 0o000 subdirectory must still be removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kernel_cleans_up_after_snippet_revokes_subdirectory_permissions() {
+        if !CodeLanguage::Sh.is_available() {
+            return;
+        }
+        let directory = tempdir().unwrap();
+        let kernel = kernel(&directory);
+        let output = kernel
+            .execute(request(
+                CodeLanguage::Sh,
+                "mkdir sub && touch sub/f && chmod 000 sub",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        assert!(
+            std::fs::read_dir(scratch_root(&directory))
+                .unwrap()
+                .next()
+                .is_none(),
+            "scratch root must be empty after the snippet revoked subdirectory permissions"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kernel_shutdown_removes_sessions_with_revoked_subdirectory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let kernel = kernel(&directory);
+        let (session_dir, _guard) = kernel.create_session().unwrap();
+        let locked = session_dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("f"), "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        kernel.shutdown().unwrap();
+        assert!(!session_dir.exists());
+        assert!(!scratch_root(&directory).exists());
     }
 }

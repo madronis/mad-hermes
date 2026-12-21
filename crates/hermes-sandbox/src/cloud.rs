@@ -18,10 +18,11 @@
 //!   [`CloudSandboxBackend::destroy_sandbox`].
 //!
 //! The default SSRF posture refuses loopback, private, and metadata
-//! destinations. [`ModalTerminal::with_allow_loopback_for_tests`] (and its
-//! siblings) relaxes the address checks so local Axum mock servers can
-//! exercise the full request/response lifecycle; it must never be enabled
-//! against untrusted input.
+//! destinations. `ModalTerminal::with_allow_loopback_for_tests` (and its
+//! test-only siblings, available only inside this crate's own tests)
+//! relaxes the address checks so local Axum mock servers can exercise the
+//! full request/response lifecycle; it must never be enabled against
+//! untrusted input.
 
 use std::fmt::{self, Formatter};
 use std::net::SocketAddr;
@@ -457,7 +458,9 @@ impl ModalTerminal {
     /// Construct a Modal backend allowing loopback and private targets.
     ///
     /// Intended exclusively for local mock-server tests; scheme and embedded
-    /// credential checks still apply.
+    /// credential checks still apply. Compiled only for this crate's own
+    /// tests so production builds can never relax the SSRF policy.
+    #[cfg(test)]
     pub fn with_allow_loopback_for_tests(
         config: ModalConfig,
         allow_loopback: bool,
@@ -701,7 +704,9 @@ impl DaytonaTerminal {
     /// Construct a Daytona backend allowing loopback and private targets.
     ///
     /// Intended exclusively for local mock-server tests; scheme and embedded
-    /// credential checks still apply.
+    /// credential checks still apply. Compiled only for this crate's own
+    /// tests so production builds can never relax the SSRF policy.
+    #[cfg(test)]
     pub fn with_allow_loopback_for_tests(
         config: DaytonaConfig,
         allow_loopback: bool,
@@ -972,7 +977,9 @@ impl VercelSandboxTerminal {
     /// targets.
     ///
     /// Intended exclusively for local mock-server tests; scheme and embedded
-    /// credential checks still apply.
+    /// credential checks still apply. Compiled only for this crate's own
+    /// tests so production builds can never relax the SSRF policy.
+    #[cfg(test)]
     pub fn with_allow_loopback_for_tests(
         config: VercelSandboxConfig,
         allow_loopback: bool,
@@ -1145,20 +1152,35 @@ fn validate_cloud_exec_request(req: &ExecRequest, backend: &str) -> HermesResult
     Ok(())
 }
 
-/// Redact request-scoped secrets while preserving execution error categories.
+/// Redact request-scoped secrets from every error variant while preserving
+/// the error category.
+///
+/// Every variant carrying a message is redacted so a secret surfacing
+/// through an unexpected category (validation, configuration, I/O, and so
+/// on) can never escape a cloud execution.
 fn redact_cloud_error(error: HermesError, secrets: Option<&SecretScope>) -> HermesError {
+    fn redacted(message: &str, secrets: Option<&SecretScope>) -> String {
+        Redactor::redact_text(message, secrets)
+    }
     match error {
-        HermesError::Security(message) => {
-            HermesError::Security(Redactor::redact_text(&message, secrets))
+        HermesError::Config(message) => HermesError::Config(redacted(&message, secrets)),
+        HermesError::Io(io_error) => HermesError::Io(std::io::Error::new(
+            io_error.kind(),
+            redacted(&io_error.to_string(), secrets),
+        )),
+        HermesError::Serialization(message) => {
+            HermesError::Serialization(redacted(&message, secrets))
         }
-        HermesError::Tool(message) => HermesError::Tool(Redactor::redact_text(&message, secrets)),
-        HermesError::Protocol(message) => {
-            HermesError::Protocol(Redactor::redact_text(&message, secrets))
-        }
-        HermesError::Timeout(message) => {
-            HermesError::Timeout(Redactor::redact_text(&message, secrets))
-        }
-        other => other,
+        HermesError::NotFound(message) => HermesError::NotFound(redacted(&message, secrets)),
+        HermesError::Security(message) => HermesError::Security(redacted(&message, secrets)),
+        HermesError::Provider(message) => HermesError::Provider(redacted(&message, secrets)),
+        HermesError::Tool(message) => HermesError::Tool(redacted(&message, secrets)),
+        HermesError::Storage(message) => HermesError::Storage(redacted(&message, secrets)),
+        HermesError::Conflict(message) => HermesError::Conflict(redacted(&message, secrets)),
+        HermesError::Protocol(message) => HermesError::Protocol(redacted(&message, secrets)),
+        HermesError::Validation(message) => HermesError::Validation(redacted(&message, secrets)),
+        HermesError::Cancelled(message) => HermesError::Cancelled(redacted(&message, secrets)),
+        HermesError::Timeout(message) => HermesError::Timeout(redacted(&message, secrets)),
     }
 }
 
@@ -1272,9 +1294,19 @@ async fn destroy_sandbox_on_cloud(
 
 /// Validate `raw_url` against [`SsrfPolicy`] and require HTTPS when private
 /// targets are disallowed.
+///
+/// Base URLs must be bare authorities (optionally with a path): any query
+/// string or fragment is refused, because request paths such as `/v1/...`
+/// are appended by the backend and would otherwise land inside a
+/// caller-controlled query or fragment instead of the URL path.
 fn validate_base_url(backend: &str, raw_url: &str, allow_private: bool) -> HermesResult<()> {
     let url = SsrfPolicy::validate_url(raw_url, allow_private)
         .map_err(|error| sanitize_url_error(error, raw_url))?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(HermesError::Security(format!(
+            "{backend} API base URL must not include a query string or fragment"
+        )));
+    }
     if !allow_private && url.scheme() != "https" {
         return Err(HermesError::Security(format!(
             "{backend} API base URL must use https when private targets are disallowed"
@@ -2544,6 +2576,64 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn validate_base_url_rejects_queries_and_fragments() {
+        for base in [
+            "https://api.modal.com?token=1",
+            "https://api.modal.com#fragment",
+            "https://api.modal.com/v1?",
+            "https://api.modal.com#",
+            "http://127.0.0.1:9911?next=/v1/admin",
+        ] {
+            let error = validate_base_url("modal", base, true).unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{base}: {error}");
+            assert!(
+                error.to_string().contains("query string or fragment"),
+                "{base}: {error}"
+            );
+            assert!(
+                ModalTerminal::new(ModalConfig::new(base, "ws", "app").with_bearer_token("t"))
+                    .is_err(),
+                "modal accepted {base}"
+            );
+        }
+        // A bare authority (and one carrying only a path) stays valid.
+        assert!(validate_base_url("modal", "https://api.modal.com", false).is_ok());
+        assert!(validate_base_url("modal", "https://api.modal.com/", false).is_ok());
+    }
+
+    #[test]
+    fn redact_cloud_error_redacts_every_variant() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("CLOUD_ERROR_SECRET", "opaque-cloud-error-value")
+            .unwrap();
+        let message = || "boom opaque-cloud-error-value".to_owned();
+        let errors = [
+            HermesError::Config(message()),
+            HermesError::Io(std::io::Error::other(message())),
+            HermesError::Serialization(message()),
+            HermesError::NotFound(message()),
+            HermesError::Security(message()),
+            HermesError::Provider(message()),
+            HermesError::Tool(message()),
+            HermesError::Storage(message()),
+            HermesError::Conflict(message()),
+            HermesError::Protocol(message()),
+            HermesError::Validation(message()),
+            HermesError::Cancelled(message()),
+            HermesError::Timeout(message()),
+        ];
+        for error in errors {
+            let rendered = redact_cloud_error(error, Some(&secrets)).to_string();
+            assert!(!rendered.contains("opaque-cloud-error-value"), "{rendered}");
+            assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        }
+        // Without a secret scope the message text still round-trips intact.
+        let plain = redact_cloud_error(HermesError::Validation("kept".to_owned()), None);
+        assert_eq!(plain.to_string(), "validation error: kept");
     }
 
     #[test]
