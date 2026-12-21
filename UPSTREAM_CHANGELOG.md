@@ -6,13 +6,13 @@ port first; the upstream side is limited to commits reachable from the
 `SYNC_STATE` merge-base.
 
 - Upstream: the upstream Hermes repository
-- Baseline merge-base (`SYNC_STATE`): `997291122501b5e6040065ddfd8f00417b9abc46`
+- Baseline merge-base (`SYNC_STATE`): `24acad4b60753164da78145c6f9384fdf3096e75`
 - Regenerate with `scripts/update-upstream-changelog.sh --write`
   (or use `--check` to fail on drift).
 
 | Upstream PR / Commit | Rust Port Commit | Summary |
 |---|---|---|
-| `997291122501` (baseline per `SYNC_STATE`) | `989ec9ad8b6e` | chore(sync): merge upstream 997291122501 |
+| `24acad4b6075` (baseline per `SYNC_STATE`) | `196ce3857c7a` | chore(sync): merge upstream 24acad4b6075 |
 | `#172926` `9be65bdb9340` feat(plugins): expose profile-owned speech and media operations (#172926) | `fd212bfc1aa8` | docs: sync upstream 62d8d8523fc0 and fix unsafe_code badge |
 | `#172747` `46c7ec589e6b` feat(terminal): let providers wrap the managed shell (#172747) | `c54c0f3d61de` | docs: sync upstream tracking through 1032a3b694f4 |
 | `#172880` `1032a3b694f4` feat(plugins): expose profile inventory and typed delegation events (#172880) | `c54c0f3d61de` | docs: sync upstream tracking through 1032a3b694f4 |
