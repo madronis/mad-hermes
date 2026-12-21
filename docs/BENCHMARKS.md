@@ -374,20 +374,22 @@ of measured runs (warm-up excluded); `peak_rss_kib` is the maximum per-child
 
 ## Local Reference Measurement
 
-No host-captured release measurements have been recorded in this section yet.
-Every table row below is explicitly **unmeasured** and every measurement cell
-is `pending local measurement`. Replace cells only with values captured from a
-real run on the reported commit and host using the reproduction commands in
-this document.
+The Rust release binary row below records a real local capture built with
+`cargo build --release --locked --bin hermes` and stripped with `strip`,
+measured on commit `3d19ced4139` using `benchmarks/bench_hermes.sh --runs 25 --warmup 3 --pin-age --output-json`.
+The Python reference row remains explicitly **unmeasured** (`pending local measurement`)
+until captured on the same host with `--compare`; third-party figures are never
+copied or estimated.
 
 | Implementation | Commit / tag | Status | Environment (`os`, `arch`, `cpu_count`) | Binary size (bytes) | Cold startup median / min / max (ms) | Peak RSS (KiB) | Runs / warmup | Workspace test count / pass rate | Upstream pin age (days) |
 |---|---|---|---|---|---|---|---|---|---|
-| Rust release binary (`hermes`) | `pending local measurement` | `unmeasured` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` |
+| Rust release binary (`hermes`) | `3d19ced4139` | `measured` | `Linux`, `x86_64`, `24` | `30314384` | `3.642` / `3.446` / `4.214` | `15444` | `25` / `3` | `3637 passed; 0 failed; 1 ignored (100.00%)` | `0` (`6d7a800b0cf3`) |
 | Python reference (`NousResearch/hermes-agent`) | `pending local measurement` | `unmeasured` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` |
 
-SBOM guarantees (Rust release binary only): `pending local measurement`.
-Record the verifier outcome and component count from
-`benchmarks/verify_sbom_guarantees.sh` for the release SBOM.
+SBOM guarantees (Rust release binary at `3d19ced4139`): **PASS** — `366`
+components (`cargo:366`), zero banned telemetry SDKs (denylist-checked), and
+zero Python or Node.js runtime dependencies via
+`benchmarks/verify_sbom_guarantees.sh`.
 
 ### Capture checklist
 
