@@ -459,19 +459,24 @@ pub const MAX_MEDIA_ATTACHMENTS: usize = 16;
 
 /// Extract `MEDIA:<path>` markers from assistant output.
 ///
-/// Markers are recognized only at the start of a line (after optional
-/// horizontal whitespace) or as whitespace-delimited tokens.  Marker lines are
-/// removed completely; inline markers have their token removed and surrounding
-/// whitespace normalized.  Extracted paths are returned in first-seen order
-/// with exact-string deduplication, so `report.png` and `report_1.png` remain
-/// distinct.  At most [`MAX_MEDIA_ATTACHMENTS`] paths are returned.
-///
-/// Empty paths, NUL bytes, control characters, and any `..` path component are
-/// rejected at the parser level.  File reads performed for returned paths must
-/// still enforce [`hermes_security::PathPolicy`].
+/// At most [`MAX_MEDIA_ATTACHMENTS`] unique, valid paths are returned. Use
+/// [`extract_media_markers_with_dropped_count`] when the caller must account
+/// for invalid or over-cap markers instead of discarding them silently.
+#[must_use]
 pub fn extract_media_markers(text: &str) -> (String, Vec<String>) {
+    let (cleaned, media, _) = extract_media_markers_with_dropped_count(text);
+    (cleaned, media)
+}
+
+/// Extract media markers and count unique candidates omitted from the result.
+///
+/// The count includes malformed markers and every otherwise valid marker past
+/// [`MAX_MEDIA_ATTACHMENTS`]. Exact duplicates do not inflate the count.
+#[must_use]
+pub fn extract_media_markers_with_dropped_count(text: &str) -> (String, Vec<String>, usize) {
     let mut media = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut dropped_media_count = 0_usize;
     let mut cleaned = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let (content, has_newline) = match line.strip_suffix('\n') {
@@ -480,17 +485,20 @@ pub fn extract_media_markers(text: &str) -> (String, Vec<String>) {
         };
         let trimmed = content.trim_start_matches([' ', '\t']);
         if let Some(rest) = trimmed.strip_prefix("MEDIA:") {
-            collect_media_path(rest, &mut media, &mut seen);
+            collect_media_path(rest, &mut media, &mut seen, &mut dropped_media_count);
             continue;
         }
         cleaned.push_str(&extract_inline_media_markers(
-            content, &mut media, &mut seen,
+            content,
+            &mut media,
+            &mut seen,
+            &mut dropped_media_count,
         ));
         if has_newline {
             cleaned.push('\n');
         }
     }
-    (cleaned, media)
+    (cleaned, media, dropped_media_count)
 }
 
 /// Remove inline `MEDIA:` tokens from one line and collect their paths.
@@ -499,6 +507,7 @@ fn extract_inline_media_markers(
     line: &str,
     media: &mut Vec<String>,
     seen: &mut BTreeSet<String>,
+    dropped_media_count: &mut usize,
 ) -> String {
     let mut out = String::with_capacity(line.len());
     let mut scan_from = 0usize;
@@ -533,7 +542,12 @@ fn extract_inline_media_markers(
             }
             path_end = path_start + offset + ch.len_utf8();
         }
-        collect_media_path(&line[path_start..path_end], media, seen);
+        collect_media_path(
+            &line[path_start..path_end],
+            media,
+            seen,
+            dropped_media_count,
+        );
 
         while out.ends_with(' ') || out.ends_with('\t') {
             let _ = out.pop();
@@ -557,14 +571,22 @@ fn extract_inline_media_markers(
 }
 
 /// Validate one candidate media path and record it once.
-fn collect_media_path(raw: &str, media: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+fn collect_media_path(
+    raw: &str,
+    media: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+    dropped_media_count: &mut usize,
+) {
     let Some(path) = clean_media_path(raw) else {
+        *dropped_media_count = dropped_media_count.saturating_add(1);
         return;
     };
-    if media.len() >= MAX_MEDIA_ATTACHMENTS {
+    if !seen.insert(path.clone()) {
         return;
     }
-    if seen.insert(path.clone()) {
+    if media.len() >= MAX_MEDIA_ATTACHMENTS {
+        *dropped_media_count = dropped_media_count.saturating_add(1);
+    } else {
         media.push(path);
     }
 }

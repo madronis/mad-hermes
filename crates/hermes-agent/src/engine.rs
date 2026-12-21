@@ -1,10 +1,12 @@
 //! Agent turn engine: prompt-stable sessions, streaming completions, guarded tool
 //! execution, `/steer` injection, context compression, and learning-loop nudges.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -47,7 +49,8 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::checkpoints::{CheckpointDiff, CheckpointInfo, CheckpointManager};
 use crate::compressor::{
-    COMPRESSION_TASK_ID, CompressionOutcome, ContextCompressor, prune_old_tool_results,
+    AutomationCarryBundle, AutomationCarryKind, COMPRESSION_TASK_ID, CompressionOutcome,
+    ContextCompressor, collect_automation_carry_records, prune_old_tool_results,
     tag_compression_task_note,
 };
 use crate::delegate::{DelegateRegistry, DelegationStop, DeliveryGate, SubagentSpec};
@@ -1291,7 +1294,46 @@ impl AIAgent {
     pub async fn compact_session(
         &self,
         session_id: &SessionId,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<CompressionOutcome> {
+        let carry = self.collect_automation_carry_bundle(session_id.as_str());
+        self.compact_session_with_carry(session_id, cancel, carry)
+            .await
+    }
+
+    /// Collect this profile's active automation state for transcript compaction.
+    ///
+    /// Disk state takes precedence per automation family. Previously generated
+    /// summaries remain a fallback for families without a readable state file.
+    #[must_use]
+    pub fn collect_automation_carry_bundle(&self, session_id: &str) -> AutomationCarryBundle {
+        let (mut entries, disk_families) =
+            collect_disk_automation_entries(self.config.home.root(), session_id);
+        if let Ok(messages) = self.store.load_messages(&SessionId(session_id.to_owned())) {
+            entries.extend(collect_embedded_automation_entries(
+                &messages,
+                &disk_families,
+            ));
+        }
+        collect_automation_carry_records(entries)
+    }
+
+    /// Compact a session while pinning its active automation records into the summary.
+    ///
+    /// This is the carry-aware production entry point for controllers that own
+    /// goal, loop, heartbeat, or reminder state. Every provider fallback and
+    /// retry uses the same supplied bundle and this session's secret scope.
+    /// Existing callers can keep using [`AIAgent::compact_session`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same conflicts, cancellation, missing-session, and storage
+    /// errors as [`AIAgent::compact_session`].
+    pub async fn compact_session_with_carry(
+        &self,
+        session_id: &SessionId,
         mut cancel: watch::Receiver<bool>,
+        carry: AutomationCarryBundle,
     ) -> HermesResult<CompressionOutcome> {
         let _guard = SessionRollbackGuard::acquire_with_reason(
             &self.session_activity,
@@ -1310,7 +1352,8 @@ impl AIAgent {
         let mut forced = self.config.config.compression.clone();
         forced.enabled = true;
         forced.threshold_pct = 0;
-        let compressor = ContextCompressor::new(forced);
+        let compressor = ContextCompressor::new(forced)
+            .with_automation_carry(carry, std::sync::Arc::clone(&self.secrets));
         let keep_recent_messages = compressor
             .config()
             .keep_recent_turns
@@ -3262,6 +3305,10 @@ impl AIAgent {
         if !compressor.should_compress(messages, self.config.context_window) {
             return Ok(());
         }
+        let compressor = compressor.with_automation_carry(
+            self.collect_automation_carry_bundle(session_id.as_str()),
+            Arc::clone(&self.secrets),
+        );
 
         let snapshot = messages.clone();
         let keep_recent_messages = compressor
@@ -5299,6 +5346,250 @@ fn reject_oversized_delegate_schema(call: &mut ToolCall) -> Option<Message> {
         call.name.clone(),
         error.to_string(),
     ))
+}
+
+type AutomationCarryEntry = (AutomationCarryKind, String, String);
+
+const AUTOMATION_CARRY_FAMILIES: [AutomationCarryKind; 4] = [
+    AutomationCarryKind::Goal,
+    AutomationCarryKind::Loop,
+    AutomationCarryKind::Heartbeat,
+    AutomationCarryKind::Reminder,
+];
+const MAX_AUTOMATION_STATE_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_AUTOMATION_STATE_DIRECTORY_ENTRIES: usize = 32;
+const MAX_AUTOMATION_STATE_JSON_DEPTH: usize = 16;
+
+fn automation_state_stems(kind: AutomationCarryKind) -> &'static [&'static str] {
+    match kind {
+        AutomationCarryKind::Goal => &["goals", "goal"],
+        AutomationCarryKind::Loop => &["loops", "loop"],
+        AutomationCarryKind::Heartbeat => &["heartbeat", "heartbeats"],
+        AutomationCarryKind::Reminder => &["reminders", "reminder"],
+    }
+}
+
+fn collect_disk_automation_entries(
+    home_root: &Path,
+    session_id: &str,
+) -> (Vec<AutomationCarryEntry>, HashSet<AutomationCarryKind>) {
+    let mut entries = Vec::new();
+    let mut disk_families = HashSet::new();
+    let automation_root = home_root.join("automation");
+    let cron_root = home_root.join("cron");
+    let state_roots = [home_root, automation_root.as_path(), cron_root.as_path()];
+    for kind in AUTOMATION_CARRY_FAMILIES {
+        for state_root in state_roots {
+            for stem in automation_state_stems(kind) {
+                let file_path = state_root.join(format!("{stem}.json"));
+                if let Some(raw) = read_automation_state_file(&file_path) {
+                    disk_families.insert(kind);
+                    append_automation_state_json(kind, session_id, &raw, &mut entries);
+                }
+                let directory = state_root.join(stem);
+                let Ok(directory_entries) = std::fs::read_dir(&directory) else {
+                    continue;
+                };
+                disk_families.insert(kind);
+                let mut paths: Vec<PathBuf> = directory_entries
+                    .filter_map(std::result::Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                    .take(MAX_AUTOMATION_STATE_DIRECTORY_ENTRIES)
+                    .collect();
+                paths.sort();
+                for path in paths {
+                    if let Some(raw) = read_automation_state_file(&path) {
+                        append_automation_state_json(kind, session_id, &raw, &mut entries);
+                    }
+                }
+            }
+        }
+    }
+    (entries, disk_families)
+}
+
+fn read_automation_state_file(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    let (file, metadata) =
+        hermes_core::open_regular_nofollow(path, "automation carry state", false).ok()??;
+    if metadata.len() > MAX_AUTOMATION_STATE_FILE_BYTES {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(MAX_AUTOMATION_STATE_FILE_BYTES.saturating_add(1))
+        .read_to_string(&mut raw)
+        .ok()?;
+    (u64::try_from(raw.len()).unwrap_or(u64::MAX) <= MAX_AUTOMATION_STATE_FILE_BYTES).then_some(raw)
+}
+
+fn append_automation_state_json(
+    kind: AutomationCarryKind,
+    session_id: &str,
+    raw: &str,
+    entries: &mut Vec<AutomationCarryEntry>,
+) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        entries.push((kind, session_id.to_owned(), raw.to_owned()));
+        return;
+    };
+    let mut records = Vec::new();
+    flatten_automation_state_json(&value, session_id, 0, &mut records);
+    entries.extend(
+        records
+            .into_iter()
+            .map(|(record_session, payload)| (kind, record_session, payload)),
+    );
+}
+
+fn flatten_automation_state_json(
+    value: &serde_json::Value,
+    inherited_session: &str,
+    depth: usize,
+    records: &mut Vec<(String, String)>,
+) {
+    if depth > MAX_AUTOMATION_STATE_JSON_DEPTH {
+        return;
+    }
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                flatten_automation_state_json(item, inherited_session, depth + 1, records);
+            }
+        }
+        serde_json::Value::Object(object) => {
+            let session_id = ["session_id", "sessionId", "session", "parent_session_id"]
+                .iter()
+                .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|session| !session.is_empty())
+                .unwrap_or(inherited_session);
+            for key in [
+                "records",
+                "items",
+                "goals",
+                "loops",
+                "heartbeats",
+                "reminders",
+                "jobs",
+                "tasks",
+            ] {
+                if let Some(nested) = object.get(key)
+                    && (nested.is_array() || nested.is_object())
+                {
+                    flatten_automation_state_json(nested, session_id, depth + 1, records);
+                    return;
+                }
+            }
+            if automation_state_record_like(object) {
+                if let Ok(payload) = serde_json::to_string(value) {
+                    records.push((session_id.to_owned(), payload));
+                }
+                return;
+            }
+            for nested in object.values() {
+                if nested.is_array() || nested.is_object() {
+                    flatten_automation_state_json(nested, session_id, depth + 1, records);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn automation_state_record_like(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    const RECORD_FIELDS: [&str; 15] = [
+        "goal",
+        "prompt",
+        "message",
+        "text",
+        "task",
+        "schedule",
+        "status",
+        "enabled",
+        "interval",
+        "next_run",
+        "next_run_at",
+        "remind_at",
+        "expression",
+        "name",
+        "id",
+    ];
+    RECORD_FIELDS
+        .iter()
+        .any(|field| object.contains_key(*field))
+}
+
+fn collect_embedded_automation_entries(
+    messages: &[Message],
+    excluded_families: &HashSet<AutomationCarryKind>,
+) -> Vec<AutomationCarryEntry> {
+    let mut entries = Vec::new();
+    for message in messages {
+        if !matches!(message.role, Role::System | Role::User) {
+            continue;
+        }
+        let mut rest = message.content.as_str();
+        while let Some(open) = rest.find("<automation_carry>") {
+            let after_open = &rest[open + "<automation_carry>".len()..];
+            let Some(close) = after_open.find("</automation_carry>") else {
+                break;
+            };
+            parse_embedded_automation_block(&after_open[..close], excluded_families, &mut entries);
+            rest = &after_open[close + "</automation_carry>".len()..];
+        }
+    }
+    entries
+}
+
+fn parse_embedded_automation_block(
+    body: &str,
+    excluded_families: &HashSet<AutomationCarryKind>,
+    entries: &mut Vec<AutomationCarryEntry>,
+) {
+    let mut current: Option<AutomationCarryEntry> = None;
+    for line in body.lines() {
+        if let Some((kind, session_id)) = parse_embedded_automation_header(line) {
+            push_embedded_automation_entry(&mut current, excluded_families, entries);
+            current = Some((kind, session_id, String::new()));
+        } else if line.trim_start().starts_with("# ") {
+            push_embedded_automation_entry(&mut current, excluded_families, entries);
+        } else if let Some((_, _, payload)) = current.as_mut() {
+            if !payload.is_empty() {
+                payload.push('\n');
+            }
+            payload.push_str(line);
+        }
+    }
+    push_embedded_automation_entry(&mut current, excluded_families, entries);
+}
+
+fn parse_embedded_automation_header(line: &str) -> Option<(AutomationCarryKind, String)> {
+    for (prefix, kind) in [
+        ("goal: ", AutomationCarryKind::Goal),
+        ("loop: ", AutomationCarryKind::Loop),
+        ("heartbeat: ", AutomationCarryKind::Heartbeat),
+        ("reminder: ", AutomationCarryKind::Reminder),
+    ] {
+        if let Some(session_id) = line.strip_prefix(prefix) {
+            return Some((kind, session_id.trim().to_owned()));
+        }
+    }
+    None
+}
+
+fn push_embedded_automation_entry(
+    current: &mut Option<AutomationCarryEntry>,
+    excluded_families: &HashSet<AutomationCarryKind>,
+    entries: &mut Vec<AutomationCarryEntry>,
+) {
+    let Some((kind, session_id, payload)) = current.take() else {
+        return;
+    };
+    if !excluded_families.contains(&kind) && !payload.trim().is_empty() {
+        entries.push((kind, session_id, payload.trim().to_owned()));
+    }
 }
 
 fn validate_tool_call_count(count: usize) -> HermesResult<()> {
@@ -10006,6 +10297,93 @@ mod tests {
                 .to_string()
                 .contains("session transcript changed during compaction")
         );
+    }
+
+    #[tokio::test]
+    async fn compact_session_preserves_profile_automation_state_and_embedded_fallback() {
+        let mut config = HermesConfig::default();
+        config.compression.enabled = false;
+        config.compression.keep_recent_turns = 1;
+        let (agent, directory) = agent_with_tools(config, ToolRegistry::new(), Vec::new());
+        let session = agent.new_session("automation carry", "cli").unwrap();
+        let automation = directory.path().join("home/automation");
+        std::fs::create_dir_all(&automation).unwrap();
+        let goals = automation.join("goals.json");
+        std::fs::write(
+            &goals,
+            serde_json::json!({
+                "records": [
+                    {
+                        "session_id": session.id.as_str(),
+                        "goal": "retain the active deployment goal",
+                        "status": "active"
+                    },
+                    {
+                        "session_id": session.id.as_str(),
+                        "goal": "discard the cleared goal",
+                        "status": "cleared"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for index in 0..4 {
+            agent
+                .store
+                .append_message(
+                    &session.id,
+                    &Message::assistant(format!("older response {index}"), None, Vec::new()),
+                )
+                .unwrap();
+            agent
+                .store
+                .append_message(&session.id, &Message::user(format!("request {index}")))
+                .unwrap();
+        }
+
+        let first = agent
+            .compact_session(&session.id, watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(first.compressed);
+        let first_text = first
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(first_text.contains("retain the active deployment goal"));
+        assert!(first_text.contains(&format!("goal: {}", session.id.as_str())));
+        assert!(!first_text.contains("discard the cleared goal"));
+
+        std::fs::remove_file(&goals).unwrap();
+        for index in 4..7 {
+            agent
+                .store
+                .append_message(
+                    &session.id,
+                    &Message::assistant(format!("later response {index}"), None, Vec::new()),
+                )
+                .unwrap();
+            agent
+                .store
+                .append_message(&session.id, &Message::user(format!("follow-up {index}")))
+                .unwrap();
+        }
+        let second = agent
+            .compact_session(&session.id, watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(second.compressed);
+        let second_text = second
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(second_text.contains("retain the active deployment goal"));
+        assert_eq!(second_text.matches("<automation_carry>").count(), 1);
     }
 
     struct TaggedStubTool {

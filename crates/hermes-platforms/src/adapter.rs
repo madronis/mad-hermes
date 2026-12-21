@@ -58,6 +58,68 @@ pub struct OutboundMessage {
     pub media: Vec<String>,
 }
 
+/// Validated outbound message plus the number of omitted media markers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundMessageExtraction {
+    /// Message containing only accepted attachments.
+    pub message: OutboundMessage,
+    /// Malformed, policy-blocked, non-UTF-8, or over-cap media markers.
+    pub dropped_media_count: usize,
+}
+
+/// Extract reply media without losing track of refused or over-cap markers.
+#[must_use]
+pub fn extract_reply_media_with_dropped_count(
+    platform: impl Into<String>,
+    channel_id: impl Into<String>,
+    text: &str,
+    policy: &OutboundSafetyPolicy,
+    home: Option<&Path>,
+) -> OutboundMessageExtraction {
+    let (cleaned, markers, mut dropped_media_count) =
+        crate::delivery::extract_media_markers_with_dropped_count(text);
+    let mut media = Vec::new();
+    let mut seen_local_paths = BTreeSet::new();
+    for candidate in markers {
+        if is_blocked_media_marker(&candidate, home) {
+            dropped_media_count = dropped_media_count.saturating_add(1);
+            continue;
+        }
+        if is_http_media_target(&candidate) {
+            if media.len() >= crate::delivery::MAX_MEDIA_ATTACHMENTS {
+                dropped_media_count = dropped_media_count.saturating_add(1);
+            } else {
+                media.push(candidate);
+            }
+            continue;
+        }
+        let expanded = expand_home_relative_media_path(&candidate, home);
+        let canonical_path = expanded.and_then(|path| policy.check_outbound_upload(&path).ok());
+        let canonical_str = canonical_path.and_then(|path| path.to_str().map(str::to_owned));
+        let Some(canonical_str) = canonical_str else {
+            dropped_media_count = dropped_media_count.saturating_add(1);
+            continue;
+        };
+        if !seen_local_paths.insert(canonical_str.clone()) {
+            continue;
+        }
+        if media.len() >= crate::delivery::MAX_MEDIA_ATTACHMENTS {
+            dropped_media_count = dropped_media_count.saturating_add(1);
+        } else {
+            media.push(canonical_str);
+        }
+    }
+    OutboundMessageExtraction {
+        message: OutboundMessage {
+            platform: platform.into(),
+            channel_id: channel_id.into(),
+            text: cleaned,
+            media,
+        },
+        dropped_media_count,
+    }
+}
+
 impl OutboundMessage {
     /// Construct an outbound message.
     pub fn new(
@@ -83,39 +145,7 @@ impl OutboundMessage {
         policy: &OutboundSafetyPolicy,
         home: Option<&Path>,
     ) -> Self {
-        let (cleaned, markers) = crate::delivery::extract_media_markers(text);
-        let mut media = Vec::new();
-        let mut seen_local_paths = BTreeSet::new();
-        for candidate in markers
-            .into_iter()
-            .filter(|marker| !is_blocked_media_marker(marker, home))
-        {
-            if media.len() >= crate::delivery::MAX_MEDIA_ATTACHMENTS {
-                break;
-            }
-            if is_http_media_target(&candidate) {
-                media.push(candidate);
-                continue;
-            }
-            let Some(expanded) = expand_home_relative_media_path(&candidate, home) else {
-                continue;
-            };
-            let Ok(canonical_path) = policy.check_outbound_upload(&expanded) else {
-                continue;
-            };
-            let Some(canonical_str) = canonical_path.to_str() else {
-                continue;
-            };
-            if seen_local_paths.insert(canonical_str.to_owned()) {
-                media.push(canonical_str.to_owned());
-            }
-        }
-        Self {
-            platform: platform.into(),
-            channel_id: channel_id.into(),
-            text: cleaned,
-            media,
-        }
+        extract_reply_media_with_dropped_count(platform, channel_id, text, policy, home).message
     }
 }
 

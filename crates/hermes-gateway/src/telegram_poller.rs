@@ -5,6 +5,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+#[cfg(test)]
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -16,6 +18,9 @@ use hermes_agent::AIAgent;
 use hermes_core::{
     AgentEvent, ApprovalAudience, ApprovalChoice, HermesError, HermesResult, SessionId,
 };
+use hermes_cron::delivery::{
+    DeliveryAttachmentOutcome, DeliveryOutcome, DeliveryQueue, DeliveryStatusSummary,
+};
 use hermes_security::{PairingGate, PathPolicy, Redactor};
 use hermes_storage::{SessionOrigin, StateStore};
 use tokio::sync::{
@@ -24,10 +29,10 @@ use tokio::sync::{
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::adapters::{
-    InlineKeyboardButton, InlineKeyboardMarkup, MAX_SANITIZED_ERROR_BYTES, OutboundMessage,
-    TELEGRAM_PLATFORM, TelegramAdapter, TelegramCallbackQuery, TelegramDraftStreamer,
-    TelegramIncomingMessage, TelegramUpdate, chunk_markdown_message, extract_safe_media_markers,
-    is_http_media_target, sanitize_error_text,
+    InlineKeyboardButton, InlineKeyboardMarkup, MAX_SANITIZED_ERROR_BYTES, TELEGRAM_PLATFORM,
+    TelegramAdapter, TelegramCallbackQuery, TelegramDraftStreamer, TelegramIncomingMessage,
+    TelegramUpdate, chunk_markdown_message, extract_safe_media_markers, is_http_media_target,
+    sanitize_error_text,
 };
 use crate::guard::{SessionTurnCoordinator, parse_approval_callback_data};
 use crate::media_upload::{OutboundMediaGuard, PreparedOutboundUpload};
@@ -1427,6 +1432,8 @@ struct PreparedTelegramReply {
     text: String,
     /// Verified local attachments ready for multipart upload.
     uploads: Vec<PreparedOutboundUpload>,
+    /// Local attachments already refused or omitted before network sends.
+    incomplete_attachments: usize,
 }
 
 /// Long-polling Telegram worker for one bot token.
@@ -1450,6 +1457,8 @@ pub struct TelegramPoller {
     media_permits: Arc<Semaphore>,
     config: TelegramPollerConfig,
     health: Arc<TelegramPollerHealth>,
+    delivery_queue: Option<Arc<DeliveryQueue>>,
+    delivery_status: Mutex<DeliveryStatusSummary>,
 }
 
 /// Clears a session's pinned approval audience when the inbound message ends.
@@ -1522,7 +1531,63 @@ impl TelegramPoller {
             media_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA_PREPARATIONS)),
             config,
             health: Arc::new(TelegramPollerHealth::default()),
+            delivery_queue: None,
+            delivery_status: Mutex::new(DeliveryStatusSummary::default()),
         }
+    }
+
+    /// Record direct reply outcomes in a durable queue shared with cron delivery.
+    #[must_use]
+    pub fn with_delivery_queue(mut self, queue: Arc<DeliveryQueue>) -> Self {
+        self.delivery_queue = Some(queue);
+        self
+    }
+
+    /// Read direct-reply counters, including their durable state when configured.
+    pub fn delivery_status(&self) -> HermesResult<DeliveryStatusSummary> {
+        if let Some(queue) = self.delivery_queue.as_ref() {
+            return queue.status();
+        }
+        self.delivery_status
+            .lock()
+            .map(|status| status.clone())
+            .map_err(|_| HermesError::Storage("Telegram delivery status is poisoned".to_owned()))
+    }
+
+    /// Record one accepted direct-reply outcome for observation and recovery.
+    pub fn record_delivery_outcome(&self, outcome: &DeliveryOutcome) -> HermesResult<()> {
+        if let Some(queue) = self.delivery_queue.as_ref() {
+            return queue.record_direct_outcome(outcome);
+        }
+        let mut status = self
+            .delivery_status
+            .lock()
+            .map_err(|_| HermesError::Storage("Telegram delivery status is poisoned".to_owned()))?;
+        match outcome {
+            DeliveryOutcome::Delivered
+            | DeliveryOutcome::DeliveredIncomplete {
+                incomplete_attachments: 0,
+                ..
+            } => status.delivered = status.delivered.saturating_add(1),
+            DeliveryOutcome::DeliveredIncomplete {
+                incomplete_attachments: _,
+                warning,
+            } => {
+                status.delivered_incomplete = status.delivered_incomplete.saturating_add(1);
+                let secrets = self
+                    .config
+                    .outbound_media
+                    .as_deref()
+                    .map(super::media_upload::OutboundMediaGuard::secrets);
+                status.last_warning = Some(Redactor::redact_text(warning, secrets));
+            }
+            DeliveryOutcome::RetryableError(_) | DeliveryOutcome::PermanentError(_) => {
+                return Err(HermesError::Validation(
+                    "Telegram direct delivery requires an accepted outcome".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Share a [`TurnControls`] registry with another gateway surface.
@@ -3643,31 +3708,40 @@ impl TelegramPoller {
 
     /// Extract markers and verify every local attachment before any upload.
     ///
-    /// `MEDIA:` markers are stripped, each surviving local marker is verified on
-    /// the blocking pool before any network send, and each remote URL is
-    /// appended to the cleaned reply text.
+    /// Refused and over-limit local attachments remain accounted for, rather
+    /// than disappearing from the reply's eventual delivery outcome.
     async fn prepare_final_reply(&self, chat_id: &str, text: &str) -> PreparedTelegramReply {
         let guard = self.config.outbound_media.as_deref();
-        let (mut reply, media) = match guard {
+        let (mut reply, media, mut incomplete_attachments) = match guard {
             Some(guard) => {
-                let message = OutboundMessage::from_reply_text_safe(
+                let extracted = hermes_platforms::adapter::extract_reply_media_with_dropped_count(
                     TELEGRAM_PLATFORM,
                     chat_id,
                     text,
                     guard.policy(),
                     None,
                 );
-                (message.text, message.media)
+                (
+                    extracted.message.text,
+                    extracted.message.media,
+                    extracted.dropped_media_count,
+                )
             }
-            None => (extract_safe_media_markers(text, None).0, Vec::new()),
+            None => (extract_safe_media_markers(text, None).0, Vec::new(), 0),
         };
         let Some(guard) = guard else {
             return PreparedTelegramReply {
                 text: reply,
                 uploads: Vec::new(),
+                incomplete_attachments,
             };
         };
 
+        let local_count = media
+            .iter()
+            .filter(|target| !is_http_media_target(target))
+            .count();
+        let mut attempted_local = 0_usize;
         let mut remote = Vec::new();
         let mut uploads = Vec::new();
         for target in media.iter().take(MAX_REPLY_MEDIA_ATTACHMENTS) {
@@ -3675,6 +3749,7 @@ impl TelegramPoller {
                 remote.push(target.to_owned());
                 continue;
             }
+            attempted_local = attempted_local.saturating_add(1);
             match guard
                 .prepare_upload_async(
                     PathBuf::from(target.as_str()),
@@ -3683,12 +3758,17 @@ impl TelegramPoller {
                 .await
             {
                 Ok(upload) => uploads.push(upload),
-                Err(error) => tracing::warn!(
-                    error = %format_safe_log_error(&error),
-                    "Telegram reply attachment refused"
-                ),
+                Err(error) => {
+                    incomplete_attachments = incomplete_attachments.saturating_add(1);
+                    tracing::warn!(
+                        error = %format_safe_log_error(&error),
+                        "Telegram reply attachment refused"
+                    );
+                }
             }
         }
+        incomplete_attachments =
+            incomplete_attachments.saturating_add(local_count.saturating_sub(attempted_local));
         if !remote.is_empty() {
             if !reply.trim().is_empty() {
                 reply.push('\n');
@@ -3698,27 +3778,85 @@ impl TelegramPoller {
         PreparedTelegramReply {
             text: reply,
             uploads,
+            incomplete_attachments,
         }
     }
 
-    /// Deliver already-verified attachments without holding a blocking permit.
+    /// Deliver verified attachments and report every preparation or send loss.
     async fn deliver_prepared_attachments(
         &self,
         chat_id: &str,
         uploads: &[PreparedOutboundUpload],
         message_thread_id: Option<i64>,
-    ) {
+        mut incomplete_attachments: usize,
+    ) -> (DeliveryOutcome, usize) {
+        let mut sent_attachments = 0_usize;
         for upload in uploads {
-            if let Err(error) = self
+            match self
                 .adapter
                 .send_verified_upload(chat_id, upload, None, message_thread_id)
                 .await
             {
-                tracing::warn!(
-                    error = %format_safe_log_error(&error),
-                    "Telegram reply attachment upload failed"
-                );
+                Ok(()) => {
+                    sent_attachments = sent_attachments.saturating_add(1);
+                }
+                Err(error) => {
+                    incomplete_attachments = incomplete_attachments.saturating_add(1);
+                    tracing::warn!(
+                        error = %format_safe_log_error(&error),
+                        "Telegram reply attachment upload failed"
+                    );
+                }
             }
+        }
+        let secret_scope = self
+            .config
+            .outbound_media
+            .as_deref()
+            .map(super::media_upload::OutboundMediaGuard::secrets);
+        let outcome = DeliveryAttachmentOutcome::incomplete(
+            incomplete_attachments,
+            format!("{incomplete_attachments} Telegram attachment(s) could not be sent"),
+            secret_scope,
+        )
+        .into_delivery_outcome();
+        (outcome, sent_attachments)
+    }
+
+    fn delivery_outcome_after_text_failure(
+        &self,
+        outcome: &DeliveryOutcome,
+        error: &HermesError,
+    ) -> DeliveryOutcome {
+        tracing::warn!(
+            error = %format_safe_log_error(error),
+            "Telegram final text failed after partial attachment delivery"
+        );
+        let incomplete_attachments = outcome.incomplete_attachments().saturating_add(1);
+        let secret_scope = self
+            .config
+            .outbound_media
+            .as_deref()
+            .map(super::media_upload::OutboundMediaGuard::secrets);
+        DeliveryAttachmentOutcome::incomplete(
+            incomplete_attachments,
+            "Telegram final text could not be sent after at least one attachment was delivered",
+            secret_scope,
+        )
+        .into_delivery_outcome()
+    }
+
+    fn report_delivery_outcome(outcome: &DeliveryOutcome) {
+        if let DeliveryOutcome::DeliveredIncomplete {
+            incomplete_attachments,
+            warning,
+        } = outcome
+        {
+            tracing::warn!(
+                incomplete_attachments,
+                warning = %warning,
+                "Telegram reply delivered incompletely"
+            );
         }
     }
 
@@ -3728,25 +3866,48 @@ impl TelegramPoller {
         chat_id: &str,
         prepared: PreparedTelegramReply,
         message_thread_id: Option<i64>,
-    ) -> HermesResult<()> {
-        self.deliver_prepared_attachments(chat_id, &prepared.uploads, message_thread_id)
+    ) -> HermesResult<DeliveryOutcome> {
+        let PreparedTelegramReply {
+            text,
+            uploads,
+            incomplete_attachments,
+        } = prepared;
+        let (outcome, sent_attachments) = self
+            .deliver_prepared_attachments(
+                chat_id,
+                &uploads,
+                message_thread_id,
+                incomplete_attachments,
+            )
             .await;
-        let reply = prepared.text;
-        if reply.trim().is_empty() {
-            return Ok(());
+        if text.trim().is_empty() {
+            return Ok(outcome);
         }
-        if !self.config.rich_html {
-            return self
-                .adapter
-                .send_chunked_in_thread(chat_id, &reply, message_thread_id)
-                .await;
-        }
-        for chunk in chunk_markdown_message(&reply, TELEGRAM_RICH_CHUNK_CHARS) {
+        let text_result = if self.config.rich_html {
+            let mut result = Ok(());
+            for chunk in chunk_markdown_message(&text, TELEGRAM_RICH_CHUNK_CHARS) {
+                if let Err(error) = self
+                    .adapter
+                    .send_rich_message(chat_id, &chunk, message_thread_id, None)
+                    .await
+                {
+                    result = Err(error);
+                    break;
+                }
+            }
+            result
+        } else {
             self.adapter
-                .send_rich_message(chat_id, &chunk, message_thread_id, None)
-                .await?;
+                .send_chunked_in_thread(chat_id, &text, message_thread_id)
+                .await
+        };
+        match text_result {
+            Ok(()) => Ok(outcome),
+            Err(error) if sent_attachments > 0 => {
+                Ok(self.delivery_outcome_after_text_failure(&outcome, &error))
+            }
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
     async fn run_agent_turn(
@@ -3833,7 +3994,7 @@ impl TelegramPoller {
         match result {
             Ok(output) => {
                 let prepared = self.prepare_final_reply(chat_id, &output.content).await;
-                if let Some(mut streamer) = finished_draft {
+                let delivery = if let Some(mut streamer) = finished_draft {
                     let marker_only = prepared.text.trim().is_empty()
                         && (output.content.contains("MEDIA:") || !prepared.uploads.is_empty());
                     let final_text = if marker_only {
@@ -3842,17 +4003,34 @@ impl TelegramPoller {
                         prepared.text.clone()
                     };
                     let text_result = streamer.finish(&self.adapter, &final_text, None).await;
-                    self.deliver_prepared_attachments(
-                        chat_id,
-                        &prepared.uploads,
-                        message_thread_id,
-                    )
-                    .await;
-                    text_result
+                    let (outcome, sent_attachments) = self
+                        .deliver_prepared_attachments(
+                            chat_id,
+                            &prepared.uploads,
+                            message_thread_id,
+                            prepared.incomplete_attachments,
+                        )
+                        .await;
+                    match text_result {
+                        Ok(()) => Ok(outcome),
+                        Err(error) if sent_attachments > 0 => {
+                            Ok(self.delivery_outcome_after_text_failure(&outcome, &error))
+                        }
+                        Err(error) => Err(error),
+                    }
                 } else {
                     self.deliver_prepared_reply(chat_id, prepared, message_thread_id)
                         .await
-                }
+                };
+                delivery.map(|outcome| {
+                    Self::report_delivery_outcome(&outcome);
+                    if let Err(error) = self.record_delivery_outcome(&outcome) {
+                        tracing::warn!(
+                            error = %format_safe_log_error(&error),
+                            "Telegram delivery outcome could not be recorded"
+                        );
+                    }
+                })
             }
             Err(HermesError::Cancelled(_)) => {
                 // `/stop` or another cancelling control owns the user-visible
@@ -9474,6 +9652,104 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn final_text_failure_after_attachment_returns_and_records_incomplete() {
+        let mut fixture = Fixture::new("42", "").await;
+        Arc::get_mut(&mut fixture.poller).unwrap().config.rich_html = false;
+        let media = tempdir().unwrap();
+        let photo = media.path().join("photo.png");
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(b"synthetic final text failure image");
+        std::fs::write(&photo, png).unwrap();
+        let guard = Arc::new(OutboundMediaGuard::new(
+            hermes_security::OutboundSafetyPolicy::new(
+                [media.path().to_path_buf()],
+                [media.path().join(".hermes")],
+            ),
+            Arc::new(hermes_core::SecretScope::in_memory()),
+            None,
+        ));
+        fixture.install_outbound_guard(guard);
+        let prepared = fixture
+            .poller
+            .prepare_final_reply(
+                "42",
+                &format!("final reply text\nMEDIA:{}", photo.display()),
+            )
+            .await;
+        assert_eq!(prepared.uploads.len(), 1);
+        fixture.api.send_message_failures.store(1, Ordering::SeqCst);
+
+        let outcome = fixture
+            .poller
+            .deliver_prepared_reply("42", prepared, None)
+            .await
+            .unwrap();
+        match &outcome {
+            DeliveryOutcome::DeliveredIncomplete {
+                incomplete_attachments,
+                warning,
+            } => {
+                assert!(*incomplete_attachments >= 1);
+                assert!(warning.contains("final text"), "{warning}");
+            }
+            other => panic!("expected incomplete delivery, got {other:?}"),
+        }
+        fixture.poller.record_delivery_outcome(&outcome).unwrap();
+        assert_eq!(
+            fixture
+                .poller
+                .delivery_status()
+                .unwrap()
+                .delivered_incomplete,
+            1
+        );
+        let calls = fixture.api.calls.lock().unwrap();
+        let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
+        assert!(methods.contains(&"sendPhoto"), "{methods:?}");
+        assert!(methods.contains(&"sendMessage"), "{methods:?}");
+    }
+
+    #[tokio::test]
+    async fn over_cap_local_reply_media_reports_delivered_incomplete() {
+        let mut fixture = Fixture::new("42", "").await;
+        Arc::get_mut(&mut fixture.poller).unwrap().config.rich_html = false;
+        let media = tempdir().unwrap();
+        let mut reply = "attachment summary".to_owned();
+        for index in 0..17 {
+            let photo = media.path().join(format!("photo-{index}.png"));
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            png.extend_from_slice(b"synthetic over-cap image");
+            std::fs::write(&photo, png).unwrap();
+            let _ = write!(reply, "\nMEDIA:{}", photo.display());
+        }
+        let guard = Arc::new(OutboundMediaGuard::new(
+            hermes_security::OutboundSafetyPolicy::new(
+                [media.path().to_path_buf()],
+                [media.path().join(".hermes")],
+            ),
+            Arc::new(hermes_core::SecretScope::in_memory()),
+            None,
+        ));
+        fixture.install_outbound_guard(guard);
+        let prepared = fixture.poller.prepare_final_reply("42", &reply).await;
+        assert_eq!(prepared.uploads.len(), 16);
+        assert_eq!(prepared.incomplete_attachments, 1);
+
+        let outcome = fixture
+            .poller
+            .deliver_prepared_reply("42", prepared, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            DeliveryOutcome::DeliveredIncomplete {
+                incomplete_attachments: 1,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

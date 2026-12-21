@@ -18,7 +18,9 @@ use hermes_core::{
     HermesResult, McpServerConfig, Message, Role, SecretScope, SessionId, SessionMetadata,
     ThemeName, validate_profile_name,
 };
-use hermes_cron::{CronExpr, CronScheduler, JobExecutor, MissedRunPolicy, parse_schedule_input};
+use hermes_cron::{
+    CronExpr, CronScheduler, DeliveryQueue, JobExecutor, MissedRunPolicy, parse_schedule_input,
+};
 use hermes_gateway::telegram_media::DEFAULT_TELEGRAM_MEDIA_CACHE_BYTES;
 use hermes_gateway::{
     A2ARuntimeConfig, DEFAULT_MAX_SLACK_SEEN_ENVELOPES, GatewayApprovalBroker, GatewayState,
@@ -1503,6 +1505,10 @@ async fn run_cron_loaded(
             let run_scheduler =
                 CronScheduler::new(Arc::clone(&runtime.store), 4, MissedRunPolicy::RunOnce)?
                     .with_secret_scope((*environment.secrets).clone())
+                    .with_delivery_queue(Arc::new(
+                        DeliveryQueue::open(&environment.home.root().join("delivery-queue"))?
+                            .with_secret_scope((*environment.secrets).clone()),
+                    ))
                     .with_executor(executor);
             run_cron_job_now(&run_scheduler, trimmed_id, &environment.secrets, printer).await
         }
@@ -3367,6 +3373,7 @@ async fn build_gateway_telegram_poller(
     approval_broker: &Arc<GatewayApprovalBroker>,
     coordinator: &Arc<SessionTurnCoordinator>,
     controls: &Arc<TurnControls>,
+    delivery_queue: Arc<DeliveryQueue>,
 ) -> HermesResult<Option<Arc<TelegramPoller>>> {
     let Some(token) = environment.secrets.get("TELEGRAM_BOT_TOKEN") else {
         return Ok(None);
@@ -3419,6 +3426,7 @@ async fn build_gateway_telegram_poller(
             Arc::clone(approval_broker),
             poller_config,
         )
+        .with_delivery_queue(delivery_queue)
         .with_turn_controls(Arc::clone(controls))
         .with_coordinator(Arc::clone(coordinator)),
     );
@@ -3614,9 +3622,14 @@ async fn serve_gateway_loaded(
         .build_agent_with_cron(cli, approval_handler)
         .await?;
     let a2a = resolve_gateway_a2a(&config, environment.secrets.as_ref())?;
+    let delivery_queue = Arc::new(
+        DeliveryQueue::open(&environment.home.root().join("delivery-queue"))?
+            .with_secret_scope((*environment.secrets).clone()),
+    );
     let cron = Arc::new(
         CronScheduler::new(Arc::clone(&runtime.store), 4, MissedRunPolicy::RunOnce)?
-            .with_secret_scope((*environment.secrets).clone()),
+            .with_secret_scope((*environment.secrets).clone())
+            .with_delivery_queue(Arc::clone(&delivery_queue)),
     );
     let (pairing_secret, pairing) = resolve_gateway_pairing(environment)?;
     let coordinator = Arc::new(SessionTurnCoordinator::new());
@@ -3630,6 +3643,7 @@ async fn serve_gateway_loaded(
         &approval_broker,
         &coordinator,
         &controls,
+        delivery_queue,
     )
     .await?;
     let slack_socket = build_gateway_slack_socket_with_native_turns(

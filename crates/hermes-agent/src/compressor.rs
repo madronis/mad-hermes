@@ -3,14 +3,16 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hermes_core::{
-    CompressionConfig, HermesError, HermesResult, Message, Role, ToolCall, truncate_head_tail,
+    CompressionConfig, HermesError, HermesResult, Message, Role, SecretScope, ToolCall,
+    truncate_head_tail,
 };
 use hermes_providers::types::{ChatRequest, LlmProvider};
 use hermes_security::Redactor;
@@ -77,6 +79,578 @@ pub const LARGE_INPUT_FRACTION: (u32, u32) = (1, 4);
 /// Longer values are rejected to stay inside the async timer's supported
 /// horizon; compression ceilings are expected to be minutes.
 pub const MAX_HARD_CEILING: Duration = Duration::from_hours(8760);
+
+/// Maximum number of active automation records carried across one manual compression.
+pub const MAX_AUTOMATION_CARRY_RECORDS: usize = 64;
+
+/// Maximum byte length of one redacted automation record payload.
+pub const MAX_AUTOMATION_CARRY_BYTES: usize = 4_096;
+
+/// Maximum raw payload bytes inspected before redaction and final truncation.
+pub const MAX_AUTOMATION_CARRY_REDACTION_BYTES: usize = 64 * 1_024;
+
+/// Maximum aggregate byte length of a rendered carry block, including delimiters.
+pub const MAX_AUTOMATION_CARRY_TOTAL_BYTES: usize = 16_384;
+
+/// Maximum byte length of a sanitized carried session identifier.
+const MAX_AUTOMATION_CARRY_SESSION_BYTES: usize = 256;
+
+/// Explicit diagnostic appended whenever carried text is clipped.
+const AUTOMATION_CARRY_TRUNCATED: &str = "... [truncated]";
+
+/// Opening delimiter wrapping the pinned automation carry block in a summary.
+const AUTOMATION_CARRY_OPEN: &str = "<automation_carry>";
+
+/// Closing delimiter wrapping the pinned automation carry block in a summary.
+const AUTOMATION_CARRY_CLOSE: &str = "</automation_carry>";
+
+/// Automation family whose active state survives a manual compression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AutomationCarryKind {
+    /// An active goal.
+    Goal,
+    /// An active loop.
+    Loop,
+    /// An active heartbeat.
+    Heartbeat,
+    /// An active reminder.
+    Reminder,
+}
+
+impl AutomationCarryKind {
+    /// Stable lowercase label used when rendering a carry block.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Goal => "goal",
+            Self::Loop => "loop",
+            Self::Heartbeat => "heartbeat",
+            Self::Reminder => "reminder",
+        }
+    }
+}
+
+/// One active goal, loop, heartbeat, or reminder retained across compression.
+///
+/// The source payload is bounded only by the larger pre-redaction scan limit.
+/// Scoped redaction and envelope neutralization run before the final per-record
+/// truncation, so a secret cannot escape by crossing the rendered byte limit.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AutomationCarryRecord {
+    /// An active goal record.
+    Goal {
+        /// Session that owned the goal when it was carried.
+        session_id: String,
+        /// Source goal payload retained for bounded redaction.
+        payload: String,
+    },
+    /// An active loop record.
+    Loop {
+        /// Session that owned the loop when it was carried.
+        session_id: String,
+        /// Source loop payload retained for bounded redaction.
+        payload: String,
+    },
+    /// An active heartbeat record.
+    Heartbeat {
+        /// Session that owned the heartbeat when it was carried.
+        session_id: String,
+        /// Source heartbeat payload retained for bounded redaction.
+        payload: String,
+    },
+    /// An active reminder record.
+    Reminder {
+        /// Session that owned the reminder when it was carried.
+        session_id: String,
+        /// Source reminder payload retained for bounded redaction.
+        payload: String,
+    },
+}
+
+impl fmt::Debug for AutomationCarryRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AutomationCarryRecord")
+            .field("kind", &self.kind())
+            .field("session_id", &self.session_id())
+            .field("payload", &"<redacted>")
+            .finish()
+    }
+}
+
+impl AutomationCarryRecord {
+    /// Build one active automation record from its source payload.
+    ///
+    /// Empty values and session identifiers containing controls or angle
+    /// brackets are refused. Raw payloads are bounded on a UTF-8 boundary at
+    /// [`MAX_AUTOMATION_CARRY_REDACTION_BYTES`], ahead of scoped redaction.
+    pub fn new(
+        kind: AutomationCarryKind,
+        session_id: impl Into<String>,
+        payload: impl Into<String>,
+    ) -> HermesResult<Self> {
+        let session_id = session_id.into();
+        if session_id.trim().is_empty() {
+            return Err(HermesError::Validation(
+                "automation carry session identifier must not be empty".to_owned(),
+            ));
+        }
+        if session_id
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '<' | '>'))
+        {
+            return Err(HermesError::Validation(
+                "automation carry session identifier contains forbidden characters".to_owned(),
+            ));
+        }
+        let session_id = truncate_with_marker(&session_id, MAX_AUTOMATION_CARRY_SESSION_BYTES);
+        let payload = payload.into();
+        let payload = utf8_prefix(&payload, MAX_AUTOMATION_CARRY_REDACTION_BYTES);
+        let payload = sanitize_automation_carry_text(payload);
+        if payload.trim().is_empty() {
+            return Err(HermesError::Validation(
+                "automation carry payload must not be empty".to_owned(),
+            ));
+        }
+        Ok(match kind {
+            AutomationCarryKind::Goal => Self::Goal {
+                session_id,
+                payload,
+            },
+            AutomationCarryKind::Loop => Self::Loop {
+                session_id,
+                payload,
+            },
+            AutomationCarryKind::Heartbeat => Self::Heartbeat {
+                session_id,
+                payload,
+            },
+            AutomationCarryKind::Reminder => Self::Reminder {
+                session_id,
+                payload,
+            },
+        })
+    }
+
+    /// Automation family this record belongs to.
+    #[must_use]
+    pub const fn kind(&self) -> AutomationCarryKind {
+        match self {
+            Self::Goal { .. } => AutomationCarryKind::Goal,
+            Self::Loop { .. } => AutomationCarryKind::Loop,
+            Self::Heartbeat { .. } => AutomationCarryKind::Heartbeat,
+            Self::Reminder { .. } => AutomationCarryKind::Reminder,
+        }
+    }
+
+    /// Sanitized session that owned the record when it was carried.
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::Goal { session_id, .. }
+            | Self::Loop { session_id, .. }
+            | Self::Heartbeat { session_id, .. }
+            | Self::Reminder { session_id, .. } => session_id,
+        }
+    }
+
+    /// Source payload retained for bounded redaction.
+    #[must_use]
+    pub fn payload(&self) -> &str {
+        match self {
+            Self::Goal { payload, .. }
+            | Self::Loop { payload, .. }
+            | Self::Heartbeat { payload, .. }
+            | Self::Reminder { payload, .. } => payload,
+        }
+    }
+}
+
+/// Active automation records collected for a manual compression summary.
+///
+/// Collection never aborts on one malformed record: valid records are kept and
+/// an unreadable one contributes a sanitized diagnostic note instead.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AutomationCarryBundle {
+    records: Vec<AutomationCarryRecord>,
+    diagnostics: Vec<String>,
+    omitted_records: usize,
+}
+
+impl fmt::Debug for AutomationCarryBundle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AutomationCarryBundle")
+            .field("records", &self.records)
+            .field("diagnostics", &self.diagnostics)
+            .field("omitted_records", &self.omitted_records)
+            .finish()
+    }
+}
+
+impl AutomationCarryBundle {
+    /// Build an empty bundle.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            records: Vec::new(),
+            diagnostics: Vec::new(),
+            omitted_records: 0,
+        }
+    }
+
+    /// Active records retained in collection order.
+    #[must_use]
+    pub fn records(&self) -> &[AutomationCarryRecord] {
+        &self.records
+    }
+
+    /// Sanitized notes describing records skipped as unreadable.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
+    }
+
+    /// Number of otherwise active records omitted beyond the record cap.
+    #[must_use]
+    pub const fn omitted_records(&self) -> usize {
+        self.omitted_records
+    }
+
+    /// Number of retained active records.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Whether no active records were retained.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
+/// Result of inspecting one raw automation payload.
+enum CarryPayload {
+    /// A live record with its bounded source payload.
+    Active(String),
+    /// An archived (`cleared`) record that must not be carried.
+    Archived,
+    /// A record that could not be parsed or was not a JSON object.
+    Unreadable,
+}
+
+/// Collect active automation records resiliently from `(kind, session, raw)`.
+///
+/// Each payload must be a JSON object. A record whose `status` is `cleared` is
+/// skipped as archived; malformed records produce fixed diagnostics. Identical
+/// records are deduplicated, and active records beyond
+/// [`MAX_AUTOMATION_CARRY_RECORDS`] are counted for an explicit omission note.
+#[must_use]
+pub fn collect_automation_carry_records<I, S, T>(entries: I) -> AutomationCarryBundle
+where
+    I: IntoIterator<Item = (AutomationCarryKind, S, T)>,
+    S: Into<String>,
+    T: Into<String>,
+{
+    let mut bundle = AutomationCarryBundle::new();
+    let mut seen = HashSet::new();
+    for (kind, session_id, raw) in entries {
+        let session_id = session_id.into();
+        match classify_carry_payload(&raw.into()) {
+            CarryPayload::Active(payload) => {
+                let Ok(record) = AutomationCarryRecord::new(kind, session_id, payload) else {
+                    push_carry_diagnostic(&mut bundle, kind);
+                    continue;
+                };
+                let key = (
+                    kind,
+                    record.session_id().to_owned(),
+                    record.payload().to_owned(),
+                );
+                if seen.contains(&key) {
+                    continue;
+                }
+                if bundle.records.len() >= MAX_AUTOMATION_CARRY_RECORDS {
+                    bundle.omitted_records = bundle.omitted_records.saturating_add(1);
+                    continue;
+                }
+                seen.insert(key);
+                bundle.records.push(record);
+            }
+            CarryPayload::Archived => {}
+            CarryPayload::Unreadable => push_carry_diagnostic(&mut bundle, kind),
+        }
+    }
+    bundle
+}
+
+/// Record one deduplicated, sanitized unreadable-record diagnostic.
+fn push_carry_diagnostic(bundle: &mut AutomationCarryBundle, kind: AutomationCarryKind) {
+    let label = kind.label();
+    let note = format!("{label} automation record was unreadable and was skipped");
+    if !bundle.diagnostics.contains(&note) {
+        bundle.diagnostics.push(note);
+    }
+}
+
+/// Classify one raw payload without aborting the surrounding collection.
+fn classify_carry_payload(raw: &str) -> CarryPayload {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_AUTOMATION_CARRY_REDACTION_BYTES {
+        return CarryPayload::Unreadable;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return CarryPayload::Unreadable;
+    };
+    let Some(object) = value.as_object() else {
+        return CarryPayload::Unreadable;
+    };
+    let status = object
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("active");
+    if status.eq_ignore_ascii_case("cleared") {
+        return CarryPayload::Archived;
+    }
+    CarryPayload::Active(utf8_prefix(trimmed, MAX_AUTOMATION_CARRY_REDACTION_BYTES).to_owned())
+}
+
+/// Return a prefix no longer than `max_bytes`, ending on a UTF-8 boundary.
+fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    text.get(..end).unwrap_or_default()
+}
+
+/// Bound rendered text and make every truncation explicit.
+fn truncate_with_marker(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let content_budget = max_bytes.saturating_sub(AUTOMATION_CARRY_TRUNCATED.len());
+    let mut bounded = utf8_prefix(text, content_budget).to_owned();
+    bounded.push_str(AUTOMATION_CARRY_TRUNCATED);
+    bounded
+}
+
+/// Strip controls from carried fields, retaining readable whitespace as spaces.
+fn sanitize_automation_carry_text(text: &str) -> String {
+    text.chars()
+        .filter_map(|character| match character {
+            '\r' | '\n' | '\t' => Some(' '),
+            other if other.is_control() => None,
+            other => Some(other),
+        })
+        .collect()
+}
+
+/// Prevent any ASCII-case variant of a carried delimiter escaping the envelope.
+fn neutralize_carry_markers(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut cursor = 0_usize;
+    while cursor < bytes.len() {
+        let rest = &bytes[cursor..];
+        if rest.len() >= AUTOMATION_CARRY_OPEN.len()
+            && rest[..AUTOMATION_CARRY_OPEN.len()]
+                .eq_ignore_ascii_case(AUTOMATION_CARRY_OPEN.as_bytes())
+        {
+            output.push_str("[automation_carry]");
+            cursor += AUTOMATION_CARRY_OPEN.len();
+        } else if rest.len() >= AUTOMATION_CARRY_CLOSE.len()
+            && rest[..AUTOMATION_CARRY_CLOSE.len()]
+                .eq_ignore_ascii_case(AUTOMATION_CARRY_CLOSE.as_bytes())
+        {
+            output.push_str("[/automation_carry]");
+            cursor += AUTOMATION_CARRY_CLOSE.len();
+        } else {
+            let character_len = text[cursor..].chars().next().map_or(1, char::len_utf8);
+            output.push_str(&text[cursor..cursor + character_len]);
+            cursor += character_len;
+        }
+    }
+    output
+}
+
+/// Render one record only after redacting its full bounded source payload.
+fn render_automation_carry_record(
+    record: &AutomationCarryRecord,
+    secrets: Option<&SecretScope>,
+) -> String {
+    let kind = neutralize_carry_markers(record.kind().label());
+    let session = Redactor::redact_text(record.session_id(), secrets);
+    let session = sanitize_automation_carry_text(&session);
+    let session = neutralize_carry_markers(&session);
+    let redacted = Redactor::redact_text(record.payload(), secrets);
+    let sanitized = sanitize_automation_carry_text(&redacted);
+    let payload = truncate_with_marker(&sanitized, MAX_AUTOMATION_CARRY_BYTES);
+    let payload = neutralize_carry_markers(&payload);
+    format!("{kind}: {session}\n{payload}\n\n")
+}
+
+/// Fixed omission note included in the aggregate budget.
+fn automation_carry_omission_note(count: usize) -> String {
+    if count == 0 {
+        String::new()
+    } else {
+        format!("# {count} active automation record(s) omitted by carry record/byte budgets\n")
+    }
+}
+
+/// Render the pinned carry block, redacted against the supplied secret scope.
+///
+/// Every payload is redacted before its per-record cap. Records that do not
+/// fit the aggregate [`MAX_AUTOMATION_CARRY_TOTAL_BYTES`] budget are omitted in
+/// order and counted explicitly alongside records omitted at collection.
+#[must_use]
+pub fn render_automation_carry_section(
+    bundle: &AutomationCarryBundle,
+    secrets: Option<&SecretScope>,
+) -> String {
+    if bundle.records.is_empty() && bundle.diagnostics.is_empty() {
+        return String::new();
+    }
+    let records: Vec<String> = bundle
+        .records
+        .iter()
+        .map(|record| render_automation_carry_record(record, secrets))
+        .collect();
+    let envelope_bytes = AUTOMATION_CARRY_OPEN.len() + AUTOMATION_CARRY_CLOSE.len() + 2;
+    let mut body = String::new();
+    for diagnostic in &bundle.diagnostics {
+        body.push_str("# ");
+        body.push_str(&neutralize_carry_markers(&sanitize_automation_carry_text(
+            diagnostic,
+        )));
+        body.push('\n');
+    }
+    let mut selected = 0_usize;
+    for (index, record) in records.iter().enumerate() {
+        let remaining_after = records.len().saturating_sub(index.saturating_add(1));
+        let omitted_if_accepted = bundle.omitted_records.saturating_add(remaining_after);
+        let next = automation_carry_omission_note(omitted_if_accepted);
+        let required = envelope_bytes
+            .saturating_add(body.len())
+            .saturating_add(record.len())
+            .saturating_add(next.len());
+        if required > MAX_AUTOMATION_CARRY_TOTAL_BYTES {
+            break;
+        }
+        body.push_str(record);
+        selected = selected.saturating_add(1);
+    }
+    let omitted = bundle
+        .omitted_records
+        .saturating_add(records.len().saturating_sub(selected));
+    body.push_str(&automation_carry_omission_note(omitted));
+    let body = body.trim_end();
+    format!("{AUTOMATION_CARRY_OPEN}\n{body}\n{AUTOMATION_CARRY_CLOSE}")
+}
+
+/// Append the carry block to a manual compression summary idempotently.
+///
+/// Any previously rendered balanced carry block is removed first. Empty active
+/// state therefore clears stale carry data. An unmatched opening tag is only
+/// neutralized, never treated as permission to discard the remaining summary.
+#[must_use]
+pub fn append_automation_carry_to_summary(
+    summary: &str,
+    bundle: &AutomationCarryBundle,
+    secrets: Option<&SecretScope>,
+) -> String {
+    let cleaned = strip_automation_carry_blocks(summary);
+    let section = render_automation_carry_section(bundle, secrets);
+    if section.is_empty() {
+        return cleaned;
+    }
+    if cleaned.is_empty() {
+        return section;
+    }
+    format!("{cleaned}\n\n{section}")
+}
+
+/// Remove matched carry blocks and neutralize every unmatched delimiter.
+fn strip_automation_carry_blocks(text: &str) -> String {
+    let mut delimiters = Vec::<(usize, usize, bool, bool)>::new();
+    let mut matched_spans = Vec::<(usize, usize)>::new();
+    let mut opens = Vec::<usize>::new();
+    let bytes = text.as_bytes();
+    let mut cursor = 0_usize;
+    while cursor < bytes.len() {
+        let rest = &bytes[cursor..];
+        let (is_open, is_close, tag_len) = (
+            rest.len() >= AUTOMATION_CARRY_OPEN.len()
+                && rest[..AUTOMATION_CARRY_OPEN.len()]
+                    .eq_ignore_ascii_case(AUTOMATION_CARRY_OPEN.as_bytes()),
+            rest.len() >= AUTOMATION_CARRY_CLOSE.len()
+                && rest[..AUTOMATION_CARRY_CLOSE.len()]
+                    .eq_ignore_ascii_case(AUTOMATION_CARRY_CLOSE.as_bytes()),
+            AUTOMATION_CARRY_OPEN.len(),
+        );
+        if is_open || is_close {
+            let end = cursor.saturating_add(if is_close {
+                AUTOMATION_CARRY_CLOSE.len()
+            } else {
+                tag_len
+            });
+            if is_open {
+                opens.push(delimiters.len());
+                delimiters.push((cursor, end, true, false));
+            } else if let Some(open_index) = opens.pop() {
+                delimiters[open_index].3 = true;
+                matched_spans.push((delimiters[open_index].0, end));
+                delimiters.push((cursor, end, false, true));
+            } else {
+                delimiters.push((cursor, end, false, false));
+            }
+            cursor = end;
+        } else {
+            cursor = cursor.saturating_add(1);
+        }
+    }
+
+    let mut edits: Vec<(usize, usize, Option<&'static str>)> = matched_spans
+        .into_iter()
+        .map(|(start, end)| (start, end, None))
+        .collect();
+    edits.extend(
+        delimiters
+            .into_iter()
+            .filter(|(_, _, _, matched)| !matched)
+            .map(|(start, end, is_open, _)| {
+                (
+                    start,
+                    end,
+                    if is_open {
+                        Some("[automation_carry]")
+                    } else {
+                        Some("[/automation_carry]")
+                    },
+                )
+            }),
+    );
+    edits.sort_by_key(|(start, _, _)| *start);
+    let mut output = String::with_capacity(text.len());
+    let mut copied_through = 0_usize;
+    for (start, end, replacement) in edits {
+        if start < copied_through {
+            continue;
+        }
+        output.push_str(text.get(copied_through..start).unwrap_or_default());
+        if let Some(replacement) = replacement {
+            output.push_str(replacement);
+        }
+        copied_through = end;
+    }
+    output.push_str(text.get(copied_through..).unwrap_or_default());
+    output.trim().to_owned()
+}
 
 /// Validate an opt-in hard ceiling expressed in seconds.
 ///
@@ -452,12 +1026,31 @@ pub struct CompressionOutcome {
 }
 
 /// Deterministic transcript compactor driven by [`CompressionConfig`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ContextCompressor {
     /// Compression thresholds and recent-turn retention.
     config: CompressionConfig,
     /// Opt-in outer limit for provider-assisted compression, measured from request start.
     hard_ceiling: Option<Duration>,
+    /// Active automation state pinned into every generated summary.
+    automation_carry: AutomationCarryBundle,
+    /// Scoped secrets applied before carried records are truncated.
+    automation_carry_secrets: Option<std::sync::Arc<SecretScope>>,
+}
+
+impl fmt::Debug for ContextCompressor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContextCompressor")
+            .field("config", &self.config)
+            .field("hard_ceiling", &self.hard_ceiling)
+            .field("automation_carry", &self.automation_carry)
+            .field(
+                "automation_carry_secrets",
+                &self.automation_carry_secrets.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl ContextCompressor {
@@ -465,12 +1058,53 @@ impl ContextCompressor {
     ///
     /// No hard ceiling is configured; provider-assisted compression keeps its
     /// existing unbounded default. Use [`ContextCompressor::with_hard_ceiling`]
-    /// to opt in.
+    /// to opt in. Automation carry is empty until configured explicitly.
     pub fn new(config: CompressionConfig) -> Self {
         Self {
             config,
             hard_ceiling: None,
+            automation_carry: AutomationCarryBundle::new(),
+            automation_carry_secrets: None,
         }
+    }
+
+    /// Pin active automation state into deterministic and provider summaries.
+    ///
+    /// The scoped secret store is applied to every bounded source payload
+    /// before per-record truncation. Cloning the compressor preserves the
+    /// configured carry state for retries and deterministic fallback.
+    #[must_use]
+    pub fn with_automation_carry(
+        mut self,
+        carry: AutomationCarryBundle,
+        secrets: std::sync::Arc<SecretScope>,
+    ) -> Self {
+        self.automation_carry = carry;
+        self.automation_carry_secrets = Some(secrets);
+        self
+    }
+
+    /// Compress with explicit automation carry without changing existing callers.
+    #[must_use]
+    pub fn compress_with_carry(
+        &self,
+        messages: &[Message],
+        context_window: usize,
+        carry: AutomationCarryBundle,
+        secrets: std::sync::Arc<SecretScope>,
+    ) -> CompressionOutcome {
+        self.clone()
+            .with_automation_carry(carry, secrets)
+            .compress(messages, context_window)
+    }
+
+    /// Return the summary with stale carry replaced by the configured bundle.
+    fn apply_automation_carry(&self, summary: &str) -> String {
+        append_automation_carry_to_summary(
+            summary,
+            &self.automation_carry,
+            self.automation_carry_secrets.as_deref(),
+        )
     }
 
     /// Opt into a hard ceiling on provider-assisted compression.
@@ -558,6 +1192,7 @@ impl ContextCompressor {
             return Self::unchanged_static(messages, "no older turns available to compress");
         };
         let summary = Self::render_deterministic_summary(messages, start);
+        let summary = wrap_compressed_context(&self.apply_automation_carry(&summary));
         Self::build_outcome(
             messages,
             start,
@@ -661,7 +1296,8 @@ impl ContextCompressor {
                 if summary.is_empty() {
                     Ok(tag_compression_task_note(fallback))
                 } else {
-                    let wrapped = wrap_compressed_context(summary);
+                    let summary = self.apply_automation_carry(summary);
+                    let wrapped = wrap_compressed_context(&summary);
                     let outcome = Self::build_outcome(
                         messages,
                         start,
@@ -848,7 +1484,7 @@ impl ContextCompressor {
             tool_calls,
             excerpt.trim_end_matches('\n')
         );
-        wrap_compressed_context(&body)
+        body
     }
 
     /// Return a clone marked as unchanged without borrowing `self`.
@@ -3684,5 +4320,413 @@ mod tests {
             );
         }
         assert_eq!(extract_child_brief(&outcome.messages), None);
+    }
+
+    #[test]
+    fn automation_carry_preserves_all_families_and_is_idempotent() {
+        let entries = [
+            (AutomationCarryKind::Goal, "goal", "ship the notes"),
+            (AutomationCarryKind::Loop, "prompt", "check CI"),
+            (AutomationCarryKind::Heartbeat, "prompt", "still there?"),
+            (
+                AutomationCarryKind::Reminder,
+                "prompt",
+                "renew the certificate",
+            ),
+        ];
+        let bundle = collect_automation_carry_records(entries.map(|(kind, key, value)| {
+            (
+                kind,
+                "sess-parent".to_owned(),
+                serde_json::json!({key: value, "status": "paused", "future_field": 7}).to_string(),
+            )
+        }));
+
+        assert_eq!(bundle.len(), 4);
+        assert_eq!(bundle.diagnostics().len(), 0);
+        let summary = append_automation_carry_to_summary("Compacted conversation.", &bundle, None);
+        for label in ["goal", "loop", "heartbeat", "reminder"] {
+            assert!(
+                summary.contains(&format!("{label}: sess-parent")),
+                "{summary}"
+            );
+        }
+        assert!(summary.contains("renew the certificate"), "{summary}");
+        assert!(summary.contains("future_field"), "{summary}");
+        assert_eq!(summary.matches(AUTOMATION_CARRY_OPEN).count(), 1);
+        assert_eq!(summary.matches(AUTOMATION_CARRY_CLOSE).count(), 1);
+        assert_eq!(
+            append_automation_carry_to_summary(&summary, &bundle, None),
+            summary
+        );
+    }
+
+    #[test]
+    fn automation_carry_skips_unreadable_records_without_aborting() {
+        let loop_state = serde_json::json!({"prompt": "check CI", "status": "active"}).to_string();
+        let bundle = collect_automation_carry_records(vec![
+            (
+                AutomationCarryKind::Goal,
+                "sess-parent".to_owned(),
+                "{broken".to_owned(),
+            ),
+            (
+                AutomationCarryKind::Loop,
+                "sess-parent".to_owned(),
+                loop_state.clone(),
+            ),
+        ]);
+
+        assert_eq!(bundle.len(), 1);
+        assert_eq!(bundle.diagnostics().len(), 1);
+        let rendered = render_automation_carry_section(&bundle, None);
+        assert!(rendered.contains(&loop_state), "{rendered}");
+        assert!(
+            rendered.contains("goal automation record was unreadable"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("{broken"), "{rendered}");
+    }
+
+    #[test]
+    fn automation_carry_rejects_huge_raw_records_before_parsing() {
+        let raw = format!(
+            "{{\"goal\":\"{}\"}}",
+            "x".repeat(MAX_AUTOMATION_CARRY_REDACTION_BYTES + 1)
+        );
+        let bundle = collect_automation_carry_records(vec![(
+            AutomationCarryKind::Goal,
+            "session".to_owned(),
+            raw,
+        )]);
+        assert!(bundle.is_empty());
+        assert_eq!(bundle.diagnostics().len(), 1);
+        assert!(bundle.diagnostics()[0].contains("unreadable"));
+    }
+
+    #[test]
+    fn automation_carry_redacts_before_the_record_boundary() {
+        let sentinel = "carry-boundary-value-042";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("AUTOMATION_CARRY_SECRET", sentinel).unwrap();
+        let padding =
+            MAX_AUTOMATION_CARRY_BYTES - "{\"goal\":\"".len() - "... [truncated]".len() - 12;
+        let raw = format!(
+            "{{\"goal\":\"{}{sentinel}xxxxxxxxxxxxxxxx\"}}",
+            "x".repeat(padding)
+        );
+        assert!(raw.len() > MAX_AUTOMATION_CARRY_BYTES);
+        let bundle = collect_automation_carry_records(vec![(
+            AutomationCarryKind::Goal,
+            "sess-parent".to_owned(),
+            raw,
+        )]);
+
+        let rendered = render_automation_carry_section(&bundle, Some(&secrets));
+        assert!(!rendered.contains(sentinel), "{rendered}");
+        assert!(!rendered.contains("boundary-value"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    #[test]
+    fn automation_carry_neutralizes_every_field_and_marks_clipping() {
+        for bad_session in [
+            "bad\nsession",
+            "bad\u{1b}session",
+            "<automation_carry>",
+            "a>b",
+        ] {
+            assert!(
+                AutomationCarryRecord::new(
+                    AutomationCarryKind::Goal,
+                    bad_session,
+                    r#"{"goal":"valid"}"#,
+                )
+                .is_err(),
+                "accepted unsafe session {bad_session:?}"
+            );
+        }
+        let raw = format!(
+            "{{\"goal\":\"{AUTOMATION_CARRY_OPEN}spoof{AUTOMATION_CARRY_CLOSE}{}\"}}",
+            "é".repeat(MAX_AUTOMATION_CARRY_BYTES)
+        );
+        let bundle = collect_automation_carry_records(vec![(
+            AutomationCarryKind::Reminder,
+            "safe-session".to_owned(),
+            raw,
+        )]);
+        let rendered = render_automation_carry_section(&bundle, None);
+
+        assert_eq!(
+            rendered.matches(AUTOMATION_CARRY_OPEN).count(),
+            1,
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered.matches(AUTOMATION_CARRY_CLOSE).count(),
+            1,
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[automation_carry]spoof[/automation_carry]"),
+            "{rendered}"
+        );
+        assert!(rendered.contains(AUTOMATION_CARRY_TRUNCATED), "{rendered}");
+        assert!(rendered.is_char_boundary(rendered.len()), "{rendered}");
+    }
+
+    #[test]
+    fn automation_carry_counts_record_and_aggregate_omissions() {
+        let entries = (0..(MAX_AUTOMATION_CARRY_RECORDS + 10)).map(|index| {
+            (
+                AutomationCarryKind::Goal,
+                format!("sess-{index}"),
+                serde_json::json!({"goal": format!("record-{index}")}).to_string(),
+            )
+        });
+        let capped = collect_automation_carry_records(entries);
+        assert_eq!(capped.len(), MAX_AUTOMATION_CARRY_RECORDS);
+        assert_eq!(capped.omitted_records(), 10);
+        let rendered = render_automation_carry_section(&capped, None);
+        assert!(rendered.len() <= MAX_AUTOMATION_CARRY_TOTAL_BYTES);
+        assert!(
+            rendered.contains("active automation record(s) omitted"),
+            "{rendered}"
+        );
+
+        let bulky = collect_automation_carry_records((0..8).map(|index| {
+            (
+                AutomationCarryKind::Goal,
+                format!("bulk-{index}"),
+                serde_json::json!({"goal": format!("{index}:{}", "x".repeat(4_000))}).to_string(),
+            )
+        }));
+        let rendered = render_automation_carry_section(&bulky, None);
+        let included = (0..8)
+            .filter(|index| rendered.contains(&format!("bulk-{index}")))
+            .count();
+        assert!(included < 8, "aggregate budget did not omit a record");
+        assert!(rendered.len() <= MAX_AUTOMATION_CARRY_TOTAL_BYTES);
+        assert!(
+            rendered.contains(&format!(
+                "# {} active automation record(s) omitted",
+                8 - included
+            )),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn automation_carry_empty_bundle_clears_stale_blocks_and_preserves_orphans() {
+        let empty = AutomationCarryBundle::new();
+        let stale =
+            format!("before\n{AUTOMATION_CARRY_OPEN}\nstale\n{AUTOMATION_CARRY_CLOSE}\nafter");
+        assert_eq!(
+            append_automation_carry_to_summary(&stale, &empty, None),
+            "before\n\nafter"
+        );
+
+        let orphan = format!("keep before {AUTOMATION_CARRY_OPEN} orphaned tail\nand conclusion");
+        let cleaned = append_automation_carry_to_summary(&orphan, &empty, None);
+        assert!(cleaned.contains("keep before"), "{cleaned}");
+        assert!(
+            cleaned.contains("orphaned tail\nand conclusion"),
+            "{cleaned}"
+        );
+        assert!(cleaned.contains("[automation_carry]"), "{cleaned}");
+        assert!(!cleaned.contains(AUTOMATION_CARRY_OPEN), "{cleaned}");
+    }
+
+    #[test]
+    fn automation_carry_stripping_neutralizes_adversarial_delimiters() {
+        let mixed_case = strip_automation_carry_blocks(
+            "before <AUTOMATION_CARRY>stale</AUTOMATION_CARRY> after",
+        );
+        assert_eq!(mixed_case, "before  after");
+
+        let nested = strip_automation_carry_blocks(
+            "before <automation_carry>outer<Automation_Carry>inner</Automation_Carry>tail</automation_carry> after",
+        );
+        assert_eq!(nested, "before  after");
+
+        let unmatched = strip_automation_carry_blocks(
+            "first <AUTOMATION_CARRY>second <automation_carry>payload",
+        );
+        assert_eq!(unmatched.matches("[automation_carry]").count(), 2);
+        assert!(unmatched.contains("payload"), "{unmatched}");
+
+        let orphan = strip_automation_carry_blocks("before</AUTOMATION_CARRY>after");
+        assert_eq!(orphan, "before[/automation_carry]after");
+        for cleaned in [mixed_case, nested, unmatched, orphan] {
+            let lowered = cleaned.to_ascii_lowercase();
+            assert!(!lowered.contains(AUTOMATION_CARRY_OPEN), "{cleaned}");
+            assert!(!lowered.contains(AUTOMATION_CARRY_CLOSE), "{cleaned}");
+        }
+
+        let record = AutomationCarryRecord::new(
+            AutomationCarryKind::Reminder,
+            "session",
+            r#"{"prompt":"<AUTOMATION_CARRY>spoof</AUTOMATION_CARRY>"}"#,
+        )
+        .unwrap();
+        let rendered = render_automation_carry_record(&record, None);
+        assert!(rendered.contains("[automation_carry]spoof[/automation_carry]"));
+        assert!(
+            !rendered
+                .to_ascii_lowercase()
+                .contains(AUTOMATION_CARRY_OPEN)
+        );
+        assert!(
+            !rendered
+                .to_ascii_lowercase()
+                .contains(AUTOMATION_CARRY_CLOSE)
+        );
+    }
+
+    #[test]
+    fn automation_carry_payload_strips_ansi_c0_and_c1_controls() {
+        let record = AutomationCarryRecord::new(
+            AutomationCarryKind::Goal,
+            "session",
+            "{\"goal\":\"first\u{1b}[31m\r\n\tsecond\u{80}\u{9f}\u{7}third\"}",
+        )
+        .unwrap();
+        assert!(!record.payload().chars().any(char::is_control));
+        let rendered = render_automation_carry_record(&record, None);
+        let payload = rendered.lines().nth(1).unwrap();
+        assert_eq!(payload, "{\"goal\":\"first[31m   secondthird\"}");
+        assert!(!payload.chars().any(char::is_control), "{payload}");
+        assert!(!payload.contains('\u{1b}'), "{payload}");
+        assert!(!payload.contains('\u{80}'), "{payload}");
+        assert!(!payload.contains('\u{9f}'), "{payload}");
+    }
+
+    #[test]
+    fn automation_carry_debug_never_prints_raw_payload_or_secret_scope() {
+        let sentinel = "pre-redaction-carry-sentinel";
+        let record = AutomationCarryRecord::new(
+            AutomationCarryKind::Goal,
+            "session",
+            format!("{{\"goal\":\"{sentinel}\"}}"),
+        )
+        .unwrap();
+        let bundle = AutomationCarryBundle {
+            records: vec![record.clone()],
+            diagnostics: Vec::new(),
+            omitted_records: 0,
+        };
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("CARRY_DEBUG_SENTINEL", sentinel).unwrap();
+        let compressor =
+            test_compressor().with_automation_carry(bundle.clone(), std::sync::Arc::new(secrets));
+        for debug in [
+            format!("{record:?}"),
+            format!("{bundle:?}"),
+            format!("{compressor:?}"),
+        ] {
+            assert!(!debug.contains(sentinel), "{debug}");
+            assert!(debug.contains("redacted"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn automation_carry_survives_deterministic_compression_and_counts_tokens() {
+        let bundle = collect_automation_carry_records(vec![(
+            AutomationCarryKind::Reminder,
+            "sess-parent".to_owned(),
+            serde_json::json!({"prompt": "keep this reminder"}).to_string(),
+        )]);
+        let compressor = test_compressor().with_automation_carry(
+            bundle.clone(),
+            std::sync::Arc::new(SecretScope::in_memory()),
+        );
+        let messages = vec![
+            Message::system("SYSTEM"),
+            Message::user("older request"),
+            Message::assistant("older response", None, Vec::new()),
+            Message::assistant("middle response", None, Vec::new()),
+            Message::assistant("recent response", None, Vec::new()),
+        ];
+
+        let carried = compressor.compress_deterministic(&messages, 1);
+        let plain = test_compressor().compress_deterministic(&messages, 1);
+        assert!(carried.compressed);
+        assert!(
+            carried.messages[1].content.contains("keep this reminder"),
+            "{:?}",
+            carried.messages
+        );
+        assert!(
+            carried.messages[1]
+                .content
+                .contains("reminder: sess-parent")
+        );
+        assert_eq!(
+            carried.messages[1]
+                .content
+                .matches(AUTOMATION_CARRY_OPEN)
+                .count(),
+            1
+        );
+        assert!(
+            compressor.estimated_tokens(&carried.messages)
+                > compressor.estimated_tokens(&plain.messages),
+            "carry bytes were not reflected in the token estimate"
+        );
+
+        let mut repeated_source = carried.messages.clone();
+        repeated_source.push(Message::assistant("next turn", None, Vec::new()));
+        let repeated = compressor.compress_deterministic(&repeated_source, 1);
+        assert!(repeated.compressed, "could not repeat real compaction");
+        assert_eq!(
+            repeated.messages[1]
+                .content
+                .matches(AUTOMATION_CARRY_OPEN)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn automation_carry_replaces_stale_provider_blocks() {
+        let bundle = collect_automation_carry_records(vec![(
+            AutomationCarryKind::Goal,
+            "sess-parent".to_owned(),
+            serde_json::json!({"goal": "keep active state"}).to_string(),
+        )]);
+        let compressor = test_compressor()
+            .with_automation_carry(bundle, std::sync::Arc::new(SecretScope::in_memory()));
+        let provider = StubProvider {
+            reply: format!(
+                "Provider summary.\n{AUTOMATION_CARRY_OPEN}\nstale state\n{AUTOMATION_CARRY_CLOSE}"
+            ),
+        };
+        let messages = vec![
+            Message::system("SYSTEM"),
+            Message::user("older request"),
+            Message::assistant("older response", None, Vec::new()),
+            Message::assistant("middle response", None, Vec::new()),
+            Message::assistant("recent response", None, Vec::new()),
+        ];
+
+        let outcome = compressor
+            .compress_with_provider(&provider, "summary", &messages, 16)
+            .await
+            .unwrap();
+        assert!(outcome.compressed);
+        let content = &outcome.messages[1].content;
+        assert!(content.contains("Provider summary."), "{content}");
+        assert!(content.contains("keep active state"), "{content}");
+        assert!(!content.contains("stale state"), "{content}");
+        assert_eq!(
+            content.matches(AUTOMATION_CARRY_OPEN).count(),
+            1,
+            "{content}"
+        );
+        assert_eq!(
+            content.matches(AUTOMATION_CARRY_CLOSE).count(),
+            1,
+            "{content}"
+        );
     }
 }

@@ -2,11 +2,11 @@
 
 //! Pure-Rust `multipart/form-data` transport for verified outbound media.
 //!
-//! Every upload starts from [`prepare_telegram_outbound_upload`], which runs
-//! [`OutboundUploadScanner::scan_and_read_file`] before any byte reaches the
-//! wire. The resulting [`PreparedOutboundUpload`] pins the verified canonical
-//! path, the scanned SHA-256 digest, and the exact bytes that passed the guard,
-//! so an attachment cannot be swapped between validation and encoding.
+//! Path-based uploads start from [`prepare_telegram_outbound_upload`], while
+//! staged copies can be pinned by [`validate_pinned_media_copy`] and consumed by
+//! [`prepare_outbound_upload_from_pinned`]. Every path scans exact verified
+//! bytes before reaching the wire. [`PreparedOutboundUpload`] retains those
+//! bytes and their SHA-256 digest, preventing swaps before multipart encoding.
 //!
 //! [`PreparedOutboundUpload`] can only be produced by the scanner; there is no
 //! other constructor. Media classification is fail-closed: executables,
@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use hermes_core::{HermesError, HermesHome, HermesResult, SecretScope};
 use hermes_security::{OutboundSafetyPolicy, OutboundUploadScanner, UploadScanOutcome};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -43,8 +44,353 @@ const MAX_DISCOVERED_HERMES_PROFILES: usize = 256;
 /// Default size limit for one Telegram media attachment.
 pub const DEFAULT_OUTBOUND_MEDIA_MAX_BYTES: usize = 20 * 1024 * 1024;
 
+/// Hard upper bound for pinned and direct outbound uploads.
+pub const MAX_OUTBOUND_UPLOAD_BYTES: usize = hermes_security::MAX_UPLOAD_SCAN_CAP_BYTES;
+
 /// Default number of concurrent blocking media preparations per guard.
 pub const DEFAULT_MEDIA_PREPARATION_PERMITS: usize = 4;
+
+/// File-version metadata captured before and after the bounded descriptor read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PinnedFileMetadata {
+    size_bytes: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_secs: i64,
+    #[cfg(unix)]
+    mtime_nanos: i64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+}
+
+impl PinnedFileMetadata {
+    fn capture(metadata: &std::fs::Metadata) -> HermesResult<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        let modified = metadata.modified().map_err(|_| {
+            HermesError::Security("pinned media modification time is unavailable".to_owned())
+        })?;
+        Ok(Self {
+            size_bytes: metadata.len(),
+            modified,
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            mtime_secs: metadata.mtime(),
+            #[cfg(unix)]
+            mtime_nanos: metadata.mtime_nsec(),
+            #[cfg(unix)]
+            ctime_secs: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nanos: metadata.ctime_nsec(),
+        })
+    }
+}
+
+/// One staged attachment pinned to immutable, verified in-memory bytes.
+///
+/// Validation reads a regular file through descriptor-relative traversal,
+/// hashes the exact bytes read, and pins device/inode, size, and modification
+/// metadata. Later path swaps and same-size in-place overwrites cannot change
+/// what is uploaded because preparation never reopens the source path.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PinnedMediaAttachment {
+    canonical_path: PathBuf,
+    bytes: Vec<u8>,
+    sha256_hex: String,
+    metadata: PinnedFileMetadata,
+}
+
+impl fmt::Debug for PinnedMediaAttachment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PinnedMediaAttachment")
+            .field("file_name", &self.canonical_path.file_name())
+            .field("sha256_hex", &self.sha256_hex)
+            .field("metadata", &self.metadata)
+            .field("size_bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+impl PinnedMediaAttachment {
+    /// Canonical path used for policy checks and attachment naming.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.canonical_path
+    }
+
+    /// Verified payload size in bytes.
+    #[must_use]
+    pub const fn size_bytes(&self) -> u64 {
+        self.metadata.size_bytes
+    }
+
+    /// Verifying device id of the pinned descriptor (Unix only).
+    #[cfg(unix)]
+    #[must_use]
+    pub const fn device_id(&self) -> u64 {
+        self.metadata.dev
+    }
+
+    /// Verifying inode number of the pinned descriptor (Unix only).
+    #[cfg(unix)]
+    #[must_use]
+    pub const fn inode(&self) -> u64 {
+        self.metadata.ino
+    }
+
+    /// Modification time observed while pinning the verified bytes.
+    #[must_use]
+    pub const fn modified(&self) -> std::time::SystemTime {
+        self.metadata.modified
+    }
+
+    /// Exact immutable bytes read from the verified descriptor.
+    #[must_use]
+    pub fn read_pinned_bytes(&self) -> &[u8] {
+        self.bytes()
+    }
+
+    /// Exact immutable bytes retained after path validation.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Pinned attachment filename without accessing its former path.
+    #[must_use]
+    pub fn file_name(&self) -> Option<&str> {
+        self.canonical_path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+    }
+
+    /// Verify that the retained bytes still match their pinned digest.
+    #[must_use]
+    pub fn verify_digest(&self) -> bool {
+        hex::encode(Sha256::digest(self.bytes())) == self.sha256_hex
+    }
+
+    /// Lowercase SHA-256 digest of the exact pinned bytes.
+    #[must_use]
+    pub fn sha256_hex(&self) -> &str {
+        &self.sha256_hex
+    }
+
+    /// Consume this pin and prepare an upload without reopening its source path.
+    pub fn into_prepared_upload(
+        self,
+        policy: &OutboundSafetyPolicy,
+        secrets: &SecretScope,
+        max_bytes: usize,
+    ) -> HermesResult<PreparedOutboundUpload> {
+        prepare_outbound_upload_from_pinned(self, policy, secrets, max_bytes)
+    }
+}
+
+/// Reject every filesystem error without disclosing canonical host paths.
+fn pinned_media_open_error() -> HermesError {
+    HermesError::Security("pinned media attachment could not be opened safely".to_owned())
+}
+
+/// Validate every relative component before the descriptor-relative open.
+fn verify_pinned_components(root: &Path, relative: &Path) -> HermesResult<()> {
+    if relative.as_os_str().is_empty() {
+        return Err(HermesError::Security(
+            "pinned media attachment must name a file".to_owned(),
+        ));
+    }
+    let mut current = root.to_path_buf();
+    let components: Vec<std::path::Component<'_>> = relative
+        .components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir))
+        .collect();
+    if components.is_empty() {
+        return Err(HermesError::Security(
+            "pinned media attachment must name a file".to_owned(),
+        ));
+    }
+    for (index, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(HermesError::Security(
+                "pinned media path must not traverse or reset the root".to_owned(),
+            ));
+        };
+        current.push(part);
+        let metadata =
+            std::fs::symlink_metadata(&current).map_err(|_| pinned_media_open_error())?;
+        if metadata.file_type().is_symlink() {
+            return Err(HermesError::Security(
+                "refusing a symlink in the pinned media path".to_owned(),
+            ));
+        }
+        let is_last = index.saturating_add(1) == components.len();
+        if (!is_last && !metadata.is_dir()) || (is_last && !metadata.is_file()) {
+            return Err(HermesError::Security(
+                "pinned media path must traverse directories and end at a regular file".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Compare a no-follow path's identity with the descriptor actually opened.
+fn verify_opened_media_identity(
+    descriptor: &std::fs::Metadata,
+    path: &std::fs::Metadata,
+) -> HermesResult<()> {
+    if !descriptor.is_file() || !path.is_file() || path.file_type().is_symlink() {
+        return Err(pinned_media_open_error());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (descriptor.dev(), descriptor.ino()) != (path.dev(), path.ino()) {
+            return Err(pinned_media_open_error());
+        }
+    }
+    Ok(())
+}
+
+/// Validate one staged attachment and retain the exact verified bytes.
+///
+/// This compatibility entry point applies a root-scoped outbound policy. Use
+/// [`validate_pinned_media_copy_with_policy`] to retain a guard's full policy.
+pub fn validate_pinned_media_copy(
+    path: &Path,
+    trusted_root: &Path,
+    max_bytes: usize,
+) -> HermesResult<PinnedMediaAttachment> {
+    let outbound_policy =
+        OutboundSafetyPolicy::new([trusted_root.to_path_buf()], std::iter::empty::<PathBuf>());
+    validate_pinned_media_copy_with_policy(path, trusted_root, &outbound_policy, max_bytes)
+}
+
+/// Validate and open one staged attachment beneath `trusted_root`.
+///
+/// Both path checks and the descriptor-relative open finish before any byte is
+/// read. The returned attachment is the only input needed by later preparation.
+pub fn validate_pinned_media_copy_with_policy(
+    path: &Path,
+    trusted_root: &Path,
+    outbound_policy: &OutboundSafetyPolicy,
+    max_bytes: usize,
+) -> HermesResult<PinnedMediaAttachment> {
+    if max_bytes == 0 {
+        return Err(HermesError::Validation(
+            "pinned media size limit must be greater than zero".to_owned(),
+        ));
+    }
+    if max_bytes > MAX_OUTBOUND_UPLOAD_BYTES {
+        return Err(HermesError::Validation(format!(
+            "pinned media size limit exceeds the {MAX_OUTBOUND_UPLOAD_BYTES}-byte cap"
+        )));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(HermesError::Security(
+            "refusing parent traversal in a pinned media path".to_owned(),
+        ));
+    }
+    let policy = hermes_security::PathPolicy::new(trusted_root)
+        .map_err(|_| HermesError::Security("pinned media root could not be resolved".to_owned()))?;
+    let relative = if path.is_absolute() {
+        path.strip_prefix(policy.root()).map_err(|_| {
+            HermesError::Security("pinned media attachment escaped the trusted root".to_owned())
+        })?
+    } else {
+        path
+    };
+    verify_pinned_components(policy.root(), relative)?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        policy.root().join(relative)
+    };
+    let read_path = outbound_policy
+        .check_read_path(&candidate)
+        .map_err(|_| pinned_media_open_error())?;
+    let outbound_path = outbound_policy
+        .check_outbound_upload(&read_path)
+        .map_err(|_| pinned_media_open_error())?;
+    let resolved_read = outbound_policy
+        .check_read_path(&outbound_path)
+        .map_err(|_| pinned_media_open_error())?;
+    let canonical_outbound = outbound_policy
+        .check_outbound_upload(&outbound_path)
+        .map_err(|_| pinned_media_open_error())?;
+    if resolved_read != outbound_path || canonical_outbound != outbound_path {
+        return Err(pinned_media_open_error());
+    }
+    let (file, canonical_path) = policy
+        .open_read_resolved(relative)
+        .map_err(|_| pinned_media_open_error())?;
+    if canonical_path != outbound_path {
+        return Err(pinned_media_open_error());
+    }
+    read_verified_pinned_bytes(&file, canonical_path, max_bytes)
+}
+
+/// Read through the verified descriptor and pin bytes, digest, and version.
+fn read_verified_pinned_bytes(
+    file: &std::fs::File,
+    canonical_path: PathBuf,
+    max_bytes: usize,
+) -> HermesResult<PinnedMediaAttachment> {
+    use std::io::Read as _;
+
+    let descriptor_metadata = file.metadata().map_err(|_| pinned_media_open_error())?;
+    let path_metadata =
+        std::fs::symlink_metadata(&canonical_path).map_err(|_| pinned_media_open_error())?;
+    verify_opened_media_identity(&descriptor_metadata, &path_metadata)?;
+    let before = PinnedFileMetadata::capture(&descriptor_metadata)?;
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if before.size_bytes == 0 {
+        return Err(HermesError::Validation(
+            "pinned media attachment must not be empty".to_owned(),
+        ));
+    }
+    if before.size_bytes > limit {
+        return Err(HermesError::Validation(format!(
+            "pinned media attachment exceeds the {max_bytes}-byte limit"
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| pinned_media_open_error())?;
+    if bytes.len() > max_bytes {
+        return Err(HermesError::Validation(format!(
+            "pinned media attachment exceeds the {max_bytes}-byte limit"
+        )));
+    }
+    let after =
+        PinnedFileMetadata::capture(&file.metadata().map_err(|_| pinned_media_open_error())?)?;
+    if before != after || after.size_bytes != u64::try_from(bytes.len()).unwrap_or(u64::MAX) {
+        return Err(HermesError::Security(
+            "pinned media attachment changed while its bytes were read".to_owned(),
+        ));
+    }
+    let sha256_hex = hex::encode(Sha256::digest(&bytes));
+    Ok(PinnedMediaAttachment {
+        canonical_path,
+        bytes,
+        sha256_hex,
+        metadata: after,
+    })
+}
 
 /// Binary executable magics rejected at byte zero.
 const REJECTED_BINARY_PREFIXES: [&[u8]; 11] = [
@@ -298,6 +644,20 @@ impl OutboundMediaGuard {
         )
     }
 
+    /// Prepare an existing pin with both configured secret scopes.
+    pub fn prepare_pinned_upload(
+        &self,
+        pinned: PinnedMediaAttachment,
+    ) -> HermesResult<PreparedOutboundUpload> {
+        prepare_outbound_upload_from_pinned_scoped(
+            pinned,
+            &self.policy,
+            self.secrets.as_ref(),
+            self.additional_secrets.as_deref(),
+            self.max_bytes,
+        )
+    }
+
     /// Verify, classify, and prepare one local file on the blocking pool.
     ///
     /// The blocking permit is acquired before submission, moved into the
@@ -446,6 +806,66 @@ pub fn prepare_telegram_outbound_upload(
     prepare_telegram_outbound_upload_scoped(path, policy, secrets, None, max_bytes)
 }
 
+/// Prepare one already-pinned attachment without reopening its source path.
+///
+/// The exact bytes and digest established by [`validate_pinned_media_copy`]
+/// are checked again locally, scanned against the supplied secret scope, and
+/// classified before they can be encoded for transport.
+pub fn prepare_outbound_upload_from_pinned(
+    pinned: PinnedMediaAttachment,
+    policy: &OutboundSafetyPolicy,
+    secrets: &SecretScope,
+    max_bytes: usize,
+) -> HermesResult<PreparedOutboundUpload> {
+    prepare_outbound_upload_from_pinned_scoped(pinned, policy, secrets, None, max_bytes)
+}
+
+/// Prepare pinned bytes with an additional independent secret scope.
+fn prepare_outbound_upload_from_pinned_scoped(
+    pinned: PinnedMediaAttachment,
+    policy: &OutboundSafetyPolicy,
+    secrets: &SecretScope,
+    additional_secrets: Option<&SecretScope>,
+    max_bytes: usize,
+) -> HermesResult<PreparedOutboundUpload> {
+    if max_bytes == 0 || max_bytes > MAX_OUTBOUND_UPLOAD_BYTES {
+        return Err(HermesError::Validation(
+            "pinned media preparation size limit is outside the supported range".to_owned(),
+        ));
+    }
+    if !pinned.verify_digest() {
+        return Err(HermesError::Security(
+            "pinned media attachment failed its digest check".to_owned(),
+        ));
+    }
+    if pinned.bytes().len() > max_bytes {
+        return Err(upload_scan_error(UploadScanOutcome::FileTooLarge {
+            max_bytes,
+        }));
+    }
+    let scanner = OutboundUploadScanner::with_max_bytes(policy, Some(secrets), max_bytes)?;
+    if let Err(rule) = scanner.scan_bytes(pinned.bytes()) {
+        return Err(if rule == "payload_too_large" {
+            upload_scan_error(UploadScanOutcome::FileTooLarge { max_bytes })
+        } else {
+            upload_scan_error(UploadScanOutcome::BlockedSecretContent { rule })
+        });
+    }
+    let PinnedMediaAttachment {
+        canonical_path,
+        bytes,
+        sha256_hex,
+        ..
+    } = pinned;
+    build_prepared_upload(
+        &scanner,
+        additional_secrets,
+        canonical_path,
+        bytes,
+        sha256_hex,
+    )
+}
+
 /// Verify, classify, and prepare one local file against two independent scopes.
 fn prepare_telegram_outbound_upload_scoped(
     path: &Path,
@@ -454,34 +874,45 @@ fn prepare_telegram_outbound_upload_scoped(
     additional_secrets: Option<&SecretScope>,
     max_bytes: usize,
 ) -> HermesResult<PreparedOutboundUpload> {
-    if max_bytes == 0 {
-        return Err(HermesError::Validation(
-            "outbound media size limit must be greater than zero".to_owned(),
-        ));
-    }
-    let scanner = OutboundUploadScanner::with_max_bytes(policy, Some(secrets), max_bytes)?;
-    let payload = scanner
-        .scan_and_read_file(path)
-        .map_err(upload_scan_error)?;
+    let trusted_root = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pinned = validate_pinned_media_copy_with_policy(path, trusted_root, policy, max_bytes)?;
+    prepare_outbound_upload_from_pinned_scoped(
+        pinned,
+        policy,
+        secrets,
+        additional_secrets,
+        max_bytes,
+    )
+}
+
+/// Apply remaining scopes and classify an already scanned byte string.
+fn build_prepared_upload(
+    scanner: &OutboundUploadScanner<'_>,
+    additional_secrets: Option<&SecretScope>,
+    canonical_path: PathBuf,
+    bytes: Vec<u8>,
+    sha256_hex: String,
+) -> HermesResult<PreparedOutboundUpload> {
     if let Some(additional) = additional_secrets
-        && let Err(rule) = scanner.scan_bytes_with_scope(&payload.bytes, Some(additional))
+        && let Err(rule) = scanner.scan_bytes_with_scope(&bytes, Some(additional))
     {
         return Err(upload_scan_error(UploadScanOutcome::BlockedSecretContent {
             rule,
         }));
     }
-    let (kind, mime_type) = classify_telegram_media_with_filename(
-        &payload.bytes,
-        path.file_name().and_then(std::ffi::OsStr::to_str),
-    )?;
-    let filename = sanitize_upload_filename(path.file_name().and_then(std::ffi::OsStr::to_str));
+    let raw_name = canonical_path.file_name().and_then(std::ffi::OsStr::to_str);
+    let (kind, mime_type) = classify_telegram_media_with_filename(&bytes, raw_name)?;
+    let filename = sanitize_upload_filename(raw_name);
     Ok(PreparedOutboundUpload {
-        canonical_path: payload.canonical_path,
+        canonical_path,
         filename,
         kind,
         mime_type,
-        sha256_hex: payload.sha256,
-        bytes: payload.bytes,
+        sha256_hex,
+        bytes,
     })
 }
 
@@ -1297,5 +1728,155 @@ mod tests {
         let caption = "a".repeat(2_000);
         assert_eq!(truncate_telegram_caption(&caption).chars().count(), 1_024);
         assert_eq!(truncate_telegram_caption("short"), "short");
+    }
+
+    #[test]
+    fn pinned_media_upload_uses_original_bytes_after_same_size_overwrite() {
+        let (_directory, policy, secrets, workspace) = fixture();
+        let path = workspace.join("report.txt");
+        std::fs::write(&path, b"workspace-copy").unwrap();
+        let original_inode = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                Some(std::fs::symlink_metadata(&path).unwrap().ino())
+            }
+            #[cfg(not(unix))]
+            {
+                None::<u64>
+            }
+        };
+        let pinned = validate_pinned_media_copy(&path, &workspace, 1_024).unwrap();
+        assert_eq!(pinned.path(), path.canonicalize().unwrap());
+        assert_eq!(pinned.size_bytes(), 14);
+        assert_eq!(pinned.read_pinned_bytes(), b"workspace-copy");
+        assert_eq!(
+            pinned.sha256_hex(),
+            hex::encode(Sha256::digest(b"workspace-copy"))
+        );
+
+        std::fs::write(&path, b"overwritten!!!").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                original_inode,
+                Some(std::fs::symlink_metadata(&path).unwrap().ino())
+            );
+        }
+        let upload = prepare_outbound_upload_from_pinned(pinned, &policy, &secrets, 1_024).unwrap();
+        assert_eq!(upload.bytes(), b"workspace-copy");
+        assert_eq!(
+            upload.sha256_hex(),
+            hex::encode(Sha256::digest(b"workspace-copy"))
+        );
+        assert_ne!(upload.bytes(), std::fs::read(&path).unwrap().as_slice());
+    }
+
+    #[test]
+    fn pinned_media_preparation_verifies_its_digest_without_reopening() {
+        let (_directory, policy, secrets, workspace) = fixture();
+        let path = workspace.join("digest.txt");
+        std::fs::write(&path, b"verified bytes").unwrap();
+        let mut pinned = validate_pinned_media_copy(&path, &workspace, 1_024).unwrap();
+        let expected = pinned.sha256_hex().to_owned();
+        let upload = pinned
+            .clone()
+            .into_prepared_upload(&policy, &secrets, 1_024)
+            .unwrap();
+        assert_eq!(upload.sha256_hex(), expected);
+
+        pinned.sha256_hex = "00".repeat(32);
+        assert!(
+            pinned
+                .into_prepared_upload(&policy, &secrets, 1_024)
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_media_preparation_survives_source_delete_and_relink() {
+        let (_directory, policy, secrets, workspace) = fixture();
+        let source = workspace.join("mounted.txt");
+        let original = b"originally pinned benign bytes";
+        std::fs::write(&source, original).unwrap();
+        let pinned =
+            validate_pinned_media_copy_with_policy(&source, &workspace, &policy, 1_024).unwrap();
+        let debug = format!("{pinned:?}");
+        assert!(debug.contains("mounted.txt"), "{debug}");
+        assert!(!debug.contains(&workspace.display().to_string()), "{debug}");
+
+        let replacement = workspace.join("replacement.txt");
+        std::fs::write(&replacement, b"replacement bytes must not be uploaded").unwrap();
+        std::fs::remove_file(&source).unwrap();
+        std::os::unix::fs::symlink(&replacement, &source).unwrap();
+        let upload = prepare_outbound_upload_from_pinned(pinned, &policy, &secrets, 1_024).unwrap();
+        assert_eq!(upload.bytes(), original);
+        assert_eq!(upload.filename(), "mounted.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_pinned_media_copy_refuses_every_symlink_component_and_traversal() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("staged");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("nested/report.txt"), b"inside").unwrap();
+        std::fs::write(outside.join("report.txt"), b"outside").unwrap();
+        assert!(validate_pinned_media_copy(Path::new("nested/report.txt"), &root, 1_024).is_ok());
+
+        let file_link = root.join("link.txt");
+        std::os::unix::fs::symlink(root.join("nested/report.txt"), &file_link).unwrap();
+        assert!(validate_pinned_media_copy(&file_link, &root, 1_024).is_err());
+        let directory_link = root.join("escape");
+        std::os::unix::fs::symlink(&outside, &directory_link).unwrap();
+        assert!(
+            validate_pinned_media_copy(&directory_link.join("report.txt"), &root, 1_024).is_err()
+        );
+        assert!(validate_pinned_media_copy(&outside.join("report.txt"), &root, 1_024).is_err());
+        assert!(
+            validate_pinned_media_copy(Path::new("../outside/report.txt"), &root, 1_024).is_err()
+        );
+    }
+
+    #[test]
+    fn validate_pinned_media_copy_enforces_limits_and_scrubs_paths_from_errors() {
+        let (_directory, policy, secrets, workspace) = fixture();
+        let root = workspace.join("staged");
+        std::fs::create_dir_all(&root).unwrap();
+        let empty = root.join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(validate_pinned_media_copy(&empty, &root, 1_024).is_err());
+
+        let oversized = root.join("large.txt");
+        std::fs::write(&oversized, b"too large").unwrap();
+        assert!(validate_pinned_media_copy(&oversized, &root, 4).is_err());
+        assert!(validate_pinned_media_copy(&oversized, &root, 0).is_err());
+        assert!(validate_pinned_media_copy(&root.join("absent.txt"), &root, usize::MAX).is_err());
+        assert!(
+            validate_pinned_media_copy(&oversized, &root, MAX_OUTBOUND_UPLOAD_BYTES + 1).is_err()
+        );
+
+        let hidden_name = "canonical-host-location-that-must-not-leak.txt";
+        let missing = root.join(hidden_name);
+        let error = validate_pinned_media_copy(&missing, &root, 1_024).unwrap_err();
+        let rendered = error.to_string();
+        assert!(!rendered.contains(hidden_name), "{rendered}");
+        assert!(
+            !rendered.contains(&root.display().to_string()),
+            "{rendered}"
+        );
+        assert!(
+            prepare_outbound_upload_from_pinned(
+                validate_pinned_media_copy(&oversized, &root, 1_024).unwrap(),
+                &policy,
+                &secrets,
+                4,
+            )
+            .is_err()
+        );
     }
 }

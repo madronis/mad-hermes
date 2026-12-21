@@ -13,6 +13,8 @@
 //! is in-process: one [`std::sync::Mutex`] guards the state (never held across
 //! `.await`) while an async gate serializes flushes.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::io::Read as _;
@@ -65,12 +67,12 @@ const MAX_DELIVERY_ID_BYTES: usize = 256;
 /// Maximum byte length of a sanitized `last_error`.
 const MAX_DELIVERY_ERROR_BYTES: usize = 512;
 
-/// Worst-case serialized growth failure metadata can add to a snapshot: a
-/// [`MAX_DELIVERY_ERROR_BYTES`] error string JSON-escapes to at most twice its
-/// byte length (`"` and `\` double), plus field syntax and retry-counter or
-/// retry-timestamp digit growth across every retained queue item.
+/// Worst-case serialized growth failure and incomplete-delivery metadata can
+/// add: one error and one global warning each require at most twice their byte
+/// length after JSON escaping, plus field syntax and numeric growth across
+/// every retained queue item.
 pub const FAILURE_METADATA_HEADROOM_BYTES: usize =
-    2 * MAX_DELIVERY_ERROR_BYTES + 256 + (MAX_PENDING_DELIVERIES + MAX_DEAD_LETTERS) * 24;
+    4 * MAX_DELIVERY_ERROR_BYTES + 256 + (MAX_PENDING_DELIVERIES + MAX_DEAD_LETTERS) * 24;
 
 /// Maximum serialized snapshot size for which [`DeliveryQueue::enqueue`]
 /// still admits a new item: the hard [`MAX_DELIVERY_FILE_BYTES`] limit minus
@@ -153,11 +155,108 @@ impl DeliveryItem {
     }
 }
 
+/// Attachment accounting for one accepted delivery.
+///
+/// A staging or container path can disappear after validation but before the
+/// upload opens it. The message is still delivered, yet the send is reported
+/// as incomplete instead of being marked fully complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryAttachmentOutcome {
+    /// Every requested attachment was sent with the message.
+    Complete,
+    /// The message was sent but one or more attachments could not be sent.
+    Incomplete {
+        /// Number of attachments that were lost or left unpinned.
+        incomplete_attachments: usize,
+        /// Sanitized explanation of the attachment loss.
+        warning: String,
+    },
+}
+
+impl DeliveryAttachmentOutcome {
+    /// Account for a fully complete attachment send.
+    #[must_use]
+    pub const fn complete() -> Self {
+        Self::Complete
+    }
+
+    /// Account for a send with `incomplete_attachments` lost attachments.
+    ///
+    /// The warning is redacted against `secret_scope` and sanitized before it
+    /// can be logged or persisted. A zero count collapses to [`Self::Complete`]
+    /// so callers cannot report an incomplete send that lost nothing.
+    #[must_use]
+    pub fn incomplete(
+        incomplete_attachments: usize,
+        warning: impl Into<String>,
+        secret_scope: Option<&SecretScope>,
+    ) -> Self {
+        let warning = sanitize_persisted_error(&warning.into(), secret_scope);
+        if incomplete_attachments == 0 {
+            return Self::Complete;
+        }
+        Self::Incomplete {
+            incomplete_attachments,
+            warning,
+        }
+    }
+
+    /// Whether every requested attachment was sent.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete)
+    }
+
+    /// Number of attachments that could not be sent.
+    #[must_use]
+    pub const fn incomplete_attachments(&self) -> usize {
+        match self {
+            Self::Complete => 0,
+            Self::Incomplete {
+                incomplete_attachments,
+                ..
+            } => *incomplete_attachments,
+        }
+    }
+
+    /// Sanitized warning describing an incomplete send, when any.
+    #[must_use]
+    pub fn warning(&self) -> Option<&str> {
+        match self {
+            Self::Complete => None,
+            Self::Incomplete { warning, .. } => Some(warning),
+        }
+    }
+
+    /// Convert the attachment accounting into a delivery outcome.
+    #[must_use]
+    pub fn into_delivery_outcome(self) -> DeliveryOutcome {
+        match self {
+            Self::Complete => DeliveryOutcome::Delivered,
+            Self::Incomplete {
+                incomplete_attachments,
+                warning,
+            } => DeliveryOutcome::DeliveredIncomplete {
+                incomplete_attachments,
+                warning,
+            },
+        }
+    }
+}
+
 /// Outcome of one delivery attempt reported by a [`DeliverySink`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryOutcome {
-    /// The target accepted the delivery.
+    /// The target accepted the delivery with every attachment.
     Delivered,
+    /// The target accepted the message but one or more staged attachments
+    /// could not be sent, so the send is deliberately not marked complete.
+    DeliveredIncomplete {
+        /// Number of attachments that were lost or left unpinned.
+        incomplete_attachments: usize,
+        /// Sanitized explanation of the attachment loss.
+        warning: String,
+    },
     /// A transient failure; the item stays queued and retries with
     /// exponential backoff.
     RetryableError(String),
@@ -165,8 +264,28 @@ pub enum DeliveryOutcome {
     PermanentError(String),
 }
 
+impl DeliveryOutcome {
+    /// Number of attachments that could not be sent with an accepted message.
+    #[must_use]
+    pub const fn incomplete_attachments(&self) -> usize {
+        match self {
+            Self::DeliveredIncomplete {
+                incomplete_attachments,
+                ..
+            } => *incomplete_attachments,
+            Self::Delivered | Self::RetryableError(_) | Self::PermanentError(_) => 0,
+        }
+    }
+
+    /// Whether the accepted message carried every requested attachment.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        matches!(self, Self::Delivered)
+    }
+}
+
 /// Point-in-time counters describing the queue contents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryStatusSummary {
     /// Items currently waiting in the active pending queue.
     pub pending: usize,
@@ -175,14 +294,20 @@ pub struct DeliveryStatusSummary {
     /// Items moved out of the active queue after exhausting retries or a
     /// permanent failure.
     pub dead_lettered: usize,
-    /// Total items delivered successfully since the queue was created.
+    /// Items delivered completely, with no missing attachments.
     pub delivered: usize,
+    /// Accepted items whose attachment set was incomplete.
+    #[serde(default)]
+    pub delivered_incomplete: usize,
+    /// Redacted warning from the most recent incomplete delivery.
+    #[serde(default)]
+    pub last_warning: Option<String>,
 }
 
 /// Result of one [`DeliveryQueue::flush_due`] pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlushReport {
-    /// Items delivered successfully during this flush.
+    /// Items delivered completely during this flush.
     pub delivered: usize,
     /// Items rescheduled with a later retry attempt.
     pub retried: usize,
@@ -191,6 +316,12 @@ pub struct FlushReport {
     /// Reconnect reports that were pending when the flush started, counted
     /// before any retry stamping (upstream `ae949fb7d81`).
     pub pending_reconnect_reports: usize,
+    /// Items delivered with one or more missing attachments during this flush.
+    #[serde(default)]
+    pub incomplete_deliveries: usize,
+    /// Attachments reported as missing across incomplete deliveries.
+    #[serde(default)]
+    pub incomplete_attachments: usize,
 }
 
 /// Future returned by a [`DeliverySink::deliver`] call.
@@ -223,9 +354,15 @@ struct DeliverySnapshot {
     pending: Vec<DeliveryItem>,
     /// Dead-lettered items, oldest first.
     dead_letters: VecDeque<DeliveryItem>,
-    /// Monotonic count of delivered items.
+    /// Monotonic count of completely delivered items.
     #[serde(default)]
     delivered: usize,
+    /// Monotonic count of accepted but incomplete deliveries.
+    #[serde(default)]
+    delivered_incomplete: usize,
+    /// Sanitized warning from the most recent incomplete delivery.
+    #[serde(default)]
+    last_warning: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -233,6 +370,8 @@ struct QueueState {
     pending: Vec<DeliveryItem>,
     dead_letters: VecDeque<DeliveryItem>,
     delivered: usize,
+    delivered_incomplete: usize,
+    last_warning: Option<String>,
 }
 
 impl QueueState {
@@ -366,7 +505,38 @@ impl DeliveryQueue {
                 .count(),
             dead_lettered: state.dead_letters.len(),
             delivered: state.delivered,
+            delivered_incomplete: state.delivered_incomplete,
+            last_warning: state.last_warning.clone(),
         })
+    }
+
+    /// Record an accepted delivery that did not pass through the pending queue.
+    ///
+    /// Complete and incomplete outcomes update the same durable counters used by
+    /// [`DeliveryQueue::flush_due`]. Retryable and permanent failures have no
+    /// pending item to transition and are rejected.
+    pub fn record_direct_outcome(&self, outcome: &DeliveryOutcome) -> HermesResult<()> {
+        match outcome {
+            DeliveryOutcome::Delivered
+            | DeliveryOutcome::DeliveredIncomplete {
+                incomplete_attachments: 0,
+                ..
+            } => self.commit("direct-delivery", |draft| {
+                draft.delivered = draft.delivered.saturating_add(1);
+            }),
+            DeliveryOutcome::DeliveredIncomplete { warning, .. } => {
+                self.commit("direct-delivery", |draft| {
+                    draft.delivered_incomplete = draft.delivered_incomplete.saturating_add(1);
+                    draft.last_warning =
+                        Some(sanitize_persisted_error(warning, self.secrets.as_ref()));
+                })
+            }
+            DeliveryOutcome::RetryableError(_) | DeliveryOutcome::PermanentError(_) => {
+                Err(HermesError::Validation(
+                    "direct delivery recording requires an accepted outcome".to_owned(),
+                ))
+            }
+        }
     }
 
     /// Snapshot the pending items in enqueue order.
@@ -383,7 +553,10 @@ impl DeliveryQueue {
     ///
     /// Due items are attempted one at a time through `sink`.
     /// [`DeliveryOutcome::Delivered`] removes the item and increments the
-    /// durable delivered counter; [`DeliveryOutcome::RetryableError`]
+    /// durable complete-delivery counter. [`DeliveryOutcome::DeliveredIncomplete`]
+    /// increments the separate durable incomplete counter and stores its redacted
+    /// warning; neither is folded into ordinary `delivered`.
+    /// [`DeliveryOutcome::RetryableError`]
     /// increments `attempts`, records the sanitized error, and reschedules
     /// with exponential backoff (`30 s * 2^(attempts-1)` capped at `3_600 s`),
     /// moving the item to the bounded dead-letter list once `max_attempts` is
@@ -422,12 +595,30 @@ impl DeliveryQueue {
             retried: 0,
             dead_lettered: 0,
             pending_reconnect_reports,
+            incomplete_deliveries: 0,
+            incomplete_attachments: 0,
         };
         for item in due {
             match sink.deliver(&item).await {
-                DeliveryOutcome::Delivered => {
+                DeliveryOutcome::Delivered
+                | DeliveryOutcome::DeliveredIncomplete {
+                    incomplete_attachments: 0,
+                    ..
+                } => {
                     self.commit(&item.id, |draft| mark_delivered(draft, &item))?;
                     report.delivered += 1;
+                }
+                DeliveryOutcome::DeliveredIncomplete {
+                    incomplete_attachments,
+                    warning,
+                } => {
+                    self.commit(&item.id, |draft| {
+                        mark_delivered_incomplete(draft, &item, &warning, self.secrets.as_ref());
+                    })?;
+                    report.incomplete_deliveries += 1;
+                    report.incomplete_attachments = report
+                        .incomplete_attachments
+                        .saturating_add(incomplete_attachments);
                 }
                 DeliveryOutcome::RetryableError(error) => {
                     let dead_lettered = self.commit(&item.id, |draft| {
@@ -487,10 +678,22 @@ impl DeliveryQueue {
     }
 }
 
-/// Remove `item` from the pending queue and increment the delivered counter.
+/// Remove `item` from the pending queue and increment the complete-delivery counter.
 fn mark_delivered(state: &mut QueueState, item: &DeliveryItem) {
     state.pending.retain(|queued| queued.id != item.id);
     state.delivered = state.delivered.saturating_add(1);
+}
+
+/// Persist an accepted but incomplete delivery separately from full success.
+fn mark_delivered_incomplete(
+    state: &mut QueueState,
+    item: &DeliveryItem,
+    warning: &str,
+    secrets: Option<&SecretScope>,
+) {
+    state.pending.retain(|queued| queued.id != item.id);
+    state.delivered_incomplete = state.delivered_incomplete.saturating_add(1);
+    state.last_warning = Some(sanitize_persisted_error(warning, secrets));
 }
 
 /// Stamp one retryable failure, dead-lettering the item once `max_attempts`
@@ -674,6 +877,21 @@ fn validate_loaded_item(item: &DeliveryItem) -> HermesResult<()> {
     Ok(())
 }
 
+/// Reject malformed warnings loaded from disk before exposing them in status.
+fn validate_persisted_warning(warning: &str) -> HermesResult<()> {
+    if warning.len() > MAX_DELIVERY_ERROR_BYTES {
+        return Err(HermesError::Security(
+            "delivery last_warning exceeds the persisted warning limit".to_owned(),
+        ));
+    }
+    if warning.chars().any(char::is_control) {
+        return Err(HermesError::Security(
+            "delivery last_warning contains control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Load the queue state from `state_path`, returning an empty state when the
 /// snapshot does not exist.
 fn load_state(state_path: &Path) -> HermesResult<QueueState> {
@@ -751,10 +969,15 @@ fn queue_state_from_snapshot(
             )));
         }
     }
+    if let Some(warning) = snapshot.last_warning.as_deref() {
+        validate_persisted_warning(warning)?;
+    }
     Ok(QueueState {
         pending: snapshot.pending,
         dead_letters: snapshot.dead_letters,
         delivered: snapshot.delivered,
+        delivered_incomplete: snapshot.delivered_incomplete,
+        last_warning: snapshot.last_warning,
     })
 }
 
@@ -765,22 +988,18 @@ fn serialize_snapshot(state: &QueueState) -> HermesResult<Vec<u8>> {
         pending: state.pending.clone(),
         dead_letters: state.dead_letters.clone(),
         delivered: state.delivered,
+        delivered_incomplete: state.delivered_incomplete,
+        last_warning: state.last_warning.clone(),
     };
     serde_json::to_vec(&snapshot)
         .map_err(|error| HermesError::Serialization(format!("delivery queue snapshot: {error}")))
 }
 
-/// Omit `last_error` metadata until the serialized draft fits within
-/// [`MAX_DELIVERY_FILE_BYTES`], preserving every retry stamp, backoff
-/// schedule, and dead-letter transition: the freshly stamped error on
-/// `mutated_id` is dropped first, then any surviving error, so a near-limit
-/// snapshot records its state transition instead of wedging
-/// [`DeliveryQueue::flush_due`] forever. Snapshots admitted by
-/// [`DeliveryQueue::enqueue`] reserve [`FAILURE_METADATA_HEADROOM_BYTES`] and
-/// normally never reach this fallback; it exists for near-limit snapshots
-/// without that headroom. If the draft still exceeds the hard limit with
-/// all failure metadata gone, the write is rejected fail-closed rather than
-/// silently dropping queued deliveries.
+/// Omit optional error and warning metadata until the serialized draft fits
+/// [`MAX_DELIVERY_FILE_BYTES`], preserving every delivery transition. A global
+/// incomplete-delivery warning is shed first, followed by the freshly stamped
+/// error on `mutated_id`, then any remaining errors. Counters continue to
+/// distinguish complete and incomplete deliveries even without optional text.
 fn shed_failure_metadata(
     draft: &mut QueueState,
     mutated_id: &str,
@@ -788,6 +1007,13 @@ fn shed_failure_metadata(
 ) -> HermesResult<Vec<u8>> {
     if bytes.len() <= MAX_DELIVERY_FILE_BYTES {
         return Ok(bytes);
+    }
+    if draft.last_warning.is_some() {
+        draft.last_warning = None;
+        bytes = serialize_snapshot(draft)?;
+        if bytes.len() <= MAX_DELIVERY_FILE_BYTES {
+            return Ok(bytes);
+        }
     }
     for item in draft
         .pending
@@ -1021,6 +1247,8 @@ mod tests {
                 .collect(),
             dead_letters: VecDeque::new(),
             delivered: 0,
+            delivered_incomplete: 0,
+            last_warning: None,
         };
         let state_path = directory.path().join(STATE_FILE_NAME);
         std::fs::write(&state_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
@@ -1197,6 +1425,8 @@ mod tests {
                 })
                 .collect(),
             delivered: 0,
+            delivered_incomplete: 0,
+            last_warning: None,
         };
         let state_path = directory.path().join(STATE_FILE_NAME);
         std::fs::write(&state_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
@@ -1322,6 +1552,8 @@ mod tests {
                 pending,
                 dead_letters: VecDeque::from(dead_letters),
                 delivered: 0,
+                delivered_incomplete: 0,
+                last_warning: None,
             };
             let state_path = directory.path().join(STATE_FILE_NAME);
             std::fs::write(&state_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
@@ -1433,6 +1665,8 @@ mod tests {
                 pending: pending.to_vec(),
                 dead_letters: VecDeque::new(),
                 delivered: 0,
+                delivered_incomplete: 0,
+                last_warning: None,
             })
             .unwrap()
             .len()
@@ -1497,6 +1731,8 @@ mod tests {
                 pending,
                 dead_letters: VecDeque::new(),
                 delivered: 0,
+                delivered_incomplete: 0,
+                last_warning: None,
             })
             .unwrap(),
         )
@@ -1737,7 +1973,7 @@ mod tests {
         assert!(numeric_growth * retained_items <= retained_items * 24);
         assert_eq!(
             FAILURE_METADATA_HEADROOM_BYTES,
-            2 * MAX_DELIVERY_ERROR_BYTES + 256 + retained_items * 24
+            4 * MAX_DELIVERY_ERROR_BYTES + 256 + retained_items * 24
         );
     }
 
@@ -1812,5 +2048,177 @@ mod tests {
                 "credential persisted to disk: {credential}"
             );
         }
+    }
+
+    #[test]
+    fn attachment_outcome_accounts_for_incomplete_sends_and_redacts_warnings() {
+        let complete = DeliveryAttachmentOutcome::complete();
+        assert!(complete.is_complete());
+        assert_eq!(complete.incomplete_attachments(), 0);
+        assert_eq!(complete.warning(), None);
+        assert_eq!(complete.into_delivery_outcome(), DeliveryOutcome::Delivered);
+
+        let collapsed = DeliveryAttachmentOutcome::incomplete(0, "nothing lost", None);
+        assert!(collapsed.is_complete());
+
+        let custom_secret = "attachment-warning-secret";
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("ATTACHMENT_WARNING_SECRET", custom_secret)
+            .unwrap();
+        let incomplete = DeliveryAttachmentOutcome::incomplete(
+            2,
+            format!("2 attachment(s) failed while processing {custom_secret}"),
+            Some(&secrets),
+        );
+        assert!(!incomplete.is_complete());
+        assert_eq!(incomplete.incomplete_attachments(), 2);
+        assert_eq!(
+            incomplete.warning(),
+            Some("2 attachment(s) failed while processing [REDACTED]")
+        );
+        assert_eq!(
+            incomplete.into_delivery_outcome(),
+            DeliveryOutcome::DeliveredIncomplete {
+                incomplete_attachments: 2,
+                warning: "2 attachment(s) failed while processing [REDACTED]".to_owned(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_attachment_send_persists_separate_status_and_redacted_warning() {
+        let directory = tempdir().unwrap();
+        let custom_secret = "durable-attachment-secret";
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("DURABLE_ATTACHMENT_SECRET", custom_secret)
+            .unwrap();
+        let queue = DeliveryQueue::open(directory.path())
+            .unwrap()
+            .with_secret_scope(secrets);
+        assert!(queue.enqueue(test_item("job-1", "marker-1", 0)).unwrap());
+        assert!(queue.enqueue(test_item("job-2", "marker-2", 0)).unwrap());
+
+        let sink = |item: &DeliveryItem| {
+            if item.job_id == "job-1" {
+                DeliveryOutcome::DeliveredIncomplete {
+                    incomplete_attachments: 2,
+                    warning: format!("2 attachment(s) failed for {custom_secret}"),
+                }
+            } else {
+                DeliveryOutcome::Delivered
+            }
+        };
+        let report = queue.flush_due(0, &sink).await.unwrap();
+        assert_eq!(report.delivered, 1);
+        assert_eq!(report.incomplete_deliveries, 1);
+        assert_eq!(report.incomplete_attachments, 2);
+        assert_eq!(report.retried, 0);
+        assert_eq!(report.dead_lettered, 0);
+
+        let status = queue.status().unwrap();
+        assert_eq!(status.pending, 0);
+        assert_eq!(status.delivered, 1);
+        assert_eq!(status.delivered_incomplete, 1);
+        assert_eq!(
+            status.last_warning.as_deref(),
+            Some("2 attachment(s) failed for [REDACTED]")
+        );
+
+        let reopened = DeliveryQueue::open(directory.path()).unwrap();
+        let durable = reopened.status().unwrap();
+        assert_eq!(durable.delivered, 1);
+        assert_eq!(durable.delivered_incomplete, 1);
+        assert_eq!(
+            durable.last_warning.as_deref(),
+            Some("2 attachment(s) failed for [REDACTED]")
+        );
+        let raw = std::fs::read_to_string(directory.path().join(STATE_FILE_NAME)).unwrap();
+        assert!(!raw.contains(custom_secret), "{raw}");
+    }
+
+    #[test]
+    fn direct_incomplete_outcome_persists_redacted_warning_and_zero_counts_complete() {
+        let directory = tempdir().unwrap();
+        let custom_secret = "direct-delivery-warning-secret";
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("DIRECT_DELIVERY_SECRET", custom_secret)
+            .unwrap();
+        let queue = DeliveryQueue::open(directory.path())
+            .unwrap()
+            .with_secret_scope(secrets);
+        queue
+            .record_direct_outcome(&DeliveryOutcome::DeliveredIncomplete {
+                incomplete_attachments: 2,
+                warning: format!("two missing for {custom_secret}\ntransient\u{1b}detail"),
+            })
+            .unwrap();
+
+        let reopened = DeliveryQueue::open(directory.path()).unwrap();
+        let status = reopened.status().unwrap();
+        assert_eq!(status.delivered_incomplete, 1);
+        assert_eq!(status.delivered, 0);
+        let warning = status.last_warning.as_deref().unwrap();
+        assert!(warning.contains("[REDACTED]"), "{warning}");
+        assert!(!warning.contains(custom_secret), "{warning}");
+        assert!(!warning.chars().any(char::is_control), "{warning}");
+        let persisted = std::fs::read_to_string(directory.path().join(STATE_FILE_NAME)).unwrap();
+        assert!(!persisted.contains(custom_secret), "{persisted}");
+
+        reopened
+            .record_direct_outcome(&DeliveryOutcome::DeliveredIncomplete {
+                incomplete_attachments: 0,
+                warning: "nothing missing".to_owned(),
+            })
+            .unwrap();
+        let status = reopened.status().unwrap();
+        assert_eq!(status.delivered, 1);
+        assert_eq!(status.delivered_incomplete, 1);
+    }
+
+    #[tokio::test]
+    async fn flush_treats_zero_incomplete_attachments_as_complete() {
+        let directory = tempdir().unwrap();
+        let queue = DeliveryQueue::open(directory.path()).unwrap();
+        queue.enqueue(test_item("job-1", "marker-1", 0)).unwrap();
+        let sink = |_item: &DeliveryItem| DeliveryOutcome::DeliveredIncomplete {
+            incomplete_attachments: 0,
+            warning: "nothing missing".to_owned(),
+        };
+        let report = queue.flush_due(0, &sink).await.unwrap();
+        assert_eq!(report.delivered, 1);
+        assert_eq!(report.incomplete_deliveries, 0);
+        assert_eq!(report.incomplete_attachments, 0);
+        let status = queue.status().unwrap();
+        assert_eq!(status.delivered, 1);
+        assert_eq!(status.delivered_incomplete, 0);
+        assert_eq!(status.last_warning, None);
+    }
+
+    #[test]
+    fn persisted_warning_rejects_controls_and_excess_length() {
+        assert!(validate_persisted_warning("ordinary warning").is_ok());
+        assert!(validate_persisted_warning("bad\nwarning").is_err());
+        assert!(validate_persisted_warning(&"x".repeat(MAX_DELIVERY_ERROR_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn oversized_snapshot_sheds_warning_without_losing_incomplete_counter() {
+        let mut state = QueueState {
+            delivered_incomplete: 1,
+            last_warning: Some("missing attachment".to_owned()),
+            ..QueueState::default()
+        };
+        let bytes = shed_failure_metadata(
+            &mut state,
+            "already-removed",
+            vec![b' '; MAX_DELIVERY_FILE_BYTES + 1],
+        )
+        .unwrap();
+        assert!(bytes.len() <= MAX_DELIVERY_FILE_BYTES);
+        assert_eq!(state.delivered_incomplete, 1);
+        assert_eq!(state.last_warning, None);
     }
 }
