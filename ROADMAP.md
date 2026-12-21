@@ -13,11 +13,11 @@ that maintainers may execute unilaterally.
   workspace (the `hermes` binary plus 16 library crates, Edition 2024,
   toolchain pinned to Rust `1.100.1`) with `#![forbid(unsafe_code)]` in
   every crate, pedantic clippy with warnings denied, and the workspace
-  test suite passing (3,472 tests across 85 suites at the audited baseline
+  test suite passing (3,611 tests across 87 suites at the audited baseline
   commit).
 - **Parity is tracked, not claimed wholesale.** `PARITY.md` records 67
   capability rows: 59 verified, 2 ported, 3 diverged, and 3 still open.
-  43 golden fixtures under `tests/parity/` carry 1,673 recorded cases with
+  45 golden fixtures under `tests/parity/` carry 1,786 recorded cases with
   upstream provenance metadata, enforced by the `parity_provenance` test
   suite. The `skills/`, `optional-skills/`, and `locales/` trees are
   mirrored byte for byte from upstream.
@@ -57,14 +57,23 @@ and metadata references, and record named maintainers.
 
 Ship a verifiable first release from the existing hand-rolled pipeline.
 
+Already landed on `main`: `scripts/install.ps1` provides the Windows
+`x86_64` PowerShell installer with SHA-256 and keyless `cosign`
+verification, and the release workflow enforces fail-closed tag/version
+binding plus a release preflight.
+
+Remaining work:
+
 - Add a fail-closed repository-identity guard to the release workflow
   before build and publish, keyed to `TODO(owner):repo-slug`.
 - Add `SOURCE_DATE_EPOCH` for reproducible archives, build with
-  `cargo-auditable`, and include a third-party license inventory in
+  `cargo-auditable`, and include a `THIRD_PARTY_LICENSES` inventory in
   release archives.
-- Extend the verified installer to check the SBOM signature, add a
-  Windows PowerShell installer, and replace the shell-based release-tag
-  parsing with structured JSON parsing.
+- Replace the two build-time Python release helper scripts
+  (`scripts/generate_cyclonedx_sbom.py` and
+  `scripts/package_archive.py`) with pure-Rust workspace tooling.
+- Extend the verified installer to check the SBOM signature, and replace
+  the shell-based release-tag parsing with structured JSON parsing.
 - After a green dry-run on the renamed repository and owner approval
   (`TODO(owner):first-release-tag`), push the first stable tag. Releases
   are immutable; consumers verify them with `SECURITY.md`.
@@ -82,26 +91,35 @@ Close the remaining capability gaps against upstream.
 
 ## Milestone 4 — Continuous assurance
 
-Move security scanning from maintainer discipline into CI.
+Close the remaining continuous-assurance gaps in CI.
 
-- Run `cargo audit`, `cargo deny check`, and `cargo vet` in CI (they are
-  local gates today), and add secret scanning and workflow-pin checks
-  (the `actions/checkout` pin is currently duplicated under two different
-  SHA-1s).
+Already landed on `main`: `.github/workflows/rust-workspace.yml` enforces
+`cargo audit`, `cargo deny check`, and `cargo vet --locked` in its
+`supply-chain` job on pull requests and pushes to `main` (included in
+`all-required-checks`); every workflow shares one `actions/checkout` SHA
+pin; and `.github/workflows/upstream-drift.yml` produces a read-only
+daily drift report against `SYNC_STATE`.
+
+Remaining work:
+
+- Add secret scanning and `zizmor` workflow-pin checks.
 - Add CodeQL for the Rust workspace and the web dashboard, an OpenSSF
-  Scorecard workflow, and fuzz targets for the config, MCP, SSRF, and CLI
-  parsers.
-- Add an upstream-drift workflow; write access for it is an owner opt-in
-  (`TODO(owner):upstream-drift-issues`), and it stays read-only and
-  fail-closed until granted.
+  Scorecard workflow, and parser fuzz targets for the config, MCP, SSRF,
+  and CLI parsers.
+- Keep upstream-drift issue escalation read-only and fail-closed until
+  the owner grants `TODO(owner):upstream-drift-issues`.
 
 ## Milestone 5 — Multi-platform distribution
 
 Match installers to the release matrix and reach package managers.
 
-- Ship the Windows installer and add the `x86_64-apple-darwin` target so
-  installer platforms match the release matrix; consider musl targets if
-  demand exists.
+Already landed on `main`: `scripts/install.ps1` covers the Windows
+`x86_64` release target with SHA-256 and keyless `cosign` verification.
+
+Remaining work:
+
+- Add the `x86_64-apple-darwin` target so installer platforms match the
+  release matrix; consider musl targets if demand exists.
 - Publish a Homebrew tap after owner approval
   (`TODO(owner):homebrew-tap`); publish to crates.io only if the owner
   deliberately changes `publish = false`

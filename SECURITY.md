@@ -342,10 +342,12 @@ What is actually verified, and where — stated precisely:
   -D warnings` (pedantic, `unwrap_used`, `expect_used` denied); the
   full workspace test suite; a release binary build; and, for the web
   dashboard, lint, typecheck, tests, and a production build.
-- **Maintainer-run gates (not yet CI-enforced):** `cargo audit`,
-  `cargo deny check` (license allowlist and crate bans, e.g.
-  `openssl`/`openssl-sys`), and `cargo vet --locked` with the exemption
-  record in `supply-chain/`. Do not assume a pull request ran them.
+- **CI supply-chain gates:** `.github/workflows/rust-workspace.yml`
+  enforces `cargo audit`, `cargo deny check` (license allowlist and crate
+  bans, e.g. `openssl`/`openssl-sys`), and `cargo vet --locked` with the
+  exemption record in `supply-chain/` in its `supply-chain` job (included
+  in `all-required-checks`) on pull requests and pushes to `main`.
+  `./scripts/ci-local.sh` runs them locally when installed.
 - **Workspace invariants:** `#![forbid(unsafe_code)]` in all 17 crates;
   Rust toolchain pinned to `1.100.1` by `rust-toolchain.toml`; CI
   workflow actions pinned by commit SHA.
@@ -383,22 +385,24 @@ The supported targets are `x86_64-unknown-linux-gnu`,
 
 ### Verified installer (`scripts/install.sh`)
 
-`scripts/install.sh` automates the checks in this section:
+`scripts/install.sh` runs the checks in this section:
 
 ```bash
 scripts/install.sh [--version vX.Y.Z] [--dest <dir>] [--offline-dir <dir>]
 ```
 
-It covers Linux `x86_64`/`aarch64` and macOS `aarch64` (there is no
-Windows installer yet). It resolves the latest release when `--version`
-is omitted, downloads the archive, `SHA256SUMS-<target>`,
-`SHA256SUMS-<target>.bundle`, and the archive's `.bundle` into a private
-temporary directory, and installs nothing unless **both** checks pass:
-the archive's SHA-256 checksum matches `SHA256SUMS-<target>`, and keyless
-`cosign verify-blob` succeeds for both `SHA256SUMS-<target>` and the
-archive, pinned to the `release.yml` workflow identity and the
-`token.actions.githubusercontent.com` OIDC issuer. The installer fails
-closed (non-zero exit) when `cosign` is missing or any check fails.
+It covers Linux `x86_64`/`aarch64` and macOS `aarch64`, while
+`scripts/install.ps1` provides the Windows `x86_64` PowerShell installer
+with SHA-256 and keyless `cosign` verification. It resolves the latest
+release when `--version` is omitted, downloads the archive,
+`SHA256SUMS-<target>`, `SHA256SUMS-<target>.bundle`, and the archive's
+`.bundle` into a private temporary directory, and installs nothing unless
+**both** checks pass: the archive's SHA-256 checksum matches
+`SHA256SUMS-<target>`, and keyless `cosign verify-blob` succeeds for both
+`SHA256SUMS-<target>` and the archive, pinned to the `release.yml` workflow
+identity and the `token.actions.githubusercontent.com` OIDC issuer. The
+installer fails closed (non-zero exit) when `cosign` is missing or any
+check fails.
 Signature verification can only be skipped with the explicit
 `--unsafe-skip-signature-verify` flag, which still enforces the SHA-256
 checksum; `--offline-dir <dir>` verifies and installs from an
