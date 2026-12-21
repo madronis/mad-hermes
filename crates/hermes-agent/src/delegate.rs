@@ -733,9 +733,12 @@ impl SubagentRunGuard {
     fn new(
         agent: &AIAgent,
         child_session_id: SessionId,
-        prompt: String,
+        role: &str,
+        prompt: &str,
+        secrets: Option<&SecretScope>,
         registration: DelegateRegistration,
     ) -> Self {
+        let prompt = Redactor::redact_text(&build_child_prompt(role, prompt), secrets);
         Self {
             agent: agent.clone(),
             child_session_id,
@@ -1035,6 +1038,8 @@ where
         return Err(cancelled_before_start());
     }
 
+    let sanitized_role = sanitize_brief_role(&spec.role);
+
     // Admission, lineage registration, and the running notice are serialized
     // with session stop. A child that starts first is therefore visible to the
     // stop; a stop that commits first refuses the child instead.
@@ -1066,8 +1071,14 @@ where
                 return Err(error);
             }
         };
-        let run_guard =
-            SubagentRunGuard::new(agent, child.id.clone(), spec.prompt.clone(), registration);
+        let run_guard = SubagentRunGuard::new(
+            agent,
+            child.id.clone(),
+            &spec.role,
+            &spec.prompt,
+            secrets,
+            registration,
+        );
         if *cancel.borrow()
             || token.is_cancelled()
             || ancestor_session_stopped(agent.store_handle(), &parent_session_id)?
@@ -1079,7 +1090,7 @@ where
             &parent_session_id,
             AgentEvent::SubagentUpdated {
                 child_id: child.id.clone(),
-                label: spec.role.clone(),
+                label: sanitized_role.clone(),
                 state: "running".to_owned(),
             },
         );
@@ -1142,7 +1153,7 @@ where
                 &parent_session_id,
                 AgentEvent::SubagentUpdated {
                     child_id: child_session_id.clone(),
-                    label: spec.role.clone(),
+                    label: sanitized_role.clone(),
                     state: "completed".to_owned(),
                 },
             );
@@ -1157,7 +1168,7 @@ where
         Err((error, usage)) => {
             let summary = format_subagent_summary(&error.to_string(), secrets);
             if let Err(record_error) =
-                record_failure_transcript(agent, &child_session_id, &spec.prompt, &summary)
+                record_failure_transcript(agent, &child_session_id, &run_guard.prompt, &summary)
             {
                 tracing::warn!(
                     child_session_id = %child_session_id,
@@ -1181,7 +1192,7 @@ where
                 &parent_session_id,
                 AgentEvent::SubagentUpdated {
                     child_id: child_session_id.clone(),
-                    label: spec.role.clone(),
+                    label: sanitized_role.clone(),
                     state: "failed".to_owned(),
                 },
             );
@@ -1332,9 +1343,8 @@ fn format_subagent_summary(text: &str, secrets: Option<&SecretScope>) -> String 
 
 /// Bound and sanitize a generated child-session title.
 fn bounded_title(role: &str) -> String {
-    let role = role.trim();
-    let label = if role.is_empty() { "subagent" } else { role };
-    let title = format!("subagent: {label}");
+    let role = sanitize_brief_role(role);
+    let title = format!("subagent: {role}");
     if title.chars().count() <= MAX_TITLE_CHARS {
         return title;
     }
@@ -1866,6 +1876,173 @@ mod tests {
             max_iterations: 2,
             output_schema: None,
         }
+    }
+
+    #[test]
+    fn bounded_title_sanitizes_and_bounds_untrusted_roles() {
+        assert_eq!(
+            bounded_title(" \nre\n\x1b[31mviewer\r\t"),
+            "subagent: re [31mviewer"
+        );
+        assert_eq!(bounded_title("\0\n\x1b"), "subagent: subagent");
+
+        let oversized = format!(" {}\x1b[0m\r", "é".repeat(MAX_TITLE_CHARS + 50));
+        let title = bounded_title(&oversized);
+        assert_eq!(title.chars().count(), MAX_TITLE_CHARS);
+        assert!(title.ends_with("..."));
+        assert!(!title.chars().any(char::is_control));
+    }
+
+    #[tokio::test]
+    async fn child_title_and_status_labels_share_sanitized_role() {
+        let harness = parallel_harness();
+        let parent = harness.agent.new_session("Role parent", "cli").unwrap();
+        let prefix = "audit [31m";
+        let role = format!("  audit\n\r\x1b[31m{}", "é".repeat(MAX_TITLE_CHARS + 20));
+        let expected_label = format!(
+            "{prefix}{}",
+            "é".repeat(MAX_TITLE_CHARS - prefix.chars().count())
+        );
+        let mut expected_title: String = format!("subagent: {expected_label}")
+            .chars()
+            .take(MAX_TITLE_CHARS - 3)
+            .collect();
+        expected_title.push_str("...");
+        let mut events = harness.agent.subscribe();
+
+        let outcome = run_subagent(
+            Arc::clone(&harness.agent),
+            parent.id,
+            SubagentSpec {
+                role,
+                prompt: "check role handling".to_owned(),
+                max_iterations: 2,
+                output_schema: None,
+            },
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.ok);
+        let child = harness
+            .store
+            .get_session(&outcome.child_session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.title, expected_title);
+        let child_session_id = outcome.child_session_id.clone();
+        let updates: Vec<(String, String)> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::SubagentUpdated {
+                    child_id,
+                    label,
+                    state,
+                } if child_id == child_session_id => Some((state, label)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|(state, _)| state.as_str())
+                .collect::<Vec<_>>(),
+            ["running", "completed"]
+        );
+        for (_, label) in updates {
+            assert_eq!(label, expected_label);
+            assert_eq!(label.chars().count(), MAX_TITLE_CHARS);
+            assert!(!label.chars().any(char::is_control));
+        }
+    }
+
+    const SCOPED_PROMPT_SECRET: &str = "only-the-profile-knows-584731";
+
+    fn scoped_prompt_guard(harness: &ParallelHarness) -> SubagentRunGuard {
+        let mut scope = SecretScope::in_memory();
+        scope
+            .set("DELEGATE_TEST_VALUE", SCOPED_PROMPT_SECRET)
+            .unwrap();
+        let parent = harness.agent.new_session("Failure parent", "cli").unwrap();
+        let child = harness
+            .agent
+            .create_child_session("Failure child", "cli", &parent.id)
+            .unwrap();
+        let spec = SubagentSpec {
+            role: "reviewer".to_owned(),
+            prompt: format!("Inspect this value: {SCOPED_PROMPT_SECRET}"),
+            max_iterations: 1,
+            output_schema: None,
+        };
+        let (_token, registration) = harness
+            .agent
+            .delegations()
+            .register(parent.id, child.id.clone())
+            .unwrap();
+        SubagentRunGuard::new(
+            &harness.agent,
+            child.id,
+            &spec.role,
+            &spec.prompt,
+            Some(&scope),
+            registration,
+        )
+    }
+
+    fn assert_scoped_prompt_redacted(harness: &ParallelHarness, child_session_id: &SessionId) {
+        let messages = harness.store.load_messages(child_session_id).unwrap();
+        assert!(
+            messages
+                .iter()
+                .all(|message| !message.content.contains(SCOPED_PROMPT_SECRET))
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .count(),
+            1
+        );
+        let prompt = messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .unwrap();
+        assert!(prompt.content.starts_with("<child_brief>"));
+        assert!(prompt.content.contains("[REDACTED]"));
+        assert!(messages.iter().any(|message| {
+            message.role == Role::Assistant && message.content.starts_with("Subagent turn failed:")
+        }));
+    }
+
+    #[test]
+    fn early_failure_transcript_redacts_scoped_prompt_secret() {
+        let harness = parallel_harness();
+        let mut guard = scoped_prompt_guard(&harness);
+        let child_session_id = guard.child_session_id.clone();
+
+        record_failure_transcript(
+            &harness.agent,
+            &child_session_id,
+            &guard.prompt,
+            "early failure",
+        )
+        .unwrap();
+        guard.disarm();
+
+        assert_scoped_prompt_redacted(&harness, &child_session_id);
+    }
+
+    #[test]
+    fn dropped_run_guard_redacts_scoped_prompt_secret() {
+        let harness = parallel_harness();
+        let guard = scoped_prompt_guard(&harness);
+        let child_session_id = guard.child_session_id.clone();
+
+        drop(guard);
+
+        assert_scoped_prompt_redacted(&harness, &child_session_id);
     }
 
     #[tokio::test]
