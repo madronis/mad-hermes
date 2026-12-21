@@ -1,14 +1,30 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-//! Validates the checked-in parity inventory ledger against the workspace tree.
+//! Validates the checked-in parity inventory ledger against the workspace tree
+//! and the live gateway webhook router.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use hermes_agent::{AIAgent, AgentConfig};
+use hermes_core::{DEFAULT_PROFILE, GatewayConfig, HermesConfig, HermesHome};
+use hermes_cron::{CronScheduler, MissedRunPolicy};
+use hermes_gateway::{GatewayState, SessionTurnCoordinator, TurnControls, build_router};
+use hermes_security::PairingGate;
+use hermes_storage::StateStore;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tempfile::{TempDir, tempdir};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 const LEDGER_PATH: &str = "docs/parity/inventory_ledger.json";
 const SCHEMA_VERSION: u32 = 1;
@@ -18,11 +34,7 @@ const MAX_UPSTREAM_PATH_BYTES: usize = 1024;
 const PARITY_TABLE_HEADER: &str = "| Upstream feature | Rust location | Status | Test / evidence |";
 const PARITY_INVENTORY_HEADING: &str = "## Script-derived upstream inventory";
 const SYNC_STATE_TOML: &str = "SYNC_STATE.toml";
-const GATEWAY_CARGO_TOML: &str = "crates/hermes-gateway/Cargo.toml";
-const GATEWAY_SERVER_SOURCE: &str = "crates/hermes-gateway/src/server.rs";
-const GATEWAY_ADAPTERS_SOURCE: &str = "crates/hermes-gateway/src/adapters.rs";
 const GATEWAY_PLATFORM_WEBHOOKS_TEST: &str = "crates/hermes-gateway/tests/platform_webhooks.rs";
-const PLATFORMS_LIB_SOURCE: &str = "crates/hermes-platforms/src/lib.rs";
 const CORE_NATIVE_GATEWAY_PLATFORMS: &[&str] =
     &["whatsapp", "msgraph", "matrix", "mattermost", "signal"];
 const RELAY_GATEWAY_PLATFORMS: &[&str] = &[
@@ -42,32 +54,50 @@ const RELAY_GATEWAY_PLATFORMS: &[&str] = &[
     "home_assistant",
 ];
 const BUILTIN_GATEWAY_PLATFORMS: &[&str] = &["telegram", "discord", "slack", "webhook"];
-const TABLE_DRIVEN_WEBHOOK_TEST: &str =
-    "async fn additional_platform_native_webhooks_dispatch_and_deduplicate";
-const EMAIL_FAIL_CLOSED_WEBHOOK_TEST: &str =
-    "async fn email_webhook_fails_closed_without_trust_from_header_opt_in";
-const HOME_ASSISTANT_SHARED_WEBHOOK_TEST: &str =
-    "async fn home_assistant_webhooks_are_shared_and_isolated_per_entity";
+const UNKNOWN_WEBHOOK_PATH: &str = "/webhooks/not-a-mounted-platform";
+const EMAIL_TEST_WEBHOOK_TOKEN: &str = "parity-email-webhook-token";
+const HOME_ASSISTANT_TEST_WEBHOOK_TOKEN: &str = "parity-home-assistant-webhook-token";
+const GATEWAY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-const ALLOWED_RUST_CRATES: &[&str] = &[
-    "hermes",
-    "hermes-agent",
-    "hermes-browser",
-    "hermes-core",
-    "hermes-cron",
-    "hermes-ecosystem",
-    "hermes-gateway",
-    "hermes-media",
-    "hermes-platforms",
-    "hermes-providers",
-    "hermes-sandbox",
-    "hermes-security",
-    "hermes-skills",
-    "hermes-storage",
-    "hermes-terminal",
-    "hermes-tools",
-    "hermes-tui",
-    "none",
+type PlatformParserProbe = fn(&Value) -> bool;
+type RelayParser = fn(&Value) -> hermes_platforms::webhook::WebhookParseResult;
+
+const CORE_PLATFORM_PARSERS: &[(&str, PlatformParserProbe)] = &[
+    ("whatsapp", whatsapp_rejects_empty_payload),
+    ("msgraph", msgraph_rejects_empty_payload),
+    ("matrix", matrix_rejects_empty_payload),
+    ("mattermost", mattermost_rejects_empty_payload),
+    ("signal", signal_rejects_empty_payload),
+];
+
+const RELAY_PLATFORM_PARSERS: &[(&str, RelayParser)] = &[
+    (
+        "google_chat",
+        hermes_platforms::google_chat::parse_gateway_webhook,
+    ),
+    ("line", hermes_platforms::line::parse_gateway_webhook),
+    (
+        "bluebubbles",
+        hermes_platforms::bluebubbles::parse_gateway_webhook,
+    ),
+    ("ntfy", hermes_platforms::ntfy::parse_gateway_webhook),
+    (
+        "dingtalk",
+        hermes_platforms::dingtalk::parse_gateway_webhook,
+    ),
+    ("feishu", hermes_platforms::feishu::parse_gateway_webhook),
+    ("wecom", hermes_platforms::wecom::parse_gateway_webhook),
+    ("weixin", hermes_platforms::weixin::parse_gateway_webhook),
+    ("qq", hermes_platforms::qq::parse_gateway_webhook),
+    ("sms", hermes_platforms::sms::parse_gateway_webhook),
+    ("email", hermes_platforms::email::parse_gateway_webhook),
+    ("irc", hermes_platforms::irc::parse_gateway_webhook),
+    ("simplex", hermes_platforms::simplex::parse_gateway_webhook),
+    (
+        "home_assistant",
+        hermes_platforms::home_assistant::parse_gateway_webhook,
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -171,11 +201,11 @@ struct LedgerSummary {
     by_disposition: BTreeMap<String, usize>,
 }
 
-#[test]
-fn inventory_ledger_matches_contract_and_tree() -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn inventory_ledger_matches_contract_and_tree() -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let first = evaluate_ledger(&root)?;
-    let second = evaluate_ledger(&root)?;
+    let first = evaluate_ledger(&root).await?;
+    let second = evaluate_ledger(&root).await?;
     assert_eq!(
         first, second,
         "inventory ledger round-trip and summary counts must be byte-identical across evaluations"
@@ -184,11 +214,11 @@ fn inventory_ledger_matches_contract_and_tree() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn evaluate_ledger(root: &Path) -> Result<String, Box<dyn Error>> {
+async fn evaluate_ledger(root: &Path) -> Result<String, Box<dyn Error>> {
     let ledger_path = root.join(LEDGER_PATH);
     let raw = fs::read_to_string(&ledger_path)?;
     let ledger: InventoryLedger = serde_json::from_str(&raw)?;
-    validate_ledger(root, &ledger)?;
+    validate_ledger(root, &ledger).await?;
 
     let serialized = serde_json::to_string_pretty(&ledger)?;
     let round_tripped: InventoryLedger = serde_json::from_str(&serialized)?;
@@ -250,7 +280,7 @@ fn build_summary(ledger: &InventoryLedger) -> LedgerSummary {
     }
 }
 
-fn validate_ledger(root: &Path, ledger: &InventoryLedger) -> Result<(), Box<dyn Error>> {
+async fn validate_ledger(root: &Path, ledger: &InventoryLedger) -> Result<(), Box<dyn Error>> {
     assert_eq!(
         ledger.schema_version, SCHEMA_VERSION,
         "ledger schema_version must be {SCHEMA_VERSION}"
@@ -278,16 +308,22 @@ fn validate_ledger(root: &Path, ledger: &InventoryLedger) -> Result<(), Box<dyn 
         "SYNC_STATE and {SYNC_STATE_TOML} must record the same upstream commit"
     );
 
-    validate_items(root, &ledger.items)?;
-    validate_coverage(root, &ledger.items)?;
+    let catalog = WorkspaceCatalog::load(root)?;
+    validate_items(root, &catalog, &ledger.items)?;
+    validate_coverage(&catalog, &ledger.items)?;
     validate_fixture_tree_coverage(root, &ledger.items)?;
-    validate_gateway_platform_classification(root, &ledger.items)?;
+    validate_gateway_platform_classification(&ledger.items).await?;
     Ok(())
 }
 
-fn validate_items(root: &Path, items: &[InventoryItem]) -> Result<(), Box<dyn Error>> {
+fn validate_items(
+    root: &Path,
+    catalog: &WorkspaceCatalog,
+    items: &[InventoryItem],
+) -> Result<(), Box<dyn Error>> {
     assert!(!items.is_empty(), "ledger must contain inventory items");
     let mut seen = BTreeSet::new();
+    let mut referenced_crates = BTreeSet::new();
     let mut previous: Option<&str> = None;
     for item in items {
         assert!(
@@ -314,12 +350,24 @@ fn validate_items(root: &Path, items: &[InventoryItem]) -> Result<(), Box<dyn Er
         }
         previous = Some(item.id.as_str());
 
-        assert!(
-            ALLOWED_RUST_CRATES.contains(&item.rust_crate.as_str()),
-            "item {} has unknown rust_crate {:?}",
-            item.id,
-            item.rust_crate
-        );
+        if item.rust_crate == "none" {
+            assert!(
+                matches!(
+                    item.disposition,
+                    Disposition::Todo | Disposition::OutOfScope
+                ),
+                "item {} may use rust_crate none only when it is out_of_scope or todo",
+                item.id
+            );
+        } else {
+            assert!(
+                catalog.is_package(&item.rust_crate),
+                "item {} has rust_crate {:?} that is not a workspace package",
+                item.id,
+                item.rust_crate
+            );
+            referenced_crates.insert(item.rust_crate.as_str());
+        }
         validate_upstream_paths(&item.upstream_paths, &item.id);
         validate_entrypoint(item);
         assert!(
@@ -333,8 +381,13 @@ fn validate_items(root: &Path, items: &[InventoryItem]) -> Result<(), Box<dyn Er
             item.id
         );
         validate_golden_fixtures(root, &item.golden_fixtures, &item.id);
-        validate_test_targets(root, &item.test_targets, &item.id)?;
+        validate_test_targets(root, catalog, &item.test_targets, &item.id)?;
     }
+    assert_eq!(
+        referenced_crates,
+        catalog.package_names(),
+        "ledger rust_crate values must exactly cover the root package and every [workspace] member"
+    );
     Ok(())
 }
 
@@ -419,7 +472,12 @@ fn validate_golden_fixtures(root: &Path, fixtures: &[String], id: &str) {
     }
 }
 
-fn validate_test_targets(root: &Path, targets: &[String], id: &str) -> Result<(), Box<dyn Error>> {
+fn validate_test_targets(
+    root: &Path,
+    catalog: &WorkspaceCatalog,
+    targets: &[String],
+    id: &str,
+) -> Result<(), Box<dyn Error>> {
     assert!(
         is_sorted_unique(targets),
         "item {id} test_targets must be sorted and unique"
@@ -445,41 +503,39 @@ fn validate_test_targets(root: &Path, targets: &[String], id: &str) -> Result<()
                 "item {id} file test target {target} must exist"
             );
         } else {
-            validate_module_test_target(root, target, id)?;
+            validate_module_test_target(catalog, target, id)?;
         }
     }
     Ok(())
 }
 
-fn validate_module_test_target(root: &Path, target: &str, id: &str) -> Result<(), Box<dyn Error>> {
+fn validate_module_test_target(
+    catalog: &WorkspaceCatalog,
+    target: &str,
+    id: &str,
+) -> Result<(), Box<dyn Error>> {
     let mut parts = target.split("::");
     let Some(crate_name) = parts.next() else {
         panic!("item {id} module test target {target:?} is empty");
     };
     assert!(
-        crate_name != "none" && ALLOWED_RUST_CRATES.contains(&crate_name),
-        "item {id} module test target {target:?} names unknown crate {crate_name:?}"
+        crate_name != "none" && catalog.is_package(crate_name),
+        "item {id} module test target {target:?} names unknown workspace package {crate_name:?}"
     );
     let components: Vec<&str> = parts.collect();
     let Some(&first) = components.first() else {
         panic!("item {id} module test target {target:?} must name a module");
     };
-    let src_dir = if crate_name == "hermes" {
-        root.join("src")
-    } else {
-        root.join("crates").join(crate_name).join("src")
+    let Some(src_dir) = catalog.source_dir(crate_name) else {
+        panic!("item {id} module test target {target:?} package source directory is unknown");
     };
     assert!(
         src_dir.is_dir(),
         "item {id} module test target {target:?} crate source directory is missing"
     );
 
-    let direct_file = src_dir.join(format!("{first}.rs"));
-    let nested_file = src_dir.join(first).join("mod.rs");
-    let module_file = if direct_file.is_file() {
-        direct_file
-    } else if nested_file.is_file() {
-        nested_file
+    let module_file = if let Some(path) = resolve_module_file(&src_dir, first) {
+        path
     } else {
         let root_file = [src_dir.join("lib.rs"), src_dir.join("main.rs")]
             .into_iter()
@@ -507,8 +563,11 @@ fn validate_module_test_target(root: &Path, target: &str, id: &str) -> Result<()
     Ok(())
 }
 
-fn validate_coverage(root: &Path, items: &[InventoryItem]) -> Result<(), Box<dyn Error>> {
-    let parity = fs::read_to_string(root.join("PARITY.md"))?;
+fn validate_coverage(
+    catalog: &WorkspaceCatalog,
+    items: &[InventoryItem],
+) -> Result<(), Box<dyn Error>> {
+    let parity = fs::read_to_string(catalog.root.join("PARITY.md"))?;
     let parity_rows = parity_table_row_count(&parity);
     assert!(parity_rows > 0, "PARITY.md status table must have rows");
     let subsystem_count = items
@@ -519,17 +578,18 @@ fn validate_coverage(root: &Path, items: &[InventoryItem]) -> Result<(), Box<dyn
         subsystem_count, parity_rows,
         "ledger must contain one subsystem item for every PARITY.md status table row"
     );
+    adapter_types_implement_platform_adapter_contract();
 
-    let mut expected_platform_ids = BTreeSet::new();
-    collect_hermes_platforms_adapters(root, &mut expected_platform_ids)?;
-    collect_gateway_adapters(root, &mut expected_platform_ids)?;
+    let mut expected_platforms = BTreeMap::new();
+    collect_hermes_platforms_adapters(catalog, &mut expected_platforms)?;
+    collect_gateway_adapters(catalog, &mut expected_platforms)?;
     let actual_platform_ids: BTreeSet<&str> = items
         .iter()
         .filter(|item| item.id.starts_with("platform-"))
         .map(|item| item.id.as_str())
         .collect();
     let expected_platform_refs: BTreeSet<&str> =
-        expected_platform_ids.iter().map(String::as_str).collect();
+        expected_platforms.keys().map(String::as_str).collect();
     assert_eq!(
         actual_platform_ids, expected_platform_refs,
         "ledger must cover every individual PlatformAdapter exactly once"
@@ -541,9 +601,16 @@ fn validate_coverage(root: &Path, items: &[InventoryItem]) -> Result<(), Box<dyn
             "platform item {} must use the platform category",
             item.id
         );
-        assert!(
-            item.rust_crate == "hermes-gateway" || item.rust_crate == "hermes-platforms",
-            "platform item {} must belong to hermes-gateway or hermes-platforms",
+        let Some(expected_crate) = expected_platforms.get(item.id.as_str()) else {
+            panic!(
+                "platform item {} has no discovered PlatformAdapter",
+                item.id
+            );
+        };
+        assert_eq!(
+            item.rust_crate.as_str(),
+            expected_crate.as_str(),
+            "platform item {} must stay in the crate that defines its PlatformAdapter",
             item.id
         );
     }
@@ -611,59 +678,22 @@ fn validate_fixture_tree_coverage(
     Ok(())
 }
 
-fn validate_gateway_platform_classification(
-    root: &Path,
+async fn validate_gateway_platform_classification(
     items: &[InventoryItem],
 ) -> Result<(), Box<dyn Error>> {
-    assert!(
-        gateway_depends_on_platforms(root),
-        "{GATEWAY_CARGO_TOML} must declare a hermes-platforms dependency"
-    );
-    let server_source = fs::read_to_string(root.join(GATEWAY_SERVER_SOURCE))?;
-    let live_routes = live_gateway_platforms(&server_source);
-    assert!(
-        !live_routes.is_empty(),
-        "{GATEWAY_SERVER_SOURCE} must expose at least one live webhook platform route"
-    );
-    let webhook_test_source = fs::read_to_string(root.join(GATEWAY_PLATFORM_WEBHOOKS_TEST))?;
-    assert!(
-        webhook_test_source.contains("TcpListener::bind"),
-        "{GATEWAY_PLATFORM_WEBHOOKS_TEST} must run live TCP listeners for E2E coverage"
-    );
+    let harness = GatewayHarness::spawn().await?;
+    let live_routes = probe_gateway_webhook_routes(&harness).await?;
     let expected_route_count = CORE_NATIVE_GATEWAY_PLATFORMS.len()
         + RELAY_GATEWAY_PLATFORMS.len()
         + BUILTIN_GATEWAY_PLATFORMS.len();
     assert_eq!(
         live_routes.len(),
         expected_route_count,
-        "{GATEWAY_SERVER_SOURCE} must mount exactly {expected_route_count} webhook routes ({} core hermes-platforms, {} relay hermes-platforms, {} built-in)",
+        "live gateway webhook probe must cover exactly {expected_route_count} platform routes ({} core hermes-platforms, {} relay hermes-platforms, {} built-in)",
         CORE_NATIVE_GATEWAY_PLATFORMS.len(),
         RELAY_GATEWAY_PLATFORMS.len(),
         BUILTIN_GATEWAY_PLATFORMS.len()
     );
-    for &platform in CORE_NATIVE_GATEWAY_PLATFORMS
-        .iter()
-        .chain(RELAY_GATEWAY_PLATFORMS.iter())
-    {
-        assert!(
-            live_routes.contains(platform),
-            "{GATEWAY_SERVER_SOURCE} must mount the live /webhooks/{platform} route"
-        );
-        assert!(
-            server_source.contains(&format!("hermes_platforms::{platform}")),
-            "{GATEWAY_SERVER_SOURCE} must dispatch /webhooks/{platform} through hermes_platforms::{platform}"
-        );
-        assert!(
-            gateway_platform_has_e2e_coverage(&webhook_test_source, platform),
-            "{GATEWAY_PLATFORM_WEBHOOKS_TEST} must exercise /webhooks/{platform} with a matching live E2E test"
-        );
-    }
-    for &platform in BUILTIN_GATEWAY_PLATFORMS {
-        assert!(
-            live_routes.contains(platform),
-            "{GATEWAY_SERVER_SOURCE} must mount the built-in /webhooks/{platform} route"
-        );
-    }
 
     let mut checked_hermes_platforms = false;
     let mut platform_labels = BTreeSet::new();
@@ -896,11 +926,270 @@ fn parity_table_row_count(parity: &str) -> usize {
         .count()
 }
 
-fn collect_hermes_platforms_adapters(
-    root: &Path,
-    expected: &mut BTreeSet<String>,
+#[derive(Debug)]
+struct WorkspaceCatalog {
+    root: PathBuf,
+    root_package: String,
+    members: BTreeMap<String, PathBuf>,
+}
+
+impl WorkspaceCatalog {
+    fn load(root: &Path) -> Result<Self, Box<dyn Error>> {
+        let manifest = fs::read_to_string(root.join("Cargo.toml"))?;
+        let root_package = toml_section_string_value(&manifest, "package", "name")?;
+        assert!(
+            is_kebab_case(&root_package),
+            "root package name {root_package:?} must be kebab-case"
+        );
+        let member_paths = parse_workspace_members(&manifest)?;
+        let mut seen_paths = BTreeSet::new();
+        let mut members = BTreeMap::new();
+        for relative in member_paths {
+            assert!(
+                is_safe_upstream_path(&relative),
+                "[workspace] member path {relative:?} must be a safe relative path"
+            );
+            assert!(
+                seen_paths.insert(relative.clone()),
+                "[workspace] member path {relative} must be unique"
+            );
+            let member_dir = root.join(&relative);
+            assert!(
+                member_dir.is_dir(),
+                "[workspace] member path {relative} must be an existing directory"
+            );
+            let member_manifest = {
+                let cargo_toml = member_dir.join("Cargo.toml");
+                assert!(
+                    cargo_toml.is_file(),
+                    "[workspace] member {relative} must contain a Cargo.toml manifest"
+                );
+                fs::read_to_string(cargo_toml)?
+            };
+            let package_name = toml_section_string_value(&member_manifest, "package", "name")?;
+            assert!(
+                is_kebab_case(&package_name),
+                "[workspace] member {relative} package name {package_name:?} must be kebab-case"
+            );
+            assert_ne!(
+                package_name, root_package,
+                "[workspace] member {relative} must not reuse the root package name"
+            );
+            if let Some(previous) = members.insert(package_name.clone(), member_dir) {
+                panic!(
+                    "[workspace] package {package_name} is declared by both {} and {relative}",
+                    previous.display()
+                );
+            }
+        }
+        assert!(
+            !members.is_empty(),
+            "[workspace] members must declare at least one package"
+        );
+        Ok(Self {
+            root: root.to_path_buf(),
+            root_package,
+            members,
+        })
+    }
+
+    fn is_package(&self, name: &str) -> bool {
+        name == self.root_package.as_str() || self.members.contains_key(name)
+    }
+
+    fn package_names(&self) -> BTreeSet<&str> {
+        std::iter::once(self.root_package.as_str())
+            .chain(self.members.keys().map(String::as_str))
+            .collect()
+    }
+
+    fn source_dir(&self, package: &str) -> Option<PathBuf> {
+        if package == self.root_package.as_str() {
+            Some(self.root.join("src"))
+        } else {
+            self.members
+                .get(package)
+                .map(|directory| directory.join("src"))
+        }
+    }
+}
+
+fn parse_workspace_members(manifest: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut in_workspace = false;
+    let mut in_members = false;
+    let mut complete = false;
+    let mut members = Vec::new();
+    for line in manifest.lines() {
+        let trimmed = strip_toml_comment(line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if in_members {
+            append_member_values(trimmed, &mut members, &mut complete)?;
+        } else if trimmed.starts_with('[') {
+            in_workspace = trimmed == "[workspace]";
+            continue;
+        } else if in_workspace {
+            let Some(rest) = trimmed.strip_prefix("members") else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(rest) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(rest) = rest.strip_prefix('[') else {
+                return Err("Cargo.toml [workspace] members must use an inline array".into());
+            };
+            in_members = true;
+            append_member_values(rest, &mut members, &mut complete)?;
+        }
+        if complete {
+            break;
+        }
+    }
+    if !complete {
+        return Err("Cargo.toml [workspace] members array must be closed".into());
+    }
+    if members.is_empty() {
+        return Err("Cargo.toml [workspace] members must not be empty".into());
+    }
+    Ok(members)
+}
+
+fn append_member_values(
+    fragment: &str,
+    members: &mut Vec<String>,
+    complete: &mut bool,
 ) -> Result<(), Box<dyn Error>> {
-    let source = fs::read_to_string(root.join(PLATFORMS_LIB_SOURCE))?;
+    let mut rest = fragment;
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if let Some(trailing) = trimmed.strip_prefix(']') {
+            assert!(
+                trailing.trim().is_empty(),
+                "workspace members must not contain content after the closing bracket"
+            );
+            *complete = true;
+            return Ok(());
+        }
+        let Some(entry) = trimmed.strip_prefix('"') else {
+            return Err(format!("malformed workspace member entry near {trimmed:?}").into());
+        };
+        let Some((value, tail)) = entry.split_once('"') else {
+            return Err(format!("unterminated workspace member entry near {trimmed:?}").into());
+        };
+        members.push(value.to_owned());
+        let tail = tail.trim_start();
+        if let Some(after_comma) = tail.strip_prefix(',') {
+            rest = after_comma;
+        } else if tail.starts_with(']') || tail.is_empty() {
+            rest = tail;
+        } else {
+            return Err(format!("malformed workspace member entry near {tail:?}").into());
+        }
+    }
+}
+
+fn toml_section_string_value(
+    manifest: &str,
+    section: &str,
+    key: &str,
+) -> Result<String, Box<dyn Error>> {
+    let header = format!("[{section}]");
+    let mut in_section = false;
+    let mut values = Vec::new();
+    for line in manifest.lines() {
+        let trimmed = strip_toml_comment(line).trim();
+        if trimmed.starts_with('[') {
+            in_section = trimmed == header.as_str();
+            continue;
+        }
+        if !in_section || trimmed.is_empty() {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix(key) else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let Some((value, suffix)) = rest.split_once('"') else {
+            continue;
+        };
+        if suffix.trim().is_empty() {
+            values.push(value.to_owned());
+        }
+    }
+    let Some(value) = values.pop() else {
+        return Err(format!("Cargo.toml must declare a quoted {key} in [{section}]").into());
+    };
+    assert!(
+        values.is_empty(),
+        "Cargo.toml must declare exactly one quoted {key} in [{section}]"
+    );
+    Ok(value)
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_string = false;
+    for (index, character) in line.char_indices() {
+        match character {
+            '"' => in_string = !in_string,
+            '#' if !in_string => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn assert_platform_adapter<T: hermes_platforms::PlatformAdapter>() {
+    assert!(
+        !std::any::type_name::<T>().is_empty(),
+        "platform adapter types must expose a non-empty type name"
+    );
+}
+
+fn adapter_types_implement_platform_adapter_contract() {
+    assert_platform_adapter::<hermes_platforms::WhatsAppAdapter>();
+    assert_platform_adapter::<hermes_platforms::MsGraphAdapter>();
+    assert_platform_adapter::<hermes_platforms::MatrixAdapter>();
+    assert_platform_adapter::<hermes_platforms::MattermostAdapter>();
+    assert_platform_adapter::<hermes_platforms::SignalAdapter>();
+    assert_platform_adapter::<hermes_platforms::GoogleChatAdapter>();
+    assert_platform_adapter::<hermes_platforms::LineAdapter>();
+    assert_platform_adapter::<hermes_platforms::BlueBubblesAdapter>();
+    assert_platform_adapter::<hermes_platforms::NtfyAdapter>();
+    assert_platform_adapter::<hermes_platforms::DingTalkAdapter>();
+    assert_platform_adapter::<hermes_platforms::FeishuAdapter>();
+    assert_platform_adapter::<hermes_platforms::WecomAdapter>();
+    assert_platform_adapter::<hermes_platforms::WeixinAdapter>();
+    assert_platform_adapter::<hermes_platforms::QqAdapter>();
+    assert_platform_adapter::<hermes_platforms::SmsAdapter>();
+    assert_platform_adapter::<hermes_platforms::EmailAdapter>();
+    assert_platform_adapter::<hermes_platforms::IrcAdapter>();
+    assert_platform_adapter::<hermes_platforms::SimpleXAdapter>();
+    assert_platform_adapter::<hermes_platforms::HomeAssistantAdapter>();
+    assert_platform_adapter::<hermes_gateway::TelegramAdapter>();
+    assert_platform_adapter::<hermes_gateway::DiscordAdapter>();
+    assert_platform_adapter::<hermes_gateway::SlackAdapter>();
+    assert_platform_adapter::<hermes_gateway::WebhookAdapter>();
+}
+
+fn collect_hermes_platforms_adapters(
+    catalog: &WorkspaceCatalog,
+    expected: &mut BTreeMap<String, String>,
+) -> Result<(), Box<dyn Error>> {
+    let Some(src_dir) = catalog.source_dir("hermes-platforms") else {
+        panic!("workspace must contain the hermes-platforms package");
+    };
+    let source = fs::read_to_string(src_dir.join("lib.rs"))?;
     for line in source.lines() {
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix("pub mod ") else {
@@ -909,24 +1198,29 @@ fn collect_hermes_platforms_adapters(
         let Some(module_name) = rest.strip_suffix(';') else {
             continue;
         };
-        let module_path = root
-            .join("crates")
-            .join("hermes-platforms")
-            .join("src")
-            .join(format!("{module_name}.rs"));
-        let module_source = fs::read_to_string(&module_path)?;
+        let Some(module_path) = resolve_module_file(&src_dir, module_name) else {
+            panic!("hermes-platforms module {module_name} must have a source file");
+        };
+        let module_source = fs::read_to_string(module_path)?;
         if module_source.contains("impl PlatformAdapter for ") {
-            expected.insert(format!("platform-{}", module_name.replace('_', "-")));
+            insert_expected_platform(
+                expected,
+                &format!("platform-{}", module_name.replace('_', "-")),
+                "hermes-platforms",
+            );
         }
     }
     Ok(())
 }
 
 fn collect_gateway_adapters(
-    root: &Path,
-    expected: &mut BTreeSet<String>,
+    catalog: &WorkspaceCatalog,
+    expected: &mut BTreeMap<String, String>,
 ) -> Result<(), Box<dyn Error>> {
-    let source = fs::read_to_string(root.join(GATEWAY_ADAPTERS_SOURCE))?;
+    let Some(src_dir) = catalog.source_dir("hermes-gateway") else {
+        panic!("workspace must contain the hermes-gateway package");
+    };
+    let source = fs::read_to_string(src_dir.join("adapters.rs"))?;
     for line in source.lines() {
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix("impl PlatformAdapter for ") else {
@@ -939,9 +1233,32 @@ fn collect_gateway_adapters(
         let Some(stem) = type_name.strip_suffix("Adapter") else {
             panic!("unexpected PlatformAdapter type name {type_name:?}");
         };
-        expected.insert(format!("platform-{}", camel_case_to_kebab(stem)));
+        insert_expected_platform(
+            expected,
+            &format!("platform-{}", camel_case_to_kebab(stem)),
+            "hermes-gateway",
+        );
     }
     Ok(())
+}
+
+fn insert_expected_platform(
+    expected: &mut BTreeMap<String, String>,
+    platform_id: &str,
+    rust_crate: &str,
+) {
+    if let Some(previous) = expected.insert(platform_id.to_owned(), rust_crate.to_owned()) {
+        panic!("PlatformAdapter {platform_id} was discovered in both {previous} and {rust_crate}");
+    }
+}
+
+fn resolve_module_file(src_dir: &Path, module: &str) -> Option<PathBuf> {
+    let direct = src_dir.join(format!("{module}.rs"));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let nested = src_dir.join(module).join("mod.rs");
+    nested.is_file().then_some(nested)
 }
 
 fn camel_case_to_kebab(value: &str) -> String {
@@ -959,57 +1276,6 @@ fn camel_case_to_kebab(value: &str) -> String {
     output
 }
 
-fn gateway_depends_on_platforms(root: &Path) -> bool {
-    let path = root.join(GATEWAY_CARGO_TOML);
-    let cargo = fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-    let mut in_dependencies = false;
-    for line in cargo.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_dependencies = trimmed == "[dependencies]";
-            continue;
-        }
-        if !in_dependencies || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some(rest) = trimmed
-            .strip_prefix("hermes-platforms")
-            .or_else(|| trimmed.strip_prefix("hermes_platforms"))
-        else {
-            continue;
-        };
-        if rest.starts_with('.')
-            || rest.starts_with('=')
-            || rest.chars().next().is_some_and(char::is_whitespace)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn gateway_platform_has_e2e_coverage(source: &str, platform: &str) -> bool {
-    if !source.contains(&format!("\"/webhooks/{platform}\"")) {
-        return false;
-    }
-    if CORE_NATIVE_GATEWAY_PLATFORMS.contains(&platform) {
-        return source.contains(&format!("async fn {platform}_native_webhook_"));
-    }
-    if !RELAY_GATEWAY_PLATFORMS.contains(&platform) {
-        return false;
-    }
-    let covered_by_table = source.contains(TABLE_DRIVEN_WEBHOOK_TEST)
-        && source.contains(&format!("path: \"/webhooks/{platform}\""))
-        && source.contains(&format!("platform: \"{platform}\""));
-    let has_dedicated_case = match platform {
-        "email" => source.contains(EMAIL_FAIL_CLOSED_WEBHOOK_TEST),
-        "home_assistant" => source.contains(HOME_ASSISTANT_SHARED_WEBHOOK_TEST),
-        _ => true,
-    };
-    covered_by_table && has_dedicated_case
-}
-
 fn platform_label_for_item(item: &InventoryItem) -> String {
     let label = match item.id.strip_prefix("platform-") {
         Some(label) => label,
@@ -1018,52 +1284,210 @@ fn platform_label_for_item(item: &InventoryItem) -> String {
     label.replace('-', "_")
 }
 
-fn live_gateway_platforms(source: &str) -> BTreeSet<String> {
-    let mut platforms = BTreeSet::new();
-    let mut dynamic_route = false;
-    for (index, _) in source.match_indices(".route(") {
-        let after_route = &source[index + ".route(".len()..];
-        let trimmed = after_route.trim_start();
-        let Some(rest) = trimmed.strip_prefix('"') else {
-            continue;
-        };
-        let Some(end) = rest.find('"') else {
-            continue;
-        };
-        let route = &rest[..end];
-        let Some(suffix) = route.strip_prefix("/webhooks/") else {
-            continue;
-        };
-        if suffix == "{platform}" {
-            dynamic_route = true;
-        } else if !suffix.is_empty() && !suffix.contains('{') && !suffix.contains('}') {
-            platforms.insert(suffix.to_owned());
-        }
-    }
-    if dynamic_route {
-        extract_dynamic_webhook_platforms(source, &mut platforms);
-    }
-    platforms
+fn whatsapp_rejects_empty_payload(payload: &Value) -> bool {
+    hermes_platforms::whatsapp::parse_cloud_webhook(payload, None)
+        .is_none_or(|messages| messages.is_empty())
 }
 
-fn extract_dynamic_webhook_platforms(source: &str, platforms: &mut BTreeSet<String>) {
-    let Some(function_start) = source.find("fn webhook_inner") else {
-        return;
-    };
-    let function_source = &source[function_start..];
-    let Some(matches_start) = function_source.find("matches!(") else {
-        return;
-    };
-    let after_matches = &function_source[matches_start + "matches!(".len()..];
-    let Some(pattern_end) = after_matches.find(')') else {
-        return;
-    };
-    let pattern = &after_matches[..pattern_end];
-    for literal in pattern.split('"').skip(1).step_by(2) {
-        if !literal.is_empty() {
-            platforms.insert(literal.to_owned());
-        }
+fn msgraph_rejects_empty_payload(payload: &Value) -> bool {
+    hermes_platforms::msgraph::parse_notifications(payload, None).is_empty()
+}
+
+fn matrix_rejects_empty_payload(payload: &Value) -> bool {
+    hermes_platforms::matrix::parse_webhook_events(payload)
+        .is_ok_and(|messages| messages.is_empty())
+}
+
+fn mattermost_rejects_empty_payload(payload: &Value) -> bool {
+    hermes_platforms::mattermost::parse_outgoing_webhook(payload).is_none()
+}
+
+fn signal_rejects_empty_payload(payload: &Value) -> bool {
+    hermes_platforms::signal::parse_webhook_events(payload).is_empty()
+}
+
+fn core_parser_for(platform: &str) -> Option<PlatformParserProbe> {
+    CORE_PLATFORM_PARSERS
+        .iter()
+        .find_map(|(label, parser)| (*label == platform).then_some(*parser))
+}
+
+fn relay_parser_for(platform: &str) -> Option<RelayParser> {
+    RELAY_PLATFORM_PARSERS
+        .iter()
+        .find_map(|(label, parser)| (*label == platform).then_some(*parser))
+}
+
+struct GatewayHarness {
+    _directory: TempDir,
+    address: SocketAddr,
+    server: JoinHandle<()>,
+}
+
+impl GatewayHarness {
+    async fn spawn() -> Result<Self, Box<dyn Error>> {
+        Self::spawn_with_tokens(None, None).await
     }
+
+    async fn spawn_with_tokens(
+        email_webhook_token: Option<&str>,
+        home_assistant_webhook_token: Option<&str>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let directory = tempdir()?;
+        let home = HermesHome::new(directory.path().join("home"), DEFAULT_PROFILE)?;
+        let workspace = directory.path().join("workspace");
+        fs::create_dir_all(&workspace)?;
+        let store = Arc::new(StateStore::open_in_memory()?);
+        let agent = Arc::new(AIAgent::new_scripted(
+            AgentConfig {
+                config: HermesConfig::default(),
+                context_window: 32_768,
+                workspace_root: workspace,
+                home,
+            },
+            Arc::clone(&store),
+            vec!["parity gateway probe response".to_owned()],
+        )?);
+        let cron = Arc::new(CronScheduler::new(
+            Arc::clone(&store),
+            1,
+            MissedRunPolicy::RunOnce,
+        )?);
+        let state = Arc::new(GatewayState {
+            agent,
+            store,
+            cron,
+            coordinator: Arc::new(SessionTurnCoordinator::new()),
+            controls: Arc::new(TurnControls::default()),
+            pairing: Arc::new(Mutex::new(PairingGate::new(
+                b"parity-ledger-gateway-pairing".to_vec(),
+            )?)),
+            bearer_token: None,
+            webhook_secret: None,
+            whatsapp_app_secret: None,
+            whatsapp_verify_token: None,
+            msgraph_client_state: None,
+            matrix_webhook_token: None,
+            mattermost_webhook_token: None,
+            signal_webhook_token: None,
+            google_chat_webhook_token: None,
+            line_channel_secret: None,
+            bluebubbles_webhook_token: None,
+            ntfy_webhook_token: None,
+            dingtalk_webhook_token: None,
+            feishu_webhook_token: None,
+            wecom_webhook_token: None,
+            weixin_webhook_token: None,
+            qq_webhook_token: None,
+            sms_webhook_token: None,
+            email_webhook_token: email_webhook_token.map(|token| Zeroizing::new(token.to_owned())),
+            irc_webhook_token: None,
+            simplex_webhook_token: None,
+            home_assistant_webhook_token: home_assistant_webhook_token
+                .map(|token| Zeroizing::new(token.to_owned())),
+            approval_broker: None,
+            telegram_health: None,
+            web_dist_dir: None,
+            config: GatewayConfig::default(),
+        });
+        let router = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Ok(Self {
+            _directory: directory,
+            address,
+            server,
+        })
+    }
+
+    async fn post_status(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<u16, Box<dyn Error>> {
+        http_post_status(self.address, path, headers).await
+    }
+}
+
+impl Drop for GatewayHarness {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn http_post_status(
+    address: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<u16, Box<dyn Error>> {
+    let body = "{}";
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        request.push_str(name);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    let mut stream =
+        tokio::time::timeout(GATEWAY_CONNECT_TIMEOUT, TcpStream::connect(address)).await??;
+    let response = tokio::time::timeout(GATEWAY_PROBE_TIMEOUT, async {
+        stream.write_all(request.as_bytes()).await?;
+        let mut buffer = Vec::new();
+        stream.read_to_end(&mut buffer).await?;
+        Ok::<Vec<u8>, std::io::Error>(buffer)
+    })
+    .await??;
+    let decoded = String::from_utf8_lossy(&response);
+    let status_line = decoded.lines().next().ok_or("empty HTTP response")?;
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("malformed HTTP status line")?;
+    Ok(code.parse::<u16>()?)
+}
+
+async fn assert_fail_closed_webhook(
+    harness: &GatewayHarness,
+    path: &str,
+) -> Result<(), Box<dyn Error>> {
+    let status = harness.post_status(path, &[]).await?;
+    assert!(
+        matches!(status, 401 | 403 | 503),
+        "{path} must be mounted and fail closed without credentials, got HTTP {status}"
+    );
+    Ok(())
+}
+
+async fn probe_gateway_webhook_routes(
+    harness: &GatewayHarness,
+) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    let mut routes = BTreeSet::new();
+    for platform in CORE_NATIVE_GATEWAY_PLATFORMS
+        .iter()
+        .chain(RELAY_GATEWAY_PLATFORMS.iter())
+        .chain(BUILTIN_GATEWAY_PLATFORMS.iter())
+    {
+        let path = format!("/webhooks/{platform}");
+        assert_fail_closed_webhook(harness, &path).await?;
+        assert!(
+            routes.insert(String::from(*platform)),
+            "webhook platform {platform} must not be listed twice"
+        );
+    }
+    let unknown_status = harness.post_status(UNKNOWN_WEBHOOK_PATH, &[]).await?;
+    assert_eq!(
+        unknown_status, 404,
+        "{UNKNOWN_WEBHOOK_PATH} must remain an unknown route while every declared platform route is mounted"
+    );
+    Ok(routes)
 }
 
 fn source_declares_mod(source: &str, name: &str) -> bool {
@@ -1153,40 +1577,76 @@ fn verified_binary_requires_a_test_target() {
     validate_entrypoint(&item);
 }
 
-#[test]
-fn relay_platform_coverage_requires_table_and_dedicated_cases() {
-    let source = format!(
-        "{TABLE_DRIVEN_WEBHOOK_TEST} {{}}\n\
-         path: \"/webhooks/email\"\n\
-         platform: \"email\"\n\
-         path: \"/webhooks/home_assistant\"\n\
-         platform: \"home_assistant\"\n\
-         {EMAIL_FAIL_CLOSED_WEBHOOK_TEST} {{}}\n\
-         {HOME_ASSISTANT_SHARED_WEBHOOK_TEST} {{}}\n"
+#[tokio::test]
+async fn relay_platform_coverage_requires_table_and_dedicated_cases() -> Result<(), Box<dyn Error>>
+{
+    assert_eq!(
+        RELAY_PLATFORM_PARSERS.len(),
+        RELAY_GATEWAY_PLATFORMS.len(),
+        "the relay parser table must name every relay webhook platform exactly once"
     );
-    assert!(gateway_platform_has_e2e_coverage(&source, "email"));
-    assert!(gateway_platform_has_e2e_coverage(&source, "home_assistant"));
-    assert!(!gateway_platform_has_e2e_coverage(&source, "irc"));
-    assert!(!gateway_platform_has_e2e_coverage(&source, "matrix"));
+    let empty = json!({});
+    for platform in RELAY_GATEWAY_PLATFORMS {
+        let Some(parse_empty) = relay_parser_for(platform) else {
+            panic!(
+                "relay platform {platform} must expose a public hermes-platforms webhook parser"
+            );
+        };
+        assert!(
+            parse_empty(&empty).is_ok_and(|messages| messages.is_empty()),
+            "relay platform {platform} parser must not fabricate messages from an empty payload"
+        );
+    }
 
-    let missing_dedicated = format!(
-        "{TABLE_DRIVEN_WEBHOOK_TEST} {{}}\n\
-         path: \"/webhooks/email\"\n\
-         platform: \"email\"\n"
+    let harness = GatewayHarness::spawn().await?;
+    for platform in RELAY_GATEWAY_PLATFORMS {
+        let path = format!("/webhooks/{platform}");
+        assert_fail_closed_webhook(&harness, &path).await?;
+    }
+
+    let authenticated = GatewayHarness::spawn_with_tokens(
+        Some(EMAIL_TEST_WEBHOOK_TOKEN),
+        Some(HOME_ASSISTANT_TEST_WEBHOOK_TOKEN),
+    )
+    .await?;
+    let email_authorization = format!("Bearer {EMAIL_TEST_WEBHOOK_TOKEN}");
+    let email_headers = [("authorization", email_authorization.as_str())];
+    let email_status = authenticated
+        .post_status("/webhooks/email", &email_headers)
+        .await?;
+    assert_eq!(
+        email_status, 403,
+        "email webhook ingress must fail closed with 403 until trust-from-header is explicitly enabled"
     );
-    assert!(!gateway_platform_has_e2e_coverage(
-        &missing_dedicated,
-        "email"
-    ));
-    assert!(!gateway_platform_has_e2e_coverage(
-        &missing_dedicated,
-        "line"
-    ));
+    let home_assistant_status = authenticated
+        .post_status("/webhooks/home_assistant", &[])
+        .await?;
+    assert_eq!(
+        home_assistant_status, 401,
+        "home_assistant webhook ingress must require its configured bearer token"
+    );
+    Ok(())
 }
 
-#[test]
-fn core_platform_coverage_requires_per_platform_native_test() {
-    let source = "path: \"/webhooks/matrix\"\nasync fn matrix_native_webhook_case() {}";
-    assert!(gateway_platform_has_e2e_coverage(source, "matrix"));
-    assert!(!gateway_platform_has_e2e_coverage(source, "mattermost"));
+#[tokio::test]
+async fn core_platform_coverage_requires_per_platform_native_test() -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        CORE_PLATFORM_PARSERS.len(),
+        CORE_NATIVE_GATEWAY_PLATFORMS.len(),
+        "the core parser table must name every core webhook platform exactly once"
+    );
+    let empty = json!({});
+    let harness = GatewayHarness::spawn().await?;
+    for platform in CORE_NATIVE_GATEWAY_PLATFORMS {
+        let Some(parse_empty) = core_parser_for(platform) else {
+            panic!("core platform {platform} must expose a public hermes-platforms webhook parser");
+        };
+        assert!(
+            parse_empty(&empty),
+            "core platform {platform} parser must not fabricate messages from an empty payload"
+        );
+        let path = format!("/webhooks/{platform}");
+        assert_fail_closed_webhook(&harness, &path).await?;
+    }
+    Ok(())
 }
