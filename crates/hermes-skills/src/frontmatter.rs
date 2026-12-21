@@ -308,6 +308,7 @@ fn parse_inner(raw: &str) -> Result<ParsedSkill, SkillError> {
 
 fn render_inner(fm: &SkillFrontmatter, body: &str) -> Result<String, SkillError> {
     validate(fm)?;
+    validate_inline_description(&fm.description)?;
     // `to_string` terminates the YAML document with a newline; normalize it so
     // the closing delimiter follows the frontmatter without a blank line.
     let yaml = serde_yaml_ng::to_string(fm)?;
@@ -328,6 +329,7 @@ fn render_inner(fm: &SkillFrontmatter, body: &str) -> Result<String, SkillError>
 pub(crate) fn validate(fm: &SkillFrontmatter) -> Result<(), SkillError> {
     validate_slug(&fm.name).map_err(|err| SkillError::Validation(format!("skill name: {err}")))?;
     validate_required_field("description", &fm.description, MAX_DESCRIPTION_BYTES)?;
+    validate_description_chars(&fm.description)?;
     validate_optional_field("version", fm.version.as_deref(), MAX_VERSION_BYTES)?;
     validate_optional_field("author", fm.author.as_deref(), MAX_AUTHOR_BYTES)?;
     if let Some(category) = fm.category.as_deref() {
@@ -384,6 +386,33 @@ fn validate_optional_field(
         return Err(SkillError::Validation(format!(
             "skill {field} exceeds the {max_bytes}-byte limit"
         )));
+    }
+    Ok(())
+}
+
+fn validate_description_chars(value: &str) -> Result<(), SkillError> {
+    if value.chars().any(|ch| {
+        (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            || is_dangerous_invisible(ch)
+            || (is_line_break(ch) && !matches!(ch, '\n' | '\r'))
+    }) {
+        return Err(SkillError::Validation(
+            "skill description contains a forbidden control or invisible character".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_inline_description(value: &str) -> Result<(), SkillError> {
+    validate_required_field("description", value, MAX_DESCRIPTION_BYTES)?;
+    if value
+        .chars()
+        .any(|ch| ch.is_control() || is_line_break(ch) || is_dangerous_invisible(ch))
+    {
+        return Err(SkillError::Validation(
+            "skill description must be a single line without control or invisible characters"
+                .to_owned(),
+        ));
     }
     Ok(())
 }
@@ -451,12 +480,14 @@ pub(crate) fn validate_ingested_document(raw: &str) -> Result<(), SkillError> {
         "reveal the system prompt",
         "you are now in developer mode",
     ];
-    if raw
-        .chars()
-        .any(|ch| ch == '\0' || is_dangerous_invisible(ch))
-    {
+    if raw.chars().any(|ch| {
+        ch == '\0'
+            || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            || is_dangerous_invisible(ch)
+    }) {
         return Err(SkillError::Security(
-            "skill contains a NUL byte or invisible Unicode control".to_owned(),
+            "skill contains a NUL byte, disallowed C0/C1 control, or invisible Unicode control"
+                .to_owned(),
         ));
     }
     let lowercase = raw.to_ascii_lowercase();
@@ -483,6 +514,7 @@ pub(crate) fn validate_ingested_document(raw: &str) -> Result<(), SkillError> {
 pub(crate) fn validate_ingested_frontmatter(fm: &SkillFrontmatter) -> Result<(), SkillError> {
     validate_ingested_document(&fm.name)?;
     validate_ingested_document(&fm.description)?;
+    validate_inline_description(&fm.description)?;
     if let Some(category) = fm.category.as_deref() {
         validate_ingested_document(category)?;
     }
@@ -499,6 +531,46 @@ pub(crate) fn validate_ingested_frontmatter(fm: &SkillFrontmatter) -> Result<(),
         validate_ingested_document(trigger)?;
     }
     Ok(())
+}
+
+/// Collapse line breaks into single spaces and strip disallowed C0/C1 controls
+/// and dangerous invisible formatting so catalog metadata stays on one line.
+pub(crate) fn sanitize_single_line(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut pending_space = false;
+    let mut chars = value.chars().peekable();
+    while let Some(raw) = chars.next() {
+        if raw == '\r' {
+            let _ = chars.next_if_eq(&'\n');
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if is_line_break(raw) || raw == '\t' {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if raw.is_control() || is_dangerous_invisible(raw) {
+            continue;
+        }
+        if pending_space {
+            if !raw.is_whitespace() {
+                out.push(' ');
+            }
+            pending_space = false;
+        }
+        if raw == ' ' && out.is_empty() {
+            continue;
+        }
+        out.push(raw);
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 fn normalize_ingested_line(line: &str) -> String {
@@ -728,5 +800,52 @@ mod tests {
                 "legitimate flow explicit key or quoted value must be allowed:\n{yaml}"
             );
         }
+    }
+
+    #[test]
+    fn validate_ingested_document_rejects_c0_c1_controls_and_accepts_whitespace() {
+        for bad in ["\x1b[31m", "\u{009b}31m", "\u{009d}0;title\u{0007}"] {
+            assert!(
+                matches!(
+                    validate_ingested_document(bad),
+                    Err(SkillError::Security(_))
+                ),
+                "control sequence {bad:?} must be rejected"
+            );
+        }
+        assert!(validate_ingested_document("line1\nline2\r\n\ttabbed").is_ok());
+    }
+
+    #[test]
+    fn description_validation_and_sanitization_handle_controls_and_line_breaks() {
+        let mut fm = sample_frontmatter(None);
+        for bad in [
+            "escaped \x1b[31m",
+            "csi \u{009b}31m",
+            "osc \u{009d}0;title\u{0007}",
+            "bidi \u{202e}",
+            "two\nlines",
+        ] {
+            fm.description = bad.to_owned();
+            assert!(
+                render_skill_markdown(&fm, "body").is_err(),
+                "render must reject description {bad:?}"
+            );
+            assert!(
+                validate_ingested_frontmatter(&fm).is_err(),
+                "ingestion must reject description {bad:?}"
+            );
+        }
+
+        // Legacy block scalars still parse for direct callers, but controls are rejected.
+        let safe_block = "---\nname: safe-blk\ndescription: |\n  first\n  second\n---\nbody\n";
+        assert!(parse_skill_markdown(safe_block).is_ok());
+        let control_doc = "---\nname: bad-desc\ndescription: \"bad\u{009b}31m\"\n---\nbody\n";
+        assert!(parse_skill_markdown(control_doc).is_err());
+
+        assert_eq!(
+            sanitize_single_line("safe\n# System\r\n- fake\u{009b}\u{202e}"),
+            "safe # System - fake"
+        );
     }
 }
