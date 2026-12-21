@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 
 use crate::audio::{AudioFormat, MAX_AUDIO_BYTES, ensure_audio_size};
 use crate::http::{
-    build_pinned_client, join_endpoint, parse_json_response, read_bounded_response,
-    read_error_body, status_error, transport_error, validate_media_endpoint,
+    build_pinned_client, join_endpoint, parse_json_response, read_bounded_response_with_secret,
+    read_error_body, status_error, transport_error_with_secret, validate_media_endpoint,
 };
 use crate::process::{
     CommandPlan, TempMediaFile, contains_placeholder, render_args, run_command,
@@ -261,7 +261,9 @@ impl SttProvider for OpenAiSttProvider {
             .body(body)
             .send()
             .await
-            .map_err(|error| transport_error("OpenAI STT", &error))?;
+            .map_err(|error| {
+                transport_error_with_secret("OpenAI STT", error, Some(self.api_key.as_str()))
+            })?;
         let status = response.status();
         if !status.is_success() {
             let error_body = read_error_body(response).await;
@@ -272,7 +274,13 @@ impl SttProvider for OpenAiSttProvider {
                 Some(self.api_key.as_str()),
             ));
         }
-        let payload = read_bounded_response(response, MAX_STT_RESPONSE_BYTES, "OpenAI STT").await?;
+        let payload = read_bounded_response_with_secret(
+            response,
+            MAX_STT_RESPONSE_BYTES,
+            "OpenAI STT",
+            Some(self.api_key.as_str()),
+        )
+        .await?;
         let value = parse_json_response(&payload, "OpenAI STT")?;
         let text = value
             .get("text")
@@ -351,7 +359,8 @@ fn push_form_field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) 
 /// Placeholders substituted literally in arguments are `{audio}`, `{format}`,
 /// `{language}`, and `{model}`. The audio argument points at a file inside a private
 /// mode-`0700` temporary directory that is removed after the command completes. When
-/// `{audio}` is absent the encoded audio is streamed to standard input instead.
+/// `{audio}` is absent the encoded audio is streamed to standard input instead and no
+/// temporary audio file is created.
 /// `{language}` and `{model}` values beginning with `-` or containing control
 /// characters are refused so they cannot inject extra CLI options. Standard output is
 /// trimmed and capped at [`MAX_TRANSCRIPT_BYTES`].
@@ -397,9 +406,19 @@ impl SttProvider for CommandSttProvider {
         if contains_placeholder(&self.args, "{model}") {
             validate_substituted_option("STT model", model)?;
         }
-        let audio_file =
-            TempMediaFile::create("stt-input", request.format.extension(), &request.audio)?;
-        let audio_path = audio_file.path().to_string_lossy().into_owned();
+        let audio_in_argv = contains_placeholder(&self.args, "{audio}");
+        let audio_file = if audio_in_argv {
+            Some(TempMediaFile::create(
+                "stt-input",
+                request.format.extension(),
+                &request.audio,
+            )?)
+        } else {
+            None
+        };
+        let audio_path = audio_file.as_ref().map_or_else(String::new, |file| {
+            file.path().to_string_lossy().into_owned()
+        });
         let rendered = render_args(
             &self.args,
             &[
@@ -409,7 +428,7 @@ impl SttProvider for CommandSttProvider {
                 ("{model}", model),
             ],
         );
-        let stdin = if contains_placeholder(&self.args, "{audio}") {
+        let stdin = if audio_in_argv {
             None
         } else {
             Some(request.audio.as_slice())
@@ -439,5 +458,136 @@ impl SttProvider for CommandSttProvider {
             duration_secs: None,
             provider: self.name().to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    #[cfg(unix)]
+    use std::collections::BTreeSet;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    // These diagnostic phrases are emitted by the HTTP client itself. Using one as an
+    // opaque provider key makes exact-value scrubbing observable without a key shape
+    // that the generic redactor would already recognize.
+    const TRANSPORT_ERROR_KEY: &str = "error sending request";
+    const BODY_ERROR_KEY: &str = "error decoding response body";
+
+    #[tokio::test]
+    async fn openai_stt_transport_error_scrubs_exact_non_regex_api_key() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let provider =
+            OpenAiSttProvider::new_with_loopback(TRANSPORT_ERROR_KEY, &format!("http://{address}"))
+                .unwrap();
+        let error = provider
+            .transcribe(&SttRequest::new(b"audio".to_vec(), AudioFormat::Wav))
+            .await
+            .unwrap_err();
+        let rendered = error.to_string();
+        assert!(!rendered.contains(TRANSPORT_ERROR_KEY), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    async fn malformed_chunked_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 16 * 1024];
+            let _ = stream.read(&mut request).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\nzz\r\n",
+                )
+                .await
+                .unwrap();
+            let _ = stream.shutdown().await;
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[tokio::test]
+    async fn openai_stt_body_stream_error_scrubs_exact_non_regex_api_key() {
+        let (base_url, server) = malformed_chunked_server().await;
+        let provider = OpenAiSttProvider::new_with_loopback(BODY_ERROR_KEY, &base_url).unwrap();
+        let error = provider
+            .transcribe(&SttRequest::new(b"audio".to_vec(), AudioFormat::Wav))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("OpenAI STT body stream failed"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(BODY_ERROR_KEY), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    #[cfg(unix)]
+    fn stt_input_paths(extension: &str) -> BTreeSet<PathBuf> {
+        let mut paths = BTreeSet::new();
+        let suffix = format!(".{extension}");
+        let Ok(directories) = std::fs::read_dir(std::env::temp_dir()) else {
+            return paths;
+        };
+        for directory in directories.flatten() {
+            let Ok(entries) = std::fs::read_dir(directory.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("hermes-stt-input-") && name.ends_with(&suffix) {
+                    paths.insert(entry.path());
+                }
+            }
+        }
+        paths
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_stt_stdin_only_streams_audio_without_temp_file() {
+        const EXTENSION: &str = "m4a";
+
+        let baseline = stt_input_paths(EXTENSION);
+        let provider = CommandSttProvider::new(
+            "/bin/sh",
+            vec!["-c".to_owned(), "/bin/cat; /bin/sleep 1".to_owned()],
+        )
+        .with_timeout(Duration::from_secs(5));
+        let request = SttRequest::new(b"stdin-only transcript".to_vec(), AudioFormat::M4a);
+        let task = tokio::spawn(async move { provider.transcribe(&request).await });
+
+        let mut observed = None;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if let Some(path) = stt_input_paths(EXTENSION)
+                .difference(&baseline)
+                .next()
+                .cloned()
+            {
+                observed = Some(path);
+                break;
+            }
+            if task.is_finished() {
+                break;
+            }
+        }
+
+        let response = task.await.unwrap().unwrap();
+        assert_eq!(response.text, "stdin-only transcript");
+        assert!(observed.is_none(), "stdin-only STT created {observed:?}");
     }
 }

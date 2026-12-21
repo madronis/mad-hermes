@@ -349,30 +349,31 @@ pub(crate) fn validate_substituted_option(label: &str, value: &str) -> HermesRes
 
 /// Reject `{text}` values that would become a leading `-` option argument.
 ///
-/// Text delivered on standard input (no `{text}` placeholder) never reaches argv. If
-/// the placeholder starts an argv token, the value is accepted only when an earlier
-/// template argument is the literal `--` end-of-options marker. Literal prefixes
-/// before the placeholder keep the value inside one token, so they are not option
-/// injection.
-pub(crate) fn validate_text_argument(template: &[String], text: &str) -> HermesResult<()> {
+/// Text delivered on standard input (no `{text}` placeholder) never reaches argv. A
+/// `{text}` value is accepted only when an earlier template argument is the literal
+/// `--` end-of-options marker or when the template renders a non-empty prefix before
+/// the placeholder. Prefix placeholders are resolved with the same `values` used for
+/// the final argv rendering, so a generated format, output path, or optional voice
+/// keeps the text inside a single token, while an empty optional value does not.
+pub(crate) fn validate_text_argument(
+    template: &[String],
+    text: &str,
+    values: &[(&str, &str)],
+) -> HermesResult<()> {
     if !text.starts_with('-') {
         return Ok(());
     }
-    let mut unguarded = false;
     for (index, argument) in template.iter().enumerate() {
         let Some(position) = argument.find("{text}") else {
             continue;
         };
         let guarded = template[..index].iter().any(|argument| argument == "--");
-        if position == 0 && !guarded {
-            unguarded = true;
+        if !guarded && render_template(&argument[..position], values).is_empty() {
+            return Err(HermesError::Validation(
+                "command text must not start with '-' unless the template inserts it after '--' or receives it on stdin"
+                    .to_owned(),
+            ));
         }
-    }
-    if unguarded {
-        return Err(HermesError::Validation(
-            "command text must not start with '-' unless the template inserts it after '--' or receives it on stdin"
-                .to_owned(),
-        ));
     }
     Ok(())
 }
@@ -547,6 +548,83 @@ pub(crate) fn read_file_bounded(path: &Path, limit: usize, label: &str) -> Herme
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_text_argument_rejects_text_after_empty_voice() {
+        let template = vec!["{voice}{text}".to_owned()];
+        let values = [("{voice}", ""), ("{text}", "-o/tmp/x")];
+        let error = validate_text_argument(&template, "-o/tmp/x", &values).unwrap_err();
+        assert!(matches!(&error, HermesError::Validation(_)), "{error:?}");
+    }
+
+    #[test]
+    fn validate_text_argument_rejects_any_unguarded_empty_rendered_prefix() {
+        let values = [("{voice}", ""), ("{model}", ""), ("{text}", "-o/tmp/x")];
+        let templates = [
+            vec!["{text}".to_owned()],
+            vec!["{model}{text}".to_owned()],
+            vec!["{voice}{model}{text}".to_owned()],
+        ];
+        for template in templates {
+            let error = validate_text_argument(&template, "-o/tmp/x", &values).unwrap_err();
+            assert!(matches!(&error, HermesError::Validation(_)), "{error:?}");
+        }
+
+        let empty_output = [("{output}", ""), ("{text}", "-o/tmp/x")];
+        let template = vec!["{output}{text}".to_owned()];
+        let error = validate_text_argument(&template, "-o/tmp/x", &empty_output).unwrap_err();
+        assert!(matches!(&error, HermesError::Validation(_)), "{error:?}");
+
+        let template = vec![
+            "{voice}{text}".to_owned(),
+            "--".to_owned(),
+            "{text}".to_owned(),
+        ];
+        let error = validate_text_argument(&template, "-o/tmp/x", &values).unwrap_err();
+        assert!(matches!(&error, HermesError::Validation(_)), "{error:?}");
+
+        let template = vec!["prefix={text}".to_owned()];
+        assert!(validate_text_argument(&template, "-o/tmp/x", &values).is_ok());
+    }
+
+    #[test]
+    fn validate_text_argument_allows_text_after_non_empty_voice() {
+        let template = vec!["{voice}{text}".to_owned()];
+        let values = [("{voice}", "alloy"), ("{text}", "-safe")];
+        assert!(validate_text_argument(&template, "-safe", &values).is_ok());
+        assert_eq!(
+            render_args(&template, &values),
+            vec!["alloy-safe".to_owned()]
+        );
+    }
+
+    #[test]
+    fn validate_text_argument_allows_text_after_non_empty_format() {
+        let template = vec!["{format}{text}".to_owned()];
+        let values = [("{format}", "mp3"), ("{text}", "-safe")];
+        assert!(validate_text_argument(&template, "-safe", &values).is_ok());
+        assert_eq!(render_args(&template, &values), vec!["mp3-safe".to_owned()]);
+    }
+
+    #[test]
+    fn validate_text_argument_allows_text_after_non_empty_output() {
+        let output = TempMediaFile::reserve("tts-output", "mp3").unwrap();
+        let output_path = output.path().to_string_lossy().into_owned();
+        let template = vec!["{output}{text}".to_owned()];
+        let values = [("{output}", output_path.as_str()), ("{text}", "-safe")];
+        assert!(validate_text_argument(&template, "-safe", &values).is_ok());
+        assert_eq!(
+            render_args(&template, &values),
+            vec![format!("{output_path}-safe")]
+        );
+    }
+
+    #[test]
+    fn validate_text_argument_allows_text_after_double_dash_guard() {
+        let template = vec!["--".to_owned(), "{voice}{text}".to_owned()];
+        let values = [("{voice}", ""), ("{text}", "-safe")];
+        assert!(validate_text_argument(&template, "-safe", &values).is_ok());
+    }
 
     #[test]
     fn read_file_bounded_accepts_absolute_temp_media_paths() {

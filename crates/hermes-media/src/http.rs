@@ -439,6 +439,7 @@ pub(crate) fn strip_control_chars(text: &str) -> String {
 }
 
 /// Convert a reqwest transport failure into a URL-stripped, redacted provider error.
+#[cfg(test)]
 pub(crate) fn transport_error(provider: &str, error: &reqwest::Error) -> HermesError {
     let mut message = error.to_string();
     if let Some(url) = error.url() {

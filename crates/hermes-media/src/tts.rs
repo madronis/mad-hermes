@@ -617,9 +617,10 @@ impl TtsProvider for ElevenLabsTtsProvider {
 /// `{format}`, `{voice}`, and `{model}`. When `{output}` is present the child writes
 /// encoded audio there; otherwise standard output is treated as audio. When `{text}`
 /// is absent the request text is streamed to standard input, which also avoids argv
-/// option injection. A `{text}` value beginning with `-` is refused unless the
-/// template inserts it immediately after a literal `--`; `{voice}` and `{model}`
-/// values beginning with `-` or containing control characters are always refused.
+/// option injection. A `{text}` value beginning with `-` is refused when the rendered
+/// prefix before it is empty unless the template inserts it after a literal `--`;
+/// `{voice}` and `{model}` values beginning with `-` or containing control characters
+/// are always refused.
 #[derive(Debug, Clone)]
 pub struct CommandTtsProvider {
     program: String,
@@ -670,7 +671,6 @@ impl TtsProvider for CommandTtsProvider {
         if contains_placeholder(&self.args, "{model}") {
             validate_substituted_option("TTS model", model)?;
         }
-        validate_text_argument(&self.args, &request.text)?;
         let output_file = if contains_placeholder(&self.args, "{output}") {
             Some(TempMediaFile::reserve("tts", self.format.extension())?)
         } else {
@@ -679,16 +679,15 @@ impl TtsProvider for CommandTtsProvider {
         let output_path = output_file.as_ref().map_or_else(String::new, |file| {
             file.path().to_string_lossy().into_owned()
         });
-        let rendered = render_args(
-            &self.args,
-            &[
-                ("{text}", request.text.as_str()),
-                ("{output}", output_path.as_str()),
-                ("{format}", self.format.as_str()),
-                ("{voice}", voice),
-                ("{model}", model),
-            ],
-        );
+        let replacements = [
+            ("{text}", request.text.as_str()),
+            ("{output}", output_path.as_str()),
+            ("{format}", self.format.as_str()),
+            ("{voice}", voice),
+            ("{model}", model),
+        ];
+        validate_text_argument(&self.args, &request.text, &replacements)?;
+        let rendered = render_args(&self.args, &replacements);
         let text_in_argv = contains_placeholder(&self.args, "{text}");
         let stdin = if text_in_argv {
             None
