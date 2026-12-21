@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-//! Real-subprocess binary E2E checks for native WhatsApp and Microsoft Graph
-//! platform webhooks served by `hermes gateway serve`.
+//! Real-subprocess binary E2E checks for native platform webhooks served by
+//! `hermes gateway serve`.
 //!
 //! Each test runs the compiled `hermes` binary against an isolated `HERMES_HOME`
 //! with an on-disk SQLite `state.db`, verifies fail-closed authentication and
 //! authenticated dispatch against a loopback mock OpenAI-compatible endpoint,
 //! and proves replay deduplication survives a full process restart.
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::net::{SocketAddr, TcpListener};
@@ -24,13 +25,16 @@ use axum::{Json, Router};
 use hermes_security::Redactor;
 use hermes_storage::{StateStore, WebhookEventClaim};
 use serde_json::{Value, json};
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
 type TestResult<T> = Result<T, Box<dyn Error>>;
+
+const GATEWAY_SPAWN_ATTEMPTS: usize = 5;
+const WEBHOOK_LEASE_SECS: i64 = 86_400;
 
 const WHATSAPP_APP_SECRET: &str = "wa-e2e-app-secret";
 const WHATSAPP_VERIFY_TOKEN: &str = "wa-e2e-verify";
@@ -40,12 +44,43 @@ const MSGRAPH_TENANT_ID: &str = "tenant-e2e";
 const WHATSAPP_WEBHOOK_PATH: &str = "/webhooks/whatsapp";
 const MSGRAPH_WEBHOOK_PATH: &str = "/webhooks/msgraph";
 const ALLOW_BOTH: &str = "    - \"whatsapp:15550001\"\n    - \"msgraph:user-1\"\n";
-const WHATSAPP_EVENT_ID: &str = "wamid.wave37-e2e";
-const MSGRAPH_EVENT_ID: &str = "teams-message-wave37-e2e";
-const WHATSAPP_PROMPT: &str = "hello from the wave37 whatsapp binary harness";
-const MSGRAPH_PROMPT: &str = "hello from the wave37 msgraph binary harness";
-const WHATSAPP_REPLY: &str = "wave37-whatsapp-binary-reply";
-const MSGRAPH_REPLY: &str = "wave37-msgraph-binary-reply";
+const WHATSAPP_EVENT_ID: &str = "wamid.e2e-binary-event";
+const MSGRAPH_EVENT_ID: &str = "teams-message-e2e-binary-event";
+const WHATSAPP_PROMPT: &str = "whatsapp binary e2e prompt";
+const MSGRAPH_PROMPT: &str = "msgraph binary e2e prompt";
+const WHATSAPP_REPLY: &str = "whatsapp-binary-e2e-reply";
+const MSGRAPH_REPLY: &str = "msgraph-binary-e2e-reply";
+
+const LINE_CHANNEL_SECRET: &str = "line-e2e-channel-secret";
+const LINE_CHANNEL_ACCESS_TOKEN: &str = "line-e2e-access-token";
+const LINE_USER_ID: &str = "Ue2elineuser";
+const LINE_EVENT_ID: &str = "line-e2e-event-1";
+const LINE_WEBHOOK_PATH: &str = "/webhooks/line";
+const LINE_PROMPT: &str = "line binary e2e prompt";
+const LINE_REPLY: &str = "line-binary-e2e-reply";
+const LINE_ALLOW: &str = "    - \"line:Ue2elineuser\"\n";
+
+const EMAIL_WEBHOOK_TOKEN: &str = "email-e2e-webhook-token";
+const EMAIL_SENDER: &str = "sender@example.invalid";
+const EMAIL_MESSAGE_ID: &str = "email-e2e-message-1";
+const EMAIL_WEBHOOK_PATH: &str = "/webhooks/email";
+const EMAIL_PROMPT: &str = "email binary e2e prompt";
+const EMAIL_REPLY: &str = "email-binary-e2e-reply";
+const EMAIL_ALLOW: &str = "    - \"email:sender@example.invalid\"\n";
+
+const HOME_ASSISTANT_WEBHOOK_TOKEN: &str = "home-assistant-e2e-webhook-token";
+const HOME_ASSISTANT_USER_ID: &str = "user_e2e";
+const HOME_ASSISTANT_KITCHEN_ENTITY: &str = "light.kitchen";
+const HOME_ASSISTANT_GARAGE_ENTITY: &str = "switch.garage";
+const HOME_ASSISTANT_APPROVAL_EVENT_ID: &str = "ha-e2e-approval-1";
+const HOME_ASSISTANT_KITCHEN_EVENT_ID: &str = "ha-e2e-kitchen-1";
+const HOME_ASSISTANT_GARAGE_EVENT_ID: &str = "ha-e2e-garage-1";
+const HOME_ASSISTANT_WEBHOOK_PATH: &str = "/webhooks/home_assistant";
+const HOME_ASSISTANT_KITCHEN_PROMPT: &str = "home assistant kitchen e2e prompt";
+const HOME_ASSISTANT_GARAGE_PROMPT: &str = "home assistant garage e2e prompt";
+const HOME_ASSISTANT_REPLY: &str = "home-assistant-binary-e2e-reply";
+const HOME_ASSISTANT_ALLOW: &str = "    - \"home_assistant:user_e2e\"\n";
+
 const GATEWAY_ENVS: &[(&str, &str)] = &[
     ("WHATSAPP_APP_SECRET", WHATSAPP_APP_SECRET),
     ("WHATSAPP_VERIFY_TOKEN", WHATSAPP_VERIFY_TOKEN),
@@ -53,9 +88,51 @@ const GATEWAY_ENVS: &[(&str, &str)] = &[
     ("MSGRAPH_CLIENT_STATE", MSGRAPH_CLIENT_STATE),
     ("MSGRAPH_TENANT_ID", MSGRAPH_TENANT_ID),
 ];
+const LINE_ENVS: &[(&str, &str)] = &[
+    ("LINE_CHANNEL_SECRET", LINE_CHANNEL_SECRET),
+    ("LINE_CHANNEL_ACCESS_TOKEN", LINE_CHANNEL_ACCESS_TOKEN),
+];
+const EMAIL_ENVS_UNTRUSTED: &[(&str, &str)] = &[("EMAIL_WEBHOOK_TOKEN", EMAIL_WEBHOOK_TOKEN)];
+const EMAIL_ENVS_TRUSTED: &[(&str, &str)] = &[
+    ("EMAIL_WEBHOOK_TOKEN", EMAIL_WEBHOOK_TOKEN),
+    ("EMAIL_TRUST_FROM_HEADER", "true"),
+];
+const HOME_ASSISTANT_ENVS: &[(&str, &str)] =
+    &[("HOME_ASSISTANT_WEBHOOK_TOKEN", HOME_ASSISTANT_WEBHOOK_TOKEN)];
+const PLATFORM_CLI_ENVS: &[(&str, &str)] = &[
+    ("SIGNAL_HTTP_URL", "https://signal.example.org"),
+    ("SIGNAL_ACCOUNT", "+15550001000"),
+    ("WHATSAPP_PHONE_NUMBER_ID", WHATSAPP_PHONE_NUMBER_ID),
+    ("WHATSAPP_ACCESS_TOKEN", "wa-e2e-access-token"),
+    ("WHATSAPP_APP_SECRET", WHATSAPP_APP_SECRET),
+    ("WHATSAPP_VERIFY_TOKEN", WHATSAPP_VERIFY_TOKEN),
+    ("MSGRAPH_TENANT_ID", MSGRAPH_TENANT_ID),
+    ("MSGRAPH_ACCESS_TOKEN", "ms-e2e-access-token"),
+    ("MSGRAPH_CLIENT_STATE", MSGRAPH_CLIENT_STATE),
+    ("LINE_CHANNEL_SECRET", LINE_CHANNEL_SECRET),
+    ("LINE_CHANNEL_ACCESS_TOKEN", LINE_CHANNEL_ACCESS_TOKEN),
+    ("EMAIL_WEBHOOK_TOKEN", EMAIL_WEBHOOK_TOKEN),
+    ("HOME_ASSISTANT_WEBHOOK_TOKEN", HOME_ASSISTANT_WEBHOOK_TOKEN),
+];
+const GATEWAY_PLATFORM_NAMES: [&str; 10] = [
+    "telegram",
+    "discord",
+    "slack",
+    "whatsapp",
+    "msgraph",
+    "webhook",
+    "ntfy",
+    "matrix",
+    "mattermost",
+    "signal",
+];
 
-/// Loopback OpenAI-compatible endpoint: `(address, request_count, server)`.
-struct MockLlm(SocketAddr, Arc<AtomicUsize>, JoinHandle<()>);
+/// Loopback OpenAI-compatible endpoint.
+struct MockLlm {
+    address: SocketAddr,
+    requests: Arc<AtomicUsize>,
+    server: JoinHandle<()>,
+}
 
 impl MockLlm {
     async fn spawn(reply: &'static str) -> TestResult<Self> {
@@ -68,17 +145,25 @@ impl MockLlm {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Ok(Self(address, requests, server))
+        Ok(Self {
+            address,
+            requests,
+            server,
+        })
+    }
+
+    fn address(&self) -> SocketAddr {
+        self.address
     }
 
     fn request_count(&self) -> usize {
-        self.1.load(Ordering::SeqCst)
+        self.requests.load(Ordering::SeqCst)
     }
 }
 
 impl Drop for MockLlm {
     fn drop(&mut self) {
-        self.2.abort();
+        self.server.abort();
     }
 }
 
@@ -87,7 +172,7 @@ async fn mock_chat_completions(
 ) -> Json<Value> {
     requests.fetch_add(1, Ordering::SeqCst);
     Json(json!({
-        "id": "chatcmpl-wave37",
+        "id": "chatcmpl-e2e",
         "object": "chat.completion",
         "model": "local-model",
         "choices": [{"index": 0, "finish_reason": "stop",
@@ -96,42 +181,97 @@ async fn mock_chat_completions(
     }))
 }
 
-/// Real `hermes gateway serve` child: `(child, address, stderr_path)`.
-struct GatewayProcess(Option<Child>, SocketAddr, PathBuf);
+/// Isolated `HERMES_HOME` and process working directory.
+struct TestHome {
+    _directory: TempDir,
+    home: PathBuf,
+    workspace: PathBuf,
+}
+
+impl TestHome {
+    fn new(llm_port: u16, allow_yaml: &str) -> TestResult<Self> {
+        let directory = tempdir()?;
+        let home = directory.path().join("home");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&workspace)?;
+        write_config(&home, llm_port, allow_yaml)?;
+        Ok(Self {
+            _directory: directory,
+            home,
+            workspace,
+        })
+    }
+}
+
+/// Real `hermes gateway serve` child with a bounded fresh-port retry loop.
+struct GatewayProcess {
+    child: Option<Child>,
+    address: SocketAddr,
+    stderr_path: PathBuf,
+}
 
 impl GatewayProcess {
-    async fn spawn(home: &Path, workspace: &Path) -> TestResult<Self> {
+    async fn spawn(home: &TestHome) -> TestResult<Self> {
+        Self::spawn_with_env(home, GATEWAY_ENVS).await
+    }
+
+    async fn spawn_with_env(home: &TestHome, envs: &[(&str, &str)]) -> TestResult<Self> {
+        let mut last_collision = None;
+        for _ in 0..GATEWAY_SPAWN_ATTEMPTS {
+            match Self::spawn_once(home, envs).await {
+                Ok(gateway) => return Ok(gateway),
+                Err(error) if is_address_in_use_error(error.as_ref()) => {
+                    last_collision = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        match last_collision {
+            Some(error) => Err(error),
+            None => Err("gateway did not start after repeated port allocation".into()),
+        }
+    }
+
+    async fn spawn_once(home: &TestHome, envs: &[(&str, &str)]) -> TestResult<Self> {
         let port = free_port()?;
         let address = SocketAddr::from(([127, 0, 0, 1], port));
-        let stderr_path = workspace.join(format!("gateway-{port}.stderr"));
+        let stderr_path = home.workspace.join(format!("gateway-{port}.stderr"));
         let flag = format!("--port={port}");
-        let args = ["gateway", "serve", "--bind", "127.0.0.1", &flag];
+        let args = ["gateway", "serve", "--bind", "127.0.0.1", flag.as_str()];
         let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
         command
             .args(args)
-            .current_dir(workspace)
+            .current_dir(&home.workspace)
             .env_clear()
-            .env("HOME", workspace)
-            .env("HERMES_HOME", home)
+            .env("HOME", &home.workspace)
+            .env("HERMES_HOME", &home.home)
             .env("NO_COLOR", "1")
-            .envs(GATEWAY_ENVS.iter().copied())
+            .envs(envs.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(std::fs::File::create(&stderr_path)?));
-        let mut gateway = Self(Some(command.spawn()?), address, stderr_path);
-        gateway.wait_ready().await?;
+        let mut gateway = Self {
+            child: Some(command.spawn()?),
+            address,
+            stderr_path,
+        };
+        if let Err(error) = gateway.wait_ready().await {
+            gateway.kill_and_wait().await;
+            return Err(error);
+        }
         Ok(gateway)
     }
 
     async fn wait_ready(&mut self) -> TestResult<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
-            let child = self.0.as_mut().ok_or("gateway child missing")?;
+            let child = self.child.as_mut().ok_or("gateway child missing")?;
             if let Some(status) = child.try_wait()? {
                 return Err(self.exit_error(&format!("gateway exited before ready ({status})")));
             }
-            let health = http_get(self.1, "/healthz").await;
-            let ready = http_get(self.1, "/readyz").await;
+            let health = http_get(self.address, "/healthz").await;
+            let ready = http_get(self.address, "/readyz").await;
             if matches!(health, Ok((200, _))) && matches!(ready, Ok((200, _))) {
                 return Ok(());
             }
@@ -142,35 +282,51 @@ impl GatewayProcess {
         }
     }
 
+    fn read_stderr(&self) -> String {
+        std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
+    }
+
     fn exit_error(&self, message: &str) -> Box<dyn Error> {
-        let stderr = std::fs::read_to_string(&self.2).unwrap_or_default();
+        let stderr = self.read_stderr();
         format!("{message}\nstderr:\n{stderr}").into()
+    }
+
+    async fn kill_and_wait(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     }
 
     /// Send SIGTERM and require a clean, successful process exit.
     async fn stop(mut self) -> TestResult<()> {
         #[cfg(unix)]
         {
-            let child = self.0.as_ref().ok_or("missing gateway pid")?;
+            let child = self.child.as_ref().ok_or("missing gateway pid")?;
             let pid = child.id().ok_or("missing gateway pid")?;
             let mut kill = Command::new("kill");
             let signal = kill.arg("-TERM").arg(pid.to_string()).status().await?;
-            assert!(signal.success(), "failed to SIGTERM pid {pid}");
+            if !signal.success() {
+                return Err(format!("failed to SIGTERM pid {pid}").into());
+            }
         }
         #[cfg(not(unix))]
-        if let Some(child) = self.0.as_mut() {
+        if let Some(child) = self.child.as_mut() {
             child.start_kill()?;
         }
         let waited = {
-            let child = self.0.as_mut().ok_or("gateway child missing")?;
+            let child = self.child.as_mut().ok_or("gateway child missing")?;
             tokio::time::timeout(Duration::from_secs(20), child.wait())
         };
         let status = waited.await??;
-        self.0 = None;
-        let stderr = std::fs::read_to_string(&self.2).unwrap_or_default();
+        self.child = None;
+        let stderr = self.read_stderr();
         let failure = format!("gateway exited with {status}\nstderr:\n{stderr}");
         #[cfg(unix)]
-        assert!(status.success(), "{failure}");
+        if !status.success() {
+            return Err(failure.into());
+        }
         #[cfg(not(unix))]
         let _ = failure;
         Ok(())
@@ -179,10 +335,17 @@ impl GatewayProcess {
 
 impl Drop for GatewayProcess {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
         }
     }
+}
+
+fn is_address_in_use_error(error: &(dyn Error + 'static)) -> bool {
+    let detail = error.to_string().to_ascii_lowercase();
+    ["address already in use", "eaddrinuse", "addrinuse"]
+        .iter()
+        .any(|needle| detail.contains(needle))
 }
 
 struct RestartCase {
@@ -197,17 +360,13 @@ struct RestartCase {
 
 async fn run_restart_dedup(case: &RestartCase) -> TestResult<()> {
     let llm = MockLlm::spawn(case.reply).await?;
-    let dir = tempdir()?;
-    let home = dir.path().join("home");
-    let workspace = dir.path().join("workspace");
-    std::fs::create_dir_all(&home)?;
-    std::fs::create_dir_all(&workspace)?;
-    write_config(&home, llm.0.port(), case.allow_yaml)?;
+    let home = TestHome::new(llm.address().port(), case.allow_yaml)?;
     let path = format!("/webhooks/{}", case.platform);
 
     for replay in [false, true] {
-        let gateway = GatewayProcess::spawn(&home, &workspace).await?;
-        let (status, body) = http_post(gateway.1, &path, &case.headers, &case.payload).await?;
+        let gateway = GatewayProcess::spawn(&home).await?;
+        let (status, body) =
+            http_post(gateway.address, &path, &case.headers, &case.payload).await?;
         assert_eq!(status, 200, "{body}");
         let value: Value = serde_json::from_str(&body)?;
         if replay {
@@ -219,28 +378,64 @@ async fn run_restart_dedup(case: &RestartCase) -> TestResult<()> {
         }
         assert_eq!(llm.request_count(), 1);
         gateway.stop().await?;
-        assert_persisted(&home, case)?;
+        assert_persisted(&home.home, case)?;
     }
+    Ok(())
+}
+
+struct WebhookDispatchCase<'a> {
+    platform: &'a str,
+    event_id: &'a str,
+    path: &'a str,
+    prompt: &'a str,
+    reply: &'a str,
+    payload: &'a str,
+    headers: &'a [(&'static str, String)],
+}
+
+async fn run_dispatch_and_replay(
+    llm: &MockLlm,
+    home: &TestHome,
+    envs: &[(&str, &str)],
+    case: &WebhookDispatchCase<'_>,
+) -> TestResult<()> {
+    let gateway = GatewayProcess::spawn_with_env(home, envs).await?;
+    let (status, body) = http_post(gateway.address, case.path, case.headers, case.payload).await?;
+    assert_eq!(status, 200, "{body}");
+    let value: Value = serde_json::from_str(&body)?;
+    assert_eq!(value["outcome"], "accepted", "{body}");
+    assert_eq!(value["response"], case.reply, "{body}");
+    gateway.stop().await?;
+    assert_eq!(llm.request_count(), 1);
+    assert_single_session_with(&home.home, case.prompt, case.reply)?;
+    assert_webhook_duplicate(&home.home, case.platform, case.event_id)?;
+
+    let gateway = GatewayProcess::spawn_with_env(home, envs).await?;
+    let (status, body) = http_post(gateway.address, case.path, case.headers, case.payload).await?;
+    assert_eq!(status, 200, "{body}");
+    let value: Value = serde_json::from_str(&body)?;
+    assert_eq!(value["duplicate"], true, "{body}");
+    assert_eq!(value["outcome"], "duplicate", "{body}");
+    assert_eq!(llm.request_count(), 1);
+    gateway.stop().await?;
+    assert_single_session_with(&home.home, case.prompt, case.reply)?;
+    assert_webhook_duplicate(&home.home, case.platform, case.event_id)?;
     Ok(())
 }
 
 #[tokio::test]
 async fn binary_whatsapp_and_msgraph_fail_closed_with_401() -> TestResult<()> {
-    let dir = tempdir()?;
-    let home = dir.path().join("home");
-    let workspace = dir.path().join("workspace");
-    std::fs::create_dir_all(&home)?;
-    std::fs::create_dir_all(&workspace)?;
-    write_config(&home, free_port()?, ALLOW_BOTH)?;
+    let llm = MockLlm::spawn(WHATSAPP_REPLY).await?;
+    let home = TestHome::new(llm.address().port(), ALLOW_BOTH)?;
 
-    let gateway = GatewayProcess::spawn(&home, &workspace).await?;
-    let addr = gateway.1;
+    let gateway = GatewayProcess::spawn(&home).await?;
+    let addr = gateway.address;
     let challenge = format!(
-        "{WHATSAPP_WEBHOOK_PATH}?hub.mode=subscribe&hub.verify_token={WHATSAPP_VERIFY_TOKEN}&hub.challenge=wave37-challenge"
+        "{WHATSAPP_WEBHOOK_PATH}?hub.mode=subscribe&hub.verify_token={WHATSAPP_VERIFY_TOKEN}&hub.challenge=e2e-challenge"
     );
     let (status, body) = http_get(addr, &challenge).await?;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body, "wave37-challenge");
+    assert_eq!(body, "e2e-challenge");
 
     let wa_body = whatsapp_payload(WHATSAPP_EVENT_ID, WHATSAPP_PROMPT);
     let (status, body) = http_post(addr, WHATSAPP_WEBHOOK_PATH, &[], &wa_body).await?;
@@ -254,26 +449,17 @@ async fn binary_whatsapp_and_msgraph_fail_closed_with_401() -> TestResult<()> {
     let (status, body) = http_post(addr, MSGRAPH_WEBHOOK_PATH, &[], &bad_state).await?;
     assert_eq!(status, 401, "{body}");
     let missing_state = json!({"value": [{"tenantId": MSGRAPH_TENANT_ID, "resourceData": {
-        "id": MSGRAPH_EVENT_ID, "chatId": "19:wave37-thread.tacv2",
+        "id": MSGRAPH_EVENT_ID, "chatId": "19:e2e-thread.tacv2",
         "from": {"user": {"id": "user-1"}},
         "body": {"contentType": "text", "content": MSGRAPH_PROMPT}}}]})
     .to_string();
     let (status, body) = http_post(addr, MSGRAPH_WEBHOOK_PATH, &[], &missing_state).await?;
     assert_eq!(status, 401, "{body}");
+    assert_eq!(llm.request_count(), 0);
     gateway.stop().await?;
 
-    let store = StateStore::open(&home.join("state.db"))?;
-    assert_eq!(store.count_sessions()?, 0);
-    let now = now_unix()?;
-    for (platform, event_id) in [
-        ("whatsapp", WHATSAPP_EVENT_ID),
-        ("msgraph", MSGRAPH_EVENT_ID),
-    ] {
-        let claim = store.claim_webhook_event(platform, event_id, now, 86_400)?;
-        let is_new = matches!(claim, WebhookEventClaim::Claimed);
-        assert!(is_new, "unexpected {platform} ledger row for {event_id}");
-        assert!(store.release_webhook_event(platform, event_id)?);
-    }
+    assert_no_sessions_or_claims(&home.home, "whatsapp", WHATSAPP_EVENT_ID)?;
+    assert_no_sessions_or_claims(&home.home, "msgraph", MSGRAPH_EVENT_ID)?;
     Ok(())
 }
 
@@ -309,6 +495,223 @@ async fn binary_msgraph_webhook_dispatches_and_dedups_across_restart() -> TestRe
     .await
 }
 
+#[tokio::test]
+async fn binary_line_webhook_fail_closed_dispatches_and_dedups_across_restart() -> TestResult<()> {
+    let llm = MockLlm::spawn(LINE_REPLY).await?;
+    let home = TestHome::new(llm.address().port(), LINE_ALLOW)?;
+    let payload = line_payload(LINE_EVENT_ID, LINE_PROMPT);
+
+    let event_id = line_event_id();
+    let gateway = GatewayProcess::spawn_with_env(&home, LINE_ENVS).await?;
+    let (status, body) = http_post(gateway.address, LINE_WEBHOOK_PATH, &[], &payload).await?;
+    assert_eq!(status, 401, "{body}");
+    let invalid = [("x-line-signature", "not-a-valid-signature".to_owned())];
+    let (status, body) = http_post(gateway.address, LINE_WEBHOOK_PATH, &invalid, &payload).await?;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(llm.request_count(), 0);
+    gateway.stop().await?;
+    assert_no_sessions_or_claims(&home.home, "line", &event_id)?;
+
+    let signature = line_signature(LINE_CHANNEL_SECRET, &payload)?;
+    let headers = [("x-line-signature", signature)];
+    let case = WebhookDispatchCase {
+        platform: "line",
+        event_id: &event_id,
+        path: LINE_WEBHOOK_PATH,
+        prompt: LINE_PROMPT,
+        reply: LINE_REPLY,
+        payload: &payload,
+        headers: &headers,
+    };
+    run_dispatch_and_replay(&llm, &home, LINE_ENVS, &case).await
+}
+
+#[tokio::test]
+async fn binary_email_webhook_enforces_fail_closed_from_header_guard_and_opt_in() -> TestResult<()>
+{
+    let llm = MockLlm::spawn(EMAIL_REPLY).await?;
+    let home = TestHome::new(llm.address().port(), EMAIL_ALLOW)?;
+    let payload = email_payload(EMAIL_PROMPT);
+    let headers = [bearer_header(EMAIL_WEBHOOK_TOKEN)];
+    let event_id = email_event_id();
+
+    let gateway = GatewayProcess::spawn_with_env(&home, EMAIL_ENVS_UNTRUSTED).await?;
+    let (status, body) = http_post(gateway.address, EMAIL_WEBHOOK_PATH, &[], &payload).await?;
+    assert_eq!(status, 401, "{body}");
+    let (status, body) = http_post(gateway.address, EMAIL_WEBHOOK_PATH, &headers, &payload).await?;
+    assert_eq!(status, 403, "{body}");
+    let value: Value = serde_json::from_str(&body)?;
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("EMAIL_TRUST_FROM_HEADER")),
+        "{body}"
+    );
+    assert_eq!(llm.request_count(), 0);
+    gateway.stop().await?;
+    assert_no_sessions_or_claims(&home.home, "email", &event_id)?;
+
+    let case = WebhookDispatchCase {
+        platform: "email",
+        event_id: &event_id,
+        path: EMAIL_WEBHOOK_PATH,
+        prompt: EMAIL_PROMPT,
+        reply: EMAIL_REPLY,
+        payload: &payload,
+        headers: &headers,
+    };
+    run_dispatch_and_replay(&llm, &home, EMAIL_ENVS_TRUSTED, &case).await
+}
+
+#[tokio::test]
+async fn binary_home_assistant_webhook_is_shared_and_blocks_approvals_escalation() -> TestResult<()>
+{
+    let llm = MockLlm::spawn(HOME_ASSISTANT_REPLY).await?;
+    let home = TestHome::new(llm.address().port(), HOME_ASSISTANT_ALLOW)?;
+    let headers = [bearer_header(HOME_ASSISTANT_WEBHOOK_TOKEN)];
+    let gateway = GatewayProcess::spawn_with_env(&home, HOME_ASSISTANT_ENVS).await?;
+
+    let approval = home_assistant_payload(
+        HOME_ASSISTANT_KITCHEN_ENTITY,
+        "/approvals",
+        HOME_ASSISTANT_APPROVAL_EVENT_ID,
+    );
+    let (status, body) =
+        http_post(gateway.address, HOME_ASSISTANT_WEBHOOK_PATH, &[], &approval).await?;
+    assert_eq!(status, 401, "{body}");
+    let (status, body) = http_post(
+        gateway.address,
+        HOME_ASSISTANT_WEBHOOK_PATH,
+        &headers,
+        &approval,
+    )
+    .await?;
+    assert_eq!(status, 403, "{body}");
+    let value: Value = serde_json::from_str(&body)?;
+    assert_eq!(value["accepted"], false, "{body}");
+    assert_eq!(llm.request_count(), 0);
+
+    let kitchen = home_assistant_payload(
+        HOME_ASSISTANT_KITCHEN_ENTITY,
+        HOME_ASSISTANT_KITCHEN_PROMPT,
+        HOME_ASSISTANT_KITCHEN_EVENT_ID,
+    );
+    let garage = home_assistant_payload(
+        HOME_ASSISTANT_GARAGE_ENTITY,
+        HOME_ASSISTANT_GARAGE_PROMPT,
+        HOME_ASSISTANT_GARAGE_EVENT_ID,
+    );
+    for payload in [&kitchen, &garage] {
+        let (status, body) = http_post(
+            gateway.address,
+            HOME_ASSISTANT_WEBHOOK_PATH,
+            &headers,
+            payload,
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+        let value: Value = serde_json::from_str(&body)?;
+        assert_eq!(value["outcome"], "accepted", "{body}");
+        assert_eq!(value["response"], HOME_ASSISTANT_REPLY, "{body}");
+    }
+    assert_eq!(llm.request_count(), 2);
+    gateway.stop().await?;
+
+    assert_home_assistant_sessions(&home.home)?;
+    for entity in [HOME_ASSISTANT_KITCHEN_ENTITY, HOME_ASSISTANT_GARAGE_ENTITY] {
+        let event_id = if entity == HOME_ASSISTANT_KITCHEN_ENTITY {
+            HOME_ASSISTANT_KITCHEN_EVENT_ID
+        } else {
+            HOME_ASSISTANT_GARAGE_EVENT_ID
+        };
+        assert_webhook_duplicate(
+            &home.home,
+            "home_assistant",
+            &scoped_webhook_event_id(entity, event_id),
+        )?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn binary_gateway_platforms_cli_reports_mounted_platforms_including_signal() -> TestResult<()>
+{
+    let llm = MockLlm::spawn("platform-cli-unused-reply").await?;
+    let home = TestHome::new(llm.address().port(), "    - \"signal:+15550001000\"\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .args(["gateway", "platforms", "--json"])
+        .current_dir(&home.workspace)
+        .env_clear()
+        .env("HOME", &home.workspace)
+        .env("HERMES_HOME", &home.home)
+        .env("NO_COLOR", "1")
+        .envs(PLATFORM_CLI_ENVS.iter().copied())
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "gateway platforms failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(llm.request_count(), 0);
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    let report: Value = serde_json::from_str(stdout)?;
+    let platforms = report["platforms"]
+        .as_array()
+        .ok_or("platforms field is not an array")?;
+    assert_eq!(report["count"], platforms.len());
+    // The catalog exposes ten built-in transport rows. LINE, email, and Home
+    // Assistant are mounted routes exercised by the binary webhook tests above
+    // rather than independent catalog rows.
+    assert_eq!(platforms.len(), GATEWAY_PLATFORM_NAMES.len());
+    for name in GATEWAY_PLATFORM_NAMES {
+        let entry = platform_entry(&report, name)?;
+        assert_eq!(entry["platform"], name);
+    }
+
+    let signal = platform_entry(&report, "signal")?;
+    assert_eq!(signal["configured"], true);
+    assert_eq!(signal["has_bridge_url"], true);
+    assert_eq!(signal["has_account"], true);
+    assert_eq!(signal["validation_error"], Value::Null);
+    assert_eq!(platform_entry(&report, "whatsapp")?["configured"], true);
+    assert_eq!(platform_entry(&report, "msgraph")?["configured"], true);
+
+    let ledger = &report["delivery_ledger"];
+    assert_eq!(ledger["persisted"], false);
+    assert_eq!(ledger["entries"], 0);
+    assert_eq!(ledger["capacity"], 10_000);
+    assert_eq!(ledger["default_max_entries"], 10_000);
+    let ledger_path = ledger["path"]
+        .as_str()
+        .ok_or("delivery ledger path is missing")?;
+    assert!(ledger_path.ends_with("delivery-ledger.json"));
+    for secret in [
+        "https://signal.example.org",
+        "+15550001000",
+        WHATSAPP_APP_SECRET,
+        "wa-e2e-access-token",
+        MSGRAPH_CLIENT_STATE,
+        "ms-e2e-access-token",
+        LINE_CHANNEL_SECRET,
+        LINE_CHANNEL_ACCESS_TOKEN,
+        EMAIL_WEBHOOK_TOKEN,
+        HOME_ASSISTANT_WEBHOOK_TOKEN,
+    ] {
+        assert!(!stdout.contains(secret), "CLI output leaked a secret");
+    }
+    Ok(())
+}
+
+fn platform_entry<'a>(report: &'a Value, name: &str) -> TestResult<&'a Value> {
+    report["platforms"]
+        .as_array()
+        .ok_or("platforms field is not an array")?
+        .iter()
+        .find(|entry| entry["platform"] == name)
+        .ok_or_else(|| -> Box<dyn Error> { format!("platform list is missing {name}").into() })
+}
+
 fn write_config(home: &Path, llm_port: u16, allow_yaml: &str) -> TestResult<()> {
     let config = format!(
         "provider: local\nmodel: local-model\nbase_url: \"http://127.0.0.1:{llm_port}/v1\"\n\
@@ -317,6 +720,46 @@ fn write_config(home: &Path, llm_port: u16, allow_yaml: &str) -> TestResult<()> 
     );
     std::fs::write(home.join("config.yaml"), config)?;
     Ok(())
+}
+
+fn bearer_header(token: &str) -> (&'static str, String) {
+    ("authorization", format!("Bearer {token}"))
+}
+
+fn line_payload(event_id: &str, prompt: &str) -> String {
+    json!({
+        "destination": "Ue2edestination",
+        "events": [{
+            "type": "message",
+            "timestamp": 1_700_000_000_000_i64,
+            "source": {"type": "user", "userId": LINE_USER_ID},
+            "message": {"id": event_id, "type": "text", "text": prompt}
+        }]
+    })
+    .to_string()
+}
+
+fn email_payload(prompt: &str) -> String {
+    json!({
+        "from": EMAIL_SENDER,
+        "to": "recipient@example.invalid",
+        "subject": "Binary E2E message",
+        "text": prompt,
+        "message_id": EMAIL_MESSAGE_ID,
+        "timestamp": 1_700_000_000_i64
+    })
+    .to_string()
+}
+
+fn home_assistant_payload(entity_id: &str, prompt: &str, event_id: &str) -> String {
+    json!({
+        "entity_id": entity_id,
+        "user_id": HOME_ASSISTANT_USER_ID,
+        "message": prompt,
+        "event_id": event_id,
+        "timestamp": "2023-11-14T22:13:20Z"
+    })
+    .to_string()
 }
 
 fn whatsapp_payload(event_id: &str, prompt: &str) -> String {
@@ -333,12 +776,12 @@ fn whatsapp_payload(event_id: &str, prompt: &str) -> String {
 
 fn msgraph_payload(event_id: &str, prompt: &str, client_state: &str) -> String {
     json!({"value": [{
-        "subscriptionId": "subscription-wave37",
+        "subscriptionId": "subscription-e2e",
         "clientState": client_state,
         "tenantId": MSGRAPH_TENANT_ID,
         "resourceData": {
             "id": event_id,
-            "chatId": "19:wave37-thread.tacv2",
+            "chatId": "19:e2e-thread.tacv2",
             "chatType": "groupChat",
             "from": {"user": {"id": "user-1"}},
             "body": {"contentType": "text", "content": prompt}
@@ -347,19 +790,126 @@ fn msgraph_payload(event_id: &str, prompt: &str, client_state: &str) -> String {
     .to_string()
 }
 
-fn assert_persisted(home: &Path, case: &RestartCase) -> TestResult<()> {
+fn assert_single_session_with(home: &Path, prompt: &str, reply: &str) -> TestResult<()> {
     let store = StateStore::open(&home.join("state.db"))?;
     assert_eq!(store.count_sessions()?, 1);
     let sessions = store.list_sessions(16, 0)?;
-    assert_eq!(sessions.len(), 1);
-    let messages = store.load_messages(&sessions[0].id)?;
-    assert!(messages.iter().any(|line| line.content == case.prompt));
-    assert!(messages.iter().any(|line| line.content == case.reply));
-    let platform = case.platform;
-    let claim = store.claim_webhook_event(platform, case.event_id, now_unix()?, 86_400)?;
-    let duplicate = matches!(claim, WebhookEventClaim::Duplicate);
-    assert!(duplicate, "missing {platform} ledger row");
+    let session = sessions.first().ok_or("missing persisted session")?;
+    let messages = store.load_messages(&session.id)?;
+    assert!(
+        messages.iter().any(|message| message.content == prompt),
+        "missing persisted inbound prompt"
+    );
+    assert!(
+        messages.iter().any(|message| message.content == reply),
+        "missing persisted assistant reply"
+    );
     Ok(())
+}
+
+fn assert_webhook_duplicate(home: &Path, platform: &str, event_id: &str) -> TestResult<()> {
+    let store = StateStore::open(&home.join("state.db"))?;
+    let claim = store.claim_webhook_event(platform, event_id, now_unix()?, WEBHOOK_LEASE_SECS)?;
+    let duplicate = matches!(claim, WebhookEventClaim::Duplicate);
+    assert!(duplicate, "missing {platform} ledger row for {event_id}");
+    Ok(())
+}
+
+fn assert_no_sessions_or_claims(home: &Path, platform: &str, event_id: &str) -> TestResult<()> {
+    let store = StateStore::open(&home.join("state.db"))?;
+    assert_eq!(store.count_sessions()?, 0);
+    let claim = store.claim_webhook_event(platform, event_id, now_unix()?, WEBHOOK_LEASE_SECS)?;
+    let claimed = matches!(claim, WebhookEventClaim::Claimed);
+    assert!(claimed, "unexpected {platform} ledger row for {event_id}");
+    assert!(store.release_webhook_event(platform, event_id)?);
+    Ok(())
+}
+
+fn assert_home_assistant_sessions(home: &Path) -> TestResult<()> {
+    let store = StateStore::open(&home.join("state.db"))?;
+    let sessions = store.list_sessions(16, 0)?;
+    assert_eq!(sessions.len(), 2);
+    let mut chat_ids = BTreeSet::new();
+    for session in sessions {
+        let origin = store
+            .get_session_origin(&session.id)?
+            .ok_or("missing home assistant session origin")?;
+        assert_eq!(origin.user_id.as_deref(), Some(HOME_ASSISTANT_USER_ID));
+        assert_eq!(origin.chat_type.as_deref(), Some("group"));
+        let chat_id = origin
+            .chat_id
+            .ok_or("missing home assistant session chat id")?;
+        let expected_prompt = match chat_id.as_str() {
+            HOME_ASSISTANT_KITCHEN_ENTITY => HOME_ASSISTANT_KITCHEN_PROMPT,
+            HOME_ASSISTANT_GARAGE_ENTITY => HOME_ASSISTANT_GARAGE_PROMPT,
+            _ => return Err("unexpected home assistant entity session".into()),
+        };
+        let messages = store.load_messages(&session.id)?;
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content == expected_prompt)
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content == HOME_ASSISTANT_REPLY)
+        );
+        chat_ids.insert(chat_id);
+    }
+    assert_eq!(chat_ids.len(), 2);
+    assert!(chat_ids.contains(HOME_ASSISTANT_KITCHEN_ENTITY));
+    assert!(chat_ids.contains(HOME_ASSISTANT_GARAGE_ENTITY));
+    Ok(())
+}
+
+fn assert_persisted(home: &Path, case: &RestartCase) -> TestResult<()> {
+    assert_single_session_with(home, case.prompt, case.reply)?;
+    assert_webhook_duplicate(home, case.platform, case.event_id)
+}
+
+fn line_event_id() -> String {
+    scoped_webhook_event_id(LINE_USER_ID, LINE_EVENT_ID)
+}
+
+fn email_event_id() -> String {
+    scoped_webhook_event_id(EMAIL_SENDER, EMAIL_MESSAGE_ID)
+}
+
+fn scoped_webhook_event_id(scope: &str, provider_id: &str) -> String {
+    format!("{}:{scope}:{provider_id}", scope.len())
+}
+
+fn line_signature(secret: &str, message: &str) -> TestResult<String> {
+    let digest = decode_hex(&hmac_sha256_hex(secret, message)?)?;
+    Ok(base64_encode(&digest))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().saturating_add(2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk.first().copied().unwrap_or(0);
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        encoded.push(char::from(ALPHABET[usize::from(first >> 2)]));
+        encoded.push(char::from(
+            ALPHABET[usize::from((first & 0x03) << 4 | second >> 4)],
+        ));
+        if chunk.len() >= 2 {
+            encoded.push(char::from(
+                ALPHABET[usize::from((second & 0x0f) << 2 | third >> 6)],
+            ));
+        } else {
+            encoded.push('=');
+        }
+        if chunk.len() == 3 {
+            encoded.push(char::from(ALPHABET[usize::from(third & 0x3f)]));
+        } else {
+            encoded.push('=');
+        }
+    }
+    encoded
 }
 
 fn hmac_sha256_hex(secret: &str, message: &str) -> TestResult<String> {
@@ -418,7 +968,7 @@ async fn http_request(
     }
     let length = body.map_or(0, str::len);
     let _ = write!(request, "Content-Length: {length}\r\n\r\n");
-    request.push_str(body.unwrap_or_default());
+    request.push_str(body.map_or("", |text| text));
     let raw = tokio::time::timeout(Duration::from_secs(30), async {
         stream.write_all(request.as_bytes()).await?;
         let mut buffer = Vec::new();
