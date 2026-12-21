@@ -3435,7 +3435,7 @@ mod r5_remediation_tests {
         let (_ledger, persisted) = load_delivery_ledger(&missing).unwrap();
         assert!(!persisted);
 
-        // Oversized sparse file (> 16 MiB) is rejected before reading/allocating.
+        // Oversized sparse file (> 8 MiB) is rejected before reading/allocating.
         let oversized = dir.path().join("oversized.json");
         let file = std::fs::File::create(&oversized).unwrap();
         file.set_len(MAX_LEDGER_FILE_BYTES + 1).unwrap();

@@ -1881,7 +1881,10 @@ fn inspect_bluebubbles(secrets: &SecretScope) -> Value {
 
 fn inspect_email(secrets: &SecretScope) -> Value {
     let has_token = secrets.get("EMAIL_WEBHOOK_TOKEN").is_some();
-    let has_trust_from_header = secrets.get("EMAIL_TRUST_FROM_HEADER").is_some();
+    let has_trust_from_header = secrets.get("EMAIL_TRUST_FROM_HEADER").is_some_and(|value| {
+        let trimmed = value.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    });
     json!({
         "platform": "email",
         "crate": "hermes-platforms",
@@ -1968,8 +1971,9 @@ fn inspect_simplex(secrets: &SecretScope) -> Value {
     )
 }
 
-/// Maximum permitted size for a persisted delivery ledger JSON file (16 MiB).
-pub(crate) const MAX_LEDGER_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum permitted size for a persisted delivery ledger JSON file (8 MiB).
+pub(crate) const MAX_LEDGER_FILE_BYTES: u64 =
+    hermes_platforms::delivery::MAX_LEDGER_SNAPSHOT_BYTES as u64;
 
 pub(crate) fn load_delivery_ledger(path: &Path) -> HermesResult<(DeliveryLedger, bool)> {
     let Some(bytes) = read_regular_bytes_bounded(path, "delivery ledger", MAX_LEDGER_FILE_BYTES)?
@@ -2276,6 +2280,27 @@ mod tests {
     }
 
     #[test]
+    fn gateway_platforms_email_trust_flag_requires_explicit_opt_in() {
+        for (raw, expected) in [
+            ("0", false),
+            ("false", false),
+            ("1", true),
+            ("true", true),
+            (" 1 ", true),
+            ("  TrUe  ", true),
+        ] {
+            let mut secrets = SecretScope::in_memory();
+            secrets.set("EMAIL_TRUST_FROM_HEADER", raw).unwrap();
+            let report = super::inspect_email(&secrets);
+            assert_eq!(
+                report["has_trust_from_header"].as_bool(),
+                Some(expected),
+                "unexpected trust-from-header report for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
     fn gateway_platforms_json_lists_every_mounted_route() {
         let home = tempfile::tempdir().unwrap();
         let raw = gateway_platforms_json_output(home.path());
@@ -2431,7 +2456,7 @@ mod tests {
         let Some(email) = platforms.iter().find(|entry| entry["platform"] == "email") else {
             panic!("missing email platform entry");
         };
-        assert_eq!(email["has_trust_from_header"], true);
+        assert_eq!(email["has_trust_from_header"], false);
 
         let Some(whatsapp) = platforms
             .iter()
