@@ -103,11 +103,13 @@ below is checked in the repository or in CI.
   override, no unconditional upstream-named shim is installed, the `PRAGMA
   application_id` ownership guard refuses to migrate or rewrite a foreign SQLite
   database, and the dry-run-by-default importer never writes to an upstream profile.
-- **Governance, DCO, and attribution.** `GOVERNANCE.md`, `MAINTAINERS.md`,
+- **Governance and attribution.** `GOVERNANCE.md`, `MAINTAINERS.md`,
   `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `NOTICE`,
   `UPSTREAM_ATTRIBUTION.md`, and `LICENSE` describe the unofficial-port relationship and
-  preserve upstream MIT attribution. Every commit carries a DCO `Signed-off-by:` trailer
-  matching its author (`git commit -s`) and follows Conventional Commits.
+  preserve upstream MIT attribution. Commits follow Conventional Commits with concise
+  imperative subjects and clean author metadata; Developer Certificate of Origin (DCO)
+  enforcement is tracked as a governance follow-up once enabled in `CONTRIBUTING.md` and
+  CI.
 - **CI-only keyless release engineering.** Releases are produced only by CI from an
   immutable `v*.*.*` tag bound to the workspace version. The pipeline builds the pinned
   targets, generates a deterministic per-target CycloneDX SBOM gated by the
@@ -127,7 +129,7 @@ below is checked in the repository or in CI.
   must be archived or clarified before the first port tag is pushed.
 - **Contributor funnel and documentation.** Issue and pull-request templates route
   security reports to private disclosure; `CONTRIBUTING.md` defines the build,
-  verification, commit, and DCO expectations; the mdBook site under `docs/site/` mirrors
+  verification, and commit expectations; the mdBook site under `docs/site/` mirrors
   the canonical documentation; and `docs/llms.txt` provides a machine-readable
   repository map kept current with every documentation change.
 - **Reproducible benchmarks.** `docs/BENCHMARKS.md` defines the methodology and reporting
