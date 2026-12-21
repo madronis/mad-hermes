@@ -1,7 +1,7 @@
 # Mad Hermes Rust port of Hermes Agent
 
 > **Independent Rust port of
-> [Hermes Agent](https://github.com/NousResearch/hermes-agent). **full parity** The upstream
+> [Hermes Agent](https://github.com/NousResearch/hermes-agent). **With full parity** the upstream
 > project's MIT license and copyright are preserved in [`LICENSE`](LICENSE),
 > and the porting relationship is documented in [`UPSTREAM.md`](UPSTREAM.md).
 
