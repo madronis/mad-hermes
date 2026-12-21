@@ -7,8 +7,8 @@ Every capability row of [`PARITY.md`](../../PARITY.md) grouped by status. Regene
 stale.
 
 - **Synced upstream:** `NousResearch/hermes-agent` @ `6d7a800b0cf3aa68c07c38bc4683a0481af95a0f` (from [`SYNC_STATE`](../../SYNC_STATE))
-- **Status counts:** 59 `verified` · 2 `ported` · 3 `diverged` · 3 `todo` · 0 `not-applicable` (67 rows)
-- **Parity formula:** `verified / (total - not-applicable)` — **`59 / 67 = 88.1%`**
+- **Status counts:** 59 `verified` · 2 `ported` · 3 `diverged` · 3 `todo` · 0 `n/a` (67 rows)
+- **Parity formula:** `verified / (total - n/a)` — **`59 / 67 = 88.1%`**
 
 ## Summary
 
@@ -18,7 +18,7 @@ stale.
 | `ported` | 2 |
 | `diverged` | 3 |
 | `todo` | 3 |
-| `not-applicable` | 0 |
+| `n/a` | 0 |
 | **Total** | **67** |
 
 ## Verified (59 rows)

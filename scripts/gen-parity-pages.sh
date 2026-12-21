@@ -54,13 +54,13 @@ DECLARED_COUNTS_RE = re.compile(
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
-STATUS_ORDER = ["verified", "ported", "diverged", "todo", "not-applicable"]
+STATUS_ORDER = ["verified", "ported", "diverged", "todo", "n/a"]
 STATUS_LABEL = {
     "verified": "Verified",
     "ported": "Ported",
     "diverged": "Diverged",
     "todo": "Todo",
-    "not-applicable": "Not applicable",
+    "n/a": "Not applicable",
 }
 
 AREA_ORDER = [
@@ -177,6 +177,8 @@ def parse_parity_rows(text):
         if len(cells) != 6 or cells[0] or cells[5]:
             fail("PARITY.md row %d does not have exactly four cells" % (index + 1))
         feature, location, status, evidence = cells[1:5]
+        if status == "not applicable":
+            status = "n/a"
         if status not in STATUS_ORDER:
             fail("PARITY.md row %d has unknown status %r" % (index + 1, status))
         rows.append(
@@ -284,22 +286,22 @@ def percentage(verified, denominator):
 def headline_block(rows, sync_file, sync_repo, sync_sha):
     counts = status_counts(rows)
     total = len(rows)
-    denominator = total - counts["not-applicable"]
+    denominator = total - counts["n/a"]
     pct = percentage(counts["verified"], denominator)
     return [
         "- **Synced upstream:** `%s` @ `%s` (from [`%s`](../../%s))"
         % (sync_repo, sync_sha, sync_file, sync_file),
         "- **Status counts:** %d `verified` · %d `ported` · %d `diverged` · "
-        "%d `todo` · %d `not-applicable` (%s)"
+        "%d `todo` · %d `n/a` (%s)"
         % (
             counts["verified"],
             counts["ported"],
             counts["diverged"],
             counts["todo"],
-            counts["not-applicable"],
+            counts["n/a"],
             plural(total),
         ),
-        "- **Parity formula:** `verified / (total - not-applicable)` — "
+        "- **Parity formula:** `verified / (total - n/a)` — "
         "**`%d / %d = %s%%`**" % (counts["verified"], denominator, pct),
     ]
 
@@ -313,7 +315,8 @@ def row_cells_status(row):
 
 
 def row_cells_area(row):
-    return ["`%s`" % row["status"]] + row_cells_status(row)
+    feature, location, evidence = row_cells_status(row)
+    return [feature, "`%s`" % row["status"], location, evidence]
 
 
 def table(header_cells, separator_widths, body_rows):
@@ -345,7 +348,7 @@ def render_status_page(rows, sync_file, sync_repo, sync_sha):
     body.append(["**Total**", "**%d**" % len(rows)])
     lines.extend(table(["Status", "Rows"], [9, 5], body))
     for status in STATUS_ORDER:
-        if status == "not-applicable" and counts[status] == 0:
+        if status == "n/a" and counts[status] == 0:
             continue
         lines.append("")
         lines.append("## %s (%s)" % (STATUS_LABEL[status], plural(counts[status])))
