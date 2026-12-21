@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use hermes_core::{
     AgentEvent, ApprovalChoice, HermesError, SessionId, SessionMetadata, ThemeName, TokenUsage,
 };
+use hermes_security::Redactor;
 use hermes_security::approval::RiskLevel;
 use time::OffsetDateTime;
 
@@ -479,6 +480,7 @@ impl AppState {
                 summary,
             } => {
                 self.commit_streaming(None);
+                let summary = redact_and_sanitize_inline(&summary);
                 if let Some(card) = self.find_tool_card_mut(&call_id) {
                     card.name = name;
                     card.summary = summary;
@@ -504,6 +506,7 @@ impl AppState {
                 duration_ms,
                 preview,
             } => {
+                let preview = redact_and_sanitize_inline(&preview);
                 if let Some(card) = self.find_tool_card_mut(&call_id) {
                     card.name = name;
                     card.running = false;
@@ -572,7 +575,7 @@ impl AppState {
                 self.auto_follow = true;
             }
             AgentEvent::Status { level, message } => {
-                self.status_banner = Some((level, message));
+                self.status_banner = Some((level, redact_and_sanitize_inline(&message)));
             }
             AgentEvent::ApprovalRequested {
                 call_id,
@@ -581,6 +584,8 @@ impl AppState {
                 risk,
                 reason,
             } => {
+                let command_preview = redact_and_sanitize_inline(&command_preview);
+                let reason = redact_and_sanitize_inline(&reason);
                 if let ModalKind::Approval {
                     call_id: previous, ..
                 } = &self.modal
@@ -1275,7 +1280,7 @@ impl AppState {
         }
         if arguments
             .chars()
-            .any(|ch| ch.is_control() || is_bidi_char(ch))
+            .any(|ch| ch.is_control() || is_format_char(ch))
         {
             self.set_status(
                 "warn",
@@ -1437,15 +1442,75 @@ pub(crate) const fn is_bidi_char(ch: char) -> bool {
     )
 }
 
-/// Strips Unicode C0/C1 control characters (including ESC, CSI, OSC) and
-/// bidirectional formatting marks from single-line terminal text.
+/// Returns whether `ch` is a Unicode bidirectional, format (`Cf`), or
+/// invisible separator/filler character that can alter terminal display order
+/// or hide content.
+const fn is_format_char(ch: char) -> bool {
+    is_bidi_char(ch)
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2028}'..='\u{2029}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{206A}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E001F}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
+}
+
+/// Strips Unicode C0/C1 control characters (including ESC, CSI, OSC), DEL, and
+/// bidirectional/format characters from single-line terminal text.
 pub(crate) fn sanitize_terminal_inline(text: &str) -> String {
-    if !text.chars().any(|ch| ch.is_control() || is_bidi_char(ch)) {
+    if !text.chars().any(|ch| ch.is_control() || is_format_char(ch)) {
         return text.to_owned();
     }
     text.chars()
-        .filter(|ch| !ch.is_control() && !is_bidi_char(*ch))
+        .filter(|ch| !ch.is_control() && !is_format_char(*ch))
         .collect()
+}
+
+/// Strips terminal control characters and bidirectional/format characters from
+/// multi-line terminal text while preserving `\n` line breaks.
+pub(crate) fn sanitize_terminal_multiline(text: &str) -> String {
+    if !text
+        .chars()
+        .any(|ch| ch != '\n' && (ch.is_control() || is_format_char(ch)))
+    {
+        return text.to_owned();
+    }
+    text.chars()
+        .filter(|ch| *ch == '\n' || (!ch.is_control() && !is_format_char(*ch)))
+        .collect()
+}
+
+/// Redacts credential shapes before and after terminal sanitization.
+///
+/// A control or format character can split a credential so the first pass
+/// misses it; stripping that character reassembles the secret, and the second
+/// pass redacts the normalized value.
+pub(crate) fn redact_and_sanitize_inline(text: &str) -> String {
+    let redacted = Redactor::redact_text(text, None);
+    let stripped = sanitize_terminal_inline(&redacted);
+    Redactor::redact_text(&stripped, None)
 }
 
 fn truncate_to_bytes(buffer: &mut String, max_bytes: usize) {
@@ -1743,5 +1808,104 @@ mod tests {
         let translated = state.translate(key, fallback);
         assert_eq!(translated, key);
         assert_ne!(translated, fallback);
+    }
+
+    /// Assemble a credential-shaped value at runtime so the source tree never
+    /// carries a literal token.
+    fn split_credential() -> (String, String) {
+        (
+            ["s", "k-", "abcdefghij"].concat(),
+            ["1234567890", "XYZ"].concat(),
+        )
+    }
+
+    fn assert_clean_inline(text: &str) {
+        assert!(
+            !text.chars().any(|ch| ch.is_control() || is_format_char(ch)),
+            "inline text kept control or format characters: {text:?}"
+        );
+    }
+
+    fn assert_redacted_and_clean(text: &str, head: &str, tail: &str) {
+        assert!(text.contains("[REDACTED]"), "{text:?}");
+        assert!(!text.contains(head), "{text:?}");
+        assert!(!text.contains(tail), "{text:?}");
+        assert_clean_inline(text);
+    }
+
+    #[test]
+    fn terminal_sanitizers_strip_c0_c1_escape_cr_and_format_chars() {
+        let dirty = "a\x00b\x1b]52;c;ZGF0YQ==\x07c\u{9b}31md\r\ne\tf\u{7f}g\u{202E}h\u{202C}i\u{2066}j\u{2069}k\u{200B}l\u{FEFF}m";
+        let inline = sanitize_terminal_inline(dirty);
+        assert_clean_inline(&inline);
+        assert!(inline.contains("ab]52;c;ZGF0YQ==c31m"), "{inline:?}");
+        assert!(inline.contains("ghijklm"), "{inline:?}");
+        assert!(!inline.contains('\n'));
+
+        let multiline = sanitize_terminal_multiline(
+            "line1\r\nline2\t\x1b]52;c;x\x07\u{9b}\r\u{202E}\u{200B}end\u{7f}",
+        );
+        assert_eq!(multiline, "line1\nline2]52;c;xend");
+        assert!(
+            !multiline
+                .chars()
+                .any(|ch| ch != '\n' && (ch.is_control() || is_format_char(ch)))
+        );
+    }
+
+    #[test]
+    fn apply_agent_event_redacts_and_sanitizes_ingested_payloads() {
+        let mut state = test_state();
+        let (head, tail) = split_credential();
+        let split_secret = format!("{head}\u{202E}{tail}");
+
+        state.apply_agent_event(AgentEvent::Status {
+            level: "info".to_owned(),
+            message: format!("status {split_secret} \x1b]52;c;x\x07\u{9b}\r"),
+        });
+        let (level, message) = state.status_banner.clone().unwrap();
+        assert_eq!(level, "info");
+        assert_redacted_and_clean(&message, &head, &tail);
+
+        state.apply_agent_event(AgentEvent::ToolStarted {
+            call_id: "call-1".to_owned(),
+            name: "terminal".to_owned(),
+            summary: format!("run {split_secret}\x1b]52;c;y\x07\u{9b}\r\nend"),
+        });
+        let summary = match state.transcript.last() {
+            Some(TranscriptEntry::Tool(card)) => card.summary.clone(),
+            _ => panic!("expected tool card"),
+        };
+        assert_redacted_and_clean(&summary, &head, &tail);
+
+        state.apply_agent_event(AgentEvent::ToolCompleted {
+            call_id: "call-1".to_owned(),
+            name: "terminal".to_owned(),
+            ok: true,
+            duration_ms: 5,
+            preview: format!("out {split_secret}\x1b[31m\u{9b}\r\nend"),
+        });
+        let preview = match state.transcript.last() {
+            Some(TranscriptEntry::Tool(card)) => card.preview.clone(),
+            _ => panic!("expected completed tool card"),
+        };
+        assert_redacted_and_clean(&preview, &head, &tail);
+
+        state.apply_agent_event(AgentEvent::ApprovalRequested {
+            call_id: "call-2".to_owned(),
+            tool: "terminal".to_owned(),
+            command_preview: format!("rm {split_secret}\x1b]52;c;z\x07\u{9b}\r\n--force"),
+            risk: "high".to_owned(),
+            reason: format!("why {split_secret}\u{202E}\u{9b}\r\n"),
+        });
+        let ModalKind::Approval {
+            command, reason, ..
+        } = &state.modal
+        else {
+            panic!("expected approval modal");
+        };
+        assert_redacted_and_clean(command, &head, &tail);
+        assert!(command.contains("--force"), "{command:?}");
+        assert_redacted_and_clean(reason, &head, &tail);
     }
 }

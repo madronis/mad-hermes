@@ -9,6 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::state::{sanitize_terminal_inline, sanitize_terminal_multiline};
 use crate::theme::Palette;
 
 /// Renders CommonMark input as owned, styled ratatui lines.
@@ -38,8 +39,9 @@ struct StyledText {
 }
 
 #[derive(Debug, Clone)]
-struct WrapToken {
-    text: String,
+struct WrapToken<'a> {
+    text: &'a str,
+    width: usize,
     style: Style,
     whitespace: bool,
 }
@@ -94,14 +96,17 @@ impl<'a> MarkdownRenderer<'a> {
             Event::End(tag) => self.end_tag(tag),
             Event::Text(text) => {
                 if let Some(code) = &mut self.code {
-                    code.text.push_str(text.as_ref());
+                    let clean = sanitize_terminal_multiline(text.as_ref());
+                    code.text.push_str(&clean);
                 } else {
-                    self.push_text(text.as_ref(), self.current_style());
+                    let clean = sanitize_terminal_inline(text.as_ref());
+                    self.push_text(&clean, self.current_style());
                 }
             }
             Event::Code(code) => {
                 let style = self.current_style().patch(self.palette.code_block());
-                self.push_text(code.as_ref(), style);
+                let clean = sanitize_terminal_inline(code.as_ref());
+                self.push_text(&clean, style);
             }
             Event::SoftBreak => self.push_text(" ", self.current_style()),
             Event::HardBreak => self.flush_inline(false),
@@ -132,7 +137,8 @@ impl<'a> MarkdownRenderer<'a> {
                 self.flush_inline(false);
                 let (language, fenced) = match kind {
                     CodeBlockKind::Fenced(language) => {
-                        let label = language.split_whitespace().next().unwrap_or("").to_owned();
+                        let clean = sanitize_terminal_inline(language.as_ref());
+                        let label = clean.split_whitespace().next().unwrap_or("").to_owned();
                         (label, true)
                     }
                     CodeBlockKind::Indented => (String::new(), false),
@@ -438,10 +444,9 @@ fn wrap_inline_segments(
             }
 
             let separator_width = usize::from(used > 0 && pending_space.is_some());
-            let token_width = UnicodeWidthStr::width(token.text.as_str());
             if used
                 .saturating_add(separator_width)
-                .saturating_add(token_width)
+                .saturating_add(token.width)
                 <= available
             {
                 if separator_width == 1 {
@@ -449,8 +454,8 @@ fn wrap_inline_segments(
                     push_styled_text(&mut content, " ".to_owned(), style);
                     used = used.saturating_add(1);
                 }
-                used = used.saturating_add(token_width);
-                push_styled_text(&mut content, token.text, token.style);
+                used = used.saturating_add(token.width);
+                push_styled_text(&mut content, token.text.to_owned(), token.style);
                 pending_space = None;
                 continue;
             }
@@ -460,16 +465,17 @@ fn wrap_inline_segments(
                 break;
             }
 
-            let (head, tail) = split_at_width(&token.text, available);
-            let head_width = UnicodeWidthStr::width(head.as_str());
+            let (head, tail) = split_at_width(token.text, available);
+            let head_width = UnicodeWidthStr::width(head);
             if !tail.is_empty() {
                 tokens.push_front(WrapToken {
                     text: tail,
+                    width: token.width.saturating_sub(head_width),
                     style: token.style,
                     whitespace: false,
                 });
             }
-            push_styled_text(&mut content, head, token.style);
+            push_styled_text(&mut content, head.to_owned(), token.style);
             used = used.saturating_add(head_width);
             break;
         }
@@ -493,32 +499,48 @@ fn wrap_inline_segments(
     lines
 }
 
-fn tokenize(segments: &[StyledText]) -> VecDeque<WrapToken> {
+fn tokenize(segments: &[StyledText]) -> VecDeque<WrapToken<'_>> {
     let mut tokens = VecDeque::new();
     for segment in segments {
-        let mut current = String::new();
+        let mut start = 0usize;
         let mut current_kind = None;
-        for ch in segment.text.chars() {
+        for (index, ch) in segment.text.char_indices() {
             let whitespace = ch.is_whitespace();
-            if current_kind.is_some_and(|kind| kind != whitespace) && !current.is_empty() {
-                tokens.push_back(WrapToken {
-                    text: std::mem::take(&mut current),
-                    style: segment.style,
-                    whitespace: current_kind.unwrap_or(false),
-                });
+            if current_kind.is_some_and(|kind| kind != whitespace) {
+                push_wrap_token(
+                    &mut tokens,
+                    &segment.text[start..index],
+                    segment.style,
+                    current_kind.unwrap_or(false),
+                );
+                start = index;
             }
             current_kind = Some(whitespace);
-            current.push(ch);
         }
-        if !current.is_empty() {
-            tokens.push_back(WrapToken {
-                text: current,
-                style: segment.style,
-                whitespace: current_kind.unwrap_or(false),
-            });
+        if start < segment.text.len() {
+            push_wrap_token(
+                &mut tokens,
+                &segment.text[start..],
+                segment.style,
+                current_kind.unwrap_or(false),
+            );
         }
     }
     tokens
+}
+
+fn push_wrap_token<'a>(
+    tokens: &mut VecDeque<WrapToken<'a>>,
+    text: &'a str,
+    style: Style,
+    whitespace: bool,
+) {
+    tokens.push_back(WrapToken {
+        text,
+        width: UnicodeWidthStr::width(text),
+        style,
+        whitespace,
+    });
 }
 
 fn push_styled_text(output: &mut Vec<StyledText>, text: String, style: Style) {
@@ -539,23 +561,35 @@ fn wrap_code_line(text: &str, width: usize) -> Vec<String> {
         return vec![String::new()];
     }
     let expanded = text.replace('\t', "    ");
-    let mut remaining = expanded;
     let mut output = Vec::new();
-    while UnicodeWidthStr::width(remaining.as_str()) > width {
-        let (head, tail) = split_at_width(&remaining, width);
-        if head.is_empty() {
-            break;
+    let mut chunk_start = 0usize;
+    let mut used = 0usize;
+    for (index, ch) in expanded.char_indices() {
+        let character_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used > 0 && used.saturating_add(character_width) > width {
+            output.push(expanded[chunk_start..index].to_owned());
+            chunk_start = index;
+            used = 0;
         }
-        output.push(head);
-        remaining = tail;
+        if used == 0 && character_width > width {
+            let end = index + ch.len_utf8();
+            output.push(expanded[chunk_start..end].to_owned());
+            chunk_start = end;
+        } else {
+            used = used.saturating_add(character_width);
+        }
     }
-    output.push(remaining);
+    if chunk_start < expanded.len() {
+        output.push(expanded[chunk_start..].to_owned());
+    } else {
+        output.push(String::new());
+    }
     output
 }
 
-fn split_at_width(text: &str, width: usize) -> (String, String) {
+fn split_at_width(text: &str, width: usize) -> (&str, &str) {
     if text.is_empty() {
-        return (String::new(), String::new());
+        return ("", "");
     }
     let mut used = 0usize;
     let mut split_at = text.len();
@@ -571,7 +605,7 @@ fn split_at_width(text: &str, width: usize) -> (String, String) {
         }
         used = used.saturating_add(character_width);
     }
-    (text[..split_at].to_owned(), text[split_at..].to_owned())
+    (&text[..split_at], &text[split_at..])
 }
 
 fn truncate_to_width(text: &str, width: usize) -> String {
@@ -593,8 +627,22 @@ fn line_is_blank(line: &Line<'_>) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::wrap_code_line;
+    use std::time::{Duration, Instant};
+
+    use hermes_core::ThemeName;
+    use ratatui::text::Line;
+
+    use super::{render_markdown, wrap_code_line};
+    use crate::theme::Palette;
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
 
     #[test]
     fn wrap_code_line_handles_ascii_utf8_and_degenerate_inputs() {
@@ -602,5 +650,89 @@ mod tests {
         assert_eq!(wrap_code_line("é界🙂z", 2), ["é", "界", "🙂", "z"]);
         assert_eq!(wrap_code_line("a界", 0), ["a", "界", ""]);
         assert_eq!(wrap_code_line("", 0), [""]);
+    }
+
+    #[test]
+    fn wrap_code_line_wraps_large_space_free_line_in_linear_time() {
+        let line = "x".repeat(128 * 1024);
+        let started = Instant::now();
+        let wrapped = wrap_code_line(&line, 80);
+        let elapsed = started.elapsed();
+        assert_eq!(wrapped.len(), line.len().div_ceil(80));
+        assert!(wrapped.iter().all(|chunk| chunk.len() <= 80));
+        assert_eq!(wrapped.iter().map(String::len).sum::<usize>(), line.len());
+        assert!(
+            wrapped
+                .last()
+                .is_some_and(|chunk| chunk.len() == line.len() % 80)
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "wrapping took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn render_markdown_wraps_large_space_free_paragraph_in_linear_time() {
+        let input = "a".repeat(128 * 1024);
+        let palette = Palette::for_theme(ThemeName::Dark, false);
+        let started = Instant::now();
+        let lines = render_markdown(&input, &palette, 80);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "rendering took {elapsed:?}"
+        );
+        assert!(lines.len() >= input.len() / 80);
+        assert!(lines.iter().all(|line| line.width() <= 80));
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line_text(line).len())
+                .sum::<usize>(),
+            input.len()
+        );
+    }
+
+    #[test]
+    fn markdown_sanitizes_text_inline_code_and_fenced_blocks() {
+        let palette = Palette::for_theme(ThemeName::Dark, false);
+        let input = concat!(
+            "before \x1b]52;c;BASE64\x07\u{9b}\u{202E}after carriage&#13;return\r\n\r\n",
+            "inline `code \x1b]52;c;QUJD\x07\u{9b}\u{202E}tail\rstill` end\n\n",
+            "```rx\x1b[31m\u{202E}ust\n",
+            "line1 \x1b]52;c;ZGF0YQ==\x07\u{9b}\u{202E}\r\n",
+            "line2 \u{9b}31m\u{202E}end\r\n",
+            "```\n"
+        );
+        let lines = render_markdown(input, &palette, 80);
+        let rendered: Vec<String> = lines.iter().map(line_text).collect();
+        let joined = rendered.join("\n");
+        for forbidden in ['\x1b', '\x07', '\u{9b}', '\r', '\u{202E}'] {
+            assert!(
+                !joined.contains(forbidden),
+                "kept {forbidden:?} in:\n{joined}"
+            );
+        }
+        assert!(
+            joined.contains("before ]52;c;BASE64after carriagereturn"),
+            "{joined}"
+        );
+        assert!(joined.contains("code ]52;c;QUJDtail"), "{joined}");
+        assert!(joined.contains("rx[31must"), "{joined}");
+        assert!(joined.contains("line1 ]52;c;ZGF0YQ=="), "{joined}");
+        assert!(joined.contains("line2 31mend"), "{joined}");
+        let first_code_line = rendered
+            .iter()
+            .position(|line| line.contains("line1"))
+            .unwrap();
+        let second_code_line = rendered
+            .iter()
+            .position(|line| line.contains("line2"))
+            .unwrap();
+        assert!(
+            second_code_line > first_code_line,
+            "multi-line code block collapsed:\n{joined}"
+        );
     }
 }
