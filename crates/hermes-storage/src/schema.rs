@@ -13,7 +13,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -274,6 +274,49 @@ const MIGRATION_V12_COLUMNS: [(&str, &str); 3] = [
     ),
 ];
 
+const MIGRATION_V13_WEBHOOK_EVENTS: &str = "
+CREATE TABLE IF NOT EXISTS webhook_events (
+    platform TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('processing', 'completed', 'failed')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    reply_json TEXT NULL,
+    delivery_status TEXT NOT NULL DEFAULT 'pending',
+    destination TEXT NULL,
+    PRIMARY KEY (platform, event_id)
+);
+";
+
+const MIGRATION_V13_COLUMNS: [(&str, &str); 3] = [
+    (
+        "reply_json",
+        "ALTER TABLE webhook_events ADD COLUMN reply_json TEXT NULL;",
+    ),
+    (
+        "delivery_status",
+        "ALTER TABLE webhook_events ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'pending';",
+    ),
+    (
+        "destination",
+        "ALTER TABLE webhook_events ADD COLUMN destination TEXT NULL;",
+    ),
+];
+
+const MIGRATION_V13_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS idx_webhook_events_created_at
+    ON webhook_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_events_status_created_at
+    ON webhook_events(status, created_at);
+";
+
+const MIGRATION_V13_BACKFILL: &str = "
+UPDATE webhook_events SET delivery_status = 'legacy_unknown'
+WHERE status = 'completed' AND delivery_status = 'pending';
+UPDATE webhook_events SET delivery_status = 'failed'
+WHERE status = 'failed' AND delivery_status = 'pending';
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -422,23 +465,32 @@ pub(crate) fn initialize(conn: &mut Connection) -> HermesResult<()> {
     }
 
     if current < 11 {
-        if messages_table_exists(&tx)? && !messages_table_has_display_kind(&tx)? {
-            tx.execute_batch(MIGRATION_V11_COLUMN)
-                .map_err(|error| HermesError::Storage(error.to_string()))?;
-        }
-        tx.execute(
-            "INSERT INTO schema_version(version) VALUES (?1)",
-            params![11],
-        )
-        .map_err(|error| HermesError::Storage(error.to_string()))?;
+        migrate_v11(&tx)?;
     }
 
     if current < 12 {
         migrate_v12(&tx)?;
     }
 
+    if current < 13 {
+        migrate_v13(&tx)?;
+    }
+
     tx.commit()
         .map_err(|error| HermesError::Storage(error.to_string()))
+}
+
+fn migrate_v11(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    if messages_table_exists(tx)? && !messages_table_has_display_kind(tx)? {
+        tx.execute_batch(MIGRATION_V11_COLUMN)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![11],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -577,6 +629,29 @@ fn migrate_v12(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     Ok(())
 }
 
+fn migrate_v13(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    if !sessions_table_named_exists(tx, "webhook_events")? {
+        tx.execute_batch(MIGRATION_V13_WEBHOOK_EVENTS)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    for (column, migration) in MIGRATION_V13_COLUMNS {
+        if !table_has_column(tx, "webhook_events", column)? {
+            tx.execute_batch(migration)
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+        }
+    }
+    tx.execute_batch(MIGRATION_V13_BACKFILL)
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    tx.execute_batch(MIGRATION_V13_INDEXES)
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![13],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
 fn messages_table_exists(tx: &rusqlite::Transaction<'_>) -> HermesResult<bool> {
     sessions_table_named_exists(tx, "messages")
 }
@@ -652,6 +727,181 @@ mod tests {
             .query_map([], |row| row.get::<_, String>(0))
             .unwrap();
         rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
+
+    fn assert_v13_webhook_schema(connection: &Connection) {
+        let mut statement = connection
+            .prepare("SELECT name FROM pragma_table_info('webhook_events') ORDER BY cid")
+            .unwrap();
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            [
+                "platform",
+                "event_id",
+                "status",
+                "created_at",
+                "updated_at",
+                "reply_json",
+                "delivery_status",
+                "destination",
+            ]
+            .map(str::to_owned)
+        );
+        for index in [
+            "idx_webhook_events_created_at",
+            "idx_webhook_events_status_created_at",
+        ] {
+            let count: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![index],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing webhook index {index}");
+        }
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    fn webhook_delivery_status(connection: &Connection, event_id: &str) -> String {
+        connection
+            .query_row(
+                "SELECT delivery_status FROM webhook_events WHERE event_id = ?1",
+                params![event_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn fresh_v13_database_has_complete_webhook_event_schema() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize(&mut connection).unwrap();
+        assert_v13_webhook_schema(&connection);
+        let rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM webhook_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn v12_to_v13_backfills_terminal_delivery_statuses() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (12);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY);
+                 CREATE TABLE webhook_events (
+                     platform TEXT NOT NULL,
+                     event_id TEXT NOT NULL,
+                     status TEXT NOT NULL CHECK (status IN ('processing', 'completed', 'failed')),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY (platform, event_id)
+                 );
+                 INSERT INTO webhook_events(
+                     platform, event_id, status, created_at, updated_at
+                 ) VALUES
+                     ('webhook', 'completed-event', 'completed', 10, 11),
+                     ('webhook', 'failed-event', 'failed', 12, 13),
+                     ('webhook', 'processing-event', 'processing', 14, 15);",
+            )
+            .unwrap();
+
+        initialize(&mut connection).unwrap();
+
+        assert_v13_webhook_schema(&connection);
+        assert_eq!(
+            webhook_delivery_status(&connection, "completed-event"),
+            "legacy_unknown"
+        );
+        assert_eq!(
+            webhook_delivery_status(&connection, "failed-event"),
+            "failed"
+        );
+        assert_eq!(
+            webhook_delivery_status(&connection, "processing-event"),
+            "pending"
+        );
+        initialize(&mut connection).unwrap();
+        assert_v13_webhook_schema(&connection);
+    }
+
+    #[test]
+    fn partial_v12_database_without_webhook_events_gains_full_v13_table() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (12);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY);",
+            )
+            .unwrap();
+
+        initialize(&mut connection).unwrap();
+
+        assert_v13_webhook_schema(&connection);
+        let rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM webhook_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn partially_added_v13_columns_migrate_independently_and_idempotently() {
+        let cases: &[&[&str]] = &[&["reply_json"], &["reply_json", "delivery_status"]];
+        for existing in cases {
+            let mut connection = Connection::open_in_memory().unwrap();
+            let extra_columns = existing.iter().fold(String::new(), |mut acc, column| {
+                acc.push_str(", ");
+                acc.push_str(column);
+                if *column == "delivery_status" {
+                    acc.push_str(" TEXT NOT NULL DEFAULT 'pending'");
+                } else {
+                    acc.push_str(" TEXT NULL");
+                }
+                acc
+            });
+            connection
+                .execute_batch(&format!(
+                    "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                     INSERT INTO schema_version(version) VALUES (12);
+                     CREATE TABLE sessions (id TEXT PRIMARY KEY);
+                     CREATE TABLE webhook_events (
+                         platform TEXT NOT NULL,
+                         event_id TEXT NOT NULL,
+                         status TEXT NOT NULL CHECK (status IN ('processing', 'completed', 'failed')),
+                         created_at INTEGER NOT NULL,
+                         updated_at INTEGER NOT NULL{extra_columns},
+                         PRIMARY KEY (platform, event_id)
+                     );
+                     INSERT INTO webhook_events(
+                         platform, event_id, status, created_at, updated_at
+                     ) VALUES ('webhook', 'partial-event', 'completed', 10, 11);"
+                ))
+                .unwrap();
+
+            initialize(&mut connection).unwrap();
+            initialize(&mut connection).unwrap();
+
+            assert_v13_webhook_schema(&connection);
+            assert_eq!(
+                webhook_delivery_status(&connection, "partial-event"),
+                "legacy_unknown",
+                "existing columns: {existing:?}"
+            );
+        }
     }
 
     #[test]

@@ -883,12 +883,14 @@ fn has_disallowed_uri_scheme(marker: &str) -> bool {
     true
 }
 
-/// Outcome of an outbound delivery attempt.
+/// Outcome of a persisted reply or outbound delivery attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
     /// Accepted for delivery; no platform acknowledgement yet.
     Pending,
+    /// Reply was durably persisted for synchronous/replay retrieval; not a vendor delivery receipt.
+    Persisted,
     /// The platform acknowledged the send.
     Delivered,
     /// The send failed and may be retried under a fresh idempotency key.
@@ -904,6 +906,12 @@ pub struct DeliveryRecord {
     pub idempotency_key: String,
     /// Current delivery outcome.
     pub status: DeliveryStatus,
+    /// Destination session or chat target, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    /// Redacted failure detail, when delivery failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Time at which the record was first claimed.
     #[serde(with = "time::serde::rfc3339")]
     pub recorded_at: OffsetDateTime,
@@ -924,6 +932,8 @@ impl DeliveryRecord {
             platform: platform.into(),
             idempotency_key: idempotency_key.into(),
             status,
+            destination: None,
+            error: None,
             recorded_at: now,
             updated_at: now,
         }
@@ -941,6 +951,20 @@ struct LedgerSnapshot {
 
 /// Current snapshot format version.
 const LEDGER_SNAPSHOT_VERSION: u32 = 1;
+const MAX_DELIVERY_DESTINATION_BYTES: usize = 2 * 1024;
+const MAX_DELIVERY_ERROR_BYTES: usize = 4 * 1024;
+
+fn bounded_delivery_text(value: &str, max_bytes: usize) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let mut end = value.len().min(max_bytes);
+    while !value.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    Some(value[..end].to_owned())
+}
 
 /// Interior mutable ledger state.
 #[derive(Debug, Default)]
@@ -1022,6 +1046,42 @@ impl DeliveryLedger {
         self.insert_new(&platform, &idempotency_key, DeliveryStatus::Pending)
     }
 
+    /// Claim an outbound send and retain its destination session or chat target.
+    pub fn claim_with_destination(
+        &self,
+        platform: &str,
+        idempotency_key: &str,
+        destination: &str,
+    ) -> HermesResult<bool> {
+        let (platform, idempotency_key) = normalize_ledger_key(platform, idempotency_key);
+        if platform.is_empty() || idempotency_key.is_empty() {
+            return Err(HermesError::Validation(
+                "delivery ledger platform and idempotency key must not be empty".to_owned(),
+            ));
+        }
+        let destination = bounded_delivery_text(destination, MAX_DELIVERY_DESTINATION_BYTES);
+        let mut state = self.write_state();
+        let id = (platform, idempotency_key);
+        let claimed = !state.records.contains_key(&id);
+        if claimed {
+            insert_record(
+                &mut state,
+                self.capacity,
+                &id.0,
+                &id.1,
+                DeliveryStatus::Pending,
+            );
+        } else {
+            touch_order(&mut state, &id);
+        }
+        if let Some(record) = state.records.get_mut(&id)
+            && claimed
+        {
+            record.destination = destination;
+        }
+        Ok(claimed)
+    }
+
     /// Whether `(platform, idempotency_key)` has been claimed or recorded.
     ///
     /// Platforms and keys are normalized by `normalize_ledger_key` first,
@@ -1074,6 +1134,120 @@ impl DeliveryLedger {
         Ok(())
     }
 
+    /// Record a durably persisted synchronous reply without claiming vendor delivery.
+    pub fn mark_persisted(
+        &mut self,
+        platform: &str,
+        idempotency_key: &str,
+        destination: Option<&str>,
+    ) -> HermesResult<()> {
+        let (platform, idempotency_key) = normalize_ledger_key(platform, idempotency_key);
+        if platform.is_empty() || idempotency_key.is_empty() {
+            return Err(HermesError::Validation(
+                "delivery ledger platform and idempotency key must not be empty".to_owned(),
+            ));
+        }
+        let destination = destination
+            .and_then(|value| bounded_delivery_text(value, MAX_DELIVERY_DESTINATION_BYTES));
+        let state = match self.state.get_mut() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let id = (platform, idempotency_key);
+        if !state.records.contains_key(&id) {
+            insert_record(
+                state,
+                self.capacity,
+                &id.0,
+                &id.1,
+                DeliveryStatus::Persisted,
+            );
+        }
+        let Some(record) = state.records.get_mut(&id) else {
+            return Err(HermesError::Storage(
+                "delivery record was not retained within capacity".to_owned(),
+            ));
+        };
+        record.status = DeliveryStatus::Persisted;
+        if let Some(destination) = destination {
+            record.destination = Some(destination);
+        }
+        record.error = None;
+        record.updated_at = OffsetDateTime::now_utc();
+        touch_order(state, &id);
+        Ok(())
+    }
+
+    /// Mark a platform-acknowledged outbound send as delivered and retain its destination.
+    pub fn mark_sent(
+        &self,
+        platform: &str,
+        idempotency_key: &str,
+        destination: &str,
+    ) -> HermesResult<()> {
+        self.record_outcome(
+            platform,
+            idempotency_key,
+            DeliveryStatus::Delivered,
+            Some(destination),
+            None,
+        )
+    }
+
+    /// Mark an attempted send as failed with destination and redacted detail.
+    pub fn mark_failed(
+        &self,
+        platform: &str,
+        idempotency_key: &str,
+        destination: &str,
+        error: &str,
+    ) -> HermesResult<()> {
+        self.record_outcome(
+            platform,
+            idempotency_key,
+            DeliveryStatus::Failed,
+            Some(destination),
+            Some(error),
+        )
+    }
+
+    fn record_outcome(
+        &self,
+        platform: &str,
+        idempotency_key: &str,
+        status: DeliveryStatus,
+        destination: Option<&str>,
+        error: Option<&str>,
+    ) -> HermesResult<()> {
+        let (platform, idempotency_key) = normalize_ledger_key(platform, idempotency_key);
+        if platform.is_empty() || idempotency_key.is_empty() {
+            return Err(HermesError::Validation(
+                "delivery ledger platform and idempotency key must not be empty".to_owned(),
+            ));
+        }
+        let destination = destination
+            .and_then(|value| bounded_delivery_text(value, MAX_DELIVERY_DESTINATION_BYTES));
+        let error = error.and_then(|error| bounded_delivery_text(error, MAX_DELIVERY_ERROR_BYTES));
+        let mut state = self.write_state();
+        let id = (platform, idempotency_key);
+        if !state.records.contains_key(&id) {
+            insert_record(&mut state, self.capacity, &id.0, &id.1, status);
+        }
+        let Some(record) = state.records.get_mut(&id) else {
+            return Err(HermesError::Storage(
+                "delivery record was not retained within capacity".to_owned(),
+            ));
+        };
+        record.status = status;
+        if let Some(destination) = destination {
+            record.destination = Some(destination);
+        }
+        record.error = error;
+        record.updated_at = OffsetDateTime::now_utc();
+        touch_order(&mut state, &id);
+        Ok(())
+    }
+
     /// Update the status of an existing record; returns whether it existed.
     ///
     /// Platforms and keys are normalized by `normalize_ledger_key` first,
@@ -1105,14 +1279,47 @@ impl DeliveryLedger {
             .collect()
     }
 
-    /// Serialize the ledger to JSON for durable storage.
+    /// Serialize the newest ledger records to a bounded JSON snapshot, evicting
+    /// oldest records first when the complete history exceeds the restore limit.
     pub fn to_json(&self) -> HermesResult<String> {
-        let snapshot = LedgerSnapshot {
-            version: LEDGER_SNAPSHOT_VERSION,
-            entries: self.records(),
-        };
-        serde_json::to_string(&snapshot)
+        #[derive(Serialize)]
+        struct BorrowedLedgerSnapshot<'a> {
+            version: u32,
+            entries: &'a [DeliveryRecord],
+        }
+
+        let entries = self.records();
+        let serialize_suffix = |dropped: usize| {
+            serde_json::to_string(&BorrowedLedgerSnapshot {
+                version: LEDGER_SNAPSHOT_VERSION,
+                entries: &entries[dropped..],
+            })
             .map_err(|error| HermesError::Serialization(error.to_string()))
+        };
+        let complete = serialize_suffix(0)?;
+        if complete.len() <= MAX_LEDGER_SNAPSHOT_BYTES {
+            return Ok(complete);
+        }
+
+        let mut known_oversized = 0_usize;
+        let mut known_fitting = entries.len();
+        let mut bounded = serialize_suffix(known_fitting)?;
+        if bounded.len() > MAX_LEDGER_SNAPSHOT_BYTES {
+            return Err(HermesError::Serialization(
+                "empty delivery ledger snapshot exceeds the byte limit".to_owned(),
+            ));
+        }
+        while known_fitting - known_oversized > 1 {
+            let candidate = known_oversized + (known_fitting - known_oversized) / 2;
+            let json = serialize_suffix(candidate)?;
+            if json.len() <= MAX_LEDGER_SNAPSHOT_BYTES {
+                known_fitting = candidate;
+                bounded = json;
+            } else {
+                known_oversized = candidate;
+            }
+        }
+        Ok(bounded)
     }
 
     /// Restore a ledger from [`DeliveryLedger::to_json`] output with the
@@ -1163,6 +1370,13 @@ impl DeliveryLedger {
                 let entry = DeliveryRecord {
                     platform,
                     idempotency_key,
+                    destination: entry.destination.as_deref().and_then(|value| {
+                        bounded_delivery_text(value, MAX_DELIVERY_DESTINATION_BYTES)
+                    }),
+                    error: entry
+                        .error
+                        .as_deref()
+                        .and_then(|value| bounded_delivery_text(value, MAX_DELIVERY_ERROR_BYTES)),
                     ..entry
                 };
                 let id = (entry.platform.clone(), entry.idempotency_key.clone());
@@ -1179,6 +1393,8 @@ impl DeliveryLedger {
                     entry.status,
                 );
                 if let Some(existing) = state.records.get_mut(&id) {
+                    existing.destination = entry.destination;
+                    existing.error = entry.error;
                     existing.recorded_at = entry.recorded_at;
                     existing.updated_at = entry.updated_at;
                 }
@@ -2219,6 +2435,35 @@ mod tests {
     }
 
     #[test]
+    fn persisted_delivery_is_distinct_from_vendor_acknowledgement() {
+        let mut ledger = DeliveryLedger::new();
+        ledger
+            .mark_persisted("webhook", "event-1", Some("principal-1"))
+            .unwrap();
+        let record = ledger.get("webhook", "event-1").unwrap();
+        assert_eq!(record.status, DeliveryStatus::Persisted);
+        assert_eq!(record.destination.as_deref(), Some("principal-1"));
+        assert_eq!(record.error, None);
+        assert_eq!(
+            serde_json::to_string(&DeliveryStatus::Persisted).unwrap(),
+            "\"persisted\""
+        );
+        let restored = DeliveryLedger::from_json(&ledger.to_json().unwrap()).unwrap();
+        assert_eq!(
+            restored.get("webhook", "event-1").unwrap().status,
+            DeliveryStatus::Persisted
+        );
+
+        ledger
+            .mark_sent("webhook", "event-1", "principal-1")
+            .unwrap();
+        assert_eq!(
+            ledger.get("webhook", "event-1").unwrap().status,
+            DeliveryStatus::Delivered
+        );
+    }
+
+    #[test]
     fn ledger_evicts_oldest_entries_beyond_capacity() {
         assert!(DeliveryLedger::with_capacity(0).is_err());
         let ledger = DeliveryLedger::with_capacity(3).unwrap();
@@ -2280,6 +2525,31 @@ mod tests {
             DeliveryLedger::from_json(&oversized),
             Err(HermesError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn ledger_json_evicts_oldest_large_entries_and_round_trips() {
+        const ENTRY_COUNT: usize = 2_000;
+
+        let ledger = DeliveryLedger::with_capacity(ENTRY_COUNT).unwrap();
+        let destination = "d".repeat(MAX_DELIVERY_DESTINATION_BYTES);
+        let error = "e".repeat(MAX_DELIVERY_ERROR_BYTES);
+        for index in 0..ENTRY_COUNT {
+            ledger
+                .mark_failed("webhook", &format!("event-{index}"), &destination, &error)
+                .unwrap();
+        }
+
+        let json = ledger.to_json().unwrap();
+        assert!(json.len() <= MAX_LEDGER_SNAPSHOT_BYTES);
+        let restored = DeliveryLedger::from_json(&json).unwrap();
+        assert!(!restored.is_empty());
+        assert!(restored.len() < ledger.len());
+        assert!(!restored.contains("webhook", "event-0"));
+        assert!(restored.contains("webhook", "event-1999"));
+        let retained = restored.records();
+        let original = ledger.records();
+        assert_eq!(retained, original[original.len() - retained.len()..]);
     }
 
     #[test]
@@ -2724,6 +2994,35 @@ mod tests {
         assert_eq!(
             filter_safe_media_markers(media, Some(Path::new("/home/alice"))),
             vec!["/home/alice/chart.png".to_owned()]
+        );
+    }
+
+    #[test]
+    fn filter_safe_media_markers_rejects_all_home_credential_files() {
+        let home = Path::new("/srv/example");
+        let credential_files = [
+            ".netrc",
+            "_netrc",
+            ".pgpass",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+        ];
+        let mut markers = Vec::new();
+        for name in credential_files {
+            markers.push(home.join(name).to_string_lossy().into_owned());
+            markers.push(format!("~/{name}"));
+        }
+        let safe = home
+            .join("project/chart.png")
+            .to_string_lossy()
+            .into_owned();
+        markers.push(safe.clone());
+
+        assert_eq!(
+            filter_safe_media_markers(markers, Some(home)),
+            vec![safe],
+            "all six direct-home credential names must be blocked"
         );
     }
 

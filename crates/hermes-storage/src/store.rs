@@ -59,6 +59,8 @@ const WEBHOOK_EVENT_MAX_ROWS: i64 = 100_000;
 const WEBHOOK_EVENT_MAX_ROWS_PER_PLATFORM: i64 = 25_000;
 const MAX_WEBHOOK_PLATFORM_BYTES: usize = 64;
 const MAX_WEBHOOK_EVENT_ID_BYTES: usize = 256;
+/// Maximum UTF-8 bytes retained for one durable webhook response.
+pub const MAX_WEBHOOK_REPLY_BYTES: usize = 256 * 1024;
 const MAX_LIKE_SNIPPET_CHARS: usize = 240;
 
 /// Default lease duration (seconds) held while a claimed cron job is in flight.
@@ -506,7 +508,136 @@ impl StateStore {
         Ok(changed > 0)
     }
 
-    /// Mark stale processing webhook claims as failed after a process crash.
+    /// Record a terminal webhook state together with its principal-bound durable
+    /// reply and independent reply-delivery status. Callers must redact and bound
+    /// the complete JSON value before invoking this method.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_webhook_event_with_reply(
+        &self,
+        platform: &str,
+        event_id: &str,
+        status: WebhookEventStatus,
+        finished_at: i64,
+        reply_json: Option<&str>,
+        delivery_status: &str,
+        destination: &SessionId,
+    ) -> HermesResult<bool> {
+        validate_webhook_platform(platform)?;
+        validate_webhook_event_id(event_id)?;
+        validate_webhook_delivery_status(delivery_status)?;
+        if reply_json.is_some_and(|reply| reply.len() > MAX_WEBHOOK_REPLY_BYTES) {
+            return Err(HermesError::Validation(format!(
+                "webhook reply JSON must not exceed {MAX_WEBHOOK_REPLY_BYTES} bytes"
+            )));
+        }
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "UPDATE webhook_events
+                 SET status = ?3, updated_at = ?4, reply_json = ?5, delivery_status = ?6,
+                     destination = ?7
+                 WHERE platform = ?1 AND event_id = ?2 AND status = 'processing'",
+                params![
+                    platform,
+                    event_id,
+                    status.as_str(),
+                    finished_at,
+                    reply_json,
+                    delivery_status,
+                    destination.as_str()
+                ],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// Load the terminal state, delivery status, optional durable reply, and
+    /// original destination for one webhook event. Processing rows return
+    /// `None` because their turn has not produced a durable response yet.
+    #[allow(clippy::type_complexity)]
+    pub fn load_webhook_event_reply(
+        &self,
+        platform: &str,
+        event_id: &str,
+    ) -> HermesResult<Option<(WebhookEventStatus, String, Option<String>, Option<String>)>> {
+        validate_webhook_platform(platform)?;
+        validate_webhook_event_id(event_id)?;
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT status, delivery_status, reply_json, destination FROM webhook_events
+                 WHERE platform = ?1 AND event_id = ?2
+                   AND status IN ('completed', 'failed')",
+                params![platform, event_id],
+                |row| {
+                    let status = match row.get::<_, String>(0)?.as_str() {
+                        "completed" => WebhookEventStatus::Completed,
+                        "failed" => WebhookEventStatus::Failed,
+                        other => {
+                            return Err(rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                Type::Text,
+                                format!("unsupported webhook status: {other}").into(),
+                            ));
+                        }
+                    };
+                    Ok((status, row.get(1)?, row.get(2)?, row.get(3)?))
+                },
+            )
+            .optional()
+            .storage()
+    }
+
+    /// Update the durable reply-delivery status and freshness timestamp for a
+    /// webhook event.
+    pub fn mark_webhook_delivery_status(
+        &self,
+        platform: &str,
+        event_id: &str,
+        delivery_status: &str,
+    ) -> HermesResult<bool> {
+        validate_webhook_platform(platform)?;
+        validate_webhook_event_id(event_id)?;
+        validate_webhook_delivery_status(delivery_status)?;
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "UPDATE webhook_events SET delivery_status = ?3, updated_at = ?4
+                 WHERE platform = ?1 AND event_id = ?2",
+                params![
+                    platform,
+                    event_id,
+                    delivery_status,
+                    OffsetDateTime::now_utc().unix_timestamp()
+                ],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// Refresh a live processing claim's lease timestamp.
+    ///
+    /// Returns `false` when the claim no longer exists or is no longer processing.
+    pub fn renew_webhook_event_lease(
+        &self,
+        platform: &str,
+        event_id: &str,
+        now_secs: i64,
+    ) -> HermesResult<bool> {
+        validate_webhook_platform(platform)?;
+        validate_webhook_event_id(event_id)?;
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "UPDATE webhook_events SET updated_at = ?3
+                 WHERE platform = ?1 AND event_id = ?2 AND status = 'processing'",
+                params![platform, event_id, now_secs],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// Mark processing webhook claims as failed when their lease was not renewed.
     ///
     /// At most `WEBHOOK_EVENT_PRUNE_LIMIT` rows are reclaimed per call. Terminal
     /// failure rows continue to suppress unsafe replay and remain eligible for
@@ -524,8 +655,8 @@ impl StateStore {
                 "UPDATE webhook_events SET status = 'failed', updated_at = ?2
                  WHERE rowid IN (
                      SELECT rowid FROM webhook_events
-                     WHERE status = 'processing' AND created_at < ?1
-                     ORDER BY created_at ASC, rowid ASC
+                     WHERE status = 'processing' AND updated_at < ?1
+                     ORDER BY updated_at ASC, rowid ASC
                      LIMIT ?3
                  )",
                 params![cutoff, now_secs, prune_limit],
@@ -589,6 +720,30 @@ impl StateStore {
                 "SELECT status FROM webhook_events WHERE platform = ?1 AND event_id = ?2",
                 params![platform, event_id],
                 |row| row.get(0),
+            )
+            .optional()
+            .storage()
+    }
+
+    /// Inspect a webhook replay-ledger row's creation and lease timestamps.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database lock is poisoned or the query fails.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn webhook_event_lease_timestamps_for_test(
+        &self,
+        platform: &str,
+        event_id: &str,
+    ) -> HermesResult<Option<(i64, i64)>> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT created_at, updated_at FROM webhook_events
+                 WHERE platform = ?1 AND event_id = ?2",
+                params![platform, event_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .storage()
@@ -1070,7 +1225,8 @@ impl StateStore {
     ///
     /// Session-scoped detached-result dedupe rows are removed in the same
     /// immediate transaction so replaying a deleted session's key cannot return
-    /// a duplicate against an orphaned row.
+    /// a duplicate against an orphaned row. Webhook dedupe rows remain, but
+    /// their cached replies are cleared so deletion is also a privacy boundary.
     pub fn delete_session(&self, id: &SessionId) -> HermesResult<bool> {
         let mut connection = self.lock()?;
         let transaction = connection
@@ -1079,6 +1235,12 @@ impl StateStore {
         transaction
             .execute(
                 "DELETE FROM detached_results WHERE session_id = ?1",
+                params![id.as_str()],
+            )
+            .storage()?;
+        transaction
+            .execute(
+                "UPDATE webhook_events SET reply_json = NULL WHERE destination = ?1",
                 params![id.as_str()],
             )
             .storage()?;
@@ -2969,6 +3131,15 @@ fn validate_webhook_event_id(event_id: &str) -> HermesResult<()> {
     Ok(())
 }
 
+fn validate_webhook_delivery_status(delivery_status: &str) -> HermesResult<()> {
+    match delivery_status {
+        "pending" | "persisted" | "sent" | "delivered" | "failed" | "legacy_unknown" => Ok(()),
+        _ => Err(HermesError::Validation(
+            "unsupported webhook delivery status".to_owned(),
+        )),
+    }
+}
+
 fn u64_to_i64(value: u64) -> HermesResult<i64> {
     i64::try_from(value).map_err(|_| HermesError::Storage(StorageErr::IntegerOverflow.to_string()))
 }
@@ -4009,6 +4180,252 @@ mod tests {
 #[allow(clippy::unwrap_used)]
 mod webhook_ledger_tests {
     use super::*;
+
+    #[test]
+    fn webhook_reply_migration_preserves_rows_and_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("webhook-replies.db");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (12);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY);
+                 CREATE TABLE webhook_events (
+                     platform TEXT NOT NULL,
+                     event_id TEXT NOT NULL,
+                     status TEXT NOT NULL CHECK (status IN ('processing', 'completed', 'failed')),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY (platform, event_id)
+                 );
+                 INSERT INTO webhook_events(
+                     platform, event_id, status, created_at, updated_at
+                 ) VALUES ('webhook', 'legacy-event', 'completed', 10, 11);",
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = StateStore::open(&database).unwrap();
+        drop(store);
+        let store = StateStore::open(&database).unwrap();
+        let migrated = store
+            .load_webhook_event_reply("webhook", "legacy-event")
+            .unwrap();
+        assert_eq!(
+            migrated,
+            Some((
+                WebhookEventStatus::Completed,
+                "legacy_unknown".to_owned(),
+                None,
+                None
+            ))
+        );
+        drop(store);
+
+        let connection = Connection::open(&database).unwrap();
+        for column in ["reply_json", "delivery_status", "destination"] {
+            let count: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('webhook_events') WHERE name = ?1",
+                    params![column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing migrated column {column}");
+        }
+        let retained: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM webhook_events
+                 WHERE platform = 'webhook' AND event_id = 'legacy-event'
+                   AND status = 'completed' AND created_at = 10 AND updated_at = 11",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, 1);
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, crate::schema::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn webhook_delivery_status_validation_accepts_historical_states() {
+        for status in [
+            "pending",
+            "persisted",
+            "sent",
+            "delivered",
+            "failed",
+            "legacy_unknown",
+        ] {
+            assert!(validate_webhook_delivery_status(status).is_ok());
+        }
+        assert!(matches!(
+            validate_webhook_delivery_status("unexpected"),
+            Err(HermesError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn renewed_webhook_lease_survives_reclaim_while_unrenewed_claim_fails() {
+        let store = StateStore::open_in_memory().unwrap();
+        for event_id in ["renewed", "unrenewed"] {
+            assert_eq!(
+                store
+                    .claim_webhook_event("webhook", event_id, 100, 600)
+                    .unwrap(),
+                WebhookEventClaim::Claimed
+            );
+        }
+        assert!(
+            store
+                .renew_webhook_event_lease("webhook", "renewed", 950)
+                .unwrap()
+        );
+
+        assert_eq!(
+            store
+                .reclaim_stale_processing_webhook_events(1_000, 100)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .webhook_event_status_for_test("webhook", "renewed")
+                .unwrap()
+                .as_deref(),
+            Some("processing")
+        );
+        assert_eq!(
+            store
+                .webhook_event_status_for_test("webhook", "unrenewed")
+                .unwrap()
+                .as_deref(),
+            Some("failed")
+        );
+        assert!(
+            !store
+                .renew_webhook_event_lease("webhook", "unrenewed", 1_001)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn webhook_reply_round_trip_status_updates_and_rejects_oversized_json() {
+        let store = StateStore::open_in_memory().unwrap();
+        let destination = SessionId("principal-1".to_owned());
+        assert_eq!(
+            store
+                .claim_webhook_event("webhook", "reply-event", 100, 600)
+                .unwrap(),
+            WebhookEventClaim::Claimed
+        );
+        assert!(
+            store
+                .load_webhook_event_reply("webhook", "reply-event")
+                .unwrap()
+                .is_none(),
+            "processing events have no durable reply"
+        );
+        let reply = r#"{"response":"saved","usage":{}}"#;
+        assert!(
+            store
+                .finish_webhook_event_with_reply(
+                    "webhook",
+                    "reply-event",
+                    WebhookEventStatus::Completed,
+                    101,
+                    Some(reply),
+                    "persisted",
+                    &destination,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .load_webhook_event_reply("webhook", "reply-event")
+                .unwrap(),
+            Some((
+                WebhookEventStatus::Completed,
+                "persisted".to_owned(),
+                Some(reply.to_owned()),
+                Some(destination.to_string())
+            ))
+        );
+        assert!(
+            !store
+                .finish_webhook_event_with_reply(
+                    "webhook",
+                    "reply-event",
+                    WebhookEventStatus::Completed,
+                    102,
+                    Some(r#"{"response":"replacement"}"#),
+                    "persisted",
+                    &destination,
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .mark_webhook_delivery_status("webhook", "reply-event", "sent")
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .load_webhook_event_reply("webhook", "reply-event")
+                .unwrap()
+                .map(|(_, delivery_status, _, _)| delivery_status),
+            Some("sent".to_owned())
+        );
+        let updated_at: i64 = store
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT updated_at FROM webhook_events
+                 WHERE platform = 'webhook' AND event_id = 'reply-event'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(updated_at > 101);
+        assert!(
+            !store
+                .mark_webhook_delivery_status("webhook", "missing", "sent")
+                .unwrap()
+        );
+
+        assert_eq!(
+            store
+                .claim_webhook_event("webhook", "oversized-event", 100, 600)
+                .unwrap(),
+            WebhookEventClaim::Claimed
+        );
+        let oversized = format!(r#"{{"response":"{}"}}"#, "x".repeat(256 * 1024));
+        let error = store
+            .finish_webhook_event_with_reply(
+                "webhook",
+                "oversized-event",
+                WebhookEventStatus::Completed,
+                101,
+                Some(&oversized),
+                "persisted",
+                &destination,
+            )
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Validation(_)), "{error}");
+        assert!(
+            store
+                .load_webhook_event_reply("webhook", "oversized-event")
+                .unwrap()
+                .is_none(),
+            "oversized JSON must not truncate or finish the event"
+        );
+    }
 
     #[test]
     fn webhook_event_per_platform_quota_isolates_platforms_and_v6_index_exists() {

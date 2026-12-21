@@ -3,8 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
+use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -85,6 +86,9 @@ const MAX_WEBHOOK_BATCH_MESSAGES: usize = hermes_platforms::webhook::MAX_WEBHOOK
 const WEBHOOK_TIMESTAMP_MAX_SKEW_SECS: u64 = 300;
 /// Lease TTL after which an abandoned `processing` webhook row is reclaimed as `failed` (15 min).
 const WEBHOOK_PROCESSING_LEASE_SECS: i64 = 900;
+/// Interval between lease renewals for an active webhook turn.
+const WEBHOOK_PROCESSING_LEASE_RENEW_INTERVAL: Duration =
+    Duration::from_secs(WEBHOOK_PROCESSING_LEASE_SECS as u64 / 3);
 /// Interval between periodic stale webhook processing-claim reclaim sweeps.
 const WEBHOOK_RECLAIM_INTERVAL: Duration = Duration::from_mins(1);
 /// Batch size matching `hermes-storage`'s `WEBHOOK_EVENT_PRUNE_LIMIT`.
@@ -1478,8 +1482,112 @@ impl GatewayState {
     }
 }
 
+const DELIVERY_LEDGER_FILENAME: &str = "delivery-ledger.json";
+
+struct DurableDeliveryLedger {
+    path: PathBuf,
+    ledger: hermes_platforms::delivery::DeliveryLedger,
+}
+
+impl DurableDeliveryLedger {
+    fn for_home(home: Option<PathBuf>) -> Option<Arc<Mutex<Self>>> {
+        let path = home?.join(DELIVERY_LEDGER_FILENAME);
+        let ledger = match read_delivery_ledger_snapshot(&path) {
+            Ok(Some(snapshot)) => match hermes_platforms::DeliveryLedger::from_json(&snapshot) {
+                Ok(ledger) => ledger,
+                Err(error) => {
+                    warn_delivery_ledger_load(&error);
+                    hermes_platforms::DeliveryLedger::new()
+                }
+            },
+            Ok(None) => hermes_platforms::DeliveryLedger::new(),
+            Err(error) => {
+                warn_delivery_ledger_load(&error);
+                hermes_platforms::DeliveryLedger::new()
+            }
+        };
+        Some(Arc::new(Mutex::new(Self { path, ledger })))
+    }
+
+    fn persist(&self) -> HermesResult<()> {
+        let snapshot = self.ledger.to_json()?;
+        write_delivery_ledger_atomic(&self.path, snapshot.as_bytes())
+    }
+}
+
+fn warn_delivery_ledger_load(error: &HermesError) {
+    let sanitized = sanitize_hermes_error_message(error);
+    tracing::warn!(
+        error = %Redactor::redact_text(&sanitized, None),
+        "failed to load persisted delivery ledger; using an empty ledger"
+    );
+}
+
+fn read_delivery_ledger_snapshot(path: &StdPath) -> HermesResult<Option<String>> {
+    let Some((file, _metadata)) =
+        hermes_core::open_regular_nofollow(path, "delivery ledger", false)?
+    else {
+        return Ok(None);
+    };
+    let mut snapshot = String::new();
+    let limit = hermes_platforms::delivery::MAX_LEDGER_SNAPSHOT_BYTES;
+    let read = file.take(limit as u64 + 1).read_to_string(&mut snapshot)?;
+    if read > limit {
+        return Err(HermesError::Validation(
+            "delivery ledger snapshot exceeds its size limit".to_owned(),
+        ));
+    }
+    Ok(Some(snapshot))
+}
+
+fn write_delivery_ledger_atomic(path: &StdPath, bytes: &[u8]) -> HermesResult<()> {
+    let Some(parent) = path.parent() else {
+        return Err(HermesError::Validation(
+            "delivery ledger path has no parent directory".to_owned(),
+        ));
+    };
+    hermes_core::ensure_private_dir(parent)?;
+    let temporary = path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
+    let result = write_delivery_ledger_contents(&temporary, path, parent, bytes);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn write_delivery_ledger_contents(
+    temporary: &StdPath,
+    path: &StdPath,
+    parent: &StdPath,
+    bytes: &[u8],
+) -> HermesResult<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(temporary)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temporary, path)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = parent;
+    Ok(())
+}
+
 pub(crate) struct RuntimeState {
     pub(crate) agent: Arc<dyn GatewayAgent>,
+    delivery_ledger: Option<Arc<Mutex<DurableDeliveryLedger>>>,
     pub(crate) store: Arc<StateStore>,
     pub(crate) cron: Arc<CronScheduler>,
     _coordinator: Option<Arc<crate::guard::SessionTurnCoordinator>>,
@@ -3261,8 +3369,16 @@ fn runtime_from_gateway(
             home_assistant_webhook_token.as_ref(),
         ),
     ]));
+    let delivery_ledger_home = hermes_home.clone().or_else(|| {
+        state
+            .agent
+            .hermes_home()
+            .map(|home| home.root().to_path_buf())
+    });
+    let delivery_ledger = DurableDeliveryLedger::for_home(delivery_ledger_home);
     Arc::new(RuntimeState {
         agent: state.agent.clone(),
+        delivery_ledger,
         store: state.store.clone(),
         cron: state.cron.clone(),
         _coordinator: Some(state.coordinator.clone()),
@@ -8049,6 +8165,12 @@ async fn dispatch_webhook_message(
         ));
     };
     let text = message.text.as_str();
+    let session_id = webhook_session(
+        platform,
+        sender_id,
+        message.origin.chat_id.as_deref(),
+        message.origin.chat_type.as_deref(),
+    );
     if let ControlAction::Pair(code) = control_action(text) {
         if shutdown_requested(state.shutdown.as_ref()) {
             return Err(error_response(
@@ -8071,10 +8193,14 @@ async fn dispatch_webhook_message(
                 "Sender is temporarily locked out after too many failed pairing attempts",
             ));
         }
-        if !claim_webhook_or_duplicate(state, platform, event_id).await? {
-            return Ok((StatusCode::OK, json!({ "duplicate": true })));
-        }
-        let mut claim_guard = WebhookClaimGuard::new(Arc::clone(&state.store), platform, event_id);
+        let Some(mut claim_guard) =
+            claim_webhook_or_duplicate(state, platform, event_id, &session_id).await?
+        else {
+            return Ok((
+                StatusCode::OK,
+                duplicate_webhook_response(state, platform, event_id, None).await?,
+            ));
+        };
         let pair_attempt = state
             .pairing
             .lock()
@@ -8129,16 +8255,14 @@ async fn dispatch_webhook_message(
             state.secrets(),
         ));
     }
-    if !claim_webhook_or_duplicate(state, platform, event_id).await? {
-        return Ok((StatusCode::OK, json!({ "duplicate": true })));
-    }
-    let mut claim_guard = WebhookClaimGuard::new(Arc::clone(&state.store), platform, event_id);
-    let session_id = webhook_session(
-        platform,
-        sender_id,
-        message.origin.chat_id.as_deref(),
-        message.origin.chat_type.as_deref(),
-    );
+    let Some(mut claim_guard) =
+        claim_webhook_or_duplicate(state, platform, event_id, &session_id).await?
+    else {
+        return Ok((
+            StatusCode::OK,
+            duplicate_webhook_response(state, platform, event_id, Some(&session_id)).await?,
+        ));
+    };
     match control_action(text) {
         ControlAction::Stop => {
             let outcome = cancel_session_blocking(
@@ -8368,30 +8492,74 @@ async fn dispatch_webhook_message(
         });
     let _audience_pin =
         ApprovalAudiencePin::new(Arc::clone(&state.agent), session_id.clone(), audience);
+    let lease_heartbeat = WebhookLeaseHeartbeatGuard::new(
+        Arc::clone(&state.store),
+        Arc::clone(&state.storage_permits),
+        platform,
+        event_id,
+        WEBHOOK_PROCESSING_LEASE_RENEW_INTERVAL,
+    );
     let result = run_controlled_turn_prebooked_with_broker(
         state.agent.clone(),
         state.controls.clone(),
         state.approval_broker.clone(),
-        session_id,
+        session_id.clone(),
         text.to_owned(),
         None,
         prebooked,
     )
     .await;
-    let event_status = if result.is_ok() {
-        WebhookEventStatus::Completed
-    } else {
-        WebhookEventStatus::Failed
-    };
-    if let Err(error) = finish_webhook_attempt(state, &mut claim_guard, event_status).await {
-        return Err(hermes_error(&error, state.secrets()));
-    }
+    drop(lease_heartbeat);
     match result {
-        Ok(output) => Ok((
-            StatusCode::OK,
-            json!({ "response": output.content, "usage": output.usage }),
-        )),
-        Err(error) => Err(hermes_error(&error, state.secrets())),
+        Ok(output) => {
+            let response = json!({ "response": output.content, "usage": output.usage });
+            let profile_secrets = state.agent.profile_secrets();
+            let reply_json = serialize_durable_webhook_reply(
+                &response,
+                state.secrets(),
+                profile_secrets.as_deref(),
+            )
+            .map_err(|error| hermes_error(&error, state.secrets()))?;
+            if let Err(error) = finish_webhook_attempt_with_reply(
+                state,
+                &mut claim_guard,
+                WebhookEventStatus::Completed,
+                Some(&reply_json),
+                "persisted",
+                None,
+            )
+            .await
+            {
+                return Err(hermes_error(&error, state.secrets()));
+            }
+            Ok((StatusCode::OK, response))
+        }
+        Err(error) => {
+            let profile_secrets = state.agent.profile_secrets();
+            let redacted_error = redact_with_secret_scopes(
+                error.to_string(),
+                state.secrets(),
+                profile_secrets.as_deref(),
+                |text, secrets| Redactor::redact_text(&text, secrets),
+            );
+            if let Err(finish_error) = finish_webhook_attempt_with_reply(
+                state,
+                &mut claim_guard,
+                WebhookEventStatus::Failed,
+                None,
+                "failed",
+                Some(redacted_error),
+            )
+            .await
+            {
+                return Err(hermes_error(&finish_error, state.secrets()));
+            }
+            Err(hermes_error_with_secret_scopes(
+                &error,
+                state.secrets(),
+                profile_secrets.as_deref(),
+            ))
+        }
     }
 }
 
@@ -8441,26 +8609,205 @@ fn is_valid_webhook_event_id(event_id: &str) -> bool {
     !event_id.trim().is_empty() && event_id.len() <= 256 && !event_id.chars().any(char::is_control)
 }
 
+async fn update_webhook_delivery_ledger<F>(state: &RuntimeState, operation: F)
+where
+    F: FnOnce(&mut hermes_platforms::DeliveryLedger) -> HermesResult<()> + Send + 'static,
+{
+    let Some(delivery_ledger) = state.delivery_ledger.as_ref().map(Arc::clone) else {
+        return;
+    };
+    if let Err(error) = run_blocking_storage(&state.storage_permits, move || {
+        let mut durable = match delivery_ledger.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        operation(&mut durable.ledger)?;
+        durable.persist()
+    })
+    .await
+    {
+        tracing::warn!(
+            error = %sanitize_hermes_error_message(&error),
+            "failed to persist webhook delivery ledger update"
+        );
+    }
+}
+
+async fn claim_webhook_delivery(
+    state: &RuntimeState,
+    platform: &str,
+    event_id: &str,
+    destination: &SessionId,
+) {
+    let delivery_key = format!("{platform}:{event_id}");
+    let destination = destination.to_string();
+    update_webhook_delivery_ledger(state, move |ledger| {
+        ledger
+            .claim_with_destination("webhook", &delivery_key, &destination)
+            .map(|_| ())
+    })
+    .await;
+}
+
+async fn finish_webhook_delivery(
+    state: &RuntimeState,
+    platform: &str,
+    event_id: &str,
+    destination: &SessionId,
+    status: WebhookEventStatus,
+    error: Option<String>,
+) {
+    let delivery_key = format!("{platform}:{event_id}");
+    let destination = destination.to_string();
+    update_webhook_delivery_ledger(state, move |ledger| match status {
+        WebhookEventStatus::Completed => {
+            ledger.mark_persisted("webhook", &delivery_key, Some(&destination))
+        }
+        WebhookEventStatus::Failed => ledger.mark_failed(
+            "webhook",
+            &delivery_key,
+            &destination,
+            error.as_deref().unwrap_or("webhook turn failed"),
+        ),
+    })
+    .await;
+}
+
+fn redact_with_secret_scopes<T>(
+    value: T,
+    secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+    redact: impl Fn(T, Option<&SecretScope>) -> T,
+) -> T {
+    let redacted = redact(value, secrets);
+    redact(redacted, profile_secrets)
+}
+
+fn serialize_durable_webhook_reply(
+    response: &Value,
+    secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> HermesResult<String> {
+    let redacted = redact_with_secret_scopes(
+        response.clone(),
+        secrets,
+        profile_secrets,
+        redact_json_value_with_secrets,
+    );
+    let complete = serde_json::to_string(&redacted)?;
+    if complete.len() <= hermes_storage::MAX_WEBHOOK_REPLY_BYTES {
+        return Ok(complete);
+    }
+
+    let response_text = redacted
+        .get("response")
+        .and_then(Value::as_str)
+        .ok_or_else(|| HermesError::Validation("webhook reply response must be text".to_owned()))?
+        .to_owned();
+    let mut bounded_reply = redacted;
+    let object = bounded_reply
+        .as_object_mut()
+        .ok_or_else(|| HermesError::Validation("webhook reply must be a JSON object".to_owned()))?;
+    object.insert("truncated".to_owned(), Value::Bool(true));
+    object.insert("response".to_owned(), Value::String(String::new()));
+    let mut bounded = serde_json::to_string(&*object)?;
+    if bounded.len() > hermes_storage::MAX_WEBHOOK_REPLY_BYTES {
+        return Err(HermesError::Validation(format!(
+            "webhook reply metadata exceeds {} bytes",
+            hermes_storage::MAX_WEBHOOK_REPLY_BYTES
+        )));
+    }
+
+    let mut boundaries = vec![0_usize];
+    boundaries.extend(
+        response_text
+            .char_indices()
+            .map(|(index, character)| index + character.len_utf8()),
+    );
+    let mut known_fitting = 0_usize;
+    let mut known_oversized = boundaries.len().saturating_sub(1);
+    while known_oversized - known_fitting > 1 {
+        let candidate = known_fitting + (known_oversized - known_fitting) / 2;
+        object.insert(
+            "response".to_owned(),
+            Value::String(response_text[..boundaries[candidate]].to_owned()),
+        );
+        let json = serde_json::to_string(&*object)?;
+        if json.len() <= hermes_storage::MAX_WEBHOOK_REPLY_BYTES {
+            known_fitting = candidate;
+            bounded = json;
+        } else {
+            known_oversized = candidate;
+        }
+    }
+    Ok(bounded)
+}
+
+async fn duplicate_webhook_response(
+    state: &RuntimeState,
+    platform: &str,
+    event_id: &str,
+    caller_session: Option<&SessionId>,
+) -> Result<Value, Response> {
+    let mut response = json!({ "duplicate": true });
+    let Some(caller_session) = caller_session else {
+        return Ok(response);
+    };
+    let store = Arc::clone(&state.store);
+    let platform = platform.to_owned();
+    let event_id = event_id.to_owned();
+    let persisted = run_blocking_storage(&state.storage_permits, move || {
+        store.load_webhook_event_reply(&platform, &event_id)
+    })
+    .await
+    .map_err(|error| hermes_error(&error, state.secrets()))?;
+    if let Some((_turn_status, delivery_status, reply_json, destination)) = persisted
+        && destination.as_deref() == Some(caller_session.as_str())
+        && let Some(object) = response.as_object_mut()
+    {
+        object.insert("delivery_status".to_owned(), json!(delivery_status));
+        if let Some(reply_json) = reply_json {
+            match serde_json::from_str::<Value>(&reply_json) {
+                Ok(cached_response) => {
+                    object.insert("cached_response".to_owned(), cached_response);
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "stored webhook reply is not valid JSON; omitting cached response"
+                    );
+                }
+            }
+        }
+    }
+    Ok(response)
+}
+
 async fn claim_webhook_or_duplicate(
     state: &RuntimeState,
     platform: &str,
     event_id: &str,
-) -> Result<bool, Response> {
+    destination: &SessionId,
+) -> Result<Option<WebhookClaimGuard>, Response> {
     let store = Arc::clone(&state.store);
-    let platform = platform.to_owned();
-    let event_id = event_id.to_owned();
+    let claimed_platform = platform.to_owned();
+    let claimed_event_id = event_id.to_owned();
     match run_blocking_storage(&state.storage_permits, move || {
         store.claim_webhook_event(
-            &platform,
-            &event_id,
+            &claimed_platform,
+            &claimed_event_id,
             OffsetDateTime::now_utc().unix_timestamp(),
             7 * 24 * 60 * 60,
         )
     })
     .await
     {
-        Ok(WebhookEventClaim::Claimed) => Ok(true),
-        Ok(WebhookEventClaim::Duplicate) => Ok(false),
+        Ok(WebhookEventClaim::Claimed) => {
+            let claim_guard =
+                WebhookClaimGuard::new(Arc::clone(&state.store), platform, event_id, destination);
+            claim_webhook_delivery(state, platform, event_id, destination).await;
+            Ok(Some(claim_guard))
+        }
+        Ok(WebhookEventClaim::Duplicate) => Ok(None),
         Ok(WebhookEventClaim::CapacityExceeded) => Err(error_response_with_secrets(
             StatusCode::SERVICE_UNAVAILABLE,
             "Webhook replay ledger is at capacity",
@@ -8470,19 +8817,79 @@ async fn claim_webhook_or_duplicate(
     }
 }
 
+struct WebhookLeaseHeartbeatGuard {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl WebhookLeaseHeartbeatGuard {
+    fn new(
+        store: Arc<StateStore>,
+        storage_permits: Arc<tokio::sync::Semaphore>,
+        platform: &str,
+        event_id: &str,
+        renew_interval: Duration,
+    ) -> Self {
+        let platform = platform.to_owned();
+        let event_id = event_id.to_owned();
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(renew_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let store = Arc::clone(&store);
+                let platform = platform.clone();
+                let event_id = event_id.clone();
+                match run_blocking_storage(&storage_permits, move || {
+                    store.renew_webhook_event_lease(
+                        &platform,
+                        &event_id,
+                        OffsetDateTime::now_utc().unix_timestamp(),
+                    )
+                })
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %sanitize_hermes_error_message(&error),
+                            "failed to renew webhook processing lease"
+                        );
+                    }
+                }
+            }
+        });
+        Self { task }
+    }
+}
+
+impl Drop for WebhookLeaseHeartbeatGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct WebhookClaimGuard {
     store: Arc<StateStore>,
     platform: String,
     event_id: String,
+    destination: SessionId,
     armed: bool,
 }
 
 impl WebhookClaimGuard {
-    fn new(store: Arc<StateStore>, platform: &str, event_id: &str) -> Self {
+    fn new(
+        store: Arc<StateStore>,
+        platform: &str,
+        event_id: &str,
+        destination: &SessionId,
+    ) -> Self {
         Self {
             store,
             platform: platform.to_owned(),
             event_id: event_id.to_owned(),
+            destination: destination.clone(),
             armed: true,
         }
     }
@@ -8582,13 +8989,65 @@ async fn finish_webhook_attempt(
     })
     .await?;
     claim_guard.disarm();
-    if updated {
-        Ok(())
-    } else {
-        Err(HermesError::Storage(
+    if !updated {
+        return Err(HermesError::Storage(
             "webhook event claim is no longer processing".to_owned(),
-        ))
+        ));
     }
+    finish_webhook_delivery(
+        state,
+        &claim_guard.platform,
+        &claim_guard.event_id,
+        &claim_guard.destination,
+        status,
+        None,
+    )
+    .await;
+    Ok(())
+}
+
+async fn finish_webhook_attempt_with_reply(
+    state: &RuntimeState,
+    claim_guard: &mut WebhookClaimGuard,
+    status: WebhookEventStatus,
+    reply_json: Option<&str>,
+    delivery_status: &str,
+    error: Option<String>,
+) -> HermesResult<()> {
+    let store = Arc::clone(&claim_guard.store);
+    let platform = claim_guard.platform.clone();
+    let event_id = claim_guard.event_id.clone();
+    let destination = claim_guard.destination.clone();
+    let reply_json = reply_json.map(ToOwned::to_owned);
+    let delivery_status = delivery_status.to_owned();
+    let updated = run_blocking_storage(&state.storage_permits, move || {
+        store.finish_webhook_event_with_reply(
+            &platform,
+            &event_id,
+            status,
+            OffsetDateTime::now_utc().unix_timestamp(),
+            reply_json.as_deref(),
+            &delivery_status,
+            &destination,
+        )
+    })
+    .await?;
+    claim_guard.disarm();
+    if !updated {
+        return Err(HermesError::Storage(
+            "webhook event claim is no longer processing".to_owned(),
+        ));
+    }
+    finish_webhook_delivery(
+        state,
+        &claim_guard.platform,
+        &claim_guard.event_id,
+        &claim_guard.destination,
+        status,
+        error,
+    )
+    .await;
+    Ok(())
 }
 
 fn platform_webhook_message(message: hermes_platforms::webhook::InboundWebhook) -> WebhookMessage {
@@ -8961,6 +9420,14 @@ pub(crate) fn sanitize_hermes_error_message(error: &HermesError) -> String {
 }
 
 pub(crate) fn hermes_error(error: &HermesError, secrets: Option<&SecretScope>) -> Response {
+    hermes_error_with_secret_scopes(error, secrets, None)
+}
+
+fn hermes_error_with_secret_scopes(
+    error: &HermesError,
+    secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> Response {
     let status = match error {
         HermesError::Validation(_) | HermesError::Protocol(_) => StatusCode::BAD_REQUEST,
         HermesError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -8968,7 +9435,12 @@ pub(crate) fn hermes_error(error: &HermesError, secrets: Option<&SecretScope>) -
         HermesError::Cancelled(_) | HermesError::Conflict(_) => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    error_response_with_secrets(status, sanitize_hermes_error_message(error), secrets)
+    error_response_with_secret_scopes(
+        status,
+        sanitize_hermes_error_message(error),
+        secrets,
+        profile_secrets,
+    )
 }
 
 fn error_response_with_secrets(
@@ -8976,7 +9448,19 @@ fn error_response_with_secrets(
     message: impl Into<String>,
     secrets: Option<&SecretScope>,
 ) -> Response {
-    let message = Redactor::redact_text(&message.into(), secrets);
+    error_response_with_secret_scopes(status, message, secrets, None)
+}
+
+fn error_response_with_secret_scopes(
+    status: StatusCode,
+    message: impl Into<String>,
+    secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> Response {
+    let message =
+        redact_with_secret_scopes(message.into(), secrets, profile_secrets, |text, secrets| {
+            Redactor::redact_text(&text, secrets)
+        });
     (
         status,
         axum::Json(json!({ "error": { "message": message } })),
@@ -9444,8 +9928,14 @@ fn build_runtime_for_test_with_options(
         ("SIMPLEX_WEBHOOK_TOKEN", None),
         ("HOME_ASSISTANT_WEBHOOK_TOKEN", None),
     ]));
+    let delivery_ledger_home = options
+        .hermes_home
+        .clone()
+        .or_else(|| agent.hermes_home().map(|home| home.root().to_path_buf()));
+    let delivery_ledger = DurableDeliveryLedger::for_home(delivery_ledger_home);
     Ok(Arc::new(RuntimeState {
         agent,
+        delivery_ledger,
         store: store.clone(),
         cron,
         _coordinator: None,
@@ -9526,8 +10016,11 @@ pub(crate) async fn serve_for_test(
         2,
         hermes_cron::MissedRunPolicy::RunOnce,
     )?);
+    let delivery_ledger =
+        DurableDeliveryLedger::for_home(agent.hermes_home().map(|home| home.root().to_path_buf()));
     let runtime = Arc::new(RuntimeState {
         agent,
+        delivery_ledger,
         store,
         cron,
         _coordinator: None,
@@ -10972,6 +11465,28 @@ mod security_hardening_tests {
         }
     }
 
+    struct FailingProfileAgent {
+        detail: String,
+        profile_secrets: Arc<SecretScope>,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for FailingProfileAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Err(HermesError::Validation(self.detail.clone()))
+        }
+
+        fn profile_secrets(&self) -> Option<Arc<SecretScope>> {
+            Some(Arc::clone(&self.profile_secrets))
+        }
+    }
+
     struct GateAgent {
         started: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
@@ -11095,6 +11610,556 @@ mod security_hardening_tests {
         assert_eq!(status, 403);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    fn durable_webhook_runtime(
+        home: &StdPath,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<RuntimeState> {
+        build_runtime_for_test_with_options(
+            Arc::new(CountingAgent(calls)),
+            Arc::new(Mutex::new(
+                PairingGate::new(b"durable-webhook-pairing").unwrap(),
+            )),
+            TestRouterOptions {
+                hermes_home: Some(home.to_path_buf()),
+                config: GatewayConfig {
+                    allow_from: vec!["webhook:alice".to_owned(), "webhook:bob".to_owned()],
+                    ..GatewayConfig::default()
+                },
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn durable_webhook_message(event_id: &str, text: &str) -> WebhookMessage {
+        durable_webhook_message_for_sender(event_id, "alice", text)
+    }
+
+    fn durable_webhook_message_for_sender(
+        event_id: &str,
+        sender_id: &str,
+        text: &str,
+    ) -> WebhookMessage {
+        WebhookMessage {
+            origin: SessionOrigin {
+                user_id: Some(sender_id.to_owned()),
+                chat_id: Some("chat-1".to_owned()),
+                chat_type: Some("private".to_owned()),
+            },
+            event_id: Some(event_id.to_owned()),
+            text: text.to_owned(),
+            chat_type: Some("private".to_owned()),
+        }
+    }
+
+    async fn durable_response_json(response: Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn webhook_lease_heartbeat_renews_until_guard_drop() {
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let created_at = OffsetDateTime::now_utc().unix_timestamp().saturating_sub(1);
+        assert_eq!(
+            store
+                .claim_webhook_event("webhook", "heartbeat", created_at, 600)
+                .unwrap(),
+            WebhookEventClaim::Claimed
+        );
+        let heartbeat = WebhookLeaseHeartbeatGuard::new(
+            Arc::clone(&store),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            "webhook",
+            "heartbeat",
+            Duration::from_millis(25),
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (stored_created_at, renewed_at) = store
+            .webhook_event_lease_timestamps_for_test("webhook", "heartbeat")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_created_at, created_at);
+        assert!(
+            renewed_at > stored_created_at,
+            "active turn lease was not renewed: {stored_created_at} -> {renewed_at}"
+        );
+
+        let task = heartbeat.task.abort_handle();
+        drop(heartbeat);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_, stopped_at) = store
+            .webhook_event_lease_timestamps_for_test("webhook", "heartbeat")
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let (_, after_drop) = store
+            .webhook_event_lease_timestamps_for_test("webhook", "heartbeat")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_drop, stopped_at);
+    }
+
+    #[tokio::test]
+    async fn durable_webhook_reply_is_redacted_before_sqlite() {
+        let sentinel = ["durable-webhook-", "val-", "123456"].concat();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(CountingAgent(calls)),
+            Arc::new(Mutex::new(
+                PairingGate::new(b"durable-webhook-redaction").unwrap(),
+            )),
+            TestRouterOptions {
+                webhook_secret: Some(Zeroizing::new(sentinel.clone())),
+                config: GatewayConfig {
+                    allow_from: vec!["webhook:alice".to_owned()],
+                    ..GatewayConfig::default()
+                },
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let (status, response) = dispatch_webhook_message(
+            &runtime,
+            "webhook",
+            &durable_webhook_message("redacted-reply", &sentinel),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["response"], format!("ok:{sentinel}"));
+
+        let (_, _, reply_json, _) = runtime
+            .store
+            .load_webhook_event_reply("webhook", "redacted-reply")
+            .unwrap()
+            .unwrap();
+        let reply_json = reply_json.unwrap();
+        assert!(!reply_json.contains(&sentinel), "{reply_json}");
+        assert!(reply_json.contains("[REDACTED]"), "{reply_json}");
+    }
+
+    #[test]
+    fn durable_webhook_reply_redacts_custom_secret_scopes() {
+        let platform_val = ["platform-custom-", "val-", "123456"].concat();
+        let profile_val = ["profile-custom-", "val-", "123456"].concat();
+        let mut platform_secrets = SecretScope::in_memory();
+        platform_secrets
+            .set("CUSTOM_PLATFORM_SECRET", &platform_val)
+            .unwrap();
+        let mut profile_secrets = SecretScope::in_memory();
+        profile_secrets
+            .set("CUSTOM_PROFILE_SECRET", &profile_val)
+            .unwrap();
+        let response = json!({
+            "response": format!("{platform_val} and {profile_val}"),
+            "usage": TokenUsage::default(),
+        });
+
+        let reply_json = serialize_durable_webhook_reply(
+            &response,
+            Some(&platform_secrets),
+            Some(&profile_secrets),
+        )
+        .unwrap();
+        let persisted: Value = serde_json::from_str(&reply_json).unwrap();
+        assert!(!reply_json.contains(&platform_val));
+        assert!(!reply_json.contains(&profile_val));
+        assert_eq!(persisted["response"], "[REDACTED] and [REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn failed_webhook_turn_redacts_profile_secret_before_persistence() {
+        let home = tempfile::tempdir().unwrap();
+        let profile_val = ["profile-failure-", "val-", "123456"].concat();
+        let mut profile_secrets = SecretScope::in_memory();
+        profile_secrets
+            .set("PROFILE_FAILURE_VALUE", &profile_val)
+            .unwrap();
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(FailingProfileAgent {
+                detail: format!("turn failed with {profile_val}"),
+                profile_secrets: Arc::new(profile_secrets),
+            }),
+            Arc::new(Mutex::new(
+                PairingGate::new(b"durable-webhook-failure").unwrap(),
+            )),
+            TestRouterOptions {
+                hermes_home: Some(home.path().to_path_buf()),
+                config: GatewayConfig {
+                    allow_from: vec!["webhook:alice".to_owned()],
+                    ..GatewayConfig::default()
+                },
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+
+        let response = dispatch_webhook_message(
+            &runtime,
+            "webhook",
+            &durable_webhook_message("profile-secret-failure", "fail this turn"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response_body = durable_response_json(response).await;
+        let http_detail = response_body["error"]["message"].as_str().unwrap();
+        assert!(!http_detail.contains(&profile_val));
+        assert!(http_detail.contains("[REDACTED]"));
+
+        let snapshot = std::fs::read_to_string(home.path().join(DELIVERY_LEDGER_FILENAME)).unwrap();
+        assert!(!snapshot.contains(&profile_val));
+        let restored = hermes_platforms::DeliveryLedger::from_json(&snapshot).unwrap();
+        let record = restored
+            .get("webhook", "webhook:profile-secret-failure")
+            .unwrap();
+        assert_eq!(record.status, hermes_platforms::DeliveryStatus::Failed);
+        let detail = record.error.as_deref().unwrap();
+        assert!(!detail.contains(&profile_val));
+        assert!(detail.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn deleted_session_webhook_replay_omits_cached_reply() {
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = durable_webhook_runtime(home.path(), Arc::clone(&calls));
+        let message = durable_webhook_message("deleted-session-reply", "private reply");
+        let (status, _) = dispatch_webhook_message(&runtime, "webhook", &message)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+
+        let session_id = webhook_session("webhook", "alice", Some("chat-1"), Some("private"));
+        assert!(runtime.store.delete_session(&session_id).unwrap());
+        let (turn_status, delivery_status, reply_json, destination) = runtime
+            .store
+            .load_webhook_event_reply("webhook", "deleted-session-reply")
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn_status, WebhookEventStatus::Completed);
+        assert_eq!(delivery_status, "persisted");
+        assert_eq!(reply_json, None);
+        assert_eq!(destination.as_deref(), Some(session_id.as_str()));
+
+        let (status, duplicate) = dispatch_webhook_message(&runtime, "webhook", &message)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            duplicate,
+            json!({ "duplicate": true, "delivery_status": "persisted" })
+        );
+        assert!(duplicate.get("cached_response").is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_webhook_recovers_lost_response_without_rerunning_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = durable_webhook_runtime(home.path(), Arc::clone(&calls));
+
+        let first = process_webhook_message(
+            &runtime,
+            "webhook",
+            durable_webhook_message("lost-response", "durable prompt"),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let first = durable_response_json(first).await;
+        assert_eq!(first["outcome"], "accepted");
+        assert_eq!(first["response"], "ok:durable prompt");
+
+        let duplicate = process_webhook_message(
+            &runtime,
+            "webhook",
+            durable_webhook_message("lost-response", "durable prompt"),
+        )
+        .await;
+        assert_eq!(duplicate.status(), StatusCode::OK);
+        let duplicate = durable_response_json(duplicate).await;
+        assert_eq!(duplicate["duplicate"], true);
+        assert_eq!(duplicate["outcome"], "duplicate");
+        assert_eq!(duplicate["event_id"], "lost-response");
+        assert_eq!(duplicate["delivery_status"], "persisted");
+        assert_eq!(
+            duplicate["cached_response"]["response"],
+            "ok:durable prompt"
+        );
+        assert_eq!(
+            duplicate["cached_response"]["usage"], first["usage"],
+            "the durable replay must preserve usage"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a duplicate must recover without another model turn"
+        );
+
+        let (_, delivery_status, reply_json, _) = runtime
+            .store
+            .load_webhook_event_reply("webhook", "lost-response")
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery_status, "persisted");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply_json.unwrap()).unwrap()["response"],
+            "ok:durable prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_webhook_recovery_is_principal_bound() {
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = durable_webhook_runtime(home.path(), Arc::clone(&calls));
+        let (status, _) = dispatch_webhook_message(
+            &runtime,
+            "webhook",
+            &durable_webhook_message_for_sender("shared-event", "alice", "private reply"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, cross_principal) = dispatch_webhook_message(
+            &runtime,
+            "webhook",
+            &durable_webhook_message_for_sender("shared-event", "bob", "private reply"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cross_principal, json!({ "duplicate": true }));
+
+        let (status, pairing) = dispatch_webhook_message(
+            &runtime,
+            "webhook",
+            &durable_webhook_message_for_sender("shared-event", "charlie", "/pair INVALID"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(pairing, json!({ "duplicate": true }));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_duplicate_reveals_status_only_to_original_principal() {
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = durable_webhook_runtime(home.path(), Arc::clone(&calls));
+        let principal = webhook_session("webhook", "alice", Some("chat-1"), Some("private"));
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        assert_eq!(
+            runtime
+                .store
+                .claim_webhook_event("webhook", "failed-turn", now, 600)
+                .unwrap(),
+            WebhookEventClaim::Claimed
+        );
+        assert!(
+            runtime
+                .store
+                .finish_webhook_event_with_reply(
+                    "webhook",
+                    "failed-turn",
+                    WebhookEventStatus::Failed,
+                    now + 1,
+                    None,
+                    "failed",
+                    &principal,
+                )
+                .unwrap()
+        );
+
+        let (status, same_principal) = dispatch_webhook_message(
+            &runtime,
+            "webhook",
+            &durable_webhook_message("failed-turn", "retry"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            same_principal,
+            json!({ "duplicate": true, "delivery_status": "failed" })
+        );
+        assert!(same_principal.get("cached_response").is_none());
+
+        let (status, different_principal) = dispatch_webhook_message(
+            &runtime,
+            "webhook",
+            &durable_webhook_message_for_sender("failed-turn", "bob", "retry"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(different_principal, json!({ "duplicate": true }));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_unknown_duplicate_is_principal_bound() {
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = durable_webhook_runtime(home.path(), Arc::clone(&calls));
+        let principal = webhook_session("webhook", "alice", Some("chat-1"), Some("private"));
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        assert_eq!(
+            runtime
+                .store
+                .claim_webhook_event("webhook", "historical-turn", now, 600)
+                .unwrap(),
+            WebhookEventClaim::Claimed
+        );
+        assert!(
+            runtime
+                .store
+                .finish_webhook_event_with_reply(
+                    "webhook",
+                    "historical-turn",
+                    WebhookEventStatus::Completed,
+                    now + 1,
+                    None,
+                    "legacy_unknown",
+                    &principal,
+                )
+                .unwrap()
+        );
+
+        let (status, same_principal) = dispatch_webhook_message(
+            &runtime,
+            "webhook",
+            &durable_webhook_message("historical-turn", "retry"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            same_principal,
+            json!({ "duplicate": true, "delivery_status": "legacy_unknown" })
+        );
+        assert!(same_principal.get("cached_response").is_none());
+
+        let (status, cross_principal) = dispatch_webhook_message(
+            &runtime,
+            "webhook",
+            &durable_webhook_message_for_sender("historical-turn", "bob", "retry"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cross_principal, json!({ "duplicate": true }));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_webhook_reply_persists_valid_json_and_recovers() {
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = durable_webhook_runtime(home.path(), Arc::clone(&calls));
+        let prompt = "\u{4E2D}\"".repeat(hermes_storage::MAX_WEBHOOK_REPLY_BYTES / 4);
+        let message = durable_webhook_message("oversized-reply", &prompt);
+        let (status, response) = dispatch_webhook_message(&runtime, "webhook", &message)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            response["response"].as_str().unwrap().len() > hermes_storage::MAX_WEBHOOK_REPLY_BYTES
+        );
+
+        let principal = webhook_session("webhook", "alice", Some("chat-1"), Some("private"));
+        let (turn_status, delivery_status, reply_json, destination) = runtime
+            .store
+            .load_webhook_event_reply("webhook", "oversized-reply")
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn_status, WebhookEventStatus::Completed);
+        assert_eq!(delivery_status, "persisted");
+        assert_eq!(destination.as_deref(), Some(principal.as_str()));
+        let reply_json = reply_json.unwrap();
+        assert!(reply_json.len() <= hermes_storage::MAX_WEBHOOK_REPLY_BYTES);
+        let persisted: Value = serde_json::from_str(&reply_json).unwrap();
+        assert_eq!(persisted["truncated"], true);
+        assert_eq!(persisted["usage"], response["usage"]);
+        assert!(
+            persisted["response"].as_str().unwrap().len()
+                < response["response"].as_str().unwrap().len()
+        );
+
+        let (status, duplicate) = dispatch_webhook_message(&runtime, "webhook", &message)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(duplicate["delivery_status"], "persisted");
+        assert_eq!(duplicate["cached_response"], persisted);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn durable_webhook_delivery_ledger_persists_with_0600_and_reloads() {
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = durable_webhook_runtime(home.path(), Arc::clone(&calls));
+        let (status, _) = dispatch_webhook_message(
+            &runtime,
+            "webhook",
+            &durable_webhook_message("ledger-event", "persist this"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let (_, sqlite_delivery_status, _, _) = runtime
+            .store
+            .load_webhook_event_reply("webhook", "ledger-event")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sqlite_delivery_status, "persisted");
+
+        let path = home.path().join(DELIVERY_LEDGER_FILENAME);
+        let snapshot = std::fs::read_to_string(&path).unwrap();
+        let restored = hermes_platforms::DeliveryLedger::from_json(&snapshot).unwrap();
+        assert_eq!(restored.len(), 1);
+        let record = restored.get("webhook", "webhook:ledger-event").unwrap();
+        assert_eq!(record.status, hermes_platforms::DeliveryStatus::Persisted);
+        let destination = webhook_session("webhook", "alice", Some("chat-1"), Some("private"));
+        assert_eq!(record.destination.as_deref(), Some(destination.as_str()));
+        assert_eq!(record.error, None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let reloaded = durable_webhook_runtime(
+            home.path(),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let durable = reloaded.delivery_ledger.as_ref().unwrap().lock().unwrap();
+        assert_eq!(durable.ledger.len(), 1);
+        assert_eq!(
+            durable
+                .ledger
+                .get("webhook", "webhook:ledger-event")
+                .unwrap()
+                .status,
+            hermes_platforms::DeliveryStatus::Persisted
+        );
     }
 
     #[test]
