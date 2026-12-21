@@ -7,6 +7,7 @@ on:
       - crates/hermes-core/**
       - crates/hermes-ecosystem/**
       - crates/hermes-gateway/**
+      - crates/hermes-platforms/**
   schedule:
     # Weekly, Sundays 03:00 UTC.
     - cron: "0 3 * * 0"
@@ -28,7 +29,9 @@ jobs:
   fuzz:
     name: Fuzz parser targets
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Four targets at the full 600 s duration already spend 40 minutes
+    # fuzzing; leave room for a cold sanitizer build on top of that.
+    timeout-minutes: 60
     steps:
       # Same actions/checkout pin as rust-workspace.yml (the v7.0.1 tag commit).
       - name: Check out repository
@@ -74,6 +77,6 @@ jobs:
             exit 1
           fi
           echo "Running each fuzz target for ${duration}s"
-          for target in config_parse skill_frontmatter gateway_frame; do
+          for target in config_parse skill_frontmatter gateway_frame platform_webhook; do
             cargo +nightly-2026-12-01 fuzz run "$target" -- -max_total_time="$duration"
           done
