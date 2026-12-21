@@ -1,0 +1,131 @@
+//! Normalized inbound webhook records shared by adapters and HTTP servers.
+
+use serde_json::Value;
+use time::OffsetDateTime;
+
+use crate::adapter::InboundMessage;
+
+/// Maximum number of messages accepted in one inbound webhook batch.
+pub const MAX_WEBHOOK_BATCH_MESSAGES: usize = 64;
+
+/// One parsed platform message before transport-specific dispatch.
+#[derive(Debug, Clone)]
+pub struct InboundWebhook {
+    /// Validated sender identifier, when supplied by the platform.
+    pub sender_id: Option<String>,
+    /// Validated reply channel, when supplied by the platform.
+    pub channel_id: Option<String>,
+    /// Platform session chat kind (`dm` or `group`).
+    pub chat_type: Option<String>,
+    /// Platform-reported chat kind used for approval gating.
+    pub reported_chat_type: Option<String>,
+    /// Provider event identifier used for delivery deduplication.
+    pub event_id: Option<String>,
+    /// Plain inbound message text.
+    pub text: String,
+    /// Provider timestamp, or the current UTC time when unavailable.
+    pub timestamp: OffsetDateTime,
+}
+
+impl InboundWebhook {
+    /// Convert a complete record into the shared adapter message contract.
+    pub fn into_inbound_message(self, platform: &str) -> Option<InboundMessage> {
+        Some(InboundMessage {
+            platform: platform.to_owned(),
+            channel_id: self.channel_id?,
+            sender_id: self.sender_id?,
+            text: self.text,
+            timestamp: self.timestamp,
+        })
+    }
+}
+
+/// Reason a plain-text webhook echo value is unsafe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EchoTokenError {
+    /// The value is empty or contains only whitespace.
+    Empty,
+    /// The value exceeds the shared character limit.
+    TooLong,
+    /// The value contains a control character.
+    Control,
+    /// The value contains an HTML-significant character.
+    Html,
+}
+
+impl EchoTokenError {
+    /// Stable validation detail suitable for an HTTP error response.
+    #[must_use]
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Empty => "must not be empty",
+            Self::TooLong => "must be at most 512 characters",
+            Self::Control => "must not contain control characters",
+            Self::Html => "must not contain HTML-significant characters",
+        }
+    }
+}
+
+/// Validate a bounded token echoed as plain text by a webhook handshake.
+pub fn validate_echo_token(raw: &str) -> Result<String, EchoTokenError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(EchoTokenError::Empty);
+    }
+    if trimmed.chars().count() > 512 {
+        return Err(EchoTokenError::TooLong);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(EchoTokenError::Control);
+    }
+    if trimmed
+        .chars()
+        .any(|ch| matches!(ch, '<' | '>' | '&' | '"' | '\'' | '`'))
+    {
+        return Err(EchoTokenError::Html);
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn sender_value(value: Option<&Value>) -> Option<String> {
+    scalar_string(value).filter(|id| id.len() <= 128 && !id.chars().any(char::is_control))
+}
+
+pub(crate) fn event_id_value(value: Option<&Value>) -> Option<String> {
+    scalar_string(value)
+}
+
+fn scalar_string(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(id) if !id.trim().is_empty() => Some(id.clone()),
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn session_chat_type(raw: Option<&str>) -> Option<String> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "dm" | "private" | "im" | "direct" | "oneonone" => Some("dm".to_owned()),
+        "group" | "supergroup" | "channel" | "mpim" | "guild" | "meeting" => {
+            Some("group".to_owned())
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn reported_chat_type(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    Some(match lowered.as_str() {
+        "dm" | "im" | "direct" | "private" | "oneonone" | "one_on_one" => "private".to_owned(),
+        other => other.to_owned(),
+    })
+}

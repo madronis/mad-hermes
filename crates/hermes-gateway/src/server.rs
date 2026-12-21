@@ -79,10 +79,8 @@ pub const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default timeout for a parked interactive gateway approval before failing closed.
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Maximum length accepted for echoed WhatsApp `hub.challenge` and MS Graph `validationToken` values.
-const MAX_WEBHOOK_ECHO_TOKEN_CHARS: usize = 512;
 /// Maximum number of messages accepted in a single inbound webhook batch.
-const MAX_WEBHOOK_BATCH_MESSAGES: usize = 64;
+const MAX_WEBHOOK_BATCH_MESSAGES: usize = hermes_platforms::webhook::MAX_WEBHOOK_BATCH_MESSAGES;
 /// Maximum clock skew accepted for `x-webhook-timestamp` headers (5 minutes).
 const WEBHOOK_TIMESTAMP_MAX_SKEW_SECS: u64 = 300;
 /// Lease TTL after which an abandoned `processing` webhook row is reclaimed as `failed` (15 min).
@@ -6695,35 +6693,12 @@ fn to_value<T: Serialize>(value: &T) -> Result<Value, (i64, String)> {
 }
 
 fn validate_plain_echo_token(raw: &str, label: &str) -> Result<String, Response> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(error_response(
+    hermes_platforms::webhook::validate_echo_token(raw).map_err(|error| {
+        error_response(
             StatusCode::BAD_REQUEST,
-            format!("{label} must not be empty"),
-        ));
-    }
-    if trimmed.chars().count() > MAX_WEBHOOK_ECHO_TOKEN_CHARS {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            format!("{label} must be at most {MAX_WEBHOOK_ECHO_TOKEN_CHARS} characters"),
-        ));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            format!("{label} must not contain control characters"),
-        ));
-    }
-    if trimmed
-        .chars()
-        .any(|ch| matches!(ch, '<' | '>' | '&' | '"' | '\'' | '`'))
-    {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            format!("{label} must not contain HTML-significant characters"),
-        ));
-    }
-    Ok(trimmed.to_owned())
+            format!("{label} {}", error.message()),
+        )
+    })
 }
 
 fn plain_text_ok(body: String) -> Response {
@@ -6754,20 +6729,31 @@ async fn whatsapp_webhook_verify(
             "Webhook authentication is not configured",
         );
     };
-    let mode = query.get("hub.mode").map_or("", |value| value.trim());
-    if !mode.eq_ignore_ascii_case("subscribe") {
-        return error_response(StatusCode::FORBIDDEN, "Invalid hub.mode");
-    }
+    let mode = query.get("hub.mode").map_or("", String::as_str);
     let verify_token = query.get("hub.verify_token").map_or("", String::as_str);
-    if !Redactor::constant_time_eq(verify_token.as_bytes(), secret.as_bytes()) {
-        return error_response(StatusCode::FORBIDDEN, "Invalid hub.verify_token");
-    }
-    let Some(raw_challenge) = query.get("hub.challenge") else {
-        return error_response(StatusCode::BAD_REQUEST, "hub.challenge is required");
-    };
-    match validate_plain_echo_token(raw_challenge, "hub.challenge") {
+    let raw_challenge = query.get("hub.challenge").map_or("", String::as_str);
+    match hermes_platforms::whatsapp::verify_webhook_challenge(
+        secret.as_bytes(),
+        mode,
+        verify_token,
+        raw_challenge,
+    ) {
         Ok(challenge) => plain_text_ok(challenge),
-        Err(response) => response,
+        Err(hermes_platforms::whatsapp::ChallengeError::Mode(_)) => {
+            error_response(StatusCode::FORBIDDEN, "Invalid hub.mode")
+        }
+        Err(hermes_platforms::whatsapp::ChallengeError::Token) => {
+            error_response(StatusCode::FORBIDDEN, "Invalid hub.verify_token")
+        }
+        Err(hermes_platforms::whatsapp::ChallengeError::Challenge(_))
+            if !query.contains_key("hub.challenge") =>
+        {
+            error_response(StatusCode::BAD_REQUEST, "hub.challenge is required")
+        }
+        Err(hermes_platforms::whatsapp::ChallengeError::Challenge(error)) => error_response(
+            StatusCode::BAD_REQUEST,
+            format!("hub.challenge {}", error.message()),
+        ),
     }
 }
 
@@ -6799,7 +6785,7 @@ async fn whatsapp_webhook_post(
         Err(response) => return response,
     };
     let valid_hermes_sig = if let Some(hub_sig) = hub_sig {
-        if !verify_whatsapp_hub_signature(secret.as_bytes(), &body, hub_sig) {
+        if !hermes_platforms::whatsapp::verify_hub_signature(secret.as_bytes(), &body, hub_sig) {
             return error_response(StatusCode::UNAUTHORIZED, "Invalid webhook signature");
         }
         false
@@ -6831,7 +6817,9 @@ async fn whatsapp_webhook_post(
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty());
-    if let Some(messages) = extract_whatsapp_cloud_messages(&payload, expected_phone) {
+    if let Some(messages) =
+        hermes_platforms::whatsapp::parse_cloud_webhook(&payload, expected_phone)
+    {
         if messages.is_empty() {
             return (
                 StatusCode::ACCEPTED,
@@ -6839,6 +6827,7 @@ async fn whatsapp_webhook_post(
             )
                 .into_response();
         }
+        let messages = messages.into_iter().map(platform_webhook_message).collect();
         return process_webhook_messages(&state, "whatsapp", messages).await;
     }
     if let Some(expected_phone) = expected_phone {
@@ -6959,7 +6948,10 @@ async fn msgraph_webhook(
             item.get("clientState")
                 .and_then(Value::as_str)
                 .is_some_and(|provided| {
-                    Redactor::constant_time_eq(provided.as_bytes(), client_state_secret.as_bytes())
+                    hermes_platforms::msgraph::verify_client_state(
+                        client_state_secret.as_bytes(),
+                        provided,
+                    )
                 })
         });
         if !all_client_states_match && (any_client_state || !valid_hermes_sig) {
@@ -6968,7 +6960,7 @@ async fn msgraph_webhook(
                 "Invalid Microsoft Graph clientState",
             );
         }
-        let messages = extract_msgraph_messages(items, expected_tenant);
+        let messages = hermes_platforms::msgraph::parse_notifications(&payload, expected_tenant);
         if messages.is_empty() {
             return (
                 StatusCode::ACCEPTED,
@@ -6976,6 +6968,7 @@ async fn msgraph_webhook(
             )
                 .into_response();
         }
+        let messages = messages.into_iter().map(platform_webhook_message).collect();
         return process_webhook_messages(&state, "msgraph", messages).await;
     }
     if !valid_hermes_sig {
@@ -7917,132 +7910,17 @@ async fn finish_webhook_attempt(
     }
 }
 
-fn verify_whatsapp_hub_signature(secret: &[u8], body: &[u8], header: &str) -> bool {
-    let trimmed = header.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("sha256=") {
-        return false;
+fn platform_webhook_message(message: hermes_platforms::webhook::InboundWebhook) -> WebhookMessage {
+    WebhookMessage {
+        origin: SessionOrigin {
+            user_id: message.sender_id,
+            chat_id: message.channel_id,
+            chat_type: message.chat_type,
+        },
+        event_id: message.event_id,
+        text: message.text,
+        chat_type: message.reported_chat_type,
     }
-    let Ok(provided) = hex::decode(&trimmed[7..]) else {
-        return false;
-    };
-    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
-        return false;
-    };
-    mac.update(body);
-    let expected = mac.finalize().into_bytes();
-    Redactor::constant_time_eq(&expected, &provided)
-}
-
-fn extract_whatsapp_cloud_messages(
-    payload: &Value,
-    expected_phone_number_id: Option<&str>,
-) -> Option<Vec<WebhookMessage>> {
-    let entries = payload.get("entry")?.as_array()?;
-    let mut messages = Vec::new();
-    for entry in entries {
-        let Some(changes) = entry.get("changes").and_then(Value::as_array) else {
-            continue;
-        };
-        for change in changes {
-            let Some(value) = change.get("value") else {
-                continue;
-            };
-            if let Some(expected) = expected_phone_number_id {
-                let reporting = value
-                    .pointer("/metadata/phone_number_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim);
-                if reporting != Some(expected) {
-                    continue;
-                }
-            }
-            let Some(items) = value.get("messages").and_then(Value::as_array) else {
-                continue;
-            };
-            for item in items {
-                let Some(text) = item.pointer("/text/body").and_then(Value::as_str) else {
-                    continue;
-                };
-                messages.push(WebhookMessage {
-                    origin: SessionOrigin {
-                        user_id: valid_webhook_sender_value(item.get("from")),
-                        chat_id: valid_webhook_sender_value(item.get("from")),
-                        chat_type: Some("dm".to_owned()),
-                    },
-                    event_id: webhook_event_id_value(
-                        item.get("id").or_else(|| item.get("event_id")),
-                    ),
-                    text: text.to_owned(),
-                    chat_type: webhook_chat_type("whatsapp", item),
-                });
-                if messages.len() > MAX_WEBHOOK_BATCH_MESSAGES {
-                    return Some(messages);
-                }
-            }
-        }
-    }
-    Some(messages)
-}
-
-fn extract_msgraph_messages(
-    items: &[Value],
-    expected_tenant_id: Option<&str>,
-) -> Vec<WebhookMessage> {
-    let mut messages = Vec::new();
-    for item in items {
-        if let Some(expected) = expected_tenant_id {
-            let reporting = item.get("tenantId").and_then(Value::as_str).map(str::trim);
-            if !reporting.is_some_and(|tenant| tenant.eq_ignore_ascii_case(expected)) {
-                continue;
-            }
-        }
-        let resource = item.get("resourceData").unwrap_or(item);
-        let Some(text) = resource
-            .pointer("/body/content")
-            .or_else(|| resource.get("content"))
-            .or_else(|| item.get("text"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        messages.push(WebhookMessage {
-            origin: SessionOrigin {
-                user_id: valid_webhook_sender_value(
-                    resource
-                        .pointer("/from/user/id")
-                        .or_else(|| resource.pointer("/from/id"))
-                        .or_else(|| resource.get("senderId"))
-                        .or_else(|| item.get("sender_id")),
-                ),
-                chat_id: valid_webhook_sender_value(
-                    resource
-                        .get("chatId")
-                        .or_else(|| resource.get("conversationId"))
-                        .or_else(|| item.get("chat_id")),
-                ),
-                chat_type: resource
-                    .get("chatType")
-                    .or_else(|| resource.get("chat_type"))
-                    .or_else(|| item.get("chatType"))
-                    .and_then(Value::as_str)
-                    .and_then(|kind| webhook_chat_kind(Some(kind)))
-                    .map(str::to_owned),
-            },
-            event_id: webhook_event_id_value(
-                resource
-                    .get("id")
-                    .or_else(|| item.get("id"))
-                    .or_else(|| item.get("eventId"))
-                    .or_else(|| item.get("event_id")),
-            ),
-            text: text.to_owned(),
-            chat_type: webhook_chat_type("msgraph", resource),
-        });
-        if messages.len() > MAX_WEBHOOK_BATCH_MESSAGES {
-            break;
-        }
-    }
-    messages
 }
 
 fn webhook_payload_event_id(platform: &str, payload: &Value) -> Option<String> {

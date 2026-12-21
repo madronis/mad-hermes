@@ -30,7 +30,6 @@ use hermes_security::{
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
@@ -108,194 +107,14 @@ const DEFAULT_TELEGRAM_429_DELAY: Duration = Duration::from_secs(1);
 /// Upper bound applied to any Telegram `retry_after` hint.
 const MAX_TELEGRAM_429_DELAY: Duration = Duration::from_secs(30);
 
-/// A message received from a chat platform.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InboundMessage {
-    /// Source platform label (`telegram`, `discord`, `slack`, `webhook`, ...).
-    pub platform: String,
-
-    /// Platform-specific channel, chat, or conversation identifier.
-    pub channel_id: String,
-
-    /// Platform-specific sender identifier checked by the pairing gate.
-    pub sender_id: String,
-
-    /// Message text.
-    pub text: String,
-
-    /// Time at which the platform accepted or observed the message.
-    #[serde(with = "time::serde::rfc3339")]
-    pub timestamp: OffsetDateTime,
-}
-
-impl InboundMessage {
-    /// Construct an inbound message stamped with the current UTC time.
-    pub fn new(
-        platform: impl Into<String>,
-        channel_id: impl Into<String>,
-        sender_id: impl Into<String>,
-        text: impl Into<String>,
-    ) -> Self {
-        Self {
-            platform: platform.into(),
-            channel_id: channel_id.into(),
-            sender_id: sender_id.into(),
-            text: text.into(),
-            timestamp: OffsetDateTime::now_utc(),
-        }
-    }
-}
-
-/// A message to deliver to a chat platform.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutboundMessage {
-    /// Destination platform label.
-    pub platform: String,
-
-    /// Platform-specific channel, chat, or conversation identifier.
-    pub channel_id: String,
-
-    /// Message text.
-    pub text: String,
-
-    /// Validated outbound media attachment paths or URLs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub media: Vec<String>,
-}
-
-impl OutboundMessage {
-    /// Construct an outbound message.
-    pub fn new(
-        platform: impl Into<String>,
-        channel_id: impl Into<String>,
-        text: impl Into<String>,
-    ) -> Self {
-        Self {
-            platform: platform.into(),
-            channel_id: channel_id.into(),
-            text: text.into(),
-            media: Vec::new(),
-        }
-    }
-
-    /// Build an outbound message from reply text while stripping `MEDIA:`
-    /// markers and retaining only policy-approved attachments.
-    ///
-    /// `http://` and `https://` targets survive marker validation only when
-    /// [`SsrfPolicy::validate_url`] approves them with private-address
-    /// targeting disabled; approved URLs are never passed to filesystem
-    /// validation. Every other surviving target
-    /// is expanded against `home` when it starts with `~/` and validated with
-    /// [`OutboundSafetyPolicy::check_outbound_upload`]. Only existing regular
-    /// files that canonicalize to UTF-8 paths are retained; denied, non-regular,
-    /// duplicate, and over-limit targets are dropped fail-closed.
-    #[must_use]
-    pub fn from_reply_text_safe(
-        platform: impl Into<String>,
-        channel_id: impl Into<String>,
-        text: &str,
-        policy: &OutboundSafetyPolicy,
-        home: Option<&Path>,
-    ) -> Self {
-        let (cleaned, markers) = extract_safe_media_markers(text, home);
-        let mut media = Vec::new();
-        let mut seen_local_paths = BTreeSet::new();
-        for candidate in markers {
-            if media.len() >= MAX_OUTBOUND_MEDIA_ATTACHMENTS {
-                break;
-            }
-            if is_http_media_target(&candidate) {
-                media.push(candidate);
-                continue;
-            }
-            let Some(expanded) = expand_home_relative_media_path(&candidate, home) else {
-                continue;
-            };
-            let Ok(canonical_path) = policy.check_outbound_upload(&expanded) else {
-                continue;
-            };
-            let Some(canonical_str) = canonical_path.to_str() else {
-                continue;
-            };
-            if seen_local_paths.insert(canonical_str.to_owned()) {
-                media.push(canonical_str.to_owned());
-            }
-        }
-        Self {
-            platform: platform.into(),
-            channel_id: channel_id.into(),
-            text: cleaned,
-            media,
-        }
-    }
-}
+pub use hermes_platforms::adapter::{
+    InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter,
+};
 
 /// Verified local uploads plus remote URLs from one outbound message.
 struct PreparedOutboundMedia {
     uploads: Vec<PreparedOutboundUpload>,
     remote: Vec<String>,
-}
-
-/// Asynchronous transport implemented by every chat platform.
-#[async_trait::async_trait]
-pub trait PlatformAdapter: Send + Sync {
-    /// Stable lowercase platform label.
-    fn platform(&self) -> &str;
-
-    /// Deliver one already-split outbound message.
-    async fn send(&self, msg: OutboundMessage) -> HermesResult<()>;
-}
-
-/// Conversion into a validated [`PairingGate`].
-///
-/// Adapter constructors accept either an already configured gate or a raw
-/// secret.  Raw secrets must be non-empty; validation is delegated to
-/// [`PairingGate::new`].
-pub trait IntoPairingGate {
-    /// Consume the value and produce a pairing gate.
-    fn into_pairing_gate(self) -> HermesResult<PairingGate>;
-}
-
-impl IntoPairingGate for PairingGate {
-    fn into_pairing_gate(self) -> HermesResult<PairingGate> {
-        Ok(self)
-    }
-}
-
-impl IntoPairingGate for Vec<u8> {
-    fn into_pairing_gate(self) -> HermesResult<PairingGate> {
-        PairingGate::new(self)
-    }
-}
-
-impl IntoPairingGate for String {
-    fn into_pairing_gate(self) -> HermesResult<PairingGate> {
-        PairingGate::new(self.into_bytes())
-    }
-}
-
-impl IntoPairingGate for &str {
-    fn into_pairing_gate(self) -> HermesResult<PairingGate> {
-        PairingGate::new(self.as_bytes().to_vec())
-    }
-}
-
-impl IntoPairingGate for &String {
-    fn into_pairing_gate(self) -> HermesResult<PairingGate> {
-        PairingGate::new(self.as_bytes().to_vec())
-    }
-}
-
-impl IntoPairingGate for &[u8] {
-    fn into_pairing_gate(self) -> HermesResult<PairingGate> {
-        PairingGate::new(self.to_vec())
-    }
-}
-
-impl<const N: usize> IntoPairingGate for &[u8; N] {
-    fn into_pairing_gate(self) -> HermesResult<PairingGate> {
-        PairingGate::new(self.to_vec())
-    }
 }
 
 /// Shared sender-authorization state used by every adapter.
@@ -3003,16 +2822,6 @@ pub fn is_http_media_target(target: &str) -> bool {
     let bytes = target.as_bytes();
     (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
         || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
-}
-
-/// Expand a leading `~/` media target against `home`, failing closed when no
-/// home directory was provided.
-fn expand_home_relative_media_path(candidate: &str, home: Option<&Path>) -> Option<PathBuf> {
-    match (candidate.strip_prefix("~/"), home) {
-        (Some(relative), Some(home)) => Some(home.join(relative)),
-        (Some(_), None) => None,
-        (None, _) => Some(PathBuf::from(candidate)),
-    }
 }
 
 fn has_disallowed_uri_scheme(marker: &str) -> bool {

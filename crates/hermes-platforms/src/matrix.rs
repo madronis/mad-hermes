@@ -25,9 +25,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::adapter::{OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
-use hermes_gateway::{OutboundMessage, PlatformAdapter};
 use hermes_security::SsrfPolicy;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use url::Url;

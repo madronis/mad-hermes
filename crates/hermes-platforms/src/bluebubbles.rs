@@ -19,9 +19,9 @@
 
 use std::fmt;
 
+use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
-use hermes_gateway::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use hermes_security::{Redactor, SsrfPolicy};
 use hmac::{Hmac, Mac};
 use serde_json::Value;

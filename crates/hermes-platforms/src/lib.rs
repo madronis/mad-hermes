@@ -2,7 +2,7 @@
 //! platforms.
 //!
 //! The crate ships nineteen adapters on top of the shared
-//! [`hermes_gateway::PlatformAdapter`] contract:
+//! [`PlatformAdapter`] contract:
 //!
 //! - [`whatsapp`]: WhatsApp Cloud API (Graph API `v21.0`) with webhook
 //!   challenge and `X-Hub-Signature-256` verification, inbound message
@@ -72,6 +72,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapter;
 /// BlueBubbles Private/REST outbound adapter.
 pub mod bluebubbles;
 pub mod delivery;
@@ -104,6 +105,7 @@ pub mod signal;
 pub mod simplex;
 /// Twilio SMS adapter.
 pub mod sms;
+pub mod webhook;
 /// WeCom (WeChat Work) adapter.
 pub mod wecom;
 /// Weixin Official Account adapter.
@@ -116,12 +118,13 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use hermes_core::{HermesError, HermesResult};
-use hermes_gateway::{IntoPairingGate, OutboundMessage};
 use hermes_security::{PairingGate, Redactor, SsrfPolicy};
 use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
+use crate::adapter::{IntoPairingGate, OutboundMessage};
+pub use adapter::{InboundMessage, PlatformAdapter};
 pub use bluebubbles::{BlueBubblesAdapter, BlueBubblesConfig};
 pub use delivery::{
     DEFAULT_LONG_REPLY_PREVIEW_CHARS, DEFAULT_MAX_INLINE_CHUNKS, DeliveryLedger, DeliveryRecord,

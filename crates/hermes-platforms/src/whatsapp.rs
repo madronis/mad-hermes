@@ -19,9 +19,9 @@
 
 use std::fmt;
 
+use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
-use hermes_gateway::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use hermes_security::{Redactor, SsrfPolicy};
 use hmac::{Hmac, Mac};
 use serde_json::Value;
@@ -52,9 +52,6 @@ const MAX_OUTBOUND_BYTES: usize = 256 * 1024;
 
 /// Maximum number of platform chunks produced for one outbound message.
 const MAX_OUTBOUND_CHUNKS: usize = 32;
-
-/// Maximum accepted `hub.challenge` length, in characters.
-const MAX_WEBHOOK_CHALLENGE_CHARS: usize = 512;
 
 /// Maximum `hub.mode` length echoed in a validation error, in characters.
 const MAX_WEBHOOK_MODE_CHARS: usize = 64;
@@ -284,131 +281,38 @@ impl WhatsAppAdapter {
         token: &str,
         challenge: &str,
     ) -> HermesResult<String> {
-        if !mode.trim().eq_ignore_ascii_case("subscribe") {
-            let sanitized_mode: String = mode
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(MAX_WEBHOOK_MODE_CHARS)
-                .collect();
-            return Err(HermesError::Security(format!(
-                "webhook verification rejected hub.mode '{sanitized_mode}'"
-            )));
-        }
-        if !Redactor::constant_time_eq(token.as_bytes(), self.config.verify_token.as_bytes()) {
-            return Err(HermesError::Security(
-                "webhook verification rejected hub.verify_token".to_owned(),
-            ));
-        }
-        let challenge = challenge.trim();
-        if challenge.is_empty()
-            || challenge.chars().count() > MAX_WEBHOOK_CHALLENGE_CHARS
-            || challenge.chars().any(char::is_control)
-            || challenge
-                .chars()
-                .any(|ch| matches!(ch, '<' | '>' | '&' | '"' | '\'' | '`'))
-        {
-            return Err(HermesError::Security(
-                "webhook hub.challenge is missing or malformed".to_owned(),
-            ));
-        }
-        Ok(challenge.to_owned())
+        verify_webhook_challenge(self.config.verify_token.as_bytes(), mode, token, challenge)
+            .map_err(|error| match error {
+                ChallengeError::Mode(mode) => HermesError::Security(format!(
+                    "webhook verification rejected hub.mode '{mode}'"
+                )),
+                ChallengeError::Token => HermesError::Security(
+                    "webhook verification rejected hub.verify_token".to_owned(),
+                ),
+                ChallengeError::Challenge(_) => HermesError::Security(
+                    "webhook hub.challenge is missing or malformed".to_owned(),
+                ),
+            })
     }
 
     /// Verify an `X-Hub-Signature-256` header against the raw request body.
-    ///
-    /// The header must carry the `sha256=` scheme and a hex-encoded
-    /// HMAC-SHA256 digest of `body` keyed by the app secret. Invalid prefixes,
-    /// invalid hex, and mismatched digests all return `false`; the digest
-    /// comparison is constant time.
     pub fn verify_signature(&self, body: &[u8], header_x_hub_signature_256: &str) -> bool {
-        let header = header_x_hub_signature_256.trim();
-        let Some(prefix) = header.get(..SIGNATURE_PREFIX.len()) else {
-            return false;
-        };
-        if !prefix.eq_ignore_ascii_case(SIGNATURE_PREFIX) {
-            return false;
-        }
-        let Some(signature) = header.get(SIGNATURE_PREFIX.len()..) else {
-            return false;
-        };
-        let Ok(provided) = hex::decode(signature) else {
-            return false;
-        };
-        let Ok(mut mac) = HmacSha256::new_from_slice(self.config.app_secret.as_bytes()) else {
-            return false;
-        };
-        mac.update(body);
-        let expected = mac.finalize().into_bytes();
-        Redactor::constant_time_eq(expected.as_slice(), provided.as_slice())
+        verify_hub_signature(
+            self.config.app_secret.as_bytes(),
+            body,
+            header_x_hub_signature_256,
+        )
     }
 
     /// Extract text messages from a WhatsApp Cloud API webhook payload.
-    ///
-    /// Walks `entry[].changes[].value.messages[]` and yields one
-    /// [`InboundMessage`] per text message; the sender's WhatsApp id (`from`)
-    /// is used both as sender id and as channel id because it is the reply
-    /// destination for outbound sends. Non-text messages (images, audio,
-    /// locations, ...) and changes with a missing, empty, or different
-    /// `metadata.phone_number_id` are skipped.
     pub fn parse_webhook_messages(&self, payload: &Value) -> HermesResult<Vec<InboundMessage>> {
-        let mut messages = Vec::new();
-        let Some(entries) = payload.get("entry").and_then(Value::as_array) else {
-            return Ok(messages);
-        };
-        for entry in entries {
-            let Some(changes) = entry.get("changes").and_then(Value::as_array) else {
-                continue;
-            };
-            for change in changes {
-                let Some(value) = change.get("value") else {
-                    continue;
-                };
-                let reporting_phone = value
-                    .get("metadata")
-                    .and_then(|metadata| metadata.get("phone_number_id"))
-                    .and_then(Value::as_str);
-                let Some(reporting_phone) =
-                    reporting_phone.filter(|phone_number_id| !phone_number_id.is_empty())
-                else {
-                    tracing::warn!("skipping WhatsApp webhook change with missing phone number id");
-                    continue;
-                };
-                if reporting_phone != self.config.phone_number_id {
-                    // Never log the untrusted `phone_number_id` from the
-                    // webhook payload: it is attacker-controlled and could
-                    // smuggle control characters or huge strings into logs.
-                    tracing::warn!(
-                        expected = self.config.phone_number_id,
-                        "skipping WhatsApp webhook change for another phone number id"
-                    );
-                    continue;
-                }
-                let Some(items) = value.get("messages").and_then(Value::as_array) else {
-                    continue;
-                };
-                for item in items {
-                    let Some(from) = item.get("from").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let Some(body) = item
-                        .get("text")
-                        .and_then(|text| text.get("body"))
-                        .and_then(Value::as_str)
-                    else {
-                        continue;
-                    };
-                    let timestamp = webhook_timestamp(item.get("timestamp"));
-                    messages.push(InboundMessage {
-                        platform: WHATSAPP_PLATFORM.to_owned(),
-                        channel_id: from.to_owned(),
-                        sender_id: from.to_owned(),
-                        text: body.to_owned(),
-                        timestamp,
-                    });
-                }
-            }
-        }
-        Ok(messages)
+        Ok(
+            parse_cloud_webhook(payload, Some(&self.config.phone_number_id))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|message| message.into_inbound_message(WHATSAPP_PLATFORM))
+                .collect(),
+        )
     }
 
     /// Authorize an inbound WhatsApp message through the pairing gate.
@@ -522,6 +426,117 @@ impl PlatformAdapter for WhatsAppAdapter {
         }
         Ok(())
     }
+}
+
+/// Rejection reason for the WhatsApp subscription handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChallengeError {
+    /// The subscription mode was not `subscribe` (sanitized for diagnostics).
+    Mode(String),
+    /// The supplied verification token did not match.
+    Token,
+    /// The echoed challenge was missing or unsafe.
+    Challenge(crate::webhook::EchoTokenError),
+}
+
+/// Verify a WhatsApp subscription handshake using the configured token.
+pub fn verify_webhook_challenge(
+    secret: &[u8],
+    mode: &str,
+    token: &str,
+    challenge: &str,
+) -> Result<String, ChallengeError> {
+    if !mode.trim().eq_ignore_ascii_case("subscribe") {
+        let mode = mode
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(MAX_WEBHOOK_MODE_CHARS)
+            .collect();
+        return Err(ChallengeError::Mode(mode));
+    }
+    if !Redactor::constant_time_eq(token.as_bytes(), secret) {
+        return Err(ChallengeError::Token);
+    }
+    crate::webhook::validate_echo_token(challenge).map_err(ChallengeError::Challenge)
+}
+
+/// Verify `X-Hub-Signature-256` against the unmodified request body.
+#[must_use]
+pub fn verify_hub_signature(secret: &[u8], body: &[u8], header: &str) -> bool {
+    let header = header.trim();
+    let Some(prefix) = header.get(..SIGNATURE_PREFIX.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(SIGNATURE_PREFIX) {
+        return false;
+    }
+    let Some(signature) = header.get(SIGNATURE_PREFIX.len()..) else {
+        return false;
+    };
+    let Ok(provided) = hex::decode(signature) else {
+        return false;
+    };
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
+        return false;
+    };
+    mac.update(body);
+    let expected = mac.finalize().into_bytes();
+    Redactor::constant_time_eq(expected.as_slice(), provided.as_slice())
+}
+
+/// Parse Meta Cloud API envelopes, returning `None` for non-Cloud payloads.
+#[must_use]
+pub fn parse_cloud_webhook(
+    payload: &Value,
+    expected_phone_number_id: Option<&str>,
+) -> Option<Vec<crate::webhook::InboundWebhook>> {
+    let entries = payload.get("entry")?.as_array()?;
+    let mut messages = Vec::new();
+    for entry in entries {
+        let Some(changes) = entry.get("changes").and_then(Value::as_array) else {
+            continue;
+        };
+        for change in changes {
+            let Some(value) = change.get("value") else {
+                continue;
+            };
+            if let Some(expected) = expected_phone_number_id {
+                let reporting = value
+                    .pointer("/metadata/phone_number_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim);
+                if reporting != Some(expected) {
+                    continue;
+                }
+            }
+            let Some(items) = value.get("messages").and_then(Value::as_array) else {
+                continue;
+            };
+            for item in items {
+                let Some(text) = item.pointer("/text/body").and_then(Value::as_str) else {
+                    continue;
+                };
+                let from = crate::webhook::sender_value(item.get("from"));
+                messages.push(crate::webhook::InboundWebhook {
+                    sender_id: from.clone(),
+                    channel_id: from,
+                    chat_type: Some("dm".to_owned()),
+                    reported_chat_type: crate::webhook::reported_chat_type(
+                        item.get("chat_type").and_then(Value::as_str),
+                    ),
+                    event_id: crate::webhook::event_id_value(
+                        item.get("id").or_else(|| item.get("event_id")),
+                    ),
+                    text: text.to_owned(),
+                    timestamp: webhook_timestamp(item.get("timestamp")),
+                });
+                if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                    return Some(messages);
+                }
+            }
+        }
+    }
+    Some(messages)
 }
 
 /// Validate a WhatsApp recipient id (a phone number, optionally `+`-prefixed).

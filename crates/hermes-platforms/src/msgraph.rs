@@ -21,9 +21,9 @@
 
 use std::fmt;
 
+use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
-use hermes_gateway::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use hermes_security::{Redactor, SsrfPolicy};
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
@@ -52,6 +52,7 @@ const MAX_OUTBOUND_BYTES: usize = 256 * 1024;
 const MAX_OUTBOUND_CHUNKS: usize = 32;
 
 /// Maximum accepted subscription `validationToken` length, in characters.
+#[cfg(test)]
 const MAX_VALIDATION_TOKEN_CHARS: usize = 512;
 
 /// Maximum tenant id length, in characters.
@@ -261,108 +262,42 @@ impl MsGraphAdapter {
     /// characters, and rejected when it contains control characters or
     /// HTML-significant characters (`<`, `>`, `&`, quotes, backtick) so the
     /// echo can never be abused for XSS or response splitting.
-    #[allow(clippy::unused_self)] // adapter-scoped API; keeps validation discoverable
+    #[allow(clippy::unused_self)]
     pub fn validate_subscription_token(&self, validation_token: &str) -> HermesResult<String> {
-        let trimmed = validation_token.trim();
-        if trimmed.is_empty() {
-            return Err(HermesError::Validation(
-                "subscription validation token must not be empty".to_owned(),
-            ));
-        }
-        if trimmed.chars().count() > MAX_VALIDATION_TOKEN_CHARS {
-            return Err(HermesError::Validation(format!(
-                "subscription validation token must be at most {MAX_VALIDATION_TOKEN_CHARS} characters"
-            )));
-        }
-        if trimmed.chars().any(char::is_control) {
-            return Err(HermesError::Validation(
-                "subscription validation token must not contain control characters".to_owned(),
-            ));
-        }
-        if trimmed
-            .chars()
-            .any(|ch| matches!(ch, '<' | '>' | '&' | '"' | '\'' | '`'))
-        {
-            return Err(HermesError::Validation(
-                "subscription validation token must not contain HTML-significant characters"
-                    .to_owned(),
-            ));
-        }
-        Ok(trimmed.to_owned())
+        crate::webhook::validate_echo_token(validation_token).map_err(|error| {
+            HermesError::Validation(format!("subscription validation token {}", error.message()))
+        })
     }
 
     /// Constant-time comparison of a notification `clientState` against the
     /// configured secret.
     pub fn verify_client_state(&self, provided: &str) -> bool {
-        Redactor::constant_time_eq(provided.as_bytes(), self.config.client_state.as_bytes())
+        verify_client_state(self.config.client_state.as_bytes(), provided)
     }
 
     /// Extract chat/channel messages from a Graph change-notification batch.
-    ///
-    /// Every item under `value[]` must carry a `clientState` matching the
-    /// configured secret (constant-time); any missing or mismatched state
-    /// aborts the whole batch with a security refusal. Items with a missing or
-    /// mismatched `tenantId` are skipped. For each trusted item the channel
-    /// (`chatId`, `channelId`, or `conversationId`), sender
-    /// (`from.user.id`, `from.id`, or `senderId`), and text (`body.content` or
-    /// `content`) are extracted from `resourceData`; items without a channel,
-    /// sender, or text are skipped.
     pub fn parse_notification_messages(
         &self,
         payload: &Value,
     ) -> HermesResult<Vec<InboundMessage>> {
-        let mut messages = Vec::new();
-        let Some(items) = payload.get("value").and_then(Value::as_array) else {
-            return Ok(messages);
-        };
-        for item in items {
-            let provided = item
-                .get("clientState")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !self.verify_client_state(provided) {
-                tracing::warn!("rejected Microsoft Graph notification: clientState mismatch");
-                return Err(HermesError::Security(
-                    "Microsoft Graph notification rejected: clientState mismatch".to_owned(),
-                ));
+        if let Some(items) = payload.get("value").and_then(Value::as_array) {
+            for item in items {
+                let provided = item
+                    .get("clientState")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !self.verify_client_state(provided) {
+                    tracing::warn!("rejected Microsoft Graph notification: clientState mismatch");
+                    return Err(HermesError::Security(
+                        "Microsoft Graph notification rejected: clientState mismatch".to_owned(),
+                    ));
+                }
             }
-            let Some(tenant_id) = notification_str(item, &["tenantId", "tenant_id"])
-                .filter(|tenant_id| !tenant_id.is_empty())
-            else {
-                tracing::warn!("skipping Microsoft Graph notification with missing tenantId");
-                continue;
-            };
-            if tenant_id != self.config.tenant_id {
-                tracing::warn!(
-                    expected = self.config.tenant_id,
-                    "skipping Microsoft Graph notification for another tenant"
-                );
-                continue;
-            }
-            let resource = item.get("resourceData").unwrap_or(item);
-            let Some(channel) =
-                notification_str(resource, &["chatId", "channelId", "conversationId"])
-            else {
-                continue;
-            };
-            let Some(sender) = notification_sender(resource) else {
-                continue;
-            };
-            let Some(text) = notification_str(resource, &["content"])
-                .or_else(|| resource.pointer("/body/content").and_then(Value::as_str))
-            else {
-                continue;
-            };
-            let timestamp = notification_timestamp(resource.get("createdDateTime"));
-            messages.push(InboundMessage {
-                platform: MSGRAPH_PLATFORM.to_owned(),
-                channel_id: channel.to_owned(),
-                sender_id: sender.to_owned(),
-                text: text.to_owned(),
-                timestamp,
-            });
         }
-        Ok(messages)
+        Ok(parse_notifications(payload, Some(&self.config.tenant_id))
+            .into_iter()
+            .filter_map(|message| message.into_inbound_message(MSGRAPH_PLATFORM))
+            .collect())
     }
 
     /// Authorize an inbound Microsoft Graph message through the pairing gate.
@@ -476,19 +411,83 @@ impl PlatformAdapter for MsGraphAdapter {
     }
 }
 
+/// Constant-time verification of one Microsoft Graph `clientState` value.
+#[must_use]
+pub fn verify_client_state(secret: &[u8], provided: &str) -> bool {
+    Redactor::constant_time_eq(provided.as_bytes(), secret)
+}
+
+/// Parse Graph change-notification messages with optional tenant filtering.
+#[must_use]
+pub fn parse_notifications(
+    payload: &Value,
+    expected_tenant_id: Option<&str>,
+) -> Vec<crate::webhook::InboundWebhook> {
+    let mut messages = Vec::new();
+    let Some(items) = payload.get("value").and_then(Value::as_array) else {
+        return messages;
+    };
+    for item in items {
+        if let Some(expected) = expected_tenant_id {
+            let reporting = notification_str(item, &["tenantId", "tenant_id"]).map(str::trim);
+            if !reporting.is_some_and(|tenant| tenant.eq_ignore_ascii_case(expected)) {
+                continue;
+            }
+        }
+        let resource = item.get("resourceData").unwrap_or(item);
+        let Some(text) = resource
+            .pointer("/body/content")
+            .or_else(|| resource.get("content"))
+            .or_else(|| item.get("text"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let channel_id = crate::webhook::sender_value(
+            resource
+                .get("chatId")
+                .or_else(|| resource.get("channelId"))
+                .or_else(|| resource.get("conversationId"))
+                .or_else(|| item.get("chat_id")),
+        );
+        let sender_id = crate::webhook::sender_value(
+            resource
+                .pointer("/from/user/id")
+                .or_else(|| resource.pointer("/from/id"))
+                .or_else(|| resource.get("senderId"))
+                .or_else(|| item.get("sender_id")),
+        );
+        let raw_chat_type = resource
+            .get("chatType")
+            .or_else(|| resource.get("chat_type"))
+            .or_else(|| item.get("chatType"))
+            .and_then(Value::as_str);
+        messages.push(crate::webhook::InboundWebhook {
+            sender_id,
+            channel_id,
+            chat_type: crate::webhook::session_chat_type(raw_chat_type),
+            reported_chat_type: crate::webhook::reported_chat_type(raw_chat_type),
+            event_id: crate::webhook::event_id_value(
+                resource
+                    .get("id")
+                    .or_else(|| item.get("id"))
+                    .or_else(|| item.get("eventId"))
+                    .or_else(|| item.get("event_id")),
+            ),
+            text: text.to_owned(),
+            timestamp: notification_timestamp(resource.get("createdDateTime")),
+        });
+        if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+            break;
+        }
+    }
+    messages
+}
+
 /// First string field of `value` named by `keys`.
 fn notification_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|key| value.get(*key).and_then(Value::as_str))
-}
-
-/// Sender id of a notification resource, trying the usual Graph shapes.
-fn notification_sender(resource: &Value) -> Option<&str> {
-    resource
-        .pointer("/from/user/id")
-        .and_then(Value::as_str)
-        .or_else(|| resource.pointer("/from/id").and_then(Value::as_str))
-        .or_else(|| resource.get("senderId").and_then(Value::as_str))
 }
 
 /// Parse an ISO-8601 `createdDateTime`, falling back to the current time.

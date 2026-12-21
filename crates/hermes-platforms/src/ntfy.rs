@@ -21,9 +21,9 @@
 
 use std::fmt;
 
+use crate::adapter::{OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
-use hermes_gateway::{OutboundMessage, PlatformAdapter};
 use hermes_security::SsrfPolicy;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use zeroize::Zeroizing;

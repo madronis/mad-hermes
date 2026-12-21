@@ -16,7 +16,6 @@ workspace = true
 async-trait.workspace = true
 base64.workspace = true
 hermes-core.workspace = true
-hermes-gateway.workspace = true
 hermes-security.workspace = true
 hex.workspace = true
 hmac.workspace = true
