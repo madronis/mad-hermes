@@ -278,7 +278,7 @@ fn fail(source: &Path, message: &str) -> String {
 /// Checks a target triple against the reference grammar: three or
 /// more non-empty groups of `[A-Za-z0-9_-]` joined by at least two
 /// hyphen separators (hyphens are also legal inside groups).
-fn is_valid_target_triple(target: &str) -> bool {
+pub(crate) fn is_valid_target_triple(target: &str) -> bool {
     let bytes = target.as_bytes();
     if !bytes
         .iter()
