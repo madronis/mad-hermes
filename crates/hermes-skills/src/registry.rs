@@ -52,6 +52,11 @@ pub(crate) const MAX_INSTALL_FILES: usize = 128;
 pub(crate) const MAX_INSTALL_FILE_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_INSTALL_TOTAL_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Minimum share of the remaining discovery budget held back for each later
+/// root that exists on disk, so a full earlier root cannot completely starve
+/// the roots still to be scanned.
+const RESERVED_PER_REMAINING_ROOT: usize = 64;
+
 /// Maximum number of path-scoped stat, digest, and parsed-record entries retained by one registry.
 const FILE_CACHE_MAX_ENTRIES: usize = 2_048;
 
@@ -490,9 +495,12 @@ impl SkillManager {
     /// (ties broken by lexicographically smallest path so the result never
     /// depends on filesystem iteration order), and the result is sorted
     /// deterministically by name. Malformed or rejected `SKILL.md` documents
-    /// are skipped with a warning instead of failing the whole scan, and valid
-    /// skills are budgeted fairly per root so no untrusted root can exhaust
-    /// [`MAX_DISCOVERED_SKILLS`] before the remaining roots are scanned.
+    /// are skipped with a warning instead of failing the whole scan. Every
+    /// root may use the remaining discovery budget minus a bounded hold-back
+    /// reserved for the roots still to be scanned, so no untrusted root can
+    /// exhaust [`MAX_DISCOVERED_SKILLS`] before the remaining roots are
+    /// scanned while roots that are empty or missing cannot starve the user
+    /// home out of the budget it is entitled to.
     ///
     /// # Errors
     ///
@@ -500,14 +508,33 @@ impl SkillManager {
     pub fn discover(&self) -> HermesResult<Vec<SkillRecord>> {
         let mut best: BTreeMap<String, SkillRecord> = BTreeMap::new();
         let mut discovered_count = 0_usize;
-        let root_count = self.roots.len().max(1);
+        // Only roots that exist on disk participate in the budget, so a tail
+        // of configured-but-missing roots cannot dilute the shares of the
+        // roots that are actually scanned.
+        let root_exists: Vec<bool> = self
+            .roots
+            .iter()
+            .map(|(_, root)| effective_root(root).is_dir())
+            .collect();
         for (root_index, (source, root)) in self.roots.iter().enumerate() {
             if discovered_count >= MAX_DISCOVERED_SKILLS {
                 break;
             }
-            let remaining_roots = root_count.saturating_sub(root_index).max(1);
+            let later_existing_roots = root_exists
+                .iter()
+                .skip(root_index + 1)
+                .filter(|exists| **exists)
+                .count();
             let remaining_budget = MAX_DISCOVERED_SKILLS.saturating_sub(discovered_count);
-            let per_root_limit = (remaining_budget / remaining_roots).max(1);
+            // Hold back a bounded minimum for every later root that exists,
+            // capped at half the remaining budget: an earlier root can never
+            // fully starve the roots still to be scanned, and no number of
+            // empty or missing extra roots can starve the current one (the
+            // user home first and foremost), which keeps the rest.
+            let reserved = later_existing_roots
+                .saturating_mul(RESERVED_PER_REMAINING_ROOT)
+                .min(remaining_budget / 2);
+            let per_root_limit = remaining_budget.saturating_sub(reserved).max(1);
             let per_root_attempt_limit = per_root_limit.saturating_mul(2).max(64);
             let per_root_walk_limit = per_root_attempt_limit.saturating_mul(16);
             let mut root_discovered = 0_usize;
@@ -852,7 +879,7 @@ impl SkillManager {
     ///
     /// Returns a [`HermesError`] on validation failure, conflict, or refusal.
     pub fn install_from_dir(&self, source_dir: &Path) -> HermesResult<SkillRecord> {
-        let src_root = validated_source_root(source_dir)?;
+        let (src_root, _source_pin) = validated_source_root(source_dir)?;
         let read_policy = PathPolicy::new(&src_root)?;
         let skill_source = src_root.join(SKILL_FILE);
         let skill_file = match read_policy.open_read(&skill_source) {
@@ -1430,22 +1457,75 @@ fn record_approximate_bytes(record: &SkillRecord) -> usize {
         .saturating_add(record.content_sha256.len())
 }
 
-/// Validate an install source directory, returning its effective root.
-fn validated_source_root(source_dir: &Path) -> Result<PathBuf, SkillError> {
-    let meta = std::fs::symlink_metadata(source_dir)?;
-    if meta.file_type().is_symlink() {
-        return Err(SkillError::Security(format!(
-            "refusing symlinked skill source directory: {}",
-            source_dir.display()
-        )));
+/// Validate an install source directory, returning its effective root and a
+/// pinned no-follow handle of the verified directory itself (Unix only).
+///
+/// On Unix the leaf is opened directly with `O_DIRECTORY | O_NOFOLLOW`, so a
+/// symlinked source is refused without a metadata-inspection-then-canonicalize
+/// window, and the opened descriptor's `(device, inode)` identity must match
+/// the canonicalized path before the root is accepted; any mismatch fails
+/// closed. The returned handle pins the verified directory so its identity
+/// stays alive for the whole install.
+fn validated_source_root(source_dir: &Path) -> Result<(PathBuf, Option<File>), SkillError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let pinned = PathPolicy::open_existing_dir_nofollow(source_dir)
+            .map(File::from)
+            .map_err(|err| match err {
+                HermesError::Io(io_err) => SkillError::Io(io_err),
+                HermesError::Validation(_) => SkillError::Validation(format!(
+                    "skill source is not a directory: {}",
+                    source_dir.display()
+                )),
+                other => SkillError::Security(format!(
+                    "refusing unsafe skill source directory '{}': {other}",
+                    source_dir.display()
+                )),
+            })?;
+        let pinned_metadata = pinned.metadata()?;
+        if !pinned_metadata.is_dir() {
+            return Err(SkillError::Validation(format!(
+                "skill source is not a directory: {}",
+                source_dir.display()
+            )));
+        }
+        let canonical = effective_root(source_dir);
+        let canonical_metadata = std::fs::metadata(&canonical).map_err(|err| {
+            SkillError::Security(format!(
+                "skill source directory cannot be re-resolved: {}: {err}",
+                source_dir.display()
+            ))
+        })?;
+        if !canonical_metadata.is_dir()
+            || (pinned_metadata.dev(), pinned_metadata.ino())
+                != (canonical_metadata.dev(), canonical_metadata.ino())
+        {
+            return Err(SkillError::Security(format!(
+                "skill source directory changed during validation: {}",
+                source_dir.display()
+            )));
+        }
+        Ok((canonical, Some(pinned)))
     }
-    if !meta.is_dir() {
-        return Err(SkillError::Validation(format!(
-            "skill source is not a directory: {}",
-            source_dir.display()
-        )));
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(source_dir)?;
+        if meta.file_type().is_symlink() {
+            return Err(SkillError::Security(format!(
+                "refusing symlinked skill source directory: {}",
+                source_dir.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(SkillError::Validation(format!(
+                "skill source is not a directory: {}",
+                source_dir.display()
+            )));
+        }
+        Ok((effective_root(source_dir), None))
     }
-    Ok(effective_root(source_dir))
 }
 
 /// Return `true` for every ASCII and Unicode line boundary recognized by Python
@@ -1719,6 +1799,83 @@ mod tests {
             .unwrap_or_else(|| panic!("expected overlap skill"));
         assert_eq!(skill.source, SkillSource::Project);
         assert_eq!(manager.file_cache_stats().0, 2);
+    }
+
+    #[test]
+    fn discover_does_not_starve_user_home_when_extra_roots_are_empty() {
+        let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(directory.path(), "default")
+            .unwrap_or_else(|error| panic!("home: {error}"));
+        let extra_roots = vec![
+            (
+                SkillSource::Project,
+                directory.path().join("project-skills"),
+            ),
+            (
+                SkillSource::Bundled,
+                directory.path().join("bundled-skills"),
+            ),
+            (
+                SkillSource::Optional,
+                directory.path().join("optional-skills"),
+            ),
+        ];
+        for (_, root) in &extra_roots {
+            std::fs::create_dir_all(root).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        }
+        let manager = SkillManager::new(&home, extra_roots);
+        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+
+        // Four configured roots with the three extras holding no skills must
+        // not cap the user home at a quarter of the global budget.
+        let expected = MAX_DISCOVERED_SKILLS / 4 + 44;
+        for index in 0..expected {
+            let skill_dir = home
+                .skills_dir()
+                .join("custom")
+                .join(format!("home-{index:04}"));
+            std::fs::create_dir_all(&skill_dir).unwrap_or_else(|error| panic!("mkdir: {error}"));
+            write_skill(
+                &skill_dir.join(SKILL_FILE),
+                &format!("home-{index:04}"),
+                "from the user home",
+            );
+        }
+
+        let discovered = manager.discover().unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            discovered.len() > MAX_DISCOVERED_SKILLS / 4,
+            "user home starved to {} of {expected} skills by empty extra roots",
+            discovered.len()
+        );
+        assert_eq!(discovered.len(), expected);
+        assert!(
+            discovered
+                .iter()
+                .all(|record| record.source == SkillSource::UserHome)
+        );
+
+        // Roots missing from disk must not consume a budget share either.
+        let missing = SkillManager::new(
+            &home,
+            vec![
+                (
+                    SkillSource::Project,
+                    directory.path().join("missing-project"),
+                ),
+                (
+                    SkillSource::Bundled,
+                    directory.path().join("missing-bundled"),
+                ),
+                (
+                    SkillSource::Optional,
+                    directory.path().join("missing-optional"),
+                ),
+            ],
+        );
+        missing.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        let rediscovered = missing.discover().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(rediscovered.len(), expected);
     }
 
     #[cfg(unix)]
@@ -2411,6 +2568,36 @@ mod tests {
         );
         assert!(!custom_dir.join("mid-fail").exists());
         assert_eq!(staging_entries(&custom_dir), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_from_dir_refuses_symlinked_source_root_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let (directory, manager, skills_root) = empty_manager();
+        let real_source = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        write_skill(
+            &real_source.path().join(SKILL_FILE),
+            "root-link",
+            "valid document behind a symlinked source root",
+        );
+        let linked = directory.path().join("linked-source");
+        symlink(real_source.path(), &linked).unwrap_or_else(|error| panic!("symlink: {error}"));
+
+        let error = manager
+            .install_from_dir(&linked)
+            .err()
+            .unwrap_or_else(|| panic!("expected symlinked source root refusal"));
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "expected security refusal, got {error:?}"
+        );
+        assert!(!skills_root.join("custom/root-link").exists());
+        assert_eq!(
+            staging_entries(&skills_root.join("custom")),
+            Vec::<String>::new()
+        );
     }
 
     #[cfg(unix)]
