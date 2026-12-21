@@ -1,0 +1,1993 @@
+{
+  "schema_version": 1,
+  "upstream_repo": "NousResearch/hermes-agent",
+  "upstream_commit": "6d7a800b0cf3aa68c07c38bc4683a0481af95a0f",
+  "items": [
+    {
+      "id": "platform-bluebubbles",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/bluebubbles/adapter.py",
+        "plugins/platforms/bluebubbles/gateway_env.py",
+        "plugins/platforms/bluebubbles/plugin.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "BlueBubbles PlatformAdapter is implemented and unit-tested in hermes-platforms; hermes-gateway exposes no live BlueBubbles route.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::bluebubbles::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-dingtalk",
+      "category": "platform",
+      "upstream_paths": [
+        "apps/docs/content/en/user-guide/messaging/dingtalk.md",
+        "plugin-catalog/dingtalk.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "DingTalk PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::dingtalk::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-discord",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/discord/adapter.py",
+        "plugins/platforms/discord/adapter_authorization.py",
+        "plugins/platforms/discord/adapter_config_readers.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes gateway serve; POST /webhooks/discord",
+      "disposition": "diverged",
+      "reason": "Upstream uses a Discord Gateway WebSocket bot (discord.py), whereas the Rust runtime serves authenticated webhook-only ingress on POST /webhooks/discord behind x-hermes-signature plus an outbound DiscordAdapter and has no native Discord Gateway WebSocket client, so full upstream protocol parity is classified as diverged.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-gateway::adapters::tests",
+        "hermes-gateway::server::tests",
+        "hermes-gateway::tests"
+      ]
+    },
+    {
+      "id": "platform-email",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/email/adapter.py",
+        "plugins/platforms/email/gateway_env.py",
+        "plugins/platforms/email/plugin.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Email PlatformAdapter is implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway for the email adapter.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::email::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-feishu",
+      "category": "platform",
+      "upstream_paths": [
+        "apps/docs/content/en/user-guide/messaging/feishu.md",
+        "plugin-catalog/feishu.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Feishu PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::feishu::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-google-chat",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/google_chat/adapter.py",
+        "plugins/platforms/google_chat/cards.py",
+        "plugins/platforms/google_chat/oauth.py"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Google Chat PlatformAdapter is implemented and unit-tested in hermes-platforms; hermes-gateway has no live Google Chat route.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::google_chat::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-home-assistant",
+      "category": "platform",
+      "upstream_paths": [
+        "apps/docs/content/en/user-guide/messaging/homeassistant.md",
+        "plugin-catalog/homeassistant.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Home Assistant PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::home_assistant::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-irc",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/irc/adapter.py",
+        "plugins/platforms/irc/plugin.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "IRC PlatformAdapter is implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::irc::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-line",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/line/adapter.py",
+        "plugins/platforms/line/plugin.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "LINE PlatformAdapter is implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::line::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-matrix",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/matrix/adapter.py",
+        "plugins/platforms/matrix/adapter_sync.py",
+        "plugins/platforms/matrix/gateway_env.py",
+        "plugins/platforms/matrix/plugin.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "hermes gateway serve; POST /webhooks/matrix",
+      "disposition": "diverged",
+      "reason": "Matrix PlatformAdapter in hermes-platforms is dispatched by the live authenticated POST /webhooks/matrix gateway route with live TCP E2E coverage in platform_webhooks.rs; webhook ingress is wired while the upstream native Matrix /sync transport remains a tracked follow-up.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
+        "hermes-platforms::matrix::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-mattermost",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/mattermost/adapter.py",
+        "plugins/platforms/mattermost/gateway_env.py",
+        "plugins/platforms/mattermost/plugin.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "hermes gateway serve; POST /webhooks/mattermost",
+      "disposition": "diverged",
+      "reason": "Mattermost PlatformAdapter in hermes-platforms is dispatched by the live authenticated POST /webhooks/mattermost gateway route with live TCP E2E coverage in platform_webhooks.rs; webhook ingress is wired while the upstream native Mattermost WebSocket transport remains a tracked follow-up.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
+        "hermes-platforms::mattermost::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-msgraph",
+      "category": "platform",
+      "upstream_paths": [
+        "apps/docs/content/en/user-guide/messaging/msgraph-webhook.md",
+        "gateway/platforms/msgraph_webhook.py",
+        "plugins/platforms/teams/adapter.py"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "hermes gateway platforms; POST /webhooks/msgraph",
+      "disposition": "verified_binary",
+      "reason": "Microsoft Graph adapter in hermes-platforms is constructed by hermes gateway platforms for configuration checks, and the live gateway exposes POST /webhooks/msgraph with clientState verification dispatched through hermes_platforms::msgraph and live TCP E2E coverage in platform_webhooks.rs.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
+        "hermes-platforms::msgraph::tests",
+        "hermes-platforms::tests",
+        "hermes::tests::cli_tests"
+      ]
+    },
+    {
+      "id": "platform-ntfy",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/ntfy/adapter.py",
+        "plugins/platforms/ntfy/plugin.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "ntfy PlatformAdapter is implemented and unit-tested in hermes-platforms; hermes gateway platforms inspects its configuration, but no live gateway route exists.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::ntfy::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-qq",
+      "category": "platform",
+      "upstream_paths": [
+        "apps/docs/content/en/user-guide/messaging/qqbot.md",
+        "plugin-catalog/qqbot.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "QQ Bot PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::qq::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-signal",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/signal/adapter.py",
+        "plugins/platforms/signal/gateway_env.py",
+        "plugins/platforms/signal/signal_format.py"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "hermes gateway serve; POST /webhooks/signal",
+      "disposition": "diverged",
+      "reason": "Signal PlatformAdapter in hermes-platforms is dispatched by the live authenticated POST /webhooks/signal gateway route with live TCP E2E coverage in platform_webhooks.rs; webhook ingress is wired while the upstream native signal-cli SSE transport remains a tracked follow-up.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
+        "hermes-platforms::signal::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-simplex",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/simplex/adapter.py",
+        "plugins/platforms/simplex/plugin.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "SimpleX PlatformAdapter is implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::simplex::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-slack",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/slack/adapter.py",
+        "plugins/platforms/slack/adapter_socket_lifecycle.py",
+        "plugins/platforms/slack/block_kit.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes gateway serve; POST /webhooks/slack",
+      "disposition": "verified_binary",
+      "reason": "Slack Socket Mode runner and approval action handling are supervised by hermes gateway serve, and the live gateway router accepts Slack events on POST /webhooks/slack.",
+      "golden_fixtures": [
+        "slack_socket_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/parity_golden_slack.rs",
+        "hermes-gateway::slack_socket::tests",
+        "hermes-gateway::tests",
+        "hermes::commands::gateway_supervision_tests",
+        "hermes::tests::driver_tests"
+      ]
+    },
+    {
+      "id": "platform-sms",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/sms/adapter.py",
+        "plugins/platforms/sms/gateway_env.py",
+        "plugins/platforms/sms/plugin.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Twilio SMS PlatformAdapter is implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::sms::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "platform-telegram",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/telegram/adapter.py",
+        "plugins/platforms/telegram/telegram_addressing.py",
+        "plugins/platforms/telegram/telegram_media_fetch.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes gateway serve; POST /webhooks/telegram",
+      "disposition": "verified_binary",
+      "reason": "TelegramAdapter and the supervised outbound-only TelegramPoller are wired into hermes gateway serve, and the live gateway router accepts Telegram events on POST /webhooks/telegram.",
+      "golden_fixtures": [
+        "telegram_media_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/parity_golden_telegram_media.rs",
+        "hermes-gateway::adapters::tests",
+        "hermes-gateway::telegram_media::tests",
+        "hermes-gateway::telegram_poller::tests",
+        "hermes-gateway::tests"
+      ]
+    },
+    {
+      "id": "platform-webhook",
+      "category": "platform",
+      "upstream_paths": [
+        "gateway/platforms/webhook.py",
+        "gateway/platforms/webhook_delivery.py",
+        "gateway/platforms/webhook_ingress.py",
+        "gateway/platforms/webhook_replay.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "POST /webhooks/webhook",
+      "disposition": "verified_binary",
+      "reason": "WebhookAdapter lives in hermes-gateway and the live gateway router serves signed generic webhook delivery on POST /webhooks/webhook.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-gateway::adapters::tests",
+        "hermes-gateway::server::tests",
+        "hermes-gateway::tests"
+      ]
+    },
+    {
+      "id": "platform-wecom",
+      "category": "platform",
+      "upstream_paths": [
+        "apps/docs/content/en/user-guide/messaging/wecom.md",
+        "plugin-catalog/wecom.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "WeCom PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::tests",
+        "hermes-platforms::wecom::tests"
+      ]
+    },
+    {
+      "id": "platform-weixin",
+      "category": "platform",
+      "upstream_paths": [
+        "apps/docs/content/en/user-guide/messaging/weixin.md",
+        "plugin-catalog/weixin.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Weixin PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::tests",
+        "hermes-platforms::weixin::tests"
+      ]
+    },
+    {
+      "id": "platform-whatsapp",
+      "category": "platform",
+      "upstream_paths": [
+        "gateway/platforms/whatsapp_common.py",
+        "plugins/platforms/whatsapp/adapter.py",
+        "plugins/platforms/whatsapp_cloud/adapter.py"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "hermes gateway platforms; GET/POST /webhooks/whatsapp",
+      "disposition": "verified_binary",
+      "reason": "WhatsApp Cloud API adapter in hermes-platforms is constructed by hermes gateway platforms for configuration checks, and the live gateway exposes authenticated GET/POST /webhooks/whatsapp with Meta X-Hub-Signature-256 verification dispatched through hermes_platforms::whatsapp and live TCP E2E coverage in platform_webhooks.rs.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
+        "hermes-platforms::tests",
+        "hermes-platforms::whatsapp::tests",
+        "hermes::tests::cli_tests"
+      ]
+    },
+    {
+      "id": "subsystem-agent-error-surface",
+      "category": "agent",
+      "upstream_paths": [
+        "agent/error_surface.py",
+        "agent/turn_failure_copy.py",
+        "storage_errors.py"
+      ],
+      "rust_crate": "hermes-agent",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Structured error-surface classification and side-effect retry suppression are implemented and tested in hermes-agent, but no production crate calls the module yet.",
+      "golden_fixtures": [
+        "error_surface_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-agent/tests/parity_golden_error_surface.rs",
+        "hermes-agent::error_surface::tests"
+      ]
+    },
+    {
+      "id": "subsystem-agent-turn-engine-prompt-compression",
+      "category": "agent",
+      "upstream_paths": [
+        "agent/context_compressor.py",
+        "agent/delegation_provider.py",
+        "agent/error_surface.py",
+        "agent/prompt_builder.py",
+        "agent/tool_executor.py"
+      ],
+      "rust_crate": "hermes-agent",
+      "entrypoint": "hermes chat / hermes acp / hermes gateway serve",
+      "disposition": "verified_binary",
+      "reason": "The prompt-stable turn engine, compression, delegation, and tool execution contract drive chat, ACP, and gateway turns in the hermes binary.",
+      "golden_fixtures": [
+        "error_surface_contract.json",
+        "steer_ticket_contract.json",
+        "stream_callback_fencing_contract.json",
+        "tool_result_budget_contract.json",
+        "turn_policy_retry_guidance_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-agent/tests/parity_golden_error_surface.rs",
+        "crates/hermes-agent/tests/parity_golden_steer_tickets.rs",
+        "crates/hermes-agent/tests/parity_golden_stream_fence.rs",
+        "crates/hermes-agent/tests/parity_golden_tool_result_budget.rs",
+        "crates/hermes-agent/tests/parity_golden_turn_policy.rs",
+        "hermes-agent::compressor::tests",
+        "hermes-agent::delegate::tests",
+        "hermes-agent::engine::tests",
+        "hermes-agent::stream_fence::tests",
+        "hermes-agent::tests",
+        "hermes-agent::turn_policy::tests"
+      ]
+    },
+    {
+      "id": "subsystem-browser-cdp-computer-use",
+      "category": "browser",
+      "upstream_paths": [
+        "browser/session_cdp.py",
+        "tools/browser_cdp_tool.py",
+        "tools/browser_tool.py",
+        "tools/browser_url_policy.py",
+        "tools/computer_use/tool.py",
+        "tools/computer_use_tool.py"
+      ],
+      "rust_crate": "hermes-browser",
+      "entrypoint": "src/app.rs native registry (browser, browser_dialog, browser_exec, computer_use)",
+      "disposition": "verified_binary",
+      "reason": "Browser/CDP control and computer-use tools are registered in the production native tool registry and covered by integration and golden tests.",
+      "golden_fixtures": [
+        "browser_url_policy_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-browser/tests/cdp_loopback.rs",
+        "crates/hermes-browser/tests/parity_golden_url_policy.rs",
+        "crates/hermes-browser/tests/tools_integration.rs",
+        "hermes-browser::cdp::tests",
+        "hermes-browser::session::tests",
+        "hermes-browser::tools::tests",
+        "hermes-browser::url_policy::tests"
+      ]
+    },
+    {
+      "id": "subsystem-browser-dialog-tool",
+      "category": "browser",
+      "upstream_paths": [
+        "browser/supervisor.py",
+        "browser/supervisor_dialogs.py",
+        "tools/browser_dialog_tool.py"
+      ],
+      "rust_crate": "hermes-browser",
+      "entrypoint": "src/app.rs native registry (browser_dialog)",
+      "disposition": "verified_binary",
+      "reason": "BrowserDialogTool is registered in the production native tool registry and covered by bounded CDP dialog golden and unit tests.",
+      "golden_fixtures": [
+        "browser_dialog_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-browser/tests/parity_golden_dialog.rs",
+        "hermes-browser::dialog::tests"
+      ]
+    },
+    {
+      "id": "subsystem-browser-exec-harness",
+      "category": "browser",
+      "upstream_paths": [
+        "browser/exec_workspace.py",
+        "browser/supervisor.py",
+        "tools/browser_harness_dirs.py",
+        "tools/browser_harness_lease.py",
+        "tools/browser_tool.py"
+      ],
+      "rust_crate": "hermes-browser",
+      "entrypoint": "src/app.rs native registry (browser_exec)",
+      "disposition": "verified_binary",
+      "reason": "BrowserExecTool workspace-script harness and one-shot approval binding are registered in the production native registry and tested for security boundaries.",
+      "golden_fixtures": [
+        "browser_exec_harness_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-browser/tests/exec_harness_security.rs",
+        "crates/hermes-browser/tests/parity_golden_exec_harness.rs",
+        "hermes-browser::exec_harness::memfd_tests",
+        "hermes-browser::exec_harness::tests"
+      ]
+    },
+    {
+      "id": "subsystem-browser-macos-cuadriver",
+      "category": "browser",
+      "upstream_paths": [
+        "tools/computer_use/cua_backend.py",
+        "tools/computer_use/cua_backend_daemon.py",
+        "tools/computer_use/cua_backend_session.py"
+      ],
+      "rust_crate": "hermes-browser",
+      "entrypoint": "none",
+      "disposition": "todo",
+      "reason": "OS-specific macOS CuaDriver.app daemon lifecycle and probe-budget parity is not implemented; tracked until macOS host integration is requested.",
+      "golden_fixtures": [],
+      "test_targets": []
+    },
+    {
+      "id": "subsystem-browser-run-steps-batch",
+      "category": "browser",
+      "upstream_paths": [
+        "tools/computer_use/backend.py",
+        "tools/computer_use/program.py",
+        "tools/computer_use/tool.py"
+      ],
+      "rust_crate": "hermes-browser",
+      "entrypoint": "src/app.rs native registry (computer_use run_steps)",
+      "disposition": "verified_binary",
+      "reason": "Typed computer-use run_steps batch execution and lease fencing are wired through ComputerUseTool in the production native registry.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "crates/hermes-browser/tests/tools_integration.rs",
+        "hermes-browser::run_steps::tests",
+        "hermes-browser::tools::tests"
+      ]
+    },
+    {
+      "id": "subsystem-bundled-skills-assets",
+      "category": "tools",
+      "upstream_paths": [
+        "optional-skills/DESCRIPTION.md",
+        "skills/AGENTS.md",
+        "skills/apple/apple-notes/SKILL.md"
+      ],
+      "rust_crate": "hermes-skills",
+      "entrypoint": "HERMES_BUNDLED_SKILLS and HERMES_OPTIONAL_SKILLS roots (src/app.rs)",
+      "disposition": "verified_binary",
+      "reason": "Mirrored skills/ and optional-skills/ trees are loaded through bundled root resolution; optional-skills catalog integration coverage exists, while per-skill end-to-end parity is not claimed.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "crates/hermes-ecosystem/tests/official_skills_source.rs",
+        "hermes-skills::registry::tests",
+        "hermes::app::tests"
+      ]
+    },
+    {
+      "id": "subsystem-cli-chat-query-alias",
+      "category": "cli",
+      "upstream_paths": [
+        "cli.py",
+        "hermes_cli/_parser.py",
+        "hermes_cli/main.py"
+      ],
+      "rust_crate": "hermes",
+      "entrypoint": "hermes chat -q / --query; hermes --prompt",
+      "disposition": "diverged",
+      "reason": "Headless-only chat -q/--query alias maps onto global --prompt with conflict and empty-prompt validation; interactive TTY seeding and --oneshot/-Q remain intentionally deferred.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes::commands::cli_parity_tests",
+        "hermes::tests::cli_tests"
+      ]
+    },
+    {
+      "id": "subsystem-cli-headless-runtime",
+      "category": "cli",
+      "upstream_paths": [
+        "cli.py",
+        "hermes_cli/_parser.py",
+        "hermes_cli/main.py",
+        "hermes_cli/subcommands/_registry.py",
+        "run_agent.py"
+      ],
+      "rust_crate": "hermes",
+      "entrypoint": "hermes --prompt / hermes chat (src/commands.rs::execute)",
+      "disposition": "verified_binary",
+      "reason": "The unified clap CLI and headless single-turn runtime are implemented in the hermes binary with global --prompt and chat command dispatch.",
+      "golden_fixtures": [
+        "cli_commands_contract.json"
+      ],
+      "test_targets": [
+        "hermes::commands::cli_parity_tests",
+        "hermes::tests::cli_tests"
+      ]
+    },
+    {
+      "id": "subsystem-cli-home-importer",
+      "category": "cli",
+      "upstream_paths": [
+        "hermes_cli/import_record.py",
+        "hermes_cli/setup_agent_import.py",
+        "hermes_cli/subcommands/import_cmd.py"
+      ],
+      "rust_crate": "hermes",
+      "entrypoint": "hermes import",
+      "disposition": "verified_binary",
+      "reason": "hermes import is wired into the production CLI with dry-run-by-default planning, fail-closed secret refusal, and atomic writes in hermes-ecosystem.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-ecosystem::importer::tests",
+        "hermes::commands_extra::tests",
+        "hermes::tests::cli_tests"
+      ]
+    },
+    {
+      "id": "subsystem-cli-skills-plugins-audit-one-line",
+      "category": "cli",
+      "upstream_paths": [
+        "hermes_cli/plugins_cmd.py",
+        "hermes_cli/security_audit.py",
+        "hermes_cli/subcommands/plugins.py",
+        "hermes_cli/subcommands/skills.py"
+      ],
+      "rust_crate": "hermes",
+      "entrypoint": "hermes skills hub audit / hermes plugins list",
+      "disposition": "verified_binary",
+      "reason": "Skills Hub audit and plugin listing human output escape terminal controls onto one line through the production CLI while JSON findings remain raw serialized data.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes::commands_extra::tests",
+        "hermes::tests::cli_tests"
+      ]
+    },
+    {
+      "id": "subsystem-core-config-context-i18n",
+      "category": "core",
+      "upstream_paths": [
+        "agent/i18n.py",
+        "agent/i18n_layers.py",
+        "hermes_cli/config.py",
+        "hermes_cli/config_defaults.py"
+      ],
+      "rust_crate": "hermes-core",
+      "entrypoint": "hermes config / hermes profile / hermes status",
+      "disposition": "verified_binary",
+      "reason": "Profile-scoped paths, typed configuration, canonical wire types, deterministic context assembly, and the i18n catalog back the production CLI and TUI.",
+      "golden_fixtures": [
+        "config_keys_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-core/tests/config_upstream_shape.rs",
+        "crates/hermes-core/tests/parity_golden_config_keys.rs",
+        "hermes-core::config::tests",
+        "hermes-core::context::tests",
+        "hermes-core::i18n::tests",
+        "hermes-core::paths::tests",
+        "hermes-core::secrets::tests",
+        "hermes-core::types::tests"
+      ]
+    },
+    {
+      "id": "subsystem-core-config-keys-cli-hierarchy",
+      "category": "core",
+      "upstream_paths": [
+        "hermes_cli/_parser.py",
+        "hermes_cli/config.py",
+        "hermes_cli/config_defaults.py",
+        "hermes_cli/main.py",
+        "hermes_cli/subcommands/_registry.py"
+      ],
+      "rust_crate": "hermes",
+      "entrypoint": "hermes CLI parser; HermesConfig::load upstream key registry",
+      "disposition": "verified_binary",
+      "reason": "The 1,197-path upstream configuration key registry and the local clap command hierarchy are exercised by the production binary and deterministic golden fixtures.",
+      "golden_fixtures": [
+        "cli_commands_contract.json",
+        "config_keys_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-core/tests/parity_golden_config_keys.rs",
+        "hermes-core::config::tests",
+        "hermes::cli_contract_tests",
+        "tests/parity_golden_cli_commands.rs"
+      ]
+    },
+    {
+      "id": "subsystem-core-replay-ids",
+      "category": "core",
+      "upstream_paths": [
+        "agent/transports/chat_completions.py",
+        "session_rules/recovery.py",
+        "session_rules/turns.py"
+      ],
+      "rust_crate": "hermes-core",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Replay tool-call identifier reconciliation is implemented and golden-tested in hermes-core; no production crate currently calls the module.",
+      "golden_fixtures": [
+        "replay_tool_call_reconciliation_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-core/tests/parity_golden_replay_ids.rs"
+      ]
+    },
+    {
+      "id": "subsystem-core-replay-recovery",
+      "category": "core",
+      "upstream_paths": [
+        "session_rules/recovery.py",
+        "session_rules/tool_call_uids.py",
+        "session_rules/turns.py"
+      ],
+      "rust_crate": "hermes-core",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Replay store-read orphan projection and durable batch recovery are implemented and golden-tested in hermes-core; no production crate currently calls the module.",
+      "golden_fixtures": [
+        "replay_store_read_projection_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-core/tests/parity_golden_replay_recovery.rs"
+      ]
+    },
+    {
+      "id": "subsystem-core-safe-continuation",
+      "category": "core",
+      "upstream_paths": [
+        "session_rules/display_kinds.py",
+        "session_rules/safe_continuation.py",
+        "session_rules/tool_outcomes.py"
+      ],
+      "rust_crate": "hermes-core",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Fail-closed session_rules safe continuation is implemented and unit-tested in hermes-core; no production caller currently invokes it.",
+      "golden_fixtures": [
+        "session_rules_wire_strings.json"
+      ],
+      "test_targets": [
+        "crates/hermes-core/tests/parity_golden.rs",
+        "hermes-core::display_kinds::tests",
+        "hermes-core::safe_continuation::tests",
+        "hermes-core::tool_outcomes::tests"
+      ]
+    },
+    {
+      "id": "subsystem-core-systemd-env",
+      "category": "core",
+      "upstream_paths": [
+        "hermes_cli/gateway_runtime_service_identity.py",
+        "tests/hermes_cli/gateway_migrate_backends_apply/test_gateway_service_environment.py"
+      ],
+      "rust_crate": "hermes-core",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "systemd manager-environment decoding and UnsetEnvironment parsing are implemented and golden-tested in hermes-core; no production command currently invokes them.",
+      "golden_fixtures": [
+        "systemd_env_decode_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-core/tests/parity_golden_systemd_env.rs"
+      ]
+    },
+    {
+      "id": "subsystem-core-voice-transcripts",
+      "category": "core",
+      "upstream_paths": [
+        "session_rules/voice_transcripts.py"
+      ],
+      "rust_crate": "hermes-core",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Live-voice transcript metadata stripping and rolling-window merging are implemented and golden-tested in hermes-core; no production caller currently invokes the module.",
+      "golden_fixtures": [
+        "voice_transcripts_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-core/tests/parity_golden_voice_transcripts.rs",
+        "hermes-core::voice_transcripts::tests"
+      ]
+    },
+    {
+      "id": "subsystem-cron-schedules-scheduler",
+      "category": "agent",
+      "upstream_paths": [
+        "cron/jobs.py",
+        "cron/occurrences.py",
+        "cron/scheduler.py"
+      ],
+      "rust_crate": "hermes-cron",
+      "entrypoint": "hermes cron; hermes gateway serve (cron scheduler task)",
+      "disposition": "verified_binary",
+      "reason": "Persistent cron storage, natural-language schedule parsing, and the supervised scheduler loop are wired into hermes cron and hermes gateway serve.",
+      "golden_fixtures": [
+        "cron_schedule_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-cron/tests/parity_golden_cron_schedule.rs",
+        "hermes-cron::delivery::tests",
+        "hermes-cron::expr::tests",
+        "hermes-cron::natural::tests",
+        "hermes-cron::scheduler::tests",
+        "hermes-cron::tests"
+      ]
+    },
+    {
+      "id": "subsystem-ecosystem-plugin-update-consent",
+      "category": "ecosystem",
+      "upstream_paths": [
+        "hermes_cli/plugins_cmd_update.py",
+        "hermes_cli/plugins_state.py",
+        "hermes_cli/plugins_updates.py"
+      ],
+      "rust_crate": "hermes-ecosystem",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Plugin install_update consent, disabled-state preservation, and renamed-manifest refusal are implemented and tested in hermes-ecosystem; the CLI exposes no update subcommand yet.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-ecosystem::plugins::tests"
+      ]
+    },
+    {
+      "id": "subsystem-ecosystem-skills-hub-oauth-plugins",
+      "category": "ecosystem",
+      "upstream_paths": [
+        "evals/__init__.py",
+        "hermes_cli/auth.py",
+        "hermes_cli/plugins.py",
+        "hermes_cli/skills_hub.py",
+        "hermes_cli/worktree_cmd.py",
+        "scripts/releases/semver.py",
+        "scripts/releases/versioning.py",
+        "tools/kanban_tools.py"
+      ],
+      "rust_crate": "hermes-ecosystem",
+      "entrypoint": "hermes auth / plugins / kanban / worktree / eval / update / skills hub",
+      "disposition": "verified_binary",
+      "reason": "Skills Hub, OAuth PKCE, plugin management, Kanban, Git worktrees, evals, and signed update checks are exposed through production CLI commands.",
+      "golden_fixtures": [
+        "updater_semver_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-ecosystem/tests/official_skills_source.rs",
+        "crates/hermes-ecosystem/tests/parity_golden_updater_semver.rs",
+        "hermes-ecosystem::evals::tests",
+        "hermes-ecosystem::importer::tests",
+        "hermes-ecosystem::kanban::tests",
+        "hermes-ecosystem::oauth::tests",
+        "hermes-ecosystem::plugins::tests",
+        "hermes-ecosystem::skills_hub::tests",
+        "hermes-ecosystem::tests",
+        "hermes-ecosystem::updater::tests",
+        "hermes-ecosystem::worktree::ownership_tests",
+        "hermes::commands_extra::tests"
+      ]
+    },
+    {
+      "id": "subsystem-gateway-a2a-adapter",
+      "category": "gateway",
+      "upstream_paths": [
+        "plugins/platforms/a2a/adapter.py",
+        "plugins/platforms/a2a/protocol.py",
+        "plugins/platforms/a2a/security.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes gateway serve (POST /a2a, GET /.well-known/agent.json)",
+      "disposition": "verified_binary",
+      "reason": "The A2A JSON-RPC adapter is mounted by the production gateway when configured, with bearer auth, bounded bodies, and cancellation-safe task tracking.",
+      "golden_fixtures": [
+        "a2a_jsonrpc_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/parity_golden_a2a.rs",
+        "hermes-gateway::a2a::tests",
+        "hermes-gateway::server::tests"
+      ]
+    },
+    {
+      "id": "subsystem-gateway-drain-control",
+      "category": "gateway",
+      "upstream_paths": [
+        "gateway/drain_control.py",
+        "gateway/memory_status.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "GET /api/status; /ws and /api/ws drain gating",
+      "disposition": "verified_binary",
+      "reason": "Drain-control marker parsing is wired into live /api/status reporting and WebSocket RPC refusal while draining.",
+      "golden_fixtures": [
+        "gateway_drain_control_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/parity_golden_drain_control.rs",
+        "hermes-gateway::drain_control::tests",
+        "hermes-gateway::server::tests"
+      ]
+    },
+    {
+      "id": "subsystem-gateway-http-ws-webhooks-acp-spa",
+      "category": "gateway",
+      "upstream_paths": [
+        "acp_adapter/server.py",
+        "gateway/platforms/api_server.py",
+        "gateway/platforms/api_server_openai_routes.py",
+        "gateway/run.py",
+        "tui_gateway/contracts/events.py",
+        "tui_gateway/contracts/registry.py",
+        "tui_gateway/contracts/sessions.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes gateway serve; /v1/chat/completions, /v1/responses, /ws, /api/ws, /webhooks/{platform}, hermes acp",
+      "disposition": "diverged",
+      "reason": "Gateway serves OpenAI HTTP, 73 WebSocket JSON-RPC methods, signed webhooks, ACP, and SPA fallback while intentionally excluding hosted billing, telemetry, and raw shell or CLI execution surfaces.",
+      "golden_fixtures": [
+        "gateway_detached_dispatch_contract.json",
+        "gateway_prompt_submit_contract.json",
+        "gateway_ws_rpc_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/parity_golden_detached.rs",
+        "crates/hermes-gateway/tests/parity_golden_gateway_ws_rpc.rs",
+        "crates/hermes-gateway/tests/parity_golden_prompt_submit.rs",
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
+        "hermes-gateway::acp::tests",
+        "hermes-gateway::server::tests",
+        "hermes-gateway::tests"
+      ]
+    },
+    {
+      "id": "subsystem-gateway-negative-content-length",
+      "category": "gateway",
+      "upstream_paths": [
+        "gateway/platforms/api_server.py",
+        "gateway/platforms/api_server_request_options.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes gateway serve (HTTP edge request parsing)",
+      "disposition": "verified_binary",
+      "reason": "Negative Content-Length values are rejected with HTTP 400 at the production gateway HTTP edge before handler execution.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-gateway::server::tests"
+      ]
+    },
+    {
+      "id": "subsystem-gateway-outbound-upload-safety",
+      "category": "gateway",
+      "upstream_paths": [
+        "agent/file_safety.py",
+        "agent/trace_upload.py",
+        "gateway/media_policy.py",
+        "gateway/outbound/send.py",
+        "gateway/platforms/base_image_sniff.py",
+        "tools/builtin/files/guards.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes gateway serve; dashboard /api/files; Telegram media upload path",
+      "disposition": "verified_binary",
+      "reason": "Outbound home credential filtering and upload scanning are wired into dashboard files, media preparation, Telegram finalization, and terminal adapters.",
+      "golden_fixtures": [
+        "file_safety_and_upload_scan_contract.json",
+        "gateway_files_and_upload_transport_contract.json",
+        "outbound_safety_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/parity_golden_files_upload.rs",
+        "crates/hermes-security/tests/parity_golden_file_safety.rs",
+        "crates/hermes-security/tests/parity_golden_outbound_safety.rs",
+        "hermes-gateway::adapters::tests",
+        "hermes-gateway::media_upload::tests",
+        "hermes-security::approval::tests",
+        "hermes-security::outbound_safety::tests",
+        "hermes-security::path::tests"
+      ]
+    },
+    {
+      "id": "subsystem-gateway-public-status",
+      "category": "gateway",
+      "upstream_paths": [
+        "agent/monitoring/gateway_health.py",
+        "gateway/status.py",
+        "gateway/status_report/public.py",
+        "hermes_constants.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "GET /api/status",
+      "disposition": "verified_binary",
+      "reason": "Allowlist-only public platform status projection is wired into the live authenticated /api/status endpoint with redaction and timestamp normalization.",
+      "golden_fixtures": [
+        "public_status_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/parity_golden_public_status.rs",
+        "hermes-gateway::dashboard_api::tests",
+        "hermes-gateway::tests"
+      ]
+    },
+    {
+      "id": "subsystem-gateway-session-create-lenient",
+      "category": "gateway",
+      "upstream_paths": [
+        "gateway/platforms/api_server.py",
+        "tui_gateway/contracts/sessions.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "/ws session.create (default lenient mode)",
+      "disposition": "diverged",
+      "reason": "Default session.create ignores unknown params and regenerates invalid ids, a documented intentional divergence from the upstream closed key set; strict validation is opt-in.",
+      "golden_fixtures": [
+        "gateway_ws_rpc_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/parity_golden_gateway_ws_rpc.rs",
+        "hermes-gateway::server::tests"
+      ]
+    },
+    {
+      "id": "subsystem-gateway-session-create-strict",
+      "category": "gateway",
+      "upstream_paths": [
+        "gateway/platforms/api_server.py",
+        "tui_gateway/contracts/sessions.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Opt-in strict session.create constructors and cols/gui alias validation are implemented and tested in hermes-gateway, but the production serve path keeps the lenient default.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-gateway::server::tests"
+      ]
+    },
+    {
+      "id": "subsystem-gateway-slack-socket-actions",
+      "category": "gateway",
+      "upstream_paths": [
+        "plugins/platforms/slack/adapter.py",
+        "plugins/platforms/slack/adapter_socket_lifecycle.py",
+        "plugins/platforms/slack/block_kit.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes gateway serve (SlackSocketRunner; POST /webhooks/slack)",
+      "disposition": "verified_binary",
+      "reason": "Slack Socket Mode envelope handling, clicker allowlists, and approval action dispatch are supervised by the production gateway alongside signed Slack webhooks.",
+      "golden_fixtures": [
+        "slack_socket_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/parity_golden_slack.rs",
+        "hermes-gateway::slack_socket::tests",
+        "hermes::commands::gateway_supervision_tests"
+      ]
+    },
+    {
+      "id": "subsystem-gateway-telegram-inbound-media",
+      "category": "gateway",
+      "upstream_paths": [
+        "gateway/media_policy.py",
+        "plugins/platforms/telegram/adapter.py",
+        "plugins/platforms/telegram/telegram_media_fetch.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes gateway serve (TelegramPoller media cache and voice transcription)",
+      "disposition": "verified_binary",
+      "reason": "Telegram inbound media reference extraction, descriptor-pinned cache, bounded downloads, and voice transcription are wired into the supervised production poller.",
+      "golden_fixtures": [
+        "telegram_media_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/parity_golden_telegram_media.rs",
+        "hermes-gateway::telegram_media::stt_tests",
+        "hermes-gateway::telegram_media::tests",
+        "hermes-gateway::telegram_poller::tests"
+      ]
+    },
+    {
+      "id": "subsystem-hosted-portal-electron",
+      "category": "excluded",
+      "upstream_paths": [
+        "agent/account_usage_nous.py",
+        "apps/desktop/package.json",
+        "gateway/hosted_room_driver.py",
+        "gateway/hosted_room_router.py",
+        "gateway/hosted_rooms.py"
+      ],
+      "rust_crate": "none",
+      "entrypoint": "none",
+      "disposition": "out_of_scope",
+      "reason": "Hosted Nous Portal billing, rooms, and free-tier services plus the Electron desktop app are intentionally out of scope for the pure-Rust workspace and its independent web dashboard.",
+      "golden_fixtures": [],
+      "test_targets": []
+    },
+    {
+      "id": "subsystem-i18n-locale-catalogs-tui-overlays",
+      "category": "tui",
+      "upstream_paths": [
+        "agent/i18n.py",
+        "agent/i18n_layers.py",
+        "locales/en.yaml",
+        "locales/fr.tui.yaml",
+        "locales/zh-hant.tui.yaml",
+        "tui_gateway/methods_i18n.py"
+      ],
+      "rust_crate": "hermes-tui",
+      "entrypoint": "hermes chat (TUI hints and panels; I18nCatalog::load_with_tui_overlay)",
+      "disposition": "verified_binary",
+      "reason": "Seventeen base locale catalogs and sixteen TUI overlays load through hermes-core i18n and localize the production TUI hint bar and panel chrome.",
+      "golden_fixtures": [
+        "i18n_panel_localization_contract.json",
+        "i18n_runtime_hints_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-tui/tests/parity_golden_i18n_hints.rs",
+        "crates/hermes-tui/tests/parity_golden_i18n_panels.rs",
+        "hermes-core::i18n::tests",
+        "hermes-tui::render::tests",
+        "hermes-tui::state::tests",
+        "hermes-tui::widgets::tests"
+      ]
+    },
+    {
+      "id": "subsystem-media-tts-stt-vad-generation",
+      "category": "media",
+      "upstream_paths": [
+        "speech/audio_container.py",
+        "speech/synthesis/openai_compatible.py",
+        "speech/transcription/transcriber.py",
+        "speech/voice/mode.py",
+        "speech/wake_word/listener.py",
+        "tools/image_generation_tool.py",
+        "tools/video_generation_tool.py"
+      ],
+      "rust_crate": "hermes-media",
+      "entrypoint": "hermes voice; src/app.rs native registry (speak, transcribe, image_generation, video_generation)",
+      "disposition": "verified_binary",
+      "reason": "TTS/STT providers, VAD/wake-word control, and image/video generation are wired into hermes voice, native tools, and Telegram voice transcription.",
+      "golden_fixtures": [
+        "media_endpoint_contract.json",
+        "video_and_gui_tools_contract.json",
+        "video_controls_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-media/tests/parity_golden_media_endpoint.rs",
+        "crates/hermes-media/tests/parity_golden_video_controls.rs",
+        "hermes-media::audio::tests",
+        "hermes-media::generation::tests",
+        "hermes-media::http::tests",
+        "hermes-media::process::tests",
+        "hermes-media::tests",
+        "hermes-media::tools::tests",
+        "hermes-media::tts::tests",
+        "hermes-media::video_controls::tests",
+        "hermes-media::voice::tests"
+      ]
+    },
+    {
+      "id": "subsystem-packaging-oci-containerfile",
+      "category": "core",
+      "upstream_paths": [
+        "Dockerfile",
+        "docker/entrypoint.sh",
+        "docker/s6-rc.d/main-hermes/run",
+        "pyproject.toml"
+      ],
+      "rust_crate": "none",
+      "entrypoint": "Containerfile ENTRYPOINT /usr/local/bin/hermes",
+      "disposition": "todo",
+      "reason": "A pinned three-stage Containerfile with non-root runtime is present, but no image build or Rust test gate verifies packaging yet; verification remains tracked work.",
+      "golden_fixtures": [],
+      "test_targets": []
+    },
+    {
+      "id": "subsystem-parity-golden-fixtures",
+      "category": "core",
+      "upstream_paths": [
+        "agent/error_surface.py",
+        "gateway/drain_control.py",
+        "session_rules/safe_continuation.py",
+        "tools/toolsets.py"
+      ],
+      "rust_crate": "hermes",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "The 45 deterministic golden fixture families and provenance/ledger tests are test-target infrastructure across the workspace; no production binary route is involved.",
+      "golden_fixtures": [
+        "a2a_jsonrpc_contract.json",
+        "browser_dialog_contract.json",
+        "browser_exec_harness_contract.json",
+        "browser_url_policy_contract.json",
+        "cli_commands_contract.json",
+        "config_keys_contract.json",
+        "connector_targets_contract.json",
+        "cron_schedule_contract.json",
+        "error_surface_contract.json",
+        "file_safety_and_upload_scan_contract.json",
+        "gateway_detached_dispatch_contract.json",
+        "gateway_drain_control_contract.json",
+        "gateway_files_and_upload_transport_contract.json",
+        "gateway_prompt_submit_contract.json",
+        "gateway_ws_rpc_contract.json",
+        "i18n_panel_localization_contract.json",
+        "i18n_runtime_hints_contract.json",
+        "mask_response_size_phrases.json",
+        "mcp_oauth_contract.json",
+        "media_endpoint_contract.json",
+        "outbound_safety_contract.json",
+        "platform_media_markers_contract.json",
+        "project_verify_contract.json",
+        "prompt_caching_contract.json",
+        "public_status_contract.json",
+        "replay_store_read_projection_contract.json",
+        "replay_tool_call_reconciliation_contract.json",
+        "sandbox_config_contract.json",
+        "session_rules_wire_strings.json",
+        "skill_injection_contract.json",
+        "slack_socket_contract.json",
+        "steer_ticket_contract.json",
+        "storage_wal_dedupe_contract.json",
+        "storage_wal_quarantine_contract.json",
+        "stream_callback_fencing_contract.json",
+        "systemd_env_decode_contract.json",
+        "telegram_media_contract.json",
+        "tool_registry_contract.json",
+        "tool_result_budget_contract.json",
+        "toolsets_membership_contract.json",
+        "turn_policy_retry_guidance_contract.json",
+        "updater_semver_contract.json",
+        "video_and_gui_tools_contract.json",
+        "video_controls_contract.json",
+        "voice_transcripts_contract.json"
+      ],
+      "test_targets": [
+        "tests/parity_golden_cli_commands.rs",
+        "tests/parity_ledger.rs",
+        "tests/parity_provenance.rs"
+      ]
+    },
+    {
+      "id": "subsystem-platform-extended-dingtalk-feishu-wecom-weixin-qq-home-assistant",
+      "category": "platform",
+      "upstream_paths": [
+        "apps/docs/content/en/user-guide/messaging/dingtalk.md",
+        "apps/docs/content/en/user-guide/messaging/feishu.md",
+        "apps/docs/content/en/user-guide/messaging/homeassistant.md",
+        "apps/docs/content/en/user-guide/messaging/qqbot.md",
+        "apps/docs/content/en/user-guide/messaging/wecom.md",
+        "apps/docs/content/en/user-guide/messaging/weixin.md",
+        "plugin-catalog/dingtalk.yaml",
+        "plugin-catalog/feishu.yaml",
+        "plugin-catalog/homeassistant.yaml",
+        "plugin-catalog/qqbot.yaml",
+        "plugin-catalog/wecom.yaml",
+        "plugin-catalog/weixin.yaml"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "DingTalk, Feishu, WeCom, Weixin, QQ, and Home Assistant PlatformAdapters are implemented and unit-tested in hermes-platforms; upstream pins them as external plugins and no live gateway route exists.",
+      "golden_fixtures": [
+        "platform_media_markers_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
+        "hermes-platforms::dingtalk::tests",
+        "hermes-platforms::feishu::tests",
+        "hermes-platforms::home_assistant::tests",
+        "hermes-platforms::qq::tests",
+        "hermes-platforms::tests",
+        "hermes-platforms::wecom::tests",
+        "hermes-platforms::weixin::tests"
+      ]
+    },
+    {
+      "id": "subsystem-platform-extended-signal-google-chat-line-bluebubbles",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/bluebubbles/adapter.py",
+        "plugins/platforms/google_chat/adapter.py",
+        "plugins/platforms/line/adapter.py",
+        "plugins/platforms/signal/adapter.py"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Signal, Google Chat, LINE, and BlueBubbles PlatformAdapters are implemented and unit-tested in hermes-platforms; Google Chat, LINE, and BlueBubbles remain library-only, while Signal webhook ingress is classified separately on platform-signal.",
+      "golden_fixtures": [
+        "platform_media_markers_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
+        "hermes-platforms::bluebubbles::tests",
+        "hermes-platforms::google_chat::tests",
+        "hermes-platforms::line::tests",
+        "hermes-platforms::signal::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "subsystem-platform-extended-sms-email-irc-simplex",
+      "category": "platform",
+      "upstream_paths": [
+        "plugins/platforms/email/adapter.py",
+        "plugins/platforms/irc/adapter.py",
+        "plugins/platforms/simplex/adapter.py",
+        "plugins/platforms/sms/adapter.py"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "SMS, Email, IRC, and SimpleX PlatformAdapters are implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway.",
+      "golden_fixtures": [
+        "platform_media_markers_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
+        "hermes-platforms::email::tests",
+        "hermes-platforms::irc::tests",
+        "hermes-platforms::simplex::tests",
+        "hermes-platforms::sms::tests",
+        "hermes-platforms::tests"
+      ]
+    },
+    {
+      "id": "subsystem-platform-whatsapp-msgraph-delivery-ledger",
+      "category": "platform",
+      "upstream_paths": [
+        "gateway/delivery_ledger.py",
+        "gateway/platforms/base_delivery_ledger.py",
+        "gateway/platforms/msgraph_webhook.py",
+        "gateway/platforms/whatsapp_common.py",
+        "plugins/platforms/teams/adapter.py",
+        "plugins/platforms/whatsapp_cloud/adapter.py"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "hermes gateway platforms; GET/POST /webhooks/whatsapp; POST /webhooks/msgraph",
+      "disposition": "verified_binary",
+      "reason": "WhatsApp Cloud API and Microsoft Graph adapters, bounded delivery ledger, and media sniffing are exposed through hermes gateway platforms and live signed webhook routes dispatched through hermes_platforms::whatsapp and hermes_platforms::msgraph with live TCP E2E coverage in platform_webhooks.rs.",
+      "golden_fixtures": [
+        "platform_media_markers_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
+        "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
+        "hermes-platforms::delivery::tests",
+        "hermes-platforms::msgraph::tests",
+        "hermes-platforms::tests",
+        "hermes-platforms::whatsapp::tests",
+        "hermes::commands_extra::tests",
+        "hermes::tests::cli_tests"
+      ]
+    },
+    {
+      "id": "subsystem-providers-openai-anthropic-sse-routing",
+      "category": "providers",
+      "upstream_paths": [
+        "agent/anthropic_adapter.py",
+        "agent/error_classifier.py",
+        "agent/prompt_caching.py",
+        "agent/transports/chat_completions.py"
+      ],
+      "rust_crate": "hermes-providers",
+      "entrypoint": "hermes model / hermes chat; POST /v1/chat/completions; POST /v1/responses",
+      "disposition": "verified_binary",
+      "reason": "OpenAI-compatible and Anthropic provider transports, SSE streaming, routing, and failure classification back chat, model inspection, and gateway completion routes.",
+      "golden_fixtures": [
+        "mask_response_size_phrases.json",
+        "prompt_caching_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-providers/tests/failure_observation.rs",
+        "crates/hermes-providers/tests/parity_golden.rs",
+        "crates/hermes-providers/tests/parity_golden_prompt_caching.rs",
+        "hermes-providers::anthropic::tests",
+        "hermes-providers::catalog::tests",
+        "hermes-providers::failure::tests",
+        "hermes-providers::openai::tests",
+        "hermes-providers::router::tests",
+        "hermes-providers::tests"
+      ]
+    },
+    {
+      "id": "subsystem-providers-prompt-caching",
+      "category": "providers",
+      "upstream_paths": [
+        "agent/anthropic_adapter.py",
+        "agent/prompt_caching.py"
+      ],
+      "rust_crate": "hermes-providers",
+      "entrypoint": "hermes chat / POST /v1/chat/completions (AnthropicProvider cache markers)",
+      "disposition": "verified_binary",
+      "reason": "The four-breakpoint prompt caching planner and 5m/1h ephemeral TTL markers are used by AnthropicProvider on production request paths.",
+      "golden_fixtures": [
+        "prompt_caching_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-providers/tests/parity_golden_prompt_caching.rs",
+        "hermes-providers::anthropic::tests"
+      ]
+    },
+    {
+      "id": "subsystem-providers-response-size-masking",
+      "category": "providers",
+      "upstream_paths": [
+        "agent/error_classifier.py"
+      ],
+      "rust_crate": "hermes-providers",
+      "entrypoint": "hermes chat / hermes gateway serve (provider failure classification)",
+      "disposition": "verified_binary",
+      "reason": "Response-size phrase masking and request-compression exclusions are applied in the production provider failure-classification path.",
+      "golden_fixtures": [
+        "mask_response_size_phrases.json"
+      ],
+      "test_targets": [
+        "crates/hermes-providers/tests/parity_golden.rs",
+        "hermes-providers::failure::tests"
+      ]
+    },
+    {
+      "id": "subsystem-python-pm-manager",
+      "category": "excluded",
+      "upstream_paths": [
+        "pm/cli.py",
+        "pm/environment.py",
+        "pm/install.py",
+        "pm/lock.py"
+      ],
+      "rust_crate": "none",
+      "entrypoint": "none",
+      "disposition": "out_of_scope",
+      "reason": "The Python pm/ virtual-environment dependency-build manager is intentionally excluded from the pure-Rust zero-Python-runtime workspace; plugin lockfiles are not a counterpart.",
+      "golden_fixtures": [],
+      "test_targets": []
+    },
+    {
+      "id": "subsystem-sandbox-code-execution-cloud",
+      "category": "sandbox",
+      "upstream_paths": [
+        "agent/environment_probe.py",
+        "terminal_backends/daytona.py",
+        "terminal_backends/modal.py",
+        "terminal_backends/vercel_sandbox.py",
+        "tools/code_kernel.py"
+      ],
+      "rust_crate": "hermes-sandbox",
+      "entrypoint": "src/app.rs native registry (code_execution); cloud sandbox terminal backends",
+      "disposition": "verified_binary",
+      "reason": "The confined code-execution kernel and Modal/Daytona/Vercel sandbox backends are wired through the production native tool registry and sandbox configuration.",
+      "golden_fixtures": [
+        "sandbox_config_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-sandbox/tests/parity_golden_sandbox_config.rs",
+        "hermes-sandbox::cloud::tests",
+        "hermes-sandbox::kernel::tests",
+        "hermes-sandbox::tests",
+        "hermes-sandbox::tools::tests"
+      ]
+    },
+    {
+      "id": "subsystem-security-approval-boundary-facts",
+      "category": "security",
+      "upstream_paths": [
+        "approval/boundary.py",
+        "terminal_backends/docker.py",
+        "terminal_backends/docker_mount_guard.py"
+      ],
+      "rust_crate": "hermes-security",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Approval sandbox boundary facts are implemented and tested on local and Docker terminal adapters, but no production caller currently renders them.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-security::boundary::tests",
+        "hermes-terminal::adapters::tests",
+        "hermes-terminal::local::tests"
+      ]
+    },
+    {
+      "id": "subsystem-security-approvals-paths-ssrf-pairing-redaction",
+      "category": "security",
+      "upstream_paths": [
+        "agent/file_safety.py",
+        "approval/allowlist_file.py",
+        "approval/gate.py",
+        "gateway/pairing.py",
+        "tools/path_security.py",
+        "tools/user_device/paths.py",
+        "utils/url_safety.py"
+      ],
+      "rust_crate": "hermes-security",
+      "entrypoint": "hermes pairing; hermes chat / hermes gateway serve approval and security layers",
+      "disposition": "verified_binary",
+      "reason": "Approval gating, path confinement, SSRF validation, HMAC pairing, and secret redaction are enforced across the production CLI, agent, and gateway surfaces.",
+      "golden_fixtures": [
+        "file_safety_and_upload_scan_contract.json",
+        "outbound_safety_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-security/tests/parity_golden_file_safety.rs",
+        "crates/hermes-security/tests/parity_golden_outbound_safety.rs",
+        "hermes-security::approval::tests",
+        "hermes-security::path::tests",
+        "hermes-security::redact::tests",
+        "hermes-security::ssrf::tests",
+        "hermes-security::tests"
+      ]
+    },
+    {
+      "id": "subsystem-security-connector-effects",
+      "category": "security",
+      "upstream_paths": [
+        "tools/connectors/contract.py",
+        "tools/connectors/dispatch.py",
+        "tools/connectors/effects.py"
+      ],
+      "rust_crate": "hermes-security",
+      "entrypoint": "hermes chat / hermes acp / hermes gateway serve (agent turn connector approval enforcement)",
+      "disposition": "verified_binary",
+      "reason": "Connector effect extraction, one-shot approval ledgers, and fail-closed post-approval verification are enforced in the production agent engine.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-agent::engine::tests",
+        "hermes-security::connector_effects::tests"
+      ]
+    },
+    {
+      "id": "subsystem-security-expired-approval-rules",
+      "category": "security",
+      "upstream_paths": [
+        "approval/allowlist_file.py",
+        "approval/expired_rules.py"
+      ],
+      "rust_crate": "hermes-security",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Transactional expired-approval permanent rule saving and sanitized ApprovalWhy prompts are implemented and tested in hermes-security; no production caller currently invokes them.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-security::expired_rules::tests"
+      ]
+    },
+    {
+      "id": "subsystem-security-preapproved-approval-mode",
+      "category": "security",
+      "upstream_paths": [
+        "approval/preapproved.py",
+        "approval/tool_policy.py",
+        "gateway/session_approval_mode.py",
+        "tui_gateway/contracts/display.py"
+      ],
+      "rust_crate": "hermes-security",
+      "entrypoint": "hermes chat TUI (/approvals preapproved); hermes gateway serve",
+      "disposition": "verified_binary",
+      "reason": "Session-scoped preapproved-only approval state is wired through the production driver, gateway, and TUI, preserving explicit deny rules and one-shot grants.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-agent::engine::tests",
+        "hermes-gateway::server::approval_tests",
+        "hermes-security::approval::tests",
+        "hermes-tui::render::tests",
+        "hermes-tui::state::tests",
+        "hermes::driver::tests"
+      ]
+    },
+    {
+      "id": "subsystem-security-shared-chat-approvals",
+      "category": "security",
+      "upstream_paths": [
+        "gateway/approval_actor.py",
+        "gateway/platforms/access_policy_mixin.py",
+        "plugins/platforms/slack/adapter.py",
+        "plugins/platforms/telegram/adapter.py"
+      ],
+      "rust_crate": "hermes-security",
+      "entrypoint": "hermes gateway serve; hermes chat (approval audience pinning)",
+      "disposition": "verified_binary",
+      "reason": "Normalized approver allowlists, shared-chat permanent-grant gating, and actor checks are enforced across gateway webhooks, Telegram callbacks, and Slack actions.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-agent::engine::tests",
+        "hermes-gateway::server::approval_tests",
+        "hermes-gateway::slack_socket::tests",
+        "hermes-gateway::telegram_poller::tests",
+        "hermes-security::approval::shared_chat_allowlist_tests"
+      ]
+    },
+    {
+      "id": "subsystem-security-slack-token-redaction",
+      "category": "security",
+      "upstream_paths": [
+        "agent/monitoring/redaction.py",
+        "plugins/platforms/slack/adapter.py",
+        "plugins/platforms/slack/adapter_socket_lifecycle.py",
+        "tools/toolsets.py"
+      ],
+      "rust_crate": "hermes-security",
+      "entrypoint": "hermes gateway serve; hermes skills hub (redaction and streaming split-delta)",
+      "disposition": "verified_binary",
+      "reason": "Slack xox token redaction covers raw and URL-encoded forms with skill-scanner and pre-finish streaming split-delta parity.",
+      "golden_fixtures": [
+        "tool_registry_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-tools/tests/parity_golden_tool_registry.rs",
+        "hermes-ecosystem::skills_hub::tests",
+        "hermes-gateway::server::streaming_delta_redactor_tests",
+        "hermes-security::redact::tests"
+      ]
+    },
+    {
+      "id": "subsystem-security-tool-policy",
+      "category": "security",
+      "upstream_paths": [
+        "agent/tool_executor.py",
+        "approval/tool_policy.py",
+        "tools/approval.py"
+      ],
+      "rust_crate": "hermes-security",
+      "entrypoint": "hermes chat / hermes acp / hermes gateway serve (approvals.tools policy enforcement)",
+      "disposition": "verified_binary",
+      "reason": "Per-tool allow/ask/deny policy with canonical invocation digests and fail-closed previews is enforced in the production agent engine and approval flow.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-agent::engine::tests",
+        "hermes-agent::interceptor::tests",
+        "hermes-security::approval::tests",
+        "hermes-security::tool_policy::tests"
+      ]
+    },
+    {
+      "id": "subsystem-skills-parsing-discovery-catalog",
+      "category": "tools",
+      "upstream_paths": [
+        "agent/curator.py",
+        "agent/prompt_builder.py",
+        "agent/skill_commands.py",
+        "tools/skills_tool.py"
+      ],
+      "rust_crate": "hermes-skills",
+      "entrypoint": "hermes skills; agent prompt skill catalog (src/app.rs::Environment::skills)",
+      "disposition": "verified_binary",
+      "reason": "Skill frontmatter parsing, multi-root discovery, deterministic catalog rendering, and learning-loop curation are wired into the production CLI and agent prompt.",
+      "golden_fixtures": [
+        "skill_injection_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-skills/tests/parity_golden_skill_injection.rs",
+        "hermes-skills::frontmatter::tests",
+        "hermes-skills::injection::tests",
+        "hermes-skills::ledger::tests",
+        "hermes-skills::linter::tests",
+        "hermes-skills::registry::tests",
+        "hermes-skills::tests"
+      ]
+    },
+    {
+      "id": "subsystem-storage-private-account-session-recall",
+      "category": "storage",
+      "upstream_paths": [
+        "agent/account_usage.py",
+        "persistence/sqlite/_schema_ddl.py",
+        "persistence/sqlite/conversation/_store/messages.py",
+        "persistence/sqlite/conversation/sessions.py"
+      ],
+      "rust_crate": "hermes-storage",
+      "entrypoint": "hermes gateway serve; hermes sessions / memory (schema v12 origin columns and recall scope)",
+      "disposition": "verified_binary",
+      "reason": "Private account usage withholding, sender-scoped recall, and schema v12 origin columns are wired into gateway commands, session storage, and state tools.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "crates/hermes-tools/tests/session_search_sender_scope.rs",
+        "hermes-gateway::slash_access::tests",
+        "hermes-storage::store::sender_scope_tests",
+        "hermes-storage::store::tests",
+        "hermes-tools::state_tools::state_tool_security_tests"
+      ]
+    },
+    {
+      "id": "subsystem-storage-sqlite-sessions-memory",
+      "category": "storage",
+      "upstream_paths": [
+        "hermes_state.py",
+        "persistence/sqlite/_state/repair.py",
+        "persistence/sqlite/conversation/_store/detached_results.py",
+        "persistence/sqlite/conversation/_store/messages.py",
+        "sqlite_support.py"
+      ],
+      "rust_crate": "hermes-storage",
+      "entrypoint": "hermes sessions / memory / backup; hermes status",
+      "disposition": "verified_binary",
+      "reason": "Transactional SQLite sessions, transcripts, FTS5 memory, compaction, and atomic backups are wired into the production CLI and shared runtime store.",
+      "golden_fixtures": [
+        "storage_wal_dedupe_contract.json",
+        "storage_wal_quarantine_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-storage/tests/parity_golden_wal_dedupe.rs",
+        "crates/hermes-storage/tests/parity_golden_wal_quarantine.rs",
+        "hermes-storage::schema::tests",
+        "hermes-storage::store::detached_result_tests",
+        "hermes-storage::store::sender_scope_tests",
+        "hermes-storage::store::tests",
+        "hermes-storage::store::wal_check_tests",
+        "hermes-storage::store::webhook_ledger_tests",
+        "hermes-storage::tests"
+      ]
+    },
+    {
+      "id": "subsystem-storage-wal-quarantine-detached-dedupe",
+      "category": "storage",
+      "upstream_paths": [
+        "gateway/delivery_ledger.py",
+        "gateway/session_detached.py",
+        "hermes_state.py",
+        "persistence/sqlite/_state/repair.py",
+        "persistence/sqlite/conversation/_store/detached_results.py"
+      ],
+      "rust_crate": "hermes-storage",
+      "entrypoint": "hermes sessions / gateway /api/sessions/{id}/detached-results; StateStore::open_with_wal_quarantine",
+      "disposition": "verified_binary",
+      "reason": "Opt-in WAL quarantine and exactly-once detached-result delivery are wired into runtime store opens, gateway webhooks, and the dashboard detached-results route.",
+      "golden_fixtures": [
+        "gateway_detached_dispatch_contract.json",
+        "storage_wal_dedupe_contract.json",
+        "storage_wal_quarantine_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-gateway/tests/parity_golden_detached.rs",
+        "crates/hermes-storage/tests/parity_golden_wal_dedupe.rs",
+        "crates/hermes-storage/tests/parity_golden_wal_quarantine.rs",
+        "hermes-gateway::detached::tests",
+        "hermes-gateway::server::tests",
+        "hermes-storage::store::detached_result_tests",
+        "hermes-storage::store::wal_check_tests"
+      ]
+    },
+    {
+      "id": "subsystem-telegram-getupdates-poller",
+      "category": "gateway",
+      "upstream_paths": [
+        "plugins/platforms/telegram/adapter.py",
+        "plugins/platforms/telegram/standalone.py",
+        "plugins/platforms/telegram/telegram_media_fetch.py",
+        "plugins/platforms/telegram/telegram_polling_probe.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes gateway serve (TelegramPoller getUpdates long polling)",
+      "disposition": "verified_binary",
+      "reason": "Outbound-only Telegram getUpdates long polling, allowed-chat enforcement, and turn controls are supervised by hermes gateway serve when a bot token is configured.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-gateway::telegram_poller::tests",
+        "hermes-gateway::tests"
+      ]
+    },
+    {
+      "id": "subsystem-terminal-execution-backends",
+      "category": "tools",
+      "upstream_paths": [
+        "terminal_backends/backends.py",
+        "terminal_backends/docker.py",
+        "terminal_backends/local.py",
+        "terminal_backends/process_registry.py",
+        "terminal_backends/ssh.py"
+      ],
+      "rust_crate": "hermes-terminal",
+      "entrypoint": "src/app.rs native registry (terminal tools); hermes gateway serve (background processes)",
+      "disposition": "verified_binary",
+      "reason": "Local, Docker, SSH, and Kubernetes execution backends and the background process registry back production terminal tools and MCP process cleanup.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-terminal::adapters::tests",
+        "hermes-terminal::background::tests",
+        "hermes-terminal::local::tests",
+        "hermes-terminal::machines::tests",
+        "hermes-terminal::process_group::tests",
+        "hermes-terminal::tests"
+      ]
+    },
+    {
+      "id": "subsystem-terminal-project-verify",
+      "category": "tools",
+      "upstream_paths": [
+        "agent/verify/environment.py",
+        "agent/verify/recipes.py",
+        "agent/verify/runner.py"
+      ],
+      "rust_crate": "hermes-terminal",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Validated argv-only verify recipes, loopback readiness polling, and compose probes are implemented and golden-tested in hermes-terminal; no production tool currently invokes them.",
+      "golden_fixtures": [
+        "project_verify_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-terminal/tests/parity_golden_verify.rs",
+        "hermes-terminal::verify::tests"
+      ]
+    },
+    {
+      "id": "subsystem-tools-connector-targets",
+      "category": "tools",
+      "upstream_paths": [
+        "tools/connectors/targets.py",
+        "tools/mcp/connection.py"
+      ],
+      "rust_crate": "hermes-tools",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "Connector target normalization, MCP launch guards, and credential hygiene are implemented and golden-tested in hermes-tools; no production crate currently invokes the module.",
+      "golden_fixtures": [
+        "connector_targets_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-tools/tests/parity_golden_connector_targets.rs",
+        "hermes-tools::connector_targets::tests"
+      ]
+    },
+    {
+      "id": "subsystem-tools-mcp-oauth",
+      "category": "tools",
+      "upstream_paths": [
+        "tools/connectors/mcp_oauth.py",
+        "tools/mcp/auth/coordinator.py"
+      ],
+      "rust_crate": "hermes-tools",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "MCP OAuth loopback redirect validation, preflight, callback classification, and the rollback coordinator are implemented and golden-tested in hermes-tools; no production crate currently invokes the module.",
+      "golden_fixtures": [
+        "mcp_oauth_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-tools/tests/parity_golden_mcp_oauth.rs",
+        "hermes-tools::mcp_oauth::tests"
+      ]
+    },
+    {
+      "id": "subsystem-tools-native-mcp",
+      "category": "tools",
+      "upstream_paths": [
+        "tools/browser_cdp_tool.py",
+        "tools/browser_dialog_tool.py",
+        "tools/browser_tool.py",
+        "tools/computer_use_tool.py",
+        "tools/connectors/targets.py",
+        "tools/mcp/connection.py",
+        "tools/toolsets.py",
+        "tools/vision_tools.py"
+      ],
+      "rust_crate": "hermes-tools",
+      "entrypoint": "hermes tools / hermes mcp; src/app.rs native registry",
+      "disposition": "verified_binary",
+      "reason": "The native tool registry registers 28 production tools including browser, computer-use, media, vision, video, code-execution, and Kanban tools, with MCP HTTP/stdio adapters.",
+      "golden_fixtures": [
+        "tool_registry_contract.json",
+        "toolsets_membership_contract.json",
+        "video_and_gui_tools_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-tools/tests/parity_golden_tool_registry.rs",
+        "crates/hermes-tools/tests/parity_golden_toolsets.rs",
+        "crates/hermes-tools/tests/parity_golden_video_tools.rs",
+        "hermes-tools::mcp::tests",
+        "hermes-tools::registry::canonical_alias_tests",
+        "hermes-tools::registry::error_redaction_tests",
+        "hermes-tools::registry::toolset_definition_tests",
+        "hermes-tools::registry::toolset_selection_tests",
+        "hermes-tools::tests",
+        "hermes::app::tests"
+      ]
+    },
+    {
+      "id": "subsystem-tools-toolsets-membership",
+      "category": "tools",
+      "upstream_paths": [
+        "tools/toolsets.py",
+        "toolset_distributions.py",
+        "toolsets.py"
+      ],
+      "rust_crate": "hermes-tools",
+      "entrypoint": "src/app.rs native registry (toolset filtering); hermes tools",
+      "disposition": "verified_binary",
+      "reason": "All 49 static upstream toolset definitions, legacy aliases, recursive includes, and bundle disable deltas drive production toolset selection.",
+      "golden_fixtures": [
+        "toolsets_membership_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-tools/tests/parity_golden_toolsets.rs",
+        "hermes-tools::registry::toolset_definition_tests",
+        "hermes-tools::registry::toolset_selection_tests",
+        "hermes::app::tests"
+      ]
+    },
+    {
+      "id": "subsystem-tui-ratatui",
+      "category": "tui",
+      "upstream_paths": [
+        "tui_gateway/contracts/events.py",
+        "tui_gateway/contracts/i18n.py",
+        "tui_gateway/contracts/liveness.py",
+        "ui-tui/README.md"
+      ],
+      "rust_crate": "hermes-tui",
+      "entrypoint": "hermes chat (interactive TUI); hermes theme",
+      "disposition": "verified_binary",
+      "reason": "The Ratatui terminal UI provides deterministic state rendering, four themes, NO_COLOR handling, and panic-safe terminal restoration in interactive chat.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-tui::markdown::tests",
+        "hermes-tui::render::tests",
+        "hermes-tui::runner::tests",
+        "hermes-tui::state::tests",
+        "hermes-tui::tests",
+        "hermes-tui::widgets::tests"
+      ]
+    },
+    {
+      "id": "subsystem-web-dashboard-react",
+      "category": "gateway",
+      "upstream_paths": [
+        "web/README.md",
+        "web/package.json",
+        "web/src/App.tsx"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes web serve; GET / (gateway SPA fallback)",
+      "disposition": "verified_binary",
+      "reason": "The independent React 19 dashboard ships built assets, passes Vitest and axe-core checks, and is served through hermes web serve and the gateway SPA fallback with hardened CSP.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-gateway::tests",
+        "hermes::tests::driver_tests"
+      ]
+    }
+  ]
+}
