@@ -679,8 +679,26 @@ async fn protocol_errors_and_close_are_clean_and_idempotent() {
 async fn websocket_peer_close_marks_client_closed_and_drops_socket() {
     async fn peer_close_upgrade(websocket: WebSocketUpgrade) -> impl IntoResponse {
         websocket.on_upgrade(|mut socket| async move {
-            if socket.next().await.is_some() {
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let id = request["id"].as_u64().unwrap();
+                let method = request["method"].as_str().unwrap();
+                if matches!(
+                    method,
+                    "Fetch.enable" | "Target.setAutoAttach" | "Browser.setDownloadBehavior"
+                ) {
+                    let response = json!({"id": id, "result": {}});
+                    if socket
+                        .send(Message::Text(response.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
                 let _ = socket.send(Message::Close(None)).await;
+                return;
             }
         })
     }
@@ -748,6 +766,66 @@ async fn outbound_payload_limit_is_enforced_before_sending() {
     assert_eq!(commands.len(), baseline + 1);
     assert_eq!(commands.last().unwrap().method, "Page.stopLoading");
     client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_fetch_enable_failure_fails_closed() {
+    async fn fetch_guard_upgrade(
+        State((hang, methods)): State<(bool, Arc<Mutex<Vec<String>>>)>,
+        websocket: WebSocketUpgrade,
+    ) -> impl IntoResponse {
+        websocket.on_upgrade(move |mut socket| async move {
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let id = request["id"].as_u64().unwrap();
+                let method = request["method"].as_str().unwrap().to_owned();
+                methods.lock().await.push(method.clone());
+                if method == "Fetch.enable" && hang {
+                    continue;
+                }
+                let response = if method == "Fetch.enable" {
+                    json!({
+                        "id": id,
+                        "error": {"code": -32601, "message": "Fetch is unavailable"}
+                    })
+                } else {
+                    json!({"id": id, "result": {}})
+                };
+                if socket
+                    .send(Message::Text(response.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
+    for hang in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/ws", get(fetch_guard_upgrade))
+            .with_state((hang, Arc::clone(&methods)));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut config = CdpConfig::new(format!("http://{address}"));
+        config.timeout = Duration::from_millis(50);
+
+        let error = CdpClient::connect_websocket_with_policy(
+            config,
+            &format!("ws://{address}/ws"),
+            BrowserUrlPolicy::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert_eq!(methods.lock().await.as_slice(), ["Fetch.enable"]);
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -1143,7 +1221,26 @@ async fn browser_level_fetch_intercepts_sessionless_and_redirect_requests() {
 #[tokio::test]
 async fn cdp_client_close_times_out_when_peer_stalls_close_handshake() {
     async fn stall_upgrade(websocket: WebSocketUpgrade) -> impl IntoResponse {
-        websocket.on_upgrade(|socket| async move {
+        websocket.on_upgrade(|mut socket| async move {
+            loop {
+                let Some(Ok(Message::Text(text))) = socket.next().await else {
+                    return;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let id = request["id"].as_u64().unwrap();
+                let setup_complete = request["method"] == "Browser.setDownloadBehavior";
+                let response = json!({"id": id, "result": {}});
+                if socket
+                    .send(Message::Text(response.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if setup_complete {
+                    break;
+                }
+            }
             // Keep socket alive without reading so no WebSocket Close frame is echoed.
             let _held = socket;
             std::future::pending::<()>().await;

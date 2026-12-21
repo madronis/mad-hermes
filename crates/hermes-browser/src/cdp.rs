@@ -68,12 +68,19 @@ const CDP_SECURITY_SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 const PRIVILEGED_CDP_METHODS: &[&str] = &[
     "Fetch.disable",
     "Fetch.enable",
+    "Fetch.getResponseBody",
     "Page.setDownloadBehavior",
     "Browser.setDownloadBehavior",
     "DOM.setFileInputFiles",
     "Page.setInterceptFileChooserDialog",
+    "Page.setDocumentContent",
+    "Page.addScriptToEvaluateOnNewDocument",
+    "Page.getResourceContent",
+    "Page.printToPDF",
     "Page.navigate",
     "Page.navigateToHistoryEntry",
+    "Network.getResponseBody",
+    "Network.setRequestInterception",
     "Network.getAllCookies",
     "Network.getCookies",
     "Network.setCookie",
@@ -88,6 +95,8 @@ const PRIVILEGED_CDP_METHODS: &[&str] = &[
     "Target.attachToTarget",
     "Target.attachToBrowserTarget",
     "Target.setAutoAttach",
+    "Target.sendMessageToTarget",
+    "Security.setIgnoreCertificateErrors",
     "Browser.crash",
     "Browser.close",
 ];
@@ -527,8 +536,9 @@ impl CdpClient {
     /// cleanly unless the build supplies a TLS transport.
     ///
     /// The connection always carries a strict [`BrowserUrlPolicy::default`]
-    /// URL policy, browser-level `Fetch` interception, target auto-attach, and
-    /// a best-effort `Browser.setDownloadBehavior` denial.
+    /// URL policy and requires browser-level `Fetch` interception before
+    /// returning. Target auto-attach and `Browser.setDownloadBehavior` denial
+    /// are installed best-effort.
     pub async fn connect_websocket(config: CdpConfig, socket_url: &str) -> HermesResult<Self> {
         Self::connect_websocket_inner(config, socket_url, Some(BrowserUrlPolicy::default())).await
     }
@@ -536,9 +546,9 @@ impl CdpClient {
     /// Open a validated raw WebSocket with an explicit navigation URL policy.
     ///
     /// The policy is enforced for both `navigate` pre-validation and browser
-    /// `Fetch.requestPaused` events. Browser-level `Fetch` interception,
-    /// target auto-attach, and download denial are installed best-effort just
-    /// like [`CdpClient::connect_websocket`].
+    /// `Fetch.requestPaused` events. Browser-level `Fetch` interception is
+    /// required before returning; target auto-attach and download denial remain
+    /// best-effort, like [`CdpClient::connect_websocket`].
     pub async fn connect_websocket_with_policy(
         config: CdpConfig,
         socket_url: &str,
@@ -645,7 +655,10 @@ impl CdpClient {
             default_session_id: None,
             owned_target: Mutex::new(None),
         };
-        client.initialize_websocket_security().await;
+        if let Err(error) = client.initialize_websocket_security().await {
+            let _ = client.close_socket_by(close_deadline()).await;
+            return Err(error);
+        }
         Ok(client)
     }
 
@@ -819,42 +832,56 @@ impl CdpClient {
             .await
     }
 
-    /// Best-effort browser-level enforcement installed before a raw WebSocket
-    /// is handed to callers: Fetch interception, target auto-attach, and
-    /// download denial.
-    async fn initialize_websocket_security(&self) {
+    /// Browser-level enforcement installed before a raw WebSocket is handed to
+    /// callers. Fetch interception is required; target auto-attach and download
+    /// denial remain best-effort.
+    async fn initialize_websocket_security(&self) -> HermesResult<()> {
         let setup_budget = self
             .shared
             .config
             .timeout
             .max(Duration::from_millis(500))
             .min(CDP_SECURITY_SETUP_TIMEOUT);
+        let setup_deadline = Instant::now()
+            .checked_add(setup_budget)
+            .unwrap_or_else(Instant::now);
         // Per-command deadlines stay above the overall budget so the outer
         // timeout can abandon a non-responsive peer without terminating the
         // freshly opened socket through the command timeout path.
         let command_budget = setup_budget.saturating_add(Duration::from_secs(1));
-        let setup = async {
-            match self
+        let enable_fetch = self.shared.command_internal_with_budget(
+            None,
+            "Fetch.enable",
+            fetch_enable_params(),
+            command_budget,
+        );
+        match timeout_at(setup_deadline, enable_fetch).await {
+            Ok(Ok(_)) => self
                 .shared
-                .command_internal_with_budget(
-                    None,
-                    "Fetch.enable",
-                    fetch_enable_params(),
-                    command_budget,
-                )
-                .await
-            {
-                Ok(_) => self
-                    .shared
-                    .browser_fetch_enabled
-                    .store(true, Ordering::Release),
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "failed to enable browser-level CDP Fetch interception"
-                    );
-                }
+                .browser_fetch_enabled
+                .store(true, Ordering::Release),
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    %error,
+                    "failed to enable required browser-level CDP Fetch interception"
+                );
+                let detail = sanitize_cdp_error_text(&error.to_string());
+                return Err(HermesError::Security(format!(
+                    "CDP WebSocket requires browser-level Fetch interception: {detail}"
+                )));
             }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = setup_budget.as_millis(),
+                    "timed out enabling required browser-level CDP Fetch interception"
+                );
+                return Err(HermesError::Security(
+                    "CDP WebSocket timed out enabling required browser-level Fetch interception"
+                        .to_owned(),
+                ));
+            }
+        }
+        let setup = async {
             if let Err(error) = self
                 .shared
                 .command_internal_with_budget(
@@ -872,12 +899,13 @@ impl CdpClient {
             }
             deny_downloads_best_effort_with_budget(&self.shared, command_budget, None).await;
         };
-        if timeout(setup_budget, setup).await.is_err() {
+        if timeout_at(setup_deadline, setup).await.is_err() {
             tracing::warn!(
                 timeout_ms = setup_budget.as_millis(),
                 "timed out during best-effort CDP browser security setup"
             );
         }
+        Ok(())
     }
 
     /// Enable browser-level `Fetch` interception (`sessionId` omitted) at most
@@ -1813,18 +1841,22 @@ pub trait CdpTransport: Send + Sync {
         self.command("Page.navigate", json!({"url": url})).await
     }
 
-    /// Evaluate JavaScript and return the complete `Runtime.evaluate` result.
+    /// Evaluate JavaScript and return the complete `Runtime.evaluate` result
+    /// with secret patterns redacted recursively from JSON string values.
     async fn evaluate_js(&self, expression: &str) -> HermesResult<Value> {
-        self.command(
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "awaitPromise": true,
-                "returnByValue": true,
-                "userGesture": false
-            }),
-        )
-        .await
+        let mut response = self
+            .command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                    "userGesture": false
+                }),
+            )
+            .await?;
+        redact_json_string_values(&mut response);
+        Ok(response)
     }
 
     /// Return the page DOM redacted and truncated to at most `max_chars`
@@ -2824,7 +2856,9 @@ impl BrowserContextRegistry {
         policy: &BrowserUrlPolicy,
     ) -> HermesResult<(Arc<CdpBrowserContext>, bool)> {
         let lock = self.session_lock(session_id);
-        let _guard = lock.lock().await;
+        let _guard = timeout(config.timeout, lock.lock())
+            .await
+            .map_err(|_| HermesError::Timeout("CDP browser context session lock".to_owned()))?;
         {
             let contexts = match self.contexts.lock() {
                 Ok(guard) => guard,
@@ -3430,6 +3464,15 @@ fn parse_response(text: &str, expected_id: u64) -> HermesResult<Option<Value>> {
     }
 }
 
+fn redact_json_string_values(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = Redactor::redact_text(text, None),
+        Value::Array(values) => values.iter_mut().for_each(redact_json_string_values),
+        Value::Object(values) => values.values_mut().for_each(redact_json_string_values),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 fn evaluation_value(response: &Value) -> HermesResult<Value> {
     if let Some(details) = response.get("exceptionDetails") {
         let details = sanitize_cdp_error_text(&details.to_string());
@@ -3556,6 +3599,27 @@ mod tests {
         let mut bad = config;
         bad.max_payload_bytes = DEFAULT_MAX_PAYLOAD_BYTES + 1;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn privileged_cdp_methods_cover_transport_bypasses() {
+        for method in [
+            "Target.sendMessageToTarget",
+            "Security.setIgnoreCertificateErrors",
+            "Network.setRequestInterception",
+            "Page.setDocumentContent",
+            "Page.addScriptToEvaluateOnNewDocument",
+            "Network.getResponseBody",
+            "Fetch.getResponseBody",
+            "Page.getResourceContent",
+            "Page.printToPDF",
+        ] {
+            let error = reject_privileged_cdp_method(method).unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{method}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -4026,6 +4090,31 @@ mod tests {
         assert!(dismissed.contains_key("target-new"));
         assert!(!dismissed.contains_key("target-0"));
         assert_eq!(dismissed.get("target-1").copied(), Some(1), "{dismissed:?}");
+    }
+
+    #[tokio::test]
+    async fn context_session_lock_contention_times_out_before_connecting() {
+        let registry = Arc::new(BrowserContextRegistry::default());
+        let lock = registry.session_lock("contended-session");
+        let _guard = lock.lock().await;
+        let config = CdpConfig {
+            timeout: Duration::from_millis(20),
+            ..CdpConfig::default()
+        };
+
+        let result = timeout(
+            Duration::from_millis(100),
+            registry.acquire_context("contended-session", &config, &BrowserUrlPolicy::new()),
+        )
+        .await
+        .expect("contended session lock must respect the configured timeout");
+        let Err(error) = result else {
+            panic!("contended session unexpectedly acquired a browser context");
+        };
+        assert!(
+            matches!(&error, HermesError::Timeout(message) if message.contains("session lock")),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -5344,6 +5433,45 @@ mod tests {
             pending[0].default_prompt
         );
         assert_eq!(pending[0].url, "https://example.test/private");
+    }
+
+    #[tokio::test]
+    async fn evaluate_js_redacts_nested_strings_and_preserves_other_values() {
+        let secret = "sk-abcdefghijklmnop";
+        let transport = RecordingTransport::new(move |method, params| {
+            assert_eq!(method, "Runtime.evaluate");
+            let value = match params["expression"].as_str().unwrap() {
+                "secret" => json!(secret),
+                "nested" => json!({
+                    "token": secret,
+                    "array": [secret, {"message": format!("prefix {secret} suffix")}],
+                    "count": 7,
+                    "enabled": true,
+                    "none": null,
+                }),
+                _ => json!({"text": "ordinary text", "items": [1, false, null]}),
+            };
+            Ok(json!({"result": {"type": "object", "value": value}}))
+        });
+
+        let direct = transport.evaluate_js("secret").await.unwrap();
+        assert_eq!(direct["result"]["value"], "[REDACTED]");
+        let nested = transport.evaluate_js("nested").await.unwrap();
+        assert_eq!(
+            nested["result"]["value"],
+            json!({
+                "token": "[REDACTED]",
+                "array": ["[REDACTED]", {"message": "prefix [REDACTED] suffix"}],
+                "count": 7,
+                "enabled": true,
+                "none": null,
+            })
+        );
+        let plain = transport.evaluate_js("plain").await.unwrap();
+        assert_eq!(
+            plain["result"]["value"],
+            json!({"text": "ordinary text", "items": [1, false, null]})
+        );
     }
 
     #[tokio::test]
