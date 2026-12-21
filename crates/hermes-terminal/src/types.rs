@@ -179,6 +179,10 @@ impl BackgroundProcessInfo {
 pub struct ProcessCompletionEvent {
     /// Unique process identifier.
     pub id: String,
+    /// Session that owns the completed process; omitted for legacy unscoped
+    /// spawns when serialized.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
     /// Original shell command requested by the caller.
     pub command: String,
     /// Terminal lifecycle state.

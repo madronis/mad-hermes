@@ -12,14 +12,14 @@ use hermes_core::ThemeName;
 use hermes_security::RiskLevel;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[cfg(test)]
 use self::debug::DebugParser;
 use crate::markdown::render_markdown;
 use crate::state::{
-    AppState, DEFAULT_APPROVAL_SELECTION, ModalKind, SLASH_COMMANDS, TranscriptEntry, is_bidi_char,
-    sanitize_terminal_inline,
+    AppState, DEFAULT_APPROVAL_SELECTION, ModalKind, SLASH_COMMANDS, TranscriptEntry,
+    sanitize_terminal_inline, sanitize_terminal_multiline,
 };
 use crate::theme::Palette;
 
@@ -225,7 +225,7 @@ impl UiView {
         for entry in &state.transcript {
             match entry {
                 TranscriptEntry::User { content, .. } => {
-                    let clean = strip_bidi(content);
+                    let clean = sanitize_terminal_multiline(content);
                     if !clean.is_empty() {
                         transcript.push(TranscriptView::User(clean));
                     }
@@ -236,7 +236,7 @@ impl UiView {
                     show_reasoning,
                     ..
                 } => {
-                    let clean = strip_bidi(content);
+                    let clean = sanitize_terminal_multiline(content);
                     if !clean.trim().is_empty() {
                         transcript.push(TranscriptView::Assistant {
                             text: clean,
@@ -244,7 +244,7 @@ impl UiView {
                         });
                     }
                     if let Some(reasoning) = reasoning {
-                        let clean_reasoning = strip_bidi(reasoning);
+                        let clean_reasoning = sanitize_terminal_multiline(reasoning);
                         if !clean_reasoning.trim().is_empty() {
                             transcript.push(TranscriptView::Reasoning {
                                 text: clean_reasoning,
@@ -255,7 +255,7 @@ impl UiView {
                     }
                 }
                 TranscriptEntry::Tool(card) => {
-                    let name = strip_bidi(&card.name);
+                    let name = sanitize_terminal_inline(&card.name);
                     if !name.trim().is_empty() {
                         let tool_state = if card.running {
                             ToolState::Running
@@ -266,22 +266,24 @@ impl UiView {
                                 None => ToolState::Unknown,
                             }
                         };
-                        let raw_preview = if card.preview.is_empty() {
-                            &card.summary
+                        let summary = sanitize_terminal_inline(&card.summary);
+                        let preview = sanitize_terminal_multiline(&card.preview);
+                        let raw_preview = if preview.is_empty() {
+                            &summary
                         } else {
-                            &card.preview
+                            &preview
                         };
                         transcript.push(TranscriptView::Tool(ToolView {
                             name,
                             state: tool_state,
                             duration_ms: card.duration_ms,
-                            preview: truncate_chars(&strip_bidi(raw_preview), 240),
+                            preview: truncate_chars(raw_preview, 240),
                             collapsed: card.collapsed,
                         }));
                     }
                 }
                 TranscriptEntry::SystemNotice { level, message } => {
-                    let clean = strip_bidi(message);
+                    let clean = sanitize_terminal_multiline(message);
                     if !clean.is_empty() {
                         let lower = level.to_ascii_lowercase();
                         if lower.contains("error") || lower.contains("fail") {
@@ -294,8 +296,8 @@ impl UiView {
             }
         }
 
-        let streaming_text = strip_bidi(&state.streaming_text);
-        let reasoning_text = strip_bidi(&state.streaming_reasoning);
+        let streaming_text = sanitize_terminal_multiline(&state.streaming_text);
+        let reasoning_text = sanitize_terminal_multiline(&state.streaming_reasoning);
         if !reasoning_text.trim().is_empty() {
             transcript.push(TranscriptView::Reasoning {
                 text: reasoning_text.clone(),
@@ -332,13 +334,13 @@ impl UiView {
                 ..
             } => {
                 modal = Some(ModalView::Approval);
-                approval_tool = strip_bidi(tool);
-                let clean_command = strip_bidi(command);
+                approval_tool = sanitize_terminal_inline(tool);
+                let clean_command = sanitize_terminal_inline(command);
                 if !clean_command.is_empty() {
                     approval_action = clean_command;
                 }
                 approval_risk = Some(*risk);
-                let clean_reason = strip_bidi(reason);
+                let clean_reason = sanitize_terminal_inline(reason);
                 if !clean_reason.is_empty() {
                     approval_reason = clean_reason;
                 }
@@ -346,12 +348,12 @@ impl UiView {
             }
             ModalKind::CommandPalette { query, selected } => {
                 modal = Some(ModalView::CommandPalette);
-                command_query = strip_bidi(query);
+                command_query = sanitize_terminal_inline(query);
                 command_selected = *selected;
             }
             ModalKind::SessionPicker { query, selected } => {
                 modal = Some(ModalView::SessionPicker);
-                session_query = strip_bidi(query);
+                session_query = sanitize_terminal_inline(query);
                 session_selected = *selected;
             }
             ModalKind::Help => {
@@ -359,7 +361,7 @@ impl UiView {
             }
         }
 
-        let input = strip_bidi(&state.composer);
+        let input = sanitize_terminal_multiline(&state.composer);
         let cursor = input.chars().count();
         let no_color =
             state.no_color || env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
@@ -387,8 +389,8 @@ impl UiView {
                 .iter()
                 .take(MAX_SLASH_SUGGESTIONS)
                 .map(|suggestion| SlashSuggestion {
-                    name: strip_bidi(suggestion.name),
-                    description: strip_bidi(suggestion.description),
+                    name: sanitize_terminal_inline(suggestion.name),
+                    description: sanitize_terminal_inline(suggestion.description),
                 })
                 .collect(),
             slash_selected: state.slash_selected,
@@ -399,8 +401,8 @@ impl UiView {
                 .sessions
                 .iter()
                 .map(|session| {
-                    let session_provider = strip_bidi(&session.provider);
-                    let session_model = strip_bidi(&session.model);
+                    let session_provider = sanitize_terminal_inline(&session.provider);
+                    let session_model = sanitize_terminal_inline(&session.model);
                     let detail = match (session_provider.is_empty(), session_model.is_empty()) {
                         (false, false) => format!("{session_provider} / {session_model}"),
                         (false, true) => session_provider,
@@ -408,8 +410,8 @@ impl UiView {
                         (true, true) => String::new(),
                     };
                     SessionView {
-                        id: strip_bidi(session.id.as_str()),
-                        title: strip_bidi(&session.title),
+                        id: sanitize_terminal_inline(session.id.as_str()),
+                        title: sanitize_terminal_inline(&session.title),
                         detail,
                     }
                 })
@@ -420,10 +422,10 @@ impl UiView {
                 .subagents
                 .iter()
                 .map(|agent| {
-                    let status = strip_bidi(&agent.state);
+                    let status = sanitize_terminal_inline(&agent.state);
                     let running = subagent_is_running(&status);
                     SubagentView {
-                        label: strip_bidi(&agent.label),
+                        label: sanitize_terminal_inline(&agent.label),
                         status,
                         running,
                     }
@@ -677,24 +679,24 @@ impl UiView {
                 }),
             status,
         };
-        view.strip_bidi_all();
+        view.sanitize_all();
         view.cursor = view.cursor.min(view.input.chars().count());
         view
     }
 
     #[cfg(test)]
-    fn strip_bidi_all(&mut self) {
+    fn sanitize_all(&mut self) {
         self.profile = sanitize_terminal_inline(&self.profile);
         self.provider = sanitize_terminal_inline(&self.provider);
         self.model = sanitize_terminal_inline(&self.model);
-        strip_bidi_in_place(&mut self.streaming_text);
-        strip_bidi_in_place(&mut self.reasoning_text);
-        strip_bidi_in_place(&mut self.input);
-        strip_bidi_in_place(&mut self.command_query);
-        strip_bidi_in_place(&mut self.session_query);
-        strip_bidi_in_place(&mut self.approval_tool);
-        strip_bidi_in_place(&mut self.approval_action);
-        strip_bidi_in_place(&mut self.approval_reason);
+        self.streaming_text = sanitize_terminal_multiline(&self.streaming_text);
+        self.reasoning_text = sanitize_terminal_multiline(&self.reasoning_text);
+        self.input = sanitize_terminal_multiline(&self.input);
+        self.command_query = sanitize_terminal_inline(&self.command_query);
+        self.session_query = sanitize_terminal_inline(&self.session_query);
+        self.approval_tool = sanitize_terminal_inline(&self.approval_tool);
+        self.approval_action = sanitize_terminal_inline(&self.approval_action);
+        self.approval_reason = sanitize_terminal_inline(&self.approval_reason);
         if let Some(status) = &mut self.status {
             *status = sanitize_terminal_inline(status);
         }
@@ -704,25 +706,27 @@ impl UiView {
                 | TranscriptView::System(text)
                 | TranscriptView::Error(text)
                 | TranscriptView::Assistant { text, .. }
-                | TranscriptView::Reasoning { text, .. } => strip_bidi_in_place(text),
+                | TranscriptView::Reasoning { text, .. } => {
+                    *text = sanitize_terminal_multiline(text);
+                }
                 TranscriptView::Tool(tool) => {
-                    strip_bidi_in_place(&mut tool.name);
-                    strip_bidi_in_place(&mut tool.preview);
+                    tool.name = sanitize_terminal_inline(&tool.name);
+                    tool.preview = sanitize_terminal_multiline(&tool.preview);
                 }
             }
         }
         for suggestion in &mut self.slash_suggestions {
-            strip_bidi_in_place(&mut suggestion.name);
-            strip_bidi_in_place(&mut suggestion.description);
+            suggestion.name = sanitize_terminal_inline(&suggestion.name);
+            suggestion.description = sanitize_terminal_inline(&suggestion.description);
         }
         for session in &mut self.sessions {
-            strip_bidi_in_place(&mut session.id);
-            strip_bidi_in_place(&mut session.title);
-            strip_bidi_in_place(&mut session.detail);
+            session.id = sanitize_terminal_inline(&session.id);
+            session.title = sanitize_terminal_inline(&session.title);
+            session.detail = sanitize_terminal_inline(&session.detail);
         }
         for agent in &mut self.subagents {
-            strip_bidi_in_place(&mut agent.label);
-            strip_bidi_in_place(&mut agent.status);
+            agent.label = sanitize_terminal_inline(&agent.label);
+            agent.status = sanitize_terminal_inline(&agent.status);
         }
     }
 
@@ -1023,14 +1027,24 @@ pub(crate) fn composer_line(view: &UiView, palette: &Palette, width: u16) -> Lin
     }
 
     let available = usize::from(width.saturating_sub(4)).max(8);
-    let chars: Vec<char> = view.input.chars().collect();
-    let cursor = view.cursor.min(chars.len());
+    let total = view.input.chars().count();
+    let cursor = view.cursor.min(total);
     let start = cursor.saturating_sub(available.saturating_sub(1));
-    let end = (start + available).min(chars.len());
-    let before: String = chars[start..cursor].iter().collect();
-    let after: String = chars[cursor..end].iter().collect();
+    let end = start.saturating_add(available).min(total);
+    let before: String = view
+        .input
+        .chars()
+        .skip(start)
+        .take(cursor.saturating_sub(start))
+        .collect();
+    let after: String = view
+        .input
+        .chars()
+        .skip(cursor)
+        .take(end.saturating_sub(cursor))
+        .collect();
     let more_left = if start > 0 { "…" } else { "" };
-    let more_right = if end < chars.len() { "…" } else { "" };
+    let more_right = if end < total { "…" } else { "" };
 
     Line::from(vec![
         prompt,
@@ -1169,9 +1183,10 @@ pub(crate) fn slash_popup_lines(
         .map(|(index, suggestion)| {
             let selected =
                 index == clamp_selection(view.slash_selected, view.slash_suggestions.len());
-            let name = padded(&suggestion.name, 16.min(inner_width));
-            let description_budget = inner_width.saturating_sub(name.chars().count() + 1);
-            let description = truncate_chars(&suggestion.description, description_budget);
+            let name = padded_display_width(&suggestion.name, 16.min(inner_width));
+            let description_budget =
+                inner_width.saturating_sub(UnicodeWidthStr::width(name.as_str()) + 1);
+            let description = truncate_display_width(&suggestion.description, description_budget);
             let style = if selected {
                 Style::default()
                     .fg(palette.accent_fg)
@@ -1193,8 +1208,21 @@ pub(crate) fn slash_popup_lines(
         .collect()
 }
 
+/// Display width available to one approval field value inside the modal.
+const APPROVAL_VALUE_WIDTH: usize = 56;
+/// Maximum wrapped lines rendered for a single approval field value.
+const APPROVAL_VALUE_MAX_LINES: usize = 4;
+/// Usable modal rows inside the 12-row approval modal after its border.
+const APPROVAL_MODAL_INNER_LINES: usize = 10;
+
 /// Build approval modal content, translating the choice labels when a
 /// localized label set is attached.
+///
+/// Long action and reason values wrap across multiple rows.  If a value
+/// exceeds its multi-line display cap, the first line is kept along with an
+/// omission marker and the trailing lines so destructive arguments at the end
+/// of a command are never hidden.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn approval_modal_lines(
     view: &UiView,
     palette: &Palette,
@@ -1212,37 +1240,20 @@ pub(crate) fn approval_modal_lines(
         header.push(Span::styled(format!("[{label}]"), style));
     }
 
-    let mut lines = vec![Line::from(header), Line::from("")];
-    if !view.approval_tool.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled("  Tool    ", Style::default().fg(palette.text_muted)),
-            Span::styled(
-                truncate_display_width(&single_line(&view.approval_tool), 56),
-                Style::default()
-                    .fg(palette.text_primary)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    }
-    lines.push(Line::from(vec![
-        Span::styled("  Action  ", Style::default().fg(palette.text_muted)),
-        Span::styled(
-            truncate_display_width(&single_line(&view.approval_action), 56),
-            Style::default()
-                .fg(palette.text_primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("  Reason  ", Style::default().fg(palette.text_muted)),
-        Span::styled(
-            truncate_display_width(&single_line(&view.approval_reason), 56),
-            Style::default().fg(palette.text_muted),
-        ),
-    ]));
-    lines.push(Line::from(""));
+    let tool = single_line(&view.approval_tool);
+    let action_text = single_line(&view.approval_action);
+    let reason_text = single_line(&view.approval_reason);
+    let has_tool = !tool.is_empty();
 
-    let selected = view.approval_selected.min(DEFAULT_APPROVAL_SELECTION);
+    let action_needed = approval_value_line_count(&action_text, APPROVAL_VALUE_WIDTH);
+    let reason_needed = approval_value_line_count(&reason_text, APPROVAL_VALUE_WIDTH);
+    let value_budget = APPROVAL_MODAL_INNER_LINES.saturating_sub(3 + usize::from(has_tool));
+    let action_cap = action_needed.min(APPROVAL_VALUE_MAX_LINES.min(value_budget));
+    let reason_cap =
+        reason_needed.min(APPROVAL_VALUE_MAX_LINES.min(value_budget.saturating_sub(action_cap)));
+    let action_lines = approval_value_lines(&action_text, APPROVAL_VALUE_WIDTH, action_cap);
+    let reason_lines = approval_value_lines(&reason_text, APPROVAL_VALUE_WIDTH, reason_cap);
+
     let [once, session, _always, deny] = labels.map_or(
         ["Approve once", "Approve session", "Always allow", "Deny"],
         TuiLabels::approval_choices,
@@ -1252,6 +1263,7 @@ pub(crate) fn approval_modal_lines(
         (format!("[2] {session}"), palette.info),
         (format!("[3] {deny}"), palette.danger),
     ];
+    let selected = view.approval_selected.min(choices.len().saturating_sub(1));
     let mut choice_spans = Vec::with_capacity(5);
     for (index, (label, color)) in choices.into_iter().enumerate() {
         if index > 0 {
@@ -1273,13 +1285,78 @@ pub(crate) fn approval_modal_lines(
         };
         choice_spans.push(Span::styled(format!("{marker}{label}"), style));
     }
+
+    let fixed_lines = 1 + usize::from(has_tool) + action_lines.len() + reason_lines.len() + 2;
+    let blank_budget = APPROVAL_MODAL_INNER_LINES.saturating_sub(fixed_lines);
+    let mut lines = Vec::with_capacity(fixed_lines + 3);
+    lines.push(Line::from(header));
+    if blank_budget >= 1 {
+        lines.push(Line::from(""));
+    }
+    if has_tool {
+        lines.push(Line::from(vec![
+            Span::styled("  Tool    ", Style::default().fg(palette.text_muted)),
+            Span::styled(
+                truncate_display_width(&tool, APPROVAL_VALUE_WIDTH),
+                Style::default()
+                    .fg(palette.text_primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    let label_style = Style::default().fg(palette.text_muted);
+    let action_style = Style::default()
+        .fg(palette.text_primary)
+        .add_modifier(Modifier::BOLD);
+    let reason_style = Style::default().fg(palette.text_muted);
+    append_approval_value_lines(
+        &mut lines,
+        "  Action  ",
+        &action_lines,
+        label_style,
+        action_style,
+    );
+    append_approval_value_lines(
+        &mut lines,
+        "  Reason  ",
+        &reason_lines,
+        label_style,
+        reason_style,
+    );
+    if blank_budget >= 2 {
+        lines.push(Line::from(""));
+    }
     lines.push(Line::from(choice_spans));
-    lines.push(Line::from(""));
+    if blank_budget >= 3 {
+        lines.push(Line::from(""));
+    }
     lines.push(Line::styled(
         "←→ select · Enter confirm · 1 / 2 / 3 choose · Esc deny",
         Style::default().fg(palette.text_muted),
     ));
     lines
+}
+
+fn append_approval_value_lines(
+    lines: &mut Vec<Line<'static>>,
+    label: &'static str,
+    field_lines: &[String],
+    label_style: Style,
+    content_style: Style,
+) {
+    let Some((first, rest)) = field_lines.split_first() else {
+        return;
+    };
+    lines.push(Line::from(vec![
+        Span::styled(label, label_style),
+        Span::styled(first.clone(), content_style),
+    ]));
+    for continuation in rest {
+        lines.push(Line::from(vec![
+            Span::styled("          ", label_style),
+            Span::styled(continuation.clone(), content_style),
+        ]));
+    }
 }
 
 fn risk_badge(risk: RiskLevel, palette: &Palette) -> (&'static str, Style) {
@@ -1444,9 +1521,9 @@ pub(crate) fn session_picker_lines(view: &UiView, palette: &Palette) -> Vec<Line
         };
         lines.push(Line::from(vec![
             Span::styled(format!(" {} ", if active { "▸" } else { " " }), style),
-            Span::styled(format!("{:<28}", truncate_chars(&session.title, 28)), style),
+            Span::styled(padded_display_width(&session.title, 28), style),
             Span::styled(
-                format!("  {}", truncate_chars(&session.id, 12)),
+                format!("  {}", truncate_display_width(&session.id, 12)),
                 detail_style,
             ),
         ]));
@@ -1488,15 +1565,15 @@ pub(crate) fn help_modal_lines(
     let muted = Style::default().fg(palette.text_muted);
     let hotkeys = labels.map_or("Hermes keyboard shortcuts", |l| l.help_hotkeys.as_str());
     let commands = labels.map_or("Slash commands", |l| l.help_common_commands.as_str());
-    // `truncate_chars` may append an ellipsis beyond its budget, so every
-    // hard width bound reserves one column for it.
+    // Reserve one column so wide-glyph truncation keeps every row inside the
+    // modal's usable text area.
     let bounded = width.saturating_sub(1);
     let footer = Line::styled(
-        truncate_chars(&format!("hermes-tui {}", crate::CRATE_VERSION), bounded),
+        truncate_display_width(&format!("hermes-tui {}", crate::CRATE_VERSION), bounded),
         muted,
     );
     let hint = Line::styled(
-        truncate_chars("… more keys and commands on a larger terminal", bounded),
+        truncate_display_width("… more keys and commands on a larger terminal", bounded),
         muted,
     );
     if height <= 1 {
@@ -1513,7 +1590,10 @@ pub(crate) fn help_modal_lines(
     let name_width = 10.min(half);
     let description_width = half.saturating_sub(name_width + 1).min(19);
 
-    let mut hotkey_rows = vec![Line::styled(truncate_chars(hotkeys, bounded), heading)];
+    let mut hotkey_rows = vec![Line::styled(
+        truncate_display_width(hotkeys, bounded),
+        heading,
+    )];
     for ((left_key, left_action), (right_key, right_action)) in [
         (("Enter", "send prompt"), ("Ctrl+K", "command palette")),
         (("Ctrl+N", "new session"), ("Ctrl+S", "switch session")),
@@ -1522,24 +1602,33 @@ pub(crate) fn help_modal_lines(
         (("Ctrl+D", "quit"), ("?", "show this help")),
     ] {
         hotkey_rows.push(Line::from(vec![
-            Span::styled(padded(left_key, key_width), heading),
-            Span::styled(padded(left_action, action_width), secondary),
+            Span::styled(padded_display_width(left_key, key_width), heading),
+            Span::styled(padded_display_width(left_action, action_width), secondary),
             Span::raw("  "),
-            Span::styled(padded(right_key, key_width), heading),
-            Span::styled(truncate_chars(right_action, action_width), secondary),
+            Span::styled(padded_display_width(right_key, key_width), heading),
+            Span::styled(
+                truncate_display_width(right_action, action_width),
+                secondary,
+            ),
         ]));
     }
 
-    let mut command_rows = vec![Line::styled(truncate_chars(commands, bounded), heading)];
+    let mut command_rows = vec![Line::styled(
+        truncate_display_width(commands, bounded),
+        heading,
+    )];
     for pair in SLASH_COMMANDS.chunks(2) {
         let mut spans = Vec::with_capacity(5);
         for (column, command) in pair.iter().enumerate() {
             if column == 1 {
                 spans.push(Span::raw("  "));
             }
-            spans.push(Span::styled(padded(command.name, name_width), heading));
             spans.push(Span::styled(
-                padded(command.description, description_width),
+                padded_display_width(command.name, name_width),
+                heading,
+            ));
+            spans.push(Span::styled(
+                padded_display_width(command.description, description_width),
                 secondary,
             ));
         }
@@ -2229,9 +2318,9 @@ fn truncate_chars(value: &str, max: usize) -> String {
     output
 }
 
-fn padded(value: &str, width: usize) -> String {
-    let truncated = truncate_chars(value, width);
-    let visible = truncated.chars().count();
+fn padded_display_width(value: &str, width: usize) -> String {
+    let truncated = truncate_display_width(value, width);
+    let visible = UnicodeWidthStr::width(truncated.as_str());
     if visible >= width {
         truncated
     } else {
@@ -2239,26 +2328,125 @@ fn padded(value: &str, width: usize) -> String {
     }
 }
 
+fn wrap_display_width(value: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for unit in value.split_inclusive(char::is_whitespace) {
+        let unit_width = UnicodeWidthStr::width(unit);
+        if used.saturating_add(unit_width) <= width {
+            current.push_str(unit);
+            used = used.saturating_add(unit_width);
+            continue;
+        }
+        if unit_width <= width {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            current.push_str(unit);
+            used = unit_width;
+            continue;
+        }
+        for ch in unit.chars() {
+            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if !current.is_empty() && used.saturating_add(ch_width) > width {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push(ch);
+            used = used.saturating_add(ch_width);
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn approval_value_line_count(value: &str, width: usize) -> usize {
+    let mut lines = 1usize;
+    let mut has_content = false;
+    let mut used = 0usize;
+    for unit in value.split_inclusive(char::is_whitespace) {
+        let unit_width = UnicodeWidthStr::width(unit);
+        if used.saturating_add(unit_width) <= width {
+            used = used.saturating_add(unit_width);
+            has_content = true;
+            continue;
+        }
+        if unit_width <= width {
+            if has_content {
+                lines = lines.saturating_add(1);
+            }
+            used = unit_width;
+            has_content = true;
+            continue;
+        }
+        for ch in unit.chars() {
+            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if has_content && used.saturating_add(ch_width) > width {
+                lines = lines.saturating_add(1);
+                used = 0;
+            }
+            used = used.saturating_add(ch_width);
+            has_content = true;
+        }
+    }
+    lines
+}
+
+fn approval_value_lines(value: &str, width: usize, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let chunks = wrap_display_width(value, width);
+    if chunks.len() <= max_lines {
+        return chunks;
+    }
+    if max_lines == 1 {
+        return vec![truncate_display_width(value, width)];
+    }
+    let head = chunks.first().cloned().unwrap_or_default();
+    let tail_line_count = max_lines.saturating_sub(2);
+    if tail_line_count == 0 {
+        let tail_full = chunks.last().cloned().unwrap_or_default();
+        let tail_chars: Vec<char> = tail_full.chars().collect();
+        let total_chars = value.chars().count();
+        let head_chars = head.chars().count();
+        let mut start = 0usize;
+        loop {
+            let tail: String = tail_chars[start..].iter().collect();
+            let omitted = total_chars
+                .saturating_sub(head_chars)
+                .saturating_sub(tail_chars.len() - start);
+            let marker = format!("…[{omitted} chars omitted]…");
+            let width_used = UnicodeWidthStr::width(marker.as_str())
+                .saturating_add(UnicodeWidthStr::width(tail.as_str()));
+            if width_used <= width || start == tail_chars.len() {
+                return vec![head, format!("{marker}{tail}")];
+            }
+            start += 1;
+        }
+    }
+    let tail_start = chunks.len().saturating_sub(tail_line_count);
+    let head_chars = head.chars().count();
+    let tail_chars: usize = chunks[tail_start..]
+        .iter()
+        .map(|chunk| chunk.chars().count())
+        .sum();
+    let omitted = value
+        .chars()
+        .count()
+        .saturating_sub(head_chars.saturating_add(tail_chars));
+    let mut lines = Vec::with_capacity(max_lines);
+    lines.push(head);
+    lines.push(format!("…[{omitted} chars omitted]…"));
+    lines.extend(chunks[tail_start..].iter().cloned());
+    lines
+}
+
 fn clamp_selection(selected: usize, len: usize) -> usize {
     if len == 0 { 0 } else { selected.min(len - 1) }
-}
-
-fn is_bidi_override(ch: char) -> bool {
-    is_bidi_char(ch)
-}
-
-fn strip_bidi(value: &str) -> String {
-    if !value.chars().any(is_bidi_override) {
-        return value.to_owned();
-    }
-    value.chars().filter(|ch| !is_bidi_override(*ch)).collect()
-}
-
-#[cfg(test)]
-fn strip_bidi_in_place(value: &mut String) {
-    if value.chars().any(is_bidi_override) {
-        value.retain(|ch| !is_bidi_override(ch));
-    }
 }
 
 fn truncate_display_width(value: &str, max_width: usize) -> String {
@@ -2746,5 +2934,393 @@ mod debug {
             DebugValue::Map(entries) => entries.iter().find_map(|(_, value)| first_text(value)),
             DebugValue::Atom(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
+mod tests {
+    use hermes_core::{SessionId, SessionMetadata, ThemeName, TokenUsage};
+    use ratatui::text::Line;
+    use time::OffsetDateTime;
+
+    use super::*;
+    use crate::state::{SlashCommandSpec, SubagentItem, ToolCard};
+
+    fn test_state() -> AppState {
+        AppState::new(
+            "default",
+            "openai",
+            "gpt-5",
+            ThemeName::Dark,
+            false,
+            SessionId("sess-1".to_owned()),
+        )
+    }
+
+    fn test_palette() -> Palette {
+        Palette::for_theme(ThemeName::Dark, false)
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn is_format_test_char(ch: char) -> bool {
+        matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+    }
+
+    #[test]
+    fn from_state_sanitizes_inline_and_multiline_fields() {
+        let mut state = test_state();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        state.transcript.push(TranscriptEntry::User {
+            content: "user\x1b]52;c;x\x07\u{9b}\r\u{202E}\nnext".to_owned(),
+            timestamp: now,
+        });
+        state.transcript.push(TranscriptEntry::Assistant {
+            content: "assistant\x1b[31m\u{9b}\r\u{202E}\nbody".to_owned(),
+            reasoning: Some("reasoning\u{9b}\r\u{202E}\nstep".to_owned()),
+            show_reasoning: true,
+            timestamp: now,
+        });
+        state.transcript.push(TranscriptEntry::Tool(ToolCard {
+            call_id: "call-1".to_owned(),
+            name: "term\x1b\u{9b}\u{202E}\r\ninal".to_owned(),
+            summary: "unused".to_owned(),
+            running: false,
+            ok: Some(true),
+            duration_ms: Some(3),
+            preview: "preview\x1b\u{9b}\u{202E}\r\nline".to_owned(),
+            collapsed: false,
+        }));
+        state.transcript.push(TranscriptEntry::Tool(ToolCard {
+            call_id: "call-2".to_owned(),
+            name: "summary-tool".to_owned(),
+            summary: "sum\x1b\u{9b}\u{202E}\r\nary".to_owned(),
+            running: false,
+            ok: Some(true),
+            duration_ms: None,
+            preview: String::new(),
+            collapsed: false,
+        }));
+        state.transcript.push(TranscriptEntry::SystemNotice {
+            level: "info".to_owned(),
+            message: "note\x1b\u{9b}\u{202E}\r\nmore".to_owned(),
+        });
+        state.streaming_text = "stream\x1b\u{9b}\u{202E}\r\nbody".to_owned();
+        state.streaming_reasoning = "streaming\x1b\u{9b}\u{202E}\r\nreason".to_owned();
+        state.composer = "input\x1b\u{9b}\u{202E}\r\nline".to_owned();
+        state.slash_suggestions = vec![SlashCommandSpec {
+            name: "/cmd\x1b\u{9b}\u{202E}\r\n",
+            description: "desc\x1b\u{9b}\u{202E}\r\n",
+        }];
+        state.sessions = vec![SessionMetadata {
+            id: SessionId("id\x1b\u{9b}\u{202E}\r\n".to_owned()),
+            title: "title\x1b\u{9b}\u{202E}\r\n".to_owned(),
+            platform: "tui".to_owned(),
+            provider: "prov\x1b\u{9b}\u{202E}\r\n".to_owned(),
+            model: "model\x1b\u{9b}\u{202E}\r\n".to_owned(),
+            cwd: "/tmp".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: now,
+            updated_at: now,
+        }];
+        state.subagents = vec![SubagentItem {
+            child_id: SessionId("child-1".to_owned()),
+            label: "label\x1b\u{9b}\u{202E}\r\n".to_owned(),
+            state: "running\x1b\u{9b}\u{202E}\r\n".to_owned(),
+        }];
+        state.status_banner = Some(("info".to_owned(), "status\x1b\u{9b}\u{202E}\r\n".to_owned()));
+        state.modal = ModalKind::Approval {
+            call_id: "call-3".to_owned(),
+            tool: "tool\x1b\u{9b}\u{202E}\r\n".to_owned(),
+            command: "cmd\x1b\u{9b}\u{202E}\r\n".to_owned(),
+            risk: RiskLevel::High,
+            reason: "why\x1b\u{9b}\u{202E}\r\n".to_owned(),
+            selected: 0,
+        };
+
+        let view = UiView::from_state(&state);
+        let mut entries = view.transcript.iter();
+        match entries.next() {
+            Some(TranscriptView::User(text)) => assert_eq!(text, "user]52;c;x\nnext"),
+            other => panic!("unexpected user entry: {other:?}"),
+        }
+        match entries.next() {
+            Some(TranscriptView::Assistant { text, .. }) => {
+                assert_eq!(text, "assistant[31m\nbody");
+            }
+            other => panic!("unexpected assistant entry: {other:?}"),
+        }
+        match entries.next() {
+            Some(TranscriptView::Reasoning { text, .. }) => {
+                assert_eq!(text, "reasoning\nstep");
+            }
+            other => panic!("unexpected reasoning entry: {other:?}"),
+        }
+        match entries.next() {
+            Some(TranscriptView::Tool(tool)) => {
+                assert_eq!(tool.name, "terminal");
+                assert_eq!(tool.preview, "preview\nline");
+            }
+            other => panic!("unexpected tool entry: {other:?}"),
+        }
+        match entries.next() {
+            Some(TranscriptView::Tool(tool)) => {
+                assert_eq!(tool.name, "summary-tool");
+                assert_eq!(tool.preview, "sumary");
+            }
+            other => panic!("unexpected summary tool entry: {other:?}"),
+        }
+        match entries.next() {
+            Some(TranscriptView::System(text)) => assert_eq!(text, "note\nmore"),
+            other => panic!("unexpected system entry: {other:?}"),
+        }
+        match entries.next() {
+            Some(TranscriptView::Reasoning { text, .. }) => {
+                assert_eq!(text, "streaming\nreason");
+            }
+            other => panic!("unexpected streamed reasoning entry: {other:?}"),
+        }
+        match entries.next() {
+            Some(TranscriptView::Assistant { text, .. }) => {
+                assert_eq!(text, "stream\nbody");
+            }
+            other => panic!("unexpected streamed assistant entry: {other:?}"),
+        }
+        assert!(entries.next().is_none());
+
+        assert_eq!(view.input, "input\nline");
+        assert_eq!(view.slash_suggestions[0].name, "/cmd");
+        assert_eq!(view.slash_suggestions[0].description, "desc");
+        assert_eq!(view.sessions[0].id, "id");
+        assert_eq!(view.sessions[0].title, "title");
+        assert_eq!(view.sessions[0].detail, "prov / model");
+        assert_eq!(view.subagents[0].label, "label");
+        assert_eq!(view.subagents[0].status, "running");
+        assert_eq!(view.status.as_deref(), Some("status"));
+        assert_eq!(view.approval_tool, "tool");
+        assert_eq!(view.approval_action, "cmd");
+        assert_eq!(view.approval_reason, "why");
+        for cleaned in [
+            view.input.clone(),
+            view.streaming_text.clone(),
+            view.reasoning_text.clone(),
+            view.approval_tool.clone(),
+            view.approval_action.clone(),
+            view.approval_reason.clone(),
+        ] {
+            assert!(
+                !cleaned
+                    .chars()
+                    .any(|ch| ch != '\n' && (ch.is_control() || is_format_test_char(ch))),
+                "control or format character leaked: {cleaned:?}"
+            );
+        }
+
+        state.modal = ModalKind::SessionPicker {
+            query: "que\x1b\u{9b}\u{202E}\r\nry".to_owned(),
+            selected: 0,
+        };
+        assert_eq!(UiView::from_state(&state).session_query, "query");
+        state.modal = ModalKind::CommandPalette {
+            query: "pal\x1b\u{9b}\u{202E}\r\nette".to_owned(),
+            selected: 0,
+        };
+        assert_eq!(UiView::from_state(&state).command_query, "palette");
+    }
+
+    #[test]
+    fn approval_modal_wraps_long_values_and_keeps_trailing_arguments() {
+        let palette = test_palette();
+        let mut state = test_state();
+        state.modal = ModalKind::Approval {
+            call_id: "call-short".to_owned(),
+            tool: "terminal".to_owned(),
+            command: "rm -rf target".to_owned(),
+            risk: RiskLevel::High,
+            reason: "destructive command".to_owned(),
+            selected: DEFAULT_APPROVAL_SELECTION,
+        };
+        let view = UiView::from_state(&state);
+        let lines = approval_modal_lines(&view, &palette, None);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts.len(), 9);
+        assert_eq!(texts[0], "⚠  Approval required   [HIGH]");
+        assert_eq!(texts[1], "");
+        assert_eq!(texts[2], "  Tool    terminal");
+        assert_eq!(texts[3], "  Action  rm -rf target");
+        assert_eq!(texts[4], "  Reason  destructive command");
+        assert_eq!(texts[5], "");
+        assert!(texts[6].contains("[1] Approve once"));
+        assert!(texts[6].contains("▸ [3] Deny"));
+        assert_eq!(texts[7], "");
+        assert!(texts[8].contains("Esc deny"));
+
+        let long_action = format!(
+            "kubectl apply {} --context prod --target /prod/primary-db",
+            "a".repeat(400)
+        );
+        let long_reason = format!("policy {} --deny-prod", "b".repeat(400));
+        state.modal = ModalKind::Approval {
+            call_id: "call-long".to_owned(),
+            tool: "terminal".to_owned(),
+            command: long_action,
+            risk: RiskLevel::Critical,
+            reason: long_reason,
+            selected: DEFAULT_APPROVAL_SELECTION,
+        };
+        let mut view = UiView::from_state(&state);
+        view.approval_selected = usize::MAX;
+        let lines = approval_modal_lines(&view, &palette, None);
+        assert!(
+            lines.len() <= APPROVAL_MODAL_INNER_LINES,
+            "approval modal overflowed its usable rows: {}",
+            lines.len()
+        );
+        assert!(
+            lines.iter().all(|line| line.width() <= 68),
+            "approval modal row overflowed"
+        );
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        let joined = texts.join("\n");
+        assert!(joined.contains("…["), "{joined}");
+        assert!(joined.contains("chars omitted]…"), "{joined}");
+        assert!(
+            joined.contains("/prod/primary-db"),
+            "trailing action arguments were hidden:\n{joined}"
+        );
+        assert!(
+            joined.contains("--deny-prod"),
+            "trailing reason text was hidden:\n{joined}"
+        );
+        let choices = texts
+            .iter()
+            .find(|line| line.contains("[1] Approve once"))
+            .expect("approval choices must stay visible");
+        assert!(choices.contains("▸ [3] Deny"), "{choices}");
+        assert_eq!(choices.matches('▸').count(), 1, "{choices}");
+    }
+
+    #[test]
+    fn approval_value_lines_keeps_head_marker_and_tail_within_cap() {
+        let text = format!("{}{}", "A".repeat(50), "B".repeat(50));
+        let three = approval_value_lines(&text, 10, 3);
+        assert_eq!(three.len(), 3);
+        assert_eq!(three[0], "AAAAAAAAAA");
+        assert_eq!(three[1], "…[80 chars omitted]…");
+        assert_eq!(three[2], "BBBBBBBBBB");
+
+        let four = approval_value_lines(&text, 10, 4);
+        assert_eq!(four.len(), 4);
+        assert_eq!(four[0], "AAAAAAAAAA");
+        assert_eq!(four[1], "…[70 chars omitted]…");
+        assert_eq!(four[2], "BBBBBBBBBB");
+        assert_eq!(four[3], "BBBBBBBBBB");
+
+        let two = approval_value_lines(&text, 40, 2);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0], "A".repeat(40));
+        assert!(two[1].starts_with("…["));
+        assert!(two[1].contains("chars omitted]…"));
+        assert!(two[1].ends_with('B'));
+    }
+
+    #[test]
+    fn composer_line_slices_visible_viewport_window() {
+        let palette = test_palette();
+        let mut state = test_state();
+        state.composer = format!("{}tail", "a".repeat(10_000));
+        let mut view = UiView::from_state(&state);
+        view.cursor = 5_000;
+
+        let line = composer_line(&view, &palette, 20);
+        let text = line_text(&line);
+        assert!(text.starts_with("❯ "), "{text:?}");
+        assert!(text.contains('▏'), "{text:?}");
+        assert!(text.matches('…').count() >= 2, "{text:?}");
+        assert!(!text.contains("tail"), "{text:?}");
+        assert!(text.chars().count() <= 24, "{text:?}");
+
+        view.cursor = 10_004;
+        let end_line = composer_line(&view, &palette, 20);
+        let end_text = line_text(&end_line);
+        let (left, right) = end_text.split_once('▏').expect("caret present");
+        assert!(left.starts_with("❯ …"), "{end_text:?}");
+        assert!(left.ends_with("tail"), "{end_text:?}");
+        assert!(right.is_empty(), "{end_text:?}");
+    }
+
+    #[test]
+    fn slash_picker_and_help_truncate_by_display_width() {
+        let palette = test_palette();
+        let mut state = test_state();
+        state.slash_suggestions = vec![SlashCommandSpec {
+            name: "/漢漢漢漢漢漢漢漢漢",
+            description: "漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢",
+        }];
+        let view = UiView::from_state(&state);
+        let slash_lines = slash_popup_lines(&view, &palette, 40);
+        assert_eq!(slash_lines.len(), 1);
+        assert!(slash_lines[0].width() <= 40, "{}", slash_lines[0].width());
+        assert!(line_text(&slash_lines[0]).contains('…'));
+
+        state.slash_suggestions.clear();
+        state.sessions = vec![SessionMetadata {
+            id: SessionId("漢".repeat(30)),
+            title: "漢".repeat(30),
+            platform: "tui".to_owned(),
+            provider: String::new(),
+            model: String::new(),
+            cwd: "/tmp".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }];
+        let view = UiView::from_state(&state);
+        let session_lines = session_picker_lines(&view, &palette);
+        assert!(
+            session_lines.iter().all(|line| line.width() <= 68),
+            "session picker row overflow"
+        );
+        assert!(
+            session_lines
+                .iter()
+                .any(|line| line_text(line).contains('…'))
+        );
+
+        let labels = TuiLabels {
+            help_hotkeys: "漢".repeat(40),
+            help_common_commands: "漢".repeat(40),
+            ..TuiLabels::default()
+        };
+        let help_lines = help_modal_lines(&palette, Some(&labels), 40, 20);
+        assert!(
+            help_lines.iter().all(|line| line.width() <= 40),
+            "help modal row overflow"
+        );
+        let footer = help_lines.last().expect("footer present");
+        assert!(line_text(footer).contains(crate::CRATE_VERSION));
+        assert!(!line_text(footer).contains("漢漢"));
     }
 }

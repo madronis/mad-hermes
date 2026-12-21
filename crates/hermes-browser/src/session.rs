@@ -768,7 +768,7 @@ fn sanitize_history_url(url: &str) -> HermesResult<String> {
 /// The embedded scan is a bounded, linear pass over the input bytes. Malformed
 /// embedded URLs that fail [`Url::parse`] still lose their userinfo, query, and
 /// fragment so secrets cannot survive inside damaged URL tokens.
-fn strip_url_sensitive_parts(text: &str) -> String {
+pub(crate) fn strip_url_sensitive_parts(text: &str) -> String {
     if let Ok(mut parsed) = Url::parse(text)
         && matches!(parsed.scheme(), "http" | "https")
     {

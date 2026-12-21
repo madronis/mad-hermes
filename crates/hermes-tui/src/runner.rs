@@ -24,7 +24,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
-use crate::state::{AppState, ApprovalsCommand, UiAction, sanitize_terminal_inline};
+use crate::state::{AppState, ApprovalsCommand, ModalKind, UiAction, sanitize_terminal_inline};
 
 /// Boxed, object-safe future returned by [`TuiDriver`] methods.
 pub type DriverFuture<'a, T> = Pin<Box<dyn Future<Output = HermesResult<T>> + Send + 'a>>;
@@ -67,14 +67,18 @@ pub trait TuiDriver: Send + Sync {
 
     /// Answer a specific outstanding approval request identified by `call_id`.
     ///
-    /// Defaults to forwarding to [`Self::respond_approval`] so existing drivers
-    /// tracking a single pending prompt remain source-compatible.
+    /// Defaults to failing closed so a driver that cannot route a decision to
+    /// the exact gated call never silently approves or denies a different one.
     fn respond_approval_for_call(
         &self,
         _call_id: &str,
-        choice: ApprovalChoice,
+        _choice: ApprovalChoice,
     ) -> DriverFuture<'_, ()> {
-        self.respond_approval(choice)
+        Box::pin(async {
+            Err(HermesError::Validation(
+                "Call-scoped approval is not supported by the active driver.".to_owned(),
+            ))
+        })
     }
 
     /// Subscribe to live turn, tool, reasoning, and subagent events.
@@ -288,12 +292,14 @@ pub async fn run_interactive_tui(
                     ));
                 }
             },
-            maybe_event = events.recv(), if !events_closed => match maybe_event {
-                Some(event) => {
+            maybe_event = events.recv(), if !events_closed => {
+                if let Some(event) = maybe_event {
                     state.apply_agent_event(event);
                     flush_pending_denials(&mut state, &driver).await;
+                } else {
+                    events_closed = true;
+                    handle_event_stream_closed(&mut state);
                 }
-                None => events_closed = true,
             },
             () = tokio::time::sleep(INPUT_POLL_INTERVAL) => {}
         }
@@ -302,6 +308,16 @@ pub async fn run_interactive_tui(
     terminal.show_cursor()?;
     guard.restore()?;
     Ok(())
+}
+
+/// Mark the active turn idle and surface an error banner when the agent event
+/// stream closes unexpectedly, so the composer cannot stay wedged as busy.
+pub(crate) fn handle_event_stream_closed(state: &mut AppState) {
+    state.is_busy = false;
+    report_driver_error(
+        state,
+        &HermesError::Protocol("the agent event stream closed unexpectedly".to_owned()),
+    );
 }
 
 /// Apply one terminal key press, returning `true` when the user asked to quit.
@@ -402,6 +418,21 @@ pub(crate) async fn dispatch_action(
             // Theme mutation is already reflected in `state.theme` / `state.palette`.
         }
         UiAction::Quit => {
+            let active_approval =
+                if let ModalKind::Approval { call_id, .. } = std::mem::take(&mut state.modal) {
+                    Some(call_id)
+                } else {
+                    None
+                };
+            let mut denial: HermesResult<()> = Ok(());
+            if let Some(call_id) = active_approval {
+                denial = driver
+                    .respond_approval_for_call(&call_id, ApprovalChoice::Deny)
+                    .await;
+            }
+            if let Err(error) = denial {
+                report_driver_error(state, &error);
+            }
             flush_pending_denials(state, driver).await;
             let _ = driver.cancel().await;
             return true;
@@ -556,5 +587,174 @@ mod tests {
         assert!(notice.contains("[REDACTED]"), "{notice}");
         assert!(!notice.contains(&format!("{head}{tail}")), "{notice}");
         assert!(!notice.contains('\u{200F}'), "{notice}");
+    }
+
+    #[derive(Default)]
+    struct NoCallScopeDriver {
+        fallback_calls: std::sync::Mutex<Vec<ApprovalChoice>>,
+    }
+
+    impl TuiDriver for NoCallScopeDriver {
+        fn submit_prompt(&self, _prompt: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn steer(&self, _prompt: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn cancel(&self) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn new_session(&self) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn switch_session(&self, _session_id: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn respond_approval(&self, choice: ApprovalChoice) -> DriverFuture<'_, ()> {
+            self.fallback_calls.lock().unwrap().push(choice);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn subscribe_events(&self) -> DriverFuture<'_, TuiEventReceiver> {
+            let (_tx, rx) = mpsc::channel(1);
+            Box::pin(async move { Ok(rx) })
+        }
+    }
+
+    #[derive(Default)]
+    struct QuitRecordingDriver {
+        operations: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TuiDriver for QuitRecordingDriver {
+        fn submit_prompt(&self, _prompt: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn steer(&self, _prompt: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn cancel(&self) -> DriverFuture<'_, ()> {
+            self.operations.lock().unwrap().push("cancel".to_owned());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn new_session(&self) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn switch_session(&self, _session_id: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn respond_approval(&self, choice: ApprovalChoice) -> DriverFuture<'_, ()> {
+            self.operations
+                .lock()
+                .unwrap()
+                .push(format!("fallback:{choice:?}"));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn respond_approval_for_call(
+            &self,
+            call_id: &str,
+            choice: ApprovalChoice,
+        ) -> DriverFuture<'_, ()> {
+            self.operations
+                .lock()
+                .unwrap()
+                .push(format!("{call_id}:{choice:?}"));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn subscribe_events(&self) -> DriverFuture<'_, TuiEventReceiver> {
+            let (_tx, rx) = mpsc::channel(1);
+            Box::pin(async move { Ok(rx) })
+        }
+    }
+
+    #[tokio::test]
+    async fn default_respond_approval_for_call_fails_closed() {
+        let mut state = notice_state();
+        let driver = std::sync::Arc::new(NoCallScopeDriver::default());
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+
+        let quit = dispatch_action(
+            &mut state,
+            &dyn_driver,
+            UiAction::ApprovalDecision {
+                call_id: "call-1".to_owned(),
+                choice: ApprovalChoice::ApproveOnce,
+            },
+        )
+        .await;
+        assert!(!quit);
+        assert!(driver.fallback_calls.lock().unwrap().is_empty());
+        let (level, message) = state.status_banner.clone().unwrap();
+        assert_eq!(level, "error");
+        assert!(
+            message.contains("Call-scoped approval is not supported by the active driver."),
+            "{message}"
+        );
+
+        let error = dyn_driver
+            .respond_approval_for_call("call-2", ApprovalChoice::Deny)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            HermesError::Validation(ref message)
+                if message == "Call-scoped approval is not supported by the active driver."
+        ));
+    }
+
+    #[tokio::test]
+    async fn quit_denies_active_approval_before_cancel_and_flushes_pending() {
+        let mut state = notice_state();
+        state.apply_agent_event(AgentEvent::ApprovalRequested {
+            call_id: "call-active".to_owned(),
+            tool: "terminal".to_owned(),
+            command_preview: "rm -rf /tmp/a".to_owned(),
+            risk: "high".to_owned(),
+            reason: "destructive".to_owned(),
+        });
+        state.apply_agent_event(AgentEvent::ApprovalRequested {
+            call_id: "call-current".to_owned(),
+            tool: "terminal".to_owned(),
+            command_preview: "rm -rf /tmp/b".to_owned(),
+            risk: "high".to_owned(),
+            reason: "destructive".to_owned(),
+        });
+
+        let driver = std::sync::Arc::new(QuitRecordingDriver::default());
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+        let quit = dispatch_action(&mut state, &dyn_driver, UiAction::Quit).await;
+        assert!(quit);
+        assert_eq!(state.modal, ModalKind::None);
+        assert_eq!(
+            *driver.operations.lock().unwrap(),
+            vec![
+                "call-current:Deny".to_owned(),
+                "call-active:Deny".to_owned(),
+                "cancel".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn event_stream_closure_clears_busy_and_sets_error_banner() {
+        let mut state = notice_state();
+        state.is_busy = true;
+        handle_event_stream_closed(&mut state);
+        assert!(!state.is_busy);
+        let (level, message) = state.status_banner.clone().unwrap();
+        assert_eq!(level, "error");
+        assert!(message.contains("event stream"), "{message}");
     }
 }

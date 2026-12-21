@@ -8,13 +8,19 @@
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+#[cfg(not(unix))]
+use std::io::Write;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+#[cfg(not(unix))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(unix))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{HermesError, HermesResult, ensure_private_dir, open_regular_nofollow};
+#[cfg(unix)]
+use hermes_security::PathPolicy;
 use hermes_security::Redactor;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -52,6 +58,7 @@ const MAX_LOCK_RETRIES: usize = 3;
 const INITIAL_READ_CAPACITY_CAP: usize = 64 * 1024;
 
 /// Monotonic counter combined with PID and timestamp for unique sibling temps.
+#[cfg(not(unix))]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// One immutable, SHA-256-verified revision recorded for a skill.
@@ -84,6 +91,15 @@ impl SkillLedger {
     /// and rejects symlinks or `..` traversal segments.
     pub fn open(root: impl Into<PathBuf>) -> HermesResult<Self> {
         let root = root.into();
+        if root
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(HermesError::Security(format!(
+                "refusing parent-directory traversal in ledger root: {}",
+                root.display()
+            )));
+        }
         ensure_private_dir(&root)?;
         ensure_existing_real_dir(&root, "ledger root")?;
         Ok(Self { root })
@@ -197,14 +213,10 @@ impl SkillLedger {
     /// Rejects corrupt JSON, duplicate/non-monotonic revisions, invalid digests,
     /// oversized indices, or excess entries with [`HermesError::Validation`].
     pub fn history(&self, skill_name: &str) -> HermesResult<Vec<LedgerEntry>> {
-        validate_skill_name(skill_name)?;
-        ensure_existing_real_dir(&self.root, "ledger root")?;
-        let skill_dir = self.root.join(skill_name);
-        match fs::symlink_metadata(&skill_dir) {
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err.into()),
-            Ok(meta) => ensure_meta_is_real_dir(&meta, &skill_dir, "skill ledger directory")?,
-        }
+        let Some(skill_dir) = self.existing_skill_dir(skill_name)? else {
+            return Ok(Vec::new());
+        };
+        let _lock = acquire_skill_lock(&skill_dir)?;
         load_history_in_dir(&skill_dir)
     }
 
@@ -260,7 +272,13 @@ impl SkillLedger {
         skill_name: &str,
         revision: u64,
     ) -> HermesResult<(LedgerEntry, Vec<u8>)> {
-        let entries = self.history(skill_name)?;
+        let Some(skill_dir) = self.existing_skill_dir(skill_name)? else {
+            return Err(HermesError::NotFound(format!(
+                "ledger revision {revision} not found for skill '{skill_name}'"
+            )));
+        };
+        let _lock = acquire_skill_lock(&skill_dir)?;
+        let entries = load_history_in_dir(&skill_dir)?;
         let entry = entries
             .into_iter()
             .find(|item| item.revision == revision)
@@ -270,10 +288,7 @@ impl SkillLedger {
                 ))
             })?;
         validate_sha256_hex(&entry.sha256)?;
-        let blob_path = self
-            .root
-            .join(skill_name)
-            .join(blob_file_name(&entry.sha256));
+        let blob_path = skill_dir.join(blob_file_name(&entry.sha256));
         let Some(bytes) = read_bounded_regular(
             &blob_path,
             MAX_LEDGER_BLOB_BYTES,
@@ -294,6 +309,20 @@ impl SkillLedger {
             )));
         }
         Ok((entry, bytes))
+    }
+
+    fn existing_skill_dir(&self, skill_name: &str) -> HermesResult<Option<PathBuf>> {
+        validate_skill_name(skill_name)?;
+        ensure_existing_real_dir(&self.root, "ledger root")?;
+        let skill_dir = self.root.join(skill_name);
+        match fs::symlink_metadata(&skill_dir) {
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+            Ok(meta) => {
+                ensure_meta_is_real_dir(&meta, &skill_dir, "skill ledger directory")?;
+                Ok(Some(skill_dir))
+            }
+        }
     }
 }
 
@@ -346,6 +375,9 @@ fn ensure_existing_real_dir_tree(dir: &Path, label: &str) -> HermesResult<PathBu
         }
     }
     if !saw_normal {
+        if current.as_os_str().is_empty() {
+            current.push(".");
+        }
         ensure_existing_real_dir(&current, label)?;
     }
     Ok(current)
@@ -529,10 +561,12 @@ fn ensure_writable_regular_or_absent(path: &Path, label: &str) -> HermesResult<(
     }
 }
 
+#[cfg(any(not(unix), test))]
 struct TempFileGuard {
     path: Option<PathBuf>,
 }
 
+#[cfg(any(not(unix), test))]
 impl TempFileGuard {
     const fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
@@ -543,6 +577,7 @@ impl TempFileGuard {
     }
 }
 
+#[cfg(any(not(unix), test))]
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
@@ -812,18 +847,63 @@ fn is_symlink_open_error(lock_path: &Path, _err: &std::io::Error) -> bool {
     fs::symlink_metadata(lock_path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
+#[cfg(unix)]
 fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
+    write_private_atomic_pinned(dir, dest, bytes)
+}
+
+#[cfg(not(unix))]
+fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
+    write_private_atomic_portable(dir, dest, bytes)
+}
+
+#[cfg(unix)]
+fn write_private_atomic_pinned(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
+    let safe_dir = ensure_existing_real_dir_tree(dir, "target directory")?;
+    ensure_writable_regular_or_absent(dest, "write target")?;
+    let Some(file_name) = dest.file_name() else {
+        return Err(HermesError::Validation(
+            "write target must include a file name".to_owned(),
+        ));
+    };
+    let policy = PathPolicy::new(&safe_dir)?;
+    if let Some(file_name) = file_name.to_str() {
+        let (dir_fd, _) = policy.open_dir(Path::new("."))?;
+        PathPolicy::write_atomic_in_dir(&dir_fd, file_name, bytes).map_err(|err| {
+            if err.kind() == ErrorKind::InvalidData {
+                HermesError::Security(format!("refusing unsafe ledger write target: {err}"))
+            } else {
+                HermesError::from(err)
+            }
+        })?;
+    } else {
+        let target = policy.root().join(file_name);
+        let outcome = policy
+            .write_atomic_with_status(&target, bytes, false)
+            .map_err(|err| match err {
+                HermesError::Io(io_err) if io_err.kind() == ErrorKind::InvalidData => {
+                    HermesError::Security(format!("refusing unsafe ledger write target: {io_err}"))
+                }
+                other => other,
+            })?;
+        if outcome.created {
+            use std::os::unix::fs::PermissionsExt;
+
+            let file = policy.open_read(&outcome.path)?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    fsync_directory_best_effort(&safe_dir);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private_atomic_portable(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
     let _ = ensure_existing_real_dir_tree(dir, "target directory")?;
     ensure_writable_regular_or_absent(dest, "write target")?;
 
     let (tmp_path, mut file) = create_unique_private_temp(dir)?;
     let mut guard = TempFileGuard::new(tmp_path.clone());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
@@ -831,9 +911,17 @@ fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<(
     ensure_writable_regular_or_absent(dest, "write target")?;
     fs::rename(&tmp_path, dest)?;
     guard.disarm();
+    fsync_directory_best_effort(dir);
     Ok(())
 }
 
+fn fsync_directory_best_effort(dir: &Path) {
+    if let Ok(handle) = fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
 fn create_unique_private_temp(dir: &Path) -> HermesResult<(PathBuf, fs::File)> {
     let pid = std::process::id();
     let nanos = SystemTime::now()
@@ -1244,5 +1332,48 @@ mod tests {
             guard.disarm();
         }
         assert!(kept.is_file());
+    }
+
+    #[test]
+    fn open_rejects_parent_traversal_before_creating_directories() {
+        let dir = tempdir().unwrap();
+        let bad_root = dir.path().join("missing").join("..").join("ledger");
+        assert!(matches!(
+            SkillLedger::open(&bad_root),
+            Err(HermesError::Security(_))
+        ));
+        assert!(!dir.path().join("missing").exists());
+        assert!(!dir.path().join("ledger").exists());
+    }
+
+    #[test]
+    fn revision_reads_wait_for_the_skill_lock_without_deadlocking() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let dir = tempdir().unwrap();
+        let ledger = Arc::new(SkillLedger::open(dir.path().join("ledger")).unwrap());
+        let entry = ledger.record("locked", b"payload", None).unwrap();
+        let skill_dir = ledger.root().join("locked");
+        let lock = acquire_skill_lock(&skill_dir).unwrap();
+        let worker = Arc::clone(&ledger);
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = worker.load_revision("locked", entry.revision);
+            let _ = done_tx.send(result);
+        });
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(lock);
+        let bytes = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|error| panic!("load_revision did not complete: {error}"))
+            .unwrap_or_else(|error| panic!("load_revision failed: {error}"));
+        assert_eq!(bytes, b"payload");
+        handle
+            .join()
+            .unwrap_or_else(|_| panic!("reader thread panicked"));
     }
 }

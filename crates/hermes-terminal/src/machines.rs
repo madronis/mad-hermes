@@ -609,10 +609,16 @@ mod tests {
             argv,
             vec![
                 "ssh",
+                "-F",
+                "/dev/null",
                 "-o",
                 "BatchMode=yes",
                 "-o",
-                "StrictHostKeyChecking=accept-new",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "PermitLocalCommand=no",
                 "-o",
                 "IdentitiesOnly=yes",
                 "-p",
@@ -621,7 +627,7 @@ mod tests {
                 "/etc/ssh/keys/ops_ed25519",
                 "--",
                 "ops@example.com",
-                "cd -- '/srv/app' && {\npwd\n}",
+                "cd -- '/srv/app' && {\nsh -c 'pwd'\n}",
             ]
         );
 
@@ -633,7 +639,7 @@ mod tests {
         let (tracked, _) = registry.build_terminal("prod-box", 4096, 30).unwrap();
         assert_eq!(
             tracked.build_argv(&req).unwrap().last().map(String::as_str),
-            Some("cd -- '/tmp/tracked' && {\npwd\n}")
+            Some("cd -- '/tmp/tracked' && {\nsh -c 'pwd'\n}")
         );
 
         assert!(matches!(

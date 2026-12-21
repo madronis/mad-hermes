@@ -32,13 +32,19 @@ pub const DEFAULT_MAX_CHECKPOINTS: usize = 50;
 const MAX_CHECKPOINTS_LIMIT: usize = 500;
 /// Maximum number of staged workspace files accepted in a single tree capture.
 const MAX_WORKSPACE_FILES: usize = 10_000;
+/// Maximum size of any regular file accepted into a checkpoint tree (16 MiB).
+const MAX_CHECKPOINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum combined size of files accepted into a checkpoint tree (128 MiB).
+const MAX_CHECKPOINT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+/// Empty object identifier used to enforce create-only checkpoint ref updates.
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Default wall-clock timeout applied to every shadow-git subprocess.
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Grace period spent draining subprocess pipes or reaping a terminated child.
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default maximum stdout or stderr bytes buffered per shadow-git subprocess (256 KiB).
 const MAX_GIT_OUTPUT_BYTES: usize = 256 * 1024;
-/// Maximum `git ls-files -z` output bytes for a full workspace listing (4 MiB).
+/// Maximum stdout bytes for full workspace and checkpoint listings (4 MiB).
 const MAX_LS_FILES_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum characters retained in a redacted git stderr excerpt.
 const MAX_STDERR_CHARS: usize = 512;
@@ -87,6 +93,10 @@ const STAGE_PATHSPECS: &[&str] = &[
     ":(icase,glob,exclude).git/**",
     ":(icase,glob,exclude)**/.git",
     ":(icase,glob,exclude)**/.git/**",
+    ":(icase,exclude).hermes",
+    ":(icase,glob,exclude).hermes/**",
+    ":(icase,glob,exclude)**/.hermes",
+    ":(icase,glob,exclude)**/.hermes/**",
     ":(icase,exclude).ssh",
     ":(icase,glob,exclude).ssh/**",
     ":(icase,glob,exclude)**/.ssh",
@@ -137,10 +147,22 @@ const STAGE_PATHSPECS: &[&str] = &[
     ":(icase,glob,exclude)**/*.p12",
     ":(icase,glob,exclude)*.pfx",
     ":(icase,glob,exclude)**/*.pfx",
-    ":(icase,glob,exclude)*.tfstate",
-    ":(icase,glob,exclude)**/*.tfstate",
+    ":(icase,glob,exclude)*.tfstate*",
+    ":(icase,glob,exclude)**/*.tfstate*",
     ":(icase,glob,exclude)*.tfvars",
     ":(icase,glob,exclude)**/*.tfvars",
+    ":(icase,glob,exclude).docker/config.json",
+    ":(icase,glob,exclude)**/.docker/config.json",
+    ":(icase,glob,exclude).config/gh/hosts.yml",
+    ":(icase,glob,exclude)**/.config/gh/hosts.yml",
+    ":(icase,glob,exclude).envrc.*",
+    ":(icase,glob,exclude)**/.envrc.*",
+    ":(icase,glob,exclude)*.jks",
+    ":(icase,glob,exclude)**/*.jks",
+    ":(icase,glob,exclude)*.keystore",
+    ":(icase,glob,exclude)**/*.keystore",
+    ":(icase,glob,exclude).htpasswd",
+    ":(icase,glob,exclude)**/.htpasswd",
 ];
 
 #[cfg(windows)]
@@ -255,6 +277,172 @@ impl Drop for IndexFileGuard {
     }
 }
 
+/// Return the exact `O_NOFOLLOW` value for the target Unix ABI.
+#[cfg(unix)]
+const fn unix_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    ))]
+    const VALUE: i32 = 0o400;
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+        )
+    ))]
+    const VALUE: i32 = 0o100_000;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        )
+    ))]
+    const VALUE: i32 = 0o400_000;
+
+    #[cfg(all(
+        target_os = "android",
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64")
+    ))]
+    const VALUE: i32 = 0o400_000;
+
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    const VALUE: i32 = 0o400_000;
+
+    #[cfg(target_os = "haiku")]
+    const VALUE: i32 = 0x0008_0000;
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "haiku",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+            )
+        ),
+        all(
+            target_os = "android",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv64",
+            )
+        ),
+    )))]
+    compile_error!("unsupported Unix target for O_NOFOLLOW");
+
+    VALUE
+}
+
+/// Serializes checkpoint operations across processes until the owned file is dropped.
+struct WorkspaceFileLock {
+    _file: fs::File,
+}
+
+impl WorkspaceFileLock {
+    #[cfg(unix)]
+    fn acquire(path: &Path) -> HermesResult<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(unix_o_nofollow());
+        let file = options
+            .open(path)
+            .map_err(|error| sanitize_io_error("open checkpoint workspace lock", error.kind()))?;
+        if !file
+            .metadata()
+            .map_err(|error| sanitize_io_error("inspect checkpoint workspace lock", error.kind()))?
+            .is_file()
+        {
+            return Err(HermesError::Security(
+                "checkpoint workspace lock is not a regular file".to_owned(),
+            ));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| {
+                sanitize_io_error("protect checkpoint workspace lock", error.kind())
+            })?;
+        file.lock()
+            .map_err(|error| sanitize_io_error("lock checkpoint workspace", error.kind()))?;
+        Ok(Self { _file: file })
+    }
+
+    #[cfg(not(unix))]
+    fn acquire(path: &Path) -> HermesResult<Self> {
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(HermesError::Security(
+                "refusing symlink checkpoint workspace lock".to_owned(),
+            ));
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(path)
+            .map_err(|error| sanitize_io_error("open checkpoint workspace lock", error.kind()))?;
+        file.lock()
+            .map_err(|error| sanitize_io_error("lock checkpoint workspace", error.kind()))?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// Manages per-workspace bare shadow-git checkpoints scoped by session.
 #[derive(Debug, Clone)]
 pub struct CheckpointManager {
@@ -269,7 +457,8 @@ impl CheckpointManager {
     ///
     /// `max_checkpoints` is clamped to `1..=500` (use [`DEFAULT_MAX_CHECKPOINTS`] for the
     /// default cap of `50`). Missing store directories are created lazily with `0700`
-    /// permissions on the first [`Self::snapshot`].
+    /// permissions on the first lock-acquiring store operation (such as [`Self::snapshot`],
+    /// [`Self::list`], [`Self::diff`], or [`Self::rollback`]).
     pub fn new(hermes_home: PathBuf, max_checkpoints: usize) -> HermesResult<Self> {
         reject_parent_dir(&hermes_home, "hermes home")?;
         let _ = reject_symlink_dir_if_exists(&hermes_home, "hermes home")?;
@@ -293,6 +482,22 @@ impl CheckpointManager {
         self.max_checkpoints
     }
 
+    async fn acquire_workspace_file_lock(
+        &self,
+        workspace_canon: &Path,
+    ) -> HermesResult<WorkspaceFileLock> {
+        let checkpoints_root = self.checkpoints_root();
+        let store_root = self.store_root();
+        let lock_path = store_root.join(format!("{}.lock", workspace_repo_hash(workspace_canon)));
+        tokio::task::spawn_blocking(move || {
+            ensure_private_dir(&checkpoints_root)?;
+            ensure_private_dir(&store_root)?;
+            WorkspaceFileLock::acquire(&lock_path)
+        })
+        .await
+        .map_err(|error| HermesError::Tool(format!("checkpoint lock task failed: {error}")))?
+    }
+
     /// Capture a shadow-git snapshot of `workspace` for `(session_id, turn)`.
     ///
     /// Returns `Ok(None)` when a checkpoint already exists for `(session_id, turn)`
@@ -309,6 +514,7 @@ impl CheckpointManager {
         let sanitized_session = sanitize_session_id(session_id)?;
         let _guard = self.lock.lock().await;
         let workspace_canon = validate_workspace(workspace)?;
+        let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
         let git = resolve_git_binary()?;
         let shadow_dir = self.ensure_shadow_repo(&git, &workspace_canon).await?;
 
@@ -352,7 +558,7 @@ impl CheckpointManager {
 
         let id = format!("{turn}-1");
         let created_at_epoch_secs = OffsetDateTime::now_utc().unix_timestamp();
-        let clean_summary = sanitize_inline(summary, MAX_SUMMARY_CHARS);
+        let clean_summary = redact_summary(summary);
         let meta = CheckpointMeta {
             id: id.clone(),
             session_id: session_id.to_owned(),
@@ -397,7 +603,7 @@ impl CheckpointManager {
                 workspace: Some(&workspace_canon),
                 cwd: &workspace_canon,
                 index_file: None,
-                args: os_args(&["update-ref", "--", &full_ref, &commit]),
+                args: os_args(&["update-ref", "--", &full_ref, &commit, ZERO_OID]),
             },
             "update-ref",
         )
@@ -426,8 +632,8 @@ impl CheckpointManager {
 
     /// List checkpoints for `(workspace, session_id)` ordered newest first.
     ///
-    /// This method is strictly read-only and returns an empty vector when no shadow
-    /// repository has been created for `workspace` yet.
+    /// This method never modifies workspace files or checkpoint refs and returns an empty
+    /// vector when no shadow repository has been created for `workspace` yet.
     pub async fn list(
         &self,
         workspace: &Path,
@@ -436,6 +642,7 @@ impl CheckpointManager {
         let sanitized_session = sanitize_session_id(session_id)?;
         let _guard = self.lock.lock().await;
         let workspace_canon = validate_workspace(workspace)?;
+        let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
         let Some(shadow_dir) = self.existing_shadow_dir(&workspace_canon)? else {
             return Ok(Vec::new());
         };
@@ -462,11 +669,11 @@ impl CheckpointManager {
         session_id: &str,
         checkpoint_id: &str,
     ) -> HermesResult<CheckpointDiff> {
-        validate_diff_session_id(session_id)?;
         validate_checkpoint_id(checkpoint_id)?;
         let sanitized_session = sanitize_session_id(session_id)?;
         let _guard = self.lock.lock().await;
         let workspace_canon = validate_workspace(workspace)?;
+        let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
         let Some(shadow_dir) = self.existing_shadow_dir(&workspace_canon)? else {
             return Err(HermesError::NotFound(
                 "checkpoint not found for session".to_owned(),
@@ -505,10 +712,10 @@ impl CheckpointManager {
         workspace: &Path,
         session_id: &str,
     ) -> HermesResult<Option<CheckpointDiff>> {
-        validate_diff_session_id(session_id)?;
         let sanitized_session = sanitize_session_id(session_id)?;
         let _guard = self.lock.lock().await;
         let workspace_canon = validate_workspace(workspace)?;
+        let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
         let Some(shadow_dir) = self.existing_shadow_dir(&workspace_canon)? else {
             return Ok(None);
         };
@@ -563,6 +770,7 @@ impl CheckpointManager {
         let sanitized_session = sanitize_session_id(session_id)?;
         let _guard = self.lock.lock().await;
         let workspace_canon = validate_workspace(workspace)?;
+        let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
         let Some(shadow_dir) = self.existing_shadow_dir(&workspace_canon)? else {
             return Err(HermesError::NotFound(format!(
                 "checkpoint '{checkpoint_id}' not found for session"
@@ -598,7 +806,7 @@ impl CheckpointManager {
             self.max_workspace_files,
         )
         .await?;
-        let added_out = run_git(
+        let added_out = run_git_large_output(
             &GitInvocation {
                 binary: &git,
                 shadow_dir: &shadow_dir,
@@ -620,7 +828,7 @@ impl CheckpointManager {
         .await?;
         let added_paths = parse_nul_paths(&added_out)?;
 
-        let tree_entries = run_git(
+        let tree_entries = run_git_large_output(
             &GitInvocation {
                 binary: &git,
                 shadow_dir: &shadow_dir,
@@ -663,6 +871,7 @@ impl CheckpointManager {
         let sanitized_session = sanitize_session_id(session_id)?;
         let _guard = self.lock.lock().await;
         let workspace_canon = validate_workspace(workspace)?;
+        let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
         let Some(shadow_dir) = self.existing_shadow_dir(&workspace_canon)? else {
             return Ok(0);
         };
@@ -835,12 +1044,105 @@ pub fn undo_hint(info: &CheckpointInfo) -> String {
     )
 }
 
+fn validate_workspace_tree_bounds(
+    workspace_canon: &Path,
+    max_workspace_files: usize,
+) -> HermesResult<()> {
+    validate_workspace_tree_bounds_with_limits(
+        workspace_canon,
+        max_workspace_files,
+        MAX_CHECKPOINT_FILE_BYTES,
+        MAX_CHECKPOINT_TOTAL_BYTES,
+    )
+}
+
+fn validate_workspace_tree_bounds_with_limits(
+    workspace: &Path,
+    max_workspace_files: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> HermesResult<()> {
+    let workspace_canon = fs::canonicalize(workspace).map_err(|error| {
+        sanitize_io_error("canonicalize workspace for bounds check", error.kind())
+    })?;
+    let root_meta = fs::symlink_metadata(&workspace_canon)
+        .map_err(|error| sanitize_io_error("inspect workspace for bounds check", error.kind()))?;
+    if !root_meta.is_dir() {
+        return Err(HermesError::Validation(
+            "workspace bounds root is not a directory".to_owned(),
+        ));
+    }
+
+    let max_walk_entries = max_workspace_files.saturating_mul(2).max(1);
+    let mut pending = vec![workspace_canon.clone()];
+    let mut visited_entries = 0usize;
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory)
+            .map_err(|error| sanitize_io_error("walk workspace for bounds check", error.kind()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                sanitize_io_error("read workspace entry for bounds check", error.kind())
+            })?;
+            visited_entries = visited_entries.saturating_add(1);
+            if visited_entries > max_walk_entries {
+                return Err(HermesError::Validation(format!(
+                    "workspace exceeds checkpoint metadata walk limit ({max_walk_entries} entries)"
+                )));
+            }
+
+            let path = entry.path();
+            let relative = path.strip_prefix(&workspace_canon).map_err(|_| {
+                HermesError::Security("workspace bounds walk escaped its root".to_owned())
+            })?;
+            let meta = fs::symlink_metadata(&path).map_err(|error| {
+                sanitize_io_error("inspect workspace entry for bounds check", error.kind())
+            })?;
+            if meta.is_dir() {
+                if !is_excluded_checkpoint_directory(relative) {
+                    pending.push(path);
+                }
+                continue;
+            }
+            if is_protected_credential_path(relative) {
+                continue;
+            }
+            if !meta.is_file() && !meta.file_type().is_symlink() {
+                continue;
+            }
+
+            file_count = file_count.saturating_add(1);
+            if file_count > max_workspace_files {
+                return Err(HermesError::Validation(format!(
+                    "workspace contains more than {max_workspace_files} checkpoint files"
+                )));
+            }
+            if meta.is_file() && meta.len() > max_file_bytes {
+                return Err(HermesError::Validation(format!(
+                    "workspace file exceeds checkpoint per-file limit ({max_file_bytes} bytes)"
+                )));
+            }
+            total_bytes = total_bytes.checked_add(meta.len()).ok_or_else(|| {
+                HermesError::Validation("workspace checkpoint byte count overflowed".to_owned())
+            })?;
+            if total_bytes > max_total_bytes {
+                return Err(HermesError::Validation(format!(
+                    "workspace exceeds checkpoint total byte limit ({max_total_bytes} bytes)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn stage_workspace_tree(
     git: &Path,
     shadow_dir: &Path,
     workspace_canon: &Path,
     max_workspace_files: usize,
 ) -> HermesResult<String> {
+    validate_workspace_tree_bounds(workspace_canon, max_workspace_files)?;
     let index_guard = IndexFileGuard::new(shadow_dir);
     let mut add_args = os_args(&["add", "-A", "--"]);
     add_args.extend(STAGE_PATHSPECS.iter().copied().map(OsString::from));
@@ -915,7 +1217,7 @@ async fn list_locked(
     sanitized_session: &str,
 ) -> HermesResult<Vec<CheckpointEntry>> {
     let prefix = format!("{REF_PREFIX}/{sanitized_session}");
-    let out = run_git(
+    let out = run_git_large_output(
         &GitInvocation {
             binary: git,
             shadow_dir,
@@ -959,8 +1261,9 @@ async fn prune_locked(
         return Ok(0);
     }
     let mut removed = 0usize;
+    let mut removal_error = None;
     for entry in &entries[max_checkpoints..] {
-        let _ = run_git(
+        if let Err(error) = run_git(
             &GitInvocation {
                 binary: git,
                 shadow_dir,
@@ -971,8 +1274,31 @@ async fn prune_locked(
             },
             "update-ref",
         )
-        .await?;
+        .await
+        {
+            removal_error = Some(error);
+            break;
+        }
         removed += 1;
+    }
+    if removed > 0
+        && let Err(error) = run_git(
+            &GitInvocation {
+                binary: git,
+                shadow_dir,
+                workspace: Some(workspace_canon),
+                cwd: workspace_canon,
+                index_file: None,
+                args: os_args(&["prune", "--expire=now"]),
+            },
+            "prune",
+        )
+        .await
+    {
+        tracing::warn!(error = %error, "git prune after checkpoint deletion failed");
+    }
+    if let Some(error) = removal_error {
+        return Err(error);
     }
     Ok(removed)
 }
@@ -1019,7 +1345,7 @@ fn parse_ref_listing(
                 commit: commit.to_owned(),
                 created_at_epoch_secs: meta.created_at_epoch_secs,
                 workspace: workspace.to_path_buf(),
-                summary: meta.summary,
+                summary: redact_summary(&meta.summary),
             },
         });
     }
@@ -1139,6 +1465,16 @@ async fn run_git(inv: &GitInvocation<'_>, label: &str) -> HermesResult<Vec<u8>> 
     Ok(bytes)
 }
 
+async fn run_git_large_output(inv: &GitInvocation<'_>, label: &str) -> HermesResult<Vec<u8>> {
+    let (bytes, exceeded) = run_git_capped(inv, label, MAX_LS_FILES_OUTPUT_BYTES).await?;
+    if exceeded {
+        return Err(HermesError::Tool(format!(
+            "git {label} stdout exceeded limit ({MAX_LS_FILES_OUTPUT_BYTES} bytes)"
+        )));
+    }
+    Ok(bytes)
+}
+
 async fn run_git_capped(
     inv: &GitInvocation<'_>,
     label: &str,
@@ -1208,12 +1544,59 @@ async fn run_git_capped(
 }
 
 #[cfg(unix)]
+fn current_unix_uid() -> Option<u32> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::sync::OnceLock;
+
+    static CURRENT_UID: OnceLock<Option<u32>> = OnceLock::new();
+    *CURRENT_UID.get_or_init(|| {
+        if let Ok(process) = fs::metadata("/proc/self") {
+            return Some(process.uid());
+        }
+
+        let probe = std::env::temp_dir().join(format!(".hermes-uid-{}", Uuid::new_v4()));
+        let mut options = fs::OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(unix_o_nofollow());
+        let uid = match options.open(&probe) {
+            Ok(file) => file.metadata().ok().map(|meta| meta.uid()),
+            Err(_) => None,
+        };
+        let _ = fs::remove_file(probe);
+        uid
+    })
+}
+
+#[cfg(unix)]
+fn has_safe_unix_owner(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = meta.uid();
+    owner == 0 || current_unix_uid().is_some_and(|uid| owner == uid)
+}
+
+#[cfg(unix)]
 fn is_safe_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
-    fs::metadata(path).is_ok_and(|meta| {
-        let mode = meta.permissions().mode();
-        meta.is_file() && (mode & 0o111 != 0) && (mode & 0o002 == 0)
+    let Ok(canonical) = fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(meta) = fs::symlink_metadata(&canonical) else {
+        return false;
+    };
+    let mode = meta.permissions().mode();
+    if !meta.is_file() || mode & 0o111 == 0 || mode & 0o022 != 0 || !has_safe_unix_owner(&meta) {
+        return false;
+    }
+    let Some(parent) = canonical.parent() else {
+        return false;
+    };
+    fs::symlink_metadata(parent).is_ok_and(|meta| {
+        meta.is_dir() && meta.permissions().mode() & 0o022 == 0 && has_safe_unix_owner(&meta)
     })
 }
 
@@ -1221,9 +1604,14 @@ fn is_safe_executable_file(path: &Path) -> bool {
 fn is_safe_search_dir(dir: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
-    dir.is_absolute()
-        && fs::metadata(dir)
-            .is_ok_and(|meta| meta.is_dir() && (meta.permissions().mode() & 0o002 == 0))
+    if !dir.is_absolute() {
+        return false;
+    }
+    fs::canonicalize(dir)
+        .and_then(fs::symlink_metadata)
+        .is_ok_and(|meta| {
+            meta.is_dir() && (meta.permissions().mode() & 0o022 == 0) && has_safe_unix_owner(&meta)
+        })
 }
 
 fn resolve_git_binary() -> HermesResult<PathBuf> {
@@ -1359,11 +1747,7 @@ fn validate_diff_session_id(session_id: &str) -> HermesResult<()> {
 }
 
 fn sanitize_session_id(session_id: &str) -> HermesResult<String> {
-    if session_id.trim().is_empty() {
-        return Err(HermesError::Validation(
-            "session id must not be empty".to_owned(),
-        ));
-    }
+    validate_diff_session_id(session_id)?;
     let mut prefix = String::with_capacity(session_id.len().clamp(1, MAX_SESSION_PREFIX_LEN));
     for ch in session_id.chars() {
         if prefix.len() >= MAX_SESSION_PREFIX_LEN {
@@ -1402,6 +1786,39 @@ fn is_valid_oid(value: &str) -> bool {
     (40..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Whether a character is an invisible Unicode format (`Cf`) or bidi character.
+const fn is_bidi_or_format(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
 fn sanitize_inline(input: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0usize;
@@ -1412,12 +1829,46 @@ fn sanitize_inline(input: &str, max_chars: usize) -> String {
         if matches!(ch, '\r' | '\n' | '\t') {
             out.push(' ');
             count += 1;
-        } else if !ch.is_control() {
+        } else if !ch.is_control() && !is_bidi_or_format(ch) {
             out.push(ch);
             count += 1;
         }
     }
     out.trim().to_owned()
+}
+
+fn sanitize_summary(input: &str) -> String {
+    const REDACTION_MARKER: &str = "[REDACTED]";
+
+    let extended = sanitize_inline(
+        input,
+        MAX_SUMMARY_CHARS + REDACTION_MARKER.len().saturating_sub(1),
+    );
+    let Some((boundary, _)) = extended.char_indices().nth(MAX_SUMMARY_CHARS) else {
+        return extended;
+    };
+    let (prefix, suffix) = extended.split_at(boundary);
+    let mut bounded = prefix.to_owned();
+    for split in (1..REDACTION_MARKER.len()).rev() {
+        let (marker_prefix, marker_suffix) = REDACTION_MARKER.split_at(split);
+        if prefix.ends_with(marker_prefix) && suffix.starts_with(marker_suffix) {
+            bounded.truncate(bounded.len() - marker_prefix.len());
+            break;
+        }
+    }
+    bounded.trim_end().to_owned()
+}
+
+fn redact_summary(summary: &str) -> String {
+    const SPLIT_SECRET_MARGIN_CHARS: usize = 512;
+
+    let redacted = Redactor::redact_text(summary, None);
+    let sanitized = sanitize_inline(
+        &redacted,
+        MAX_SUMMARY_CHARS.saturating_add(SPLIT_SECRET_MARGIN_CHARS),
+    );
+    let redacted = Redactor::redact_text(&sanitized, None);
+    sanitize_summary(&redacted)
 }
 
 #[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
@@ -1444,8 +1895,12 @@ fn parse_nul_paths(bytes: &[u8]) -> HermesResult<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn protected_credential_component(name: &str) -> bool {
-    const DIRECTORIES: &[&str] = &[".git", ".ssh", ".aws", ".kube", "secrets"];
+fn protected_credential_directory(name: &str) -> bool {
+    const DIRECTORIES: &[&str] = &[".git", ".hermes", ".ssh", ".aws", ".kube", "secrets"];
+    DIRECTORIES.contains(&name.to_ascii_lowercase().as_str())
+}
+
+fn protected_credential_file_path(name_or_path: &str) -> bool {
     const FILES: &[&str] = &[
         ".npmrc",
         ".netrc",
@@ -1453,9 +1908,11 @@ fn protected_credential_component(name: &str) -> bool {
         ".pgpass",
         ".pypirc",
         ".git-credentials",
+        ".htpasswd",
         "auth.json",
         "kubeconfig",
     ];
+    const NESTED_PATHS: &[&str] = &[".docker/config.json", ".config/gh/hosts.yml"];
     const PREFIXES: &[&str] = &["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
     const SUFFIXES: &[&str] = &[
         ".kubeconfig",
@@ -1463,30 +1920,74 @@ fn protected_credential_component(name: &str) -> bool {
         ".key",
         ".p12",
         ".pfx",
-        ".tfstate",
         ".tfvars",
+        ".jks",
+        ".keystore",
     ];
 
-    let folded = name.to_ascii_lowercase();
-    DIRECTORIES.contains(&folded.as_str())
-        || FILES.contains(&folded.as_str())
-        || folded == ".env"
-        || folded.starts_with(".env.")
-        || folded == ".envrc"
-        || folded.starts_with(".env-")
-        || PREFIXES.iter().any(|prefix| folded.starts_with(prefix))
-        || SUFFIXES.iter().any(|suffix| folded.ends_with(suffix))
+    let folded = name_or_path.to_ascii_lowercase().replace('\\', "/");
+    let leaf = folded.rsplit('/').next().unwrap_or(folded.as_str());
+    FILES.contains(&leaf)
+        || leaf == ".env"
+        || leaf.starts_with(".env.")
+        || leaf == ".envrc"
+        || leaf.starts_with(".envrc.")
+        || leaf.starts_with(".env-")
+        || PREFIXES.iter().any(|prefix| leaf.starts_with(prefix))
+        || SUFFIXES.iter().any(|suffix| leaf.ends_with(suffix))
+        || leaf.contains(".tfstate")
+        || NESTED_PATHS.iter().any(|path| {
+            folded
+                .strip_suffix(path)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+        })
 }
 
-/// Return whether any component of `rel` names credential material that must
-/// never be staged, diffed, restored, or deleted by checkpoint operations.
-fn is_protected_credential_path(rel: &Path) -> bool {
-    rel.components().any(|component| match component {
-        Component::Normal(part) => part.to_str().is_none_or(protected_credential_component),
-        Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir => {
-            true
+fn is_excluded_checkpoint_directory(rel: &Path) -> bool {
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return true;
+                };
+                if protected_credential_directory(part) {
+                    return true;
+                }
+            }
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => return true,
         }
-    })
+    }
+    false
+}
+
+/// Return whether a relative path names credential material that must never be
+/// staged, diffed, restored, or deleted by checkpoint operations.
+fn is_protected_credential_path(rel: &Path) -> bool {
+    let mut normalized = String::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return true;
+                };
+                if protected_credential_directory(part) {
+                    return true;
+                }
+                if !normalized.is_empty() {
+                    normalized.push('/');
+                }
+                normalized.push_str(part);
+            }
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => return true,
+        }
+    }
+    protected_credential_file_path(&normalized)
 }
 
 fn is_unsafe_or_protected_rel_path(rel: &Path) -> bool {
@@ -1503,10 +2004,22 @@ fn is_unsafe_or_protected_rel_path(rel: &Path) -> bool {
     !saw_normal || is_protected_credential_path(rel)
 }
 
+/// Without descriptor-relative `unlinkat`, safe stdlib Rust cannot atomically pin the
+/// parent and leaf. These checks narrow the race, but a concurrently malicious workspace
+/// writer can still replace a component between the final verification and `remove_file`.
 fn remove_workspace_file_safely(workspace: &Path, rel: &Path) -> HermesResult<()> {
     if is_unsafe_or_protected_rel_path(rel) {
         return Ok(());
     }
+    let workspace_meta = fs::symlink_metadata(workspace)
+        .map_err(|error| sanitize_io_error("inspect workspace removal root", error.kind()))?;
+    if workspace_meta.file_type().is_symlink() || !workspace_meta.is_dir() {
+        return Err(HermesError::Security(
+            "workspace removal root must be a real directory".to_owned(),
+        ));
+    }
+    let workspace_canon = fs::canonicalize(workspace)
+        .map_err(|error| sanitize_io_error("canonicalize workspace removal root", error.kind()))?;
     let components: Vec<&OsStr> = rel
         .components()
         .filter_map(|component| match component {
@@ -1518,10 +2031,10 @@ fn remove_workspace_file_safely(workspace: &Path, rel: &Path) -> HermesResult<()
         return Ok(());
     };
 
-    let mut cursor = workspace.to_path_buf();
+    let mut parent_path = workspace_canon.clone();
     for parent in parents {
-        cursor.push(parent);
-        match fs::symlink_metadata(&cursor) {
+        parent_path.push(parent);
+        match fs::symlink_metadata(&parent_path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(HermesError::Security(
                     "refusing to delete through symlinked workspace directory".to_owned(),
@@ -1539,20 +2052,63 @@ fn remove_workspace_file_safely(workspace: &Path, rel: &Path) -> HermesResult<()
         }
     }
 
-    cursor.push(leaf);
-    match fs::symlink_metadata(&cursor) {
-        Ok(meta) if meta.is_dir() => Ok(()),
-        Ok(_) => match fs::remove_file(&cursor) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(sanitize_io_error(
-                "remove post-checkpoint file",
+    let leaf_path = parent_path.join(leaf);
+    let leaf_meta = match fs::symlink_metadata(&leaf_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(sanitize_io_error(
+                "inspect post-checkpoint file",
                 error.kind(),
-            )),
-        },
+            ));
+        }
+    };
+    if leaf_meta.is_dir() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if leaf_meta.file_type().is_symlink()
+        && fs::metadata(&leaf_path).is_ok_and(|meta| meta.is_dir())
+    {
+        return Ok(());
+    }
+
+    let parent_meta = fs::symlink_metadata(&parent_path)
+        .map_err(|error| sanitize_io_error("verify workspace removal parent", error.kind()))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(HermesError::Security(
+            "workspace removal parent must be a real directory".to_owned(),
+        ));
+    }
+    let canonical_parent = fs::canonicalize(&parent_path)
+        .map_err(|error| sanitize_io_error("verify workspace removal parent", error.kind()))?;
+    let canonical_meta = fs::symlink_metadata(&canonical_parent)
+        .map_err(|error| sanitize_io_error("inspect canonical removal parent", error.kind()))?;
+    #[cfg(unix)]
+    let same_parent = {
+        use std::os::unix::fs::MetadataExt;
+        canonical_meta.dev() == parent_meta.dev() && canonical_meta.ino() == parent_meta.ino()
+    };
+    #[cfg(windows)]
+    let same_parent = canonical_parent
+        .as_os_str()
+        .eq_ignore_ascii_case(parent_path.as_os_str());
+    #[cfg(not(any(unix, windows)))]
+    let same_parent = canonical_parent == parent_path;
+    if !canonical_meta.is_dir()
+        || canonical_meta.file_type().is_symlink()
+        || !same_parent
+        || !canonical_parent.starts_with(&workspace_canon)
+    {
+        return Err(HermesError::Security(
+            "workspace removal parent changed or escaped its root".to_owned(),
+        ));
+    }
+    match fs::remove_file(&leaf_path) {
+        Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(sanitize_io_error(
-            "inspect post-checkpoint file",
+            "remove post-checkpoint file",
             error.kind(),
         )),
     }
@@ -1608,7 +2164,7 @@ mod tests {
         let manager = CheckpointManager::new(home.clone(), DEFAULT_MAX_CHECKPOINTS).unwrap();
         assert_eq!(manager.max_checkpoints(), DEFAULT_MAX_CHECKPOINTS);
         assert_eq!(manager.list(&workspace, "sess-1").await.unwrap().len(), 0);
-        assert!(!home.exists());
+        assert!(home.join("checkpoints").join("store").is_dir());
 
         let first = manager
             .snapshot(&workspace, "sess-1", 1, "initial\nsnapshot")
@@ -2084,5 +2640,515 @@ mod tests {
         assert!(truncated);
         assert!(!bounded.contains("sk-"));
         assert!(!bounded.contains("aaaaaaaa"));
+    }
+
+    #[test]
+    fn summary_strips_format_characters_and_preserves_redaction_markers() {
+        const MARKER: &str = "[REDACTED]";
+
+        let fixture = ["sk-", "abcdefghij1234567890XYZ"].concat();
+        let split_secret = fixture.replacen('-', "-\u{200B}", 1);
+        let cleaned = redact_summary(&format!("prefix {split_secret}\u{202E}"));
+        assert_eq!(cleaned, "prefix [REDACTED]");
+
+        let prefix = "x".repeat(MAX_SUMMARY_CHARS - 4);
+        let bounded = redact_summary(&format!("{prefix} {split_secret}"));
+        assert!(bounded.chars().count() <= MAX_SUMMARY_CHARS);
+        assert!(!bounded.contains(&fixture));
+        assert!(!bounded.contains('\u{200B}'));
+        for split in 1..MARKER.len() {
+            assert!(!bounded.ends_with(&MARKER[..split]));
+        }
+
+        let exact_prefix = "y".repeat(MAX_SUMMARY_CHARS - MARKER.len() - 1);
+        let exact = redact_summary(&format!("{exact_prefix} {split_secret}"));
+        assert_eq!(exact.chars().count(), MAX_SUMMARY_CHARS);
+        assert!(exact.ends_with(MARKER));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux_x86_64_nofollow_matches_abi() {
+        assert_eq!(unix_o_nofollow(), 0o400_000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_git_listing_output_exceeds_legacy_cap_without_truncation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let fake_git = temp.path().join("fake-git");
+        fs::write(&fake_git, "#!/bin/sh\nprintf '%*s' 300000 '' | tr ' ' x\n").unwrap();
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+        let invocation = GitInvocation {
+            binary: &fake_git,
+            shadow_dir: temp.path(),
+            workspace: Some(temp.path()),
+            cwd: temp.path(),
+            index_file: None,
+            args: Vec::new(),
+        };
+
+        assert!(run_git(&invocation, "listing").await.is_err());
+        let output = run_git_large_output(&invocation, "listing").await.unwrap();
+        assert!(output.len() > MAX_GIT_OUTPUT_BYTES);
+        assert_eq!(output.len(), 300_000);
+        assert!(output.len() < MAX_LS_FILES_OUTPUT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn summary_is_redacted_before_commit_metadata_and_checkpoint_info() {
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("tracked.txt"), "contents").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let fixture = ["sk-", "abcdefghij1234567890XYZ"].concat();
+        let checkpoint = manager
+            .snapshot(
+                &workspace,
+                "sess-redaction",
+                1,
+                &format!("release {fixture}\nnext"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!checkpoint.summary.contains(&fixture));
+        assert!(checkpoint.summary.contains("[REDACTED]"));
+
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let shadow_dir = manager
+            .existing_shadow_dir(&workspace_canon)
+            .unwrap()
+            .unwrap();
+        let metadata = run_git(
+            &GitInvocation {
+                binary: &git,
+                shadow_dir: &shadow_dir,
+                workspace: Some(&workspace_canon),
+                cwd: &workspace_canon,
+                index_file: None,
+                args: os_args(&["show", "-s", "--format=%B", &checkpoint.commit]),
+            },
+            "show",
+        )
+        .await
+        .unwrap();
+        let metadata = String::from_utf8(metadata).unwrap();
+        assert!(!metadata.contains(&fixture));
+        assert!(metadata.contains("[REDACTED]"));
+        let persisted: CheckpointMeta = serde_json::from_str(metadata.trim()).unwrap();
+        assert_eq!(persisted.summary, checkpoint.summary);
+        assert_eq!(
+            redact_summary(&format!("token {fixture}")),
+            "token [REDACTED]"
+        );
+    }
+
+    #[tokio::test]
+    async fn distinct_managers_serialize_concurrent_snapshot_creation() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("tracked.txt"), "one").unwrap();
+        let first_manager = CheckpointManager::new(home.clone(), 5).unwrap();
+        let second_manager = CheckpointManager::new(home.clone(), 5).unwrap();
+
+        let (first, second) = tokio::join!(
+            first_manager.snapshot(&workspace, "sess-concurrent", 1, "first"),
+            second_manager.snapshot(&workspace, "sess-concurrent", 1, "second")
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_ne!(first.is_some(), second.is_some());
+        let listed = first_manager
+            .list(&workspace, "sess-concurrent")
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "1-1");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let workspace_canon = validate_workspace(&workspace).unwrap();
+            let lock_path = home
+                .join("checkpoints")
+                .join("store")
+                .join(format!("{}.lock", workspace_repo_hash(&workspace_canon)));
+            assert_eq!(
+                fs::metadata(lock_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_lock_rejects_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("tracked.txt"), "contents").unwrap();
+        let manager = CheckpointManager::new(home.clone(), 5).unwrap();
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let store = home.join("checkpoints").join("store");
+        fs::create_dir_all(&store).unwrap();
+        let target = temp.path().join("lock-target");
+        fs::write(&target, "do not follow").unwrap();
+        symlink(
+            &target,
+            store.join(format!("{}.lock", workspace_repo_hash(&workspace_canon))),
+        )
+        .unwrap();
+
+        assert!(
+            manager
+                .snapshot(&workspace, "sess-lock", 1, "reject")
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(target).unwrap(), "do not follow");
+    }
+
+    #[tokio::test]
+    async fn pruning_refs_also_prunes_unreachable_objects() {
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let manager = CheckpointManager::new(home, 1).unwrap();
+        for turn in 1..=2_u64 {
+            fs::write(workspace.join("tracked.txt"), format!("turn-{turn}")).unwrap();
+            let _ = manager
+                .snapshot(&workspace, "sess-prune", turn, "step")
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let shadow_dir = manager
+            .existing_shadow_dir(&workspace_canon)
+            .unwrap()
+            .unwrap();
+        let shadow_arg = format!("--git-dir={}", shadow_dir.to_string_lossy());
+        fs::write(workspace.join("orphan.bin"), "unreachable object").unwrap();
+        let orphan = run_test_git(
+            &git,
+            &workspace,
+            &[shadow_arg.as_str(), "hash-object", "-w", "orphan.bin"],
+        );
+        fs::remove_file(workspace.join("orphan.bin")).unwrap();
+        let orphan_path = shadow_dir
+            .join("objects")
+            .join(&orphan[..2])
+            .join(&orphan[2..]);
+        assert!(orphan_path.exists());
+
+        fs::write(workspace.join("tracked.txt"), "turn-3").unwrap();
+        let _ = manager
+            .snapshot(&workspace, "sess-prune", 3, "step")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!orphan_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_removal_rejects_symlink_ancestors_and_unlinks_leaves() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("nested.txt"), "keep nested").unwrap();
+        symlink(&outside, workspace.join("linked-dir")).unwrap();
+        assert!(
+            remove_workspace_file_safely(&workspace, Path::new("linked-dir/nested.txt")).is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("nested.txt")).unwrap(),
+            "keep nested"
+        );
+
+        fs::write(outside.join("leaf.txt"), "keep leaf").unwrap();
+        symlink(outside.join("leaf.txt"), workspace.join("linked-file")).unwrap();
+        remove_workspace_file_safely(&workspace, Path::new("linked-file")).unwrap();
+        assert_eq!(
+            fs::read_to_string(outside.join("leaf.txt")).unwrap(),
+            "keep leaf"
+        );
+        assert!(fs::symlink_metadata(workspace.join("linked-file")).is_err());
+
+        fs::write(workspace.join("ordinary.txt"), "remove").unwrap();
+        remove_workspace_file_safely(&workspace, Path::new("ordinary.txt")).unwrap();
+        assert!(!workspace.join("ordinary.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rollback_unlinks_leaf_symlink_without_touching_external_target() {
+        use std::os::unix::fs::symlink;
+
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let outside = temp.path().join("outside.txt");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(&outside, "external contents").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let checkpoint = manager
+            .snapshot(&workspace, "sess-symlink", 1, "empty")
+            .await
+            .unwrap()
+            .unwrap();
+        let link = workspace.join("post-checkpoint-link");
+        symlink(&outside, &link).unwrap();
+
+        let _ = manager
+            .rollback(&workspace, "sess-symlink", &checkpoint.id)
+            .await
+            .unwrap();
+        assert!(fs::symlink_metadata(link).is_err());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "external contents");
+    }
+
+    #[test]
+    fn credential_named_directories_do_not_bypass_workspace_bounds() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(workspace.join("foo.keystore")).unwrap();
+        let oversized = workspace.join("foo.keystore").join("oversize.bin");
+        fs::write(&oversized, vec![b'x'; 17]).unwrap();
+        assert!(!is_protected_credential_path(Path::new(
+            "foo.keystore/oversize.bin"
+        )));
+        assert!(validate_workspace_tree_bounds_with_limits(&workspace, 10, 16, 128).is_err());
+
+        fs::remove_dir_all(workspace.join("foo.keystore")).unwrap();
+        for name in ["one.bin", "two.bin", "three.bin"] {
+            write_fixture(&workspace, &format!(".env.d/{name}"), "x");
+        }
+        assert!(validate_workspace_tree_bounds_with_limits(&workspace, 2, 16, 128).is_err());
+    }
+
+    #[tokio::test]
+    async fn rollback_cleans_non_credentials_inside_credential_named_directories() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let checkpoint = manager
+            .snapshot(&workspace, "sess-credential-dirs", 1, "empty")
+            .await
+            .unwrap()
+            .unwrap();
+        write_fixture(&workspace, "foo.keystore/added.bin", "remove");
+        write_fixture(&workspace, ".env.d/added.txt", "remove");
+        write_fixture(&workspace, "foo.keystore/private.key", "preserve");
+
+        let _ = manager
+            .rollback(&workspace, "sess-credential-dirs", &checkpoint.id)
+            .await
+            .unwrap();
+        assert!(!workspace.join("foo.keystore").join("added.bin").exists());
+        assert!(!workspace.join(".env.d").join("added.txt").exists());
+        assert_eq!(
+            fs::read_to_string(workspace.join("foo.keystore").join("private.key")).unwrap(),
+            "preserve"
+        );
+    }
+
+    #[tokio::test]
+    async fn expanded_credential_paths_are_excluded_from_snapshots() {
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let credentials = [
+            "terraform.tfstate.backup",
+            "nested/prod.tfstate.backup",
+            ".docker/config.json",
+            "nested/.docker/config.json",
+            ".config/gh/hosts.yml",
+            "nested/.config/gh/hosts.yml",
+            ".envrc.local",
+            "nested/.envrc.production",
+            "certificate.jks",
+            "nested/certificate.JKS",
+            "certificate.keystore",
+            "nested/certificate.keystore",
+            ".htpasswd",
+            "nested/.htpasswd",
+        ];
+        let allowed = [
+            "tracked.txt",
+            "config.json",
+            "hosts.yml",
+            ".docker/allowed.txt",
+            ".config/gh/allowed.yml",
+        ];
+        for relative in credentials.iter().chain(allowed.iter()) {
+            write_fixture(&workspace, relative, "contents");
+        }
+        let checkpoint = manager
+            .snapshot(&workspace, "sess-expanded-credentials", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let shadow_dir = manager
+            .existing_shadow_dir(&workspace_canon)
+            .unwrap()
+            .unwrap();
+        let tree = run_git_large_output(
+            &GitInvocation {
+                binary: &git,
+                shadow_dir: &shadow_dir,
+                workspace: Some(&workspace_canon),
+                cwd: &workspace_canon,
+                index_file: None,
+                args: os_args(&["ls-tree", "-r", "--name-only", &checkpoint.commit]),
+            },
+            "ls-tree",
+        )
+        .await
+        .unwrap();
+        let tree = String::from_utf8(tree).unwrap();
+        for relative in credentials {
+            assert!(
+                is_protected_credential_path(Path::new(relative)),
+                "credential was not classified as protected: {relative}"
+            );
+            assert!(
+                !tree.lines().any(|path| path == relative),
+                "credential entered checkpoint tree: {relative}"
+            );
+        }
+        for relative in allowed {
+            assert!(tree.lines().any(|path| path == relative));
+            assert!(!is_protected_credential_path(Path::new(relative)));
+        }
+    }
+
+    #[tokio::test]
+    async fn all_checkpoint_operations_validate_session_ids_consistently() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        for invalid in [
+            "",
+            "current",
+            "CURRENT",
+            ":",
+            "bad/id",
+            "bad session",
+            "../sess",
+        ] {
+            assert!(
+                manager
+                    .snapshot(temp.path(), invalid, 1, "invalid")
+                    .await
+                    .is_err(),
+                "snapshot accepted {invalid:?}"
+            );
+            assert!(manager.list(temp.path(), invalid).await.is_err());
+            assert!(manager.rollback(temp.path(), invalid, "1-1").await.is_err());
+            assert!(manager.prune(temp.path(), invalid).await.is_err());
+            assert!(manager.diff(temp.path(), invalid, "1-1").await.is_err());
+            assert!(manager.session_diff(temp.path(), invalid).await.is_err());
+        }
+        assert!(validate_diff_session_id("valid.session-1_test").is_ok());
+    }
+
+    #[test]
+    fn workspace_bounds_reject_oversized_files_and_total_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("oversized.bin"), vec![b'x'; 17]).unwrap();
+        assert!(validate_workspace_tree_bounds_with_limits(&workspace, 10, 16, 128).is_err());
+
+        fs::remove_file(workspace.join("oversized.bin")).unwrap();
+        fs::write(workspace.join("first.bin"), vec![b'x'; 6]).unwrap();
+        fs::write(workspace.join("second.bin"), vec![b'y'; 6]).unwrap();
+        assert!(validate_workspace_tree_bounds_with_limits(&workspace, 10, 16, 10).is_err());
+
+        fs::remove_file(workspace.join("first.bin")).unwrap();
+        fs::remove_file(workspace.join("second.bin")).unwrap();
+        fs::write(workspace.join(".env"), vec![b'z'; 64]).unwrap();
+        validate_workspace_tree_bounds_with_limits(&workspace, 10, 1, 1).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_resolution_rejects_writable_files_and_parents() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            current_unix_uid(),
+            Some(fs::metadata(temp.path()).unwrap().uid())
+        );
+        let executable = temp.path().join("git");
+        fs::write(&executable, "executable").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_safe_executable_file(&executable));
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!is_safe_executable_file(&executable));
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(!is_safe_executable_file(&executable));
+
+        let sticky_dir = temp.path().join("sticky-bin");
+        let sticky_git = sticky_dir.join("git");
+        fs::create_dir_all(&sticky_dir).unwrap();
+        fs::write(&sticky_git, "executable").unwrap();
+        fs::set_permissions(&sticky_git, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(!is_safe_executable_file(&sticky_git));
+
+        let search_dir = temp.path().join("bin");
+        fs::create_dir_all(&search_dir).unwrap();
+        fs::set_permissions(&search_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_safe_search_dir(&search_dir));
+        fs::set_permissions(&search_dir, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!is_safe_search_dir(&search_dir));
+        fs::set_permissions(&search_dir, fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(!is_safe_search_dir(&search_dir));
+
+        let system_git = Path::new("/usr/bin/git");
+        if system_git.exists() {
+            assert!(is_safe_executable_file(system_git));
+        }
+        if let Ok(resolved) = resolve_git_binary() {
+            assert!(is_safe_executable_file(&resolved));
+        }
     }
 }

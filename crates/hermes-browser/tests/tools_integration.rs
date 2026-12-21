@@ -580,7 +580,7 @@ async fn computer_use_screenshots_and_annotations_redact_and_cleanup() {
     assert_eq!(annotated["image_base64"], PNG_BASE64);
 
     let commands = transport.commands().await;
-    assert_eq!(commands.len(), 4);
+    assert_eq!(commands.len(), 5);
     assert_eq!(commands[1].method, "Runtime.evaluate");
     assert!(
         commands[1].params["expression"]
@@ -588,10 +588,12 @@ async fn computer_use_screenshots_and_annotations_redact_and_cleanup() {
             .unwrap()
             .contains("note.textContent=")
     );
-    assert_eq!(commands[2].method, "Page.captureScreenshot");
-    assert_eq!(commands[2].params["captureBeyondViewport"], true);
+    assert_eq!(commands[2].method, "Page.getLayoutMetrics");
+    assert_eq!(commands[3].method, "Page.captureScreenshot");
+    assert_eq!(commands[3].params["captureBeyondViewport"], true);
+    assert!(commands[3].params["clip"].is_object());
     assert!(
-        commands[3].params["expression"]
+        commands[4].params["expression"]
             .as_str()
             .unwrap()
             .contains("note.remove()")
@@ -1331,32 +1333,41 @@ async fn browser_tool_with_cdp_config_lazily_connects_and_opens_tabs() {
             .map(|c| c.method.as_str())
             .collect::<Vec<_>>(),
         vec![
-            "Target.createBrowserContext",
             "Fetch.enable",
+            "Target.setAutoAttach",
+            "Browser.setDownloadBehavior",
+            "Target.createBrowserContext",
             "Target.getTargets",
             "Target.createTarget",
             "Target.attachToTarget",
             "Page.enable",
             "Fetch.enable",
             "Target.setAutoAttach",
+            "Browser.setDownloadBehavior",
             "Page.navigate",
         ]
     );
-    assert_eq!(commands[1].session_id, None);
-    assert_eq!(commands[4].params["flatten"], true);
-    assert!(commands[5].session_id.is_some());
-    assert_eq!(commands[6].session_id, commands[5].session_id);
-    assert_eq!(commands[7].session_id, commands[5].session_id);
+    assert_eq!(commands[0].session_id, None);
+    assert_eq!(commands[2].params, json!({"behavior": "deny"}));
+    assert_eq!(commands[6].params["flatten"], true);
+    assert!(commands[7].session_id.is_some());
+    assert_eq!(commands[8].session_id, commands[7].session_id);
+    assert_eq!(commands[9].session_id, commands[7].session_id);
     assert_eq!(
-        commands[7].params,
+        commands[9].params,
         json!({
             "autoAttach": true,
             "waitForDebuggerOnStart": true,
             "flatten": true,
         })
     );
-    assert_eq!(commands[8].session_id, commands[5].session_id);
-    assert_eq!(commands[8].params["url"], target);
+    assert_eq!(commands[10].params["behavior"], "deny");
+    assert_eq!(
+        commands[10].params["browserContextId"],
+        commands[5].params["browserContextId"]
+    );
+    assert_eq!(commands[11].session_id, commands[7].session_id);
+    assert_eq!(commands[11].params["url"], target);
     let info = sessions
         .info(ctx.session_id.as_str(), "main")
         .await

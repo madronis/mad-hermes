@@ -2068,6 +2068,7 @@ mod tests {
         assert!(!fork_err.to_string().contains('\u{202E}'), "{fork_err}");
 
         // Removing the workspace makes `undo` preserve `NotFound` without leaking path or secret.
+        *fixture.driver.active_session.write().await = SessionId(format!("missing-{opaque}"));
         std::fs::remove_dir_all(&fixture.workspace).unwrap();
         let undo_err = fixture.driver.undo().await.unwrap_err();
         let undo_text = undo_err.to_string();

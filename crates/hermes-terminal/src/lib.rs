@@ -691,17 +691,26 @@ mod tests {
             "--security-opt=no-new-privileges",
             "--pids-limit=256",
             "--memory=512m",
+            "--memory-swap=512m",
+            "--cpus=1",
+            "--ulimit=nofile=1024:1024",
+            "--user=65534:65534",
             "-i",
+            "--entrypoint=sh",
         ] {
             assert!(
                 argv.iter().any(|argument| argument == flag),
                 "missing {flag}"
             );
         }
-        assert_eq!(argv[10], "alpine:3.20");
-        assert_eq!(argv[11], "sh");
-        assert_eq!(argv[12], "-c");
-        assert_eq!(argv[13], "echo hello");
+        let image_index = argv
+            .iter()
+            .position(|argument| argument == "alpine:3.20")
+            .unwrap();
+        assert_eq!(argv[image_index - 1], "--entrypoint=sh");
+        assert_eq!(argv[image_index + 1], "-c");
+        assert_eq!(argv[image_index + 2], "echo hello");
+        assert!(!argv.iter().any(|argument| argument == "sh"));
     }
 
     #[test]
@@ -722,13 +731,19 @@ mod tests {
             argv,
             vec![
                 "ssh",
+                "-F",
+                "/dev/null",
                 "-o",
                 "BatchMode=yes",
                 "-o",
-                "StrictHostKeyChecking=accept-new",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "PermitLocalCommand=no",
                 "--",
                 "ops@example.com",
-                "echo remote",
+                "sh -c 'echo remote'",
             ]
         );
         assert_eq!(terminal.kind(), TerminalBackendKind::Ssh);
@@ -764,7 +779,7 @@ mod tests {
         assert!(argv.contains(&"2202".to_owned()));
         assert_eq!(
             argv.last().map(String::as_str),
-            Some("cd -- '/srv/edge' && {\nuptime\n}")
+            Some("cd -- '/srv/edge' && {\nsh -c 'uptime'\n}")
         );
     }
 
@@ -964,14 +979,25 @@ mod tests {
         };
         let event = ProcessCompletionEvent {
             id: info.id.clone(),
+            session_id: info.session_id.clone(),
             command: info.command.clone(),
             state: info.state,
             duration_ms: 1,
             output_tail: "ok".to_owned(),
         };
         let encoded = serde_json::to_string(&event).unwrap();
+        assert!(encoded.contains("\"session_id\":\"session-1\""));
         let decoded: ProcessCompletionEvent = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, event);
+
+        let legacy = ProcessCompletionEvent {
+            session_id: String::new(),
+            ..event
+        };
+        let encoded = serde_json::to_string(&legacy).unwrap();
+        assert!(!encoded.contains("session_id"));
+        let decoded: ProcessCompletionEvent = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, legacy);
     }
 
     #[test]
@@ -1243,23 +1269,26 @@ mod tests {
 
     #[test]
     fn remote_adapters_report_configured_limits() {
-        for (timeout, expected_timeout, output) in [
-            (30, 30, 512),
-            (300, 300, 4096),
-            (0, 1, 128),
-            (u64::MAX, MAX_TIMEOUT_SECS, 1024),
+        let max_output = crate::adapters::MAX_OUTPUT_BYTES;
+        for (timeout, expected_timeout, output, expected_output) in [
+            (30, 30, 512, 512),
+            (300, 300, 4096, 4096),
+            (0, 1, 128, 128),
+            (u64::MAX, MAX_TIMEOUT_SECS, 1024, 1024),
+            (0, 1, 0, 1),
+            (u64::MAX, MAX_TIMEOUT_SECS, usize::MAX, max_output),
         ] {
             let docker = DockerTerminal::with_limits("alpine:3.20", timeout, output);
             assert_eq!(docker.max_timeout_secs(), expected_timeout);
-            assert_eq!(docker.max_output_bytes(), Some(output));
+            assert_eq!(docker.max_output_bytes(), Some(expected_output));
 
             let ssh = SshTerminal::with_limits("ops@example.com", timeout, output);
             assert_eq!(ssh.max_timeout_secs(), expected_timeout);
-            assert_eq!(ssh.max_output_bytes(), Some(output));
+            assert_eq!(ssh.max_output_bytes(), Some(expected_output));
 
             let k8s = KubernetesTerminal::with_limits("sandbox", "runner-1", timeout, output);
             assert_eq!(k8s.max_timeout_secs(), expected_timeout);
-            assert_eq!(k8s.max_output_bytes(), Some(output));
+            assert_eq!(k8s.max_output_bytes(), Some(expected_output));
         }
     }
 }

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
+use hermes_core::config::MAX_TERMINAL_OUTPUT_BYTES;
 use hermes_core::{HermesError, HermesResult, TerminalBackendKind, TerminalConfig};
 use hermes_security::boundary::{BoundaryFacts, DockerBoundaryConfig, derive_boundary_facts};
 
@@ -21,6 +22,18 @@ pub const DEFAULT_KUBERNETES_POD: &str = "hermes-terminal";
 
 /// In-container mount target for the optional Docker workspace bind mount.
 pub const DEFAULT_DOCKER_MOUNT_TARGET: &str = "/workspace";
+
+/// Maximum accepted captured output bound for remote terminal backends (16 MiB).
+pub(crate) const MAX_OUTPUT_BYTES: usize = MAX_TERMINAL_OUTPUT_BYTES;
+
+/// Default non-root UID:GID used by hardened Docker containers.
+pub const DEFAULT_DOCKER_USER: &str = "65534:65534";
+
+/// Default CPU quota emitted for hardened Docker containers.
+pub const DEFAULT_DOCKER_CPUS: &str = "1";
+
+/// Default open-file descriptor ceiling emitted for hardened Docker containers.
+pub const DEFAULT_DOCKER_NOFILE_LIMIT: &str = "1024:1024";
 
 /// Default Docker container memory ceiling in megabytes.
 pub const DEFAULT_DOCKER_MEMORY_MB: u32 = 512;
@@ -65,6 +78,7 @@ impl DockerTerminal {
     ///
     /// The workspace bind mount starts unset and the memory and PID ceilings
     /// start at [`DEFAULT_DOCKER_MEMORY_MB`] and [`DEFAULT_DOCKER_PIDS_LIMIT`].
+    /// The output bound is clamped to `1..=MAX_OUTPUT_BYTES`.
     pub fn with_limits(
         image: impl Into<String>,
         default_timeout_secs: u64,
@@ -73,7 +87,7 @@ impl DockerTerminal {
         Self {
             image: image.into(),
             default_timeout_secs,
-            default_max_output_bytes,
+            default_max_output_bytes: default_max_output_bytes.clamp(1, MAX_OUTPUT_BYTES),
             workspace_mount: None,
             memory_mb: DEFAULT_DOCKER_MEMORY_MB,
             pids_limit: DEFAULT_DOCKER_PIDS_LIMIT,
@@ -160,6 +174,11 @@ impl DockerTerminal {
     }
 
     /// Build a pure, hardened Docker argv for inspection and unit testing.
+    ///
+    /// The container always runs as the non-root [`DEFAULT_DOCKER_USER`], with
+    /// a memory ceiling that also pins `--memory-swap` to the same value, a
+    /// bounded CPU quota, a bounded open-file descriptor ulimit, and `sh` as
+    /// an explicit entrypoint.
     pub fn build_argv(&self, req: &ExecRequest) -> HermesResult<Vec<String>> {
         validate_docker_image(&self.image)?;
         let mut argv = vec![
@@ -172,6 +191,10 @@ impl DockerTerminal {
             "--security-opt=no-new-privileges".to_owned(),
             format!("--pids-limit={}", self.pids_limit),
             format!("--memory={}m", self.memory_mb),
+            format!("--memory-swap={}m", self.memory_mb),
+            format!("--cpus={DEFAULT_DOCKER_CPUS}"),
+            format!("--ulimit=nofile={DEFAULT_DOCKER_NOFILE_LIMIT}"),
+            format!("--user={DEFAULT_DOCKER_USER}"),
             "-i".to_owned(),
         ];
         if let Some((configured, read_only)) = &self.workspace_mount {
@@ -189,8 +212,8 @@ impl DockerTerminal {
             argv.push("-w".to_owned());
             argv.push(DEFAULT_DOCKER_MOUNT_TARGET.to_owned());
         }
+        argv.push("--entrypoint=sh".to_owned());
         argv.push(self.image.clone());
-        argv.push("sh".to_owned());
         argv.push("-c".to_owned());
         argv.push(req.command.clone());
         Ok(argv)
@@ -304,7 +327,8 @@ impl SshTerminal {
     /// Create an SSH backend with explicit defaults.
     ///
     /// Optional port, identity-file, and remote working-directory settings
-    /// default to `None` and can be attached with the `with_*` builders.
+    /// default to `None` and can be attached with the `with_*` builders. The
+    /// output bound is clamped to `1..=MAX_OUTPUT_BYTES`.
     pub fn with_limits(
         target: impl Into<String>,
         default_timeout_secs: u64,
@@ -313,7 +337,7 @@ impl SshTerminal {
         Self {
             target: target.into(),
             default_timeout_secs,
-            default_max_output_bytes,
+            default_max_output_bytes: default_max_output_bytes.clamp(1, MAX_OUTPUT_BYTES),
             port: None,
             identity_file: None,
             default_cwd: None,
@@ -346,7 +370,8 @@ impl SshTerminal {
     ///
     /// When a request carries its own `cwd`, that path takes precedence for
     /// the call. Otherwise commands are wrapped as a compound group
-    /// `cd -- '<escaped>' && {\n<command>\n}` using POSIX single-quote escaping.
+    /// `cd -- '<escaped>' && {\nsh -c '<escaped command>'\n}` using POSIX
+    /// single-quote escaping.
     pub fn with_default_cwd(mut self, default_cwd: impl Into<String>) -> HermesResult<Self> {
         let default_cwd = default_cwd.into();
         validate_remote_cwd(&default_cwd)?;
@@ -370,14 +395,24 @@ impl SshTerminal {
     }
 
     /// Build a pure SSH argv for inspection and unit testing.
+    ///
+    /// User and system SSH configuration is ignored with `-F /dev/null`, host
+    /// keys must already be known (`StrictHostKeyChecking=yes`), and
+    /// port-forwarding plus local-command execution are disabled.
     pub fn build_argv(&self, req: &ExecRequest) -> HermesResult<Vec<String>> {
         validate_ssh_target(&self.target)?;
         let mut argv = vec![
             "ssh".to_owned(),
+            "-F".to_owned(),
+            "/dev/null".to_owned(),
             "-o".to_owned(),
             "BatchMode=yes".to_owned(),
             "-o".to_owned(),
-            "StrictHostKeyChecking=accept-new".to_owned(),
+            "StrictHostKeyChecking=yes".to_owned(),
+            "-o".to_owned(),
+            "ClearAllForwardings=yes".to_owned(),
+            "-o".to_owned(),
+            "PermitLocalCommand=no".to_owned(),
         ];
         if self.identity_file.is_some() {
             argv.push("-o".to_owned());
@@ -415,7 +450,16 @@ impl SshTerminal {
 
     /// Compose the remote command, prefixing a POSIX-escaped `cd` when an
     /// effective working directory is configured for the call.
+    ///
+    /// Commands always run through POSIX `sh -c` with single-quote escaping,
+    /// and empty or whitespace-only commands are rejected before any remote
+    /// shell can interpret them.
     fn remote_command(&self, req: &ExecRequest) -> Result<String, TerminalErr> {
+        if req.command.trim().is_empty() {
+            return Err(TerminalErr::InvalidRequest(
+                "SSH command must not be empty".to_owned(),
+            ));
+        }
         let effective_cwd = match req.cwd.as_deref() {
             Some(path) => Some(path.to_str().ok_or_else(|| {
                 TerminalErr::InvalidRequest(
@@ -424,17 +468,13 @@ impl SshTerminal {
             })?),
             None => self.default_cwd.as_deref(),
         };
+        let command = format!("sh -c {}", posix_single_quote(&req.command));
         let Some(cwd) = effective_cwd else {
-            return Ok(req.command.clone());
+            return Ok(command);
         };
-        if req.command.trim().is_empty() {
-            return Err(TerminalErr::InvalidRequest(
-                "SSH command must not be empty".to_owned(),
-            ));
-        }
         validate_remote_cwd(cwd)?;
-        let escaped = cwd.replace('\'', "'\\''");
-        Ok(format!("cd -- '{escaped}' && {{\n{}\n}}", req.command))
+        let escaped = posix_single_quote(cwd);
+        Ok(format!("cd -- {escaped} && {{\n{command}\n}}"))
     }
 }
 
@@ -489,6 +529,8 @@ impl KubernetesTerminal {
     }
 
     /// Create a Kubernetes backend with explicit timeout and output bounds.
+    ///
+    /// The output bound is clamped to `1..=MAX_OUTPUT_BYTES`.
     pub fn with_limits(
         namespace: impl Into<String>,
         pod: impl Into<String>,
@@ -500,7 +542,7 @@ impl KubernetesTerminal {
             pod: pod.into(),
             container: None,
             default_timeout_secs,
-            default_max_output_bytes,
+            default_max_output_bytes: default_max_output_bytes.clamp(1, MAX_OUTPUT_BYTES),
         }
     }
 
@@ -744,7 +786,7 @@ fn validate_docker_image(image: &str) -> Result<(), TerminalErr> {
 /// Host directories that must never be exposed, even partially, as a Docker
 /// workspace bind mount (including macOS canonical `/private/*` aliases and
 /// container runtime state directories).
-const DOCKER_MOUNT_BLOCKED_ROOTS: [&str; 24] = [
+const DOCKER_MOUNT_BLOCKED_ROOTS: [&str; 26] = [
     "/etc",
     "/proc",
     "/sys",
@@ -758,6 +800,7 @@ const DOCKER_MOUNT_BLOCKED_ROOTS: [&str; 24] = [
     "/lib64",
     "/run",
     "/var/run",
+    "/var/log",
     "/var/lib/docker",
     "/var/lib/containerd",
     "/var/lib/kubelet",
@@ -767,6 +810,7 @@ const DOCKER_MOUNT_BLOCKED_ROOTS: [&str; 24] = [
     "/private/var/run",
     "/private/var/root",
     "/private/var/db",
+    "/private/var/log",
     "/private/var/lib/docker",
     "/private/var/lib/containerd",
 ];
@@ -784,10 +828,24 @@ const DOCKER_MOUNT_BLOCKED_EXACT: [&str; 7] = [
     "/private/var",
 ];
 
-/// Credential directory names rejected case-insensitively as any component of
-/// a mount source.
-const DOCKER_MOUNT_BLOCKED_COMPONENTS: [&str; 6] =
-    [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".codex"];
+/// Direct-user home roots whose children (`/home/<user>`, `/Users/<user>`) are
+/// entire user home directories and must never be mounted.
+const DOCKER_MOUNT_BLOCKED_HOME_ROOTS: [&str; 2] = ["/home", "/Users"];
+
+/// Credential directory and file names rejected case-insensitively as any
+/// component of a mount source.
+const DOCKER_MOUNT_BLOCKED_COMPONENTS: [&str; 10] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".codex",
+    ".git-credentials",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+];
 
 fn contains_forbidden_mount_char(value: &str) -> bool {
     value.chars().any(|character| {
@@ -796,6 +854,11 @@ fn contains_forbidden_mount_char(value: &str) -> bool {
 }
 
 fn check_docker_mount_blocklist(path: &Path) -> HermesResult<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    check_docker_mount_blocklist_with_home(path, home.as_deref())
+}
+
+fn check_docker_mount_blocklist_with_home(path: &Path, home: Option<&Path>) -> HermesResult<()> {
     for exact in DOCKER_MOUNT_BLOCKED_EXACT {
         if path == Path::new(exact) {
             return Err(HermesError::Security(format!(
@@ -811,6 +874,22 @@ fn check_docker_mount_blocklist(path: &Path) -> HermesResult<()> {
             )));
         }
     }
+    for root in DOCKER_MOUNT_BLOCKED_HOME_ROOTS {
+        if is_direct_child_of(path, Path::new(root)) {
+            return Err(HermesError::Security(format!(
+                "docker workspace mount source {} is an entire user home directory under {root} and must not be mounted",
+                path.display()
+            )));
+        }
+    }
+    if let Some(home) = home
+        && is_same_host_path(path, home)
+    {
+        return Err(HermesError::Security(format!(
+            "docker workspace mount source {} is the current user home directory and must not be mounted",
+            path.display()
+        )));
+    }
     for component in path.components() {
         if let Component::Normal(segment) = component
             && let Some(segment) = segment.to_str()
@@ -819,12 +898,37 @@ fn check_docker_mount_blocklist(path: &Path) -> HermesResult<()> {
                 .any(|blocked| segment.eq_ignore_ascii_case(blocked))
         {
             return Err(HermesError::Security(format!(
-                "docker workspace mount source {} must not expose credential directory '{segment}'",
+                "docker workspace mount source {} must not expose credential path '{segment}'",
                 path.display()
             )));
         }
     }
     Ok(())
+}
+
+/// Return whether `path` has `parent` as its exact parent directory.
+fn is_direct_child_of(path: &Path, parent: &Path) -> bool {
+    let mut path_components = path.components();
+    let mut parent_components = parent.components();
+    loop {
+        match (parent_components.next(), path_components.next()) {
+            (None, Some(Component::Normal(_))) => return path_components.next().is_none(),
+            (Some(expected), Some(actual)) if expected == actual => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Return whether two host paths refer to the same location, comparing
+/// canonical forms when both paths exist.
+fn is_same_host_path(path: &Path, other: &Path) -> bool {
+    if path == other {
+        return true;
+    }
+    match (std::fs::canonicalize(path), std::fs::canonicalize(other)) {
+        (Ok(path), Ok(other)) => path == other,
+        _ => false,
+    }
 }
 
 fn revalidate_configured_docker_mount(configured: &Path) -> HermesResult<PathBuf> {
@@ -846,8 +950,10 @@ fn revalidate_configured_docker_mount(configured: &Path) -> HermesResult<PathBuf
 /// stripped before calling `symlink_metadata` so POSIX `lstat(2)` does not
 /// dereference a trailing-slash symlink; `symlink_metadata` must report an
 /// existing non-symlink directory; the canonicalized path must repeat those
-/// character rules and pass [`check_docker_mount_blocklist`]. The canonical
-/// path is returned on success so callers mount exactly what was checked.
+/// character rules and pass [`check_docker_mount_blocklist`], which also
+/// rejects entire user home directories (`/home/<user>`, `/Users/<user>`, and
+/// `$HOME`). The canonical path is returned on success so callers mount
+/// exactly what was checked.
 fn validate_docker_mount_source(path: &Path) -> HermesResult<PathBuf> {
     let Some(raw) = path.to_str() else {
         return Err(HermesError::Validation(
@@ -995,6 +1101,11 @@ pub(crate) fn validated_ssh_identity(identity_file: &Path) -> Result<&str, Termi
     Ok(identity)
 }
 
+/// Quote `value` as one literal POSIX shell word using single quotes.
+fn posix_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 pub(crate) fn validate_remote_cwd(cwd: &str) -> Result<(), TerminalErr> {
     if cwd.trim().is_empty() {
         return Err(TerminalErr::InvalidRequest(
@@ -1014,6 +1125,13 @@ pub(crate) fn validate_remote_cwd(cwd: &str) -> Result<(), TerminalErr> {
     if cwd.chars().any(char::is_control) {
         return Err(TerminalErr::InvalidRequest(
             "remote working directory must not contain control characters".to_owned(),
+        ));
+    }
+    // A trailing backslash would escape the closing single quote in fish and
+    // other non-POSIX shells that interpret escapes inside single quotes.
+    if cwd.trim_end().ends_with('\\') {
+        return Err(TerminalErr::InvalidRequest(
+            "remote working directory must not end with a backslash".to_owned(),
         ));
     }
     Ok(())
@@ -1092,7 +1210,7 @@ mod tests {
     }
 
     #[test]
-    fn ssh_without_options_keeps_legacy_argv() {
+    fn ssh_without_options_emits_hardened_argv() {
         let terminal = SshTerminal::with_limits("ops@example.com", 10, 128);
         let argv = terminal.build_argv(&request("echo remote")).unwrap();
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -1100,13 +1218,19 @@ mod tests {
             argv,
             vec![
                 "ssh",
+                "-F",
+                "/dev/null",
                 "-o",
                 "BatchMode=yes",
                 "-o",
-                "StrictHostKeyChecking=accept-new",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "PermitLocalCommand=no",
                 "--",
                 "ops@example.com",
-                "echo remote",
+                "sh -c 'echo remote'",
             ]
         );
     }
@@ -1127,10 +1251,16 @@ mod tests {
             argv,
             vec![
                 "ssh",
+                "-F",
+                "/dev/null",
                 "-o",
                 "BatchMode=yes",
                 "-o",
-                "StrictHostKeyChecking=accept-new",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "PermitLocalCommand=no",
                 "-o",
                 "IdentitiesOnly=yes",
                 "-p",
@@ -1139,7 +1269,7 @@ mod tests {
                 "/etc/ssh/keys/ops_ed25519",
                 "--",
                 "ops@example.com",
-                "cd -- '/srv/app' && {\necho remote\n}",
+                "cd -- '/srv/app' && {\nsh -c 'echo remote'\n}",
             ]
         );
     }
@@ -1152,7 +1282,7 @@ mod tests {
         let argv = terminal.build_argv(&request("pwd")).unwrap();
         assert_eq!(
             argv.last().map(String::as_str),
-            Some("cd -- '/srv/it'\\''s' && {\npwd\n}")
+            Some("cd -- '/srv/it'\\''s' && {\nsh -c 'pwd'\n}")
         );
     }
 
@@ -1166,7 +1296,7 @@ mod tests {
         let argv = terminal.build_argv(&req).unwrap();
         assert_eq!(
             argv.last().map(String::as_str),
-            Some("cd -- '/request/dir' && {\npwd\n}")
+            Some("cd -- '/request/dir' && {\nsh -c 'pwd'\n}")
         );
     }
 
@@ -1184,7 +1314,7 @@ mod tests {
             let argv = terminal.build_argv(&request(cmd)).unwrap();
             assert_eq!(
                 argv.last().map(String::as_str),
-                Some(format!("cd -- '/srv/app' && {{\n{cmd}\n}}").as_str())
+                Some(format!("cd -- '/srv/app' && {{\nsh -c '{cmd}'\n}}").as_str())
             );
         }
         for empty in ["", "   ", "\t\n"] {
@@ -1196,6 +1326,31 @@ mod tests {
                 "accepted empty command {empty:?}"
             );
         }
+    }
+
+    #[test]
+    fn ssh_rejects_empty_command_without_cwd_and_escapes_command_quotes() {
+        let terminal = SshTerminal::new("ops@example.com");
+        for empty in ["", "   ", "\t\n"] {
+            assert!(
+                matches!(
+                    terminal.build_argv(&request(empty)),
+                    Err(HermesError::Validation(_))
+                ),
+                "accepted empty command {empty:?}"
+            );
+        }
+        let argv = terminal.build_argv(&request("printf '%s' 'hi'")).unwrap();
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("sh -c 'printf '\\''%s'\\'' '\\''hi'\\'''")
+        );
+        let mut req = request("pwd");
+        req.cwd = Some(PathBuf::from("/srv/app\\"));
+        assert!(matches!(
+            terminal.build_argv(&req),
+            Err(HermesError::Validation(_))
+        ));
     }
 
     #[cfg(unix)]
@@ -1239,6 +1394,9 @@ mod tests {
             "line\nbreak",
             "carriage\rreturn",
             "nul\0byte",
+            "/srv/app\\",
+            "/srv/app\\\\",
+            "/srv/app\\ ",
         ] {
             assert!(
                 SshTerminal::new("ops@example.com")
@@ -1484,8 +1642,19 @@ mod tests {
             );
         }
 
-        // Case-insensitive credential directory names are rejected on disk.
-        for cred in [".SSH", ".AWS", ".Kube", ".Docker", ".Gnupg", ".Codex"] {
+        // Case-insensitive credential directory and file names are rejected on disk.
+        for cred in [
+            ".SSH",
+            ".AWS",
+            ".Kube",
+            ".Docker",
+            ".Gnupg",
+            ".Codex",
+            ".Git-Credentials",
+            ".NETRC",
+            ".Npmrc",
+            ".Pypirc",
+        ] {
             let cred_dir = workspace.path().join(cred);
             std::fs::create_dir(&cred_dir).unwrap();
             let refused = DockerTerminal::new("alpine:3.20").with_workspace_mount(&cred_dir, true);
@@ -1504,7 +1673,9 @@ mod tests {
         }
 
         // Pure blocklist helper covers macOS `/private/*` aliases, container
-        // runtime paths, and case-insensitive segments while keeping temp dirs.
+        // runtime paths, user home directories, log directories, and
+        // case-insensitive credential components while keeping temp dirs and
+        // nested project directories eligible.
         for blocked in [
             "/private/etc",
             "/private/etc/ssh",
@@ -1513,12 +1684,25 @@ mod tests {
             "/private/var/db",
             "/private/var/lib/docker",
             "/private/var/lib/containerd",
+            "/private/var/log",
+            "/private/var/log/app",
             "/private/tmp",
             "/private/var",
             "/var/lib/kubelet",
             "/var/lib/containers",
             "/var/lib/crio",
+            "/var/log",
+            "/var/log/app",
             "/tmp/ws/.SSH",
+            "/tmp/ws/.git-credentials",
+            "/tmp/ws/.netrc",
+            "/tmp/ws/.npmrc",
+            "/tmp/ws/.pypirc",
+            "/tmp/ws/.NETRC",
+            "/home/alice",
+            "/home/alice/",
+            "/Users/alice",
+            "/Users/alice/",
         ] {
             assert!(
                 matches!(
@@ -1528,10 +1712,56 @@ mod tests {
                 "blocklist accepted {blocked:?}"
             );
         }
-        for allowed in ["/private/var/folders/ab/ws", "/private/tmp/ws", "/tmp/ws"] {
+        for allowed in [
+            "/private/var/folders/ab/ws",
+            "/private/tmp/ws",
+            "/tmp/ws",
+            "/home/alice/projects/app",
+            "/Users/alice/projects/app",
+            "/var/www/app",
+        ] {
             assert!(
                 check_docker_mount_blocklist(Path::new(allowed)).is_ok(),
                 "blocklist rejected {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn docker_mount_blocklist_rejects_home_directory_and_canonical_home_env() {
+        let workspace = tempdir().unwrap();
+        let home = workspace.path().join("home").join("alice");
+        let project = home.join("projects").join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let canonical_home = std::fs::canonicalize(&home).unwrap();
+        let canonical_project = std::fs::canonicalize(&project).unwrap();
+
+        // Simulated user home directory matching $HOME is rejected exactly,
+        // while a project nested inside it stays eligible.
+        let refused =
+            check_docker_mount_blocklist_with_home(&canonical_home, Some(&canonical_home));
+        assert!(
+            matches!(refused, Err(HermesError::Security(_))),
+            "accepted simulated HOME directory"
+        );
+        assert!(
+            check_docker_mount_blocklist_with_home(&canonical_project, Some(&canonical_home))
+                .is_ok(),
+            "rejected project nested under HOME"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // A symlink alias to HOME canonicalizes to the same directory and
+            // must be rejected as the current user's home directory.
+            let alias = workspace.path().join("home-alias");
+            symlink(&home, &alias).unwrap();
+            let refused = check_docker_mount_blocklist_with_home(&alias, Some(&canonical_home));
+            assert!(
+                matches!(refused, Err(HermesError::Security(_))),
+                "accepted symlink alias to HOME"
             );
         }
     }
@@ -1617,13 +1847,59 @@ mod tests {
             .unwrap();
         let argv = tuned.build_argv(&request("true")).unwrap();
         assert!(argv.contains(&"--memory=2048m".to_owned()));
+        assert!(argv.contains(&"--memory-swap=2048m".to_owned()));
+        assert!(argv.contains(&"--cpus=1".to_owned()));
+        assert!(argv.contains(&"--ulimit=nofile=1024:1024".to_owned()));
+        assert!(argv.contains(&"--user=65534:65534".to_owned()));
         assert!(argv.contains(&"--pids-limit=512".to_owned()));
+        assert!(argv.contains(&"--entrypoint=sh".to_owned()));
 
         let defaults = DockerTerminal::new("alpine:3.20")
             .build_argv(&request("true"))
             .unwrap();
         assert!(defaults.contains(&format!("--memory={DEFAULT_DOCKER_MEMORY_MB}m")));
+        assert!(defaults.contains(&format!("--memory-swap={DEFAULT_DOCKER_MEMORY_MB}m")));
         assert!(defaults.contains(&format!("--pids-limit={DEFAULT_DOCKER_PIDS_LIMIT}")));
+
+        let image_index = defaults
+            .iter()
+            .position(|argument| argument == "alpine:3.20")
+            .unwrap();
+        assert_eq!(defaults[image_index - 1], "--entrypoint=sh");
+        assert_eq!(defaults[image_index + 1], "-c");
+        assert_eq!(defaults[image_index + 2], "true");
+        assert!(!defaults.iter().any(|argument| argument == "sh"));
+    }
+
+    #[test]
+    fn terminal_with_limits_clamps_output_bounds() {
+        for clamped in [0, 1, MAX_OUTPUT_BYTES, usize::MAX] {
+            let expected = clamped.clamp(1, MAX_OUTPUT_BYTES);
+
+            let docker = DockerTerminal::with_limits("alpine:3.20", 0, clamped);
+            assert_eq!(docker.max_timeout_secs(), 1);
+            assert_eq!(docker.max_output_bytes(), Some(expected));
+
+            let ssh = SshTerminal::with_limits("ops@example.com", 0, clamped);
+            assert_eq!(ssh.max_timeout_secs(), 1);
+            assert_eq!(ssh.max_output_bytes(), Some(expected));
+
+            let kubernetes = KubernetesTerminal::with_limits("sandbox", "runner-1", 0, clamped);
+            assert_eq!(kubernetes.max_timeout_secs(), 1);
+            assert_eq!(kubernetes.max_output_bytes(), Some(expected));
+        }
+        assert_eq!(
+            DockerTerminal::with_limits("alpine:3.20", 10, 0).max_output_bytes(),
+            Some(1)
+        );
+        assert_eq!(
+            SshTerminal::with_limits("ops@example.com", 10, usize::MAX).max_output_bytes(),
+            Some(MAX_OUTPUT_BYTES)
+        );
+        assert_eq!(
+            KubernetesTerminal::with_limits("sandbox", "runner-1", 10, 0).max_output_bytes(),
+            Some(1)
+        );
     }
 
     #[test]

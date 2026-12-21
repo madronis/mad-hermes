@@ -13,7 +13,7 @@ use hermes_core::{HermesError, HermesResult, SecretScope};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, Notify, RwLock, broadcast};
+use tokio::sync::{Mutex, Notify, broadcast};
 
 use crate::bounded::try_build_clean_env;
 use crate::local::{
@@ -170,14 +170,17 @@ pub struct ProcessClose {
 
 type CaptureMap = BTreeMap<String, Arc<StdMutex<JobCapture>>>;
 
+type SessionCompletionMap = BTreeMap<String, broadcast::Sender<ProcessCompletionEvent>>;
+
 /// Registry managing long-running background shell processes.
 pub struct BackgroundProcessRegistry {
-    /// Async source-of-truth snapshots maintained by monitor tasks.
-    infos: Arc<RwLock<BTreeMap<String, BackgroundProcessInfo>>>,
-    /// Synchronous mirror backing the lock-free-in-async-context `list`/`get` API.
+    /// Single authoritative synchronized snapshot store for every managed process.
     sync_snapshot: Arc<StdRwLock<BTreeMap<String, BackgroundProcessInfo>>>,
+    /// Per-session completion broadcast channels backing scoped subscriptions.
+    session_completions: Arc<StdMutex<SessionCompletionMap>>,
     controls: Arc<StdMutex<BTreeMap<String, Arc<KillControl>>>>,
     captures: Arc<StdMutex<CaptureMap>>,
+    /// Unscoped legacy completion broadcast carrying every session's events.
     completions: broadcast::Sender<ProcessCompletionEvent>,
     default_cwd: PathBuf,
     default_timeout_secs: u64,
@@ -195,8 +198,8 @@ impl BackgroundProcessRegistry {
     pub fn with_limits(default_cwd: impl Into<PathBuf>, default_max_output_bytes: usize) -> Self {
         let (completions, _receiver) = broadcast::channel(DEFAULT_BROADCAST_CAPACITY);
         Self {
-            infos: Arc::new(RwLock::new(BTreeMap::new())),
             sync_snapshot: Arc::new(StdRwLock::new(BTreeMap::new())),
+            session_completions: Arc::new(StdMutex::new(BTreeMap::new())),
             controls: Arc::new(StdMutex::new(BTreeMap::new())),
             captures: Arc::new(StdMutex::new(BTreeMap::new())),
             completions,
@@ -364,7 +367,7 @@ impl BackgroundProcessRegistry {
 
         let info = BackgroundProcessInfo {
             id: spawned.id.clone(),
-            session_id: spawned.session_id,
+            session_id: spawned.session_id.clone(),
             command: spawned.command.clone(),
             cwd: spawned.cwd,
             state: ProcessState::Running,
@@ -372,9 +375,10 @@ impl BackgroundProcessRegistry {
             finished_at: None,
             output_preview: String::new(),
         };
-        snapshot.insert(spawned.id.clone(), info.clone());
+        snapshot.insert(spawned.id.clone(), info);
         evict_finished_records(&mut snapshot);
         prune_captures(&self.captures, &snapshot);
+        prune_session_completions(&self.session_completions, &snapshot);
         drop(snapshot);
 
         let control = Arc::new(KillControl {
@@ -400,39 +404,40 @@ impl BackgroundProcessRegistry {
             .into());
         }
 
-        let map_id = spawned.id.clone();
+        let session_sender =
+            completion_sender_for_session(&self.session_completions, &spawned.session_id);
         let context = MonitorContext {
             id: spawned.id,
+            session_id: spawned.session_id,
             pgid: spawned.pgid,
             command: spawned.command,
             started: spawned.started,
             timeout_secs: spawned.timeout_secs,
             max_output_bytes: spawned.max_output_bytes,
             secrets: spawned.secrets,
-            infos: Arc::clone(&self.infos),
             sync_snapshot: Arc::clone(&self.sync_snapshot),
+            session_completions: Arc::clone(&self.session_completions),
+            session_sender,
             controls: Arc::clone(&self.controls),
             captures: Arc::clone(&self.captures),
             completions: self.completions.clone(),
             control,
             capture,
         };
-        let infos = Arc::clone(&self.infos);
         let child = spawned.child;
         let stdout = spawned.stdout;
         let stderr = spawned.stderr;
         runtime.spawn(async move {
-            {
-                let mut guard = infos.write().await;
-                guard.insert(map_id, info);
-                evict_finished_records(&mut guard);
-            }
             monitor_process(child, stdout, stderr, context).await;
         });
         Ok(())
     }
 
     /// List snapshots of all known processes in start-time order.
+    ///
+    /// This unscoped administrative API returns records for every session;
+    /// each [`BackgroundProcessInfo`] carries its owning `session_id`.
+    /// Session-scoped operations must use [`Self::list_for_session`] instead.
     pub fn list(&self) -> Vec<BackgroundProcessInfo> {
         let Ok(snapshot) = self.sync_snapshot.read() else {
             return Vec::new();
@@ -446,12 +451,19 @@ impl BackgroundProcessRegistry {
         processes
     }
 
-    /// Retrieve a snapshot by process identifier.
-    pub fn get(&self, id: &str) -> Option<BackgroundProcessInfo> {
+    /// Retrieve a legacy unscoped process snapshot by identifier.
+    ///
+    /// Session-scoped processes are only visible through
+    /// [`Self::get_for_session`].
+    #[cfg(test)]
+    pub(crate) fn get(&self, id: &str) -> Option<BackgroundProcessInfo> {
         let Ok(snapshot) = self.sync_snapshot.read() else {
             return None;
         };
-        snapshot.get(id).cloned()
+        snapshot
+            .get(id)
+            .filter(|info| info.session_id == LEGACY_SESSION_ID)
+            .cloned()
     }
 
     /// List only processes owned by `session_id`, in start-time order.
@@ -474,7 +486,13 @@ impl BackgroundProcessRegistry {
 
     /// Retrieve a process only when it belongs to `session_id`.
     pub fn get_for_session(&self, id: &str, session_id: &str) -> Option<BackgroundProcessInfo> {
-        self.get(id).filter(|info| info.session_id == session_id)
+        let Ok(snapshot) = self.sync_snapshot.read() else {
+            return None;
+        };
+        snapshot
+            .get(id)
+            .filter(|info| info.session_id == session_id)
+            .cloned()
     }
 
     /// Request termination only when the process belongs to `session_id`.
@@ -482,7 +500,7 @@ impl BackgroundProcessRegistry {
         if self.get_for_session(id, session_id).is_none() {
             return Ok(false);
         }
-        self.kill(id)
+        self.kill_running(id)
     }
 
     /// Return redacted output captured since the previous poll.
@@ -589,7 +607,11 @@ impl BackgroundProcessRegistry {
         let timeout =
             Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
         let deadline = Instant::now() + timeout;
-        let mut receiver = self.subscribe();
+        let initial = self.owned_info(session_id, job_id)?;
+        if is_finished(initial.state) {
+            return self.wait_snapshot(initial, false);
+        }
+        let mut receiver = self.subscribe_for_session(session_id);
         loop {
             let info = self.owned_info(session_id, job_id)?;
             if is_finished(info.state) {
@@ -715,15 +737,13 @@ impl BackgroundProcessRegistry {
         };
         let was_running = info.state == ProcessState::Running;
         let killed = if was_running {
-            self.kill(job_id)?
+            self.kill_running(job_id)?
         } else {
             false
         };
         if let Ok(mut snapshot) = self.sync_snapshot.write() {
             snapshot.remove(job_id);
-        }
-        if let Ok(mut infos) = self.infos.try_write() {
-            infos.remove(job_id);
+            prune_session_completions(&self.session_completions, &snapshot);
         }
         if let Ok(mut controls) = self.controls.lock()
             && let Some(control) = controls.remove(job_id)
@@ -793,11 +813,20 @@ impl BackgroundProcessRegistry {
         })
     }
 
-    /// Request termination of a running process.
+    /// Request termination of a legacy unscoped running process.
     ///
     /// Returns `true` when a live process was signalled and `false` when the
-    /// identifier is unknown or the process has already completed.
-    pub fn kill(&self, id: &str) -> HermesResult<bool> {
+    /// identifier is unknown, owned by a session, or already completed.
+    #[cfg(test)]
+    pub(crate) fn kill(&self, id: &str) -> HermesResult<bool> {
+        if self.get(id).is_none() {
+            return Ok(false);
+        }
+        self.kill_running(id)
+    }
+
+    /// Request termination of a running process after ownership is checked.
+    fn kill_running(&self, id: &str) -> HermesResult<bool> {
         let control = {
             let controls = self.controls.lock().map_err(|_| {
                 TerminalErr::Backend("background control lock was poisoned".to_owned())
@@ -815,9 +844,22 @@ impl BackgroundProcessRegistry {
         Ok(true)
     }
 
-    /// Subscribe to terminal-state completion events.
+    /// Subscribe to terminal-state completion events for every session.
+    ///
+    /// This unscoped compatibility API receives events from all sessions; each
+    /// [`ProcessCompletionEvent`] carries its owning `session_id` field so
+    /// callers can filter. Prefer [`Self::subscribe_for_session`] to observe
+    /// only one session.
     pub fn subscribe(&self) -> broadcast::Receiver<ProcessCompletionEvent> {
         self.completions.subscribe()
+    }
+
+    /// Subscribe to terminal-state completion events for `session_id` only.
+    pub fn subscribe_for_session(
+        &self,
+        session_id: &str,
+    ) -> broadcast::Receiver<ProcessCompletionEvent> {
+        completion_sender_for_session(&self.session_completions, session_id).subscribe()
     }
 
     /// Request termination of every live background process.
@@ -839,7 +881,8 @@ impl BackgroundProcessRegistry {
     }
 
     /// Serialize all known process snapshots as a structured JSON array.
-    pub fn list_json(&self) -> HermesResult<String> {
+    #[cfg(test)]
+    pub(crate) fn list_json(&self) -> HermesResult<String> {
         Ok(serde_json::to_string(&self.list())?)
     }
 }
@@ -916,14 +959,16 @@ fn evict_finished_records(records: &mut BTreeMap<String, BackgroundProcessInfo>)
 /// Completion event sender plus immutable context for one background process.
 struct MonitorContext {
     id: String,
+    session_id: String,
     pgid: Option<u32>,
     command: String,
     started: Instant,
     timeout_secs: u64,
     max_output_bytes: usize,
     secrets: RedactScopes,
-    infos: Arc<RwLock<BTreeMap<String, BackgroundProcessInfo>>>,
     sync_snapshot: Arc<StdRwLock<BTreeMap<String, BackgroundProcessInfo>>>,
+    session_completions: Arc<StdMutex<SessionCompletionMap>>,
+    session_sender: broadcast::Sender<ProcessCompletionEvent>,
     controls: Arc<StdMutex<BTreeMap<String, Arc<KillControl>>>>,
     captures: Arc<StdMutex<CaptureMap>>,
     completions: broadcast::Sender<ProcessCompletionEvent>,
@@ -1073,15 +1118,6 @@ async fn monitor_process(
     let output_preview = char_preview(&redacted_combined, 1024);
     let output_tail = char_tail(&redacted_combined, 4096);
 
-    {
-        let mut infos = context.infos.write().await;
-        if let Some(info) = infos.get_mut(&context.id) {
-            info.state = state;
-            info.finished_at = finished_at;
-            info.output_preview.clone_from(&output_preview);
-        }
-        evict_finished_records(&mut infos);
-    }
     if let Ok(mut snapshot) = context.sync_snapshot.write() {
         if let Some(info) = snapshot.get_mut(&context.id) {
             info.state = state;
@@ -1090,6 +1126,7 @@ async fn monitor_process(
         }
         evict_finished_records(&mut snapshot);
         prune_captures(&context.captures, &snapshot);
+        prune_session_completions(&context.session_completions, &snapshot);
     }
     sync_control_removal(&context.controls, &context.id);
 
@@ -1103,12 +1140,14 @@ async fn monitor_process(
 
     let event = ProcessCompletionEvent {
         id: context.id,
+        session_id: context.session_id,
         command: context.command,
         state,
         duration_ms,
         output_tail,
     };
-    let _ = context.completions.send(event);
+    let _ = context.completions.send(event.clone());
+    let _ = context.session_sender.send(event);
 }
 
 async fn wait_for_terminal_state(
@@ -1266,6 +1305,39 @@ fn prune_captures(
     if let Ok(mut captures) = captures.lock() {
         captures.retain(|id, _| records.contains_key(id));
     }
+}
+
+/// Return the per-session completion sender, creating the channel on demand.
+fn completion_sender_for_session(
+    channels: &StdMutex<SessionCompletionMap>,
+    session_id: &str,
+) -> broadcast::Sender<ProcessCompletionEvent> {
+    let mut channels = match channels.lock() {
+        Ok(channels) => channels,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    channels
+        .entry(session_id.to_owned())
+        .or_insert_with(|| broadcast::channel(DEFAULT_BROADCAST_CAPACITY).0)
+        .clone()
+}
+
+/// Drop per-session completion channels with no receivers and no retained
+/// process records, while keeping channels for any live session subscriber.
+fn prune_session_completions(
+    channels: &StdMutex<SessionCompletionMap>,
+    records: &BTreeMap<String, BackgroundProcessInfo>,
+) {
+    let mut channels = match channels.lock() {
+        Ok(channels) => channels,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    channels.retain(|session_id, sender| {
+        sender.receiver_count() > 0
+            || records
+                .values()
+                .any(|info| info.session_id == session_id.as_str())
+    });
 }
 
 /// Bounded, redacted capture shared by the monitor and process-management APIs.
@@ -1729,7 +1801,7 @@ mod tests {
         reg_scope.set("BG_SECRET", secret).unwrap();
         let registry = BackgroundProcessRegistry::with_limits(directory.path().to_path_buf(), 24)
             .with_secrets(Arc::new(reg_scope));
-        let mut receiver = registry.subscribe();
+        let mut receiver = registry.subscribe_for_session("redact-session");
         let id = registry
             .spawn_for_session(
                 ExecRequest {
@@ -1744,10 +1816,15 @@ mod tests {
             .expect("completion timed out")
             .expect("channel closed");
         assert_eq!(event.id, id);
+        assert_eq!(event.session_id, "redact-session");
         let polled = registry.poll("redact-session", &id).unwrap();
         for surface in [
             event.output_tail.as_str(),
-            registry.get(&id).unwrap().output_preview.as_str(),
+            registry
+                .get_for_session(&id, "redact-session")
+                .unwrap()
+                .output_preview
+                .as_str(),
             polled.output.as_str(),
             registry
                 .log("redact-session", &id, 0, 1024)
@@ -1807,5 +1884,135 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("background grandchild process {pid} survived leader exit");
+    }
+
+    #[tokio::test]
+    async fn completion_subscriptions_and_global_events_carry_session_scope() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let mut global = registry.subscribe();
+        let mut alpha = registry.subscribe_for_session("session-alpha");
+        let mut beta = registry.subscribe_for_session("session-beta");
+
+        let alpha_id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf 'alpha-output'".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "session-alpha",
+            )
+            .unwrap();
+        let beta_id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf 'beta-output'".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "session-beta",
+            )
+            .unwrap();
+
+        let alpha_event = tokio::time::timeout(Duration::from_secs(5), alpha.recv())
+            .await
+            .expect("alpha completion timed out")
+            .expect("alpha channel closed");
+        assert_eq!(alpha_event.id, alpha_id);
+        assert_eq!(alpha_event.session_id, "session-alpha");
+        assert!(alpha_event.output_tail.contains("alpha-output"));
+        assert!(!alpha_event.output_tail.contains("beta-output"));
+
+        let beta_event = tokio::time::timeout(Duration::from_secs(5), beta.recv())
+            .await
+            .expect("beta completion timed out")
+            .expect("beta channel closed");
+        assert_eq!(beta_event.id, beta_id);
+        assert_eq!(beta_event.session_id, "session-beta");
+        assert!(beta_event.output_tail.contains("beta-output"));
+        assert!(!beta_event.output_tail.contains("alpha-output"));
+
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(5), global.recv())
+                .await
+                .expect("global completion timed out")
+                .expect("global channel closed");
+            seen.push((event.id, event.session_id));
+        }
+        seen.sort();
+        let mut expected = vec![
+            (alpha_id, "session-alpha".to_owned()),
+            (beta_id, "session-beta".to_owned()),
+        ];
+        expected.sort();
+        assert_eq!(seen, expected);
+    }
+
+    #[tokio::test]
+    async fn unscoped_lookup_and_kill_do_not_touch_session_processes() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "sleep 30".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "private-session",
+            )
+            .unwrap();
+
+        // The unscoped administrative snapshot carries the owning session_id
+        // for gateway visibility filtering, while unscoped get/kill helpers
+        // never resolve or signal session-owned processes.
+        let admin = registry.list();
+        assert_eq!(admin.len(), 1);
+        assert_eq!(admin[0].session_id, "private-session");
+        let json = registry.list_json().unwrap();
+        assert!(json.contains("\"session_id\":\"private-session\""));
+        assert!(registry.get(&id).is_none());
+        assert!(!registry.kill(&id).unwrap());
+        assert_eq!(
+            registry
+                .get_for_session(&id, "private-session")
+                .unwrap()
+                .state,
+            ProcessState::Running
+        );
+        assert_eq!(registry.list_for_session("private-session").len(), 1);
+        assert!(registry.kill_for_session(&id, "private-session").unwrap());
+        assert!(registry.close("private-session", &id).unwrap().is_some());
+        assert_eq!(registry.list(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn rapid_spawn_and_close_leaves_no_stale_registry_entries() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        for index in 0..16 {
+            let id = registry
+                .spawn_for_session(
+                    ExecRequest {
+                        command: "sleep 30".to_owned(),
+                        ..ExecRequest::default()
+                    },
+                    "rapid-session",
+                )
+                .unwrap();
+            let closed = registry.close("rapid-session", &id).unwrap();
+            assert!(closed.is_some(), "close missed spawn {index}");
+
+            let snapshot = registry.sync_snapshot.read().unwrap();
+            assert!(
+                snapshot.is_empty(),
+                "stale authoritative snapshot entry after close {index}"
+            );
+            drop(snapshot);
+            assert!(registry.captures.lock().unwrap().is_empty());
+            assert_eq!(registry.list_for_session("rapid-session"), Vec::new());
+            assert!(registry.get_for_session(&id, "rapid-session").is_none());
+            assert_eq!(registry.list(), Vec::new());
+            assert_eq!(registry.list_json().unwrap(), "[]");
+        }
     }
 }

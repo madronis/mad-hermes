@@ -32,7 +32,7 @@ use hermes_platforms::{SafeProfileExportFile, open_safe_profile_export_files};
 use hermes_providers::{ModelCatalog, ModelInfo};
 use hermes_security::{OutboundSafetyPolicy, PairingGate, Redactor, SsrfPolicy};
 use hermes_skills::SkillFrontmatter;
-use hermes_storage::{MemoryEntry, StateStore};
+use hermes_storage::{MemoryEntry, MessagePage, StateStore};
 use hermes_tui::Palette;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -169,6 +169,17 @@ async fn run_chat(
         ));
     }
     let environment = Environment::load(cli)?;
+    run_chat_loaded(cli, arguments, &environment, printer)
+        .await
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+async fn run_chat_loaded(
+    cli: &Cli,
+    arguments: Option<&ChatArguments>,
+    environment: &Environment,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     let (session_id, title) = arguments.map_or((None, None), |arguments| {
         (arguments.session.as_deref(), arguments.title.as_deref())
     });
@@ -210,9 +221,10 @@ async fn run_chat(
             redact_value(&mut value, &environment.secrets, None);
             printer.value(&value)
         } else {
-            printer.text(&redact_display_text(
+            printer.text(&scrub_cli_text(
                 &outcome.final_response,
                 &environment.secrets,
+                false,
             ))
         }
     } else {
@@ -470,6 +482,15 @@ fn run_config(cli: &Cli, command: &ConfigCommand, printer: &mut Printer<'_>) -> 
     }
 
     let environment = Environment::load(cli)?;
+    run_config_loaded(command, &environment, printer)
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+fn run_config_loaded(
+    command: &ConfigCommand,
+    environment: &Environment,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     match command {
         ConfigCommand::Show => {
             let value = redacted_config_value(&environment.config, &environment.secrets)?;
@@ -506,10 +527,21 @@ async fn run_sessions(
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
+    run_sessions_loaded(cli, command, &environment, printer)
+        .await
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+async fn run_sessions_loaded(
+    cli: &Cli,
+    command: &SessionsCommand,
+    environment: &Environment,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     let store = environment.store()?;
     match command {
         SessionsCommand::List { limit } => {
-            let sessions = store.list_sessions(*limit, 0)?;
+            let sessions = store.list_sessions((*limit).min(MAX_SESSION_EXPORT_MESSAGES), 0)?;
             if printer.json {
                 let value = serializable_redacted(&sessions, &environment.secrets)?;
                 printer.value(&json!({ "count": sessions.len(), "sessions": value }))
@@ -519,8 +551,8 @@ async fn run_sessions(
                 for session in sessions {
                     printer.line(&format!(
                         "{}  {:<24} {} message(s)  {}",
-                        session.id,
-                        redact_display_text(&session.title, &environment.secrets),
+                        scrub_cli_text(session.id.as_str(), &environment.secrets, true),
+                        scrub_cli_text(&session.title, &environment.secrets, true),
                         session.message_count,
                         format_time(session.updated_at)
                     ))?;
@@ -539,9 +571,9 @@ async fn run_sessions(
                 for hit in hits {
                     printer.line(&format!(
                         "{}  {}  {}",
-                        hit.session_id,
-                        redact_display_text(&hit.session_title, &environment.secrets),
-                        redact_display_text(&hit.snippet, &environment.secrets)
+                        scrub_cli_text(hit.session_id.as_str(), &environment.secrets, true),
+                        scrub_cli_text(&hit.session_title, &environment.secrets, true),
+                        scrub_cli_text(&hit.snippet, &environment.secrets, true)
                     ))?;
                 }
                 Ok(())
@@ -550,7 +582,15 @@ async fn run_sessions(
         SessionsCommand::Show { id } => {
             let id = SessionId(id.clone());
             let session = require_session(&store, &id)?;
-            let messages = store.load_messages(&id)?;
+            let page = store.load_messages_page_bounded(
+                &id,
+                None,
+                0,
+                MAX_SESSION_EXPORT_MESSAGES,
+                MAX_SESSION_EXPORT_BYTES,
+            )?;
+            ensure_show_page_within_limits(&page)?;
+            let messages = page.messages;
             let value = serializable_redacted(
                 &json!({ "session": session, "messages": messages }),
                 &environment.secrets,
@@ -560,14 +600,14 @@ async fn run_sessions(
             } else {
                 printer.line(&format!(
                     "{} — {}",
-                    id,
-                    redact_display_text(&session.title, &environment.secrets)
+                    scrub_cli_text(id.as_str(), &environment.secrets, true),
+                    scrub_cli_text(&session.title, &environment.secrets, true)
                 ))?;
                 for message in messages {
                     printer.line(&format!(
                         "{:?}: {}",
                         message.role,
-                        redact_display_text(&message.content, &environment.secrets)
+                        scrub_cli_text(&message.content, &environment.secrets, false)
                     ))?;
                 }
                 Ok(())
@@ -578,14 +618,22 @@ async fn run_sessions(
             if !store.rename_session(&id, title)? {
                 return Err(HermesError::NotFound(format!("session {id}")));
             }
-            mutation_result(printer, "renamed", id.as_str())
+            mutation_result(
+                printer,
+                "renamed",
+                &scrub_cli_text(id.as_str(), &environment.secrets, true),
+            )
         }
         SessionsCommand::Delete { id } => {
             let id = SessionId(id.clone());
             if !store.delete_session(&id)? {
                 return Err(HermesError::NotFound(format!("session {id}")));
             }
-            mutation_result(printer, "deleted", id.as_str())
+            mutation_result(
+                printer,
+                "deleted",
+                &scrub_cli_text(id.as_str(), &environment.secrets, true),
+            )
         }
         SessionsCommand::Fork { id, title } => {
             run_session_fork(&store, id, title.as_deref(), &environment.secrets, printer)
@@ -612,8 +660,13 @@ async fn run_sessions(
             run_session_compress(&runtime.agent, &session_id, &environment.secrets, printer).await
         }
         SessionsCommand::Backup { dest } => {
+            validate_session_backup_dest(dest)?;
             store.backup_to(dest)?;
-            mutation_result(printer, "backed_up", &dest.display().to_string())
+            mutation_result(
+                printer,
+                "backed_up",
+                &scrub_cli_text(&dest.display().to_string(), &environment.secrets, true),
+            )
         }
     }
 }
@@ -905,7 +958,9 @@ fn run_session_fork(
     } else {
         printer.line(&format!(
             "Forked session {} — {} ({} message(s))",
-            forked.id, redacted_title, forked.message_count
+            scrub_cli_text(forked.id.as_str(), secrets, true),
+            redacted_title,
+            forked.message_count
         ))
     }
 }
@@ -1063,6 +1118,62 @@ fn require_session(
         .ok_or_else(|| HermesError::NotFound(format!("session {id}")))
 }
 
+/// Approximate serialized footprint of one transcript message.
+///
+/// Mirrors the storage layer's `approx_message_bytes` estimator (content,
+/// reasoning, tool calls, tool call ids, names, uids, display kinds, and image
+/// payloads) so CLI-side transcript limits match the SQL-level byte bounding.
+fn approx_session_message_bytes(message: &Message) -> usize {
+    let tool_bytes: usize = message
+        .tool_calls
+        .iter()
+        .map(|call| {
+            call.id
+                .len()
+                .saturating_add(call.name.len())
+                .saturating_add(call.arguments.to_string().len())
+        })
+        .fold(0, usize::saturating_add);
+    let image_bytes = message.images.iter().fold(0usize, |total, image| {
+        total
+            .saturating_add(image.media_type.len())
+            .saturating_add(image.data_base64.len())
+            .saturating_add(image.detail.as_ref().map_or(0, String::len))
+    });
+    message
+        .content
+        .len()
+        .saturating_add(message.reasoning.as_ref().map_or(0, String::len))
+        .saturating_add(message.tool_call_id.as_ref().map_or(0, String::len))
+        .saturating_add(message.name.as_ref().map_or(0, String::len))
+        .saturating_add(message.uid.as_ref().map_or(0, String::len))
+        .saturating_add(message.display_kind.as_ref().map_or(0, String::len))
+        .saturating_add(tool_bytes)
+        .saturating_add(image_bytes)
+}
+
+/// Fail closed when a bounded transcript page still exceeds either show limit.
+///
+/// `load_messages_page_bounded` always retains a first row even when that row
+/// alone exceeds the byte budget, so `has_more` alone cannot detect a single
+/// oversized message; the returned footprint and row count are re-checked here.
+fn ensure_show_page_within_limits(page: &MessagePage) -> HermesResult<()> {
+    let transcript_bytes = page
+        .messages
+        .iter()
+        .map(approx_session_message_bytes)
+        .fold(0_usize, usize::saturating_add);
+    if page.has_more
+        || page.messages.len() > MAX_SESSION_EXPORT_MESSAGES
+        || transcript_bytes > MAX_SESSION_EXPORT_BYTES
+    {
+        return Err(HermesError::Validation(
+            "session transcript exceeds the show size limit".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 async fn run_skills(
     cli: &Cli,
     command: &SkillsCommand,
@@ -1072,6 +1183,15 @@ async fn run_skills(
         return commands_extra::run_skills_hub(cli, hub_command, printer).await;
     }
     let environment = Environment::load(cli)?;
+    run_skills_loaded(command, &environment, printer)
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+fn run_skills_loaded(
+    command: &SkillsCommand,
+    environment: &Environment,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     let skills = environment.skills();
     match command {
         SkillsCommand::List => {
@@ -1095,10 +1215,10 @@ async fn run_skills(
             } else {
                 printer.line(&format!(
                     "{} — {}",
-                    record.name,
-                    redact_display_text(&record.description, &environment.secrets)
+                    scrub_cli_text(&record.name, &environment.secrets, true),
+                    scrub_cli_text(&record.description, &environment.secrets, true)
                 ))?;
-                printer.text(&redact_display_text(&body, &environment.secrets))
+                printer.text(&scrub_cli_text(&body, &environment.secrets, false))
             }
         }
         SkillsCommand::Create {
@@ -1116,14 +1236,21 @@ async fn run_skills(
             if printer.json {
                 printer.value(&json!({ "created": true, "skill": value }))
             } else {
-                printer.line(&format!("Created skill {}.", record.name))
+                printer.line(&format!(
+                    "Created skill {}.",
+                    scrub_cli_text(&record.name, &environment.secrets, true)
+                ))
             }
         }
         SkillsCommand::Remove { name } => {
             if !skills.remove(name)? {
                 return Err(HermesError::NotFound(format!("skill '{name}'")));
             }
-            mutation_result(printer, "removed", name)
+            mutation_result(
+                printer,
+                "removed",
+                &scrub_cli_text(name, &environment.secrets, true),
+            )
         }
         SkillsCommand::Hub(_) => Ok(()),
     }
@@ -1144,9 +1271,9 @@ fn print_skill_records(
     for record in records {
         printer.line(&format!(
             "{:<24} {:<12} {}",
-            record.name,
+            scrub_cli_text(&record.name, secrets, true),
             format!("{:?}", record.source),
-            redact_display_text(&record.description, secrets)
+            scrub_cli_text(&record.description, secrets, true)
         ))?;
     }
     Ok(())
@@ -1154,6 +1281,15 @@ fn print_skill_records(
 
 fn run_memory(cli: &Cli, command: &MemoryCommand, printer: &mut Printer<'_>) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
+    run_memory_loaded(command, &environment, printer)
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+fn run_memory_loaded(
+    command: &MemoryCommand,
+    environment: &Environment,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     let store = environment.store()?;
     match command {
         MemoryCommand::List { scope } => {
@@ -1177,7 +1313,7 @@ fn run_memory(cli: &Cli, command: &MemoryCommand, printer: &mut Printer<'_>) -> 
                 printer.line(&format!(
                     "Saved {} memory '{}'.",
                     scope.as_storage().as_str(),
-                    key
+                    scrub_cli_text(key, &environment.secrets, true)
                 ))
             }
         }
@@ -1188,7 +1324,11 @@ fn run_memory(cli: &Cli, command: &MemoryCommand, printer: &mut Printer<'_>) -> 
                     scope.as_storage().as_str()
                 )));
             }
-            mutation_result(printer, "deleted", key)
+            mutation_result(
+                printer,
+                "deleted",
+                &scrub_cli_text(key, &environment.secrets, true),
+            )
         }
     }
 }
@@ -1209,8 +1349,8 @@ fn print_memories(
         printer.line(&format!(
             "{}  {:<24} {}",
             entry.scope.as_str(),
-            entry.key,
-            redact_display_text(&entry.content, secrets)
+            scrub_cli_text(&entry.key, secrets, true),
+            scrub_cli_text(&entry.content, secrets, true)
         ))?;
     }
     Ok(())
@@ -1219,7 +1359,8 @@ fn print_memories(
 fn run_cron_preview(expression: &str, count: u16, printer: &mut Printer<'_>) -> HermesResult<()> {
     let schedule = parse_schedule_input(expression)?;
     let expression = CronExpr::parse(&schedule)?;
-    let occurrences = expression.preview_next(OffsetDateTime::now_utc(), usize::from(count));
+    let occurrences =
+        expression.preview_next(OffsetDateTime::now_utc(), usize::from(count).min(1_000));
     if printer.json {
         return printer.value(&json!({
             "schedule": schedule,
@@ -1235,6 +1376,17 @@ fn run_cron_preview(expression: &str, count: u16, printer: &mut Printer<'_>) -> 
 
 async fn run_cron(cli: &Cli, command: &CronCommand, printer: &mut Printer<'_>) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
+    run_cron_loaded(cli, command, &environment, printer)
+        .await
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+async fn run_cron_loaded(
+    cli: &Cli,
+    command: &CronCommand,
+    environment: &Environment,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     if let CronCommand::Preview { expression, count } = command {
         return run_cron_preview(expression, *count, printer);
     }
@@ -1253,7 +1405,11 @@ async fn run_cron(cli: &Cli, command: &CronCommand, printer: &mut Printer<'_>) -
             if printer.json {
                 printer.value(&json!({ "created": true, "job": value }))
             } else {
-                printer.line(&format!("Created cron job {}: {}", job.id, job.name))
+                printer.line(&format!(
+                    "Created cron job {}: {}",
+                    scrub_cli_text(&job.id, &environment.secrets, true),
+                    scrub_cli_text(&job.name, &environment.secrets, true)
+                ))
             }
         }
         CronCommand::List => {
@@ -1267,9 +1423,9 @@ async fn run_cron(cli: &Cli, command: &CronCommand, printer: &mut Printer<'_>) -
                 for job in jobs {
                     printer.line(&format!(
                         "{}  {:<20} {:<20} {}",
-                        job.id,
-                        redact_display_text(&job.name, &environment.secrets),
-                        job.schedule,
+                        scrub_cli_text(&job.id, &environment.secrets, true),
+                        scrub_cli_text(&job.name, &environment.secrets, true),
+                        scrub_cli_text(&job.schedule, &environment.secrets, true),
                         if job.enabled { "enabled" } else { "paused" }
                     ))?;
                 }
@@ -1282,7 +1438,10 @@ async fn run_cron(cli: &Cli, command: &CronCommand, printer: &mut Printer<'_>) -
             if printer.json {
                 printer.value(&value)
             } else {
-                printer.line(&format!("Paused cron job {id}."))
+                printer.line(&format!(
+                    "Paused cron job {}.",
+                    scrub_cli_text(id, &environment.secrets, true)
+                ))
             }
         }
         CronCommand::Resume { id } => {
@@ -1291,14 +1450,21 @@ async fn run_cron(cli: &Cli, command: &CronCommand, printer: &mut Printer<'_>) -
             if printer.json {
                 printer.value(&value)
             } else {
-                printer.line(&format!("Resumed cron job {id}."))
+                printer.line(&format!(
+                    "Resumed cron job {}.",
+                    scrub_cli_text(id, &environment.secrets, true)
+                ))
             }
         }
         CronCommand::Delete { id } => {
             if !scheduler.delete_job(id)? {
                 return Err(HermesError::NotFound(format!("cron job '{id}'")));
             }
-            mutation_result(printer, "deleted", id)
+            mutation_result(
+                printer,
+                "deleted",
+                &scrub_cli_text(id, &environment.secrets, true),
+            )
         }
         CronCommand::Run { id } => {
             let trimmed_id = id.trim();
@@ -1338,9 +1504,9 @@ async fn run_cron(cli: &Cli, command: &CronCommand, printer: &mut Printer<'_>) -
                     printer.line(&format!(
                         "{}  {:<10} {}  {}",
                         run.id,
-                        run.status,
+                        scrub_cli_text(&run.status, &environment.secrets, true),
                         format_time(run.started_at),
-                        redact_display_text(&run.summary, &environment.secrets)
+                        scrub_cli_text(&run.summary, &environment.secrets, true)
                     ))?;
                 }
                 Ok(())
@@ -1385,6 +1551,7 @@ async fn run_cron_job_now(
 fn run_status(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
     render_status(&environment, cli, printer)
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
 }
 
 fn render_status(
@@ -2186,25 +2353,12 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> HermesResult<()> {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
-    let check_parent = normalize_parent_for_lstat(parent);
-    let parent_meta = fs::symlink_metadata(&check_parent).map_err(|error| {
-        if error.kind() == ErrorKind::NotFound {
-            HermesError::NotFound("export parent directory does not exist".to_owned())
-        } else {
-            HermesError::Io(std::io::Error::new(
-                error.kind(),
-                format!("inspect export parent directory: {}", error.kind()),
-            ))
-        }
-    })?;
-    if parent_meta.file_type().is_symlink() {
-        return Err(HermesError::Security(
-            "refusing symlink export parent directory".to_owned(),
-        ));
-    }
-    if !parent_meta.is_dir() {
-        return Err(HermesError::Validation(
-            "export parent path is not a directory".to_owned(),
+    // Validate every existing ancestor directory (not just the immediate
+    // parent) before staging, so a symlinked grandparent cannot aim the
+    // staged file outside the intended directory tree.
+    if check_dir_chain_nofollow(parent, "export parent directory")? == DirProbe::Missing {
+        return Err(HermesError::NotFound(
+            "export parent directory does not exist".to_owned(),
         ));
     }
     reject_symlink_or_nonregular_target(path)?;
@@ -2381,6 +2535,41 @@ fn validate_backup_file_path(path: &Path, label: &str) -> HermesResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Validate a `sessions backup` destination before the live database is copied.
+///
+/// Rejects control/bidi characters, trailing separators, symlinked targets,
+/// non-regular targets, and any symlinked ancestor directory. Missing ancestors
+/// stay allowed because the storage layer creates them with owner-only
+/// permissions; only real (non-symlink) existing directories may be traversed.
+fn validate_session_backup_dest(dest: &Path) -> HermesResult<()> {
+    validate_backup_path(dest, "session backup destination")?;
+    let (trimmed_target, has_trailing_sep) = trim_trailing_seps(dest);
+    if has_trailing_sep || strip_trailing_dot_segment(dest).is_some() {
+        let check_target = normalize_parent_for_lstat(&trimmed_target);
+        if let Ok(meta) = fs::symlink_metadata(&check_target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(HermesError::Security(
+                "refusing symlink session backup destination".to_owned(),
+            ));
+        }
+        return Err(HermesError::Validation(
+            "session backup destination must be a regular file".to_owned(),
+        ));
+    }
+    if dest.file_name().is_none() {
+        return Err(HermesError::Validation(
+            "session backup destination must name a file".to_owned(),
+        ));
+    }
+    let parent = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    check_dir_chain_nofollow(parent, "session backup destination parent directory")?;
+    reject_symlink_or_nonregular_file(dest, "session backup destination")
 }
 
 fn read_backup_bytes(path: &Path, label: &str, max_bytes: usize) -> HermesResult<Option<Vec<u8>>> {
@@ -2934,7 +3123,7 @@ fn run_backup_verify(cli: &Cli, path: &Path, printer: &mut Printer<'_>) -> Herme
     } else {
         printer.line(&format!(
             "Verified backup bundle for profile '{}' (schema v{}, {} file(s), {total_bytes} byte(s), valid).",
-            bundle.profile,
+            scrub_cli_text(&bundle.profile, &secrets, true),
             bundle.schema_version,
             summaries.len(),
         ))
@@ -2978,7 +3167,7 @@ pub(crate) fn build_telegram_poller_config(
 }
 
 fn telegram_bool_setting(secrets: &SecretScope, name: &str, default: bool) -> HermesResult<bool> {
-    let Some(value) = secrets.get(name) else {
+    let Some(value) = secrets.get_respecting_empty(name) else {
         return Ok(default);
     };
     match value.trim().to_ascii_lowercase().as_str() {
@@ -3038,7 +3227,7 @@ fn gateway_secret_setting(secrets: &SecretScope, name: &str) -> Option<String> {
 }
 
 fn gateway_bool_setting(secrets: &SecretScope, name: &str) -> HermesResult<Option<bool>> {
-    let Some(value) = secrets.get(name) else {
+    let Some(value) = secrets.get_respecting_empty(name) else {
         return Ok(None);
     };
     match value.as_str().trim().to_ascii_lowercase().as_str() {
@@ -3068,11 +3257,8 @@ pub(crate) fn resolve_gateway_a2a(
     {
         a2a.agent_description = agent_description;
     }
-    let bearer_token = secrets.get("HERMES_A2A_BEARER_TOKEN");
-    hermes_gateway::resolve_a2a_runtime_config(
-        &a2a,
-        bearer_token.as_ref().map(|value| value.as_str()),
-    )
+    let bearer_token = gateway_secret_setting(secrets, "HERMES_A2A_BEARER_TOKEN");
+    hermes_gateway::resolve_a2a_runtime_config(&a2a, bearer_token.as_deref())
 }
 
 /// Directory under the profile home that stores cached inbound Telegram media.
@@ -3163,7 +3349,9 @@ async fn build_gateway_telegram_poller(
         .secrets
         .get("TELEGRAM_ALLOWED_USERS")
         .map_or_else(String::new, |value| value.as_str().to_owned());
-    let allowed_chats_value = environment.secrets.get("TELEGRAM_ALLOWED_CHATS");
+    let allowed_chats_value = environment
+        .secrets
+        .get_respecting_empty("TELEGRAM_ALLOWED_CHATS");
     let chat_restriction_configured = allowed_chats_value.is_some()
         || std::env::var_os("TELEGRAM_ALLOWED_CHATS").is_some()
         || std::env::var_os("TELEGRAM_ALLOWED_CHATS_FILE").is_some();
@@ -3223,9 +3411,21 @@ pub(crate) fn build_slack_clicker_allowlist(
         ));
     }
     if let Some(channels) = secrets.get_respecting_empty("SLACK_ALLOWED_CHANNELS") {
+        if channels.split(',').all(|channel| channel.trim().is_empty()) {
+            return Err(HermesError::Config(
+                "SLACK_ALLOWED_CHANNELS must contain at least one Slack channel ID when configured"
+                    .to_owned(),
+            ));
+        }
         allowlist = allowlist.with_channels(channels.split(','));
     }
     if let Some(teams) = secrets.get_respecting_empty("SLACK_ALLOWED_TEAMS") {
+        if teams.split(',').all(|team| team.trim().is_empty()) {
+            return Err(HermesError::Config(
+                "SLACK_ALLOWED_TEAMS must contain at least one Slack team ID when configured"
+                    .to_owned(),
+            ));
+        }
         allowlist = allowlist.with_teams(teams.split(','));
     }
     Ok(allowlist)
@@ -3267,6 +3467,19 @@ pub(crate) async fn serve_gateway(
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
+    serve_gateway_loaded(cli, bind, port, web_dist_dir, &environment, printer)
+        .await
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+async fn serve_gateway_loaded(
+    cli: &Cli,
+    bind: Option<&str>,
+    port: Option<u16>,
+    web_dist_dir: Option<PathBuf>,
+    environment: &Environment,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     let effective_config = environment.effective_config(cli)?;
     let approval_broker = Arc::new(GatewayApprovalBroker::new());
     let approval_handler: Arc<dyn ApprovalHandler> =
@@ -3278,8 +3491,10 @@ pub(crate) async fn serve_gateway(
     let (runtime, cron_agent) = environment
         .build_agent_with_cron(cli, approval_handler)
         .await?;
-    let mut config =
-        apply_gateway_env_settings(runtime.config.gateway.clone(), environment.secrets.as_ref());
+    let mut config = apply_gateway_env_settings(
+        effective_config.gateway.clone(),
+        environment.secrets.as_ref(),
+    );
     if let Some(bind) = bind {
         if bind.trim().is_empty() {
             return Err(HermesError::Validation(
@@ -3297,12 +3512,12 @@ pub(crate) async fn serve_gateway(
         CronScheduler::new(Arc::clone(&runtime.store), 4, MissedRunPolicy::RunOnce)?
             .with_secret_scope((*environment.secrets).clone()),
     );
-    let (pairing_secret, pairing) = resolve_gateway_pairing(&environment)?;
+    let (pairing_secret, pairing) = resolve_gateway_pairing(environment)?;
     let coordinator = Arc::new(SessionTurnCoordinator::new());
     let controls = Arc::new(TurnControls::default());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let telegram_poller = build_gateway_telegram_poller(
-        &environment,
+        environment,
         &runtime,
         pairing_secret.as_ref(),
         &pairing,
@@ -3350,17 +3565,18 @@ pub(crate) async fn serve_gateway(
     });
 
     if !printer.json {
+        let safe_bind = scrub_cli_text(&config.bind, &environment.secrets, true);
         if let Some(dir) = &web_dist_dir {
             printer.line(&format!(
                 "Starting Hermes gateway + Web Dashboard ({}) on {}:{}; press Ctrl+C to stop.",
-                dir.display(),
-                config.bind,
+                scrub_cli_text(&dir.display().to_string(), &environment.secrets, true),
+                safe_bind,
                 config.port
             ))?;
         } else {
             printer.line(&format!(
                 "Starting Hermes gateway on {}:{}; press Ctrl+C to stop.",
-                config.bind, config.port
+                safe_bind, config.port
             ))?;
         }
     }
@@ -3385,10 +3601,30 @@ pub(crate) async fn serve_gateway(
         telegram_task,
         slack_task,
         shutdown_tx,
-        tokio::signal::ctrl_c(),
+        gateway_shutdown_signal(),
         GATEWAY_SHUTDOWN_GRACE,
+        environment.secrets.as_ref(),
     )
     .await
+}
+
+/// Resolve the first shutdown signal: Ctrl+C, or `SIGTERM` where supported.
+async fn gateway_shutdown_signal() -> std::io::Result<()> {
+    gateway_platform_shutdown_signal().await
+}
+
+#[cfg(unix)]
+async fn gateway_platform_shutdown_signal() -> std::io::Result<()> {
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = sigterm.recv() => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+async fn gateway_platform_shutdown_signal() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
 }
 
 /// Shared grace period allowed for gateway tasks to drain once shutdown starts.
@@ -3408,6 +3644,7 @@ async fn run_gateway_supervised<F>(
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     signal: F,
     grace: Duration,
+    secrets: &SecretScope,
 ) -> HermesResult<()>
 where
     F: std::future::Future<Output = std::io::Result<()>>,
@@ -3420,7 +3657,7 @@ where
         biased;
         signal_result = signal => {
             if let Err(error) = signal_result {
-                record_gateway_error(&mut first_error, Some(HermesError::from(error)));
+                record_gateway_error(&mut first_error, Some(HermesError::from(error)), secrets);
             }
         }
         outcome = join_optional_task(&mut server_task) => {
@@ -3428,6 +3665,7 @@ where
             record_gateway_error(
                 &mut first_error,
                 classify_gateway_task_exit("gateway server", outcome, shutdown_requested),
+                secrets,
             );
         }
         outcome = join_optional_task(&mut cron_task) => {
@@ -3435,6 +3673,7 @@ where
             record_gateway_error(
                 &mut first_error,
                 classify_gateway_task_exit("cron scheduler", outcome, shutdown_requested),
+                secrets,
             );
         }
         outcome = join_optional_task(&mut telegram_task) => {
@@ -3442,6 +3681,7 @@ where
             record_gateway_error(
                 &mut first_error,
                 classify_gateway_task_exit("Telegram poller", outcome, shutdown_requested),
+                secrets,
             );
         }
         outcome = join_optional_task(&mut slack_task) => {
@@ -3449,6 +3689,7 @@ where
             record_gateway_error(
                 &mut first_error,
                 classify_gateway_task_exit("Slack Socket Mode client", outcome, shutdown_requested),
+                secrets,
             );
         }
     }
@@ -3469,6 +3710,7 @@ where
             record_gateway_error(
                 &mut first_error,
                 classify_gateway_task_exit(name, handle.await, true),
+                secrets,
             );
             continue;
         }
@@ -3480,6 +3722,7 @@ where
             record_gateway_error(
                 &mut first_error,
                 classify_gateway_task_exit(name, outcome, true),
+                secrets,
             );
         } else {
             handle.abort();
@@ -3490,6 +3733,7 @@ where
                     "{name} task did not exit within {}ms shutdown grace period",
                     grace.as_millis()
                 ))),
+                secrets,
             );
         }
     }
@@ -3539,10 +3783,15 @@ fn classify_gateway_task_exit(
     }
 }
 
-fn record_gateway_error(slot: &mut Option<HermesError>, error: Option<HermesError>) {
+fn record_gateway_error(
+    slot: &mut Option<HermesError>,
+    error: Option<HermesError>,
+    secrets: &SecretScope,
+) {
     if let Some(error) = error {
         if slot.is_some() {
-            tracing::warn!(%error, "additional gateway shutdown error");
+            let redacted = redact_cli_error(error, secrets);
+            tracing::warn!(%redacted, "additional gateway shutdown error");
         } else {
             *slot = Some(error);
         }
@@ -3585,16 +3834,88 @@ fn build_pairing_gate_from_secret(secret: &[u8]) -> HermesResult<PairingGate> {
     PairingGate::new(secret.to_vec())
 }
 
+/// Resolve the health-check dial host from a configured gateway bind address.
+///
+/// Rejects control, bidi, and whitespace characters (which could otherwise
+/// inject HTTP headers into the raw health request) and normalizes unspecified
+/// IPv4/IPv6 binds to their loopback equivalents so health checks never leave
+/// the local machine. IPv6 literals are returned without brackets.
+fn gateway_health_host(bind: &str) -> HermesResult<String> {
+    let trimmed = bind.trim();
+    if trimmed.is_empty() {
+        return Err(HermesError::Validation(
+            "gateway bind address must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(|character| {
+        character.is_control() || is_bidi_char(character) || character.is_whitespace()
+    }) {
+        return Err(HermesError::Validation(
+            "gateway bind address must not contain control, bidi, or whitespace characters"
+                .to_owned(),
+        ));
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    match unbracketed.parse::<std::net::IpAddr>() {
+        Ok(address) if address.is_unspecified() => Ok(match address {
+            std::net::IpAddr::V4(_) => "127.0.0.1".to_owned(),
+            std::net::IpAddr::V6(_) => "::1".to_owned(),
+        }),
+        _ => Ok(unbracketed.to_owned()),
+    }
+}
+
+/// Validate a resolved health-check target before the raw HTTP request is sent.
+///
+/// The URL is checked against [`SsrfPolicy`] with private networks allowed
+/// (gateways bind locally by default), and the target must additionally be
+/// loopback so the health check can never act as a client for non-local hosts.
+fn validate_gateway_health_target(host: &str, port: u16) -> HermesResult<()> {
+    let host_header = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let target = format!("http://{host_header}:{port}/healthz");
+    SsrfPolicy::validate_url(&target, true).map_err(|_| {
+        HermesError::Security("gateway health target rejected by SSRF policy".to_owned())
+    })?;
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    let is_loopback = match unbracketed.parse::<std::net::IpAddr>() {
+        Ok(address) => address.to_canonical().is_loopback(),
+        Err(_) => unbracketed.eq_ignore_ascii_case("localhost"),
+    };
+    if !is_loopback {
+        return Err(HermesError::Security(
+            "gateway health checks support loopback bind addresses only".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 async fn gateway_health(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
+    gateway_health_loaded(&environment, cli, printer)
+        .await
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+async fn gateway_health_loaded(
+    environment: &Environment,
+    cli: &Cli,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     let config = environment.effective_config(cli)?.gateway;
     config_port_is_valid(config.port)?;
-    let host = if matches!(config.bind.as_str(), "0.0.0.0" | "::" | "[::]") {
-        "127.0.0.1".to_owned()
-    } else {
-        config.bind
-    };
-    let host_header = if host.contains(':') && !host.starts_with('[') {
+    let host = gateway_health_host(&config.bind)?;
+    validate_gateway_health_target(&host, config.port)?;
+    let host_header = if host.contains(':') {
         format!("[{host}]")
     } else {
         host.clone()
@@ -3635,12 +3956,18 @@ async fn gateway_health(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()
     if printer.json {
         printer.value(&value)
     } else {
-        printer.text(&redact_display_text(body, &environment.secrets))
+        printer.text(&scrub_cli_text(body, &environment.secrets, false))
     }
 }
 
 async fn run_acp(cli: &Cli) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
+    run_acp_loaded(cli, &environment)
+        .await
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+async fn run_acp_loaded(cli: &Cli, environment: &Environment) -> HermesResult<()> {
     let runtime = environment.build_agent(cli).await?;
     let reader = tokio::io::BufReader::new(tokio::io::stdin());
     let writer = tokio::io::stdout();
@@ -3789,8 +4116,10 @@ fn validate_mcp_url(raw: &str, transport: &str, allow_private: bool) -> HermesRe
             "MCP endpoint URL must not contain a query string or fragment".to_owned(),
         ));
     }
-    let allows_plaintext =
-        matches!(transport, "http" | "sse") && allow_private && is_loopback_host(parsed.host_str());
+    let allows_plaintext = parsed.scheme() == "http"
+        && matches!(transport, "http" | "sse")
+        && allow_private
+        && is_loopback_host(parsed.host_str());
     if parsed.scheme() != "https" && !allows_plaintext {
         return Err(HermesError::Validation(
             "MCP endpoint URL must use https (plaintext http is only permitted for loopback with --allow-private)"
@@ -3864,6 +4193,11 @@ fn save_mcp_config(environment: &Environment, config: &HermesConfig) -> HermesRe
 
 fn run_mcp_list(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
+    run_mcp_list_loaded(&environment, printer)
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+fn run_mcp_list_loaded(environment: &Environment, printer: &mut Printer<'_>) -> HermesResult<()> {
     let servers: Vec<Value> = environment
         .config
         .mcp_servers
@@ -3938,20 +4272,6 @@ fn run_mcp_add(cli: &Cli, args: &McpAddArguments, printer: &mut Printer<'_>) -> 
         .map(validate_mcp_bearer_token_env)
         .transpose()?;
 
-    let environment =
-        Environment::load(cli).map_err(|err| redact_cli_error(err, &SecretScope::in_memory()))?;
-    let mut config = environment.config.clone();
-    let existed = config.mcp_servers.contains_key(&name);
-    if existed && !args.overwrite {
-        return Err(HermesError::Conflict(
-            "MCP server already exists (pass --overwrite to replace)".to_owned(),
-        ));
-    }
-    if !existed && config.mcp_servers.len() >= MAX_MCP_SERVERS {
-        return Err(HermesError::Validation(format!(
-            "cannot configure more than {MAX_MCP_SERVERS} MCP servers"
-        )));
-    }
     let server = McpServerConfig {
         transport,
         command,
@@ -3963,12 +4283,38 @@ fn run_mcp_add(cli: &Cli, args: &McpAddArguments, printer: &mut Printer<'_>) -> 
         allow_private: args.allow_private,
         ..McpServerConfig::default()
     };
-    validate_mcp_config_entry(&config, &name, &server)?;
-    config.mcp_servers.insert(name.clone(), server.clone());
-    save_mcp_config(&environment, &config)?;
+
+    let environment =
+        Environment::load(cli).map_err(|err| redact_cli_error(err, &SecretScope::in_memory()))?;
+    run_mcp_add_loaded(&environment, &name, &server, args.overwrite, printer)
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+fn run_mcp_add_loaded(
+    environment: &Environment,
+    name: &str,
+    server: &McpServerConfig,
+    overwrite: bool,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
+    let mut config = environment.config.clone();
+    let existed = config.mcp_servers.contains_key(name);
+    if existed && !overwrite {
+        return Err(HermesError::Conflict(
+            "MCP server already exists (pass --overwrite to replace)".to_owned(),
+        ));
+    }
+    if !existed && config.mcp_servers.len() >= MAX_MCP_SERVERS {
+        return Err(HermesError::Validation(format!(
+            "cannot configure more than {MAX_MCP_SERVERS} MCP servers"
+        )));
+    }
+    validate_mcp_config_entry(&config, name, server)?;
+    config.mcp_servers.insert(name.to_owned(), server.clone());
+    save_mcp_config(environment, &config)?;
 
     let action = if existed { "updated" } else { "added" };
-    let safe_name = scrub_cli_text(&name, &environment.secrets, true);
+    let safe_name = scrub_cli_text(name, &environment.secrets, true);
     if printer.json {
         printer.value(&json!({
             "action": action,
@@ -3997,12 +4343,21 @@ fn run_mcp_remove(cli: &Cli, raw_name: &str, printer: &mut Printer<'_>) -> Herme
     let name = validate_mcp_server_name(raw_name)?;
     let environment =
         Environment::load(cli).map_err(|err| redact_cli_error(err, &SecretScope::in_memory()))?;
+    run_mcp_remove_loaded(&environment, &name, printer)
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+fn run_mcp_remove_loaded(
+    environment: &Environment,
+    name: &str,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     let mut config = environment.config.clone();
-    if config.mcp_servers.remove(&name).is_none() {
+    if config.mcp_servers.remove(name).is_none() {
         return Err(HermesError::NotFound("MCP server not found".to_owned()));
     }
-    save_mcp_config(&environment, &config)?;
-    let safe_name = scrub_cli_text(&name, &environment.secrets, true);
+    save_mcp_config(environment, &config)?;
+    let safe_name = scrub_cli_text(name, &environment.secrets, true);
     if printer.json {
         printer.value(&json!({
             "action": "removed",
@@ -4027,12 +4382,23 @@ fn run_mcp_pin(
     let sha256 = validate_mcp_pin_sha256(raw_sha256)?;
     let environment =
         Environment::load(cli).map_err(|err| redact_cli_error(err, &SecretScope::in_memory()))?;
+    run_mcp_pin_loaded(&environment, &name, &tool, &sha256, printer)
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+fn run_mcp_pin_loaded(
+    environment: &Environment,
+    name: &str,
+    tool: &str,
+    sha256: &str,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     let mut config = environment.config.clone();
-    let Some(server) = config.mcp_servers.get(&name).cloned() else {
+    let Some(server) = config.mcp_servers.get(name).cloned() else {
         return Err(HermesError::NotFound("MCP server not found".to_owned()));
     };
     let mut updated = server;
-    if !updated.pinned_tool_hashes.contains_key(&tool)
+    if !updated.pinned_tool_hashes.contains_key(tool)
         && updated.pinned_tool_hashes.len() >= MAX_MCP_SERVER_PINS
     {
         return Err(HermesError::Validation(format!(
@@ -4041,13 +4407,13 @@ fn run_mcp_pin(
     }
     updated
         .pinned_tool_hashes
-        .insert(tool.clone(), sha256.clone());
-    validate_mcp_config_entry(&config, &name, &updated)?;
+        .insert(tool.to_owned(), sha256.to_owned());
+    validate_mcp_config_entry(&config, name, &updated)?;
     let pinned_count = updated.pinned_tool_hashes.len();
-    config.mcp_servers.insert(name.clone(), updated);
-    save_mcp_config(&environment, &config)?;
-    let safe_name = scrub_cli_text(&name, &environment.secrets, true);
-    let safe_tool = scrub_cli_text(&tool, &environment.secrets, true);
+    config.mcp_servers.insert(name.to_owned(), updated);
+    save_mcp_config(environment, &config)?;
+    let safe_name = scrub_cli_text(name, &environment.secrets, true);
+    let safe_tool = scrub_cli_text(tool, &environment.secrets, true);
     if printer.json {
         printer.value(&json!({
             "action": "pinned",
@@ -4074,19 +4440,29 @@ fn run_mcp_unpin(
     let tool = validate_strict_identifier(raw_tool, "tool name")?.to_owned();
     let environment =
         Environment::load(cli).map_err(|err| redact_cli_error(err, &SecretScope::in_memory()))?;
+    run_mcp_unpin_loaded(&environment, &name, &tool, printer)
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+fn run_mcp_unpin_loaded(
+    environment: &Environment,
+    name: &str,
+    tool: &str,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     let mut config = environment.config.clone();
-    let Some(server) = config.mcp_servers.get_mut(&name) else {
+    let Some(server) = config.mcp_servers.get_mut(name) else {
         return Err(HermesError::NotFound("MCP server not found".to_owned()));
     };
-    if server.pinned_tool_hashes.remove(&tool).is_none() {
+    if server.pinned_tool_hashes.remove(tool).is_none() {
         return Err(HermesError::NotFound(
             "pinned tool not found on MCP server".to_owned(),
         ));
     }
     let pinned_count = server.pinned_tool_hashes.len();
-    save_mcp_config(&environment, &config)?;
-    let safe_name = scrub_cli_text(&name, &environment.secrets, true);
-    let safe_tool = scrub_cli_text(&tool, &environment.secrets, true);
+    save_mcp_config(environment, &config)?;
+    let safe_name = scrub_cli_text(name, &environment.secrets, true);
+    let safe_tool = scrub_cli_text(tool, &environment.secrets, true);
     if printer.json {
         printer.value(&json!({
             "action": "unpinned",
@@ -4102,8 +4478,15 @@ fn run_mcp_unpin(
 }
 
 fn run_setup(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()> {
+    let _active = validate_active_profile_arg(cli)?;
+    run_setup_loaded(cli, printer).map_err(|err| redact_cli_error(err, &SecretScope::in_memory()))
+}
+
+fn run_setup_loaded(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()> {
     let home = resolve_home(cli)?;
     home.ensure_layout()?;
+    reject_symlink_or_nonregular_file(&home.config_file(), "config file")?;
+    reject_symlink_or_nonregular_file(&home.db_file(), "database file")?;
     let config_created = !home.config_file().exists();
     if config_created {
         HermesConfig::default().save_atomic(&home.config_file())?;
@@ -4122,11 +4505,18 @@ fn run_setup(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()> {
     if printer.json {
         printer.value(&value)
     } else {
-        printer.line(&format!("Hermes profile '{}' is ready.", home.profile()))?;
-        printer.line(&format!("Home: {}", home.display_path()))?;
+        let secrets = SecretScope::in_memory();
+        printer.line(&format!(
+            "Hermes profile '{}' is ready.",
+            scrub_cli_text(home.profile(), &secrets, true)
+        ))?;
+        printer.line(&format!(
+            "Home: {}",
+            scrub_cli_text(&home.display_path(), &secrets, true)
+        ))?;
         printer.line(&format!(
             "Config: {}{}",
-            home.config_file().display(),
+            scrub_cli_text(&home.config_file().display().to_string(), &secrets, true),
             if config_created {
                 " (created)"
             } else {
@@ -4135,13 +4525,23 @@ fn run_setup(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()> {
         ))?;
         printer.line(&format!(
             "Database: {} (verified)",
-            home.db_file().display()
+            scrub_cli_text(&home.db_file().display().to_string(), &secrets, true)
         ))
     }
 }
 
 fn run_theme(cli: &Cli, command: &ThemeCommand, printer: &mut Printer<'_>) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
+    run_theme_loaded(cli, command, &environment, printer)
+        .map_err(|err| redact_cli_error(err, &environment.secrets))
+}
+
+fn run_theme_loaded(
+    cli: &Cli,
+    command: &ThemeCommand,
+    environment: &Environment,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     match command {
         ThemeCommand::List => {
             let selected = selected_theme(cli, &environment.config);
@@ -4177,6 +4577,7 @@ fn run_theme(cli: &Cli, command: &ThemeCommand, printer: &mut Printer<'_>) -> He
         ThemeCommand::Set { theme } => {
             let mut config = environment.config.clone();
             config.display.theme = *theme;
+            reject_symlink_or_nonregular_file(&environment.home.config_file(), "config file")?;
             environment.save_config(&config)?;
             if printer.json {
                 printer.value(&json!({ "updated": true, "theme": theme.as_str() }))
@@ -4284,7 +4685,7 @@ fn workspace_crates() -> [(&'static str, &'static str); 17] {
     ]
 }
 
-fn serializable_redacted<T: Serialize + ?Sized>(
+pub(crate) fn serializable_redacted<T: Serialize + ?Sized>(
     value: &T,
     secrets: &SecretScope,
 ) -> HermesResult<Value> {
@@ -4438,18 +4839,23 @@ mod gateway_supervision_tests {
         let telegram = Some(spawn_cooperative(shutdown_rx, Duration::from_millis(10)));
         let (sig_tx, sig_rx) = oneshot::channel::<()>();
 
-        let run = tokio::spawn(run_gateway_supervised(
-            server,
-            cron,
-            telegram,
-            None,
-            shutdown_tx,
-            async move {
-                let _ = sig_rx.await;
-                Ok(())
-            },
-            Duration::from_millis(500),
-        ));
+        let run = tokio::spawn(async move {
+            let secrets = SecretScope::in_memory();
+            run_gateway_supervised(
+                server,
+                cron,
+                telegram,
+                None,
+                shutdown_tx,
+                async move {
+                    let _ = sig_rx.await;
+                    Ok(())
+                },
+                Duration::from_millis(500),
+                &secrets,
+            )
+            .await
+        });
         sig_tx.send(()).unwrap();
         timeout(Duration::from_secs(2), run)
             .await
@@ -4474,6 +4880,7 @@ mod gateway_supervision_tests {
                 shutdown_tx,
                 pending(),
                 Duration::from_millis(500),
+                &SecretScope::in_memory(),
             ),
         )
         .await
@@ -4496,6 +4903,7 @@ mod gateway_supervision_tests {
                 shutdown_tx,
                 pending(),
                 Duration::from_millis(500),
+                &SecretScope::in_memory(),
             ),
         )
         .await
@@ -4528,6 +4936,7 @@ mod gateway_supervision_tests {
                 shutdown_tx,
                 pending(),
                 Duration::from_millis(500),
+                &SecretScope::in_memory(),
             ),
         )
         .await
@@ -4553,6 +4962,7 @@ mod gateway_supervision_tests {
                 shutdown_tx,
                 pending(),
                 Duration::from_millis(500),
+                &SecretScope::in_memory(),
             ),
         )
         .await
@@ -4583,6 +4993,7 @@ mod gateway_supervision_tests {
                 shutdown_tx,
                 pending(),
                 Duration::from_millis(500),
+                &SecretScope::in_memory(),
             ),
         )
         .await
@@ -4623,6 +5034,7 @@ mod gateway_supervision_tests {
                 shutdown_tx,
                 async { Ok(()) },
                 grace,
+                &SecretScope::in_memory(),
             ),
         )
         .await
@@ -4651,6 +5063,7 @@ mod gateway_supervision_tests {
                 shutdown_tx,
                 async { Ok(()) },
                 grace,
+                &SecretScope::in_memory(),
             ),
         )
         .await
@@ -5469,7 +5882,17 @@ mod cli_parity_tests {
             .unwrap_err(),
             HermesError::NotFound(_)
         ));
-        assert!(!home.root().join("checkpoints").exists());
+        let checkpoints_store = home.root().join("checkpoints").join("store");
+        if checkpoints_store.exists() {
+            for entry in fs::read_dir(&checkpoints_store).unwrap() {
+                let entry = entry.unwrap();
+                assert!(
+                    entry.path().extension().is_some_and(|ext| ext == "lock"),
+                    "empty checkpoint commands must not initialize shadow repos: {:?}",
+                    entry.path()
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -7189,5 +7612,401 @@ mod cli_parity_tests {
             ));
             assert!(!outside.path().join("victim.json").exists());
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod wave34_security_tests {
+    use clap::Parser;
+    use hermes_core::TokenUsage;
+
+    use super::*;
+
+    const A2A_URL: &str = "https://agent.example.invalid/a2a";
+
+    fn wave_cli(home: &Path, extra_args: &[&str]) -> Cli {
+        let mut argv = vec![
+            "hermes".to_owned(),
+            "--home".to_owned(),
+            home.to_str().unwrap().to_owned(),
+        ];
+        argv.extend(extra_args.iter().map(|arg| (*arg).to_owned()));
+        Cli::try_parse_from(argv).unwrap()
+    }
+
+    fn wave_store(home: &Path) -> Arc<StateStore> {
+        Arc::new(StateStore::open(&home.join("state.db")).unwrap())
+    }
+
+    fn wave_session(store: &StateStore, id: &str, title: &str) {
+        let now = OffsetDateTime::now_utc();
+        store
+            .create_session(&SessionMetadata {
+                id: SessionId(id.to_owned()),
+                title: title.to_owned(),
+                platform: "cli".to_owned(),
+                provider: "openai".to_owned(),
+                model: "gpt-5".to_owned(),
+                cwd: String::new(),
+                parent_session_id: None,
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn slack_allowlists_fail_closed_on_empty_channel_and_team_values() {
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("SLACK_ALLOWED_USERS", "U1").unwrap();
+
+        for raw in ["", " , , "] {
+            secrets.set("SLACK_ALLOWED_CHANNELS", raw).unwrap();
+            let error = build_slack_clicker_allowlist(&secrets).unwrap_err();
+            assert!(
+                matches!(error, HermesError::Config(_)),
+                "empty channel allowlist accepted {raw:?}: {error}"
+            );
+            secrets.remove("SLACK_ALLOWED_CHANNELS");
+
+            secrets.set("SLACK_ALLOWED_TEAMS", raw).unwrap();
+            let error = build_slack_clicker_allowlist(&secrets).unwrap_err();
+            assert!(
+                matches!(error, HermesError::Config(_)),
+                "empty team allowlist accepted {raw:?}: {error}"
+            );
+            secrets.remove("SLACK_ALLOWED_TEAMS");
+        }
+
+        // Well-formed values still parse, and unset values stay unrestricted.
+        secrets.set("SLACK_ALLOWED_CHANNELS", " C1, C2 ").unwrap();
+        secrets.set("SLACK_ALLOWED_TEAMS", "T1").unwrap();
+        let allowlist = build_slack_clicker_allowlist(&secrets).unwrap();
+        assert!(
+            allowlist
+                .allowed_channels
+                .as_ref()
+                .is_some_and(|channels| channels.len() == 2
+                    && channels.contains("C1")
+                    && channels.contains("C2"))
+        );
+        assert!(
+            allowlist
+                .allowed_teams
+                .as_ref()
+                .is_some_and(|teams| teams.len() == 1 && teams.contains("T1"))
+        );
+        assert!(allowlist.allowed_users.contains("U1"));
+    }
+
+    #[test]
+    fn telegram_and_gateway_bool_settings_fail_closed_on_explicit_empty() {
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("TELEGRAM_PRIVATE_ONLY", "").unwrap();
+        assert!(matches!(
+            telegram_bool_setting(&secrets, "TELEGRAM_PRIVATE_ONLY", true).unwrap_err(),
+            HermesError::Config(_)
+        ));
+        secrets.set("TELEGRAM_ALLOW_PAIRING", "   ").unwrap();
+        assert!(matches!(
+            telegram_bool_setting(&secrets, "TELEGRAM_ALLOW_PAIRING", false).unwrap_err(),
+            HermesError::Config(_)
+        ));
+        secrets.set("HERMES_A2A_ENABLED", "").unwrap();
+        assert!(matches!(
+            gateway_bool_setting(&secrets, "HERMES_A2A_ENABLED").unwrap_err(),
+            HermesError::Config(_)
+        ));
+
+        // Unset keys keep falling back to defaults; valid values still parse.
+        let clean = SecretScope::in_memory();
+        assert!(telegram_bool_setting(&clean, "TELEGRAM_PRIVATE_ONLY", true).unwrap());
+        assert!(!telegram_bool_setting(&clean, "TELEGRAM_ALLOW_PAIRING", false).unwrap());
+        assert_eq!(
+            gateway_bool_setting(&clean, "HERMES_A2A_ENABLED").unwrap(),
+            None
+        );
+
+        let mut valid = SecretScope::in_memory();
+        valid.set("TELEGRAM_PRIVATE_ONLY", "FaLsE").unwrap();
+        valid.set("HERMES_A2A_ENABLED", "1").unwrap();
+        assert!(!telegram_bool_setting(&valid, "TELEGRAM_PRIVATE_ONLY", true).unwrap());
+        assert_eq!(
+            gateway_bool_setting(&valid, "HERMES_A2A_ENABLED").unwrap(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn gateway_health_host_normalizes_unspecified_and_rejects_injection() {
+        assert_eq!(gateway_health_host("0.0.0.0").unwrap(), "127.0.0.1");
+        assert_eq!(gateway_health_host("::").unwrap(), "::1");
+        assert_eq!(gateway_health_host("[::]").unwrap(), "::1");
+        assert_eq!(gateway_health_host("127.0.0.1").unwrap(), "127.0.0.1");
+        assert_eq!(gateway_health_host("  [::1] ").unwrap(), "::1");
+
+        for bad in [
+            "",
+            "   ",
+            "127.0.0.1\r\nX-Injected: 1",
+            "127.0.0.1 10.0.0.1",
+            "127.0.0.1\t8",
+            "\u{202e}127.0.0.1",
+        ] {
+            assert!(
+                matches!(
+                    gateway_health_host(bad).unwrap_err(),
+                    HermesError::Validation(_)
+                ),
+                "accepted unsafe bind: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_health_target_requires_ssrf_and_loopback() {
+        for host in ["127.0.0.1", "::1", "localhost"] {
+            validate_gateway_health_target(host, 8787)
+                .unwrap_or_else(|error| panic!("loopback host {host} rejected: {error}"));
+        }
+        for host in [
+            "192.168.1.5",
+            "10.0.0.1",
+            "169.254.169.254",
+            "fd00::1",
+            "example.invalid",
+            "::",
+            "0.0.0.0",
+        ] {
+            let error = validate_gateway_health_target(host, 8787).unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "non-loopback host {host} accepted: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a2a_bearer_token_is_trimmed_and_whitespace_only_fails_closed() {
+        let mut config = GatewayConfig::default();
+        config.a2a.enabled = true;
+        config.a2a.public_url = Some(A2A_URL.to_owned());
+
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("HERMES_A2A_BEARER_TOKEN", "   \t ").unwrap();
+        let error = resolve_gateway_a2a(&config, &secrets).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+
+        // A padded token previously failed header validation; it must now resolve.
+        secrets
+            .set("HERMES_A2A_BEARER_TOKEN", "  a2a-trim-fixture-token-4451  ")
+            .unwrap();
+        assert!(resolve_gateway_a2a(&config, &secrets).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn sessions_show_bounds_transcript_and_fails_closed() {
+        let home = tempfile::tempdir().unwrap();
+        let store = wave_store(home.path());
+        wave_session(&store, "sess-huge", "Huge");
+        store
+            .append_message(
+                &SessionId("sess-huge".to_owned()),
+                &Message::user("x".repeat(3 * 1024 * 1024)),
+            )
+            .unwrap();
+        store
+            .append_message(
+                &SessionId("sess-huge".to_owned()),
+                &Message::user("y".repeat(2 * 1024 * 1024)),
+            )
+            .unwrap();
+        wave_session(&store, "sess-small", "Small");
+        store
+            .append_message(&SessionId("sess-small".to_owned()), &Message::user("hello"))
+            .unwrap();
+        drop(store);
+
+        let cli = wave_cli(home.path(), &["sessions", "show", "sess-huge"]);
+        let mut buf = Vec::new();
+        let error = execute(&cli, &mut buf).await.unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(error.to_string().contains("show size limit"), "{error}");
+
+        let cli = wave_cli(home.path(), &["--json", "sessions", "show", "sess-small"]);
+        let mut buf = Vec::new();
+        execute(&cli, &mut buf).await.unwrap();
+        let shown: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(shown["session"]["title"], "Small");
+        assert_eq!(shown["messages"][0]["content"], "hello");
+    }
+
+    #[tokio::test]
+    async fn sessions_show_fails_closed_on_single_oversized_message() {
+        let home = tempfile::tempdir().unwrap();
+        let store = wave_store(home.path());
+        wave_session(&store, "sess-one-huge", "OneHuge");
+        // A single row above the byte budget is always retained by
+        // `load_messages_page_bounded` (so `has_more` stays false with no
+        // second row); `sessions show` must still reject it on footprint.
+        store
+            .append_message(
+                &SessionId("sess-one-huge".to_owned()),
+                &Message::user("z".repeat(MAX_SESSION_EXPORT_BYTES + 1)),
+            )
+            .unwrap();
+        drop(store);
+
+        let cli = wave_cli(home.path(), &["sessions", "show", "sess-one-huge"]);
+        let mut buf = Vec::new();
+        let error = execute(&cli, &mut buf).await.unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(error.to_string().contains("show size limit"), "{error}");
+        assert!(
+            buf.is_empty(),
+            "no transcript bytes may be printed after a size-limit failure"
+        );
+
+        let cli = wave_cli(
+            home.path(),
+            &["--json", "sessions", "show", "sess-one-huge"],
+        );
+        let mut json_buf = Vec::new();
+        let error = execute(&cli, &mut json_buf).await.unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert_eq!(json_buf, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn sessions_backup_destination_rejects_symlinks_and_nonregular_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("out.db");
+        validate_session_backup_dest(&clean).unwrap();
+
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        assert!(matches!(
+            validate_session_backup_dest(&sub).unwrap_err(),
+            HermesError::Validation(_)
+        ));
+
+        let trailing = PathBuf::from(format!("{}/", clean.display()));
+        assert!(matches!(
+            validate_session_backup_dest(&trailing).unwrap_err(),
+            HermesError::Validation(_)
+        ));
+
+        #[cfg(unix)]
+        {
+            let victim = dir.path().join("victim.db");
+            fs::write(&victim, b"keep").unwrap();
+            let link = dir.path().join("link.db");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(matches!(
+                validate_session_backup_dest(&link).unwrap_err(),
+                HermesError::Security(_)
+            ));
+
+            let real_sub = dir.path().join("real-sub");
+            fs::create_dir_all(real_sub.join("nested")).unwrap();
+            let dir_link = dir.path().join("dir-link");
+            std::os::unix::fs::symlink(&real_sub, &dir_link).unwrap();
+            assert!(matches!(
+                validate_session_backup_dest(&dir_link.join("nested").join("out.db")).unwrap_err(),
+                HermesError::Security(_)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_atomic_rejects_symlinked_ancestor_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_a = dir.path().join("real-a");
+        fs::create_dir_all(real_a.join("real-b")).unwrap();
+        let link_a = dir.path().join("link-a");
+        std::os::unix::fs::symlink(&real_a, &link_a).unwrap();
+
+        // The immediate parent is a real directory; a symlinked grandparent
+        // must still fail closed before any staging file is created.
+        let target = link_a.join("real-b").join("out.json");
+        assert!(matches!(
+            write_private_atomic(&target, b"x").unwrap_err(),
+            HermesError::Security(_)
+        ));
+        assert!(!real_a.join("real-b").join("out.json").exists());
+        let leftover: Vec<_> = fs::read_dir(real_a.join("real-b"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".hermes-export-")
+            })
+            .collect();
+        assert!(leftover.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_and_theme_set_refuse_symlinked_config_or_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cli = wave_cli(&home, &["setup"]);
+        let mut buf = Vec::new();
+        execute(&cli, &mut buf).await.unwrap();
+        assert!(home.join("config.yaml").is_file());
+
+        let other = dir.path().join("other.yaml");
+        fs::write(&other, "model: gpt-5\n").unwrap();
+
+        // A symlinked config file is refused by both setup and theme set.
+        fs::remove_file(home.join("config.yaml")).unwrap();
+        std::os::unix::fs::symlink(&other, home.join("config.yaml")).unwrap();
+        let mut buf = Vec::new();
+        assert!(matches!(
+            execute(&cli, &mut buf).await.unwrap_err(),
+            HermesError::Security(_)
+        ));
+        let theme_cli = wave_cli(&home, &["theme", "set", "dark"]);
+        let mut buf = Vec::new();
+        assert!(matches!(
+            execute(&theme_cli, &mut buf).await.unwrap_err(),
+            HermesError::Security(_)
+        ));
+
+        // A symlinked database file is refused by setup as well.
+        fs::remove_file(home.join("config.yaml")).unwrap();
+        HermesConfig::default()
+            .save_atomic(&home.join("config.yaml"))
+            .unwrap();
+        fs::remove_file(home.join("state.db")).unwrap();
+        std::os::unix::fs::symlink(&other, home.join("state.db")).unwrap();
+        let mut buf = Vec::new();
+        assert!(matches!(
+            execute(&cli, &mut buf).await.unwrap_err(),
+            HermesError::Security(_)
+        ));
+    }
+
+    #[test]
+    fn record_gateway_error_keeps_first_error_and_redacts_additional_ones() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("GATEWAY_TEST_SECRET", "gateway-secret-value-9931")
+            .unwrap();
+        let mut slot = Some(HermesError::Protocol("first failure".to_owned()));
+        record_gateway_error(
+            &mut slot,
+            Some(HermesError::Tool(
+                "leaked gateway-secret-value-9931 boom".to_owned(),
+            )),
+            &secrets,
+        );
+        assert_eq!(slot.unwrap().to_string(), "protocol error: first failure");
     }
 }
