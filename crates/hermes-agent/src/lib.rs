@@ -16,6 +16,7 @@ pub mod interceptor;
 pub mod observer;
 pub mod plan;
 pub mod prompt;
+pub mod stream_fence;
 pub mod trajectory;
 pub mod turn_policy;
 
@@ -48,6 +49,12 @@ pub use interceptor::{
 pub use observer::{NoopTurnObserver, TurnEndInfo, TurnObserver, TurnStartInfo};
 pub use plan::{PLAN_MODE_SYSTEM_NOTE, PlanMode, PlanModeInterceptor};
 pub use prompt::{DEFAULT_SKILL_INDEX_LIMIT, build_system_prompt, render_system_prompt};
+pub use stream_fence::{
+    DroppedCallbackEntry, MAX_DELIVERED_COMMENTARY_TEXTS, MAX_DROPPED_CALLBACK_AUDIT,
+    MAX_DROPPED_CALLBACK_COUNT, SharedStreamDeliveryFence, StreamCallback, StreamDeliveryFence,
+    StreamEmitDecision, StreamFenceSnapshot, StreamOutputKind, StreamWriterToken,
+    visible_commentary,
+};
 pub use trajectory::{
     ATIF_SCHEMA_VERSION, DEFAULT_MAX_TRAJECTORY_READ_BYTES, DEFAULT_MAX_TRAJECTORY_TURNS,
     MAX_TRAJECTORY_LINE_BYTES, TrajectoryReader, TrajectoryTurn, TrajectoryWriter, export_atif,

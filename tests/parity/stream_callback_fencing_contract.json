@@ -1,0 +1,2262 @@
+{
+  "upstream_sha": "43bc3bc3834cae559cf666d419f370f170282974",
+  "upstream_paths": [
+    "agent/stream_delivery.py"
+  ],
+  "derivation": "Upstream Python stream-delivery extraction covering monotonic writer claims, superseded callback fencing, reasoning-flag ordering, commentary visibility and post-success delivery confirmation, first-output precedence, reset semantics, and bounded drop auditing.",
+  "family": "stream_callback_fencing_contract",
+  "description": "Deterministic single-writer stream delivery fencing contract covering monotonic token claims, superseded writer callback rejection, native reasoning versus inline think ordering, Codex commentary visibility and confirmed-delivery dedup, retry after failed or held delivery, tool-generation fencing, first-output precedence, turn reset, and bounded dropped-callback diagnostics.",
+  "cases": [
+    {
+      "name": "fresh_fence_without_claim_is_superseded",
+      "steps": [
+        {
+          "op": "is_superseded",
+          "token": 1
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "first"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "reason",
+          "inline": false,
+          "has_callback": true
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Checking tests now.",
+          "has_callback": true
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 1,
+          "tool": "t"
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        }
+      ],
+      "expected": [
+        true,
+        "dropped_superseded",
+        "dropped_superseded",
+        "dropped_superseded",
+        "dropped_superseded",
+        {
+          "active_writer": null,
+          "dropped_callbacks": 4,
+          "first_output_kind": null,
+          "generation": 0,
+          "last_dropped_callback": "_fire_tool_gen_started",
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 1,
+            "content_delta": 1,
+            "reasoning_delta": 1,
+            "tool_gen_started": 1
+          },
+          "entries": [
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 1,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_reasoning_delta",
+              "drop_number": 2,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_streamed_codex_commentary",
+              "drop_number": 3,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_tool_gen_started",
+              "drop_number": 4,
+              "should_log": true,
+              "writer_token": 1
+            }
+          ],
+          "total": 4
+        }
+      ]
+    },
+    {
+      "name": "claim_assigns_monotonic_tokens_and_supersedes_prior",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "is_superseded",
+          "token": 1
+        },
+        {
+          "op": "is_superseded",
+          "token": 2
+        },
+        {
+          "op": "is_superseded",
+          "token": 3
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        3,
+        true,
+        true,
+        false,
+        {
+          "active_writer": 3,
+          "dropped_callbacks": 0,
+          "first_output_kind": null,
+          "generation": 3,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "active_writer_is_never_superseded",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "is_superseded",
+          "token": 1
+        },
+        {
+          "op": "is_superseded",
+          "token": 0
+        },
+        {
+          "op": "is_superseded",
+          "token": 2
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "hello"
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": " world"
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        false,
+        true,
+        true,
+        "deliver",
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "content",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "claim_resets_per_attempt_flags",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "native",
+          "inline": false,
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "is_superseded",
+          "token": 1
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "reasoning",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": true
+        },
+        2,
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 0,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        true
+      ]
+    },
+    {
+      "name": "superseded_content_delta_is_dropped_without_first_output",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "stale"
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        },
+        {
+          "op": "emit_content",
+          "token": 2,
+          "text": "live"
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "dropped_superseded",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": "_fire_stream_delta",
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 0,
+            "content_delta": 1,
+            "reasoning_delta": 0,
+            "tool_gen_started": 0
+          },
+          "entries": [
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 1,
+              "should_log": true,
+              "writer_token": 1
+            }
+          ],
+          "total": 1
+        },
+        "deliver",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": "content",
+          "generation": 2,
+          "last_dropped_callback": "_fire_stream_delta",
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "empty_content_delta_behavior_for_active_and_superseded",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": ""
+        },
+        {
+          "op": "emit_content",
+          "token": 2,
+          "text": ""
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "emit_content",
+          "token": 2,
+          "text": "ok"
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "dropped_superseded",
+        "suppressed",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": "_fire_stream_delta",
+          "native_reasoning_streamed": false
+        },
+        "deliver",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": "content",
+          "generation": 2,
+          "last_dropped_callback": "_fire_stream_delta",
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "superseded_native_reasoning_does_not_silence_active_inline_think",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "stale A reasoning",
+          "inline": false,
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 2,
+          "text": "B thought",
+          "inline": true,
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "emit_content",
+          "token": 2,
+          "text": "B reply"
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "dropped_superseded",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": "_fire_reasoning_delta",
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 0,
+            "content_delta": 0,
+            "reasoning_delta": 1,
+            "tool_gen_started": 0
+          },
+          "entries": [
+            {
+              "callback": "_fire_reasoning_delta",
+              "drop_number": 1,
+              "should_log": true,
+              "writer_token": 1
+            }
+          ],
+          "total": 1
+        },
+        "deliver",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": "reasoning",
+          "generation": 2,
+          "last_dropped_callback": "_fire_reasoning_delta",
+          "native_reasoning_streamed": false
+        },
+        "deliver",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": "reasoning",
+          "generation": 2,
+          "last_dropped_callback": "_fire_reasoning_delta",
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "active_native_reasoning_suppresses_later_inline_think",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "native",
+          "inline": false,
+          "has_callback": false
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "inline duplicate",
+          "inline": true,
+          "has_callback": true
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "native again",
+          "inline": false,
+          "has_callback": true
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "answer"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "late inline",
+          "inline": true,
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        "suppressed",
+        "deliver",
+        "deliver",
+        "suppressed",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "reasoning",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": true
+        }
+      ]
+    },
+    {
+      "name": "inline_think_without_callback_does_not_record_first_output",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "inline hidden",
+          "inline": true,
+          "has_callback": false
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "inline shown",
+          "inline": true,
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "inline follow-up",
+          "inline": true,
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": null,
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "reasoning",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "reasoning",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "native_reasoning_first_output_records_without_callback",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "native hidden pane",
+          "inline": false,
+          "has_callback": false
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "inline now suppressed",
+          "inline": true,
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        "suppressed",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "reasoning",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": true
+        }
+      ]
+    },
+    {
+      "name": "superseded_tool_gen_started_is_fenced_and_preserves_first_output",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 1,
+          "tool": "stale_tool"
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 2,
+          "tool": "active_tool"
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "dropped_superseded",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": "_fire_tool_gen_started",
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 0,
+            "content_delta": 0,
+            "reasoning_delta": 0,
+            "tool_gen_started": 1
+          },
+          "entries": [
+            {
+              "callback": "_fire_tool_gen_started",
+              "drop_number": 1,
+              "should_log": true,
+              "writer_token": 1
+            }
+          ],
+          "total": 1
+        },
+        "deliver",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": "tool",
+          "generation": 2,
+          "last_dropped_callback": "_fire_tool_gen_started",
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "superseded_codex_commentary_does_not_dedup_active_attempt",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Checking tests now.",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 2,
+          "text": "Checking tests now.",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 2,
+          "text": "Checking tests now.",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "dropped_superseded",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": "_fire_streamed_codex_commentary",
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 1,
+            "content_delta": 0,
+            "reasoning_delta": 0,
+            "tool_gen_started": 0
+          },
+          "entries": [
+            {
+              "callback": "_fire_streamed_codex_commentary",
+              "drop_number": 1,
+              "should_log": true,
+              "writer_token": 1
+            }
+          ],
+          "total": 1
+        },
+        "deliver",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": "commentary",
+          "generation": 2,
+          "last_dropped_callback": "_fire_streamed_codex_commentary",
+          "native_reasoning_streamed": false
+        },
+        "suppressed",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": "commentary",
+          "generation": 2,
+          "last_dropped_callback": "_fire_streamed_codex_commentary",
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "codex_commentary_requires_interim_callback",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Visible commentary.",
+          "has_callback": false
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Visible commentary.",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Visible commentary.",
+          "has_callback": false
+        }
+      ],
+      "expected": [
+        1,
+        "suppressed",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": null,
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "commentary",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        "suppressed"
+      ]
+    },
+    {
+      "name": "codex_commentary_suppresses_blank_and_empty_sentinel",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "   \n\t ",
+          "has_callback": true
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "",
+          "has_callback": true
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "(empty)",
+          "has_callback": true
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": " (empty) ",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Real commentary",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "suppressed",
+        "suppressed",
+        "suppressed",
+        "suppressed",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": null,
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "commentary",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "codex_commentary_trims_and_dedups_normalized_whitespace",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "  Checking   tests now. \n",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Checking tests now.",
+          "has_callback": true
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Checking\t\ntests   now.",
+          "has_callback": true
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Checking tests now. Extra",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "commentary",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        "suppressed",
+        "suppressed",
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "commentary",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "codex_commentary_dedup_resets_on_reset_turn",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Same note.",
+          "has_callback": true
+        },
+        {
+          "op": "reset_turn"
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 2,
+          "text": "Same note.",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        null,
+        {
+          "active_writer": null,
+          "dropped_callbacks": 0,
+          "first_output_kind": null,
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        2,
+        "deliver",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 0,
+          "first_output_kind": "commentary",
+          "generation": 2,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "first_output_content_wins",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "content"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "native",
+          "inline": false,
+          "has_callback": true
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 1,
+          "tool": "tool"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "commentary",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        "deliver",
+        "deliver",
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "content",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": true
+        }
+      ]
+    },
+    {
+      "name": "first_output_reasoning_wins",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "inline",
+          "inline": true,
+          "has_callback": true
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "content"
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 1,
+          "tool": "tool"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "commentary",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        "deliver",
+        "deliver",
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "reasoning",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "first_output_tool_wins",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 1,
+          "tool": "tool"
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "content"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "native",
+          "inline": false,
+          "has_callback": true
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "commentary",
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        "deliver",
+        "deliver",
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "tool",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": true
+        }
+      ]
+    },
+    {
+      "name": "first_output_commentary_wins",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "commentary",
+          "has_callback": true
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "content"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "inline",
+          "inline": true,
+          "has_callback": true
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 1,
+          "tool": "tool"
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        "deliver",
+        "deliver",
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "commentary",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "reset_turn_clears_active_flags_and_dropped_audit_keeps_generation",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "stale"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 2,
+          "text": "native",
+          "inline": false,
+          "has_callback": true
+        },
+        {
+          "op": "reset_turn"
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        },
+        {
+          "op": "is_superseded",
+          "token": 1
+        },
+        {
+          "op": "is_superseded",
+          "token": 2
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "dropped_superseded",
+        "deliver",
+        null,
+        {
+          "active_writer": null,
+          "dropped_callbacks": 0,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 0,
+            "content_delta": 0,
+            "reasoning_delta": 0,
+            "tool_gen_started": 0
+          },
+          "entries": [],
+          "total": 0
+        },
+        true,
+        true,
+        3,
+        {
+          "active_writer": 3,
+          "dropped_callbacks": 0,
+          "first_output_kind": null,
+          "generation": 3,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "superseded_writer_attempting_all_callbacks_is_fenced",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "stale content"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "stale reasoning",
+          "inline": false,
+          "has_callback": true
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "stale commentary",
+          "has_callback": true
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 1,
+          "tool": "stale_tool"
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        },
+        {
+          "op": "emit_content",
+          "token": 2,
+          "text": "fresh"
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "dropped_superseded",
+        "dropped_superseded",
+        "dropped_superseded",
+        "dropped_superseded",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 4,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": "_fire_tool_gen_started",
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 1,
+            "content_delta": 1,
+            "reasoning_delta": 1,
+            "tool_gen_started": 1
+          },
+          "entries": [
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 1,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_reasoning_delta",
+              "drop_number": 2,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_streamed_codex_commentary",
+              "drop_number": 3,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_tool_gen_started",
+              "drop_number": 4,
+              "should_log": true,
+              "writer_token": 1
+            }
+          ],
+          "total": 4
+        },
+        "deliver",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 4,
+          "first_output_kind": "content",
+          "generation": 2,
+          "last_dropped_callback": "_fire_tool_gen_started",
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "dropped_audit_is_bounded_under_repeated_flood",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "repeat_content_drop",
+          "token": 1,
+          "count": 40
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "dropped_superseded",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 40,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": "_fire_stream_delta",
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 0,
+            "content_delta": 40,
+            "reasoning_delta": 0,
+            "tool_gen_started": 0
+          },
+          "entries": [
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 1,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 2,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 3,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 4,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 5,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 6,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 7,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 8,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 9,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 10,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 11,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 12,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 13,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 14,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 15,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 16,
+              "should_log": true,
+              "writer_token": 1
+            }
+          ],
+          "total": 40
+        }
+      ]
+    },
+    {
+      "name": "dropped_counter_caps_under_hostile_flood",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "repeat_content_drop",
+          "token": 1,
+          "count": 65540
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "dropped_superseded",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 65535,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": "_fire_stream_delta",
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 0,
+            "content_delta": 65535,
+            "reasoning_delta": 0,
+            "tool_gen_started": 0
+          },
+          "entries": [
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 1,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 2,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 3,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 4,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 5,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 6,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 7,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 8,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 9,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 10,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 11,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 12,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 13,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 14,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 15,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 16,
+              "should_log": true,
+              "writer_token": 1
+            }
+          ],
+          "total": 65535
+        }
+      ]
+    },
+    {
+      "name": "dropped_audit_is_sparse_logged_across_seams",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "stale 1"
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "stale 2"
+        },
+        {
+          "op": "emit_content",
+          "token": 1,
+          "text": "stale 3"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "stale 4",
+          "inline": false,
+          "has_callback": true
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "stale 5",
+          "has_callback": true
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 1,
+          "tool": "stale 6"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "stale 7",
+          "inline": true,
+          "has_callback": true
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 1,
+          "tool": "stale 8"
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "dropped_superseded",
+        "dropped_superseded",
+        "dropped_superseded",
+        "dropped_superseded",
+        "dropped_superseded",
+        "dropped_superseded",
+        "dropped_superseded",
+        "dropped_superseded",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 8,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": "_fire_tool_gen_started",
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 1,
+            "content_delta": 3,
+            "reasoning_delta": 2,
+            "tool_gen_started": 2
+          },
+          "entries": [
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 1,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 2,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 3,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_reasoning_delta",
+              "drop_number": 4,
+              "should_log": true,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_streamed_codex_commentary",
+              "drop_number": 5,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_tool_gen_started",
+              "drop_number": 6,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_reasoning_delta",
+              "drop_number": 7,
+              "should_log": false,
+              "writer_token": 1
+            },
+            {
+              "callback": "_fire_tool_gen_started",
+              "drop_number": 8,
+              "should_log": true,
+              "writer_token": 1
+            }
+          ],
+          "total": 8
+        }
+      ]
+    },
+    {
+      "name": "reset_turn_restores_drop_audit_capacity_without_rewinding_generation",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "repeat_content_drop",
+          "token": 1,
+          "count": 20
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "reset_turn"
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "repeat_content_drop",
+          "token": 3,
+          "count": 2
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "dropped_superseded",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 20,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": "_fire_stream_delta",
+          "native_reasoning_streamed": false
+        },
+        null,
+        {
+          "active_writer": null,
+          "dropped_callbacks": 0,
+          "first_output_kind": null,
+          "generation": 2,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        3,
+        4,
+        "dropped_superseded",
+        {
+          "active_writer": 4,
+          "dropped_callbacks": 2,
+          "first_output_kind": null,
+          "generation": 4,
+          "last_dropped_callback": "_fire_stream_delta",
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 0,
+            "content_delta": 2,
+            "reasoning_delta": 0,
+            "tool_gen_started": 0
+          },
+          "entries": [
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 1,
+              "should_log": true,
+              "writer_token": 3
+            },
+            {
+              "callback": "_fire_stream_delta",
+              "drop_number": 2,
+              "should_log": true,
+              "writer_token": 3
+            }
+          ],
+          "total": 2
+        }
+      ]
+    },
+    {
+      "name": "token_zero_and_unknown_tokens_are_superseded",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "is_superseded",
+          "token": 0
+        },
+        {
+          "op": "is_superseded",
+          "token": 1
+        },
+        {
+          "op": "is_superseded",
+          "token": 2
+        },
+        {
+          "op": "is_superseded",
+          "token": 999
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        }
+      ],
+      "expected": [
+        1,
+        true,
+        false,
+        true,
+        true,
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": null,
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 0,
+            "content_delta": 0,
+            "reasoning_delta": 0,
+            "tool_gen_started": 0
+          },
+          "entries": [],
+          "total": 0
+        }
+      ]
+    },
+    {
+      "name": "stale_tool_gen_after_reset_turn_is_dropped",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 1,
+          "tool": "tool"
+        },
+        {
+          "op": "reset_turn"
+        },
+        {
+          "op": "emit_tool_gen",
+          "token": 1,
+          "tool": "tool"
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_content",
+          "token": 2,
+          "text": "ok"
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        null,
+        "dropped_superseded",
+        {
+          "active_writer": null,
+          "dropped_callbacks": 1,
+          "first_output_kind": null,
+          "generation": 1,
+          "last_dropped_callback": "_fire_tool_gen_started",
+          "native_reasoning_streamed": false
+        },
+        2,
+        "deliver",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": "content",
+          "generation": 2,
+          "last_dropped_callback": "_fire_tool_gen_started",
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "active_reasoning_repeat_deltas_preserve_first_output",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "native one",
+          "inline": false,
+          "has_callback": false
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "native two",
+          "inline": false,
+          "has_callback": false
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "inline duplicate",
+          "inline": true,
+          "has_callback": false
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "inline duplicate with callback",
+          "inline": true,
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        "deliver",
+        "suppressed",
+        "suppressed",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "reasoning",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": true
+        }
+      ]
+    },
+    {
+      "name": "superseded_reasoning_after_active_native_leaves_active_state_intact",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 2,
+          "text": "active native",
+          "inline": false,
+          "has_callback": true
+        },
+        {
+          "op": "emit_reasoning",
+          "token": 1,
+          "text": "late stale native",
+          "inline": false,
+          "has_callback": true
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "dropped_audit"
+        },
+        {
+          "op": "emit_content",
+          "token": 2,
+          "text": "reply"
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        2,
+        "deliver",
+        "dropped_superseded",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": "reasoning",
+          "generation": 2,
+          "last_dropped_callback": "_fire_reasoning_delta",
+          "native_reasoning_streamed": true
+        },
+        {
+          "by_callback": {
+            "codex_commentary": 0,
+            "content_delta": 0,
+            "reasoning_delta": 1,
+            "tool_gen_started": 0
+          },
+          "entries": [
+            {
+              "callback": "_fire_reasoning_delta",
+              "drop_number": 1,
+              "should_log": true,
+              "writer_token": 1
+            }
+          ],
+          "total": 1
+        },
+        "deliver",
+        {
+          "active_writer": 2,
+          "dropped_callbacks": 1,
+          "first_output_kind": "reasoning",
+          "generation": 2,
+          "last_dropped_callback": "_fire_reasoning_delta",
+          "native_reasoning_streamed": true
+        }
+      ]
+    },
+    {
+      "name": "failed_or_held_commentary_delivery_does_not_suppress_retry",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Retry this note.",
+          "has_callback": true,
+          "deliver_ok": false
+        },
+        {
+          "op": "snapshot"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "  Retry   this note.\n",
+          "has_callback": true,
+          "deliver_ok": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": null,
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        },
+        "deliver",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "commentary",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        }
+      ]
+    },
+    {
+      "name": "confirmed_commentary_delivery_suppresses_normalized_duplicate",
+      "steps": [
+        {
+          "op": "claim"
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "Confirmed note.",
+          "has_callback": true,
+          "deliver_ok": true
+        },
+        {
+          "op": "emit_commentary",
+          "token": 1,
+          "text": "  Confirmed   note.\n",
+          "has_callback": true,
+          "deliver_ok": true
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expected": [
+        1,
+        "deliver",
+        "suppressed",
+        {
+          "active_writer": 1,
+          "dropped_callbacks": 0,
+          "first_output_kind": "commentary",
+          "generation": 1,
+          "last_dropped_callback": null,
+          "native_reasoning_streamed": false
+        }
+      ]
+    }
+  ]
+}
