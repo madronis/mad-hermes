@@ -3469,6 +3469,7 @@ pub(crate) fn build_slack_clicker_allowlist(
 }
 
 /// Construct the interactive-only Slack Socket Mode runner when an app token is configured.
+#[cfg(test)]
 pub(crate) fn build_gateway_slack_socket(
     secrets: &SecretScope,
     approval_broker: &Arc<GatewayApprovalBroker>,

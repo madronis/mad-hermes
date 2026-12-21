@@ -390,7 +390,7 @@ def parse_args(argv):
     parser.add_argument(
         "--max-exemptions",
         type=nonnegative_int,
-        default=281,
+        default=276,
         metavar="N",
         help="set the exemption ceiling for this run (default: %(default)s)",
     )

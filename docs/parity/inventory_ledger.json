@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_repo": "NousResearch/hermes-agent",
-  "upstream_commit": "7945d567ccbad1a314e2318894da7edb4fb3e165",
+  "upstream_commit": "0ce8cd7912a0c270cd4f9327d3ed0bf535451175",
   "items": [
     {
       "id": "platform-bluebubbles",
@@ -312,12 +312,13 @@
       "rust_crate": "hermes-gateway",
       "entrypoint": "hermes gateway serve; POST /webhooks/slack",
       "disposition": "verified_binary",
-      "reason": "Slack Socket Mode runner and approval action handling are supervised by hermes gateway serve, and the live gateway router accepts Slack events on POST /webhooks/slack.",
+      "reason": "Slack Socket Mode runner, native Events API and slash-command turns, and approval action handling are supervised by hermes gateway serve, and the live gateway router accepts Slack events on POST /webhooks/slack.",
       "golden_fixtures": [
         "slack_socket_contract.json"
       ],
       "test_targets": [
         "crates/hermes-gateway/tests/parity_golden_slack.rs",
+        "crates/hermes-gateway/tests/slack_roundtrip.rs",
         "hermes-gateway::slack_socket::tests",
         "hermes-gateway::tests",
         "hermes::commands::gateway_supervision_tests",
@@ -440,6 +441,27 @@
         "hermes-platforms::tests",
         "hermes-platforms::whatsapp::tests",
         "hermes::tests::cli_tests"
+      ]
+    },
+    {
+      "id": "subsystem-agent-carry-aware-compaction",
+      "category": "agent",
+      "upstream_paths": [
+        "agent/context_compressor.py",
+        "agent/context_compressor_summary.py",
+        "hermes_cli/goals/manager.py",
+        "hermes_cli/goals/rotation.py",
+        "hermes_cli/loops.py",
+        "persistence/sqlite/workers/_compression.py"
+      ],
+      "rust_crate": "hermes-agent",
+      "entrypoint": "hermes chat / hermes gateway serve (compact_session_with_carry)",
+      "disposition": "verified_binary",
+      "reason": "Manual and automatic session compression pin active goal, loop, heartbeat, and reminder state into an idempotent <automation_carry> block with bounded records and bytes, secret-scope redaction before truncation, delimiter neutralization, stale-block clearing, and omission accounting; AIAgent::compact_session and maybe_compress both supply the collected bundle; upstream 2d1afdef788.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-agent::compressor::tests",
+        "hermes-agent::engine::tests"
       ]
     },
     {
@@ -1044,6 +1066,45 @@
       ]
     },
     {
+      "id": "subsystem-gateway-pinned-media-partial-delivery",
+      "category": "gateway",
+      "upstream_paths": [
+        "cron/scheduler_delivery_media.py",
+        "cron/scheduler_delivery_standalone.py",
+        "gateway/outbound/send.py",
+        "gateway/platforms/docker_media_paths.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "hermes gateway serve (Telegram media upload and cron delivery queue)",
+      "disposition": "verified_binary",
+      "reason": "PinnedMediaAttachment validates every staged path component, refuses symlinks and traversal, verifies device/inode/size/mtime and SHA-256 over retained bytes, and prepares uploads without reopening the source path; DeliveryOutcome::DeliveredIncomplete propagates lost-attachment counts and redacted warnings through Telegram adapter, poller, and cron queue accounting; upstream 56f4a4363a3.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-cron::delivery::tests",
+        "hermes-gateway::adapters::tests",
+        "hermes-gateway::media_upload::tests",
+        "hermes-gateway::telegram_poller::tests"
+      ]
+    },
+    {
+      "id": "subsystem-gateway-platform-outbox-whatsapp-line",
+      "category": "gateway",
+      "upstream_paths": [
+        "gateway/outbound/send.py",
+        "plugins/platforms/line/adapter.py",
+        "plugins/platforms/whatsapp_cloud/adapter.py"
+      ],
+      "rust_crate": "hermes-gateway",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "PlatformOutbox bounds pending deliveries, attempts, per-send time, and response bytes with backoff and redaction; WhatsAppCloudOutTransport and LineMessagingOutTransport wrap the verified platform clients, and transports_roundtrip.rs verifies delivery, retry, fail-fast, redaction, and full-queue rejection in hermes-gateway. Live gateway server and cron wiring remain follow-up.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "crates/hermes-gateway/tests/transports_roundtrip.rs",
+        "hermes-gateway::transports::tests"
+      ]
+    },
+    {
       "id": "subsystem-gateway-public-status",
       "category": "gateway",
       "upstream_paths": [
@@ -1111,12 +1172,13 @@
       "rust_crate": "hermes-gateway",
       "entrypoint": "hermes gateway serve (SlackSocketRunner; POST /webhooks/slack)",
       "disposition": "verified_binary",
-      "reason": "Slack Socket Mode envelope handling, clicker allowlists, and approval action dispatch are supervised by the production gateway alongside signed Slack webhooks.",
+      "reason": "Slack Socket Mode envelope handling, native Events API and slash-command turns, clicker allowlists, and approval action dispatch are supervised by the production gateway alongside signed Slack webhooks.",
       "golden_fixtures": [
         "slack_socket_contract.json"
       ],
       "test_targets": [
         "crates/hermes-gateway/tests/parity_golden_slack.rs",
+        "crates/hermes-gateway/tests/slack_roundtrip.rs",
         "hermes-gateway::slack_socket::tests",
         "hermes::commands::gateway_supervision_tests"
       ]
@@ -1394,6 +1456,25 @@
       ]
     },
     {
+      "id": "subsystem-platform-typed-registry",
+      "category": "platform",
+      "upstream_paths": [
+        "gateway/platforms/base.py",
+        "gateway/platforms/webhook.py",
+        "plugins/platforms/line/adapter.py",
+        "plugins/platforms/telegram/adapter.py",
+        "plugins/platforms/whatsapp_cloud/adapter.py"
+      ],
+      "rust_crate": "hermes-platforms",
+      "entrypoint": "library-only",
+      "disposition": "library_tested_only",
+      "reason": "PlatformRegistry describes the 23 mounted platforms in canonical order with exact slugs, webhook paths, transport tiers, capabilities, parity and runtime defaults, aliases, and separate ingress-secret and outbound-config key sets; lookup and JSON serialization are bounded and deterministic, but gateway routing and CLI inspection do not consume the catalog yet.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-platforms::registry::tests"
+      ]
+    },
+    {
       "id": "subsystem-platform-whatsapp-msgraph-delivery-ledger",
       "category": "platform",
       "upstream_paths": [
@@ -1594,6 +1675,22 @@
       "test_targets": [
         "hermes-agent::engine::tests",
         "hermes-security::connector_effects::tests"
+      ]
+    },
+    {
+      "id": "subsystem-security-context-scan-cache",
+      "category": "security",
+      "upstream_paths": [
+        "agent/prompt_builder.py"
+      ],
+      "rust_crate": "hermes-security",
+      "entrypoint": "hermes chat / hermes gateway serve (startup system prompt scan)",
+      "disposition": "verified_binary",
+      "reason": "Startup context files are scanned before rendering with NFKC folding, BOM and whitespace normalization, invisible Unicode detection, and named threat rules; clean content is cached by SHA-256 digest in a process-wide 128-entry LRU while suspicious or oversized input is never cached, and hermes-agent prompt construction invokes the scanner; upstream 3cfa0e09936 and 50610585a74.",
+      "golden_fixtures": [],
+      "test_targets": [
+        "hermes-agent::prompt::tests",
+        "hermes-security::context_scan::tests"
       ]
     },
     {

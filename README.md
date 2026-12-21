@@ -33,10 +33,10 @@ Every claim below is backed by a file in this repository; the claim-by-claim aud
 
 | Area | Current status |
 |---|---|
-| Upstream pin | [`SYNC_STATE`](SYNC_STATE) records the tracked upstream repository and merge-base (currently `NousResearch/hermes-agent@<!-- stats:begin:upstream_sha_short -->7945d567ccba<!-- stats:end:upstream_sha_short -->`). |
-| Parity | [`PARITY.md`](PARITY.md) tracks <!-- stats:begin:parity_total -->67<!-- stats:end:parity_total --> subsystem rows: <!-- stats:begin:parity_verified -->55<!-- stats:end:parity_verified --> `verified`, <!-- stats:begin:parity_ported -->6<!-- stats:end:parity_ported --> `ported`, <!-- stats:begin:parity_diverged -->3<!-- stats:end:parity_diverged --> `diverged`, <!-- stats:begin:parity_todo -->3<!-- stats:end:parity_todo --> `todo`. This is a bootstrap inventory — **not** a claim of complete behavioral equivalence or "100% parity". |
+| Upstream pin | [`SYNC_STATE`](SYNC_STATE) records the tracked upstream repository and merge-base (currently `NousResearch/hermes-agent@<!-- stats:begin:upstream_sha_short -->0ce8cd7912a0<!-- stats:end:upstream_sha_short -->`). |
+| Parity | [`PARITY.md`](PARITY.md) tracks <!-- stats:begin:parity_total -->72<!-- stats:end:parity_total --> subsystem rows: <!-- stats:begin:parity_verified -->58<!-- stats:end:parity_verified --> `verified`, <!-- stats:begin:parity_ported -->8<!-- stats:end:parity_ported --> `ported`, <!-- stats:begin:parity_diverged -->3<!-- stats:end:parity_diverged --> `diverged`, <!-- stats:begin:parity_todo -->3<!-- stats:end:parity_todo --> `todo`. This is a bootstrap inventory — **not** a claim of complete behavioral equivalence or "100% parity". |
 | Regression anchors | 45 deterministic golden fixture families with 1,786 cases under `tests/parity/`, provenance-checked by the `parity_provenance` suite. See [`tests/parity/README.md`](tests/parity/README.md) and [`docs/parity/README.md`](docs/parity/README.md). |
-| Supply chain | `cargo audit` (one allowed unmaintained advisory: `RUSTSEC-2024-0449`), `cargo deny check`, and `cargo vet --locked` (`281` set-ratcheted exemptions plus `69` imported audited crates across 6 official registries, enforced by `scripts/check-vet-ratchet.sh`) run in CI and in [`scripts/ci-local.sh`](scripts/ci-local.sh). |
+| Supply chain | `cargo audit` (one allowed unmaintained advisory: `RUSTSEC-2024-0449`), `cargo deny check`, and `cargo vet --locked` (`276` set-ratcheted exemptions plus `74` audited crates: 69 imported across 6 official registries plus 5 first-party crypto-core audits, enforced by `scripts/check-vet-ratchet.sh`) run in CI and in [`scripts/ci-local.sh`](scripts/ci-local.sh). |
 | Release | Signing is **configured** in [`.github/workflows/release.yml`](.github/workflows/release.yml) (`cosign` bundles verified with `cosign verify-blob`, SLSA provenance, per-target CycloneDX SBOM, `SHA256SUMS`). No `v0.1.0` release tag has been published yet, so **published artifacts are `UNVERIFIED` until tagged and measured**. |
 | Benchmarks | Methodology and recorded numbers live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md); reproducible measurements are marked `UNVERIFIED` until taken at a tagged release. |
 
@@ -396,10 +396,12 @@ hermes version
   are SHA-256 verified in constant time with strict SemVer downgrade blocking.
 - **Supply-chain gates.** `cargo audit` (one allowed unmaintained warning:
   `RUSTSEC-2024-0449`, `unsafe-libyaml 0.2.11`), `cargo deny check` (with `openssl`/
-  `openssl-sys` banned), and `cargo vet --locked` (`281` set-ratcheted exemptions in
-  `supply-chain/vet-exemption-baseline.txt` plus `69` imported audited crates across 6
-  official `cargo-vet` registries: `mozilla`, `google`, `isrg`, `bytecode-alliance`,
-  `embark-studios`, and `zcash`; enforced by `scripts/check-vet-ratchet.sh`) run in CI
+  `openssl-sys` banned), and `cargo vet --locked` (`276` set-ratcheted exemptions in
+  `supply-chain/vet-exemption-baseline.txt` plus `74` audited crates: 69 imported
+  across 6 official `cargo-vet` registries (`mozilla`, `google`, `isrg`,
+  `bytecode-alliance`, `embark-studios`, `zcash`) and first-party audits for
+  `crypto-common 0.1.7`, `digest 0.10.7`, `secrecy 0.10.3`, `zeroize 1.9.2`, and
+  `zeroize_derive 1.5.0`; enforced by `scripts/check-vet-ratchet.sh`) run in CI
   and locally. The release SBOM gate additionally enforces **zero banned
   telemetry SDKs** and **zero Python/Node.js runtime dependencies** on the shipped
   binary's resolved runtime dependency SBOM (see
