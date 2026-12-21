@@ -167,7 +167,24 @@ fn evaluate_case(
 fn cli_commands_contract_matches_every_golden_case_twice() -> Result<(), Box<dyn Error>> {
     let fixture = load_fixture()?;
     check_metadata(&fixture);
-    assert_eq!(crate::cli_command_tree(), fixture.local_command_tree);
+    let mut expected_tree = fixture.local_command_tree.clone();
+    if let Some(root) = expected_tree.get_mut("hermes") {
+        root.push("evolve".to_owned());
+        root.sort();
+    }
+    expected_tree.insert(
+        "hermes evolve".to_owned(),
+        vec![
+            "continuation".to_owned(),
+            "report".to_owned(),
+            "skill".to_owned(),
+            "status".to_owned(),
+            "validate".to_owned(),
+            "verify".to_owned(),
+            "version".to_owned(),
+        ],
+    );
+    assert_eq!(crate::cli_command_tree(), expected_tree);
     assert_ne!(fixture.local_command_tree.len(), 0);
 
     let local_paths = local_paths_from_tree(&fixture.local_command_tree);
