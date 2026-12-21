@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use hermes_agent::{AIAgent, AgentConfig};
-use hermes_core::{GatewayConfig, HermesConfig, HermesHome};
+use hermes_core::{GatewayConfig, HermesConfig, HermesHome, Role};
 use hermes_cron::{CronScheduler, MissedRunPolicy};
 use hermes_gateway::{GatewayState, SessionTurnCoordinator, TurnControls, build_router};
 use hermes_security::PairingGate;
@@ -22,6 +22,9 @@ use zeroize::Zeroizing;
 
 const WA_SECRET: &str = "wa-integration-app-secret";
 const MS_STATE: &str = "msgraph-integration-client-state";
+const MATRIX_TOKEN: &str = "matrix-integration-webhook-token";
+const MATTERMOST_TOKEN: &str = "mattermost-integration-webhook-token";
+const SIGNAL_TOKEN: &str = "signal-integration-webhook-token";
 const AGENT_REPLY: &str = "shared-platform-response";
 
 struct RouterFixture {
@@ -34,6 +37,29 @@ struct RouterFixture {
 
 impl RouterFixture {
     async fn spawn() -> Self {
+        Self::spawn_with_platform_tokens(true, true, true).await
+    }
+
+    /// Spawn a router whose Matrix, Mattermost, and Signal webhook secrets
+    /// are unconfigured, exercising the fail-closed `503` path.
+    async fn spawn_without_platform_tokens() -> Self {
+        Self::spawn_with_config(false, false, false, 1).await
+    }
+
+    async fn spawn_with_replies(reply_count: usize) -> Self {
+        Self::spawn_with_config(true, true, true, reply_count).await
+    }
+
+    async fn spawn_with_platform_tokens(matrix: bool, mattermost: bool, signal: bool) -> Self {
+        Self::spawn_with_config(matrix, mattermost, signal, 1).await
+    }
+
+    async fn spawn_with_config(
+        matrix: bool,
+        mattermost: bool,
+        signal: bool,
+        reply_count: usize,
+    ) -> Self {
         let directory = tempdir().unwrap();
         let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
         let workspace = directory.path().join("workspace");
@@ -48,7 +74,7 @@ impl RouterFixture {
                     home,
                 },
                 Arc::clone(&store),
-                vec![AGENT_REPLY.to_owned()],
+                vec![AGENT_REPLY.to_owned(); reply_count],
             )
             .unwrap(),
         );
@@ -68,11 +94,21 @@ impl RouterFixture {
             whatsapp_app_secret: Some(Zeroizing::new(WA_SECRET.to_owned())),
             whatsapp_verify_token: Some(Zeroizing::new("wa-integration-verify".to_owned())),
             msgraph_client_state: Some(Zeroizing::new(MS_STATE.to_owned())),
+            matrix_webhook_token: matrix.then(|| Zeroizing::new(MATRIX_TOKEN.to_owned())),
+            mattermost_webhook_token: mattermost
+                .then(|| Zeroizing::new(MATTERMOST_TOKEN.to_owned())),
+            signal_webhook_token: signal.then(|| Zeroizing::new(SIGNAL_TOKEN.to_owned())),
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
             config: GatewayConfig {
-                allow_from: vec!["whatsapp:15550001".to_owned(), "msgraph:user-1".to_owned()],
+                allow_from: vec![
+                    "whatsapp:15550001".to_owned(),
+                    "msgraph:user-1".to_owned(),
+                    "matrix:@alice:example.org".to_owned(),
+                    "mattermost:user-integration".to_owned(),
+                    "signal:+15550001".to_owned(),
+                ],
                 whatsapp_phone_number_id: Some("phone-integration".to_owned()),
                 msgraph_tenant_id: Some("tenant-integration".to_owned()),
                 ..GatewayConfig::default()
@@ -116,15 +152,50 @@ impl RouterFixture {
                 .unwrap(),
             None
         );
+        for status in ["processing", "completed", "failed"] {
+            assert_eq!(
+                self.store
+                    .count_webhook_events_by_status_for_test(status)
+                    .unwrap(),
+                0,
+                "unexpected {status} replay ledger rows"
+            );
+        }
     }
 
-    fn assert_single_turn(&self, prompt: &str) {
+    /// Assert exactly one dispatched turn: one session, one persisted
+    /// user message carrying `prompt`, one persisted assistant reply, the
+    /// byte-stable index-0 system prompt and nothing else in the transcript,
+    /// and a replay ledger row marked completed for `event_id`.
+    fn assert_single_turn(&self, prompt: &str, platform: &str, event_id: &str) {
         let sessions = self.store.list_sessions(16, 0).unwrap();
         assert_eq!(sessions.len(), 1, "unexpected sessions: {sessions:?}");
         let messages = self.store.load_messages(&sessions[0].id).unwrap();
-        assert!(
-            messages.iter().any(|message| message.content == prompt),
-            "platform text was not persisted: {messages:?}"
+        assert_eq!(
+            messages.len(),
+            3,
+            "expected the system prompt plus exactly 2 turn messages (1 user + 1 assistant): {messages:?}"
+        );
+        assert_eq!(messages[0].role, Role::System);
+        let user_turns = messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .collect::<Vec<_>>();
+        assert_eq!(user_turns.len(), 1, "unexpected turn count: {messages:?}");
+        assert_eq!(user_turns[0].content, prompt);
+        let assistant_turns = messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .collect::<Vec<_>>();
+        assert_eq!(assistant_turns.len(), 1);
+        assert_eq!(assistant_turns[0].content, AGENT_REPLY);
+        assert_eq!(
+            self.store
+                .webhook_event_status_for_test(platform, event_id)
+                .unwrap()
+                .as_deref(),
+            Some("completed"),
+            "replay ledger row for {platform}:{event_id} was not marked completed"
         );
     }
 }
@@ -139,6 +210,53 @@ fn whatsapp_signature(body: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(WA_SECRET.as_bytes()).unwrap();
     mac.update(body.as_bytes());
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Sign a request body the way `x-hermes-signature` verifies it: the
+/// length-prefixed canonical header is HMAC-SHA256'd with the platform
+/// secret over the header bytes followed by the raw body.
+fn hermes_signature(
+    secret: &str,
+    platform: &str,
+    timestamp: &str,
+    event_id: Option<&str>,
+    body: &str,
+) -> String {
+    let (has_id, id_str) = match event_id {
+        Some(id) => ('1', id),
+        None => ('0', ""),
+    };
+    let signed = format!(
+        "v1:{}:{platform}:{}:{timestamp}:{has_id}:{}:{id_str}:",
+        platform.len(),
+        timestamp.len(),
+        id_str.len(),
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(signed.as_bytes());
+    mac.update(body.as_bytes());
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Build a valid `x-hermes-signature` header set for one platform body.
+fn hermes_signed_headers(
+    secret: &str,
+    platform: &str,
+    event_id: Option<&str>,
+    body: &str,
+) -> Vec<(&'static str, String)> {
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let mut headers = vec![
+        (
+            "x-hermes-signature",
+            hermes_signature(secret, platform, &timestamp, event_id, body),
+        ),
+        ("x-webhook-timestamp", timestamp),
+    ];
+    if let Some(id) = event_id {
+        headers.push(("x-event-id", id.to_owned()));
+    }
+    headers
 }
 
 #[tokio::test]
@@ -175,13 +293,13 @@ async fn whatsapp_native_webhook_fails_closed_dispatches_and_deduplicates() {
     assert_eq!(status, 200, "{response}");
     assert_eq!(response["response"], AGENT_REPLY);
     assert_eq!(response["outcome"], "accepted");
-    fixture.assert_single_turn(prompt);
+    fixture.assert_single_turn(prompt, "whatsapp", "wamid.integration");
 
     let (status, replay) = fixture.post("/webhooks/whatsapp", &body, &headers).await;
     assert_eq!(status, 200, "{replay}");
     assert_eq!(replay["duplicate"], true);
     assert_eq!(replay["outcome"], "duplicate");
-    fixture.assert_single_turn(prompt);
+    fixture.assert_single_turn(prompt, "whatsapp", "wamid.integration");
 }
 
 #[tokio::test]
@@ -225,11 +343,551 @@ async fn msgraph_native_webhook_fails_closed_dispatches_and_deduplicates() {
     assert_eq!(status, 200, "{response}");
     assert_eq!(response["response"], AGENT_REPLY);
     assert_eq!(response["outcome"], "accepted");
-    fixture.assert_single_turn(prompt);
+    fixture.assert_single_turn(prompt, "msgraph", "teams-message-integration");
 
     let (status, replay) = fixture.post("/webhooks/msgraph", &body, &[]).await;
     assert_eq!(status, 200, "{replay}");
     assert_eq!(replay["duplicate"], true);
     assert_eq!(replay["outcome"], "duplicate");
-    fixture.assert_single_turn(prompt);
+    fixture.assert_single_turn(prompt, "msgraph", "teams-message-integration");
+}
+
+#[tokio::test]
+async fn matrix_native_webhook_fails_closed_dispatches_and_deduplicates() {
+    let fixture = RouterFixture::spawn().await;
+    let prompt = "hello from the shared Matrix parser";
+    let event_id = "$matrix-integration:example.org";
+    let body = json!({
+        "events": [{
+            "type": "m.room.message",
+            "event_id": event_id,
+            "sender": "@alice:example.org",
+            "room_id": "!room-integration:example.org",
+            "origin_server_ts": 1_700_000_000_000_i64,
+            "content": {"msgtype": "m.text", "body": prompt}
+        }]
+    })
+    .to_string();
+
+    let (status, _) = fixture.post("/webhooks/matrix", &body, &[]).await;
+    assert_eq!(status, 401);
+    fixture.assert_no_dispatch("matrix", event_id);
+
+    let (status, _) = fixture
+        .post(
+            "/webhooks/matrix",
+            &body,
+            &[("authorization", "Bearer wrong-token".to_owned())],
+        )
+        .await;
+    assert_eq!(status, 401);
+    fixture.assert_no_dispatch("matrix", event_id);
+
+    let (status, _) = fixture
+        .post("/webhooks/matrix?access_token=wrong-token", &body, &[])
+        .await;
+    assert_eq!(status, 401);
+    fixture.assert_no_dispatch("matrix", event_id);
+
+    // Matrix v1.11 deprecated query-string `access_token` authentication
+    // because the full URI leaks through proxies and request logs, so even
+    // the correct secret placed in the query cannot authenticate without a
+    // bearer or signature header.
+    let (status, _) = fixture
+        .post(
+            &format!("/webhooks/matrix?access_token={MATRIX_TOKEN}"),
+            &body,
+            &[],
+        )
+        .await;
+    assert_eq!(status, 401);
+    fixture.assert_no_dispatch("matrix", event_id);
+
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let (status, _) = fixture
+        .post(
+            "/webhooks/matrix",
+            &body,
+            &[
+                ("x-hermes-signature", format!("sha256={}", "0".repeat(64))),
+                ("x-webhook-timestamp", timestamp),
+            ],
+        )
+        .await;
+    assert_eq!(status, 401);
+    fixture.assert_no_dispatch("matrix", event_id);
+
+    let headers = [("authorization", format!("Bearer {MATRIX_TOKEN}"))];
+    let (status, response) = fixture.post("/webhooks/matrix", &body, &headers).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["response"], AGENT_REPLY);
+    assert_eq!(response["outcome"], "accepted");
+    fixture.assert_single_turn(prompt, "matrix", event_id);
+
+    let (status, replay) = fixture.post("/webhooks/matrix", &body, &headers).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["outcome"], "duplicate");
+    fixture.assert_single_turn(prompt, "matrix", event_id);
+}
+
+#[tokio::test]
+async fn mattermost_native_webhook_fails_closed_dispatches_and_deduplicates() {
+    let fixture = RouterFixture::spawn().await;
+    let prompt = "hello from the shared Mattermost parser";
+    let post_id = "post-integration";
+    let body = json!({
+        "token": MATTERMOST_TOKEN,
+        "post_id": post_id,
+        "channel_id": "channel-integration",
+        "user_id": "user-integration",
+        "text": prompt,
+        "timestamp": "1700000000000"
+    })
+    .to_string();
+
+    let missing_token = json!({
+        "post_id": post_id,
+        "channel_id": "channel-integration",
+        "user_id": "user-integration",
+        "text": prompt
+    })
+    .to_string();
+    let (status, _) = fixture
+        .post("/webhooks/mattermost", &missing_token, &[])
+        .await;
+    assert_eq!(status, 401);
+    fixture.assert_no_dispatch("mattermost", post_id);
+
+    let bad_token = json!({
+        "token": "wrong-token",
+        "post_id": post_id,
+        "channel_id": "channel-integration",
+        "user_id": "user-integration",
+        "text": prompt
+    })
+    .to_string();
+    let (status, _) = fixture.post("/webhooks/mattermost", &bad_token, &[]).await;
+    assert_eq!(status, 401);
+    fixture.assert_no_dispatch("mattermost", post_id);
+
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let (status, _) = fixture
+        .post(
+            "/webhooks/mattermost",
+            &body,
+            &[
+                ("x-hermes-signature", format!("sha256={}", "0".repeat(64))),
+                ("x-webhook-timestamp", timestamp),
+            ],
+        )
+        .await;
+    assert_eq!(status, 401);
+    fixture.assert_no_dispatch("mattermost", post_id);
+
+    let (status, response) = fixture.post("/webhooks/mattermost", &body, &[]).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["response"], AGENT_REPLY);
+    assert_eq!(response["outcome"], "accepted");
+    fixture.assert_single_turn(prompt, "mattermost", post_id);
+
+    let (status, replay) = fixture.post("/webhooks/mattermost", &body, &[]).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["outcome"], "duplicate");
+    fixture.assert_single_turn(prompt, "mattermost", post_id);
+}
+
+#[tokio::test]
+async fn mattermost_bearer_header_authenticates_before_payload_parsing() {
+    let fixture = RouterFixture::spawn().await;
+    let prompt = "hello through the mattermost bearer header";
+    // The body deliberately omits the native `token` field: the bearer
+    // header alone must authenticate before the payload is parsed.
+    let body = json!({
+        "post_id": "post-bearer",
+        "channel_id": "channel-integration",
+        "user_id": "user-integration",
+        "text": prompt,
+        "timestamp": 1_700_000_000_000_i64
+    })
+    .to_string();
+
+    let (status, response) = fixture
+        .post(
+            "/webhooks/mattermost",
+            &body,
+            &[("authorization", "Bearer wrong-token".to_owned())],
+        )
+        .await;
+    assert_eq!(status, 401, "{response}");
+    fixture.assert_no_dispatch("mattermost", "post-bearer");
+
+    let headers = [("authorization", format!("Bearer {MATTERMOST_TOKEN}"))];
+    let (status, response) = fixture.post("/webhooks/mattermost", &body, &headers).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["response"], AGENT_REPLY);
+    assert_eq!(response["outcome"], "accepted");
+    fixture.assert_single_turn(prompt, "mattermost", "post-bearer");
+
+    // Under a valid bearer header, malformed JSON is a structural client
+    // error rather than an authentication failure.
+    let (status, response) = fixture
+        .post("/webhooks/mattermost", "{\"token\":", &headers)
+        .await;
+    assert_eq!(status, 400, "{response}");
+}
+
+#[tokio::test]
+async fn signal_native_webhook_fails_closed_dispatches_and_deduplicates() {
+    let fixture = RouterFixture::spawn().await;
+    let prompt = "hello from the shared Signal parser";
+    let event_id = "+15550001:dm:msg:1700000000000";
+    let body = json!({
+        "jsonrpc": "2.0",
+        "method": "receive",
+        "params": {
+            "envelope": {
+                "sourceNumber": "+15550001",
+                "sourceUuid": "11111111-2222-3333-4444-555555555555",
+                "timestamp": 1_700_000_000_000_i64,
+                "dataMessage": {
+                    "timestamp": 1_700_000_000_000_i64,
+                    "message": prompt
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let (status, _) = fixture.post("/webhooks/signal", &body, &[]).await;
+    assert_eq!(status, 401);
+    fixture.assert_no_dispatch("signal", event_id);
+
+    let (status, _) = fixture
+        .post(
+            "/webhooks/signal",
+            &body,
+            &[("authorization", "Bearer wrong-token".to_owned())],
+        )
+        .await;
+    assert_eq!(status, 401);
+    fixture.assert_no_dispatch("signal", event_id);
+
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let (status, _) = fixture
+        .post(
+            "/webhooks/signal",
+            &body,
+            &[
+                ("x-hermes-signature", format!("sha256={}", "0".repeat(64))),
+                ("x-webhook-timestamp", timestamp),
+            ],
+        )
+        .await;
+    assert_eq!(status, 401);
+    fixture.assert_no_dispatch("signal", event_id);
+
+    let headers = [("authorization", format!("Bearer {SIGNAL_TOKEN}"))];
+    let (status, response) = fixture.post("/webhooks/signal", &body, &headers).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["response"], AGENT_REPLY);
+    assert_eq!(response["outcome"], "accepted");
+    fixture.assert_single_turn(prompt, "signal", event_id);
+
+    let (status, replay) = fixture.post("/webhooks/signal", &body, &headers).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["outcome"], "duplicate");
+    fixture.assert_single_turn(prompt, "signal", event_id);
+}
+
+#[tokio::test]
+async fn hermes_signature_authenticates_matrix_mattermost_and_signal_dispatch() {
+    struct SignedCase {
+        path: &'static str,
+        platform: &'static str,
+        secret: &'static str,
+        event_id: &'static str,
+        prompt: &'static str,
+        body: String,
+    }
+
+    let matrix_body = json!({
+        "events": [{
+            "type": "m.room.message",
+            "event_id": "$signed-matrix:example.org",
+            "sender": "@alice:example.org",
+            "room_id": "!room-integration:example.org",
+            "origin_server_ts": 1_700_000_000_000_i64,
+            "content": {"msgtype": "m.text", "body": "hello via signed matrix delivery"}
+        }]
+    })
+    .to_string();
+    // The Mattermost body deliberately omits the native `token` field: the
+    // signature alone must authenticate the delivery.
+    let mattermost_body = json!({
+        "post_id": "post-signed",
+        "channel_id": "channel-integration",
+        "user_id": "user-integration",
+        "text": "hello via signed mattermost delivery",
+        "timestamp": 1_700_000_000_000_i64
+    })
+    .to_string();
+    let signal_body = json!({
+        "envelope": {
+            "sourceNumber": "+15550001",
+            "timestamp": 1_700_000_000_000_i64,
+            "dataMessage": {
+                "timestamp": 1_700_000_000_000_i64,
+                "message": "hello via signed signal delivery"
+            }
+        }
+    })
+    .to_string();
+
+    let cases = vec![
+        SignedCase {
+            path: "/webhooks/matrix",
+            platform: "matrix",
+            secret: MATRIX_TOKEN,
+            event_id: "$signed-matrix:example.org",
+            prompt: "hello via signed matrix delivery",
+            body: matrix_body,
+        },
+        SignedCase {
+            path: "/webhooks/mattermost",
+            platform: "mattermost",
+            secret: MATTERMOST_TOKEN,
+            event_id: "post-signed",
+            prompt: "hello via signed mattermost delivery",
+            body: mattermost_body,
+        },
+        SignedCase {
+            path: "/webhooks/signal",
+            platform: "signal",
+            secret: SIGNAL_TOKEN,
+            event_id: "+15550001:dm:msg:1700000000000",
+            prompt: "hello via signed signal delivery",
+            body: signal_body,
+        },
+    ];
+
+    for case in cases {
+        let fixture = RouterFixture::spawn().await;
+        let headers = hermes_signed_headers(case.secret, case.platform, None, &case.body);
+        let (status, response) = fixture.post(case.path, &case.body, &headers).await;
+        assert_eq!(status, 200, "{0}: {response}", case.platform);
+        assert_eq!(response["response"], AGENT_REPLY, "{0}", case.platform);
+        assert_eq!(response["outcome"], "accepted", "{0}", case.platform);
+        fixture.assert_single_turn(case.prompt, case.platform, case.event_id);
+    }
+
+    // A signed `x-event-id` header that conflicts with the single parsed
+    // event is rejected instead of silently repointing the replay identity.
+    let fixture = RouterFixture::spawn().await;
+    let body = json!({
+        "events": [{
+            "type": "m.room.message",
+            "event_id": "$signed-matrix:example.org",
+            "sender": "@alice:example.org",
+            "room_id": "!room-integration:example.org",
+            "origin_server_ts": 1_700_000_000_000_i64,
+            "content": {"msgtype": "m.text", "body": "conflicting header"}
+        }]
+    })
+    .to_string();
+    let headers = hermes_signed_headers(
+        MATRIX_TOKEN,
+        "matrix",
+        Some("$different-event:example.org"),
+        &body,
+    );
+    let (status, response) = fixture.post("/webhooks/matrix", &body, &headers).await;
+    assert_eq!(status, 400, "{response}");
+    fixture.assert_no_dispatch("matrix", "$signed-matrix:example.org");
+}
+
+#[tokio::test]
+async fn malformed_unauthenticated_json_fails_closed_with_401() {
+    let fixture = RouterFixture::spawn().await;
+    let malformed = "{\"token\": \"truncated";
+
+    for (path, platform, message) in [
+        ("/webhooks/matrix", "matrix", "Invalid webhook signature"),
+        (
+            "/webhooks/mattermost",
+            "mattermost",
+            "Invalid webhook token",
+        ),
+        ("/webhooks/signal", "signal", "Invalid webhook signature"),
+    ] {
+        let (status, response) = fixture.post(path, malformed, &[]).await;
+        assert_eq!(status, 401, "{platform}: {response}");
+        assert_eq!(
+            response["error"]["message"], message,
+            "{platform}: {response}"
+        );
+        fixture.assert_no_dispatch(platform, "unparsed-malformed-body");
+    }
+
+    // The same malformed body becomes a structural client error only once a
+    // valid signature has authenticated the request.
+    let headers = hermes_signed_headers(MATTERMOST_TOKEN, "mattermost", None, malformed);
+    let (status, response) = fixture
+        .post("/webhooks/mattermost", malformed, &headers)
+        .await;
+    assert_eq!(status, 400, "{response}");
+    fixture.assert_no_dispatch("mattermost", "unparsed-malformed-body");
+}
+
+#[tokio::test]
+async fn unconfigured_platform_tokens_fail_closed_with_503() {
+    let fixture = RouterFixture::spawn_without_platform_tokens().await;
+    let matrix_body = json!({
+        "events": [{
+            "type": "m.room.message",
+            "event_id": "$unconfigured:example.org",
+            "sender": "@alice:example.org",
+            "room_id": "!room-integration:example.org",
+            "origin_server_ts": 1_700_000_000_000_i64,
+            "content": {"msgtype": "m.text", "body": "hello"}
+        }]
+    })
+    .to_string();
+    let mattermost_body = json!({
+        "token": MATTERMOST_TOKEN,
+        "post_id": "post-unconfigured",
+        "channel_id": "channel-integration",
+        "user_id": "user-integration",
+        "text": "hello"
+    })
+    .to_string();
+    let signal_body = json!({
+        "envelope": {
+            "sourceNumber": "+15550001",
+            "timestamp": 1_700_000_000_000_i64,
+            "dataMessage": { "message": "hello" }
+        }
+    })
+    .to_string();
+
+    for (path, platform, body) in [
+        ("/webhooks/matrix", "matrix", matrix_body.as_str()),
+        (
+            "/webhooks/mattermost",
+            "mattermost",
+            mattermost_body.as_str(),
+        ),
+        ("/webhooks/signal", "signal", signal_body.as_str()),
+    ] {
+        let (status, response) = fixture.post(path, body, &[]).await;
+        assert_eq!(status, 503, "{platform}: {response}");
+        fixture.assert_no_dispatch(platform, "unconfigured-token");
+    }
+
+    // Even a correctly signed request fails closed before verification when
+    // the shared secret is not configured.
+    let headers = hermes_signed_headers(MATRIX_TOKEN, "matrix", None, &matrix_body);
+    let (status, response) = fixture
+        .post("/webhooks/matrix", &matrix_body, &headers)
+        .await;
+    assert_eq!(status, 503, "{response}");
+    fixture.assert_no_dispatch("matrix", "unconfigured-token");
+}
+
+#[tokio::test]
+async fn signal_dm_and_group_at_same_millisecond_both_dispatch_and_pad_dedups() {
+    let fixture = RouterFixture::spawn_with_replies(2).await;
+    let dm_prompt = "signal dm message at the shared millisecond";
+    let group_prompt = "signal group message at the shared millisecond";
+    let direct = json!({
+        "envelope": {
+            "sourceNumber": "+15550001",
+            "timestamp": 1_700_000_000_000_i64,
+            "dataMessage": {
+                "timestamp": 1_700_000_000_000_i64,
+                "message": dm_prompt
+            }
+        }
+    })
+    .to_string();
+    let group = json!({
+        "envelope": {
+            "sourceNumber": "+15550001",
+            "timestamp": 1_700_000_000_000_i64,
+            "dataMessage": {
+                "timestamp": 1_700_000_000_000_i64,
+                "message": group_prompt,
+                "groupInfo": { "groupId": "groupintegration" }
+            }
+        }
+    })
+    .to_string();
+    let headers = [("authorization", format!("Bearer {SIGNAL_TOKEN}"))];
+
+    let (status, response) = fixture.post("/webhooks/signal", &direct, &headers).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["outcome"], "accepted", "{response}");
+    let (status, response) = fixture.post("/webhooks/signal", &group, &headers).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["outcome"], "accepted", "{response}");
+
+    // One sender, one millisecond, two conversation scopes: both turns
+    // dispatched into two isolated sessions, each with its own completed
+    // replay ledger row.
+    let sessions = fixture.store.list_sessions(16, 0).unwrap();
+    assert_eq!(sessions.len(), 2, "unexpected sessions: {sessions:?}");
+    let mut persisted_prompts = Vec::new();
+    for session in &sessions {
+        let messages = fixture.store.load_messages(&session.id).unwrap();
+        assert_eq!(messages.len(), 3, "unexpected transcript: {messages:?}");
+        persisted_prompts.push(
+            messages
+                .iter()
+                .find(|message| message.role == Role::User)
+                .map_or_default(|message| message.content.clone()),
+        );
+    }
+    assert!(persisted_prompts.contains(&dm_prompt.to_owned()));
+    assert!(persisted_prompts.contains(&group_prompt.to_owned()));
+    assert_eq!(
+        fixture
+            .store
+            .webhook_event_status_for_test("signal", "+15550001:dm:msg:1700000000000")
+            .unwrap()
+            .as_deref(),
+        Some("completed")
+    );
+    assert_eq!(
+        fixture
+            .store
+            .webhook_event_status_for_test(
+                "signal",
+                "+15550001:group:groupintegration:msg:1700000000000"
+            )
+            .unwrap()
+            .as_deref(),
+        Some("completed")
+    );
+
+    // A padded timestamp spelling of the already-delivered DM redelivery
+    // canonicalizes to the same event id, so it deduplicates instead of
+    // dispatching a second turn.
+    let padded = json!({
+        "envelope": {
+            "sourceNumber": "+15550001",
+            "timestamp": "01700000000000",
+            "dataMessage": {
+                "timestamp": "01700000000000",
+                "message": dm_prompt
+            }
+        }
+    })
+    .to_string();
+    let (status, replay) = fixture.post("/webhooks/signal", &padded, &headers).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["duplicate"], true, "{replay}");
+    assert_eq!(replay["outcome"], "duplicate", "{replay}");
+    assert_eq!(fixture.store.list_sessions(16, 0).unwrap().len(), 2);
 }

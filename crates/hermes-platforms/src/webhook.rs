@@ -8,6 +8,16 @@ use crate::adapter::InboundMessage;
 /// Maximum number of messages accepted in one inbound webhook batch.
 pub const MAX_WEBHOOK_BATCH_MESSAGES: usize = 64;
 
+/// Maximum number of payload elements inspected while normalizing one
+/// inbound webhook batch (`MAX_WEBHOOK_BATCH_MESSAGES * 4`).
+pub const MAX_WEBHOOK_INSPECTED_ITEMS: usize = MAX_WEBHOOK_BATCH_MESSAGES * 4;
+
+/// Maximum length of a normalized inbound webhook event identifier, in bytes.
+pub(crate) const MAX_WEBHOOK_EVENT_ID_BYTES: usize = 256;
+
+/// Maximum inbound webhook text length accepted, in bytes (64 KiB).
+pub(crate) const MAX_WEBHOOK_TEXT_BYTES: usize = 64 * 1024;
+
 /// One parsed platform message before transport-specific dispatch.
 #[derive(Debug, Clone)]
 pub struct InboundWebhook {
@@ -37,6 +47,24 @@ impl InboundWebhook {
             text: self.text,
             timestamp: self.timestamp,
         })
+    }
+}
+
+/// Reason a normalized inbound webhook payload was rejected during parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookParseError {
+    /// The payload exceeded the inspected-element budget
+    /// ([`MAX_WEBHOOK_INSPECTED_ITEMS`]).
+    TooManyItems,
+}
+
+impl WebhookParseError {
+    /// Stable, bounded validation detail suitable for an HTTP error response.
+    #[must_use]
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::TooManyItems => "webhook payload exceeds the inspected-item limit",
+        }
     }
 }
 
@@ -101,6 +129,45 @@ fn scalar_string(value: Option<&Value>) -> Option<String> {
         Value::Number(id) => Some(id.to_string()),
         _ => None,
     }
+}
+
+/// Extract the credential from an `Authorization: Bearer <token>` header.
+///
+/// The scheme is matched case-insensitively and the header must contain
+/// exactly two whitespace-separated fields; malformed headers return `None`.
+pub(crate) fn bearer_token(header: &str) -> Option<&str> {
+    let mut fields = header.split_whitespace();
+    let (Some(scheme), Some(token), None) = (fields.next(), fields.next(), fields.next()) else {
+        return None;
+    };
+    scheme.eq_ignore_ascii_case("bearer").then_some(token)
+}
+
+/// Validate and bound a scalar webhook event identifier.
+pub(crate) fn bounded_event_id_value(value: Option<&Value>) -> Option<String> {
+    event_id_value(value).filter(|id| {
+        !id.trim().is_empty()
+            && id.len() <= MAX_WEBHOOK_EVENT_ID_BYTES
+            && !id.chars().any(char::is_control)
+    })
+}
+
+/// Return the non-empty, bounded text field of an inbound webhook payload.
+pub(crate) fn bounded_text(value: Option<&Value>) -> Option<&str> {
+    let text = value?.as_str()?;
+    (!text.trim().is_empty() && text.len() <= MAX_WEBHOOK_TEXT_BYTES).then_some(text)
+}
+
+/// Parse a Unix timestamp expressed in milliseconds, falling back to now.
+pub(crate) fn unix_millis_timestamp(raw: Option<&Value>) -> OffsetDateTime {
+    let millis = raw.and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.parse::<i64>().ok()))
+    });
+    millis
+        .and_then(|millis| OffsetDateTime::from_unix_timestamp(millis.checked_div(1_000)?).ok())
+        .unwrap_or_else(OffsetDateTime::now_utc)
 }
 
 pub(crate) fn session_chat_type(raw: Option<&str>) -> Option<String> {

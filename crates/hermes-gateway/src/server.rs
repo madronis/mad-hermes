@@ -1427,6 +1427,12 @@ pub struct GatewayState {
     pub whatsapp_verify_token: Option<Zeroizing<String>>,
     /// Optional Microsoft Graph notification `clientState` secret.
     pub msgraph_client_state: Option<Zeroizing<String>>,
+    /// Optional Matrix webhook bearer/signature token for `/webhooks/matrix`.
+    pub matrix_webhook_token: Option<Zeroizing<String>>,
+    /// Optional Mattermost outgoing-webhook token for `/webhooks/mattermost`.
+    pub mattermost_webhook_token: Option<Zeroizing<String>>,
+    /// Optional Signal webhook token for `/webhooks/signal`.
+    pub signal_webhook_token: Option<Zeroizing<String>>,
     /// Optional interactive approval broker shared with the gateway's [`AIAgent`].
     pub approval_broker: Option<Arc<GatewayApprovalBroker>>,
     /// Health of the outbound Telegram poller when that connector is enabled.
@@ -1455,6 +1461,9 @@ pub(crate) struct RuntimeState {
     whatsapp_app_secret: Option<Zeroizing<String>>,
     whatsapp_verify_token: Option<Zeroizing<String>>,
     msgraph_client_state: Option<Zeroizing<String>>,
+    matrix_webhook_token: Option<Zeroizing<String>>,
+    mattermost_webhook_token: Option<Zeroizing<String>>,
+    signal_webhook_token: Option<Zeroizing<String>>,
     pub(crate) redaction_secrets: Arc<SecretScope>,
     pub(crate) approval_broker: Option<Arc<GatewayApprovalBroker>>,
     pub(crate) telegram_health: Option<Arc<TelegramPollerHealth>>,
@@ -1589,6 +1598,18 @@ impl RuntimeState {
         self.msgraph_client_state.clone()
     }
 
+    fn matrix_webhook_token(&self) -> Option<Zeroizing<String>> {
+        self.matrix_webhook_token.clone()
+    }
+
+    fn mattermost_webhook_token(&self) -> Option<Zeroizing<String>> {
+        self.mattermost_webhook_token.clone()
+    }
+
+    fn signal_webhook_token(&self) -> Option<Zeroizing<String>> {
+        self.signal_webhook_token.clone()
+    }
+
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn secrets(&self) -> Option<&SecretScope> {
         Some(self.redaction_secrets.as_ref())
@@ -1629,6 +1650,9 @@ fn build_gateway_secret_scope(
     whatsapp_app_secret: Option<&Zeroizing<String>>,
     whatsapp_verify_token: Option<&Zeroizing<String>>,
     msgraph_client_state: Option<&Zeroizing<String>>,
+    matrix_webhook_token: Option<&Zeroizing<String>>,
+    mattermost_webhook_token: Option<&Zeroizing<String>>,
+    signal_webhook_token: Option<&Zeroizing<String>>,
 ) -> SecretScope {
     let mut scope = SecretScope::in_memory();
     for (name, value) in [
@@ -1637,6 +1661,9 @@ fn build_gateway_secret_scope(
         ("HERMES_WHATSAPP_APP_SECRET", whatsapp_app_secret),
         ("HERMES_WHATSAPP_VERIFY_TOKEN", whatsapp_verify_token),
         ("HERMES_MSGRAPH_CLIENT_STATE", msgraph_client_state),
+        ("MATRIX_WEBHOOK_TOKEN", matrix_webhook_token),
+        ("MATTERMOST_WEBHOOK_TOKEN", mattermost_webhook_token),
+        ("SIGNAL_WEBHOOK_TOKEN", signal_webhook_token),
     ] {
         if let Some(secret) = value {
             let _ = scope.set(name, secret.as_str());
@@ -3154,12 +3181,18 @@ fn runtime_from_gateway(
     let whatsapp_app_secret = normalize_secret(state.whatsapp_app_secret.clone());
     let whatsapp_verify_token = normalize_secret(state.whatsapp_verify_token.clone());
     let msgraph_client_state = normalize_secret(state.msgraph_client_state.clone());
+    let matrix_webhook_token = normalize_secret(state.matrix_webhook_token.clone());
+    let mattermost_webhook_token = normalize_secret(state.mattermost_webhook_token.clone());
+    let signal_webhook_token = normalize_secret(state.signal_webhook_token.clone());
     let redaction_secrets = Arc::new(build_gateway_secret_scope(
         bearer_token.as_ref(),
         webhook_secret.as_ref(),
         whatsapp_app_secret.as_ref(),
         whatsapp_verify_token.as_ref(),
         msgraph_client_state.as_ref(),
+        matrix_webhook_token.as_ref(),
+        mattermost_webhook_token.as_ref(),
+        signal_webhook_token.as_ref(),
     ));
     Arc::new(RuntimeState {
         agent: state.agent.clone(),
@@ -3172,6 +3205,9 @@ fn runtime_from_gateway(
         whatsapp_app_secret,
         whatsapp_verify_token,
         msgraph_client_state,
+        matrix_webhook_token,
+        mattermost_webhook_token,
+        signal_webhook_token,
         redaction_secrets,
         approval_broker: state.approval_broker.clone(),
         telegram_health: state.telegram_health.clone(),
@@ -3297,6 +3333,9 @@ fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
             get(whatsapp_webhook_verify).post(whatsapp_webhook_post),
         )
         .route("/webhooks/msgraph", post(msgraph_webhook))
+        .route("/webhooks/matrix", post(matrix_webhook))
+        .route("/webhooks/mattermost", post(mattermost_webhook))
+        .route("/webhooks/signal", post(signal_webhook))
         .route("/webhooks/{platform}", post(webhook))
         .with_state(state);
 
@@ -7010,6 +7049,298 @@ async fn msgraph_webhook(
     .await
 }
 
+async fn matrix_webhook(
+    State(state): State<Arc<RuntimeState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(secret) = state.matrix_webhook_token() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Webhook authentication is not configured",
+        );
+    };
+    let authorization = match optional_single_header(&headers, "authorization") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let hermes_sig = match optional_single_header(&headers, "x-hermes-signature") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let header_event_id = match optional_single_header(&headers, "x-event-id") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let timestamp = match optional_single_header(&headers, "x-webhook-timestamp") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    // Matrix v1.11 deprecated query-string `access_token` authentication
+    // because proxies and request logs expose the full URI, so the shared
+    // secret is accepted only through the bearer header or the request
+    // signature. Both are verified before the body is parsed.
+    let mut signed_hermes = false;
+    let mut authenticated = false;
+    if let Some(header) = authorization {
+        if !hermes_platforms::matrix::verify_webhook_bearer(secret.as_bytes(), header) {
+            return error_response(StatusCode::UNAUTHORIZED, "Invalid webhook signature");
+        }
+        authenticated = true;
+    }
+    if let Some(signature) = hermes_sig {
+        if let Err(response) = verify_hermes_webhook_headers(
+            "matrix",
+            timestamp,
+            header_event_id,
+            signature,
+            &body,
+            &[secret.as_bytes()],
+        ) {
+            return response;
+        }
+        signed_hermes = true;
+        authenticated = true;
+    }
+    if !authenticated {
+        return error_response(StatusCode::UNAUTHORIZED, "Invalid webhook signature");
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return error_response_with_secrets(
+            StatusCode::BAD_REQUEST,
+            "Invalid JSON payload",
+            state.secrets(),
+        );
+    };
+    let messages = match hermes_platforms::matrix::parse_webhook_events(&payload) {
+        Ok(messages) => messages,
+        Err(error) => {
+            return error_response(StatusCode::BAD_REQUEST, error.message());
+        }
+    };
+    if messages.is_empty() {
+        return (
+            StatusCode::ACCEPTED,
+            axum::Json(json!({ "accepted": true, "processed": 0 })),
+        )
+            .into_response();
+    }
+    let mut messages: Vec<WebhookMessage> =
+        messages.into_iter().map(platform_webhook_message).collect();
+    // A signed `x-event-id` header is bound to the parsed event on a
+    // single-event delivery; a mismatched header is rejected instead of
+    // silently repointing the replay identity. Multi-event batches keep the
+    // per-event payload ids, so a signed header value can never collide with
+    // or steal another event's deduplication claim. Unsigned deliveries
+    // (bearer-authenticated) deduplicate on the payload event id alone,
+    // because only the signature covers the header value.
+    if signed_hermes
+        && messages.len() == 1
+        && let Some(message) = messages.first_mut()
+    {
+        match resolve_webhook_event_id(header_event_id, message.event_id.clone()) {
+            Ok(event_id) => message.event_id = event_id,
+            Err(response) => return response,
+        }
+    }
+    process_webhook_messages(&state, "matrix", messages).await
+}
+
+async fn mattermost_webhook(
+    State(state): State<Arc<RuntimeState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Fail closed before any parsing when no shared secret is configured.
+    let Some(secret) = state.mattermost_webhook_token() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Webhook authentication is not configured",
+        );
+    };
+    let hermes_sig = match optional_single_header(&headers, "x-hermes-signature") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let header_event_id = match optional_single_header(&headers, "x-event-id") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let timestamp = match optional_single_header(&headers, "x-webhook-timestamp") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let authorization = match optional_single_header(&headers, "authorization") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let mut signed_hermes = false;
+    let mut authenticated = false;
+    if let Some(signature) = hermes_sig {
+        if let Err(response) = verify_hermes_webhook_headers(
+            "mattermost",
+            timestamp,
+            header_event_id,
+            signature,
+            &body,
+            &[secret.as_bytes()],
+        ) {
+            return response;
+        }
+        signed_hermes = true;
+        authenticated = true;
+    }
+    if !authenticated && let Some(header) = authorization {
+        if !hermes_platforms::mattermost::verify_webhook_bearer(secret.as_bytes(), header) {
+            return error_response(StatusCode::UNAUTHORIZED, "Invalid webhook token");
+        }
+        authenticated = true;
+    }
+    let payload = if authenticated {
+        // Header-authenticated requests may report structural JSON problems
+        // as client errors.
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(payload) => payload,
+            Err(_) => {
+                return error_response_with_secrets(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid JSON payload",
+                    state.secrets(),
+                );
+            }
+        }
+    } else {
+        // Unauthenticated requests are authenticated through a bounded
+        // inspection of the raw body for the native Mattermost
+        // outgoing-webhook `token` field. Malformed JSON, a missing token,
+        // and a wrong token all fail closed as `401 Unauthorized` — never a
+        // `400 Bad Request` — so an unauthenticated caller cannot probe
+        // payload structure through parse diagnostics.
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(payload)
+                if payload
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| {
+                        hermes_platforms::mattermost::verify_webhook_token(secret.as_bytes(), token)
+                    }) =>
+            {
+                payload
+            }
+            _ => {
+                return error_response(StatusCode::UNAUTHORIZED, "Invalid webhook token");
+            }
+        }
+    };
+    let mut message = match hermes_platforms::mattermost::parse_outgoing_webhook(&payload) {
+        Some(message) => platform_webhook_message(message),
+        None => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid Mattermost webhook payload",
+            );
+        }
+    };
+    // A signed `x-event-id` header is bound to the parsed post id on this
+    // single-event delivery; a mismatched header is rejected instead of
+    // silently repointing the replay identity.
+    if signed_hermes {
+        match resolve_webhook_event_id(header_event_id, message.event_id.clone()) {
+            Ok(event_id) => message.event_id = event_id,
+            Err(response) => return response,
+        }
+    }
+    process_webhook_message(&state, "mattermost", message).await
+}
+
+async fn signal_webhook(
+    State(state): State<Arc<RuntimeState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(secret) = state.signal_webhook_token() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Webhook authentication is not configured",
+        );
+    };
+    let authorization = match optional_single_header(&headers, "authorization") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let hermes_sig = match optional_single_header(&headers, "x-hermes-signature") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let header_event_id = match optional_single_header(&headers, "x-event-id") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let timestamp = match optional_single_header(&headers, "x-webhook-timestamp") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let mut signed_hermes = false;
+    let mut authenticated = false;
+    if let Some(header) = authorization {
+        if !hermes_platforms::signal::verify_webhook_bearer(secret.as_bytes(), header) {
+            return error_response(StatusCode::UNAUTHORIZED, "Invalid webhook signature");
+        }
+        authenticated = true;
+    }
+    if let Some(signature) = hermes_sig {
+        if let Err(response) = verify_hermes_webhook_headers(
+            "signal",
+            timestamp,
+            header_event_id,
+            signature,
+            &body,
+            &[secret.as_bytes()],
+        ) {
+            return response;
+        }
+        signed_hermes = true;
+        authenticated = true;
+    }
+    if !authenticated {
+        return error_response(StatusCode::UNAUTHORIZED, "Invalid webhook signature");
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return error_response_with_secrets(
+            StatusCode::BAD_REQUEST,
+            "Invalid JSON payload",
+            state.secrets(),
+        );
+    };
+    let messages = hermes_platforms::signal::parse_webhook_events(&payload);
+    if messages.is_empty() {
+        return (
+            StatusCode::ACCEPTED,
+            axum::Json(json!({ "accepted": true, "processed": 0 })),
+        )
+            .into_response();
+    }
+    let mut messages: Vec<WebhookMessage> =
+        messages.into_iter().map(platform_webhook_message).collect();
+    // A signed `x-event-id` header is bound to the derived event id on a
+    // single-envelope delivery; a mismatched header is rejected instead of
+    // silently repointing the replay identity. Multi-envelope batches keep
+    // their per-event derived ids, so a signed header value can never
+    // collide with or steal another event's deduplication claim. Unsigned
+    // deliveries (bearer-authenticated) deduplicate on the derived payload
+    // id alone, because only the signature covers the header value.
+    if signed_hermes
+        && messages.len() == 1
+        && let Some(message) = messages.first_mut()
+    {
+        match resolve_webhook_event_id(header_event_id, message.event_id.clone()) {
+            Ok(event_id) => message.event_id = event_id,
+            Err(response) => return response,
+        }
+    }
+    process_webhook_messages(&state, "signal", messages).await
+}
+
 async fn webhook(
     State(state): State<Arc<RuntimeState>>,
     Path(platform): Path<String>,
@@ -8595,6 +8926,9 @@ pub(crate) struct TestRouterOptions {
     pub(crate) whatsapp_app_secret: Option<Zeroizing<String>>,
     pub(crate) whatsapp_verify_token: Option<Zeroizing<String>>,
     pub(crate) msgraph_client_state: Option<Zeroizing<String>>,
+    pub(crate) matrix_webhook_token: Option<Zeroizing<String>>,
+    pub(crate) mattermost_webhook_token: Option<Zeroizing<String>>,
+    pub(crate) signal_webhook_token: Option<Zeroizing<String>>,
     pub(crate) approval_broker: Option<Arc<GatewayApprovalBroker>>,
     pub(crate) telegram_health: Option<Arc<TelegramPollerHealth>>,
     pub(crate) gateway_platforms: Map<String, Value>,
@@ -8630,6 +8964,9 @@ impl Default for TestRouterOptions {
             whatsapp_app_secret: None,
             whatsapp_verify_token: None,
             msgraph_client_state: None,
+            matrix_webhook_token: None,
+            mattermost_webhook_token: None,
+            signal_webhook_token: None,
             approval_broker: None,
             telegram_health: None,
             gateway_platforms: Map::new(),
@@ -8724,12 +9061,18 @@ fn build_runtime_for_test_with_options(
     let whatsapp_app_secret = normalize_secret(options.whatsapp_app_secret);
     let whatsapp_verify_token = normalize_secret(options.whatsapp_verify_token);
     let msgraph_client_state = normalize_secret(options.msgraph_client_state);
+    let matrix_webhook_token = normalize_secret(options.matrix_webhook_token);
+    let mattermost_webhook_token = normalize_secret(options.mattermost_webhook_token);
+    let signal_webhook_token = normalize_secret(options.signal_webhook_token);
     let redaction_secrets = Arc::new(build_gateway_secret_scope(
         bearer_token.as_ref(),
         webhook_secret.as_ref(),
         whatsapp_app_secret.as_ref(),
         whatsapp_verify_token.as_ref(),
         msgraph_client_state.as_ref(),
+        matrix_webhook_token.as_ref(),
+        mattermost_webhook_token.as_ref(),
+        signal_webhook_token.as_ref(),
     ));
     Ok(Arc::new(RuntimeState {
         agent,
@@ -8742,6 +9085,9 @@ fn build_runtime_for_test_with_options(
         whatsapp_app_secret,
         whatsapp_verify_token,
         msgraph_client_state,
+        matrix_webhook_token,
+        mattermost_webhook_token,
+        signal_webhook_token,
         redaction_secrets,
         approval_broker: options.approval_broker,
         telegram_health: options.telegram_health,
@@ -8807,6 +9153,9 @@ pub(crate) async fn serve_for_test(
         whatsapp_app_secret: None,
         whatsapp_verify_token: None,
         msgraph_client_state: None,
+        matrix_webhook_token: None,
+        mattermost_webhook_token: None,
+        signal_webhook_token: None,
         redaction_secrets: Arc::new(SecretScope::in_memory()),
         approval_broker: None,
         telegram_health: None,
@@ -9493,6 +9842,9 @@ mod security_hardening_tests {
             whatsapp_app_secret: None,
             whatsapp_verify_token: None,
             msgraph_client_state: None,
+            matrix_webhook_token: None,
+            mattermost_webhook_token: None,
+            signal_webhook_token: None,
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
@@ -13173,6 +13525,9 @@ mod tests {
             whatsapp_app_secret: None,
             whatsapp_verify_token: None,
             msgraph_client_state: None,
+            matrix_webhook_token: None,
+            mattermost_webhook_token: None,
+            signal_webhook_token: None,
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,

@@ -764,6 +764,252 @@ impl PlatformAdapter for SignalAdapter {
     }
 }
 
+/// Constant-time verification of a Signal webhook bearer token.
+///
+/// The supplied token must be non-empty and match `secret` exactly; the
+/// comparison uses [`Redactor::constant_time_eq`] so mismatches do not leak
+/// timing information.
+#[must_use]
+pub fn verify_webhook_token(secret: &[u8], supplied: &str) -> bool {
+    !secret.is_empty()
+        && !supplied.is_empty()
+        && Redactor::constant_time_eq(supplied.as_bytes(), secret)
+}
+
+/// Constant-time verification of an `Authorization: Bearer <token>` header.
+///
+/// The scheme is matched case-insensitively and the credential is compared
+/// against `secret` in constant time; malformed or empty headers fail closed.
+#[must_use]
+pub fn verify_webhook_bearer(secret: &[u8], header: &str) -> bool {
+    crate::webhook::bearer_token(header).is_some_and(|token| verify_webhook_token(secret, token))
+}
+
+/// Parse signal-cli JSON-RPC / REST webhook envelopes into inbound messages.
+///
+/// Accepts a JSON-RPC notification (`params.envelope`), a REST envelope
+/// wrapper (`envelope`), an `envelopes` array, a bare envelope array, or a
+/// single envelope object. Sync traffic, malformed senders or groups, empty
+/// bodies, envelopes with an unparsable or negative `timestamp`, and envelopes
+/// without a data message are skipped. The replay event id embeds the
+/// sender, the conversation scope (`dm` or `group:<id>`), the delivery kind
+/// (`msg` or `edit:<target-timestamp>`), and the canonical envelope
+/// timestamp, so repeated deliveries deduplicate while a DM, a group, and an
+/// edit from one sender in the same millisecond never collide. At most
+/// [`crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES`] + 1 messages are returned,
+/// and at most [`crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS`] payload
+/// elements are inspected.
+#[must_use]
+pub fn parse_webhook_events(payload: &Value) -> Vec<crate::webhook::InboundWebhook> {
+    let mut messages = Vec::new();
+    let mut inspected = 0_usize;
+    collect_signal_envelopes(payload, 0, &mut inspected, &mut messages);
+    messages
+}
+
+/// Recursively unwrap bounded Signal webhook containers into envelopes.
+///
+/// At most [`crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS`] array items and
+/// nested nodes are inspected in total; deeper or later elements are left
+/// untouched so a hostile payload cannot drive unbounded work. Container keys
+/// (`envelope`, `envelopes`, `params`, `result`) are followed only when their
+/// value is an object or array, so `{"envelope": null, ...}` never hides the
+/// sibling fields of the object that carries it.
+fn collect_signal_envelopes(
+    value: &Value,
+    depth: usize,
+    inspected: &mut usize,
+    messages: &mut Vec<crate::webhook::InboundWebhook>,
+) {
+    if depth > 4
+        || messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES
+        || *inspected >= crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS
+    {
+        return;
+    }
+    *inspected += 1;
+    if let Some(items) = value.as_array() {
+        if depth >= 4 {
+            return;
+        }
+        for item in items {
+            if *inspected >= crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS
+                || messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES
+            {
+                return;
+            }
+            collect_signal_envelopes(item, depth + 1, inspected, messages);
+        }
+        return;
+    }
+    if value.is_object() {
+        for key in ["envelope", "envelopes", "params", "result"] {
+            if let Some(nested) = value
+                .get(key)
+                .filter(|nested| nested.is_object() || nested.is_array())
+            {
+                collect_signal_envelopes(nested, depth + 1, inspected, messages);
+                return;
+            }
+        }
+    }
+    parse_signal_envelope(value, messages);
+}
+
+/// Resolve the canonical sender identity of one signal-cli envelope.
+///
+/// The E.164 phone number wins whenever the bridge supplies one
+/// (`sourceNumber`, then `source`), because both spellings are trimmed by
+/// [`validate_signal_account`] to the same canonical form. Envelopes that
+/// carry only a service identifier fall back to the UUID or service-id form
+/// (`sourceUuid`, then `source`), canonicalized by
+/// [`validate_signal_service_id`]. An envelope reporting only a UUID
+/// therefore derives a different id than one reporting the matching phone
+/// number; the derived replay event id keys on whichever spelling the bridge
+/// supplied, and both spellings are deterministic for a fixed envelope.
+fn signal_envelope_sender(envelope: &Value) -> Option<String> {
+    envelope
+        .get("sourceNumber")
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_signal_account(raw).ok())
+        .or_else(|| {
+            envelope
+                .get("source")
+                .and_then(Value::as_str)
+                .and_then(|raw| validate_signal_account(raw).ok())
+        })
+        .or_else(|| {
+            envelope
+                .get("sourceUuid")
+                .and_then(Value::as_str)
+                .and_then(|raw| validate_signal_service_id(raw).ok())
+        })
+        .or_else(|| {
+            envelope
+                .get("source")
+                .and_then(Value::as_str)
+                .and_then(|raw| validate_signal_service_id(raw).ok())
+        })
+        .map(str::to_owned)
+}
+
+/// Parse one signal-cli envelope into zero or one inbound webhook message.
+///
+/// The derived event id is
+/// `<sender>:<scope>:<kind>:<timestamp>`, where `<scope>` is `dm` or
+/// `group:<group-id>`, `<kind>` is `msg` or `edit:<target-timestamp>`, and
+/// `<timestamp>` is the canonical decimal rendering of the strictly parsed
+/// non-negative millisecond timestamp. Group identifiers cannot contain `:`
+/// under [`validate_signal_group_id`], so the four segments stay
+/// unambiguous.
+fn parse_signal_envelope(envelope: &Value, messages: &mut Vec<crate::webhook::InboundWebhook>) {
+    // Sync traffic can contain our own outbound echo; never feed it back into
+    // the inbound path.
+    if envelope.get("syncMessage").is_some() {
+        return;
+    }
+    let Some(sender) = signal_envelope_sender(envelope) else {
+        return;
+    };
+    let edit_message = envelope
+        .get("editMessage")
+        .filter(|value| value.is_object());
+    let data_message = envelope
+        .get("dataMessage")
+        .or_else(|| edit_message.and_then(|edit| edit.get("dataMessage")));
+    let Some(data_message) = data_message else {
+        return;
+    };
+    let Some(text) = crate::webhook::bounded_text(data_message.get("message")) else {
+        return;
+    };
+    let raw_timestamp = envelope
+        .get("timestamp")
+        .or_else(|| data_message.get("timestamp"));
+    let Some(timestamp) = raw_timestamp.and_then(signal_timestamp_millis) else {
+        return;
+    };
+    // A parseable millisecond count that still cannot name a real instant is
+    // rejected rather than silently rewritten to the current time.
+    let Some(occurred_at) = signal_timestamp_datetime(timestamp) else {
+        return;
+    };
+    let (channel_id, scope, chat_type) = if let Some(group_info) = data_message.get("groupInfo") {
+        let Some(group_id) = group_info.get("groupId").and_then(Value::as_str) else {
+            return;
+        };
+        let Ok(group_id) = validate_signal_group_id(group_id) else {
+            return;
+        };
+        let scope = format!("group:{group_id}");
+        (scope.clone(), scope, "group")
+    } else {
+        (sender.clone(), "dm".to_owned(), "dm")
+    };
+    let kind = if edit_message.is_some() {
+        let target = envelope
+            .get("editMessage")
+            .and_then(|edit| edit.get("targetMessageTimestamp"))
+            .and_then(signal_timestamp_millis)
+            .or_else(|| {
+                data_message
+                    .get("timestamp")
+                    .and_then(signal_timestamp_millis)
+            })
+            .unwrap_or(timestamp);
+        format!("edit:{target}")
+    } else {
+        "msg".to_owned()
+    };
+    let event_id = format!("{sender}:{scope}:{kind}:{timestamp}");
+    if event_id.len() > crate::webhook::MAX_WEBHOOK_EVENT_ID_BYTES
+        || event_id.chars().any(char::is_control)
+    {
+        return;
+    }
+    messages.push(crate::webhook::InboundWebhook {
+        sender_id: Some(sender),
+        channel_id: Some(channel_id),
+        chat_type: Some(chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp: occurred_at,
+    });
+}
+
+/// Parse a signal-cli timestamp scalar into a canonical non-negative
+/// millisecond count.
+///
+/// Numeric scalars must be integer-valued and non-negative. String scalars
+/// must be non-empty, at most 32 characters, and consist solely of ASCII
+/// digits, so signs, whitespace, and non-digit characters are rejected, and
+/// the value is parsed as `i64` so digit strings beyond `i64::MAX` fail
+/// closed instead of being preserved verbatim. Leading zeros collapse
+/// through the parsed integer: `"01700000000000"` yields `1700000000000`,
+/// matching the equivalent numeric scalar.
+fn signal_timestamp_millis(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number.as_i64().filter(|millis| *millis >= 0),
+        Value::String(text)
+            if !text.is_empty()
+                && text.len() <= 32
+                && text.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            text.parse::<i64>().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Convert a canonical non-negative millisecond count into an instant.
+///
+/// Returns `None` when the count cannot name a real instant, so callers fail
+/// closed instead of falling back to the current time.
+fn signal_timestamp_datetime(millis: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp(millis.checked_div(1_000)?).ok()
+}
+
 /// Build the `/v2/send` endpoint below a validated bridge base URL.
 fn build_send_url(api_base: &str) -> HermesResult<Url> {
     let Ok(mut url) = Url::parse(api_base) else {
@@ -1132,6 +1378,151 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn webhook_event_ids_scope_kind_and_timestamps_canonically() {
+        let base = |timestamp: Value| {
+            serde_json::json!({
+                "sourceNumber": "+15557654321",
+                "timestamp": timestamp,
+                "dataMessage": { "message": "hello", "timestamp": 1_700_000_000_000_i64 }
+            })
+        };
+        let direct = parse_webhook_events(&base(serde_json::json!(1_700_000_000_000_i64)));
+        assert_eq!(direct.len(), 1);
+        assert_eq!(
+            direct[0].event_id.as_deref(),
+            Some("+15557654321:dm:msg:1700000000000")
+        );
+        assert_eq!(direct[0].chat_type.as_deref(), Some("dm"));
+        assert_eq!(direct[0].timestamp.unix_timestamp(), 1_700_000_000_i64);
+
+        // The same sender, the same millisecond, but a group conversation:
+        // the scope segment keeps the replay ids distinct.
+        let group = parse_webhook_events(&serde_json::json!({
+            "sourceNumber": "+15557654321",
+            "timestamp": 1_700_000_000_000_i64,
+            "dataMessage": {
+                "message": "group hello",
+                "timestamp": 1_700_000_000_000_i64,
+                "groupInfo": { "groupId": "AAAA+/==" }
+            }
+        }));
+        assert_eq!(group.len(), 1);
+        assert_eq!(
+            group[0].event_id.as_deref(),
+            Some("+15557654321:group:AAAA+/==:msg:1700000000000")
+        );
+        assert_eq!(group[0].chat_type.as_deref(), Some("group"));
+
+        // An edit of a direct message in the same millisecond stays distinct
+        // through its delivery-kind segment.
+        let edit = parse_webhook_events(&serde_json::json!({
+            "sourceNumber": "+15557654321",
+            "timestamp": 1_700_000_000_000_i64,
+            "editMessage": {
+                "targetMessageTimestamp": 1_700_000_000_000_i64,
+                "dataMessage": {
+                    "message": "edited hello",
+                    "timestamp": 1_700_000_000_000_i64
+                }
+            }
+        }));
+        assert_eq!(edit.len(), 1);
+        assert_eq!(
+            edit[0].event_id.as_deref(),
+            Some("+15557654321:dm:edit:1700000000000:1700000000000")
+        );
+
+        // Leading zeros collapse through the parsed integer, so a padded
+        // string redelivery and the numeric original share one event id.
+        let padded = parse_webhook_events(&base(serde_json::json!("01700000000000")));
+        assert_eq!(padded.len(), 1);
+        assert_eq!(padded[0].event_id.as_deref(), direct[0].event_id.as_deref());
+
+        // Negative, signed, spaced, empty, non-numeric, fractional, and
+        // overflowing timestamps all fail closed: the envelope is skipped
+        // rather than rewritten to another instant.
+        for bad in [
+            serde_json::json!(-1_i64),
+            serde_json::json!("+1700000000000"),
+            serde_json::json!(" 1700000000000"),
+            serde_json::json!("1700000000000 "),
+            serde_json::json!(""),
+            serde_json::json!("17e12"),
+            serde_json::json!(1_700_000_000_000.5_f64),
+            serde_json::json!("99999999999999999999"),
+        ] {
+            assert!(
+                parse_webhook_events(&base(bad.clone())).is_empty(),
+                "timestamp accepted: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn webhook_containers_are_guarded_and_bounded() {
+        // A null `envelope` key is not a container, so the sibling fields of
+        // the object that carries it are still parsed.
+        let sibling = parse_webhook_events(&serde_json::json!({
+            "envelope": null,
+            "sourceNumber": "+15557654321",
+            "timestamp": 1_700_000_000_000_i64,
+            "dataMessage": { "message": "hello" }
+        }));
+        assert_eq!(sibling.len(), 1);
+        assert_eq!(
+            sibling[0].event_id.as_deref(),
+            Some("+15557654321:dm:msg:1700000000000")
+        );
+
+        // An envelope array far beyond the inspected-item budget is bounded:
+        // only the first budgeted items are inspected.
+        let oversized: Vec<Value> = (0..crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS + 32)
+            .map(|index| {
+                serde_json::json!({
+                    "sourceNumber": "+15557654321",
+                    "timestamp": 1_700_000_000_000_i64 + i64::try_from(index).unwrap_or(0),
+                    "dataMessage": { "message": "hello" }
+                })
+            })
+            .collect();
+        let bounded = parse_webhook_events(&Value::Array(oversized.clone()));
+        assert!(bounded.len() <= crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES + 1);
+
+        // Verify the traversal actually halts once the batch cap is reached
+        // rather than scanning the entire trailing suffix.
+        let mut inspected = 0_usize;
+        let mut collected = Vec::new();
+        collect_signal_envelopes(&Value::Array(oversized), 0, &mut inspected, &mut collected);
+        assert!(
+            inspected <= crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES + 2,
+            "traversal did not stop at batch cap: inspected={inspected}"
+        );
+
+        // Verify arrays nested past the depth cap halt without scanning children.
+        let deep_array = serde_json::json!([[[[[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]]]]);
+        let mut deep_inspected = 0_usize;
+        let mut deep_collected = Vec::new();
+        collect_signal_envelopes(&deep_array, 0, &mut deep_inspected, &mut deep_collected);
+        assert!(
+            deep_inspected <= 5,
+            "traversal scanned past depth cap: inspected={deep_inspected}"
+        );
+
+        // A scalar `envelope` key is not a container either; the recursion
+        // must skip it instead of returning early on the scalar.
+        let scalar_wrapper = parse_webhook_events(&serde_json::json!({
+            "envelope": "not-a-container",
+            "params": {
+                "sourceNumber": "+15557654321",
+                "timestamp": 1_700_000_000_000_i64,
+                "dataMessage": { "message": "nested hello" }
+            }
+        }));
+        assert_eq!(scalar_wrapper.len(), 1);
+        assert_eq!(scalar_wrapper[0].text, "nested hello");
     }
 
     #[test]

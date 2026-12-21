@@ -28,8 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::adapter::{OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
-use hermes_security::SsrfPolicy;
+use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
+use serde_json::Value;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -489,6 +490,163 @@ impl PlatformAdapter for MatrixAdapter {
     }
 }
 
+/// Constant-time verification of a Matrix webhook/appservice transaction token.
+///
+/// The supplied token must be non-empty and match `secret` exactly; the
+/// comparison uses [`Redactor::constant_time_eq`] so mismatches do not leak
+/// timing information.
+#[must_use]
+pub fn verify_webhook_token(secret: &[u8], supplied: &str) -> bool {
+    !secret.is_empty()
+        && !supplied.is_empty()
+        && Redactor::constant_time_eq(supplied.as_bytes(), secret)
+}
+
+/// Constant-time verification of an `Authorization: Bearer <token>` header.
+///
+/// The scheme is matched case-insensitively and the credential is compared
+/// against `secret` in constant time; malformed or empty headers fail closed.
+#[must_use]
+pub fn verify_webhook_bearer(secret: &[u8], header: &str) -> bool {
+    crate::webhook::bearer_token(header).is_some_and(|token| verify_webhook_token(secret, token))
+}
+
+/// Parse Matrix appservice/webhook room message events.
+///
+/// Accepts an appservice transaction with an `events` array, a JSON array of
+/// events, or a single event object. Only `m.room.message` events whose
+/// `content.msgtype` is `m.text` and that carry a valid Matrix room id, a
+/// bounded sender id, non-empty bounded body text, and a bounded `event_id`
+/// are emitted. At most [`crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES`] + 1
+/// messages are returned so the HTTP layer can reject oversized batches, and
+/// at most [`crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS`] events are
+/// inspected without an intermediate allocation.
+///
+/// # Errors
+/// Returns [`crate::webhook::WebhookParseError::TooManyItems`] when the payload carries more
+/// events than the inspected-item budget allows.
+pub fn parse_webhook_events(
+    payload: &Value,
+) -> Result<Vec<crate::webhook::InboundWebhook>, crate::webhook::WebhookParseError> {
+    let mut messages = Vec::new();
+    let mut inspected = 0_usize;
+    if let Some(items) = payload.get("events").and_then(Value::as_array) {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        parse_matrix_event_slice(items.iter(), &mut inspected, &mut messages)?;
+    } else if let Some(items) = payload.as_array() {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        parse_matrix_event_slice(items.iter(), &mut inspected, &mut messages)?;
+    } else {
+        parse_matrix_event(payload, &mut messages);
+    }
+    Ok(messages)
+}
+
+/// Inspect one bounded run of Matrix events, stopping at the batch cap.
+///
+/// Consumes the event iterator directly, so no intermediate collection of
+/// references to the full array is allocated.
+///
+/// # Errors
+/// Returns [`crate::webhook::WebhookParseError::TooManyItems`] once the total inspected
+/// element count (including this run) exceeds the shared budget.
+fn parse_matrix_event_slice<'a, I>(
+    items: I,
+    inspected: &mut usize,
+    messages: &mut Vec<crate::webhook::InboundWebhook>,
+) -> Result<(), crate::webhook::WebhookParseError>
+where
+    I: Iterator<Item = &'a Value>,
+{
+    for event in items {
+        *inspected = inspected
+            .checked_add(1)
+            .ok_or(crate::webhook::WebhookParseError::TooManyItems)?;
+        if *inspected > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        parse_matrix_event(event, messages);
+        if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Classify one Matrix room event as a direct or group conversation.
+///
+/// Matrix transactions do not always label room scope. Explicit direct-room
+/// indicators on the event or its `content` (`is_direct: true`, or a
+/// `room_type` of `dm`, `direct`, or `m.dm`) classify the event as `dm`;
+/// anything absent or unrecognized defaults to `group`.
+fn matrix_chat_type(event: &Value, content: &Value) -> &'static str {
+    let is_direct = event
+        .get("is_direct")
+        .or_else(|| content.get("is_direct"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if is_direct {
+        return "dm";
+    }
+    let room_type = event
+        .get("room_type")
+        .or_else(|| content.get("room_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty());
+    if room_type.is_some_and(|kind| {
+        kind.eq_ignore_ascii_case("dm")
+            || kind.eq_ignore_ascii_case("direct")
+            || kind.eq_ignore_ascii_case("m.dm")
+    }) {
+        return "dm";
+    }
+    "group"
+}
+
+/// Parse one Matrix room event into zero or one inbound webhook message.
+fn parse_matrix_event(event: &Value, messages: &mut Vec<crate::webhook::InboundWebhook>) {
+    if event.get("type").and_then(Value::as_str) != Some("m.room.message") {
+        return;
+    }
+    let Some(content) = event.get("content").filter(|value| value.is_object()) else {
+        return;
+    };
+    if content.get("msgtype").and_then(Value::as_str) != Some("m.text") {
+        return;
+    }
+    let Some(text) = crate::webhook::bounded_text(content.get("body")) else {
+        return;
+    };
+    let Some(sender_id) = crate::webhook::sender_value(event.get("sender")) else {
+        return;
+    };
+    let Some(room_id) = event
+        .get("room_id")
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_matrix_room_id(raw).ok())
+    else {
+        return;
+    };
+    let Some(event_id) = crate::webhook::bounded_event_id_value(event.get("event_id")) else {
+        return;
+    };
+    let chat_type = matrix_chat_type(event, content);
+    messages.push(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id),
+        channel_id: Some(room_id.to_owned()),
+        chat_type: Some(chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp: crate::webhook::unix_millis_timestamp(event.get("origin_server_ts")),
+    });
+}
+
 /// Map a reqwest transport failure to a bounded, secret-free provider error.
 ///
 /// The URL is stripped from the error and the access token (plus generic
@@ -585,6 +743,99 @@ mod tests {
     /// Adapter wired to the loopback mock server.
     fn loopback_adapter(address: &SocketAddr) -> MatrixAdapter {
         MatrixAdapter::new(loopback_config(address)).expect("loopback matrix adapter is valid")
+    }
+
+    #[test]
+    fn webhook_events_classify_direct_rooms_and_default_to_group() {
+        let event = |extra: &str| {
+            serde_json::from_str::<Value>(&format!(
+                "{{
+                    \"type\": \"m.room.message\",
+                    \"event_id\": \"$e:example.org\",
+                    \"sender\": \"@alice:example.org\",
+                    \"room_id\": \"!room:example.org\",
+                    \"content\": {{ \"msgtype\": \"m.text\", \"body\": \"hello\" {extra} }}
+                }}"
+            ))
+            .unwrap()
+        };
+        let plain = parse_webhook_events(&event("")).unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].chat_type.as_deref(), Some("group"));
+
+        let direct_flag = parse_webhook_events(&event(", \"is_direct\": true")).unwrap();
+        assert_eq!(direct_flag.len(), 1);
+        assert_eq!(direct_flag[0].chat_type.as_deref(), Some("dm"));
+
+        let content_flag = parse_webhook_events(&event(", \"is_direct\": false")).unwrap();
+        assert_eq!(content_flag.len(), 1);
+        assert_eq!(content_flag[0].chat_type.as_deref(), Some("group"));
+
+        for room_type in ["\"dm\"", "\"direct\"", "\"m.dm\"", "\"DM\""] {
+            let typed =
+                parse_webhook_events(&event(&format!(", \"room_type\": {room_type}"))).unwrap();
+            assert_eq!(typed.len(), 1);
+            assert_eq!(typed[0].chat_type.as_deref(), Some("dm"));
+        }
+
+        let content_room_type = parse_webhook_events(&serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$e:example.org",
+            "sender": "@alice:example.org",
+            "room_id": "!room:example.org",
+            "content": {
+                "msgtype": "m.text",
+                "body": "hello",
+                "room_type": "dm"
+            }
+        }))
+        .unwrap();
+        assert_eq!(content_room_type.len(), 1);
+        assert_eq!(content_room_type[0].chat_type.as_deref(), Some("dm"));
+    }
+
+    #[test]
+    fn webhook_event_batches_are_bounded_and_reject_oversized_runs() {
+        let event = |index: usize| {
+            serde_json::json!({
+                "type": "m.room.message",
+                "event_id": format!("$e{index}:example.org"),
+                "sender": "@alice:example.org",
+                "room_id": "!room:example.org",
+                "origin_server_ts": 1_700_000_000_000_i64 + i64::try_from(index).unwrap_or(0),
+                "content": { "msgtype": "m.text", "body": "hello" }
+            })
+        };
+
+        // A run at exactly the inspected-item budget parses cleanly.
+        let at_limit: Vec<Value> = (0..crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS)
+            .map(event)
+            .collect();
+        let parsed = parse_webhook_events(&serde_json::json!({ "events": at_limit })).unwrap();
+        assert!(parsed.len() <= crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES + 1);
+
+        // One element beyond the budget is a bounded validation error rather
+        // than unbounded iteration.
+        let over_limit: Vec<Value> = (0..=crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS)
+            .map(event)
+            .collect();
+        assert!(matches!(
+            parse_webhook_events(&serde_json::json!({ "events": over_limit })),
+            Err(crate::webhook::WebhookParseError::TooManyItems)
+        ));
+
+        // A bare array follows the same budget.
+        let bare_over: Vec<Value> = (0..crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS + 2)
+            .map(event)
+            .collect();
+        assert!(matches!(
+            parse_webhook_events(&Value::Array(bare_over)),
+            Err(crate::webhook::WebhookParseError::TooManyItems)
+        ));
+
+        // A single event object needs no array and parses directly.
+        let single = parse_webhook_events(&event(0)).unwrap();
+        assert_eq!(single.len(), 1);
     }
 
     #[test]

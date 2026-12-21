@@ -13,14 +13,17 @@
 //! - [`ntfy`]: self-hosted ntfy notifications with SSRF-validated server URLs,
 //!   strictly validated topics, and chunked plain-text publishing;
 //! - [`matrix`]: self-hosted Matrix Client-Server `m.room.message` delivery
-//!   with strictly validated room ids, SSRF-validated homeserver URLs, and
-//!   chunked sends under unique transaction ids;
+//!   with strictly validated room ids, SSRF-validated homeserver URLs, chunked
+//!   sends under unique transaction ids, and constant-time webhook token auth
+//!   with appservice event parsing;
 //! - [`mattermost`]: self-hosted Mattermost REST API v4 post delivery with
 //!   strictly validated channel ids, SSRF-validated server URLs, optional
-//!   thread replies, and chunked JSON sends;
+//!   thread replies, chunked JSON sends, and constant-time outgoing-webhook
+//!   token auth with payload parsing;
 //! - [`signal`]: signal-cli REST bridge delivery with validated E.164 and
-//!   group targets, optional zeroizing bridge credentials, envelope parsing,
-//!   and chunked `/v2/send` requests;
+//!   group targets, optional zeroizing bridge credentials, JSON-RPC/REST
+//!   envelope parsing, constant-time webhook auth, and chunked `/v2/send`
+//!   requests;
 //! - [`google_chat`]: Google Chat API v1 message creation with strict space
 //!   and thread resource names, constant-time callback-token verification, and
 //!   chunked JSON sends;

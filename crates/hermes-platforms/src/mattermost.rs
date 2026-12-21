@@ -27,8 +27,9 @@ use std::fmt;
 use crate::adapter::{OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
-use hermes_security::SsrfPolicy;
+use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
+use serde_json::Value;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -433,6 +434,56 @@ impl PlatformAdapter for MattermostAdapter {
         validate_outbound(&msg, MATTERMOST_PLATFORM)?;
         self.send_post(&msg.channel_id, &msg.text, None).await
     }
+}
+
+/// Constant-time verification of a Mattermost outgoing-webhook token.
+///
+/// The supplied token must be non-empty and match `secret` exactly; the
+/// comparison uses [`Redactor::constant_time_eq`] so mismatches do not leak
+/// timing information.
+#[must_use]
+pub fn verify_webhook_token(secret: &[u8], supplied: &str) -> bool {
+    !secret.is_empty()
+        && !supplied.is_empty()
+        && Redactor::constant_time_eq(supplied.as_bytes(), secret)
+}
+
+/// Constant-time verification of an `Authorization: Bearer <token>` header.
+///
+/// The scheme is matched case-insensitively and the credential is compared
+/// against `secret` in constant time; malformed or empty headers fail closed.
+#[must_use]
+pub fn verify_webhook_bearer(secret: &[u8], header: &str) -> bool {
+    crate::webhook::bearer_token(header).is_some_and(|token| verify_webhook_token(secret, token))
+}
+
+/// Parse a Mattermost outgoing-webhook payload into one inbound message.
+///
+/// Requires non-empty, bounded `user_id`, `channel_id`, `post_id`, and `text`
+/// fields; missing, oversized, or control-character-bearing fields fail closed
+/// and yield `None`. `channel_type` markers `D` map to a direct chat and
+/// `O`/`P`/`G` map to a shared channel; the provider `timestamp` is read as
+/// Unix milliseconds.
+#[must_use]
+pub fn parse_outgoing_webhook(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    let sender_id = crate::webhook::sender_value(payload.get("user_id"))?;
+    let channel_id = crate::webhook::sender_value(payload.get("channel_id"))?;
+    let event_id = crate::webhook::bounded_event_id_value(payload.get("post_id"))?;
+    let text = crate::webhook::bounded_text(payload.get("text"))?.to_owned();
+    let raw_chat_type = match payload.get("channel_type").and_then(Value::as_str) {
+        Some("D") => Some("dm"),
+        Some("O" | "P" | "G") => Some("group"),
+        _ => payload.get("chat_type").and_then(Value::as_str),
+    };
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id),
+        channel_id: Some(channel_id),
+        chat_type: crate::webhook::session_chat_type(raw_chat_type),
+        reported_chat_type: crate::webhook::reported_chat_type(raw_chat_type),
+        event_id: Some(event_id),
+        text,
+        timestamp: crate::webhook::unix_millis_timestamp(payload.get("timestamp")),
+    })
 }
 
 /// Map a reqwest transport failure to a bounded, secret-free provider error.
