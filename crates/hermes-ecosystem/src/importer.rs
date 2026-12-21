@@ -792,11 +792,31 @@ fn prepare_item(
         });
     }
 
-    let (mut working, _) = if finding_count > 0 && kind == ImportArtifactKind::McpConfig {
-        scrub_mcp_env_secrets(&source_text, source_rel)
-    } else {
-        (source_text.clone(), 0)
-    };
+    let (mut working, mcp_fail_closed) =
+        if finding_count > 0 && kind == ImportArtifactKind::McpConfig {
+            match scrub_mcp_env_secrets(&source_text, source_rel) {
+                McpScrubOutcome::Scrubbed { text, .. } => (text, false),
+                McpScrubOutcome::UnparseableFailClosed => (String::new(), true),
+            }
+        } else {
+            (source_text.clone(), false)
+        };
+    if mcp_fail_closed {
+        return Ok(PreparedArtifact {
+            item: ImportItem {
+                kind,
+                source_rel: source_rel.to_owned(),
+                target_rel,
+                sha256: String::new(),
+                bytes: 0,
+                redacted: false,
+                disposition: ImportDisposition::BlockedSecret {
+                    finding_count: finding_count.max(1),
+                },
+            },
+            content: Vec::new(),
+        });
+    }
     let (protected, nonce, originals) = if kind == ImportArtifactKind::McpConfig {
         protect_env_placeholders(&working)
     } else {
@@ -2588,6 +2608,23 @@ fn parse_strict_yaml(text: &str) -> Result<Value, &'static str> {
     Ok(value)
 }
 
+/// Result of structurally scrubbing an MCP configuration document.
+///
+/// Malformed or unparseable documents yield [`Self::UnparseableFailClosed`]
+/// and never return their raw text, so callers can block the import instead
+/// of forwarding secret-bearing content that could not be redacted safely.
+enum McpScrubOutcome {
+    /// The document was parsed and rewritten safely.
+    Scrubbed {
+        /// Scrubbed document text.
+        text: String,
+        /// Number of redacted secret values.
+        count: usize,
+    },
+    /// The document could not be parsed or structurally scrubbed safely.
+    UnparseableFailClosed,
+}
+
 fn mcp_env_secret_count(text: &str, source_rel: &str) -> usize {
     if is_yaml(source_rel) {
         return parse_strict_yaml(text).map_or(1, |mut value| scrub_json_env_values(&mut value));
@@ -2596,23 +2633,32 @@ fn mcp_env_secret_count(text: &str, source_rel: &str) -> usize {
         return parse_strict_json(text).map_or(1, |mut value| scrub_json_env_values(&mut value));
     }
     if is_toml(source_rel) {
-        return scrub_mcp_toml(text).1;
+        return match scrub_mcp_toml(text) {
+            McpScrubOutcome::Scrubbed { count, .. } => count,
+            McpScrubOutcome::UnparseableFailClosed => 1,
+        };
     }
     scrub_mcp_env_lines(text).1
 }
 
-fn scrub_mcp_env_secrets(text: &str, source_rel: &str) -> (String, usize) {
+fn scrub_mcp_env_secrets(text: &str, source_rel: &str) -> McpScrubOutcome {
     if is_yaml(source_rel) {
         let Ok(mut value) = parse_strict_yaml(text) else {
-            return (text.to_owned(), 1);
+            return McpScrubOutcome::UnparseableFailClosed;
         };
         let count = scrub_json_env_values(&mut value);
         if count == 0 {
-            return (text.to_owned(), 0);
+            return McpScrubOutcome::Scrubbed {
+                text: text.to_owned(),
+                count,
+            };
         }
-        return serde_yaml_ng::to_string(&value).map_or_else(
-            |_| (text.to_owned(), 1),
-            |serialized| (preserve_trailing_newline(text, serialized), count),
+        return serde_yaml_ng::to_string(&value).map_or(
+            McpScrubOutcome::UnparseableFailClosed,
+            |serialized| McpScrubOutcome::Scrubbed {
+                text: preserve_trailing_newline(text, serialized),
+                count,
+            },
         );
     }
     if is_json(source_rel) {
@@ -2620,21 +2666,28 @@ fn scrub_mcp_env_secrets(text: &str, source_rel: &str) -> (String, usize) {
         // fail-closed: never fall through to a line-based scan that could
         // report zero findings for a one-line document holding raw secrets.
         let Ok(mut value) = parse_strict_json(text) else {
-            return (text.to_owned(), 1);
+            return McpScrubOutcome::UnparseableFailClosed;
         };
         let count = scrub_json_env_values(&mut value);
         if count == 0 {
-            return (text.to_owned(), 0);
+            return McpScrubOutcome::Scrubbed {
+                text: text.to_owned(),
+                count,
+            };
         }
-        return serde_json::to_string_pretty(&value).map_or_else(
-            |_| (text.to_owned(), 1),
-            |serialized| (preserve_trailing_newline(text, serialized), count),
+        return serde_json::to_string_pretty(&value).map_or(
+            McpScrubOutcome::UnparseableFailClosed,
+            |serialized| McpScrubOutcome::Scrubbed {
+                text: preserve_trailing_newline(text, serialized),
+                count,
+            },
         );
     }
     if is_toml(source_rel) {
         return scrub_mcp_toml(text);
     }
-    scrub_mcp_env_lines(text)
+    let (text, count) = scrub_mcp_env_lines(text);
+    McpScrubOutcome::Scrubbed { text, count }
 }
 
 /// Split a TOML line at the first `#` that starts a comment outside strings.
@@ -2790,235 +2843,92 @@ fn parse_toml_header(trimmed: &str) -> Result<Option<Vec<String>>, ()> {
     parse_toml_key_path(body).map(Some)
 }
 
-fn find_toml_assignment(code: &str) -> Option<usize> {
-    let mut in_basic = false;
-    let mut in_literal = false;
-    let mut escaped = false;
-    for (index, character) in code.char_indices() {
-        if in_basic {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_basic = false;
+/// Find the `=` of a TOML key assignment on the current line.
+///
+/// Quoted key segments are skipped without interpreting their contents, and
+/// structural delimiters outside quotes fail closed instead of accepting an
+/// invalid key shape.
+fn find_toml_assignment_equal(text: &str, start: usize) -> Option<usize> {
+    let mut characters = text[start..].char_indices();
+    while let Some((offset, character)) = characters.next() {
+        match character {
+            '"' => {
+                let mut escaped = false;
+                loop {
+                    let (_, next) = characters.next()?;
+                    match next {
+                        '\r' | '\n' => return None,
+                        _ if escaped => escaped = false,
+                        '\\' => escaped = true,
+                        '"' => break,
+                        _ => {}
+                    }
+                }
             }
-        } else if in_literal {
-            if character == '\'' {
-                in_literal = false;
-            }
-        } else {
-            match character {
-                '"' => in_basic = true,
-                '\'' => in_literal = true,
-                '=' => return Some(index),
-                _ => {}
-            }
+            '\'' => loop {
+                let (_, next) = characters.next()?;
+                match next {
+                    '\r' | '\n' => return None,
+                    '\'' => break,
+                    _ => {}
+                }
+            },
+            '=' => return Some(start + offset),
+            ',' | '}' | ']' | '[' | '{' | '#' | '\r' | '\n' => return None,
+            _ => {}
         }
     }
     None
 }
 
-fn skip_inline_whitespace(text: &str, mut index: usize) -> usize {
-    while text
-        .as_bytes()
-        .get(index)
-        .is_some_and(u8::is_ascii_whitespace)
-    {
-        index += 1;
-    }
-    index
+/// Byte offset of the first line break at or after `start`.
+fn find_toml_line_end(text: &str, start: usize) -> usize {
+    text[start..]
+        .find(['\r', '\n'])
+        .map_or(text.len(), |offset| start + offset)
 }
 
-fn find_inline_equals(text: &str) -> Option<usize> {
-    let mut in_basic = false;
-    let mut in_literal = false;
-    let mut escaped = false;
-    let mut depth = 0_usize;
-    for (index, character) in text.char_indices() {
-        if in_basic {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_basic = false;
-            }
-        } else if in_literal {
-            if character == '\'' {
-                in_literal = false;
-            }
-        } else {
-            match character {
-                '"' => in_basic = true,
-                '\'' => in_literal = true,
-                '{' | '[' => depth += 1,
-                '}' | ']' => {
-                    if depth == 0 {
-                        return None;
-                    }
-                    depth -= 1;
-                }
-                '=' if depth == 0 => return Some(index),
-                ',' if depth == 0 => return None,
-                _ => {}
-            }
-        }
+/// Redact a TOML comment if it carries URL userinfo or a known secret shape.
+fn scrub_toml_comment(comment: &str) -> Option<String> {
+    if contains_url_userinfo(comment) || contains_known_secret_shape(comment) {
+        Some(format!("# {REDACTED_ENV_VALUE}"))
+    } else {
+        None
     }
-    None
 }
 
-fn find_toml_value_end(text: &str, start: usize) -> usize {
-    let mut in_basic = false;
-    let mut in_literal = false;
-    let mut escaped = false;
-    let mut depth = 0_usize;
-    for (offset, character) in text[start..].char_indices() {
-        let index = start + offset;
-        if in_basic {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_basic = false;
+/// Copy TOML whitespace and comments verbatim, returning the new cursor.
+///
+/// Comments that carry URL userinfo or a known secret shape are replaced with
+/// a redacted placeholder and counted.
+fn copy_toml_trivia(
+    text: &str,
+    mut cursor: usize,
+    output: &mut String,
+    count: &mut usize,
+) -> usize {
+    let bytes = text.as_bytes();
+    while cursor < text.len() {
+        match bytes[cursor] {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                output.push(char::from(bytes[cursor]));
+                cursor += 1;
             }
-        } else if in_literal {
-            if character == '\'' {
-                in_literal = false;
-            }
-        } else {
-            match character {
-                '"' => in_basic = true,
-                '\'' => in_literal = true,
-                '{' | '[' => depth += 1,
-                '}' | ']' => {
-                    if depth == 0 {
-                        return index;
-                    }
-                    depth -= 1;
+            b'#' => {
+                let end = find_toml_line_end(text, cursor);
+                let comment = &text[cursor..end];
+                if let Some(redacted) = scrub_toml_comment(comment) {
+                    output.push_str(&redacted);
+                    *count += 1;
+                } else {
+                    output.push_str(comment);
                 }
-                ',' if depth == 0 => return index,
-                _ => {}
+                cursor = end;
             }
+            _ => break,
         }
     }
-    text.len()
-}
-
-fn find_toml_inline_table_close(text: &str) -> Option<usize> {
-    let mut in_basic = false;
-    let mut in_literal = false;
-    let mut escaped = false;
-    let mut depth = 0_usize;
-    for (index, character) in text.char_indices() {
-        if in_basic {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_basic = false;
-            }
-        } else if in_literal {
-            if character == '\'' {
-                in_literal = false;
-            }
-        } else {
-            match character {
-                '"' => in_basic = true,
-                '\'' => in_literal = true,
-                '{' => depth += 1,
-                '}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(index);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-fn find_toml_array_close(text: &str) -> Option<usize> {
-    let mut in_basic = false;
-    let mut in_literal = false;
-    let mut escaped = false;
-    let mut depth = 0_usize;
-    for (index, character) in text.char_indices() {
-        if in_basic {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_basic = false;
-            }
-        } else if in_literal {
-            if character == '\'' {
-                in_literal = false;
-            }
-        } else {
-            match character {
-                '"' => in_basic = true,
-                '\'' => in_literal = true,
-                '[' => depth += 1,
-                ']' => {
-                    if depth == 0 {
-                        return None;
-                    }
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(index);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-/// Find the end of one top-level array element. The returned flag is false when
-/// a nested delimiter or quoted string remains unclosed.
-fn find_toml_array_element_end(text: &str, start: usize) -> (usize, bool) {
-    let mut in_basic = false;
-    let mut in_literal = false;
-    let mut escaped = false;
-    let mut depth = 0_usize;
-    for (offset, character) in text[start..].char_indices() {
-        let index = start + offset;
-        if in_basic {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_basic = false;
-            }
-        } else if in_literal {
-            if character == '\'' {
-                in_literal = false;
-            }
-        } else {
-            match character {
-                '"' => in_basic = true,
-                '\'' => in_literal = true,
-                '{' | '[' => depth += 1,
-                '}' | ']' => {
-                    if depth == 0 {
-                        return (index, false);
-                    }
-                    depth -= 1;
-                }
-                ',' if depth == 0 => return (index, true),
-                _ => {}
-            }
-        }
-    }
-    (text.len(), depth == 0 && !in_basic && !in_literal)
+    cursor
 }
 
 /// Decode `\uXXXX` or `\UXXXXXXXX` TOML Unicode escape digits.
@@ -3041,43 +2951,573 @@ fn decode_toml_unicode_escape(
     char::from_u32(code).ok_or(())
 }
 
-/// Parse one TOML scalar and return its decoded text plus its source length.
+/// A scanned TOML string literal: its exclusive end offset and decoded value.
+struct TomlStringToken {
+    end: usize,
+    decoded: String,
+}
+
+fn scan_toml_string(text: &str, start: usize) -> Result<TomlStringToken, ()> {
+    let rest = &text[start..];
+    if rest.starts_with("\"\"\"") {
+        scan_toml_multiline_basic(text, start)
+    } else if rest.starts_with("'''") {
+        scan_toml_multiline_literal(text, start)
+    } else if rest.starts_with('"') {
+        scan_toml_basic_string(text, start)
+    } else if rest.starts_with('\'') {
+        scan_toml_literal_string(text, start)
+    } else {
+        Err(())
+    }
+}
+
+fn scan_toml_basic_string(text: &str, start: usize) -> Result<TomlStringToken, ()> {
+    let rest = &text[start + 1..];
+    let mut decoded = String::new();
+    let mut characters = rest.char_indices();
+    while let Some((offset, character)) = characters.next() {
+        match character {
+            '\\' => {
+                let (_, escaped) = characters.next().ok_or(())?;
+                push_toml_escape(&mut decoded, escaped, &mut characters)?;
+            }
+            '"' => {
+                return Ok(TomlStringToken {
+                    end: start + 1 + offset + 1,
+                    decoded,
+                });
+            }
+            '\r' | '\n' => return Err(()),
+            character if character.is_control() && character != '\t' => return Err(()),
+            _ => decoded.push(character),
+        }
+    }
+    Err(())
+}
+
+fn scan_toml_literal_string(text: &str, start: usize) -> Result<TomlStringToken, ()> {
+    let rest = &text[start + 1..];
+    let mut decoded = String::new();
+    for (offset, character) in rest.char_indices() {
+        match character {
+            '\'' => {
+                return Ok(TomlStringToken {
+                    end: start + 1 + offset + 1,
+                    decoded,
+                });
+            }
+            '\r' | '\n' => return Err(()),
+            character if character.is_control() && character != '\t' => return Err(()),
+            _ => decoded.push(character),
+        }
+    }
+    Err(())
+}
+
+fn scan_toml_multiline_basic(text: &str, start: usize) -> Result<TomlStringToken, ()> {
+    let body_start = start + 3;
+    let rest = &text[body_start..];
+    let mut decoded = String::new();
+    let mut characters = rest.char_indices().peekable();
+    while let Some((offset, character)) = characters.next() {
+        match character {
+            '\\' => {
+                let Some(&(_, next)) = characters.peek() else {
+                    return Err(());
+                };
+                if matches!(next, ' ' | '\t' | '\r' | '\n') {
+                    // TOML trims a line-ending backslash and all following
+                    // whitespace up to the next non-whitespace character.
+                    let mut saw_newline = false;
+                    while let Some(&(_, whitespace)) = characters.peek() {
+                        if !matches!(whitespace, ' ' | '\t' | '\r' | '\n') {
+                            break;
+                        }
+                        if matches!(whitespace, '\r' | '\n') {
+                            saw_newline = true;
+                        }
+                        let _ = characters.next();
+                    }
+                    if !saw_newline {
+                        return Err(());
+                    }
+                    continue;
+                }
+                let (_, escaped) = characters.next().ok_or(())?;
+                push_toml_escape(&mut decoded, escaped, &mut characters)?;
+            }
+            '"' => {
+                let mut run = 1_usize;
+                while let Some(&(_, next)) = characters.peek() {
+                    if next != '"' {
+                        break;
+                    }
+                    let _ = characters.next();
+                    run += 1;
+                }
+                if run >= 3 {
+                    if run > 5 {
+                        return Err(());
+                    }
+                    for _ in 0..(run - 3) {
+                        decoded.push('"');
+                    }
+                    let end = body_start + offset + run;
+                    return Ok(TomlStringToken { end, decoded });
+                }
+                for _ in 0..run {
+                    decoded.push('"');
+                }
+            }
+            '\r' | '\n' => decoded.push(character),
+            character if character.is_control() && character != '\t' => return Err(()),
+            _ => decoded.push(character),
+        }
+    }
+    Err(())
+}
+
+fn scan_toml_multiline_literal(text: &str, start: usize) -> Result<TomlStringToken, ()> {
+    let body_start = start + 3;
+    let rest = &text[body_start..];
+    let mut decoded = String::new();
+    let mut characters = rest.char_indices().peekable();
+    while let Some((offset, character)) = characters.next() {
+        if character == '\'' {
+            let mut run = 1_usize;
+            while let Some(&(_, next)) = characters.peek() {
+                if next != '\'' {
+                    break;
+                }
+                let _ = characters.next();
+                run += 1;
+            }
+            if run >= 3 {
+                if run > 5 {
+                    return Err(());
+                }
+                for _ in 0..(run - 3) {
+                    decoded.push('\'');
+                }
+                let end = body_start + offset + run;
+                return Ok(TomlStringToken { end, decoded });
+            }
+            for _ in 0..run {
+                decoded.push('\'');
+            }
+        } else if character.is_control()
+            && character != '\t'
+            && character != '\r'
+            && character != '\n'
+        {
+            return Err(());
+        } else {
+            decoded.push(character);
+        }
+    }
+    Err(())
+}
+
+fn push_toml_escape(
+    decoded: &mut String,
+    escaped: char,
+    characters: &mut impl Iterator<Item = (usize, char)>,
+) -> Result<(), ()> {
+    match escaped {
+        'b' => decoded.push('\u{0008}'),
+        't' => decoded.push('\t'),
+        'n' => decoded.push('\n'),
+        'f' => decoded.push('\u{000c}'),
+        'r' => decoded.push('\r'),
+        '"' => decoded.push('"'),
+        '\\' => decoded.push('\\'),
+        'u' => decoded.push(decode_toml_unicode_escape(characters, 4)?),
+        'U' => decoded.push(decode_toml_unicode_escape(characters, 8)?),
+        _ => return Err(()),
+    }
+    Ok(())
+}
+
+/// A rewritten TOML value span: scrubbed text, redaction count, and the
+/// exclusive source end offset of the consumed value.
+struct TomlValueRewrite {
+    text: String,
+    count: usize,
+    end: usize,
+}
+
+fn scrub_toml_array(text: &str, start: usize, depth: usize) -> Result<TomlValueRewrite, ()> {
+    if depth > MAX_TOML_INLINE_DEPTH {
+        return Err(());
+    }
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return Err(());
+    }
+    let mut output = String::new();
+    output.push('[');
+    let mut cursor = start + 1;
+    let mut count = 0_usize;
+
+    loop {
+        cursor = copy_toml_trivia(text, cursor, &mut output, &mut count);
+        if cursor >= text.len() {
+            return Err(());
+        }
+        match bytes[cursor] {
+            b']' => {
+                output.push(']');
+                return Ok(TomlValueRewrite {
+                    text: output,
+                    count,
+                    end: cursor + 1,
+                });
+            }
+            b',' => return Err(()),
+            _ => {}
+        }
+
+        let value = if bytes[cursor] == b'{' {
+            scrub_toml_inline_table(text, cursor, false, depth + 1)?
+        } else if bytes[cursor] == b'[' {
+            scrub_toml_array(text, cursor, depth + 1)?
+        } else {
+            scrub_toml_scalar_value(text, cursor, false)?
+        };
+        output.push_str(&value.text);
+        count += value.count;
+        cursor = value.end;
+
+        cursor = copy_toml_trivia(text, cursor, &mut output, &mut count);
+        if cursor >= text.len() {
+            return Err(());
+        }
+        match bytes[cursor] {
+            b',' => {
+                output.push(',');
+                cursor += 1;
+            }
+            b']' => {
+                output.push(']');
+                return Ok(TomlValueRewrite {
+                    text: output,
+                    count,
+                    end: cursor + 1,
+                });
+            }
+            _ => return Err(()),
+        }
+    }
+}
+
+fn scrub_toml_inline_table(
+    text: &str,
+    start: usize,
+    env_scope: bool,
+    depth: usize,
+) -> Result<TomlValueRewrite, ()> {
+    if depth > MAX_TOML_INLINE_DEPTH {
+        return Err(());
+    }
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'{') {
+        return Err(());
+    }
+    let mut output = String::new();
+    output.push('{');
+    let mut cursor = start + 1;
+    let mut count = 0_usize;
+
+    loop {
+        cursor = copy_toml_trivia(text, cursor, &mut output, &mut count);
+        if cursor >= text.len() {
+            return Err(());
+        }
+        if bytes[cursor] == b'}' {
+            output.push('}');
+            return Ok(TomlValueRewrite {
+                text: output,
+                count,
+                end: cursor + 1,
+            });
+        }
+
+        let Some(equal) = find_toml_assignment_equal(text, cursor) else {
+            return Err(());
+        };
+        let Ok(path) = parse_toml_key_path(&text[cursor..equal]) else {
+            return Err(());
+        };
+        let Some(last) = path.last() else {
+            return Err(());
+        };
+        let parent_is_env = path[..path.len() - 1]
+            .iter()
+            .any(|segment| is_env_container(segment));
+        let local_env_scope = env_scope || parent_is_env;
+
+        output.push_str(&text[cursor..=equal]);
+        cursor = equal + 1;
+        cursor = copy_toml_trivia(text, cursor, &mut output, &mut count);
+        if cursor >= text.len() {
+            return Err(());
+        }
+        let value = if bytes[cursor] == b'{' {
+            let nested_env_scope = local_env_scope || is_env_container(last);
+            scrub_toml_inline_table(text, cursor, nested_env_scope, depth + 1)?
+        } else if bytes[cursor] == b'[' {
+            if local_env_scope || is_env_container(last) || is_secret_env_name(last) {
+                return Err(());
+            }
+            scrub_toml_array(text, cursor, depth + 1)?
+        } else {
+            scrub_toml_scalar_value(
+                text,
+                cursor,
+                local_env_scope || is_env_container(last) || is_secret_env_name(last),
+            )?
+        };
+        output.push_str(&value.text);
+        count += value.count;
+        cursor = value.end;
+
+        cursor = copy_toml_trivia(text, cursor, &mut output, &mut count);
+        if cursor >= text.len() {
+            return Err(());
+        }
+        match bytes[cursor] {
+            b',' => {
+                output.push(',');
+                cursor += 1;
+            }
+            b'}' => {
+                output.push('}');
+                return Ok(TomlValueRewrite {
+                    text: output,
+                    count,
+                    end: cursor + 1,
+                });
+            }
+            _ => return Err(()),
+        }
+    }
+}
+
+fn scrub_toml_scalar_value(
+    text: &str,
+    start: usize,
+    redact_all: bool,
+) -> Result<TomlValueRewrite, ()> {
+    let bytes = text.as_bytes();
+    if start >= text.len() {
+        return Err(());
+    }
+    if matches!(bytes[start], b'"' | b'\'') {
+        let token = scan_toml_string(text, start)?;
+        if (redact_all
+            || contains_url_userinfo(&token.decoded)
+            || contains_known_secret_shape(&token.decoded))
+            && !is_env_placeholder(&token.decoded)
+        {
+            return Ok(TomlValueRewrite {
+                text: quote_redacted_env_value(),
+                count: 1,
+                end: token.end,
+            });
+        }
+        return Ok(TomlValueRewrite {
+            text: text[start..token.end].to_owned(),
+            count: 0,
+            end: token.end,
+        });
+    }
+    if matches!(
+        bytes[start],
+        b'{' | b'[' | b'#' | b',' | b']' | b'}' | b'=' | b'\r' | b'\n'
+    ) {
+        return Err(());
+    }
+    let end = text[start..]
+        .find(|character: char| {
+            matches!(
+                character,
+                ' ' | '\t' | '\r' | '\n' | '#' | ',' | ']' | '}' | '[' | '{' | '=' | '"' | '\''
+            )
+        })
+        .map_or(text.len(), |offset| start + offset);
+    if end == start {
+        return Err(());
+    }
+    let decoded = &text[start..end];
+    if (redact_all || contains_url_userinfo(decoded) || contains_known_secret_shape(decoded))
+        && !is_env_placeholder(decoded)
+    {
+        return Ok(TomlValueRewrite {
+            text: quote_redacted_env_value(),
+            count: 1,
+            end,
+        });
+    }
+    Ok(TomlValueRewrite {
+        text: decoded.to_owned(),
+        count: 0,
+        end,
+    })
+}
+
+/// Return whether `value` contains a built-in credential shape or bearer /
+/// assignment secret that [`Redactor`] would scrub.
+fn contains_known_secret_shape(value: &str) -> bool {
+    if value.len() < 6 {
+        return false;
+    }
+    let lowercase = value.to_ascii_lowercase();
+    let candidate = value.contains("sk-")
+        || value.contains("AKIA")
+        || value.contains("github_pat_")
+        || value.contains("ghp_")
+        || value.contains("gho_")
+        || value.contains("ghu_")
+        || value.contains("ghs_")
+        || value.contains("ghr_")
+        || value.contains("xox")
+        || value.contains("-----BEGIN")
+        || [
+            "auth",
+            "bearer",
+            "cookie",
+            "credential",
+            "key",
+            "pass",
+            "pw",
+            "secret",
+            "token",
+        ]
+        .iter()
+        .any(|word| lowercase.contains(word));
+    candidate && Redactor::redact_text(value, None) != value
+}
+
+/// Append a TOML comment, replacing a secret-bearing comment with a redacted
+/// placeholder and incrementing `count`.
+fn push_toml_comment(comment: &str, output: &mut String, count: &mut usize) {
+    if let Some(redacted) = scrub_toml_comment(comment) {
+        output.push_str(&redacted);
+        *count += 1;
+    } else {
+        output.push_str(comment);
+    }
+}
+
+/// Structurally scrub a TOML MCP configuration document.
+///
+/// Table headers and key assignments are scanned with a cursor so multi-line
+/// arrays, inline tables, and triple-quoted strings are rewritten as a whole.
+/// Malformed documents fail closed without returning raw text.
+fn scrub_mcp_toml(text: &str) -> McpScrubOutcome {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    let mut count = 0_usize;
+    let mut in_env_section = false;
+
+    while cursor < text.len() {
+        cursor = copy_toml_trivia(text, cursor, &mut output, &mut count);
+        if cursor >= text.len() {
+            break;
+        }
+
+        if bytes[cursor] == b'[' {
+            let line_end = find_toml_line_end(text, cursor);
+            let (code, comment) = split_toml_comment(&text[cursor..line_end]);
+            let Ok(Some(path)) = parse_toml_header(code.trim()) else {
+                return McpScrubOutcome::UnparseableFailClosed;
+            };
+            in_env_section = path.iter().any(|segment| is_env_container(segment));
+            output.push_str(code);
+            push_toml_comment(comment, &mut output, &mut count);
+            cursor = line_end;
+            continue;
+        }
+
+        let Some(equal) = find_toml_assignment_equal(text, cursor) else {
+            return McpScrubOutcome::UnparseableFailClosed;
+        };
+        let Ok(path) = parse_toml_key_path(&text[cursor..equal]) else {
+            return McpScrubOutcome::UnparseableFailClosed;
+        };
+        let Some(last) = path.last() else {
+            return McpScrubOutcome::UnparseableFailClosed;
+        };
+        let parent_is_env = path[..path.len() - 1]
+            .iter()
+            .any(|segment| is_env_container(segment));
+        let env_scoped = in_env_section || parent_is_env;
+
+        output.push_str(&text[cursor..=equal]);
+        cursor = equal + 1;
+        while cursor < text.len() && matches!(bytes[cursor], b' ' | b'\t') {
+            output.push(char::from(bytes[cursor]));
+            cursor += 1;
+        }
+        if cursor >= text.len() {
+            return McpScrubOutcome::UnparseableFailClosed;
+        }
+        let value = if bytes[cursor] == b'{' {
+            scrub_toml_inline_table(text, cursor, env_scoped || is_env_container(last), 1)
+        } else if bytes[cursor] == b'[' {
+            if env_scoped || is_env_container(last) || is_secret_env_name(last) {
+                return McpScrubOutcome::UnparseableFailClosed;
+            }
+            scrub_toml_array(text, cursor, 1)
+        } else {
+            scrub_toml_scalar_value(
+                text,
+                cursor,
+                env_scoped || is_env_container(last) || is_secret_env_name(last),
+            )
+        };
+        let Ok(value) = value else {
+            return McpScrubOutcome::UnparseableFailClosed;
+        };
+        output.push_str(&value.text);
+        count += value.count;
+        cursor = value.end;
+
+        while cursor < text.len() && matches!(bytes[cursor], b' ' | b'\t') {
+            output.push(char::from(bytes[cursor]));
+            cursor += 1;
+        }
+        if cursor < text.len() && bytes[cursor] == b'#' {
+            let end = find_toml_line_end(text, cursor);
+            let comment = &text[cursor..end];
+            push_toml_comment(comment, &mut output, &mut count);
+            cursor = end;
+        }
+        if cursor < text.len() && !matches!(bytes[cursor], b'\r' | b'\n') {
+            return McpScrubOutcome::UnparseableFailClosed;
+        }
+    }
+
+    McpScrubOutcome::Scrubbed {
+        text: output,
+        count,
+    }
+}
+
+/// Parse one TOML scalar for tests, returning its decoded text and byte length.
 ///
 /// Arrays, inline tables, and empty values return `Ok(None)`. Unterminated
 /// strings and invalid Unicode escapes fail so callers can fail closed.
+#[cfg(test)]
 fn parse_toml_scalar(value: &str) -> Result<Option<(String, usize)>, ()> {
     if value.is_empty() {
         return Ok(None);
     }
-    if let Some(rest) = value.strip_prefix('"') {
-        let mut decoded = String::new();
-        let mut characters = rest.char_indices();
-        while let Some((index, character)) = characters.next() {
-            if character == '\\' {
-                let Some((_, escaped)) = characters.next() else {
-                    return Err(());
-                };
-                match escaped {
-                    'n' => decoded.push('\n'),
-                    't' => decoded.push('\t'),
-                    'r' => decoded.push('\r'),
-                    'u' => decoded.push(decode_toml_unicode_escape(&mut characters, 4)?),
-                    'U' => decoded.push(decode_toml_unicode_escape(&mut characters, 8)?),
-                    _ => decoded.push(escaped),
-                }
-            } else if character == '"' {
-                return Ok(Some((decoded, index + 2)));
-            } else {
-                decoded.push(character);
-            }
-        }
-        return Err(());
-    }
-    if let Some(rest) = value.strip_prefix('\'') {
-        let Some(end) = rest.find('\'') else {
-            return Err(());
-        };
-        return Ok(Some((rest[..end].to_owned(), end + 2)));
+    if matches!(value.as_bytes()[0], b'"' | b'\'') {
+        let token = scan_toml_string(value, 0)?;
+        return Ok(Some((token.decoded, token.end)));
     }
     if value.starts_with('[') || value.starts_with('{') {
         return Ok(None);
@@ -3089,349 +3529,6 @@ fn parse_toml_scalar(value: &str) -> Result<Option<(String, usize)>, ()> {
     Ok(Some((value[..end].to_owned(), end)))
 }
 
-fn scrub_mcp_toml(text: &str) -> (String, usize) {
-    let mut output = Vec::new();
-    let mut in_env_section = false;
-    let mut count = 0;
-    let mut malformed = false;
-
-    for line in text.lines() {
-        let (code, comment) = split_toml_comment(line);
-        let trimmed = code.trim_start();
-        if trimmed.is_empty() {
-            output.push(line.to_owned());
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            match parse_toml_header(trimmed) {
-                Ok(Some(path)) => {
-                    in_env_section = path.iter().any(|segment| is_env_container(segment));
-                }
-                Ok(None) => {}
-                Err(()) => malformed = true,
-            }
-            output.push(line.to_owned());
-            continue;
-        }
-
-        let (rewritten, line_count, line_malformed) =
-            scrub_toml_assignment(code, in_env_section, 0);
-        count += line_count;
-        malformed |= line_malformed;
-        if line_count == 0 && !line_malformed {
-            output.push(line.to_owned());
-        } else {
-            let mut rebuilt = rewritten;
-            rebuilt.push_str(comment);
-            output.push(rebuilt);
-        }
-    }
-
-    if malformed && count == 0 {
-        count = 1;
-    }
-    let mut result = output.join("\n");
-    if text.ends_with('\n') {
-        result.push('\n');
-    }
-    (result, count)
-}
-
-fn scrub_toml_assignment(code: &str, in_env_section: bool, depth: usize) -> (String, usize, bool) {
-    if depth > MAX_TOML_INLINE_DEPTH {
-        return (code.to_owned(), 0, true);
-    }
-    let Some(equal) = find_toml_assignment(code) else {
-        return (code.to_owned(), 0, false);
-    };
-    let Ok(path) = parse_toml_key_path(&code[..equal]) else {
-        return (code.to_owned(), 0, true);
-    };
-    let Some(last) = path.last() else {
-        return (code.to_owned(), 0, true);
-    };
-    let parent_is_env = path[..path.len() - 1]
-        .iter()
-        .any(|segment| is_env_container(segment));
-    let env_scoped = in_env_section || parent_is_env;
-
-    let value_part = &code[equal + 1..];
-    let value_start = skip_inline_whitespace(value_part, 0);
-    let leading = &value_part[..value_start];
-    let value = &value_part[value_start..];
-    let mut result = String::with_capacity(code.len());
-    result.push_str(&code[..=equal]);
-    result.push_str(leading);
-
-    if value.starts_with('{') {
-        let inline_env_scope = env_scoped || is_env_container(last);
-        let (rewritten, count, malformed) =
-            scrub_toml_inline_table(value, inline_env_scope, depth + 1);
-        result.push_str(&rewritten);
-        return (result, count, malformed);
-    }
-
-    if value.starts_with('[') {
-        // Arrays under environment scope are not a legitimate shape and stay
-        // fail-closed. Other arrays are still parsed because they can contain
-        // inline tables with their own `env` tables.
-        if env_scoped || is_env_container(last) || is_secret_env_name(last) {
-            result.push_str(value);
-            return (result, 0, true);
-        }
-        let (rewritten, count, malformed) = scrub_toml_array(value, false, depth + 1);
-        result.push_str(&rewritten);
-        return (result, count, malformed);
-    }
-
-    let parsed = match parse_toml_scalar(value) {
-        Ok(Some(parsed)) => parsed,
-        Ok(None) => {
-            result.push_str(value);
-            return (result, 0, false);
-        }
-        Err(()) => {
-            result.push_str(value);
-            return (result, 0, true);
-        }
-    };
-    let (decoded, token_len) = parsed;
-    let trailing = &value[token_len..];
-    let malformed = !trailing.trim().is_empty();
-    if (env_scoped || is_secret_env_name(last) || contains_url_userinfo(&decoded))
-        && !is_env_placeholder(&decoded)
-    {
-        result.push_str(&quote_redacted_env_value());
-        result.push_str(trailing);
-        return (result, 1, malformed);
-    }
-    result.push_str(value);
-    (result, 0, malformed)
-}
-
-fn scrub_toml_inline_table(text: &str, env_scope: bool, depth: usize) -> (String, usize, bool) {
-    if depth > MAX_TOML_INLINE_DEPTH {
-        return (text.to_owned(), 0, true);
-    }
-    let Some(close) = find_toml_inline_table_close(text) else {
-        return (text.to_owned(), 0, true);
-    };
-    let inner = &text[1..close];
-    let after = &text[close + 1..];
-    let (rewritten, count, mut malformed) = scrub_toml_inline_inner(inner, env_scope, depth);
-    if !after.trim().is_empty() {
-        malformed = true;
-    }
-    let mut output = String::with_capacity(text.len() + 1);
-    output.push('{');
-    output.push_str(&rewritten);
-    output.push('}');
-    output.push_str(after);
-    (output, count, malformed)
-}
-
-fn scrub_toml_inline_inner(inner: &str, env_scope: bool, depth: usize) -> (String, usize, bool) {
-    if depth > MAX_TOML_INLINE_DEPTH {
-        return (inner.to_owned(), 0, true);
-    }
-    let mut output = String::with_capacity(inner.len());
-    let mut cursor = 0;
-    let mut count = 0;
-    let mut malformed = false;
-
-    loop {
-        let whitespace_end = skip_inline_whitespace(inner, cursor);
-        output.push_str(&inner[cursor..whitespace_end]);
-        cursor = whitespace_end;
-        if cursor >= inner.len() {
-            break;
-        }
-        let Some(equal_offset) = find_inline_equals(&inner[cursor..]) else {
-            output.push_str(&inner[cursor..]);
-            malformed = true;
-            break;
-        };
-        let equal = cursor + equal_offset;
-        let Ok(path) = parse_toml_key_path(&inner[cursor..equal]) else {
-            output.push_str(&inner[cursor..]);
-            malformed = true;
-            break;
-        };
-        let Some(last) = path.last() else {
-            output.push_str(&inner[cursor..]);
-            malformed = true;
-            break;
-        };
-        let value_start = skip_inline_whitespace(inner, equal + 1);
-        let value_end = find_toml_value_end(inner, value_start);
-        output.push_str(&inner[cursor..value_start]);
-        let value_raw = &inner[value_start..value_end];
-        let trimmed_start = value_raw.trim_start();
-        let leading_len = value_raw.len() - trimmed_start.len();
-        let trailing_ws_start = trimmed_start.trim_end().len();
-        let value_trimmed = &trimmed_start[..trailing_ws_start];
-        let trailing = &trimmed_start[trailing_ws_start..];
-        output.push_str(&value_raw[..leading_len]);
-
-        let parent_is_env = path[..path.len() - 1]
-            .iter()
-            .any(|segment| is_env_container(segment));
-        let local_env_scope = env_scope || parent_is_env;
-
-        if value_trimmed.starts_with('{') {
-            let nested_env_scope = local_env_scope || is_env_container(last);
-            let (rewritten, nested_count, nested_malformed) =
-                scrub_toml_inline_table(value_trimmed, nested_env_scope, depth + 1);
-            count += nested_count;
-            malformed |= nested_malformed;
-            output.push_str(&rewritten);
-        } else if value_trimmed.starts_with('[') {
-            if local_env_scope || is_env_container(last) || is_secret_env_name(last) {
-                malformed = true;
-                output.push_str(value_trimmed);
-            } else {
-                let (rewritten, nested_count, nested_malformed) =
-                    scrub_toml_array(value_trimmed, false, depth + 1);
-                count += nested_count;
-                malformed |= nested_malformed;
-                output.push_str(&rewritten);
-            }
-        } else if value_trimmed.is_empty() {
-            malformed = true;
-        } else if let Ok(Some((decoded, token_len))) = parse_toml_scalar(value_trimmed) {
-            if (local_env_scope || is_secret_env_name(last) || contains_url_userinfo(&decoded))
-                && !is_env_placeholder(&decoded)
-            {
-                output.push_str(&quote_redacted_env_value());
-                count += 1;
-            } else {
-                output.push_str(value_trimmed);
-            }
-            if !value_trimmed[token_len..].trim().is_empty() {
-                malformed = true;
-            }
-        } else {
-            malformed = true;
-            output.push_str(value_trimmed);
-        }
-        output.push_str(trailing);
-        cursor = value_end;
-        if cursor >= inner.len() {
-            break;
-        }
-        if inner.as_bytes()[cursor] == b',' {
-            output.push(',');
-            cursor += 1;
-        } else {
-            malformed = true;
-            output.push_str(&inner[cursor..]);
-            break;
-        }
-    }
-
-    (output, count, malformed)
-}
-
-fn scrub_toml_array(text: &str, env_scope: bool, depth: usize) -> (String, usize, bool) {
-    if depth > MAX_TOML_INLINE_DEPTH || env_scope || !text.starts_with('[') {
-        return (text.to_owned(), 0, true);
-    }
-    let Some(close) = find_toml_array_close(text) else {
-        return (text.to_owned(), 0, true);
-    };
-    let inner = &text[1..close];
-    let after = &text[close + 1..];
-    let (rewritten, count, mut malformed) = scrub_toml_array_inner(inner, env_scope, depth);
-    if !after.trim().is_empty() {
-        malformed = true;
-    }
-    let mut output = String::with_capacity(text.len() + 1);
-    output.push('[');
-    output.push_str(&rewritten);
-    output.push(']');
-    output.push_str(after);
-    (output, count, malformed)
-}
-
-fn scrub_toml_array_inner(inner: &str, env_scope: bool, depth: usize) -> (String, usize, bool) {
-    let mut output = String::with_capacity(inner.len());
-    let mut cursor = 0;
-    let mut count = 0;
-    let mut malformed = false;
-
-    loop {
-        let whitespace_end = skip_inline_whitespace(inner, cursor);
-        output.push_str(&inner[cursor..whitespace_end]);
-        cursor = whitespace_end;
-        if cursor >= inner.len() {
-            break;
-        }
-        if inner.as_bytes()[cursor] == b',' {
-            malformed = true;
-            output.push(',');
-            cursor += 1;
-            continue;
-        }
-
-        let (value_end, balanced) = find_toml_array_element_end(inner, cursor);
-        if !balanced {
-            malformed = true;
-        }
-        let raw = &inner[cursor..value_end];
-        let trimmed_start = raw.trim_start();
-        let leading_len = raw.len() - trimmed_start.len();
-        let trailing_ws_start = trimmed_start.trim_end().len();
-        let value_trimmed = &trimmed_start[..trailing_ws_start];
-        let trailing = &trimmed_start[trailing_ws_start..];
-        output.push_str(&raw[..leading_len]);
-
-        if value_trimmed.is_empty() {
-            malformed = true;
-        } else if value_trimmed.starts_with('{') {
-            let (rewritten, nested_count, nested_malformed) =
-                scrub_toml_inline_table(value_trimmed, env_scope, depth + 1);
-            count += nested_count;
-            malformed |= nested_malformed;
-            output.push_str(&rewritten);
-        } else if value_trimmed.starts_with('[') {
-            let (rewritten, nested_count, nested_malformed) =
-                scrub_toml_array(value_trimmed, env_scope, depth + 1);
-            count += nested_count;
-            malformed |= nested_malformed;
-            output.push_str(&rewritten);
-        } else if let Ok(Some((decoded, token_len))) = parse_toml_scalar(value_trimmed) {
-            if contains_url_userinfo(&decoded) && !is_env_placeholder(&decoded) {
-                output.push_str(&quote_redacted_env_value());
-                count += 1;
-            } else {
-                output.push_str(value_trimmed);
-            }
-            if !value_trimmed[token_len..].trim().is_empty() {
-                malformed = true;
-            }
-        } else {
-            malformed = true;
-            output.push_str(value_trimmed);
-        }
-
-        output.push_str(trailing);
-        cursor = value_end;
-        if cursor >= inner.len() {
-            break;
-        }
-        if inner.as_bytes()[cursor] == b',' {
-            output.push(',');
-            cursor += 1;
-        } else {
-            malformed = true;
-            output.push_str(&inner[cursor..]);
-            break;
-        }
-    }
-
-    (output, count, malformed)
-}
-
 fn preserve_trailing_newline(original: &str, mut replacement: String) -> String {
     if original.ends_with('\n') && !replacement.ends_with('\n') {
         replacement.push('\n');
@@ -3441,9 +3538,7 @@ fn preserve_trailing_newline(original: &str, mut replacement: String) -> String 
 
 fn scrub_mcp_env_lines(text: &str) -> (String, usize) {
     let mut output = Vec::new();
-    let mut env_indent = None;
-    let mut toml_env = false;
-    let mut count = 0;
+    let mut count = 0_usize;
 
     for line in text.lines() {
         let trimmed_start = line.trim_start_matches([' ', '\t']);
@@ -3452,31 +3547,12 @@ fn scrub_mcp_env_lines(text: &str) -> (String, usize) {
             output.push(line.to_owned());
             continue;
         }
-        if trimmed_start.starts_with('[') {
-            toml_env = false;
-        }
-        if env_indent.is_some_and(|base| indent <= base) {
-            env_indent = None;
-        }
-        if let Some(base) = env_indent
-            && indent > base
-            && let Some(replacement) = scrub_env_line(trimmed_start)
-        {
+        if let Some(replacement) = scrub_env_line(trimmed_start) {
             output.push(format!("{}{}", &line[..indent], replacement));
             count += 1;
-            continue;
+        } else {
+            output.push(line.to_owned());
         }
-        if toml_env && let Some(replacement) = scrub_env_line(trimmed_start) {
-            output.push(format!("{}{}", &line[..indent], replacement));
-            count += 1;
-            continue;
-        }
-        if is_toml_env_header(trimmed_start) {
-            toml_env = true;
-        } else if is_env_header(trimmed_start) {
-            env_indent = Some(indent);
-        }
-        output.push(line.to_owned());
     }
 
     let mut result = output.join("\n");
@@ -3486,43 +3562,32 @@ fn scrub_mcp_env_lines(text: &str) -> (String, usize) {
     (result, count)
 }
 
-fn is_env_header(trimmed: &str) -> bool {
-    let Some(colon) = trimmed.find(':') else {
-        return false;
-    };
-    let key = trimmed[..colon].trim().trim_matches('"').trim_matches('\'');
-    if !is_env_container(key) {
-        return false;
-    }
-    let rest = trimmed[colon + 1..].trim();
-    rest.is_empty() || rest.starts_with('{') || rest.starts_with('[')
-}
-
-fn is_toml_env_header(trimmed: &str) -> bool {
-    let (code, _) = split_toml_comment(trimmed);
-    parse_toml_header(code.trim())
-        .ok()
-        .flatten()
-        .is_some_and(|path| path.iter().any(|segment| is_env_container(segment)))
-}
-
 fn scrub_env_line(trimmed: &str) -> Option<String> {
-    let delimiter = trimmed.find([':', '='])?;
+    let Some(delimiter) = trimmed.find([':', '=']) else {
+        return contains_url_userinfo(trimmed).then(quote_redacted_env_value);
+    };
     let key = trimmed[..delimiter]
         .trim()
         .trim_matches('"')
         .trim_matches('\'');
-    if !is_secret_env_name(key) {
-        return None;
-    }
     let after = &trimmed[delimiter + 1..];
     let value = after.trim();
     let without_comma = value.strip_suffix(',').unwrap_or(value).trim();
-    if without_comma.is_empty() || without_comma.starts_with('{') {
+    if without_comma.is_empty() {
         return None;
     }
     let unquoted = without_comma.trim_matches('"').trim_matches('\'');
     if is_env_placeholder(unquoted) {
+        return None;
+    }
+    let secret_key = is_secret_env_name(key);
+    let value_userinfo = contains_url_userinfo(unquoted);
+    if !secret_key && !value_userinfo {
+        // The first delimiter can split a bare URL's scheme colon; check the
+        // whole line before accepting it as clean.
+        if contains_url_userinfo(trimmed) {
+            return Some(quote_redacted_env_value());
+        }
         return None;
     }
     let leading = &after[..after.len() - after.trim_start().len()];
@@ -3592,6 +3657,30 @@ mod tests {
             "1234567890",
         ]
         .concat()
+    }
+
+    fn scrub_mcp_ok(text: &str, source_rel: &str) -> (String, usize) {
+        match scrub_mcp_env_secrets(text, source_rel) {
+            McpScrubOutcome::Scrubbed { text, count } => (text, count),
+            McpScrubOutcome::UnparseableFailClosed => {
+                panic!("expected {source_rel} to scrub cleanly")
+            }
+        }
+    }
+
+    fn assert_mcp_scrub_fail_closed(text: &str, source_rel: &str) {
+        match scrub_mcp_env_secrets(text, source_rel) {
+            McpScrubOutcome::UnparseableFailClosed => {}
+            McpScrubOutcome::Scrubbed { .. } => {
+                panic!("expected {source_rel} to fail closed without returning raw text")
+            }
+        }
+        if is_toml(source_rel) {
+            assert!(
+                matches!(scrub_mcp_toml(text), McpScrubOutcome::UnparseableFailClosed),
+                "expected scrub_mcp_toml to fail closed"
+            );
+        }
     }
 
     fn assert_mcp_secret_blocks_and_redacts(
@@ -4163,7 +4252,7 @@ mod tests {
         let text = format!(
             "[mcp_servers.demo]\nenv = {{ OPENAI_API_KEY = \"{first}\", OTHER = '{second}' }} # keep section note\n"
         );
-        let (scrubbed, count) = scrub_mcp_env_secrets(&text, "mcp.toml");
+        let (scrubbed, count) = scrub_mcp_ok(&text, "mcp.toml");
         assert_eq!(count, 2);
         assert_eq!(mcp_env_secret_count(&text, "mcp.toml"), 2);
         assert!(!scrubbed.contains(first));
@@ -4177,7 +4266,7 @@ mod tests {
     fn toml_inline_env_table_handles_escaped_quotes() {
         let value = concat!("unit", "-quoted", "-value");
         let text = format!("[mcp_servers.demo]\nenv = {{ TOKEN = \"{value}\\\"tail\" }}\n");
-        let (scrubbed, count) = scrub_mcp_env_secrets(&text, "mcp.toml");
+        let (scrubbed, count) = scrub_mcp_ok(&text, "mcp.toml");
         assert_eq!(count, 1);
         assert!(!scrubbed.contains(value));
         assert!(scrubbed.contains(REDACTED_ENV_VALUE));
@@ -4187,7 +4276,7 @@ mod tests {
     fn toml_inline_env_table_allows_posix_placeholder() {
         let text = "[mcp_servers.demo]\nenv = { OPENAI_API_KEY = \"${OPENAI_API_KEY}\" }\n";
         assert_eq!(mcp_env_secret_count(text, "mcp.toml"), 0);
-        let (scrubbed, count) = scrub_mcp_env_secrets(text, "mcp.toml");
+        let (scrubbed, count) = scrub_mcp_ok(text, "mcp.toml");
         assert_eq!(count, 0);
         assert_eq!(scrubbed, text);
     }
@@ -4205,7 +4294,7 @@ mod tests {
             "env.API_KEY = \"{}\"\nmcpServers.foo.env.TOKEN = \"{}\"\n[mcpServers.foo]\nenv.TOKEN = \"{}\"\nenvironment.PASSWORD = '{}'\ndatabase.password = \"{}\"\n",
             secrets[0], secrets[1], secrets[2], secrets[3], secrets[4]
         );
-        let (scrubbed, count) = scrub_mcp_env_secrets(&text, "mcp.toml");
+        let (scrubbed, count) = scrub_mcp_ok(&text, "mcp.toml");
         assert_eq!(count, 5);
         for secret in secrets {
             assert!(!scrubbed.contains(secret));
@@ -4221,7 +4310,7 @@ mod tests {
         let text = format!(
             "[mcp_servers.demo.env] # section note\nDEMO_API_KEY = \"{value}\" # value note\n"
         );
-        let (scrubbed, count) = scrub_mcp_env_secrets(&text, "mcp.toml");
+        let (scrubbed, count) = scrub_mcp_ok(&text, "mcp.toml");
         assert_eq!(count, 1);
         assert!(!scrubbed.contains(value));
         assert!(scrubbed.contains("# section note"));
@@ -4236,9 +4325,7 @@ mod tests {
             "env = { OPENAI_API_KEY = \"unit-malformed-value\"\n"
         );
         assert!(mcp_env_secret_count(text, "mcp.toml") >= 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(text, "mcp.toml");
-        assert!(count >= 1);
-        assert_eq!(scrubbed, text);
+        assert_mcp_scrub_fail_closed(text, "mcp.toml");
     }
 
     #[test]
@@ -4275,9 +4362,7 @@ mod tests {
             "{{\n  // opaque comment\n  \"mcpServers\": {{\"demo\": {{\"env\": {{\"DEMO_API_KEY\": \"{value}\"}}}}}}\n}}\n"
         );
         assert!(mcp_env_secret_count(&text, ".mcp.json") >= 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&text, ".mcp.json");
-        assert_eq!(count, 1);
-        assert_eq!(scrubbed, text);
+        assert_mcp_scrub_fail_closed(&text, ".mcp.json");
     }
 
     #[test]
@@ -4409,7 +4494,7 @@ mod tests {
             "{{\"mcpServers\":{{\"demo\":{{\"env\":{{\"PASSWORD\":\"{value}\",\"DATABASE_URL\":\"{value}\",\"OPENAI_APIKEY\":\"{value}\"}}}}}}}}"
         );
         assert_eq!(mcp_env_secret_count(&json, ".mcp.json"), 3);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&json, ".mcp.json");
+        let (scrubbed, count) = scrub_mcp_ok(&json, ".mcp.json");
         assert_eq!(count, 3);
         assert!(!scrubbed.contains(value));
     }
@@ -4457,20 +4542,20 @@ mod tests {
             "{{\"mcpServers\":{{\"demo\":{{\"env\":{{\"DEMO_ENDPOINT\":\"{value}\"}}}}}}}}"
         );
         assert_eq!(mcp_env_secret_count(&json, ".mcp.json"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&json, ".mcp.json");
+        let (scrubbed, count) = scrub_mcp_ok(&json, ".mcp.json");
         assert_eq!(count, 1);
         assert!(!scrubbed.contains(userinfo));
 
         for endpoint in [empty_user, empty_password] {
             let json = format!("{{\"env\":{{\"DEMO_ENDPOINT\":\"{endpoint}\"}}}}");
             assert_eq!(mcp_env_secret_count(&json, ".mcp.json"), 1);
-            let (scrubbed, count) = scrub_mcp_env_secrets(&json, ".mcp.json");
+            let (scrubbed, count) = scrub_mcp_ok(&json, ".mcp.json");
             assert_eq!(count, 1);
             assert!(!scrubbed.contains('@'));
         }
 
         let toml = format!("[mcp_servers.demo]\nendpoint = \"{value}\"\n");
-        let (toml_scrubbed, toml_count) = scrub_mcp_env_secrets(&toml, "mcp.toml");
+        let (toml_scrubbed, toml_count) = scrub_mcp_ok(&toml, "mcp.toml");
         assert_eq!(toml_count, 1);
         assert!(!toml_scrubbed.contains(userinfo));
     }
@@ -4483,7 +4568,7 @@ mod tests {
             "{{\"mcpServers\":{{\"demo\":{{\"env\":{{\"DEMO_SETTING\":[\"{first}\",42,{{\"nested\":\"{second}\"}}]}}}}}}}}"
         );
         assert_eq!(mcp_env_secret_count(&json, ".mcp.json"), 2);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&json, ".mcp.json");
+        let (scrubbed, count) = scrub_mcp_ok(&json, ".mcp.json");
         assert_eq!(count, 2);
         assert!(!scrubbed.contains(first));
         assert!(!scrubbed.contains(second));
@@ -4493,7 +4578,7 @@ mod tests {
             "mcpServers:\n  demo:\n    env:\n      DEMO_SETTING:\n        - {first}\n        - {second}\n"
         );
         assert_eq!(mcp_env_secret_count(&yaml, "mcp.yaml"), 2);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&yaml, "mcp.yaml");
+        let (scrubbed, count) = scrub_mcp_ok(&yaml, "mcp.yaml");
         assert_eq!(count, 2);
         assert!(!scrubbed.contains(first));
         assert!(!scrubbed.contains(second));
@@ -4501,7 +4586,7 @@ mod tests {
 
         let placeholder = "{\"env\":{\"DEMO_SETTING\":[\"${DEMO_TOKEN}\"]}}";
         assert_eq!(mcp_env_secret_count(placeholder, ".mcp.json"), 0);
-        let (scrubbed, count) = scrub_mcp_env_secrets(placeholder, ".mcp.json");
+        let (scrubbed, count) = scrub_mcp_ok(placeholder, ".mcp.json");
         assert_eq!(count, 0);
         assert_eq!(scrubbed, placeholder);
     }
@@ -4512,24 +4597,18 @@ mod tests {
         let inline =
             format!("[mcp_servers.demo]\nenv = {{ DEMO_API_KEY = [\"{inline_value}\"] }}\n");
         assert_eq!(mcp_env_secret_count(&inline, "mcp.toml"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&inline, "mcp.toml");
-        assert_eq!(count, 1);
-        assert_eq!(scrubbed, inline);
+        assert_mcp_scrub_fail_closed(&inline, "mcp.toml");
 
         let dotted_value = concat!("unit", "-toml", "-dotted-array");
         let dotted = format!("env.DEMO_API_KEY = [\"{dotted_value}\"]\n");
         assert_eq!(mcp_env_secret_count(&dotted, "mcp.toml"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&dotted, "mcp.toml");
-        assert_eq!(count, 1);
-        assert_eq!(scrubbed, dotted);
+        assert_mcp_scrub_fail_closed(&dotted, "mcp.toml");
 
         let section_value = concat!("unit", "-toml", "-section-array");
         let section =
             format!("[mcpServers.demo.env]\nDEMO_API_KEY = [\n  \"{section_value}\"\n]\n");
         assert_eq!(mcp_env_secret_count(&section, "mcp.toml"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&section, "mcp.toml");
-        assert_eq!(count, 1);
-        assert_eq!(scrubbed, section);
+        assert_mcp_scrub_fail_closed(&section, "mcp.toml");
     }
 
     #[test]
@@ -4564,7 +4643,7 @@ mod tests {
             "mcpServers = [{{ env = {{ OPENAI_APIKEY = \"{marker}\" }} }}] # keep array note\n"
         );
         assert_eq!(mcp_env_secret_count(&text, "mcp.toml"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&text, "mcp.toml");
+        let (scrubbed, count) = scrub_mcp_ok(&text, "mcp.toml");
         assert_eq!(count, 1);
         assert!(!scrubbed.contains(marker));
         assert!(scrubbed.contains(REDACTED_ENV_VALUE));
@@ -4582,7 +4661,7 @@ mod tests {
             vec!["env".to_owned()]
         );
         assert_eq!(mcp_env_secret_count(&inline, "mcp.toml"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&inline, "mcp.toml");
+        let (scrubbed, count) = scrub_mcp_ok(&inline, "mcp.toml");
         assert_eq!(count, 1);
         assert!(!scrubbed.contains(inline_marker));
         assert!(scrubbed.contains(REDACTED_ENV_VALUE));
@@ -4596,7 +4675,7 @@ mod tests {
         let header_marker = concat!("unit", "-wave20", "-unicode", "-header");
         let header = format!("[mcpServers.\"\\u0065nv\"]\nOPENAI_APIKEY = \"{header_marker}\"\n");
         assert_eq!(mcp_env_secret_count(&header, "mcp.toml"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&header, "mcp.toml");
+        let (scrubbed, count) = scrub_mcp_ok(&header, "mcp.toml");
         assert_eq!(count, 1);
         assert!(!scrubbed.contains(header_marker));
         assert!(scrubbed.contains(REDACTED_ENV_VALUE));
@@ -4615,7 +4694,7 @@ mod tests {
         let json_marker = concat!("unit", "-wave20", "-json", "-array");
         let json = format!("{{\"env\":[{{\"OPENAI_APIKEY\":\"{json_marker}\"}}]}}");
         assert_eq!(mcp_env_secret_count(&json, ".mcp.json"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&json, ".mcp.json");
+        let (scrubbed, count) = scrub_mcp_ok(&json, ".mcp.json");
         assert_eq!(count, 1);
         assert!(!scrubbed.contains(json_marker));
         assert!(scrubbed.contains(REDACTED_ENV_VALUE));
@@ -4629,7 +4708,7 @@ mod tests {
         let yaml_marker = concat!("unit", "-wave20", "-yaml", "-array");
         let yaml = format!("env:\n  - OPENAI_APIKEY: {yaml_marker}\n");
         assert_eq!(mcp_env_secret_count(&yaml, "mcp.yaml"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&yaml, "mcp.yaml");
+        let (scrubbed, count) = scrub_mcp_ok(&yaml, "mcp.yaml");
         assert_eq!(count, 1);
         assert!(!scrubbed.contains(yaml_marker));
         assert!(scrubbed.contains(REDACTED_ENV_VALUE));
@@ -4646,7 +4725,7 @@ mod tests {
         let encoded = concat!("postgres", "\\u003a", "//user", ":pass", "@host.invalid/db");
         let decoded_userinfo = concat!("user", ":pass");
         let text = format!("[mcp_servers.demo]\nENDPOINT = \"{encoded}\"\n");
-        let (scrubbed, count) = scrub_mcp_env_secrets(&text, "mcp.toml");
+        let (scrubbed, count) = scrub_mcp_ok(&text, "mcp.toml");
         assert_eq!(count, 1);
         assert!(!scrubbed.contains(decoded_userinfo));
         assert!(scrubbed.contains(REDACTED_ENV_VALUE));
@@ -4832,9 +4911,7 @@ mod tests {
         );
         let started = std::time::Instant::now();
         assert_eq!(mcp_env_secret_count(bomb, "mcp.yaml"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(bomb, "mcp.yaml");
-        assert_eq!(count, 1);
-        assert_eq!(scrubbed, bomb);
+        assert_mcp_scrub_fail_closed(bomb, "mcp.yaml");
         let elapsed = started.elapsed();
         assert!(
             elapsed < std::time::Duration::from_secs(2),
@@ -4848,9 +4925,7 @@ mod tests {
             "z: [b:\"]\n",
         );
         assert_eq!(mcp_env_secret_count(quote_desync, "mcp.yaml"), 1);
-        let (desync_scrubbed, desync_count) = scrub_mcp_env_secrets(quote_desync, "mcp.yaml");
-        assert_eq!(desync_count, 1);
-        assert_eq!(desync_scrubbed, quote_desync);
+        assert_mcp_scrub_fail_closed(quote_desync, "mcp.yaml");
 
         let safe = concat!(
             "mcpServers:\n",
@@ -4860,7 +4935,7 @@ mod tests {
             "      API_KEY: \"${API_KEY}\"\n",
         );
         assert_eq!(mcp_env_secret_count(safe, "mcp.yaml"), 0);
-        let (safe_scrubbed, safe_count) = scrub_mcp_env_secrets(safe, "mcp.yaml");
+        let (safe_scrubbed, safe_count) = scrub_mcp_ok(safe, "mcp.yaml");
         assert_eq!(safe_count, 0);
         assert_eq!(safe_scrubbed, safe);
     }
@@ -4937,7 +5012,7 @@ mod tests {
             Some("cmd --flag &other *star\n<<: literal\n")
         );
         assert_eq!(mcp_env_secret_count(text, "mcp.yaml"), 0);
-        let (scrubbed, count) = scrub_mcp_env_secrets(text, "mcp.yaml");
+        let (scrubbed, count) = scrub_mcp_ok(text, "mcp.yaml");
         assert_eq!(count, 0);
         assert_eq!(scrubbed, text);
     }
@@ -4949,17 +5024,13 @@ mod tests {
             "{{\"mcpServers\":{{\"demo\":{{\"env\":{{\"API_KEY\":\"{secret}\",\"API_KEY\":\"${{API_KEY}}\"}}}}}}}}"
         );
         assert_eq!(mcp_env_secret_count(&json, ".mcp.json"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&json, ".mcp.json");
-        assert_eq!(count, 1);
-        assert_eq!(scrubbed, json);
+        assert_mcp_scrub_fail_closed(&json, ".mcp.json");
 
         let yaml = format!(
             "mcpServers:\n  demo:\n    env:\n      API_KEY: \"{secret}\"\n      API_KEY: \"${{API_KEY}}\"\n"
         );
         assert_eq!(mcp_env_secret_count(&yaml, "mcp.yaml"), 1);
-        let (yaml_scrubbed, yaml_count) = scrub_mcp_env_secrets(&yaml, "mcp.yaml");
-        assert_eq!(yaml_count, 1);
-        assert_eq!(yaml_scrubbed, yaml);
+        assert_mcp_scrub_fail_closed(&yaml, "mcp.yaml");
 
         let duplicate_json_placeholders =
             "{\"env\":{\"API_KEY\":\"${API_KEY}\",\"API_KEY\":\"${API_KEY}\"}}";
@@ -5035,7 +5106,7 @@ mod tests {
         let json =
             format!("{{\"mcpServers\":{{\"demo\":{{\"env\":{{\"GIT_REMOTE\":\"{raw_url}\"}}}}}}}}");
         assert_eq!(mcp_env_secret_count(&json, ".mcp.json"), 1);
-        let (scrubbed, count) = scrub_mcp_env_secrets(&json, ".mcp.json");
+        let (scrubbed, count) = scrub_mcp_ok(&json, ".mcp.json");
         assert_eq!(count, 1);
         assert!(!scrubbed.contains("custom_token_val"));
         assert!(scrubbed.contains(REDACTED_ENV_VALUE));
@@ -5044,7 +5115,7 @@ mod tests {
             "{{\"mcpServers\":{{\"demo\":{{\"env\":{{\"GIT_REMOTE\":\"{placeholder_url}\"}}}}}}}}"
         );
         assert_eq!(mcp_env_secret_count(&safe_json, ".mcp.json"), 0);
-        let (safe_scrubbed, safe_count) = scrub_mcp_env_secrets(&safe_json, ".mcp.json");
+        let (safe_scrubbed, safe_count) = scrub_mcp_ok(&safe_json, ".mcp.json");
         assert_eq!(safe_count, 0);
         assert_eq!(safe_scrubbed, safe_json);
     }
@@ -5154,5 +5225,122 @@ mod tests {
             "depth {over_depth}"
         );
         assert_eq!(mcp_env_secret_count(&over, "mcp.yaml"), 1);
+    }
+
+    #[test]
+    fn multiline_toml_arrays_redact_url_userinfo_and_inline_env_secrets() {
+        let userinfo = concat!("user", ":pass");
+        let token = synthetic_token();
+        let text = format!(
+            "[mcp_servers.demo]\nargs = [\n  \"--endpoint\",\n  \"https://{userinfo}@host.invalid/path\",\n]\nservers = [\n  {{ name = \"x\", env = {{ API_KEY = \"{token}\" }} }},\n]\n"
+        );
+        assert_eq!(mcp_env_secret_count(&text, "mcp.toml"), 2);
+        let (scrubbed, count) = scrub_mcp_ok(&text, "mcp.toml");
+        assert_eq!(count, 2);
+        assert!(!scrubbed.contains(userinfo));
+        assert!(!scrubbed.contains(&token));
+        assert_eq!(scrubbed.matches(REDACTED_ENV_VALUE).count(), 2);
+        assert!(scrubbed.contains("[mcp_servers.demo]"));
+        assert!(scrubbed.contains("name = \"x\""));
+        assert_mcp_secret_blocks_and_redacts(ImportSource::HermesHome, "mcp.toml", &text, &token);
+    }
+
+    #[test]
+    fn multiline_toml_inline_tables_redact_env_values() {
+        let token = synthetic_token();
+        let text = format!(
+            "[mcp_servers.demo]\nenv = {{\n  API_KEY = \"{token}\",\n  SAFE_SETTING = 'plain',\n}}\n"
+        );
+        assert_eq!(mcp_env_secret_count(&text, "mcp.toml"), 2);
+        let (scrubbed, count) = scrub_mcp_ok(&text, "mcp.toml");
+        assert_eq!(count, 2);
+        assert!(!scrubbed.contains(&token));
+        assert!(!scrubbed.contains("plain"));
+        assert_eq!(scrubbed.matches(REDACTED_ENV_VALUE).count(), 2);
+    }
+
+    #[test]
+    fn multiline_toml_triple_quoted_strings_redact_or_fail_closed() {
+        let token = synthetic_token();
+        let userinfo = concat!("user", ":pass");
+
+        let double_quoted_env =
+            format!("[mcp_servers.demo.env]\nAPI_KEY = \"\"\"\n{token}\n\"\"\"\n");
+        assert_eq!(mcp_env_secret_count(&double_quoted_env, "mcp.toml"), 1);
+        let (scrubbed, count) = scrub_mcp_ok(&double_quoted_env, "mcp.toml");
+        assert_eq!(count, 1);
+        assert!(!scrubbed.contains(&token));
+        assert!(scrubbed.contains(REDACTED_ENV_VALUE));
+        assert_mcp_secret_blocks_and_redacts(
+            ImportSource::HermesHome,
+            "mcp.toml",
+            &double_quoted_env,
+            &token,
+        );
+
+        let single_quoted_literal = format!(
+            "[mcp_servers.demo]\nendpoint = '''\npostgres://{userinfo}@db.invalid/app\n'''\n"
+        );
+        assert_eq!(mcp_env_secret_count(&single_quoted_literal, "mcp.toml"), 1);
+        let (scrubbed, count) = scrub_mcp_ok(&single_quoted_literal, "mcp.toml");
+        assert_eq!(count, 1);
+        assert!(!scrubbed.contains(userinfo));
+        assert!(scrubbed.contains(REDACTED_ENV_VALUE));
+
+        let literal_env = format!("[mcp_servers.demo.env]\nAPI_KEY = '''\n{token}\n'''\n");
+        let (scrubbed, count) = scrub_mcp_ok(&literal_env, "mcp.toml");
+        assert_eq!(count, 1);
+        assert!(!scrubbed.contains(&token));
+
+        let generic_multiline =
+            format!("[mcp_servers.demo]\ndescription = \"\"\"\n{token}\n\"\"\"\n");
+        assert_eq!(mcp_env_secret_count(&generic_multiline, "mcp.toml"), 1);
+        let (scrubbed, count) = scrub_mcp_ok(&generic_multiline, "mcp.toml");
+        assert_eq!(count, 1);
+        assert!(!scrubbed.contains(&token));
+
+        let unterminated = format!("[mcp_servers.demo.env]\nAPI_KEY = \"\"\"\n{token}\n");
+        assert_mcp_scrub_fail_closed(&unterminated, "mcp.toml");
+    }
+
+    #[test]
+    fn malformed_mcp_documents_never_return_raw_secret_text() {
+        let marker = concat!("unit", "-malformed", "-secret");
+        let yaml = format!("env:\n  API_KEY: \"{marker}\"\nbroken: [\n");
+        let json = format!("{{\"env\":{{\"API_KEY\":\"{marker}\"}}");
+        let toml = format!("[mcp_servers.demo]\nenv = {{ API_KEY = \"{marker}\"\n");
+        let toml_array = format!(
+            "[mcp_servers.demo]\nargs = [\n  \"https://user:pass@host.invalid/{marker}\",\n"
+        );
+        let toml_string = format!("[mcp_servers.demo.env]\nAPI_KEY = \"\"\"\n{marker}\n");
+
+        assert_mcp_scrub_fail_closed(&yaml, "mcp.yaml");
+        assert_mcp_scrub_fail_closed(&json, ".mcp.json");
+        assert_mcp_scrub_fail_closed(&toml, "mcp.toml");
+        assert_mcp_scrub_fail_closed(&toml_array, "mcp.toml");
+        assert_mcp_scrub_fail_closed(&toml_string, "mcp.toml");
+
+        assert_eq!(mcp_env_secret_count(&yaml, "mcp.yaml"), 1);
+        assert_eq!(mcp_env_secret_count(&json, ".mcp.json"), 1);
+        assert_eq!(mcp_env_secret_count(&toml, "mcp.toml"), 1);
+        assert_eq!(mcp_env_secret_count(&toml_array, "mcp.toml"), 1);
+        assert_eq!(mcp_env_secret_count(&toml_string, "mcp.toml"), 1);
+    }
+
+    #[test]
+    fn fallback_env_lines_redact_top_level_assignments_and_url_userinfo() {
+        let token = synthetic_token();
+        let userinfo = concat!("user", ":pass");
+        let text = format!(
+            "API_KEY={token}\nENDPOINT=https://{userinfo}@host.invalid/path\nSAFE_SETTING=plain\nPLACEHOLDER_VALUE=${{API_KEY}}\n"
+        );
+        assert_eq!(mcp_env_secret_count(&text, "mcp.env"), 2);
+        let (scrubbed, count) = scrub_mcp_ok(&text, "mcp.env");
+        assert_eq!(count, 2);
+        assert!(!scrubbed.contains(&token));
+        assert!(!scrubbed.contains(userinfo));
+        assert!(scrubbed.contains("SAFE_SETTING=plain"));
+        assert!(scrubbed.contains("PLACEHOLDER_VALUE=${API_KEY}"));
+        assert_eq!(scrubbed.matches(REDACTED_ENV_VALUE).count(), 2);
     }
 }
