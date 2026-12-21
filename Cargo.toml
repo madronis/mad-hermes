@@ -57,6 +57,7 @@ crossterm = "0.29"
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 pulldown-cmark = "0.13"
 rand = "0.9"
 ratatui = "0.30"

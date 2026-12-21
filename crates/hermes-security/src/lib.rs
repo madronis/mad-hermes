@@ -9,6 +9,8 @@
 //!   container-side mounts, and network reach, labelled by how they are known;
 //! - [`connector_effects`]: redacted connector effect summaries, canonical approval
 //!   digests, once-only grants, and post-approval invocation verification;
+//! - [`context_scan`]: prompt-injection scanning of startup context files with a
+//!   bounded clean-digest LRU cache shared across sessions;
 //! - [`outbound_safety`]: fail-closed path validation for outbound media and uploads,
 //!   workspace file-safety read/write guards, and outbound upload content scanning;
 //! - [`path`]: workspace path confinement for reads and writes, refusing symlink
@@ -27,6 +29,7 @@
 pub mod approval;
 pub mod boundary;
 pub mod connector_effects;
+pub mod context_scan;
 pub mod environment;
 pub mod expired_rules;
 pub mod outbound_safety;
@@ -53,6 +56,9 @@ pub use connector_effects::{
     ConnectorAction, ConnectorApprovalLedger, ConnectorEffect, ConnectorEffectError,
     OnceOnlyEffectGrant, connector_tool_requires_once_only, effect_digest,
     extract_connector_effect, verify_post_approval_effect,
+};
+pub use context_scan::{
+    CLEAN_CONTEXT_DIGESTS_MAX, MAX_CACHEABLE_CONTEXT_CHARS, scan_context_content, scan_for_threats,
 };
 pub use environment::{is_dangerous_env_key, validate_env_entry, validate_env_key};
 pub use outbound_safety::{

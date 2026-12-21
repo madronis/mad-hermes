@@ -13,6 +13,7 @@ workspace = true
 hermes-core.workspace = true
 hex.workspace = true
 hmac.workspace = true
+icu_normalizer.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
