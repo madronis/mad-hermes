@@ -14,7 +14,10 @@
 //! - [`generation`] — image/video generation traits with OpenAI, FAL queue, and
 //!   SSRF-hardened result downloads;
 //! - [`tools`] — the model-facing `speak`, `transcribe`, `image_generation`, and
-//!   `video_generation` tools.
+//!   `video_generation` tools;
+//! - [`video_controls`] — fail-closed `model_options` validation for FAL video
+//!   families: per-modality creative control schemas, Seedance and FLUX
+//!   operation settings, keyframe pairing, and payload normalization.
 //!
 //! All outbound URLs pass through [`hermes_security::SsrfPolicy`] on the blocking
 //! pool, are pinned to their validated DNS answers on a per-request client, and are
@@ -33,6 +36,7 @@ pub mod generation;
 pub mod stt;
 pub mod tools;
 pub mod tts;
+pub mod video_controls;
 pub mod voice;
 
 mod http;
@@ -62,6 +66,13 @@ pub use tools::{
 pub use tts::{
     CommandTtsProvider, ElevenLabsError, ElevenLabsTtsProvider, MAX_TTS_TEXT_CHARS,
     OpenAiTtsProvider, TtsProvider, TtsRequest, TtsResponse, parse_elevenlabs_error,
+};
+pub use video_controls::{
+    FLUX_KEYFRAME_FPS, FLUX_KEYFRAME_MAX_SECONDS, FLUX_KEYFRAME_MIN_SECONDS, GenerationModality,
+    MAX_FRAME_INDICES, MAX_MODEL_OPTION_ENTRIES, MAX_OPTION_KEY_CHARS,
+    MAX_REFERENCE_INPUTS_PER_KIND, MAX_REFERENCE_URL_CHARS, ReferenceInputs,
+    apply_operation_settings, operation_keyframes, resolve_creative_controls,
+    resolve_visual_options, validate_operation_settings, validate_video_model_options,
 };
 pub use voice::{
     DEFAULT_TTS_CHUNK_CHARS, MAX_TRANSCRIPT_EXPORT_BYTES, MAX_VOICE_TURN_CHARS, VoiceMode,
