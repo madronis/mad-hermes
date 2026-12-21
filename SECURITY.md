@@ -371,6 +371,28 @@ The supported targets are `x86_64-unknown-linux-gnu`,
 `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and
 `x86_64-pc-windows-msvc`.
 
+### Verified installer (`scripts/install.sh`)
+
+`scripts/install.sh` automates the checks in this section:
+
+```bash
+scripts/install.sh [--version vX.Y.Z] [--dest <dir>] [--offline-dir <dir>]
+```
+
+It resolves the latest release when `--version` is omitted, downloads
+the archive, `SHA256SUMS-<target>`, `SHA256SUMS-<target>.bundle`, and the
+archive's `.bundle` into a private temporary directory, and installs
+nothing unless **both** checks pass: the archive's SHA-256 checksum
+matches `SHA256SUMS-<target>`, and keyless `cosign verify-blob` succeeds
+for both `SHA256SUMS-<target>` and the archive, pinned to the
+`release.yml` workflow identity and the
+`token.actions.githubusercontent.com` OIDC issuer. The installer fails
+closed (non-zero exit) when `cosign` is missing or any check fails.
+Signature verification can only be skipped with the explicit
+`--unsafe-skip-signature-verify` flag, which still enforces the
+SHA-256 checksum; `--offline-dir <dir>` verifies and installs from an
+already-downloaded release directory without network access.
+
 Download a release from
 `https://github.com/madronis/mad-hermes/releases`, then verify it.
 The examples use tag `vX.Y.Z` on `x86_64-unknown-linux-gnu`;
@@ -406,9 +428,9 @@ jq -r '.components[].purl' sbom-x86_64-unknown-linux-gnu.cdx.json | sort
 
 Notes:
 
-- Every archive, SBOM, and `SHA256SUMS` file is individually signed
-  and attested; repeat steps 1-2 for each file you rely on, not just
-  the archive.
+- Every archive, SBOM, and `SHA256SUMS-<target>` file is individually
+  signed and attested; repeat steps 1-2 for each file you rely on, not
+  just the archive.
 - The certificate identity embeds the tag ref the release was built
   from. Both tag pushes and manual `workflow_dispatch` re-runs execute
   from `refs/tags/<tag>` (the workflow fails closed otherwise), so
