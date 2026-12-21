@@ -229,7 +229,7 @@ with open(root_path, "w", encoding="utf-8") as fh:
 with open(deps_path, "w", encoding="utf-8") as dep_fh, \
      open(feats_path, "w", encoding="utf-8") as feat_fh:
     for package in packages:
-        for dep in package.get("deps", []):
+        for dep in package.get("dependencies", []):
             kind = dep.get("kind") or "normal"
             if kind != "normal" or dep["name"] not in names:
                 continue

@@ -25,6 +25,7 @@ flowchart TD
     hermes-security
     hermes-storage
     hermes-cron
+    hermes-platforms
     hermes-providers
     hermes-skills
     hermes-terminal
@@ -36,13 +37,14 @@ flowchart TD
     hermes-media
     hermes-sandbox
     hermes-gateway
-    hermes-platforms
     hermes
     hermes-security --> hermes-core
     hermes-storage --> hermes-core
     hermes-cron --> hermes-core
     hermes-cron --> hermes-security
     hermes-cron --> hermes-storage
+    hermes-platforms --> hermes-core
+    hermes-platforms --> hermes-security
     hermes-providers --> hermes-core
     hermes-providers --> hermes-security
     hermes-skills --> hermes-core
@@ -84,11 +86,9 @@ flowchart TD
     hermes-gateway --> hermes-core
     hermes-gateway --> hermes-cron
     hermes-gateway -.-> hermes-media
+    hermes-gateway --> hermes-platforms
     hermes-gateway --> hermes-security
     hermes-gateway --> hermes-storage
-    hermes-platforms --> hermes-core
-    hermes-platforms --> hermes-gateway
-    hermes-platforms --> hermes-security
     hermes --> hermes-agent
     hermes --> hermes-browser
     hermes --> hermes-core
@@ -121,6 +121,7 @@ Dashed edges are only compiled when their enabling feature is turned on:
 | `hermes-security` | library | 1 | hermes-core |
 | `hermes-storage` | library | 1 | hermes-core |
 | `hermes-cron` | library | 2 | hermes-core, hermes-security, hermes-storage |
+| `hermes-platforms` | library | 2 | hermes-core, hermes-security |
 | `hermes-providers` | library | 2 | hermes-core, hermes-security |
 | `hermes-skills` | library | 2 | hermes-core, hermes-security |
 | `hermes-terminal` | library | 2 | hermes-core, hermes-security |
@@ -131,8 +132,7 @@ Dashed edges are only compiled when their enabling feature is turned on:
 | `hermes-ecosystem` | library | 4 | hermes-core, hermes-security, hermes-skills, hermes-storage, hermes-tools |
 | `hermes-media` | library | 4 | hermes-core, hermes-security, hermes-tools |
 | `hermes-sandbox` | library | 4 | hermes-core, hermes-security, hermes-terminal, hermes-tools |
-| `hermes-gateway` | library | 5 | hermes-agent, hermes-core, hermes-cron, hermes-media, hermes-security, hermes-storage |
-| `hermes-platforms` | library | 6 | hermes-core, hermes-gateway, hermes-security |
-| `hermes` | binary | 7 | hermes-agent, hermes-browser, hermes-core, hermes-cron, hermes-ecosystem, hermes-gateway, hermes-media, hermes-platforms, hermes-providers, hermes-sandbox, hermes-security, hermes-skills, hermes-storage, hermes-terminal, hermes-tools, hermes-tui |
+| `hermes-gateway` | library | 5 | hermes-agent, hermes-core, hermes-cron, hermes-media, hermes-platforms, hermes-security, hermes-storage |
+| `hermes` | binary | 6 | hermes-agent, hermes-browser, hermes-core, hermes-cron, hermes-ecosystem, hermes-gateway, hermes-media, hermes-platforms, hermes-providers, hermes-sandbox, hermes-security, hermes-skills, hermes-storage, hermes-terminal, hermes-tools, hermes-tui |
 
 Totals: 17 crates, 67 edges (66 unconditional, 1 feature-gated).
