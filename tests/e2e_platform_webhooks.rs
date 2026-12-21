@@ -114,7 +114,7 @@ const PLATFORM_CLI_ENVS: &[(&str, &str)] = &[
     ("EMAIL_WEBHOOK_TOKEN", EMAIL_WEBHOOK_TOKEN),
     ("HOME_ASSISTANT_WEBHOOK_TOKEN", HOME_ASSISTANT_WEBHOOK_TOKEN),
 ];
-const GATEWAY_PLATFORM_NAMES: [&str; 10] = [
+const GATEWAY_PLATFORM_NAMES: [&str; 23] = [
     "telegram",
     "discord",
     "slack",
@@ -125,6 +125,19 @@ const GATEWAY_PLATFORM_NAMES: [&str; 10] = [
     "matrix",
     "mattermost",
     "signal",
+    "line",
+    "bluebubbles",
+    "email",
+    "home_assistant",
+    "feishu",
+    "wecom",
+    "weixin",
+    "qq",
+    "sms",
+    "google_chat",
+    "dingtalk",
+    "irc",
+    "simplex",
 ];
 
 /// Loopback OpenAI-compatible endpoint.
@@ -660,9 +673,7 @@ async fn binary_gateway_platforms_cli_reports_mounted_platforms_including_signal
         .as_array()
         .ok_or("platforms field is not an array")?;
     assert_eq!(report["count"], platforms.len());
-    // The catalog exposes ten built-in transport rows. LINE, email, and Home
-    // Assistant are mounted routes exercised by the binary webhook tests above
-    // rather than independent catalog rows.
+    // The catalog exposes all 23 mounted gateway webhook routes.
     assert_eq!(platforms.len(), GATEWAY_PLATFORM_NAMES.len());
     for name in GATEWAY_PLATFORM_NAMES {
         let entry = platform_entry(&report, name)?;
