@@ -15,7 +15,7 @@ pub use models::{
     CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessagePage,
     SearchHit, SenderScope, SessionOrigin, SessionStop, StoredResponse,
 };
-pub use schema::SCHEMA_VERSION;
+pub use schema::{HERMES_RUST_APPLICATION_ID, SCHEMA_VERSION};
 pub use store::{DetachedStoreOutcome, StateStore, WebhookEventClaim, WebhookEventStatus};
 
 /// Crate version string.
@@ -606,6 +606,90 @@ mod tests {
                 connection.query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0)),
             );
         assert_eq!(version_rows, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn legacy_fts_database_is_stamped_with_rust_application_id_and_upgrades() {
+        let directory = test_result(tempdir());
+        let database = directory.path().join("v3-stamp.db");
+        seed_v3_database(&database);
+        let connection = test_result(Connection::open(&database));
+        let pre_open_application_id: i32 =
+            test_result(connection.query_row("PRAGMA application_id", [], |row| row.get(0)));
+        assert_eq!(pre_open_application_id, 0);
+        drop(connection);
+
+        let store = test_result(StateStore::open(&database));
+        assert_eq!(
+            test_result(store.get_session(&SessionId("v3-kept".to_owned())))
+                .map(|session| session.title),
+            Some("Kept v3".to_owned())
+        );
+        drop(store);
+
+        let connection = test_result(Connection::open(&database));
+        let application_id: i32 =
+            test_result(connection.query_row("PRAGMA application_id", [], |row| row.get(0)));
+        assert_eq!(application_id, HERMES_RUST_APPLICATION_ID);
+        let version: i64 = test_result(connection.query_row(
+            "SELECT MAX(version) FROM schema_version",
+            [],
+            |row| row.get(0),
+        ));
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn state_store_open_rejects_foreign_databases_without_quarantine_or_mutation() {
+        let directory = test_result(tempdir());
+        let cases = [
+            (
+                "mismatched-app-id.db",
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+                 INSERT INTO sessions(id, title) VALUES ('foreign', 'keep');
+                 PRAGMA application_id = 0x51515151;",
+                0x5151_5151_i32,
+            ),
+            (
+                "upstream-state.db",
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL);
+                 INSERT INTO sessions(id, source) VALUES ('upstream', 'cli');",
+                0,
+            ),
+        ];
+        for (name, sql, expected_application_id) in cases {
+            let database = directory.path().join(name);
+            let connection = test_result(Connection::open(&database));
+            test_result(connection.execute_batch(sql));
+            drop(connection);
+            let before = test_result(std::fs::read(&database));
+
+            let Err(error) = StateStore::open_with_wal_quarantine(&database) else {
+                panic!("{name} unexpectedly opened");
+            };
+            assert!(
+                matches!(
+                    &error,
+                    HermesError::Storage(message)
+                        if message.contains("different application")
+                            && message.contains("application_id")
+                ),
+                "{name}: {error:?}"
+            );
+            assert_eq!(test_result(std::fs::read(&database)), before, "{name}");
+
+            let connection = test_result(Connection::open(&database));
+            let application_id: i32 =
+                test_result(connection.query_row("PRAGMA application_id", [], |row| row.get(0)));
+            assert_eq!(application_id, expected_application_id, "{name}");
+            let schema_version_tables: i64 = test_result(connection.query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'schema_version'",
+                [],
+                |row| row.get(0),
+            ));
+            assert_eq!(schema_version_tables, 0, "{name}");
+        }
     }
 
     #[test]

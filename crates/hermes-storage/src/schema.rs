@@ -3,6 +3,11 @@
 //! The schema version is tracked in a dedicated `schema_version` table rather
 //! than `PRAGMA user_version`, keeping migration history inspectable and
 //! allowing transactional DDL upgrades.
+//!
+//! Database ownership is recorded in SQLite's `PRAGMA application_id` header
+//! field. Initialization fails closed before any DDL or migration when a
+//! database belongs to another application (for example an upstream Python
+//! `state.db`) instead of migrating it in place.
 
 use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -10,12 +15,49 @@ use rusqlite::{Connection, TransactionBehavior, params};
 /// Current on-disk SQLite schema version.
 pub const SCHEMA_VERSION: i64 = 12;
 
-const PRAGMAS: &str = "
+/// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
+///
+/// The value spells `"HRMS"` (`0x48 0x52 0x4D 0x53`) in ASCII. SQLite stores
+/// `application_id` in the database header; checking it before any DDL or
+/// migration prevents this binary from rewriting a `state.db` owned by another
+/// application (such as the upstream Python `hermes-agent`).
+pub const HERMES_RUST_APPLICATION_ID: i32 = 0x4852_4D53;
+
+/// Connection-local pragmas that never write to the database file.
+const CONNECTION_PRAGMAS: &str = "
 PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
+";
+
+/// Pragmas that persist database state or configure the pager after the
+/// read-only ownership preflight has accepted the file.
+const JOURNAL_PRAGMAS: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;
 ";
+
+/// User table names created by the Rust Hermes schema, including FTS5 shadow
+/// tables. Legacy databases without `application_id` are accepted only when
+/// every user table belongs to this set.
+const RUST_USER_TABLES: &[&str] = &[
+    "schema_version",
+    "sessions",
+    "messages",
+    "messages_fts",
+    "messages_fts_config",
+    "messages_fts_content",
+    "messages_fts_data",
+    "messages_fts_docsize",
+    "messages_fts_idx",
+    "session_compressions",
+    "session_stops",
+    "memories",
+    "cron_jobs",
+    "cron_runs",
+    "webhook_events",
+    "responses",
+    "detached_results",
+];
 
 const MIGRATION_V1: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
@@ -234,24 +276,35 @@ const MIGRATION_V12_COLUMNS: [(&str, &str); 3] = [
 
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
-/// The schema-version check is repeated inside an immediate transaction so two
-/// processes opening the same database concurrently cannot both apply a migration.
+/// The application-id and schema-version checks are repeated inside an
+/// immediate transaction so two processes opening the same database
+/// concurrently cannot both stamp ownership or apply a migration. Before
+/// `journal_mode = WAL` or any DDL runs, a read-only preflight rejects
+/// databases owned by another application without mutating them.
 pub(crate) fn initialize(conn: &mut Connection) -> HermesResult<()> {
-    conn.execute_batch(PRAGMAS)
-        .map_err(|error| HermesError::Storage(error.to_string()))?;
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);")
-        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    conn.execute_batch(CONNECTION_PRAGMAS)
+        .map_err(storage_error)?;
+    inspect_database_ownership(conn)?;
+    conn.execute_batch(JOURNAL_PRAGMAS).map_err(storage_error)?;
 
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| HermesError::Storage(error.to_string()))?;
+        .map_err(storage_error)?;
+    match inspect_database_ownership(&tx)? {
+        DatabaseOwnership::Owned => {}
+        DatabaseOwnership::Fresh | DatabaseOwnership::LegacyRust => {
+            stamp_application_id(&tx)?;
+        }
+    }
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);")
+        .map_err(storage_error)?;
     let current: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_version",
             [],
             |row| row.get(0),
         )
-        .map_err(|error| HermesError::Storage(error.to_string()))?;
+        .map_err(storage_error)?;
 
     if current > SCHEMA_VERSION {
         return Err(HermesError::Storage(format!(
@@ -388,6 +441,123 @@ pub(crate) fn initialize(conn: &mut Connection) -> HermesResult<()> {
         .map_err(|error| HermesError::Storage(error.to_string()))
 }
 
+#[derive(Debug, Clone, Copy)]
+enum DatabaseOwnership {
+    /// The header already carries [`HERMES_RUST_APPLICATION_ID`].
+    Owned,
+    /// No application id and no user tables have been written yet.
+    Fresh,
+    /// A pre-`application_id` database with a recognized Rust Hermes schema.
+    LegacyRust,
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn storage_error(error: rusqlite::Error) -> HermesError {
+    HermesError::Storage(error.to_string())
+}
+
+/// Classify database ownership without writing to the database file.
+fn inspect_database_ownership(conn: &Connection) -> HermesResult<DatabaseOwnership> {
+    let app_id: i32 = conn
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .map_err(storage_error)?;
+    if app_id == HERMES_RUST_APPLICATION_ID {
+        return Ok(DatabaseOwnership::Owned);
+    }
+    if app_id != 0 {
+        return Err(HermesError::Storage(format!(
+            "database belongs to a different application (application_id mismatch: found \
+             0x{app_id:08X}, expected Hermes Rust application_id \
+             0x{HERMES_RUST_APPLICATION_ID:08X}); it must not be migrated in place - perform a \
+             read-only import instead"
+        )));
+    }
+
+    let tables = user_table_names(conn)?;
+    if tables.is_empty() {
+        return Ok(DatabaseOwnership::Fresh);
+    }
+    if is_legacy_rust_schema(conn, &tables)? {
+        return Ok(DatabaseOwnership::LegacyRust);
+    }
+    Err(HermesError::Storage(
+        "database belongs to a different application: PRAGMA application_id is 0 and its \
+         existing tables are not a recognized Rust Hermes schema (expected a valid \
+         schema_version table and Rust Hermes core tables); it must not be migrated in place - \
+         perform a read-only import instead"
+            .to_owned(),
+    ))
+}
+
+fn stamp_application_id(conn: &Connection) -> HermesResult<()> {
+    conn.execute_batch(&format!(
+        "PRAGMA application_id = 0x{HERMES_RUST_APPLICATION_ID:08X};"
+    ))
+    .map_err(storage_error)
+}
+
+fn user_table_names(conn: &Connection) -> HermesResult<Vec<String>> {
+    let mut statement = conn
+        .prepare(
+            "SELECT name FROM sqlite_master \
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             ORDER BY name",
+        )
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(storage_error)?;
+    let mut names = Vec::new();
+    for row in rows {
+        names.push(row.map_err(storage_error)?);
+    }
+    Ok(names)
+}
+
+fn is_legacy_rust_schema(conn: &Connection, tables: &[String]) -> HermesResult<bool> {
+    if !tables
+        .iter()
+        .any(|table| table.as_str() == "schema_version")
+        || !schema_version_matches_rust_shape(conn)?
+    {
+        return Ok(false);
+    }
+    if !tables.iter().any(|table| table.as_str() == "sessions")
+        || !table_has_column(conn, "sessions", "id")?
+    {
+        return Ok(false);
+    }
+    Ok(tables
+        .iter()
+        .all(|table| RUST_USER_TABLES.contains(&table.as_str())))
+}
+
+fn schema_version_matches_rust_shape(conn: &Connection) -> HermesResult<bool> {
+    let mut statement = conn
+        .prepare("SELECT name, type, pk FROM pragma_table_info('schema_version')")
+        .map_err(storage_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(storage_error)?;
+    let mut columns = Vec::new();
+    for row in rows {
+        columns.push(row.map_err(storage_error)?);
+    }
+    let Some((name, declared_type, pk)) = columns.first() else {
+        return Ok(false);
+    };
+    Ok(columns.len() == 1
+        && name.as_str() == "version"
+        && declared_type.eq_ignore_ascii_case("INTEGER")
+        && *pk == 1)
+}
+
 fn migrate_v12(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     // A database stamped below v12 can contain any subset of these columns;
     // add only the missing ones (or skip everything when sessions is absent).
@@ -445,19 +615,15 @@ fn messages_table_has_display_kind(tx: &rusqlite::Transaction<'_>) -> HermesResu
     table_has_column(tx, "messages", "display_kind")
 }
 
-fn table_has_column(
-    tx: &rusqlite::Transaction<'_>,
-    table: &str,
-    column: &str,
-) -> HermesResult<bool> {
-    let mut statement = tx
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> HermesResult<bool> {
+    let mut statement = conn
         .prepare("SELECT name FROM pragma_table_info(?1)")
-        .map_err(|error| HermesError::Storage(error.to_string()))?;
+        .map_err(storage_error)?;
     let columns = statement
         .query_map(params![table], |row| row.get::<_, String>(0))
-        .map_err(|error| HermesError::Storage(error.to_string()))?;
+        .map_err(storage_error)?;
     for name in columns {
-        if name.map_err(|error| HermesError::Storage(error.to_string()))? == column {
+        if name.map_err(storage_error)? == column {
             return Ok(true);
         }
     }
@@ -468,6 +634,25 @@ fn table_has_column(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn read_application_id(connection: &Connection) -> i32 {
+        connection
+            .query_row("PRAGMA application_id", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn list_user_tables(connection: &Connection) -> Vec<String> {
+        let mut statement = connection
+            .prepare(
+                "SELECT name FROM sqlite_master \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
 
     #[test]
     fn v12_adds_each_missing_origin_column_independently() {
@@ -516,6 +701,222 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(version, SCHEMA_VERSION);
+        }
+    }
+
+    #[test]
+    fn fresh_database_is_stamped_with_hermes_rust_application_id() {
+        let mut in_memory = Connection::open_in_memory().unwrap();
+        assert_eq!(read_application_id(&in_memory), 0);
+        initialize(&mut in_memory).unwrap();
+        assert_eq!(read_application_id(&in_memory), HERMES_RUST_APPLICATION_ID);
+        let version: i64 = in_memory
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("fresh.db");
+        let mut connection = Connection::open(&database).unwrap();
+        initialize(&mut connection).unwrap();
+        assert_eq!(read_application_id(&connection), HERMES_RUST_APPLICATION_ID);
+        let mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn foreign_application_id_fails_closed_without_modifying_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("foreign-app-id.db");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+                     INSERT INTO sessions(id, title)
+                     VALUES ('foreign-session', 'must survive');
+                     PRAGMA application_id = 0x51515151;",
+                )
+                .unwrap();
+        }
+        let before = std::fs::read(&database).unwrap();
+
+        let mut connection = Connection::open(&database).unwrap();
+        let error = initialize(&mut connection).unwrap_err();
+        assert!(matches!(
+            &error,
+            HermesError::Storage(message)
+                if message.contains("different application")
+                    && message.contains("application_id mismatch")
+                    && message.contains("must not be migrated in place")
+                    && message.contains("read-only import")
+        ));
+        drop(connection);
+
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+        let connection = Connection::open(&database).unwrap();
+        assert_eq!(read_application_id(&connection), 0x5151_5151);
+        assert_eq!(list_user_tables(&connection), vec!["sessions".to_owned()]);
+        let title: String = connection
+            .query_row(
+                "SELECT title FROM sessions WHERE id = 'foreign-session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "must survive");
+    }
+
+    #[test]
+    fn non_empty_foreign_database_without_schema_version_fails_closed_without_mutation() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("upstream-state.db");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE sessions (
+                         id TEXT PRIMARY KEY,
+                         source TEXT NOT NULL,
+                         model TEXT,
+                         started_at REAL NOT NULL
+                     );
+                     INSERT INTO sessions(id, source, model, started_at)
+                     VALUES ('upstream-session', 'cli', 'gpt', 1.0);",
+                )
+                .unwrap();
+        }
+        let before = std::fs::read(&database).unwrap();
+
+        let mut connection = Connection::open(&database).unwrap();
+        let error = initialize(&mut connection).unwrap_err();
+        assert!(matches!(
+            &error,
+            HermesError::Storage(message)
+                if message.contains("different application")
+                    && message.contains("application_id")
+                    && message.contains("must not be migrated in place")
+                    && message.contains("read-only import")
+        ));
+        drop(connection);
+
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+        let connection = Connection::open(&database).unwrap();
+        assert_eq!(read_application_id(&connection), 0);
+        assert_eq!(list_user_tables(&connection), vec!["sessions".to_owned()]);
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn legacy_rust_database_upgrades_and_is_stamped_with_application_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("legacy-rust.db");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                     INSERT INTO schema_version(version) VALUES (11);
+                     CREATE TABLE sessions (
+                         id TEXT PRIMARY KEY,
+                         title TEXT NOT NULL,
+                         updated_at TEXT NOT NULL
+                     );
+                     INSERT INTO sessions(id, title, updated_at)
+                     VALUES (
+                         'legacy-session',
+                         'Legacy session',
+                         '2026-01-01T00:00:00Z'
+                     );",
+                )
+                .unwrap();
+        }
+
+        let mut connection = Connection::open(&database).unwrap();
+        assert_eq!(read_application_id(&connection), 0);
+        initialize(&mut connection).unwrap();
+        assert_eq!(read_application_id(&connection), HERMES_RUST_APPLICATION_ID);
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        for column in ["user_id", "chat_id", "chat_type"] {
+            let count: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?1",
+                    params![column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing migrated column {column}");
+        }
+        let title: String = connection
+            .query_row(
+                "SELECT title FROM sessions WHERE id = 'legacy-session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "Legacy session");
+
+        // Re-running initialization keeps the stamped ownership id.
+        initialize(&mut connection).unwrap();
+        assert_eq!(read_application_id(&connection), HERMES_RUST_APPLICATION_ID);
+    }
+
+    #[test]
+    fn unrecognized_legacy_schemas_fail_closed_without_mutation() {
+        let cases: [(&str, &str); 3] = [
+            (
+                "wrong-schema-version-shape.db",
+                "CREATE TABLE schema_version (version TEXT PRIMARY KEY);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY);",
+            ),
+            (
+                "foreign-table.db",
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (1);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY);
+                 CREATE TABLE upstream_settings (key TEXT PRIMARY KEY);",
+            ),
+            (
+                "schema-version-only.db",
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (1);",
+            ),
+        ];
+        let directory = tempfile::tempdir().unwrap();
+        for (file_name, sql) in cases {
+            let database = directory.path().join(file_name);
+            {
+                let connection = Connection::open(&database).unwrap();
+                connection.execute_batch(sql).unwrap();
+            }
+            let before = std::fs::read(&database).unwrap();
+            let mut connection = Connection::open(&database).unwrap();
+            let error = initialize(&mut connection).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    HermesError::Storage(message)
+                        if message.contains("different application")
+                            && message.contains("application_id")
+                ),
+                "{file_name}: {error:?}"
+            );
+            drop(connection);
+            assert_eq!(std::fs::read(&database).unwrap(), before, "{file_name}");
+            let connection = Connection::open(&database).unwrap();
+            assert_eq!(read_application_id(&connection), 0, "{file_name}");
         }
     }
 }
