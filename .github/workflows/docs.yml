@@ -1,0 +1,227 @@
+# Validation and build check for the mdBook documentation site under docs/site/.
+#
+# On every pull request and push touching docs/site/** (or this workflow), it
+# checks that:
+#   - docs/site/book.toml parses, points at an existing source directory, and
+#     keeps build-dir in its proper [build] table,
+#   - every chapter listed in docs/site/src/SUMMARY.md resolves to a real,
+#     non-empty markdown file,
+#   - every relative link in SUMMARY.md and in every chapter resolves to a
+#     real, non-empty file inside docs/site/ (external URLs and pure anchors
+#     are out of scope), and
+#   - the site actually builds with a digest-pinned mdBook release.
+#
+# This workflow validates and builds but deliberately does NOT deploy
+# anything. Publishing the site to GitHub Pages stays disabled until the
+# owner enables it (`TODO(owner):github-pages` in docs/OWNER_ACTIONS.md); a
+# deployment step may be added only after that approval, bound to the
+# project's documentation domain (`TODO(owner):public-domain`).
+
+name: Docs
+
+on:
+  pull_request:
+    paths:
+      - 'docs/site/**'
+      - '.github/workflows/docs.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'docs/site/**'
+      - '.github/workflows/docs.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate docs site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # Digest-pinned prebuilt mdBook archive (x86_64-linux), following the
+      # same pinning rules as the supply-chain tools in
+      # rust-workspace.yml; the archive is verified against its SHA-256 on
+      # every run, whether it came from the actions cache or a fresh
+      # download, and bumping the version here (and its digest) rotates the
+      # cache key automatically.
+      MDBOOK_VERSION: '0.5.4'
+      MDBOOK_URL: 'https://github.com/rust-lang/mdbook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz'
+      MDBOOK_SHA256: '3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate book.toml, SUMMARY.md, and chapter links
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path, PurePosixPath
+
+          site = Path("docs/site")
+          site_root = site.resolve()
+          errors = []
+
+          def fail(message):
+              errors.append(message)
+
+          # --- book.toml -------------------------------------------------
+          book_path = site / "book.toml"
+          if not book_path.is_file():
+              sys.exit(f"docs site error: {book_path} is missing")
+          try:
+              book = tomllib.loads(book_path.read_text(encoding="utf-8"))
+          except tomllib.TOMLDecodeError as exc:
+              sys.exit(f"docs site error: book.toml is not valid TOML: {exc}")
+
+          book_cfg = book.get("book")
+          if not isinstance(book_cfg, dict):
+              sys.exit("docs site error: book.toml has no [book] table")
+          for key in ("title", "language", "src"):
+              value = book_cfg.get(key)
+              if not isinstance(value, str) or not value:
+                  sys.exit(f"docs site error: book.toml needs a non-empty string '{key}' under [book]")
+          if "build-dir" in book_cfg:
+              sys.exit("docs site error: 'build-dir' belongs under [build], not [book]")
+
+          build_cfg = book.get("build")
+          if not isinstance(build_cfg, dict):
+              sys.exit("docs site error: book.toml has no [build] table")
+          build_dir = build_cfg.get("build-dir")
+          if not isinstance(build_dir, str) or not build_dir:
+              sys.exit("docs site error: book.toml needs a non-empty string 'build-dir' under [build]")
+          if PurePosixPath(build_dir).is_absolute():
+              sys.exit("docs site error: [build] build-dir must be relative to docs/site")
+          try:
+              (site / build_dir).resolve().relative_to(site_root)
+          except ValueError:
+              sys.exit("docs site error: [build] build-dir must stay inside docs/site")
+          if book_cfg["src"] == build_dir:
+              sys.exit("docs site error: [book] src and [build] build-dir must differ")
+
+          html_cfg = book.get("output", {}).get("html")
+          if not isinstance(html_cfg, dict):
+              sys.exit("docs site error: book.toml has no [output.html] table")
+
+          src_dir = (site / book_cfg["src"]).resolve()
+          if not src_dir.is_dir():
+              sys.exit(f"docs site error: source directory '{book_cfg['src']}' does not exist under docs/site")
+          try:
+              src_dir.relative_to(site_root)
+          except ValueError:
+              sys.exit("docs site error: [book] src must stay inside docs/site")
+
+          # --- link checking ----------------------------------------------
+          # Inline markdown links only: [label](target). External URLs and
+          # pure in-page anchors are out of scope for this validator. Every
+          # relative target must resolve inside docs/site/: absolute targets
+          # and ..-traversal that escapes the site root are rejected.
+          LINK = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+)>?\s*\)")
+          EXTERNAL = ("http://", "https://", "mailto:", "irc://", "ftp://")
+
+          def check_links(markdown_path, base_dir):
+              text = markdown_path.read_text(encoding="utf-8")
+              for raw in LINK.findall(text):
+                  if raw.startswith(EXTERNAL):
+                      continue
+                  target = raw.split("#", 1)[0]
+                  if not target:
+                      continue
+                  if PurePosixPath(target).is_absolute():
+                      fail(f"{markdown_path}: link target '{raw}' must be a relative path")
+                      continue
+                  resolved = (base_dir / target).resolve()
+                  try:
+                      resolved.relative_to(site_root)
+                  except ValueError:
+                      fail(f"{markdown_path}: link target '{raw}' escapes the docs site root")
+                      continue
+                  if not resolved.exists():
+                      fail(f"{markdown_path}: broken relative link '{raw}'")
+                  elif resolved.is_file() and resolved.stat().st_size == 0:
+                      fail(f"{markdown_path}: link target '{raw}' is empty")
+
+          # --- SUMMARY.md ---------------------------------------------------
+          summary_path = src_dir / "SUMMARY.md"
+          if not summary_path.is_file():
+              sys.exit(f"docs site error: {summary_path} is missing")
+          if summary_path.stat().st_size == 0:
+              sys.exit(f"docs site error: {summary_path} is empty")
+
+          summary_links = LINK.findall(summary_path.read_text(encoding="utf-8"))
+          if not summary_links:
+              sys.exit("docs site error: SUMMARY.md lists no chapters")
+          check_links(summary_path, src_dir)
+
+          # --- chapters: valid links and SUMMARY coverage ---------------------
+          listed = {(src_dir / raw.split("#", 1)[0]).resolve() for raw in summary_links}
+          chapters = sorted(src_dir.rglob("*.md"))
+          for chapter in chapters:
+              if chapter.stat().st_size == 0:
+                  fail(f"{chapter} is empty")
+              if chapter == summary_path:
+                  # SUMMARY.md links were already checked above.
+                  continue
+              check_links(chapter, chapter.parent)
+              if chapter not in listed:
+                  fail(f"{chapter} is not reachable from SUMMARY.md")
+
+          if errors:
+              for error in errors:
+                  # Escape characters that would break or inject into a
+                  # ::error:: workflow command before printing it.
+                  safe = error.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::error::{safe}")
+              sys.exit(1)
+          print(f"docs site OK: {len(summary_links)} chapters listed in SUMMARY.md, {len(chapters)} markdown files checked")
+          PY
+
+      - name: Restore pinned mdBook archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.mdbook-tools
+          key: mdbook-tools-${{ runner.os }}-mdbook-${{ env.MDBOOK_VERSION }}
+
+      - name: Install pinned mdBook
+        run: |
+          set -euo pipefail
+          tools_home="${HOME}/.mdbook-tools"
+          tools_bin="${tools_home}/bin"
+          archive="${tools_home}/archives/$(basename "${MDBOOK_URL}")"
+          mkdir -p "${tools_home}/archives" "${tools_bin}"
+
+          if [ -f "${archive}" ]; then
+              echo "mdbook ${MDBOOK_VERSION}: archive restored from the actions cache."
+          else
+              echo "mdbook ${MDBOOK_VERSION}: downloading ${MDBOOK_URL}"
+              curl -fsSL --retry 3 --proto '=https' --tlsv1.2 -o "${archive}" "${MDBOOK_URL}"
+          fi
+          printf '%s  %s\n' "${MDBOOK_SHA256}" "${archive}" | sha256sum -c -
+
+          extract_dir="$(mktemp -d)"
+          # The mdBook release archive holds the binary at its root, not
+          # inside a per-tool directory.
+          tar -xzf "${archive}" -C "${extract_dir}"
+          mv "${extract_dir}/mdbook" "${tools_bin}/mdbook"
+          rm -rf "${extract_dir}"
+          if [ ! -x "${tools_bin}/mdbook" ]; then
+              echo "::error::mdbook binary missing after extracting ${archive}"
+              exit 1
+          fi
+          echo "${tools_bin}" >> "${GITHUB_PATH}"
+          "${tools_bin}/mdbook" --version
+
+      - name: Build the book with the pinned mdBook
+        run: |
+          set -euo pipefail
+          mdbook build docs/site
+          test -s "docs/site/book/index.html"

@@ -1,0 +1,12 @@
+[book]
+title = "Hermes Rust Port"
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[output.html]
+no-section-label = true
+default-theme = "navy"
+preferred-dark-theme = "navy"

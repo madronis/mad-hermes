@@ -1,0 +1,2 @@
+# Rendered mdBook output; rebuild with `mdbook build` and never commit it.
+book/
