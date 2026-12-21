@@ -20,12 +20,15 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard};
 
-use hermes_core::{HermesError, HermesResult};
+use hermes_core::{HermesError, HermesResult, SecretScope};
 use hermes_security::Redactor;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::scheduler::{MAX_CRON_PLATFORM_BYTES, MAX_CRON_TARGET_BYTES};
+use crate::scheduler::{
+    MAX_CRON_PLATFORM_BYTES, MAX_CRON_SUMMARY_PRE_REDACT_BYTES, MAX_CRON_TARGET_BYTES,
+    truncate_char_boundary,
+};
 
 /// Maximum number of items retained in the active pending queue; new
 /// enqueues are rejected (fail-closed) once this many are pending so queued
@@ -62,11 +65,12 @@ const MAX_DELIVERY_ID_BYTES: usize = 256;
 /// Maximum byte length of a sanitized `last_error`.
 const MAX_DELIVERY_ERROR_BYTES: usize = 512;
 
-/// Worst-case serialized growth one item's failure metadata can add to a
-/// snapshot: a [`MAX_DELIVERY_ERROR_BYTES`] error string JSON-escapes to at
-/// most twice its byte length (`"` and `\` double), plus field syntax and
-/// retry-counter digit growth.
-pub const FAILURE_METADATA_HEADROOM_BYTES: usize = 2 * MAX_DELIVERY_ERROR_BYTES + 256;
+/// Worst-case serialized growth failure metadata can add to a snapshot: a
+/// [`MAX_DELIVERY_ERROR_BYTES`] error string JSON-escapes to at most twice its
+/// byte length (`"` and `\` double), plus field syntax and retry-counter or
+/// retry-timestamp digit growth across every retained queue item.
+pub const FAILURE_METADATA_HEADROOM_BYTES: usize =
+    2 * MAX_DELIVERY_ERROR_BYTES + 256 + (MAX_PENDING_DELIVERIES + MAX_DEAD_LETTERS) * 24;
 
 /// Maximum serialized snapshot size for which [`DeliveryQueue::enqueue`]
 /// still admits a new item: the hard [`MAX_DELIVERY_FILE_BYTES`] limit minus
@@ -252,6 +256,7 @@ pub struct DeliveryQueue {
     state: Mutex<QueueState>,
     flush_gate: tokio::sync::Mutex<()>,
     state_path: PathBuf,
+    secrets: Option<SecretScope>,
 }
 
 impl DeliveryQueue {
@@ -270,7 +275,15 @@ impl DeliveryQueue {
             state: Mutex::new(state),
             flush_gate: tokio::sync::Mutex::new(()),
             state_path,
+            secrets: None,
         })
+    }
+
+    /// Add profile-scoped secrets used to redact persisted delivery errors.
+    #[must_use]
+    pub fn with_secret_scope(mut self, secrets: SecretScope) -> Self {
+        self.secrets = Some(secrets);
+        self
     }
 
     /// Enqueue `item` for durable delivery.
@@ -418,7 +431,13 @@ impl DeliveryQueue {
                 }
                 DeliveryOutcome::RetryableError(error) => {
                     let dead_lettered = self.commit(&item.id, |draft| {
-                        apply_retryable_failure(draft, &item, &error, now_epoch_secs)
+                        apply_retryable_failure(
+                            draft,
+                            &item,
+                            &error,
+                            now_epoch_secs,
+                            self.secrets.as_ref(),
+                        )
                     })?;
                     if dead_lettered {
                         report.dead_lettered += 1;
@@ -428,7 +447,7 @@ impl DeliveryQueue {
                 }
                 DeliveryOutcome::PermanentError(error) => {
                     self.commit(&item.id, |draft| {
-                        apply_permanent_failure(draft, &item, &error);
+                        apply_permanent_failure(draft, &item, &error, self.secrets.as_ref());
                     })?;
                     report.dead_lettered += 1;
                 }
@@ -481,6 +500,7 @@ fn apply_retryable_failure(
     item: &DeliveryItem,
     raw_error: &str,
     now_epoch_secs: i64,
+    secrets: Option<&SecretScope>,
 ) -> bool {
     let Some(position) = state.pending.iter().position(|queued| queued.id == item.id) else {
         // The item left the queue before this outcome applied; nothing to stamp.
@@ -490,7 +510,7 @@ fn apply_retryable_failure(
     let dead_lettered = attempts >= normalize_max_attempts(item.max_attempts);
     let mut updated = item.clone();
     updated.attempts = attempts;
-    updated.last_error = Some(sanitize_persisted_error(raw_error));
+    updated.last_error = Some(sanitize_persisted_error(raw_error, secrets));
     updated.next_attempt_at_epoch_secs = if dead_lettered {
         now_epoch_secs
     } else {
@@ -506,12 +526,17 @@ fn apply_retryable_failure(
 }
 
 /// Move `item` straight to the dead-letter list after a permanent failure.
-fn apply_permanent_failure(state: &mut QueueState, item: &DeliveryItem, raw_error: &str) {
+fn apply_permanent_failure(
+    state: &mut QueueState,
+    item: &DeliveryItem,
+    raw_error: &str,
+    secrets: Option<&SecretScope>,
+) {
     let Some(position) = state.pending.iter().position(|queued| queued.id == item.id) else {
         return;
     };
     let mut dead = item.clone();
-    dead.last_error = Some(sanitize_persisted_error(raw_error));
+    dead.last_error = Some(sanitize_persisted_error(raw_error, secrets));
     state.pending.remove(position);
     push_dead_letter(state, dead);
 }
@@ -563,12 +588,12 @@ fn sanitize_delivery_text(raw: &str, max_bytes: usize) -> String {
     cleaned
 }
 
-/// Redact credentials from a raw sink error, then sanitize and truncate it
-/// for persistence as `last_error`. Redaction runs before truncation so a
-/// credential straddling the byte bound can never survive as a plaintext
-/// fragment, mirroring [`crate::scheduler`]'s `sanitize_summary`.
-fn sanitize_persisted_error(raw_error: &str) -> String {
-    let redacted = Redactor::redact_text(raw_error, None);
+/// Bound a raw sink error before redaction, then sanitize and truncate it for
+/// persistence as `last_error`. Final truncation still follows redaction so a
+/// credential straddling the persisted byte bound cannot survive as plaintext.
+fn sanitize_persisted_error(raw_error: &str, secrets: Option<&SecretScope>) -> String {
+    let bounded = truncate_char_boundary(raw_error, MAX_CRON_SUMMARY_PRE_REDACT_BYTES);
+    let redacted = Redactor::redact_text(bounded, secrets);
     sanitize_delivery_text(&redacted, MAX_DELIVERY_ERROR_BYTES)
 }
 
@@ -1620,6 +1645,100 @@ mod tests {
             .unwrap();
         assert_eq!(report.delivered, 1);
         assert_eq!(reloaded.status().unwrap().pending, pending_count - 3);
+    }
+
+    #[tokio::test]
+    async fn secret_scope_redacts_custom_literal_in_retry_and_dead_letter_errors() {
+        let directory = tempdir().unwrap();
+        let custom_secret = "profile-only [credential]+value?";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("PROFILE_CREDENTIAL", custom_secret).unwrap();
+        let queue = DeliveryQueue::open(directory.path())
+            .unwrap()
+            .with_secret_scope(secrets.clone());
+        assert!(
+            queue
+                .enqueue(test_item("job-retry", "marker-r", 0))
+                .unwrap()
+        );
+        assert!(queue.enqueue(test_item("job-dead", "marker-d", 0)).unwrap());
+        let sink = |item: &DeliveryItem| {
+            if item.job_id == "job-retry" {
+                DeliveryOutcome::RetryableError(format!("retry failed for {custom_secret}"))
+            } else {
+                DeliveryOutcome::PermanentError(format!("delivery failed for {custom_secret}"))
+            }
+        };
+
+        let report = queue.flush_due(0, &sink).await.unwrap();
+        assert_eq!(report.retried, 1);
+        assert_eq!(report.dead_lettered, 1);
+        assert_eq!(
+            queue.pending().unwrap()[0].last_error.as_deref(),
+            Some("retry failed for [REDACTED]")
+        );
+        assert_eq!(
+            queue.dead_letters().unwrap()[0].last_error.as_deref(),
+            Some("delivery failed for [REDACTED]")
+        );
+
+        let raw = std::fs::read_to_string(directory.path().join(STATE_FILE_NAME)).unwrap();
+        assert!(!raw.contains(custom_secret));
+        let reopened = DeliveryQueue::open(directory.path())
+            .unwrap()
+            .with_secret_scope(secrets);
+        assert!(
+            !reopened.pending().unwrap()[0]
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains(custom_secret)
+        );
+        assert!(
+            !reopened.dead_letters().unwrap()[0]
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains(custom_secret)
+        );
+    }
+
+    #[test]
+    fn persisted_error_pretruncates_oversized_input_at_utf8_boundary() {
+        let mut raw = "a".repeat(MAX_CRON_SUMMARY_PRE_REDACT_BYTES - 1);
+        raw.push('é');
+        raw.push_str(&"z".repeat(MAX_CRON_SUMMARY_PRE_REDACT_BYTES));
+        assert!(raw.len() > MAX_CRON_SUMMARY_PRE_REDACT_BYTES);
+
+        let bounded = truncate_char_boundary(&raw, MAX_CRON_SUMMARY_PRE_REDACT_BYTES);
+        assert_eq!(bounded.len(), MAX_CRON_SUMMARY_PRE_REDACT_BYTES - 1);
+        assert!(bounded.is_char_boundary(bounded.len()));
+        assert!(!bounded.ends_with('é'));
+        assert_eq!(
+            sanitize_persisted_error(&raw, None),
+            "a".repeat(MAX_DELIVERY_ERROR_BYTES)
+        );
+    }
+
+    #[test]
+    fn failure_headroom_covers_numeric_growth_across_queue_capacity() {
+        let mut item = test_item("job", "marker", 0);
+        item.attempts = 9;
+        item.max_attempts = MAX_DELIVERY_ATTEMPTS;
+        item.next_attempt_at_epoch_secs = 0;
+        let before = serde_json::to_vec(&item).unwrap().len();
+        item.attempts = 10;
+        item.next_attempt_at_epoch_secs = i64::MAX;
+        let after = serde_json::to_vec(&item).unwrap().len();
+        let retained_items = MAX_PENDING_DELIVERIES + MAX_DEAD_LETTERS;
+        let numeric_growth = after - before;
+
+        assert!(numeric_growth <= 24);
+        assert!(numeric_growth * retained_items <= retained_items * 24);
+        assert_eq!(
+            FAILURE_METADATA_HEADROOM_BYTES,
+            2 * MAX_DELIVERY_ERROR_BYTES + 256 + retained_items * 24
+        );
     }
 
     #[tokio::test]

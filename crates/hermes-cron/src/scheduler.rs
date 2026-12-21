@@ -351,8 +351,11 @@ impl CronScheduler {
     ///
     /// Pausing clears `next_run_at`; resuming computes a fresh occurrence
     /// strictly after the current UTC time. Enabling an already enabled job
-    /// leaves its existing schedule intact.
+    /// leaves its existing schedule intact. Lookup, update, and final reload
+    /// are serialized with deletion by `delivery_delete_lock` so stale job
+    /// snapshots cannot overwrite a concurrent mutation.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> HermesResult<CronJobRecord> {
+        let _mutation_guard = lock_mutex(&self.delivery_delete_lock);
         let job = self.get_job(id)?;
         if job.enabled == enabled && (!enabled || job.next_run_at.is_some()) {
             return Ok(job);
@@ -409,7 +412,7 @@ impl CronScheduler {
         now: OffsetDateTime,
         executor: &dyn JobExecutor,
     ) -> HermesResult<Vec<CronRunRecord>> {
-        self.tick_once_inner(now, executor, None).await
+        self.tick_once_inner(now, executor, None, None).await
     }
 
     async fn collect_due_jobs(
@@ -464,8 +467,22 @@ impl CronScheduler {
             {
                 continue;
             }
-            if !is_due_with_spread(&job, now, spread)? {
-                continue;
+            match is_due_with_spread(&job, now, spread) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    if let Some(run) = self
+                        .record_schedule_failure(
+                            &job,
+                            now,
+                            &format!("invalid cron spread for stored occurrence: {error}"),
+                        )
+                        .await?
+                    {
+                        failed_schedules.push(run);
+                    }
+                    continue;
+                }
             }
 
             let expression = match CronExpr::parse(&job.schedule) {
@@ -644,12 +661,15 @@ impl CronScheduler {
         now: OffsetDateTime,
         executor: &dyn JobExecutor,
         shutdown: Option<watch::Receiver<bool>>,
+        spread: Option<&CronSpreadConfig>,
     ) -> HermesResult<Vec<CronRunRecord>> {
         if shutdown_requested(shutdown.as_ref()) {
             return Ok(Vec::new());
         }
         let queued_at = tokio::time::Instant::now();
-        let scan = self.collect_due_jobs(now, shutdown.as_ref()).await?;
+        let scan = self
+            .collect_due_jobs_with_spread(now, shutdown.as_ref(), spread)
+            .await?;
         let executions: Vec<ExecutionFuture<'_>> = scan
             .ready
             .into_iter()
@@ -1343,15 +1363,64 @@ fn normalize_spread_salt(mut salt: &str) -> &str {
 
 fn cron_spread_hash(job_id: &str, nominal_slot: OffsetDateTime, salt: &str) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    const SEPARATOR: &[u8] = b"\x1f";
+    const COLON: &[u8] = b":";
 
     let salt = normalize_spread_salt(salt);
-    let unix_seconds = nominal_slot.unix_timestamp();
-    let nanoseconds = nominal_slot.nanosecond();
-    let key = format!("{salt}\u{1f}{job_id}\u{1f}{unix_seconds}:{nanoseconds:09}");
-    key.bytes().fold(FNV_OFFSET_BASIS, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
-    })
+    let mut seconds_buffer = [0_u8; 20];
+    let mut nanoseconds_buffer = [0_u8; 9];
+    let seconds = format_i64_stack(nominal_slot.unix_timestamp(), &mut seconds_buffer);
+    let nanoseconds = format_nanoseconds_stack(nominal_slot.nanosecond(), &mut nanoseconds_buffer);
+    let mut hash = FNV_OFFSET_BASIS;
+    for bytes in [
+        salt.as_bytes(),
+        SEPARATOR,
+        job_id.as_bytes(),
+        SEPARATOR,
+        seconds,
+        COLON,
+        nanoseconds,
+    ] {
+        hash = fnv1a_update(hash, bytes);
+    }
+    hash
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    for byte in bytes {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn format_i64_stack(value: i64, buffer: &mut [u8; 20]) -> &[u8] {
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    let mut cursor = buffer.len();
+    loop {
+        cursor -= 1;
+        buffer[cursor] = b'0' + u8::try_from(magnitude % 10).unwrap_or(0);
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if negative {
+        cursor -= 1;
+        buffer[cursor] = b'-';
+    }
+    &buffer[cursor..]
+}
+
+fn format_nanoseconds_stack(value: u32, buffer: &mut [u8; 9]) -> &[u8] {
+    let mut magnitude = value;
+    for digit in buffer.iter_mut().rev() {
+        *digit = b'0' + u8::try_from(magnitude % 10).unwrap_or(0);
+        magnitude /= 10;
+    }
+    buffer
 }
 
 fn evaluate_occurrence(
@@ -1397,7 +1466,7 @@ fn sanitize_summary(raw: &str, secrets: Option<&SecretScope>) -> String {
 }
 
 /// Truncate `value` to at most `max_bytes` without splitting a UTF-8 character.
-fn truncate_char_boundary(value: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_char_boundary(value: &str, max_bytes: usize) -> &str {
     let mut end = max_bytes.min(value.len());
     while end > 0 && !value.is_char_boundary(end) {
         end -= 1;
@@ -1652,6 +1721,93 @@ mod tests {
                 cron_spread_offset_secs("job", utc(2026, 12, 19, 9, 0), value, "salt").is_err()
             );
         }
+    }
+
+    #[test]
+    fn cron_spread_hash_matches_exact_fnv1a_vectors() {
+        let slot = utc(2026, 12, 19, 9, 0)
+            .replace_nanosecond(123_456_789)
+            .unwrap();
+        assert_eq!(
+            cron_spread_hash("job-a", slot, " \u{feff}stable salt\r\n"),
+            0x4a7a_2c15_fdfe_acf7
+        );
+
+        let negative = OffsetDateTime::from_unix_timestamp(-1)
+            .unwrap()
+            .replace_nanosecond(42)
+            .unwrap();
+        assert_eq!(
+            cron_spread_hash("negative", negative, "salt"),
+            0xd259_04e5_204a_0678
+        );
+    }
+
+    #[tokio::test]
+    async fn overflowing_spread_job_does_not_block_healthy_tick_once() {
+        let (scheduler, store) = test_scheduler(1, MissedRunPolicy::RunOnce);
+        let now = time::PrimitiveDateTime::MAX.assume_utc() - TimeDuration::seconds(120);
+        let spread = CronSpreadConfig::new(MAX_CRON_SPREAD_SECS, "salt").unwrap();
+        let overflow_id = (0..64)
+            .map(|index| format!("overflow-{index}"))
+            .find(|job_id| {
+                cron_spread_offset_secs(job_id, now, MAX_CRON_SPREAD_SECS, "salt")
+                    .is_ok_and(|offset| offset > 120)
+            })
+            .unwrap();
+        let mut overflow = create_job(&scheduler, "overflow", "* * * * *");
+        let original_overflow_id = overflow.id.clone();
+        overflow.id = overflow_id;
+        overflow.created_at = now - TimeDuration::minutes(2);
+        overflow.next_run_at = Some(now);
+        store.delete_cron_job(&original_overflow_id).unwrap();
+        store.upsert_cron_job(&overflow).unwrap();
+        let mut healthy = create_job(&scheduler, "healthy", "* * * * *");
+        healthy.created_at = now - TimeDuration::seconds(MAX_CRON_SPREAD_SECS + 120);
+        healthy.next_run_at = Some(now - TimeDuration::seconds(MAX_CRON_SPREAD_SECS + 60));
+        store.upsert_cron_job(&healthy).unwrap();
+        assert!(matches!(
+            is_due_with_spread(&overflow, now, Some(&spread)),
+            Err(HermesError::Validation(_))
+        ));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let healthy_id = healthy.id.clone();
+        let executor = move |job: CronJobRecord| -> JobFuture<'static> {
+            observed.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(job.id, healthy_id);
+            Box::pin(async {
+                Ok(JobDispatchResult {
+                    ok: true,
+                    summary: "healthy completed".to_owned(),
+                })
+            })
+        };
+        let runs = scheduler
+            .tick_once_inner(now, &executor, None, Some(&spread))
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runs.len(), 2);
+        let failure = runs.iter().find(|run| run.job_id == overflow.id).unwrap();
+        assert_eq!(failure.status, "failed");
+        assert!(failure.summary.contains("timestamp range"));
+        let success = runs.iter().find(|run| run.job_id == healthy.id).unwrap();
+        assert_eq!(success.status, "success");
+        assert_eq!(success.summary, "healthy completed");
+        let stored_overflow = store.get_cron_job(&overflow.id).unwrap().unwrap();
+        assert_eq!(stored_overflow.next_run_at, None);
+        assert_eq!(stored_overflow.last_status.as_deref(), Some("failed"));
+        assert!(
+            store
+                .get_cron_job(&healthy.id)
+                .unwrap()
+                .unwrap()
+                .next_run_at
+                > Some(now)
+        );
     }
 
     #[test]
@@ -3308,5 +3464,37 @@ mod tests {
         holder.await.unwrap();
         assert!(deleter.await.unwrap().unwrap());
         assert!(store.get_cron_job(&job.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn set_enabled_waits_for_the_job_mutation_critical_section() {
+        let (scheduler, store) = test_scheduler(1, MissedRunPolicy::RunOnce);
+        let job = create_job(&scheduler, "serialized-enabled", "* * * * *");
+        let lock = Arc::clone(&scheduler.delivery_delete_lock);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _guard = lock_mutex(&lock);
+            held_tx.send(()).expect("mutation-lock holder signal");
+            release_rx.recv().expect("mutation-lock holder release");
+        });
+        held_rx.recv().unwrap();
+
+        let setter = tokio::task::spawn_blocking({
+            let scheduler = Arc::clone(&scheduler);
+            let id = job.id.clone();
+            move || scheduler.set_enabled(&id, false)
+        });
+        sleep(Duration::from_millis(100)).await;
+        assert!(!setter.is_finished());
+
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        let paused = setter.await.unwrap().unwrap();
+        assert!(!paused.enabled);
+        assert_eq!(paused.next_run_at, None);
+        let stored = store.get_cron_job(&job.id).unwrap().unwrap();
+        assert!(!stored.enabled);
+        assert_eq!(stored.next_run_at, None);
     }
 }
