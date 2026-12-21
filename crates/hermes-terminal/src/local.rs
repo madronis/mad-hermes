@@ -268,12 +268,15 @@ pub(crate) async fn run_argv_with_options(
             }
             kill_optional_process_group(live_pgid);
             let _ = child.start_kill();
+            // Secret-bearing paths or arguments echoed by the OS error must
+            // never travel back to the caller or into the logs.
+            let redacted = options.secrets.redact(&error.to_string());
             tracing::warn!(
                 backend = options.backend_label,
-                error = %options.secrets.redact(&error.to_string()),
+                error = %redacted,
                 "failed while waiting for terminal process"
             );
-            return Err(TerminalErr::Io(error).into());
+            return Err(TerminalErr::Io(std::io::Error::new(error.kind(), redacted)).into());
         }
         Err(_) => {
             tracing::warn!(
@@ -360,12 +363,15 @@ fn spawn_with_pipes(
     command.process_group(0);
 
     let child = command.spawn().map_err(|error| {
+        // Secret-bearing paths or arguments echoed by the OS error must never
+        // travel back to the caller or into the logs.
+        let redacted = options.secrets.redact(&error.to_string());
         tracing::warn!(
             backend = options.backend_label,
-            error = %options.secrets.redact(&error.to_string()),
+            error = %redacted,
             "failed to spawn terminal process"
         );
-        TerminalErr::from(error)
+        TerminalErr::Io(std::io::Error::new(error.kind(), redacted))
     })?;
     Ok(child)
 }
@@ -1140,8 +1146,8 @@ mod tests {
 
     use super::{
         DEFAULT_REDACT_OVERLAP, LocalTerminal, OutputStream, RedactScopes, RedactingStream,
-        SharedOutput, ends_with_pending_secret_prefix, pinned_cwd_unsupported_platform_error,
-        resolve_spawn_cwd,
+        RunOptions, SharedOutput, ends_with_pending_secret_prefix,
+        pinned_cwd_unsupported_platform_error, resolve_spawn_cwd, run_argv_with_options,
     };
     use crate::bounded::TRUNCATION_MARKER;
     #[cfg(unix)]
@@ -1471,6 +1477,34 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("grandchild process {pid} survived leader exit");
+    }
+
+    #[tokio::test]
+    async fn spawn_errors_redact_secret_bearing_program_paths() {
+        let secret = "spawn-redaction-fixture-value";
+        let scopes = scope_with("SPAWN_PATH_SECRET", secret);
+        let argv = vec![format!("/definitely/missing/bin/{secret}")];
+        let env = std::collections::BTreeMap::new();
+        let error = run_argv_with_options(
+            &argv,
+            RunOptions {
+                cwd: None,
+                cwd_fd: None,
+                env: &env,
+                timeout_secs: 5,
+                max_output_bytes: 1024,
+                backend_label: "local",
+                secrets: &scopes,
+            },
+        )
+        .await
+        .unwrap_err();
+        let HermesError::Io(io_error) = &error else {
+            panic!("spawn failure must surface as an I/O error, got {error}");
+        };
+        assert_eq!(io_error.kind(), std::io::ErrorKind::NotFound);
+        let message = error.to_string();
+        assert!(!message.contains(secret), "leaked secret in {message}");
     }
 
     #[test]

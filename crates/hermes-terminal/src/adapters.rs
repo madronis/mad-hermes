@@ -2,11 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_core::config::MAX_TERMINAL_OUTPUT_BYTES;
-use hermes_core::{HermesError, HermesResult, TerminalBackendKind, TerminalConfig};
+use hermes_core::{HermesError, HermesResult, SecretScope, TerminalBackendKind, TerminalConfig};
 use hermes_security::boundary::{BoundaryFacts, DockerBoundaryConfig, derive_boundary_facts};
+use tokio::process::Command;
+use tokio::runtime::Handle;
 
 use crate::local::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_SECS, LocalTerminal, MAX_TIMEOUT_SECS, RedactScopes,
@@ -53,6 +58,18 @@ pub const MIN_DOCKER_PIDS_LIMIT: u32 = 16;
 /// Maximum accepted Docker container PID ceiling.
 pub const MAX_DOCKER_PIDS_LIMIT: u32 = 4_096;
 
+/// Prefix of the deterministic, unique Docker container names assigned to every
+/// `docker run` this backend starts, so orphaned containers can be reaped by
+/// name after a timeout or cancellation.
+pub const DOCKER_CONTAINER_NAME_PREFIX: &str = "hermes-exec-";
+
+/// Maximum time spent reaping a named Docker container after a timeout or
+/// cancellation before giving up, bounding the cleanup to a short window.
+const DOCKER_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Polling cadence of the bounded, non-Tokio reap child wait.
+const DOCKER_REAP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
 /// Docker-backed isolated terminal using a hardened, networkless container.
 ///
 /// The container rootfs stays read-only with no network, dropped
@@ -66,6 +83,7 @@ pub struct DockerTerminal {
     workspace_mount: Option<(PathBuf, bool)>,
     memory_mb: u32,
     pids_limit: u32,
+    secrets: Option<Arc<SecretScope>>,
 }
 
 impl DockerTerminal {
@@ -91,7 +109,16 @@ impl DockerTerminal {
             workspace_mount: None,
             memory_mb: DEFAULT_DOCKER_MEMORY_MB,
             pids_limit: DEFAULT_DOCKER_PIDS_LIMIT,
+            secrets: None,
         }
+    }
+
+    /// Attach a secret scope used when redacting backend diagnostics and
+    /// captured output for every request this backend executes.
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: Arc<SecretScope>) -> Self {
+        self.secrets = Some(secrets);
+        self
     }
 
     /// Bind a host directory into the container at [`DEFAULT_DOCKER_MOUNT_TARGET`].
@@ -177,14 +204,31 @@ impl DockerTerminal {
     ///
     /// The container always runs as the non-root [`DEFAULT_DOCKER_USER`], with
     /// a memory ceiling that also pins `--memory-swap` to the same value, a
-    /// bounded CPU quota, a bounded open-file descriptor ulimit, and `sh` as
-    /// an explicit entrypoint.
+    /// bounded CPU quota, a bounded open-file descriptor ulimit, `sh` as an
+    /// explicit entrypoint, an init process that reaps zombie children inside
+    /// the container, and a fresh [`DOCKER_CONTAINER_NAME_PREFIX`] name so
+    /// callers can reap the container after a timeout or cancellation.
     pub fn build_argv(&self, req: &ExecRequest) -> HermesResult<Vec<String>> {
+        self.build_argv_with_name(req, &fresh_container_name())
+    }
+
+    /// Build a pure, hardened Docker argv pinned to a known container name.
+    ///
+    /// The name must be exactly `hermes-exec-<uuid>` (see
+    /// [`DOCKER_CONTAINER_NAME_PREFIX`]); it is validated fail-closed so a
+    /// caller-supplied name can never be mistaken for a Docker flag or carry
+    /// shell metacharacters into the reaping command. Every other sandbox
+    /// flag matches [`DockerTerminal::build_argv`].
+    pub fn build_argv_with_name(&self, req: &ExecRequest, name: &str) -> HermesResult<Vec<String>> {
         validate_docker_image(&self.image)?;
+        validate_docker_container_name(name)?;
         let mut argv = vec![
             "docker".to_owned(),
             "run".to_owned(),
             "--rm".to_owned(),
+            "--init".to_owned(),
+            "--name".to_owned(),
+            name.to_owned(),
             "--network=none".to_owned(),
             "--read-only".to_owned(),
             "--cap-drop=ALL".to_owned(),
@@ -222,7 +266,9 @@ impl DockerTerminal {
     /// Boundary configuration this backend applies to every container.
     ///
     /// The sandbox always runs without network, with a read-only root filesystem,
-    /// and without added arguments or automatic read-only mounts. A configured
+    /// and without added arguments or automatic read-only mounts. The argv also
+    /// carries `--init` and a `--name` for zombie reaping and orphan cleanup;
+    /// neither changes the reported network or mount boundary. A configured
     /// workspace bind is carried as an explicit volume entry unless its source
     /// carries a volume-spec separator, in which case a valueless `--mount`
     /// sentinel is carried instead so the boundary listing fails closed rather
@@ -294,15 +340,44 @@ impl TerminalBackend for DockerTerminal {
 
     async fn execute(&self, req: &ExecRequest) -> HermesResult<ExecOutput> {
         reject_host_env(req, "docker")?;
-        let argv = self.build_argv(req)?;
-        run_remote_argv(
+        reject_host_cwd(req, "docker")?;
+        let name = fresh_container_name();
+        let argv = self.build_argv_with_name(req, &name)?;
+        let mut reap = ContainerReapGuard::new(name);
+        let outcome = run_remote_argv(
             &argv,
             req,
             self.max_timeout_secs(),
             self.default_max_output_bytes,
             "docker",
+            self.secrets.clone(),
         )
-        .await
+        .await;
+        // A container that finishes cleanly self-removes through `--rm`; any
+        // other path reaps it by name so a killed client cannot strand a
+        // compute loop on the Docker daemon. The timeout and error paths
+        // reap while the guard stays armed and disarm only afterwards, so a
+        // future dropped mid-reap still reaps through `Drop`.
+        match outcome {
+            Ok(output) if !output.timed_out => {
+                reap.disarm();
+                Ok(output)
+            }
+            Ok(output) => {
+                if let Some(name) = reap.name() {
+                    reap_docker_container(name).await;
+                }
+                let _ = reap.disarm();
+                Ok(output)
+            }
+            Err(error) => {
+                if let Some(name) = reap.name() {
+                    reap_docker_container(name).await;
+                }
+                let _ = reap.disarm();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -316,6 +391,7 @@ pub struct SshTerminal {
     port: Option<u16>,
     identity_file: Option<PathBuf>,
     default_cwd: Option<String>,
+    secrets: Option<Arc<SecretScope>>,
 }
 
 impl SshTerminal {
@@ -341,7 +417,16 @@ impl SshTerminal {
             port: None,
             identity_file: None,
             default_cwd: None,
+            secrets: None,
         }
+    }
+
+    /// Attach a secret scope used when redacting backend diagnostics and
+    /// captured output for every request this backend executes.
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: Arc<SecretScope>) -> Self {
+        self.secrets = Some(secrets);
+        self
     }
 
     /// Select a non-zero remote SSH port for this backend.
@@ -453,11 +538,33 @@ impl SshTerminal {
     ///
     /// Commands always run through POSIX `sh -c` with single-quote escaping,
     /// and empty or whitespace-only commands are rejected before any remote
-    /// shell can interpret them.
+    /// shell can interpret them. Commands and working directories carrying
+    /// non-POSIX quote-breakout sequences (a backslash immediately preceding
+    /// a single quote, or a trailing backslash) are rejected fail-closed so a
+    /// `fish`-, `csh`-, or `tcsh`-style login shell on the remote host can
+    /// never re-open the quotes POSIX escaping just closed.
+    ///
+    /// Orphaned remote compute loops are contained by the transport: the
+    /// local `ssh` client runs in a dedicated process group that is killed at
+    /// the deadline, and the closed connection prompts the remote `sshd` to
+    /// tear the session command down. Processes that deliberately detach
+    /// from the session cannot be contained from the client side without
+    /// replacing the POSIX-pure wrapper asserted by the unit tests, so the
+    /// wrapper stays unchanged.
     fn remote_command(&self, req: &ExecRequest) -> Result<String, TerminalErr> {
         if req.command.trim().is_empty() {
             return Err(TerminalErr::InvalidRequest(
                 "SSH command must not be empty".to_owned(),
+            ));
+        }
+        if contains_non_posix_quote_escape(&req.command) {
+            return Err(TerminalErr::InvalidRequest(
+                "SSH command must not contain a backslash before a single quote".to_owned(),
+            ));
+        }
+        if req.command.ends_with('\\') {
+            return Err(TerminalErr::InvalidRequest(
+                "SSH command must not end with a backslash".to_owned(),
             ));
         }
         let effective_cwd = match req.cwd.as_deref() {
@@ -501,6 +608,7 @@ impl TerminalBackend for SshTerminal {
             self.max_timeout_secs(),
             self.default_max_output_bytes,
             "ssh",
+            self.secrets.clone(),
         )
         .await
     }
@@ -515,6 +623,7 @@ pub struct KubernetesTerminal {
     container: Option<String>,
     default_timeout_secs: u64,
     default_max_output_bytes: usize,
+    secrets: Option<Arc<SecretScope>>,
 }
 
 impl KubernetesTerminal {
@@ -543,7 +652,16 @@ impl KubernetesTerminal {
             container: None,
             default_timeout_secs,
             default_max_output_bytes: default_max_output_bytes.clamp(1, MAX_OUTPUT_BYTES),
+            secrets: None,
         }
+    }
+
+    /// Attach a secret scope used when redacting backend diagnostics and
+    /// captured output for every request this backend executes.
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: Arc<SecretScope>) -> Self {
+        self.secrets = Some(secrets);
+        self
     }
 
     /// Select a specific container within the target pod.
@@ -596,6 +714,12 @@ impl KubernetesTerminal {
     }
 
     /// Build a pure `kubectl exec` argv for inspection and unit testing.
+    ///
+    /// Orphaned remote compute loops are contained by the exec stream: the
+    /// local `kubectl` client runs in a dedicated process group that is
+    /// killed at the deadline, and the closed stream prompts the kubelet to
+    /// terminate the exec'd process in the pod, so no extra argv wrapper is
+    /// added on top of the format asserted by the unit tests.
     pub fn build_argv(&self, req: &ExecRequest) -> HermesResult<Vec<String>> {
         self.validate()?;
         let mut argv = vec![
@@ -633,6 +757,7 @@ impl TerminalBackend for KubernetesTerminal {
 
     async fn execute(&self, req: &ExecRequest) -> HermesResult<ExecOutput> {
         reject_host_env(req, "kubernetes")?;
+        reject_host_cwd(req, "kubernetes")?;
         let argv = self.build_argv(req)?;
         run_remote_argv(
             &argv,
@@ -640,6 +765,7 @@ impl TerminalBackend for KubernetesTerminal {
             self.max_timeout_secs(),
             self.default_max_output_bytes,
             "kubernetes",
+            self.secrets.clone(),
         )
         .await
     }
@@ -651,6 +777,7 @@ async fn run_remote_argv(
     max_timeout_secs: u64,
     default_max_output_bytes: usize,
     backend_label: &str,
+    backend_secrets: Option<Arc<SecretScope>>,
 ) -> HermesResult<ExecOutput> {
     let timeout_secs = req.timeout_secs.map_or(max_timeout_secs, |requested| {
         requested.clamp(1, max_timeout_secs)
@@ -660,7 +787,7 @@ async fn run_remote_argv(
         .unwrap_or(default_max_output_bytes)
         .min(default_max_output_bytes);
     let env = BTreeMap::new();
-    let secrets = RedactScopes::new(req.secrets.clone(), None);
+    let secrets = RedactScopes::new(req.secrets.clone(), backend_secrets);
     run_argv_with_options(
         argv,
         RunOptions {
@@ -683,6 +810,197 @@ fn reject_host_env(req: &ExecRequest, backend: &str) -> HermesResult<()> {
         Err(HermesError::Security(format!(
             "custom environment variables are not supported by the {backend} terminal backend; refusing to pass model input to the host CLI"
         )))
+    }
+}
+
+/// Fail closed when a request carries a host working directory into a remote
+/// sandbox that cannot honor it.
+///
+/// Docker and Kubernetes sandboxes resolve directories inside the sandbox, so
+/// a host `cwd` or pinned host descriptor would either be silently dropped or
+/// misapplied; both are refused before any client process starts.
+fn reject_host_cwd(req: &ExecRequest, backend: &str) -> HermesResult<()> {
+    if req.cwd.is_none() && req.cwd_fd.is_none() {
+        Ok(())
+    } else {
+        Err(HermesError::Validation(format!(
+            "custom working directories are not supported by the {backend} terminal backend; refusing to apply a host path to a remote sandbox"
+        )))
+    }
+}
+
+/// Generate a fresh deterministic `hermes-exec-<uuid>` container name.
+fn fresh_container_name() -> String {
+    format!("{DOCKER_CONTAINER_NAME_PREFIX}{}", uuid::Uuid::new_v4())
+}
+
+/// Validate a Docker container name this backend will reap.
+///
+/// The name must be exactly `hermes-exec-<uuid>` so a caller-supplied value
+/// can never be mistaken for a Docker flag or smuggle shell metacharacters
+/// into the reaping command.
+fn validate_docker_container_name(name: &str) -> Result<(), TerminalErr> {
+    let Some(suffix) = name.strip_prefix(DOCKER_CONTAINER_NAME_PREFIX) else {
+        return Err(TerminalErr::InvalidRequest(format!(
+            "docker container name must start with '{DOCKER_CONTAINER_NAME_PREFIX}'"
+        )));
+    };
+    if uuid::Uuid::parse_str(suffix).is_err() {
+        return Err(TerminalErr::InvalidRequest(
+            "docker container name must carry a valid UUID suffix".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Best-effort `docker rm -f <name>` bounded by [`DOCKER_REAP_TIMEOUT`].
+///
+/// The reap runs without a shell and only logs failures: by the time it runs
+/// the local client is already gone, so this is a cleanup fallback rather
+/// than an execution step. A missing container or Docker daemon simply
+/// surfaces as an unsuccessful status.
+async fn reap_docker_container(name: &str) {
+    let reap = Command::new("docker")
+        .args(["rm", "-f"])
+        .arg(name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(DOCKER_REAP_TIMEOUT, reap).await {
+        Ok(Ok(status)) if status.success() => {}
+        Ok(Ok(status)) => {
+            tracing::debug!(
+                container = name,
+                exit_code = ?status.code(),
+                "Docker container reap did not succeed"
+            );
+        }
+        Ok(Err(error)) => {
+            tracing::debug!(
+                container = name,
+                error = %error,
+                "failed to spawn the Docker container reap"
+            );
+        }
+        Err(_) => {
+            tracing::debug!(
+                container = name,
+                "Docker container reap exceeded its deadline"
+            );
+        }
+    }
+}
+
+/// Wait for a child process to exit, killing it once `timeout` elapses.
+///
+/// Polls with short sleeps instead of blocking indefinitely: past the
+/// deadline the child is killed and reaped through `wait`, so a hung Docker
+/// CLI can never permanently leak the detached reaper thread.
+fn wait_child_bounded(child: &mut std::process::Child, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    "failed to poll the Docker container reap child"
+                );
+                return;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(DOCKER_REAP_POLL_INTERVAL);
+    }
+}
+
+/// Synchronous fallback reaping outside a Tokio runtime context.
+///
+/// Runs the reap on a detached helper thread so dropping the guard never
+/// blocks the dropping thread; best-effort like every reap path. The child
+/// is spawned rather than awaited with a blocking `status` and is bounded by
+/// [`wait_child_bounded`], so a hung Docker CLI cannot leak the thread.
+fn reap_docker_container_detached(name: String) {
+    let spawned = std::thread::Builder::new()
+        .name("hermes-docker-reap".to_owned())
+        .spawn(move || {
+            let child = std::process::Command::new("docker")
+                .args(["rm", "-f"])
+                .arg(&name)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            match child {
+                Ok(mut child) => wait_child_bounded(&mut child, DOCKER_REAP_TIMEOUT),
+                Err(error) => {
+                    tracing::debug!(
+                        error = %error,
+                        "failed to spawn the Docker container reap"
+                    );
+                }
+            }
+        });
+    if spawned.is_err() {
+        tracing::debug!("failed to detach the Docker container reap");
+    }
+}
+
+/// Guard that reaps a named Docker container when a run is cancelled.
+///
+/// Awaited completion paths reap through a borrowed [`ContainerReapGuard::name`]
+/// and disarm only after that reap returns, so a future dropped mid-reap still
+/// reaps through `Drop`; dropping the execution future mid-flight (task
+/// cancellation) likewise drops the guard, which reaps the container in the
+/// background so a killed `docker` client cannot strand the container on the
+/// Docker daemon.
+struct ContainerReapGuard {
+    name: Option<String>,
+}
+
+impl ContainerReapGuard {
+    fn new(name: String) -> Self {
+        Self { name: Some(name) }
+    }
+
+    /// Borrow the container name without disarming the guard.
+    ///
+    /// Cleanup paths that reap by name use this so the guard stays armed
+    /// across the reap; only a completed reap disarms it.
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Disarm the guard, returning the container name to reap explicitly.
+    fn disarm(&mut self) -> Option<String> {
+        self.name.take()
+    }
+}
+
+impl Drop for ContainerReapGuard {
+    fn drop(&mut self) {
+        let Some(name) = self.name.take() else {
+            return;
+        };
+        tracing::debug!(
+            container = %name,
+            "reaping the Docker container after cancellation"
+        );
+        match Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    reap_docker_container(&name).await;
+                });
+            }
+            Err(_) => reap_docker_container_detached(name),
+        }
     }
 }
 
@@ -818,14 +1136,16 @@ const DOCKER_MOUNT_BLOCKED_ROOTS: [&str; 26] = [
 /// Host directories that are too broad to expose as a workspace even though
 /// their subdirectories stay eligible (for example `/tmp` scratch dirs and
 /// macOS `/private/var/folders/...` temporary directories).
-const DOCKER_MOUNT_BLOCKED_EXACT: [&str; 7] = [
+const DOCKER_MOUNT_BLOCKED_EXACT: [&str; 9] = [
     "/",
     "/home",
     "/tmp",
     "/var",
+    "/var/tmp",
     "/Users",
     "/private/tmp",
     "/private/var",
+    "/private/var/tmp",
 ];
 
 /// Direct-user home roots whose children (`/home/<user>`, `/Users/<user>`) are
@@ -1102,8 +1422,23 @@ pub(crate) fn validated_ssh_identity(identity_file: &Path) -> Result<&str, Termi
 }
 
 /// Quote `value` as one literal POSIX shell word using single quotes.
+///
+/// The input must already be free of non-POSIX quote-breakout sequences (see
+/// [`contains_non_posix_quote_escape`]), because the emitted `'\''` escape
+/// idiom itself depends on the remote login shell being POSIX-compatible.
 fn posix_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Return whether `value` contains a backslash immediately preceding a
+/// single quote.
+///
+/// Under non-POSIX login shells such as `fish`, `csh`, and `tcsh`, `\'`
+/// inside single quotes is an escape rather than a literal, so the sequence
+/// would re-open the quote POSIX single-quote escaping just closed and let
+/// crafted input break out of the remote command wrapper.
+fn contains_non_posix_quote_escape(value: &str) -> bool {
+    value.contains("\\'")
 }
 
 pub(crate) fn validate_remote_cwd(cwd: &str) -> Result<(), TerminalErr> {
@@ -1132,6 +1467,15 @@ pub(crate) fn validate_remote_cwd(cwd: &str) -> Result<(), TerminalErr> {
     if cwd.trim_end().ends_with('\\') {
         return Err(TerminalErr::InvalidRequest(
             "remote working directory must not end with a backslash".to_owned(),
+        ));
+    }
+    // A backslash immediately preceding a single quote re-opens the closed
+    // quote in fish-, csh-, and tcsh-style login shells, so the sequence is
+    // rejected before POSIX single-quote escaping ever emits it.
+    if contains_non_posix_quote_escape(cwd) {
+        return Err(TerminalErr::InvalidRequest(
+            "remote working directory must not contain a backslash before a single quote"
+                .to_owned(),
         ));
     }
     Ok(())
@@ -2168,5 +2512,279 @@ mod tests {
         let legacy_argv = legacy.build_argv(&request("true")).unwrap();
         assert_eq!(legacy_argv[4], DEFAULT_KUBERNETES_POD);
         assert_eq!(legacy_argv[5], "--");
+    }
+
+    #[test]
+    fn docker_argv_carries_init_and_unique_hermes_exec_names() {
+        let terminal = DockerTerminal::new("alpine:3.20");
+        let first = terminal.build_argv(&request("true")).unwrap();
+        let second = terminal.build_argv(&request("true")).unwrap();
+        assert!(first.contains(&"--init".to_owned()));
+        assert!(second.contains(&"--init".to_owned()));
+
+        let name_at = |argv: &[String]| {
+            let index = argv
+                .iter()
+                .position(|argument| argument == "--name")
+                .unwrap();
+            argv[index + 1].clone()
+        };
+        let first_name = name_at(&first);
+        let second_name = name_at(&second);
+        assert_ne!(first_name, second_name);
+        for name in [first_name, second_name] {
+            assert!(name.starts_with(DOCKER_CONTAINER_NAME_PREFIX));
+            assert_eq!(name.len(), DOCKER_CONTAINER_NAME_PREFIX.len() + 36);
+            validate_docker_container_name(&name).unwrap();
+        }
+    }
+
+    #[test]
+    fn docker_build_argv_with_name_pins_and_validates_the_container_name() {
+        let terminal = DockerTerminal::new("alpine:3.20");
+        let name = format!("{DOCKER_CONTAINER_NAME_PREFIX}{}", uuid::Uuid::new_v4());
+        let argv = terminal
+            .build_argv_with_name(&request("true"), &name)
+            .unwrap();
+        let name_index = argv
+            .iter()
+            .position(|argument| argument == "--name")
+            .unwrap();
+        assert_eq!(argv[name_index + 1], name);
+        assert!(argv.contains(&"--init".to_owned()));
+
+        for hostile in [
+            "--privileged",
+            "hermes-exec-not-a-uuid",
+            "hermes-exec-",
+            "hermes-exec-$(rm -rf /)",
+            "other-00000000-0000-4000-8000-000000000000",
+            "hermes-exec-00000000-0000-4000-8000-000000000000 trailing",
+            "",
+        ] {
+            assert!(
+                terminal
+                    .build_argv_with_name(&request("true"), hostile)
+                    .is_err(),
+                "accepted container name {hostile:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn docker_and_kubernetes_execute_fail_closed_on_host_cwd() {
+        let backends: Vec<Box<dyn TerminalBackend>> = vec![
+            Box::new(DockerTerminal::new("alpine:3.20")),
+            Box::new(KubernetesTerminal::new("sandbox", "runner-1")),
+        ];
+        for backend in backends {
+            let mut req = request("printf should-not-run");
+            req.cwd = Some(PathBuf::from("/tmp/host-workspace"));
+            let error = backend.execute(&req).await.unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "accepted host cwd: {error}"
+            );
+            assert!(
+                error.to_string().contains("custom working directories"),
+                "wrong refusal for host cwd: {error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn docker_and_kubernetes_execute_fail_closed_on_pinned_host_cwd_fd() {
+        use std::os::fd::OwnedFd;
+
+        use crate::types::PinnedCwd;
+
+        let directory = tempdir().unwrap();
+        let descriptor = OwnedFd::from(std::fs::File::open(directory.path()).unwrap());
+        let backends: Vec<Box<dyn TerminalBackend>> = vec![
+            Box::new(DockerTerminal::new("alpine:3.20")),
+            Box::new(KubernetesTerminal::new("sandbox", "runner-1")),
+        ];
+        for backend in backends {
+            let mut req = request("printf should-not-run");
+            req.cwd_fd = Some(PinnedCwd::from_fd(descriptor.try_clone().unwrap()));
+            let error = backend.execute(&req).await.unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "accepted pinned host cwd: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_rejects_non_posix_quote_breakouts_in_command_and_cwd() {
+        let terminal = SshTerminal::new("ops@example.com");
+
+        // `\'` anywhere in the command or a trailing backslash both allow a
+        // fish/csh/tcsh login shell to re-open the closed single quote.
+        for command in [
+            "printf 'pre\\'post'",
+            "echo '\\''",
+            "echo hi\\",
+            "echo double\\\\",
+        ] {
+            assert!(
+                matches!(
+                    terminal.build_argv(&request(command)),
+                    Err(HermesError::Validation(_))
+                ),
+                "accepted command {command:?}"
+            );
+        }
+
+        // Legitimate POSIX quoting still passes through single-quote escaping,
+        // including escaped spaces and mid-command backslashes.
+        for command in [
+            "printf '%s' 'hi'",
+            "echo trailing\\ space",
+            "echo mid\\backslash",
+        ] {
+            let argv = terminal.build_argv(&request(command)).unwrap();
+            let expected = format!("sh -c '{}'", command.replace('\'', "'\\''"));
+            assert_eq!(
+                argv.last().map(String::as_str),
+                Some(expected.as_str()),
+                "rejected legitimate command {command:?}"
+            );
+        }
+
+        for cwd in [
+            "/srv/it\\'s",
+            "/srv/pre\\'post",
+            "/srv/app\\",
+            "/srv/app\\ ",
+        ] {
+            let mut req = request("pwd");
+            req.cwd = Some(PathBuf::from(cwd));
+            assert!(
+                matches!(terminal.build_argv(&req), Err(HermesError::Validation(_))),
+                "accepted request cwd {cwd:?}"
+            );
+            assert!(
+                SshTerminal::new("ops@example.com")
+                    .with_default_cwd(cwd)
+                    .is_err(),
+                "accepted default cwd {cwd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn docker_mount_blocklist_rejects_var_tmp_roots() {
+        for blocked in ["/var/tmp", "/private/var/tmp"] {
+            assert!(
+                matches!(
+                    check_docker_mount_blocklist(Path::new(blocked)),
+                    Err(HermesError::Security(_))
+                ),
+                "blocklist accepted {blocked:?}"
+            );
+        }
+        // Scratch directories below the blocked roots stay eligible.
+        for allowed in ["/var/tmp/ws", "/private/var/tmp/ws"] {
+            assert!(
+                check_docker_mount_blocklist(Path::new(allowed)).is_ok(),
+                "blocklist rejected {allowed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_remote_argv_merges_backend_and_request_secret_scopes() {
+        let backend_secret = "B2x-backend-scope-secret-551";
+        let request_secret = "R7y-request-scope-secret-773";
+        let mut backend_scope = SecretScope::in_memory();
+        backend_scope.set("BACKEND_TOKEN", backend_secret).unwrap();
+        let mut request_scope = SecretScope::in_memory();
+        request_scope.set("REQUEST_TOKEN", request_secret).unwrap();
+
+        let argv = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("printf '%s' '{backend_secret}-{request_secret}'"),
+        ];
+        let req = request("").with_secrets(Arc::new(request_scope));
+        let output = run_remote_argv(
+            &argv,
+            &req,
+            5,
+            4096,
+            "docker",
+            Some(Arc::new(backend_scope)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert!(!output.stdout.contains(backend_secret));
+        assert!(!output.stdout.contains(request_secret));
+        assert_eq!(output.stdout.matches("[REDACTED]").count(), 2);
+    }
+
+    #[test]
+    fn remote_backend_secret_builders_attach_scopes() {
+        let mut scope = SecretScope::in_memory();
+        scope.set("REMOTE_TOKEN", "T4z-remote-scope-3312").unwrap();
+        let scope = Arc::new(scope);
+        let docker = DockerTerminal::new("alpine:3.20").with_secrets(Arc::clone(&scope));
+        let ssh = SshTerminal::new("ops@example.com").with_secrets(Arc::clone(&scope));
+        let kubernetes = KubernetesTerminal::new("sandbox", "runner-1").with_secrets(scope);
+        assert!(docker.build_argv(&request("true")).is_ok());
+        assert!(ssh.build_argv(&request("true")).is_ok());
+        assert!(kubernetes.build_argv(&request("true")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn docker_reap_is_bounded_and_best_effort_without_a_daemon() {
+        let name = format!("{DOCKER_CONTAINER_NAME_PREFIX}{}", uuid::Uuid::new_v4());
+        validate_docker_container_name(&name).unwrap();
+        let started = std::time::Instant::now();
+        // With no matching container (or no daemon at all) the reap must simply
+        // log and return rather than fail or hang past its bounded window.
+        reap_docker_container(&name).await;
+        let bound = DOCKER_REAP_TIMEOUT + std::time::Duration::from_secs(5);
+        assert!(
+            started.elapsed() < bound,
+            "reap ran unbounded for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn container_reap_guard_stays_armed_until_explicit_disarm() {
+        let name = format!("{DOCKER_CONTAINER_NAME_PREFIX}{}", uuid::Uuid::new_v4());
+        let mut reap = ContainerReapGuard::new(name.clone());
+        // Borrowing the name must never disarm the guard.
+        assert_eq!(reap.name(), Some(name.as_str()));
+        assert_eq!(reap.name(), Some(name.as_str()));
+        // Disarming once yields the name and disarms the guard for good.
+        assert_eq!(reap.disarm(), Some(name));
+        assert_eq!(reap.name(), None);
+        assert_eq!(reap.disarm(), None);
+    }
+
+    #[test]
+    fn wait_child_bounded_kills_and_reaps_a_hung_child() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 10"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawning the sleeping reap child");
+        let started = std::time::Instant::now();
+        // A 100ms deadline must kill and reap the 10s sleeper, never wait it out.
+        wait_child_bounded(&mut child, Duration::from_millis(100));
+        let elapsed = started.elapsed();
+        let status = child.try_wait().expect("reaping the killed child");
+        assert!(status.is_some(), "child must be reaped by the bounded wait");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded wait ran for {elapsed:?}"
+        );
     }
 }

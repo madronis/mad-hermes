@@ -19,9 +19,9 @@ pub mod verify;
 
 pub use adapters::{
     DEFAULT_DOCKER_MEMORY_MB, DEFAULT_DOCKER_MOUNT_TARGET, DEFAULT_DOCKER_PIDS_LIMIT,
-    DEFAULT_KUBERNETES_NAMESPACE, DEFAULT_KUBERNETES_POD, DockerTerminal, KubernetesTerminal,
-    MAX_DOCKER_MEMORY_MB, MAX_DOCKER_PIDS_LIMIT, MIN_DOCKER_MEMORY_MB, MIN_DOCKER_PIDS_LIMIT,
-    SshTerminal, backend_from_config,
+    DEFAULT_KUBERNETES_NAMESPACE, DEFAULT_KUBERNETES_POD, DOCKER_CONTAINER_NAME_PREFIX,
+    DockerTerminal, KubernetesTerminal, MAX_DOCKER_MEMORY_MB, MAX_DOCKER_PIDS_LIMIT,
+    MIN_DOCKER_MEMORY_MB, MIN_DOCKER_PIDS_LIMIT, SshTerminal, backend_from_config,
 };
 pub use background::{BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS};
 pub use bounded::{TRUNCATION_MARKER, build_clean_env, capture_bounded, try_build_clean_env};
@@ -685,6 +685,7 @@ mod tests {
         assert_eq!(argv[1], "run");
         for flag in [
             "--rm",
+            "--init",
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",
@@ -703,6 +704,13 @@ mod tests {
                 "missing {flag}"
             );
         }
+        let name_index = argv
+            .iter()
+            .position(|argument| argument == "--name")
+            .unwrap();
+        let name = &argv[name_index + 1];
+        assert!(name.starts_with(DOCKER_CONTAINER_NAME_PREFIX));
+        assert_eq!(name.len(), DOCKER_CONTAINER_NAME_PREFIX.len() + 36);
         let image_index = argv
             .iter()
             .position(|argument| argument == "alpine:3.20")

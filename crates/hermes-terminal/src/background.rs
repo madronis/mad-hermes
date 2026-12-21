@@ -269,10 +269,13 @@ impl BackgroundProcessRegistry {
             .into());
         }
         let cwd = cwd.unwrap_or_else(|| self.default_cwd.clone());
+        // The redaction scopes are initialized before any validation error so
+        // secret-bearing paths never travel back to the caller.
+        let secrets = RedactScopes::new(request_secrets, self.secrets.clone());
         if cwd_fd.is_none() && !cwd.is_dir() {
             return Err(TerminalErr::InvalidRequest(format!(
                 "background working directory does not exist: {}",
-                cwd.display()
+                secrets.redact(&cwd.display().to_string())
             ))
             .into());
         }
@@ -288,7 +291,6 @@ impl BackgroundProcessRegistry {
             .map_or(self.default_max_output_bytes, |requested| {
                 requested.min(self.default_max_output_bytes)
             });
-        let secrets = RedactScopes::new(request_secrets, self.secrets.clone());
         let redacted_command = secrets.redact(&command);
         let id = uuid::Uuid::new_v4().to_string();
         let started_at = OffsetDateTime::now_utc();
@@ -2014,5 +2016,46 @@ mod tests {
             assert_eq!(registry.list(), Vec::new());
             assert_eq!(registry.list_json().unwrap(), "[]");
         }
+    }
+
+    #[test]
+    fn background_missing_cwd_error_redacts_registry_and_request_secrets() {
+        use std::sync::Arc;
+
+        use hermes_core::SecretScope;
+
+        let directory = tempdir().unwrap();
+        let registry_secret = "M3y-registry-secret-90812";
+        let request_secret = "U9n-request-secret-44670";
+        let mut registry_scope = SecretScope::in_memory();
+        registry_scope
+            .set("BG_CWD_SECRET", registry_secret)
+            .unwrap();
+        let mut request_scope = SecretScope::in_memory();
+        request_scope.set("REQ_CWD_SECRET", request_secret).unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf())
+            .with_secrets(Arc::new(registry_scope));
+        let mut req = ExecRequest {
+            command: "printf 'no'".to_owned(),
+            ..ExecRequest::default()
+        };
+        req.cwd = Some(PathBuf::from(format!(
+            "/definitely/missing/{registry_secret}/{request_secret}"
+        )));
+        req.secrets = Some(Arc::new(request_scope));
+        let error = registry.spawn(req).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            !message.contains(registry_secret),
+            "leaked registry secret in {message}"
+        );
+        assert!(
+            !message.contains(request_secret),
+            "leaked request secret in {message}"
+        );
+        assert!(
+            message.contains("[REDACTED]"),
+            "missing redaction marker in {message}"
+        );
     }
 }
