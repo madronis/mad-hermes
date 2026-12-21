@@ -639,6 +639,60 @@ impl PlatformAdapter for LineAdapter {
     }
 }
 
+/// Outbound LINE Messaging API v2 transport driver.
+///
+/// A thin newtype over [`LineAdapter`] that is wired for outbound-only
+/// delivery without inbound webhook pairing. It is intended for use as an
+/// an outbound transport trait defined by `hermes-gateway` target.
+pub struct LineMessagingTransport {
+    /// Underlying adapter providing the validated config and bearer token.
+    adapter: LineAdapter,
+}
+
+impl LineMessagingTransport {
+    /// Construct a transport from a validated [`LineConfig`].
+    ///
+    /// The transport uses a throwaway `"outbound-transport"` pairing gate that
+    /// is never exercised for inbound authorization, so callers do not need to
+    /// supply pairing material.
+    pub fn new(config: LineConfig) -> HermesResult<Self> {
+        let adapter = LineAdapter::new(config, "outbound-transport")?;
+        Ok(Self { adapter })
+    }
+
+    /// Wrap an existing [`LineAdapter`] directly.
+    pub fn from_adapter(adapter: LineAdapter) -> Self {
+        Self { adapter }
+    }
+
+    /// Borrow the underlying adapter configuration.
+    pub fn config(&self) -> &LineConfig {
+        self.adapter.config()
+    }
+
+    /// Borrow the underlying adapter.
+    pub fn adapter(&self) -> &LineAdapter {
+        &self.adapter
+    }
+}
+
+impl Clone for LineMessagingTransport {
+    fn clone(&self) -> Self {
+        Self {
+            adapter: self.adapter.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for LineMessagingTransport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LineMessagingTransport")
+            .field("config", self.config())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Build an endpoint below a validated LINE API base.
 fn build_endpoint(api_base: &str, suffix: &[&str]) -> HermesResult<Url> {
     let Ok(mut url) = Url::parse(api_base) else {

@@ -152,7 +152,7 @@ pub use feishu::{FeishuAdapter, FeishuConfig};
 pub use google_chat::{GoogleChatAdapter, GoogleChatConfig};
 pub use home_assistant::{HomeAssistantAdapter, HomeAssistantConfig};
 pub use irc::{IrcAdapter, IrcConfig, IrcMessage};
-pub use line::{LineAdapter, LineConfig};
+pub use line::{LineAdapter, LineConfig, LineMessagingTransport};
 pub use matrix::{MatrixAdapter, MatrixConfig};
 pub use mattermost::{MattermostAdapter, MattermostConfig};
 pub use msgraph::{MsGraphAdapter, MsGraphConfig};
@@ -167,7 +167,7 @@ pub use simplex::{SimpleXAdapter, SimpleXConfig};
 pub use sms::{SmsAdapter, SmsConfig};
 pub use wecom::{WecomAdapter, WecomConfig, WecomEncryptedEnvelope};
 pub use weixin::{WeixinAdapter, WeixinConfig};
-pub use whatsapp::{WhatsAppAdapter, WhatsAppConfig};
+pub use whatsapp::{WhatsAppAdapter, WhatsAppCloudTransport, WhatsAppConfig};
 
 /// Crate semantic version string.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

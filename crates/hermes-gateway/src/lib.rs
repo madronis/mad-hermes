@@ -23,6 +23,7 @@ pub mod slash_access;
 pub mod stream;
 pub mod telegram_media;
 pub mod telegram_poller;
+pub mod transports;
 pub(crate) mod ws_rpc;
 pub(crate) mod ws_rpc_ops;
 
@@ -68,6 +69,11 @@ pub use telegram_poller::{
     DEFAULT_MAX_TELEGRAM_MEDIA_ITEMS_PER_MESSAGE, DEFAULT_UNHEALTHY_FAILURE_THRESHOLD,
     TelegramHealthStatus, TelegramPoller, TelegramPollerConfig, TelegramPollerHealth,
     TelegramVoiceTranscriber,
+};
+pub use transports::{
+    LineMessagingOutTransport, MAX_OUTBOUND_RESPONSE_BYTES, MAX_OUTBOX_ATTEMPTS,
+    MAX_OUTBOX_PENDING, OUTBOX_SEND_TIMEOUT, OutboundDeliveryReceipt, OutboundError,
+    OutboundPlatformMessage, OutboundTransport, PlatformOutbox, WhatsAppCloudOutTransport,
 };
 
 /// Crate semantic version.

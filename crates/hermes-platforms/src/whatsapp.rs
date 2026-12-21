@@ -428,6 +428,60 @@ impl PlatformAdapter for WhatsAppAdapter {
     }
 }
 
+/// Outbound WhatsApp Cloud API transport driver.
+///
+/// A thin newtype over [`WhatsAppAdapter`] that is wired for outbound-only
+/// delivery without inbound webhook pairing. It is intended for use as an
+/// an outbound transport trait defined by `hermes-gateway` target.
+pub struct WhatsAppCloudTransport {
+    /// Underlying adapter providing the validated config and bearer token.
+    adapter: WhatsAppAdapter,
+}
+
+impl WhatsAppCloudTransport {
+    /// Construct a transport from a validated [`WhatsAppConfig`].
+    ///
+    /// The transport uses a throwaway `"outbound-transport"` pairing gate that
+    /// is never exercised for inbound authorization, so callers do not need to
+    /// supply pairing material.
+    pub fn new(config: WhatsAppConfig) -> HermesResult<Self> {
+        let adapter = WhatsAppAdapter::new(config, "outbound-transport")?;
+        Ok(Self { adapter })
+    }
+
+    /// Wrap an existing [`WhatsAppAdapter`] directly.
+    pub fn from_adapter(adapter: WhatsAppAdapter) -> Self {
+        Self { adapter }
+    }
+
+    /// Borrow the underlying adapter configuration.
+    pub fn config(&self) -> &WhatsAppConfig {
+        self.adapter.config()
+    }
+
+    /// Borrow the underlying adapter.
+    pub fn adapter(&self) -> &WhatsAppAdapter {
+        &self.adapter
+    }
+}
+
+impl Clone for WhatsAppCloudTransport {
+    fn clone(&self) -> Self {
+        Self {
+            adapter: self.adapter.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for WhatsAppCloudTransport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WhatsAppCloudTransport")
+            .field("config", self.config())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Rejection reason for the WhatsApp subscription handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChallengeError {
