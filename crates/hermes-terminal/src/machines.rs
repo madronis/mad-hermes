@@ -609,6 +609,7 @@ mod tests {
             argv,
             vec![
                 "ssh",
+                "-T",
                 "-F",
                 "/dev/null",
                 "-o",

@@ -370,6 +370,14 @@ impl CodeExecutionKernel {
             .or_else(|| std::env::var_os("PATH"))
     }
 
+    /// Inspect OS-level isolation with this kernel's configured binary and
+    /// effective interpreter search path, without spawning a process.
+    #[must_use]
+    pub fn os_isolation_status(&self) -> crate::OsIsolationStatus {
+        let path = self.effective_path();
+        os_isolation_status_on(self.sandbox_binary.as_deref(), path.as_deref())
+    }
+
     /// Workspace root confining all session directories.
     #[must_use]
     pub fn workspace_root(&self) -> &Path {
@@ -999,6 +1007,40 @@ fn resolve_supported_sandbox_binary(
     _path_value: Option<&OsStr>,
 ) -> Option<PathBuf> {
     None
+}
+
+/// Explain OS-isolation resolution without spawning a probe command.
+#[cfg(target_os = "linux")]
+pub(crate) fn os_isolation_status_on(
+    configured: Option<&Path>,
+    path_value: Option<&OsStr>,
+) -> crate::OsIsolationStatus {
+    let binary = resolve_supported_sandbox_binary(configured, path_value);
+    let reason = match (&binary, configured, path_value) {
+        (Some(_), Some(_), _) => "configured bwrap binary is an executable regular file",
+        (Some(_), None, _) => "bwrap resolved as an executable regular file on PATH",
+        (None, Some(_), _) => "configured bwrap binary is not an executable regular file",
+        (None, None, None) => "PATH is unset, so bwrap cannot be resolved",
+        (None, None, Some(_)) => "bwrap was not found as an executable regular file on PATH",
+    };
+    crate::OsIsolationStatus {
+        available: binary.is_some(),
+        binary,
+        reason: reason.to_owned(),
+    }
+}
+
+/// Explain why OS-level isolation is unavailable on non-Linux platforms.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn os_isolation_status_on(
+    _configured: Option<&Path>,
+    _path_value: Option<&OsStr>,
+) -> crate::OsIsolationStatus {
+    crate::OsIsolationStatus {
+        available: false,
+        binary: None,
+        reason: "bwrap OS isolation is supported only on Linux".to_owned(),
+    }
 }
 
 /// Signals the child's dedicated process group (until reaped) and aborts any
@@ -2124,7 +2166,7 @@ wait"#;
 
     #[cfg(unix)]
     #[test]
-    fn kernel_uses_private_dirs_and_rejects_symlink_scratch_root() {
+    fn scratch_dirs_and_snippets_are_owner_only_from_creation() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let directory = tempdir().unwrap();
@@ -2143,6 +2185,18 @@ wait"#;
             .mode()
             & 0o777;
         assert_eq!(session_mode, 0o700);
+
+        let snippet = session_dir.join("snippet.sh");
+        write_private_snippet(&snippet, b"printf ok\n").unwrap();
+        let snippet_mode = std::fs::symlink_metadata(&snippet)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(snippet_mode, 0o600);
+        let error = write_private_snippet(&snippet, b"replacement\n").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&snippet).unwrap(), b"printf ok\n");
         drop(guard);
 
         let outside = tempdir().unwrap();
@@ -2318,6 +2372,41 @@ wait"#;
             args[terminator + 1..].to_vec(),
             vec!["python3".to_owned(), "snippet.py".to_owned()]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_isolation_status_reports_resolved_paths_and_unavailable_reasons() {
+        let directory = tempdir().unwrap();
+        let bin = directory.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let binary = bin.join("bwrap");
+        write_interpreter_stub(&binary, 0o755);
+        let path_value = std::env::join_paths([bin.as_os_str().to_owned()]).unwrap();
+
+        let discovered = os_isolation_status_on(None, Some(path_value.as_os_str()));
+        assert!(discovered.available);
+        assert_eq!(discovered.binary, Some(binary.clone()));
+        assert!(discovered.reason.contains("on PATH"));
+
+        let kernel = kernel(&directory)
+            .with_interpreter_path(Some(path_value))
+            .with_sandbox_binary(Some(binary.clone()));
+        let pinned = kernel.os_isolation_status();
+        assert!(pinned.available);
+        assert_eq!(pinned.binary, Some(binary));
+        assert!(pinned.reason.contains("configured"));
+
+        let missing_path = os_isolation_status_on(None, None);
+        assert!(!missing_path.available);
+        assert_eq!(missing_path.binary, None);
+        assert!(missing_path.reason.contains("PATH is unset"));
+
+        let missing = directory.path().join("missing-bwrap");
+        let invalid = os_isolation_status_on(Some(&missing), None);
+        assert!(!invalid.available);
+        assert_eq!(invalid.binary, None);
+        assert!(invalid.reason.contains("configured"));
     }
 
     #[cfg(unix)]

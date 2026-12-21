@@ -482,12 +482,14 @@ impl SshTerminal {
     /// Build a pure SSH argv for inspection and unit testing.
     ///
     /// User and system SSH configuration is ignored with `-F /dev/null`, host
-    /// keys must already be known (`StrictHostKeyChecking=yes`), and
-    /// port-forwarding plus local-command execution are disabled.
+    /// keys must already be known (`StrictHostKeyChecking=yes`), pseudo-terminal
+    /// allocation is explicitly disabled with `-T`, and port-forwarding plus
+    /// local-command execution are disabled.
     pub fn build_argv(&self, req: &ExecRequest) -> HermesResult<Vec<String>> {
         validate_ssh_target(&self.target)?;
         let mut argv = vec![
             "ssh".to_owned(),
+            "-T".to_owned(),
             "-F".to_owned(),
             "/dev/null".to_owned(),
             "-o".to_owned(),
@@ -853,41 +855,78 @@ fn validate_docker_container_name(name: &str) -> Result<(), TerminalErr> {
     Ok(())
 }
 
-/// Best-effort `docker rm -f <name>` bounded by [`DOCKER_REAP_TIMEOUT`].
+/// Build the ordered cleanup sequence for a named Docker container.
 ///
-/// The reap runs without a shell and only logs failures: by the time it runs
-/// the local client is already gone, so this is a cleanup fallback rather
+/// Killing is always attempted before forced removal so no running container
+/// is reaped without first receiving an explicit termination request.
+fn docker_reap_commands(name: &str) -> [Vec<String>; 2] {
+    [
+        vec!["docker".to_owned(), "kill".to_owned(), name.to_owned()],
+        vec![
+            "docker".to_owned(),
+            "rm".to_owned(),
+            "-f".to_owned(),
+            name.to_owned(),
+        ],
+    ]
+}
+
+/// Best-effort `docker kill` followed by `docker rm -f`, sharing one deadline.
+///
+/// The cleanup runs without a shell and only logs failures: by the time it
+/// runs the local client is already gone, so this is a cleanup fallback rather
 /// than an execution step. A missing container or Docker daemon simply
 /// surfaces as an unsuccessful status.
 async fn reap_docker_container(name: &str) {
-    let reap = Command::new("docker")
-        .args(["rm", "-f"])
-        .arg(name)
+    let deadline = tokio::time::Instant::now() + DOCKER_REAP_TIMEOUT;
+    for argv in docker_reap_commands(name) {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::debug!(
+                container = name,
+                "Docker container cleanup exhausted its shared deadline"
+            );
+            break;
+        }
+        run_docker_reap_command(&argv, deadline).await;
+    }
+}
+
+async fn run_docker_reap_command(argv: &[String], deadline: tokio::time::Instant) {
+    let Some((program, tail)) = argv.split_first() else {
+        return;
+    };
+    let action = tail.first().map_or("cleanup", String::as_str);
+    let container = argv.last().map_or("<unknown>", String::as_str);
+    let command = Command::new(program)
+        .args(tail)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .status();
-    match tokio::time::timeout(DOCKER_REAP_TIMEOUT, reap).await {
+    match tokio::time::timeout_at(deadline, command).await {
         Ok(Ok(status)) if status.success() => {}
         Ok(Ok(status)) => {
             tracing::debug!(
-                container = name,
+                container,
+                action,
                 exit_code = ?status.code(),
-                "Docker container reap did not succeed"
+                "Docker container cleanup step did not succeed"
             );
         }
         Ok(Err(error)) => {
             tracing::debug!(
-                container = name,
+                container,
+                action,
                 error = %error,
-                "failed to spawn the Docker container reap"
+                "failed to spawn a Docker container cleanup step"
             );
         }
         Err(_) => {
             tracing::debug!(
-                container = name,
-                "Docker container reap exceeded its deadline"
+                container,
+                action,
+                "Docker container cleanup step exceeded the shared deadline"
             );
         }
     }
@@ -921,30 +960,43 @@ fn wait_child_bounded(child: &mut std::process::Child, timeout: Duration) {
     }
 }
 
-/// Synchronous fallback reaping outside a Tokio runtime context.
+/// Synchronous fallback cleanup outside a Tokio runtime context.
 ///
-/// Runs the reap on a detached helper thread so dropping the guard never
-/// blocks the dropping thread; best-effort like every reap path. The child
-/// is spawned rather than awaited with a blocking `status` and is bounded by
-/// [`wait_child_bounded`], so a hung Docker CLI cannot leak the thread.
+/// Runs both cleanup steps on a detached helper thread so dropping the guard
+/// never blocks the dropping thread. They share [`DOCKER_REAP_TIMEOUT`], and
+/// each child is reaped by [`wait_child_bounded`] so a hung Docker CLI cannot
+/// leak the thread indefinitely.
 fn reap_docker_container_detached(name: String) {
     let spawned = std::thread::Builder::new()
         .name("hermes-docker-reap".to_owned())
         .spawn(move || {
-            let child = std::process::Command::new("docker")
-                .args(["rm", "-f"])
-                .arg(&name)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            match child {
-                Ok(mut child) => wait_child_bounded(&mut child, DOCKER_REAP_TIMEOUT),
-                Err(error) => {
+            let deadline = std::time::Instant::now() + DOCKER_REAP_TIMEOUT;
+            for argv in docker_reap_commands(&name) {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
                     tracing::debug!(
-                        error = %error,
-                        "failed to spawn the Docker container reap"
+                        container = %name,
+                        "detached Docker container cleanup exhausted its shared deadline"
                     );
+                    break;
+                }
+                let Some((program, args)) = argv.split_first() else {
+                    continue;
+                };
+                let child = std::process::Command::new(program)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                match child {
+                    Ok(mut child) => wait_child_bounded(&mut child, remaining),
+                    Err(error) => {
+                        tracing::debug!(
+                            error = %error,
+                            "failed to spawn a detached Docker container cleanup step"
+                        );
+                    }
                 }
             }
         });
@@ -1562,6 +1614,7 @@ mod tests {
             argv,
             vec![
                 "ssh",
+                "-T",
                 "-F",
                 "/dev/null",
                 "-o",
@@ -1595,6 +1648,7 @@ mod tests {
             argv,
             vec![
                 "ssh",
+                "-T",
                 "-F",
                 "/dev/null",
                 "-o",
@@ -2736,6 +2790,196 @@ mod tests {
         assert!(docker.build_argv(&request("true")).is_ok());
         assert!(ssh.build_argv(&request("true")).is_ok());
         assert!(kubernetes.build_argv(&request("true")).is_ok());
+    }
+
+    #[test]
+    fn docker_reap_commands_kill_before_force_removing() {
+        let name = format!("{DOCKER_CONTAINER_NAME_PREFIX}{}", uuid::Uuid::new_v4());
+        let commands = docker_reap_commands(&name);
+        let rendered: Vec<Vec<&str>> = commands
+            .iter()
+            .map(|argv| argv.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                vec!["docker", "kill", name.as_str()],
+                vec!["docker", "rm", "-f", name.as_str()],
+            ]
+        );
+        assert_eq!(DOCKER_REAP_TIMEOUT, Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    fn remote_process_is_not_running(pid: u32) -> bool {
+        let pid = pid.to_string();
+        let alive = std::process::Command::new("kill")
+            .arg("-0")
+            .arg(&pid)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !alive {
+            return true;
+        }
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p"])
+            .arg(&pid)
+            .output()
+            .is_ok_and(|output| {
+                !output.status.success()
+                    || String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .starts_with('Z')
+            })
+    }
+
+    #[cfg(unix)]
+    async fn assert_remote_process_terminated(pid: u32) {
+        for _ in 0..50 {
+            if remote_process_is_not_running(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("remote client child {pid} remained alive after cleanup");
+    }
+
+    #[cfg(unix)]
+    fn remote_pid(path: &Path) -> Option<u32> {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_remote_pid(path: &Path) -> u32 {
+        for _ in 0..100 {
+            if let Some(pid) = remote_pid(path) {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "remote client did not publish its child PID at {}",
+            path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    fn remote_sleep_argv(pid_path: &Path) -> Vec<String> {
+        let pid_file = posix_single_quote(&pid_path.display().to_string());
+        vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("sleep 60 & printf '%s' \"$!\" > {pid_file}; wait"),
+        ]
+    }
+
+    #[cfg(unix)]
+    async fn assert_remote_timeout_cleanup(backend: &str) {
+        let directory = tempdir().unwrap();
+        let pid_path = directory.path().join("timeout-child.pid");
+        let argv = remote_sleep_argv(&pid_path);
+        let req = request("");
+        let output = tokio::time::timeout(
+            Duration::from_secs(6),
+            run_remote_argv(&argv, &req, 1, 4096, backend, None),
+        )
+        .await
+        .expect("remote timeout cleanup hung")
+        .unwrap();
+        assert!(output.timed_out);
+        assert_eq!(output.exit_code, -1);
+        let pid = remote_pid(&pid_path).expect("remote client child PID was not written");
+        assert_remote_process_terminated(pid).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_remote_cancellation_cleanup(backend: &str) {
+        let directory = tempdir().unwrap();
+        let pid_path = directory.path().join("cancel-child.pid");
+        let argv = remote_sleep_argv(&pid_path);
+        let req = request("");
+        let mut execution = Box::pin(run_remote_argv(&argv, &req, 30, 4096, backend, None));
+        let pid = tokio::select! {
+            result = &mut execution => {
+                panic!("{backend} execution ended before cancellation: {result:?}");
+            }
+            pid = wait_for_remote_pid(&pid_path) => pid,
+        };
+        drop(execution);
+        assert_remote_process_terminated(pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_timeout_and_cancellation_kill_the_client_process_group() {
+        let argv = SshTerminal::new("ops@example.com")
+            .build_argv(&request("sleep 60"))
+            .unwrap();
+        assert_eq!(argv.get(1).map(String::as_str), Some("-T"));
+        assert!(!argv.iter().any(|argument| argument == "-tt"));
+        assert_remote_timeout_cleanup("ssh").await;
+        assert_remote_cancellation_cleanup("ssh").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kubernetes_timeout_and_cancellation_kill_the_client_process_group() {
+        assert_remote_timeout_cleanup("kubernetes").await;
+        assert_remote_cancellation_cleanup("kubernetes").await;
+    }
+
+    #[tokio::test]
+    async fn kubernetes_spawn_and_exec_failures_redact_secrets() {
+        let spawn_secret = "synthetic-spawn-val";
+        let mut spawn_scope = SecretScope::in_memory();
+        spawn_scope
+            .set("KUBERNETES_SPAWN_TOKEN", spawn_secret)
+            .unwrap();
+        let spawn_argv = vec![format!("definitely-missing-{spawn_secret}")];
+        let spawn_error = run_remote_argv(
+            &spawn_argv,
+            &request(""),
+            5,
+            4096,
+            "kubernetes",
+            Some(Arc::new(spawn_scope)),
+        )
+        .await
+        .unwrap_err();
+        let spawn_message = spawn_error.to_string();
+        assert!(
+            !spawn_message.contains(spawn_secret),
+            "spawn error leaked its secret: {spawn_message}"
+        );
+
+        let exec_secret = "exec-fixture-secret-919";
+        let mut exec_scope = SecretScope::in_memory();
+        exec_scope
+            .set("KUBERNETES_EXEC_TOKEN", exec_secret)
+            .unwrap();
+        let exec_argv = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "printf '%s' {} >&2; exit 19",
+                posix_single_quote(exec_secret)
+            ),
+        ];
+        let output = run_remote_argv(
+            &exec_argv,
+            &request(""),
+            5,
+            4096,
+            "kubernetes",
+            Some(Arc::new(exec_scope)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.exit_code, 19);
+        assert!(!output.stderr.contains(exec_secret));
+        assert_eq!(output.stderr, "[REDACTED]");
     }
 
     #[tokio::test]
