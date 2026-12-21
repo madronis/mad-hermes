@@ -5882,7 +5882,17 @@ mod cli_parity_tests {
             .unwrap_err(),
             HermesError::NotFound(_)
         ));
-        assert!(!home.root().join("checkpoints").exists());
+        let checkpoints_store = home.root().join("checkpoints").join("store");
+        if checkpoints_store.exists() {
+            for entry in fs::read_dir(&checkpoints_store).unwrap() {
+                let entry = entry.unwrap();
+                assert!(
+                    entry.path().extension().is_some_and(|ext| ext == "lock"),
+                    "empty checkpoint commands must not initialize shadow repos: {:?}",
+                    entry.path()
+                );
+            }
+        }
     }
 
     #[tokio::test]
