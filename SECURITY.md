@@ -54,7 +54,9 @@ below: nothing in-process contains an adversarial model.
 - **Terminal backend.** A pluggable execution target for the `terminal()`
   tool: `Local` (default, runs on the host), `Docker`, `SSH`,
   `Kubernetes`, or a cloud sandbox (`Modal`, `Daytona`, `Vercel
-  Sandbox`). The `code_execution` tool runs through the sandbox backends.
+  Sandbox`). The `code_execution` tool does not run through these
+  backends; its default local confinement and its opt-in OS-level
+  isolation are described in §2.2.
 - **Input surface.** Any channel through which content enters the
   agent's context: operator input, web fetches, browser sessions, gateway
   messages, platform messages, file reads, MCP server responses, tool
@@ -90,6 +92,7 @@ What this confines: anything the agent does by issuing shell operations
 through the backend, and remote code execution through the sandbox
 backends. What this does **not** confine: everything else the agent does
 in its own process and on the host it runs on — the `Local` file tools,
+the local `code_execution` kernel (which has its own contract, below),
 MCP stdio subprocesses spawned from the agent's environment, skill
 scripts the agent invokes, and any other subprocess that is not routed
 through the sandbox backends.
@@ -97,6 +100,38 @@ through the sandbox backends.
 Terminal-backend isolation is the right posture when the concern is
 model-emitted destructive shell or unwanted writes, and the operator is
 otherwise trusted.
+
+#### Local code execution
+
+The `code_execution` tool runs through a local code-execution kernel,
+not the terminal backends. The confinement the default guarantees is
+procedural, not OS-level: every snippet executes inside an ephemeral,
+owner-only session directory under the workspace root that is removed
+when the execution ends, in a rebuilt environment that strips loader
+hooks, shell startup hooks, and `PATH` overrides, and under the bounded
+deadline, per-stream output capture, and snippet-size limits of
+`KernelLimits::default()`. Captured output is secret-redacted. None of
+that is containment: without OS-level isolation a snippet still runs as
+the operator's user on the host, with the host filesystem and network
+reachable.
+
+OS-level namespace and network isolation goes through Linux `bwrap`
+(bubblewrap) and is not guaranteed by default: executions are wrapped
+in a `bwrap` namespace whenever the `bwrap` binary resolves on the
+kernel's effective `PATH`, enforcing PID, IPC, and UTS isolation, a
+network namespace whenever networking is disabled, read-only system
+mounts, and a writable per-session `/work` mount.
+`KernelLimits::require_os_isolation` opts in to a guaranteed posture:
+when set to `true`, execution fails closed with a security error unless
+a supported sandbox binary is available, so that posture requires
+`bwrap` installed on the host (and is unavailable on non-Linux hosts,
+which have no supported sandbox binary). The shipped wiring builds the
+kernel with `KernelLimits::default()`, where `require_os_isolation` is
+`false` and the `bwrap` wrapper is applied only opportunistically — a
+host without `bwrap` degrades to the procedural confinement described
+above. Operators who need guaranteed OS-level isolation for
+`code_execution` should run the agent under whole-process wrapping
+(below) rather than relying on the default posture.
 
 #### Whole-process wrapping
 

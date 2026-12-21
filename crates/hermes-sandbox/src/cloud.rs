@@ -11,6 +11,10 @@
 //!   (`reqwest::redirect::Policy::none()`);
 //! - never exposes credentials through `Debug`, which renders every token
 //!   as `[REDACTED]`;
+//! - redacts the backend's own credentials from every authenticated
+//!   sandbox lifecycle failure, so a provider echoing a configured
+//!   credential back inside an error body preview can never leak it
+//!   through the returned [`HermesError`];
 //! - bounds response bodies to [`MAX_CLOUD_BODY_BYTES`] with combined
 //!   head-and-tail output capture and secret redaction; and
 //! - tracks an explicit sandbox lifecycle through
@@ -420,6 +424,19 @@ impl ModalConfig {
             ))
         }
     }
+
+    /// In-memory redaction scope covering every configured credential.
+    ///
+    /// Authenticated sandbox lifecycle requests redact their failures against
+    /// this scope, so a provider echoing one of the credentials back inside
+    /// an error body preview always returns `[REDACTED]`.
+    fn credential_scope(&self) -> HermesResult<SecretScope> {
+        build_credential_scope(&[
+            ("MODAL_TOKEN_ID", self.token_id.as_deref()),
+            ("MODAL_TOKEN_SECRET", self.token_secret.as_deref()),
+            ("MODAL_BEARER_TOKEN", self.bearer_token.as_deref()),
+        ])
+    }
 }
 
 impl fmt::Debug for ModalConfig {
@@ -581,6 +598,7 @@ impl CloudSandboxBackend for ModalTerminal {
             format!("{}/v1/sandboxes", self.config.base_prefix()),
             self.allow_private,
             self.config.auth_headers()?,
+            &self.config.credential_scope()?,
             json!({
                 "workspace": self.config.workspace,
                 "app_name": self.config.app_name,
@@ -598,6 +616,7 @@ impl CloudSandboxBackend for ModalTerminal {
             self.config.base_prefix(),
             self.allow_private,
             self.config.auth_headers()?,
+            &self.config.credential_scope()?,
             self.config.timeout_secs,
         )
         .await
@@ -667,6 +686,15 @@ impl DaytonaConfig {
             ));
         };
         bearer_headers(token)
+    }
+
+    /// In-memory redaction scope covering the configured credential.
+    ///
+    /// Authenticated sandbox lifecycle requests redact their failures against
+    /// this scope, so a provider echoing the credential back inside an error
+    /// body preview always returns `[REDACTED]`.
+    fn credential_scope(&self) -> HermesResult<SecretScope> {
+        build_credential_scope(&[("DAYTONA_BEARER_TOKEN", self.bearer_token.as_deref())])
     }
 }
 
@@ -827,6 +855,7 @@ impl CloudSandboxBackend for DaytonaTerminal {
             format!("{}/v1/sandboxes", self.config.base_prefix()),
             self.allow_private,
             self.config.auth_headers()?,
+            &self.config.credential_scope()?,
             json!({"target": self.config.sandbox_id}),
             self.config.timeout_secs,
         )
@@ -840,6 +869,7 @@ impl CloudSandboxBackend for DaytonaTerminal {
             self.config.base_prefix(),
             self.allow_private,
             self.config.auth_headers()?,
+            &self.config.credential_scope()?,
             self.config.timeout_secs,
         )
         .await
@@ -938,6 +968,15 @@ impl VercelSandboxConfig {
             ));
         };
         bearer_headers(token)
+    }
+
+    /// In-memory redaction scope covering the configured credential.
+    ///
+    /// Authenticated sandbox lifecycle requests redact their failures against
+    /// this scope, so a provider echoing the credential back inside an error
+    /// body preview always returns `[REDACTED]`.
+    fn credential_scope(&self) -> HermesResult<SecretScope> {
+        build_credential_scope(&[("VERCEL_BEARER_TOKEN", self.bearer_token.as_deref())])
     }
 }
 
@@ -1099,6 +1138,7 @@ impl CloudSandboxBackend for VercelSandboxTerminal {
             format!("{}/v1/sandboxes", self.config.base_prefix()),
             self.allow_private,
             self.config.request_headers()?,
+            &self.config.credential_scope()?,
             json!({
                 "project_id": self.config.project_id,
                 "team_id": self.config.team_id,
@@ -1116,6 +1156,7 @@ impl CloudSandboxBackend for VercelSandboxTerminal {
             self.config.base_prefix(),
             self.allow_private,
             self.config.request_headers()?,
+            &self.config.credential_scope()?,
             self.config.timeout_secs,
         )
         .await
@@ -1228,13 +1269,38 @@ async fn exec_via_cloud(
     })
 }
 
+/// Build an in-memory [`SecretScope`] holding every configured backend
+/// credential.
+///
+/// Authenticated sandbox lifecycle requests pass this scope to every error
+/// redaction, so a provider echoing a credential back — inside an HTTP error
+/// body preview, a transport failure, or a body-read failure — always returns
+/// `[REDACTED]`, even though lifecycle requests carry no caller-supplied
+/// scope of their own.
+fn build_credential_scope(
+    credentials: &[(&'static str, Option<&str>)],
+) -> HermesResult<SecretScope> {
+    let mut scope = SecretScope::in_memory();
+    for &(key, value) in credentials {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            scope.set(key, value)?;
+        }
+    }
+    Ok(scope)
+}
+
 /// Create a sandbox server-side and commit it into the tracked slot.
+///
+/// `credentials` holds every configured backend credential; the authenticated
+/// request redacts its errors against that scope so a provider echoing a
+/// credential back inside an error body preview cannot leak it.
 async fn create_sandbox_on_cloud(
     backend: &str,
     slot: &SandboxSlot,
     raw_url: String,
     allow_private: bool,
     headers: HeaderMap,
+    credentials: &SecretScope,
     body: Value,
     timeout_secs: u64,
 ) -> HermesResult<String> {
@@ -1247,14 +1313,14 @@ async fn create_sandbox_on_cloud(
         headers,
         body: Some(&body),
         timeout_secs,
-        secrets: None,
+        secrets: Some(credentials),
     })
     .await?;
     let parsed: CreateSandboxResponse =
         serde_json::from_slice(&response.bytes).map_err(|error| {
             let message =
                 format!("{backend} sandbox creation response was not valid JSON: {error}");
-            HermesError::Protocol(Redactor::redact_text(&message, None))
+            HermesError::Protocol(Redactor::redact_text(&message, Some(credentials)))
         })?;
     validate_path_segment(backend, "sandbox id", &parsed.sandbox_id)?;
     guard.commit(parsed.sandbox_id.clone());
@@ -1263,12 +1329,17 @@ async fn create_sandbox_on_cloud(
 
 /// Destroy the tracked sandbox, restoring it when the request fails or is
 /// cancelled.
+///
+/// `credentials` holds every configured backend credential; the authenticated
+/// request redacts its errors against that scope so a provider echoing a
+/// credential back inside an error body preview cannot leak it.
 async fn destroy_sandbox_on_cloud(
     backend: &str,
     slot: &SandboxSlot,
     base_prefix: &str,
     allow_private: bool,
     headers: HeaderMap,
+    credentials: &SecretScope,
     timeout_secs: u64,
 ) -> HermesResult<bool> {
     let Some(guard) = slot.take_active() else {
@@ -1285,7 +1356,7 @@ async fn destroy_sandbox_on_cloud(
         headers,
         body: None,
         timeout_secs,
-        secrets: None,
+        secrets: Some(credentials),
     })
     .await?;
     guard.finish();
@@ -1751,6 +1822,31 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             "backend exploded: opaque-cloud-error-secret",
         )
+    }
+
+    /// Fail with HTTP 500 after reflecting the request's authentication
+    /// headers back in the body, mirroring providers that echo credential
+    /// material inside error bodies.
+    async fn reflected_credentials_500(
+        State(state): State<SharedRequests>,
+        request: Request,
+    ) -> (StatusCode, String) {
+        let mut body = String::from("upstream failed while validating credentials");
+        for (name, value) in request.headers() {
+            let name = name.as_str();
+            if (name.eq_ignore_ascii_case("authorization")
+                || name.contains("key")
+                || name.contains("token"))
+                && let Ok(value) = value.to_str()
+            {
+                body.push(' ');
+                body.push_str(name);
+                body.push(' ');
+                body.push_str(value);
+            }
+        }
+        record(&state, request).await;
+        (StatusCode::INTERNAL_SERVER_ERROR, body)
     }
 
     async fn modal_secret(State(state): State<SharedRequests>, request: Request) -> Json<Value> {
@@ -2786,6 +2882,144 @@ mod tests {
         );
         assert_eq!(delete_req.header("x-vercel-project-id"), Some("proj-demo"));
         assert_eq!(delete_req.header("x-vercel-team-id"), Some("team-demo"));
+    }
+
+    #[tokio::test]
+    async fn modal_create_and_delete_failures_redact_backend_credentials() {
+        // The Modal key secret is a non-standard provider token: no built-in
+        // credential shape matches it, so only the backend's credential
+        // scope can redact it from the echoed error body.
+        let requests: SharedRequests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/v1/sandboxes", post(reflected_credentials_500))
+            .with_state(Arc::clone(&requests));
+        let endpoint = serve(app).await;
+
+        let terminal = modal_terminal(&endpoint);
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(error.to_string().contains("500"), "{error}");
+        assert!(!error.to_string().contains("modal-secret-456"), "{error}");
+        assert!(error.to_string().contains("[REDACTED]"), "{error}");
+        assert_eq!(terminal.sandbox_id(), None);
+        {
+            let recorded = requests.lock().unwrap();
+            assert_eq!(
+                recorded[0].header("modal-key-secret"),
+                Some("modal-secret-456")
+            );
+        }
+
+        // The failed create rolled the slot back to idle, so a fresh create
+        // succeeds and a failing destroy exercises the tracked-sandbox path.
+        let requests: SharedRequests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/v1/sandboxes", post(modal_create))
+            .route("/v1/sandboxes/{id}", delete(reflected_credentials_500))
+            .with_state(Arc::clone(&requests));
+        let endpoint = serve(app).await;
+
+        let terminal = modal_terminal(&endpoint);
+        assert_eq!(terminal.create_sandbox().await.unwrap(), "sb-modal-1");
+        let error = terminal.destroy_sandbox().await.unwrap_err();
+        assert!(error.to_string().contains("500"), "{error}");
+        assert!(!error.to_string().contains("modal-secret-456"), "{error}");
+        assert!(error.to_string().contains("[REDACTED]"), "{error}");
+        // A failed destroy keeps the sandbox tracked so the caller can retry.
+        assert_eq!(terminal.sandbox_id(), Some("sb-modal-1".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn daytona_create_and_delete_failures_redact_backend_credentials() {
+        // A short, non-standard token: no bearer-header or assignment shape
+        // matches it, so only the backend's credential scope can redact it.
+        let requests: SharedRequests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/v1/sandboxes", post(reflected_credentials_500))
+            .with_state(Arc::clone(&requests));
+        let endpoint = serve(app).await;
+
+        let terminal = DaytonaTerminal::with_allow_loopback_for_tests(
+            DaytonaConfig::new(endpoint, "sbx-demo").with_bearer_token("daytona-key-77"),
+            true,
+        )
+        .unwrap();
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(error.to_string().contains("500"), "{error}");
+        assert!(!error.to_string().contains("daytona-key-77"), "{error}");
+        assert!(error.to_string().contains("[REDACTED]"), "{error}");
+        {
+            let recorded = requests.lock().unwrap();
+            assert_eq!(
+                recorded[0].header("authorization"),
+                Some("Bearer daytona-key-77")
+            );
+        }
+
+        let requests: SharedRequests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/v1/sandboxes", post(daytona_create))
+            .route("/v1/sandboxes/{id}", delete(reflected_credentials_500))
+            .with_state(Arc::clone(&requests));
+        let endpoint = serve(app).await;
+
+        let terminal = DaytonaTerminal::with_allow_loopback_for_tests(
+            DaytonaConfig::new(endpoint, "sbx-demo").with_bearer_token("daytona-key-77"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(terminal.create_sandbox().await.unwrap(), "sbx-daytona-7");
+        let error = terminal.destroy_sandbox().await.unwrap_err();
+        assert!(error.to_string().contains("500"), "{error}");
+        assert!(!error.to_string().contains("daytona-key-77"), "{error}");
+        assert!(error.to_string().contains("[REDACTED]"), "{error}");
+        assert_eq!(terminal.sandbox_id(), Some("sbx-daytona-7".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn vercel_create_and_delete_failures_redact_backend_credentials() {
+        let requests: SharedRequests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/v1/sandboxes", post(reflected_credentials_500))
+            .with_state(Arc::clone(&requests));
+        let endpoint = serve(app).await;
+
+        let terminal = VercelSandboxTerminal::with_allow_loopback_for_tests(
+            VercelSandboxConfig::new(endpoint, "proj-demo", "team-demo")
+                .with_bearer_token("vercel-key-77"),
+            true,
+        )
+        .unwrap();
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(error.to_string().contains("500"), "{error}");
+        assert!(!error.to_string().contains("vercel-key-77"), "{error}");
+        assert!(error.to_string().contains("[REDACTED]"), "{error}");
+        {
+            let recorded = requests.lock().unwrap();
+            assert_eq!(
+                recorded[0].header("authorization"),
+                Some("Bearer vercel-key-77")
+            );
+        }
+
+        let requests: SharedRequests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/v1/sandboxes", post(vercel_create))
+            .route("/v1/sandboxes/{id}", delete(reflected_credentials_500))
+            .with_state(Arc::clone(&requests));
+        let endpoint = serve(app).await;
+
+        let terminal = VercelSandboxTerminal::with_allow_loopback_for_tests(
+            VercelSandboxConfig::new(endpoint, "proj-demo", "team-demo")
+                .with_bearer_token("vercel-key-77"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(terminal.create_sandbox().await.unwrap(), "sb-vercel-9");
+        let error = terminal.destroy_sandbox().await.unwrap_err();
+        assert!(error.to_string().contains("500"), "{error}");
+        assert!(!error.to_string().contains("vercel-key-77"), "{error}");
+        assert!(error.to_string().contains("[REDACTED]"), "{error}");
+        assert_eq!(terminal.sandbox_id(), Some("sb-vercel-9".to_owned()));
     }
 
     #[tokio::test]
