@@ -22,8 +22,8 @@ use hermes_media::{
 };
 use hermes_platforms::{
     DeliveryLedger, MAX_LEDGER_ENTRIES, MatrixAdapter, MatrixConfig, MattermostAdapter,
-    MattermostConfig, MsGraphAdapter, MsGraphConfig, NtfyAdapter, NtfyConfig, WhatsAppAdapter,
-    WhatsAppConfig,
+    MattermostConfig, MsGraphAdapter, MsGraphConfig, NtfyAdapter, NtfyConfig, SignalAdapter,
+    SignalConfig, WhatsAppAdapter, WhatsAppConfig,
 };
 use hermes_security::{PairingGate, SsrfPolicy};
 use serde_json::{Value, json};
@@ -1475,7 +1475,7 @@ fn count_assets(assets_dir: &Path) -> usize {
     })
 }
 
-/// Dispatch `hermes gateway platforms` listing all 9 supported chat platforms,
+/// Dispatch `hermes gateway platforms` listing all 10 supported chat platforms,
 /// pairing readiness, and `DeliveryLedger` state.
 pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
@@ -1486,6 +1486,7 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
     let ntfy_status = inspect_ntfy(&environment.secrets);
     let matrix_status = inspect_matrix(&environment.secrets);
     let mattermost_status = inspect_mattermost(&environment.secrets);
+    let signal_status = inspect_signal(&environment.secrets);
 
     let ledger_path = environment.home.root().join("delivery-ledger.json");
     let (ledger, persisted) = load_delivery_ledger(&ledger_path)?;
@@ -1524,6 +1525,7 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
         ntfy_status,
         matrix_status,
         mattermost_status,
+        signal_status,
     ];
 
     let value = json!({
@@ -1755,6 +1757,42 @@ fn inspect_mattermost(secrets: &SecretScope) -> Value {
         "has_bot_token": bot_token.is_some(),
         "validation_error": validation_error,
         "auth": "Bearer bot token (outbound-only)",
+    })
+}
+
+fn inspect_signal(secrets: &SecretScope) -> Value {
+    let bridge_url = secrets.get("SIGNAL_HTTP_URL");
+    let account = secrets.get("SIGNAL_ACCOUNT");
+
+    // The raw signal-cli bridge URL (which may be private or
+    // credential-bearing) and the E.164 account number are never emitted;
+    // only their presence is reported.
+    let (configured, validation_error) = match (bridge_url.as_deref(), account.as_deref()) {
+        (Some(url), Some(number)) => {
+            let result = SignalConfig::new(url, number).and_then(|config| {
+                let gate = PairingGate::new(b"signal-status-check")?;
+                SignalAdapter::new(config, gate)
+            });
+            match result {
+                Ok(adapter) => (adapter.platform() == "signal", None),
+                Err(error) => (
+                    false,
+                    Some(redact_display_text(&error.to_string(), secrets)),
+                ),
+            }
+        }
+        _ => (false, None),
+    };
+
+    json!({
+        "platform": "signal",
+        "crate": "hermes-platforms",
+        "webhook": Value::Null,
+        "configured": configured,
+        "has_bridge_url": bridge_url.is_some(),
+        "has_account": account.is_some(),
+        "validation_error": validation_error,
+        "auth": "Optional Bearer token or basic auth (outbound-only)",
     })
 }
 

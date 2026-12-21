@@ -115,6 +115,28 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install 1.100.1 --profile minimal
 
+      - name: Restore cargo cache
+        # scripts/gen-stats.sh --check and scripts/gen-architecture.sh drive
+        # cargo with --offline, which fails without a populated registry
+        # cache; restore the shared registry/git/target caches first.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-hygiene-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Fetch pinned workspace dependencies
+        # Populate the registry cache for both the release workspace and the
+        # standalone xtask helper workspace so every --offline invocation in
+        # the supply-chain and hygiene gates resolves locally.
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path xtask/Cargo.toml
+
       - name: Restore pinned supply-chain tool archives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -174,31 +196,32 @@ jobs:
         # RUSTSEC-2024-0449 (unmaintained unsafe-libyaml 0.2.11) is a known,
         # reviewed advisory that the pinned cargo-audit reports as an allowed
         # warning without failing; vulnerabilities and yanked crates still
-        # fail the gate.
-        run: cargo audit
+        # fail the gate. The standalone xtask helper workspace ships its own
+        # Cargo.lock, so it is audited against the same advisory database.
+        run: |
+          cargo audit
+          cargo audit --file xtask/Cargo.lock
 
       - name: cargo deny check
-        run: cargo deny check
+        # The xtask helper workspace is a separate cargo workspace with its
+        # own lockfile; it is checked against the root deny.toml policy too.
+        run: |
+          cargo deny check
+          cargo deny --config deny.toml --manifest-path xtask/Cargo.toml check
 
       - name: cargo vet
         run: cargo vet --locked
 
       - name: Enforce local repository hygiene gates
         # These mirror scripts/ci-local.sh so CI enforces the exact local
-        # gates; the two scripts land separately and run when present.
+        # gates. Every script is tracked in this repository, so a missing
+        # or non-executable gate is a failure instead of a silent skip.
         run: |
           set -euo pipefail
           git diff --check
-          if [ -x scripts/check-no-python.sh ]; then
-              scripts/check-no-python.sh
-          else
-              echo "scripts/check-no-python.sh is not executable; skipping (not yet present in this branch)."
-          fi
-          if [ -x scripts/gen-stats.sh ]; then
-              scripts/gen-stats.sh --check
-          else
-              echo "scripts/gen-stats.sh is not executable; skipping (not yet present in this branch)."
-          fi
+          scripts/check-no-python.sh
+          scripts/gen-stats.sh --check
+          scripts/gen-architecture.sh --check
 
   all-required-checks:
     name: All required checks pass (v2)

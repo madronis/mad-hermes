@@ -1117,7 +1117,8 @@ mod cli_tests {
     }
 
     #[tokio::test]
-    async fn gateway_platforms_reports_all_nine_platforms_pairing_and_delivery_ledger() {
+    #[allow(clippy::too_many_lines)]
+    async fn gateway_platforms_reports_all_ten_platforms_pairing_and_delivery_ledger() {
         let home = tempdir().unwrap();
         let mut scope = SecretScope::load(&home.path().join(".env"), false).unwrap();
         scope.set("WHATSAPP_PHONE_NUMBER_ID", "1234567890").unwrap();
@@ -1137,6 +1138,10 @@ mod cli_tests {
         scope
             .set("MSGRAPH_CLIENT_STATE", "ms-client-state")
             .unwrap();
+        scope
+            .set("SIGNAL_HTTP_URL", "https://signal.example.org")
+            .unwrap();
+        scope.set("SIGNAL_ACCOUNT", "+15551234567").unwrap();
         scope.save_atomic().unwrap();
 
         let ledger = hermes_platforms::DeliveryLedger::new();
@@ -1150,8 +1155,10 @@ mod cli_tests {
         let raw = invoke(&home, &["gateway", "platforms"]).await;
         assert!(!raw.contains("wa-secret-token"));
         assert!(!raw.contains("ms-secret-token"));
+        assert!(!raw.contains("https://signal.example.org"), "{raw}");
+        assert!(!raw.contains("+15551234567"), "{raw}");
         let report = decoded(&raw);
-        assert_eq!(report["count"], 9);
+        assert_eq!(report["count"], 10);
         let platforms = report["platforms"].as_array().unwrap();
         for name in [
             "telegram",
@@ -1163,6 +1170,7 @@ mod cli_tests {
             "ntfy",
             "matrix",
             "mattermost",
+            "signal",
         ] {
             assert!(
                 platforms.iter().any(|entry| entry["platform"] == name),
@@ -1197,6 +1205,14 @@ mod cli_tests {
         assert_eq!(matrix["has_homeserver_url"], false);
         assert_eq!(matrix["has_access_token"], false);
         assert_eq!(matrix["validation_error"], Value::Null);
+        let signal = platforms
+            .iter()
+            .find(|entry| entry["platform"] == "signal")
+            .unwrap();
+        assert_eq!(signal["configured"], true);
+        assert_eq!(signal["has_bridge_url"], true);
+        assert_eq!(signal["has_account"], true);
+        assert_eq!(signal["validation_error"], Value::Null);
         assert_eq!(report["delivery_ledger"]["persisted"], true);
         assert_eq!(report["delivery_ledger"]["entries"], 1);
 
@@ -1216,6 +1232,10 @@ mod cli_tests {
         bad_scope
             .set("MATRIX_ACCESS_TOKEN", "mtrx-secret-token")
             .unwrap();
+        bad_scope
+            .set("SIGNAL_HTTP_URL", "http://signal.example.invalid")
+            .unwrap();
+        bad_scope.set("SIGNAL_ACCOUNT", "+15557654321").unwrap();
         bad_scope.save_atomic().unwrap();
 
         let raw = invoke(&bad_home, &["gateway", "platforms"]).await;
@@ -1223,8 +1243,9 @@ mod cli_tests {
         assert!(!raw.contains("mtrx-secret-token"));
         assert!(!raw.contains("http://ntfy.example.invalid"));
         assert!(!raw.contains("http://matrix.example.invalid"));
+        assert!(!raw.contains("http://signal.example.invalid"));
         let report = decoded(&raw);
-        assert_eq!(report["count"], 9);
+        assert_eq!(report["count"], 10);
         let platforms = report["platforms"].as_array().unwrap();
         let ntfy = platforms
             .iter()
@@ -1248,6 +1269,17 @@ mod cli_tests {
             matrix["validation_error"].as_str().is_some(),
             "missing redacted matrix validation error"
         );
+        let signal = platforms
+            .iter()
+            .find(|entry| entry["platform"] == "signal")
+            .unwrap();
+        assert_eq!(signal["configured"], false);
+        assert_eq!(signal["has_bridge_url"], true);
+        assert_eq!(signal["has_account"], true);
+        assert!(
+            signal["validation_error"].as_str().is_some(),
+            "missing redacted signal validation error"
+        );
     }
 
     fn mattermost_status(report: &Value) -> &Value {
@@ -1263,12 +1295,22 @@ mod cli_tests {
     async fn gateway_platforms_reports_mattermost_configuration_states() {
         let unconfigured_home = tempdir().unwrap();
         let report = decoded(&invoke(&unconfigured_home, &["gateway", "platforms"]).await);
-        assert_eq!(report["count"], 9);
+        assert_eq!(report["count"], 10);
         let mattermost = mattermost_status(&report);
         assert_eq!(mattermost["configured"], false);
         assert_eq!(mattermost["has_server_url"], false);
         assert_eq!(mattermost["has_bot_token"], false);
         assert_eq!(mattermost["validation_error"], Value::Null);
+        let signal = report["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["platform"] == "signal")
+            .unwrap();
+        assert_eq!(signal["configured"], false);
+        assert_eq!(signal["has_bridge_url"], false);
+        assert_eq!(signal["has_account"], false);
+        assert_eq!(signal["validation_error"], Value::Null);
 
         let invalid_home = tempdir().unwrap();
         let mut invalid_scope =

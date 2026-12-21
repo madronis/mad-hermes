@@ -97,10 +97,32 @@ jobs:
           fi
           owner_marker='TODO'
           owner_marker="${owner_marker}(owner):"
-          for doc in SECURITY.md CODE_OF_CONDUCT.md GOVERNANCE.md README.md; do
+          required_docs=(
+            SECURITY.md
+            CODE_OF_CONDUCT.md
+            GOVERNANCE.md
+            README.md
+            scripts/install.sh
+            scripts/install.ps1
+          )
+          optional_docs=(
+            .github/CODEOWNERS
+            NOTICE
+            UPSTREAM_ATTRIBUTION.md
+          )
+          for doc in "${required_docs[@]}"; do
               if [ ! -f "${doc}" ]; then
                   echo "::${severity}::required release document ${doc} is missing"
                   failed=1
+                  continue
+              fi
+              if grep -nF "${owner_marker}" "${doc}"; then
+                  echo "::${severity}::${doc} still carries unresolved owner placeholders"
+                  failed=1
+              fi
+          done
+          for doc in "${optional_docs[@]}"; do
+              if [ ! -f "${doc}" ]; then
                   continue
               fi
               if grep -nF "${owner_marker}" "${doc}"; then
@@ -217,6 +239,9 @@ jobs:
           cosign-release: 'v3.1.5'
 
       - name: Keyless-sign archive, SBOM, and checksums (Sigstore OIDC)
+        # Only a real tag push writes to the public Rekor transparency log;
+        # workflow_dispatch dry-runs build and package without signing.
+        if: github.event_name == 'push'
         run: |
           files=(
             "$ARCHIVE"
@@ -232,6 +257,9 @@ jobs:
           done
 
       - name: Attest SLSA build provenance
+        # Attestations are only minted for real tag pushes; workflow_dispatch
+        # dry-runs must not create public attestation records.
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -335,12 +363,19 @@ jobs:
 
       - name: Assert complete artifact set (fail-closed)
         run: |
+          set -euo pipefail
           targets=(
             x86_64-unknown-linux-gnu
             aarch64-unknown-linux-gnu
             aarch64-apple-darwin
             x86_64-pc-windows-msvc
           )
+          # Sigstore signature bundles are only produced for real tag pushes;
+          # workflow_dispatch dry-runs package without signing side effects.
+          bundle_suffixes=('.bundle')
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            bundle_suffixes=()
+          fi
           for target in "${targets[@]}"; do
             if [[ "$target" == *-msvc ]]; then
               archive="hermes-${VERSION}-${target}.zip"
@@ -348,7 +383,7 @@ jobs:
               archive="hermes-${VERSION}-${target}.tar.gz"
             fi
             for file in "$archive" "sbom-${target}.cdx.json" "SHA256SUMS-${target}"; do
-              for suffix in '' .bundle; do
+              for suffix in '' "${bundle_suffixes[@]}"; do
                 if [ ! -f "dist/${file}${suffix}" ]; then
                   echo "::error::missing dist/${file}${suffix}"
                   exit 1
@@ -356,7 +391,11 @@ jobs:
               done
             done
           done
-          echo "All expected archives, SBOMs, checksums, and signature bundles are present."
+          if [ "${#bundle_suffixes[@]}" -eq 0 ]; then
+            echo "All expected archives, SBOMs, and checksums are present (dry-run: no signature bundles)."
+          else
+            echo "All expected archives, SBOMs, checksums, and signature bundles are present."
+          fi
 
       - name: Enforce SBOM guarantees (fail-closed)
         run: |
@@ -365,6 +404,9 @@ jobs:
           done
 
       - name: Verify Sigstore keyless signatures (cosign verify-blob)
+        # Signature bundles only exist for real tag pushes; dry-runs skip
+        # signature verification instead of failing on absent bundles.
+        if: github.event_name == 'push'
         run: |
           primary=()
           for entry in dist/*; do
@@ -393,6 +435,9 @@ jobs:
           done
 
       - name: Verify SLSA attestations (gh attestation verify)
+        # Attestations are only minted for real tag pushes; dry-runs have
+        # none to verify.
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -421,8 +466,12 @@ jobs:
           from pathlib import Path
 
           files = sorted(path for path in Path("dist").iterdir() if path.is_file())
-          if len(files) != 25:
-              raise SystemExit(f"expected 25 release assets, found {len(files)}")
+          # Tag pushes add 12 Sigstore signature bundles to the 12 primary
+          # artifacts plus the aggregate SHA256SUMS; workflow_dispatch
+          # dry-runs produce no bundles.
+          expected_count = 13 if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" else 25
+          if len(files) != expected_count:
+              raise SystemExit(f"expected {expected_count} release assets, found {len(files)}")
           manifest = {
               "tag": os.environ["RELEASE_TAG"],
               "commit_sha": os.environ["GITHUB_SHA"],
@@ -447,8 +496,9 @@ jobs:
     name: publish
     needs: [build, verify]
     # workflow_dispatch runs are dry-runs: the build and verify jobs
-    # reconstruct and fully check every archive, SBOM, checksum, and
-    # signature, but no GitHub Release is created and no tag or repository
+    # reconstruct and fully check every archive, SBOM, and checksum, while
+    # signatures and attestations are only produced and verified for real
+    # tag pushes. No GitHub Release is created and no tag or repository
     # state is mutated. Only a pushed v*.*.* tag publishes.
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
@@ -505,8 +555,14 @@ jobs:
           set -euo pipefail
           owner_marker='TODO'
           owner_marker="${owner_marker}(owner):"
+          # Only unresolved Batch A, Batch B, and first-release-tag owner
+          # blockers are release-fatal. The optional Batch C registry rows
+          # (crates.io, Homebrew, GHCR, npm) and the issue-seeding approval
+          # may legitimately remain open after a release ships, so they do
+          # not block publishing.
           release_items='project-name|repo-slug|security-contact|coc-contact|public-domain|maintainers|oauth-cimd-url'
-          release_items="${release_items}|first-release-tag|crates-io-token|homebrew-tap|ghcr-namespace|npm-scope|create-issues-run"
+          release_items="${release_items}|branch-protection|private-vuln-reporting|github-pages|actions-oidc-policy|upstream-drift-issues|secondary-maintainer-access|open-ssf-questionnaire"
+          release_items="${release_items}|first-release-tag"
           if ! test -r docs/OWNER_ACTIONS.md; then
             echo "::error::docs/OWNER_ACTIONS.md is missing or unreadable; leaving the release unpublished"
             exit 1
@@ -536,6 +592,13 @@ jobs:
             printf 'build-provenance attestations.\n\n'
             printf 'Verification instructions: SECURITY.md, "Release Artifact Verification".\n'
           } > "$notes"
+          # Hyphenated tags are pre-releases (for example vX.Y.Z-rc.1) and
+          # must never be promoted to the GitHub "latest" release pointer.
+          extra_args=()
+          case "$TAG" in
+            *-*) extra_args=(--prerelease --latest=false) ;;
+            *) extra_args=() ;;
+          esac
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::release ${TAG} already exists; releases are immutable. Delete it explicitly before re-publishing."
             exit 1
@@ -544,9 +607,11 @@ jobs:
             --draft \
             --target "$GITHUB_SHA" \
             --title "hermes ${TAG}" \
-            --notes-file "$notes"
+            --notes-file "$notes" \
+            "${extra_args[@]}"
 
       - name: Read back draft assets and verify the manifest
+        id: verify-draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -576,6 +641,7 @@ jobs:
             exit 1
           fi
           export RELEASE_ID
+          echo "RELEASE_ID=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
           echo "Resolved draft release ${TAG} as release ID ${RELEASE_ID}."
           verified=0
           for attempt in {1..12}; do
@@ -639,4 +705,14 @@ jobs:
       - name: Publish the verified draft
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$TAG" --draft=false
+          RELEASE_ID: ${{ steps.verify-draft.outputs.RELEASE_ID }}
+        run: |
+          set -euo pipefail
+          # Publish the exact draft whose assets were verified by release ID,
+          # so a concurrent release edit cannot retarget the publish step.
+          if ! [[ "${RELEASE_ID:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error::verified draft release ID '${RELEASE_ID:-}' is missing or not numeric; leaving release ${TAG} unpublished"
+            exit 1
+          fi
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" -F draft=false
+          echo "Published verified draft release ${TAG} as release ID ${RELEASE_ID}."

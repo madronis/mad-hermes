@@ -512,7 +512,10 @@ mod tests {
             let mut member = bundle
                 .by_index(position)
                 .map_err(|error| format!("cannot open the zip member {position}: {error}"))?;
-            assert_eq!(member.name(), *name);
+            let member_name = member
+                .name()
+                .map_err(|error| format!("invalid zip member name at {position}: {error}"))?;
+            assert_eq!(member_name.as_ref(), *name);
             assert_eq!(member.last_modified(), Some(timestamp));
             assert_eq!(member.unix_mode(), Some(0o100_000 | *mode));
             let mut contents = Vec::new();
