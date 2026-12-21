@@ -201,7 +201,7 @@ jobs:
           cargo run --manifest-path xtask/Cargo.toml --locked -- sbom --target "$TARGET" --metadata "${METADATA_JSON}" --output sbom.cdx.json
 
       - name: Enforce SBOM guarantees (fail-closed)
-        run: bash benchmarks/verify_sbom_guarantees.sh sbom.cdx.json
+        run: env -u GH_TOKEN -u GITHUB_TOKEN cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom sbom.cdx.json
 
       - name: Package release archive and checksums
         run: |
@@ -399,7 +399,7 @@ jobs:
       - name: Enforce SBOM guarantees (fail-closed)
         run: |
           for sbom in dist/sbom-*.cdx.json; do
-            bash benchmarks/verify_sbom_guarantees.sh "$sbom"
+            env -u GH_TOKEN -u GITHUB_TOKEN cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom "$sbom"
           done
 
       - name: Verify Sigstore keyless signatures (cosign verify-blob)

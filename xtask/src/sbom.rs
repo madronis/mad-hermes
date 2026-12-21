@@ -14,13 +14,14 @@
 //! time, no environment capture, stable key order, and a UUIDv5 serial
 //! number derived from the lockfile digest.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -887,6 +888,709 @@ fn push_code_unit(code: u32, out: &mut String) {
         let digit = ((code >> shift) & 0xf) as usize;
         out.push(HEX_DIGITS[digit] as char);
     }
+}
+
+/// Maximum nesting depth accepted while walking `components[]`.
+const MAX_COMPONENT_NESTING: usize = 128;
+
+/// CycloneDX specification versions the verifier understands.
+const SUPPORTED_SPEC_VERSIONS: &[&str] = &["1.5", "1.6"];
+
+/// Exact package names (lowercase) of banned telemetry SDKs and analytics
+/// clients — the policy denylist. Matching is exact on package/runtime names
+/// and purl path components, never on substrings, so unrelated names (for
+/// example `unicode-segmentation`) cannot trigger false positives.
+const TELEMETRY_PACKAGES: &[&str] = &[
+    "sentry",
+    "sentry-sdk",
+    "sentry-cli",
+    "sentry-android",
+    "sentry-cocoa",
+    "sentry-browser",
+    "raven",
+    "raven-js",
+    "datadog",
+    "dd-trace",
+    "ddtrace",
+    "datadog-lambda",
+    "datadog-js",
+    "opentelemetry",
+    "opentelemetry-api",
+    "opentelemetry-sdk",
+    "opentelemetry-js",
+    "opentelemetry-python",
+    "opentelemetry-android",
+    "otel",
+    "otel-api",
+    "otel-sdk",
+    "posthog",
+    "posthog-js",
+    "posthog-node",
+    "posthog-python",
+    "mixpanel",
+    "mixpanel-js",
+    "mixpanel-python",
+    "amplitude",
+    "amplitude-js",
+    "amplitude-python",
+    "amplitude-node",
+    "segment",
+    "segment-io",
+    "segment-analytics",
+    "analytics",
+    "analytics-core",
+    "analytics-node",
+    "analytics-python",
+    "analytics-java",
+    "bugsnag",
+    "bugsnag-js",
+    "bugsnag-python",
+    "bugsnag-node",
+    "rollbar",
+    "rollbar-js",
+    "rollbar-python",
+    "newrelic",
+    "statsig",
+    "statsig-js",
+    "statsig-node",
+    "launchdarkly",
+    "ldclient",
+    "heap",
+    "heapio",
+    "heap-nodejs",
+    "fullstory",
+    "hotjar",
+    "gtag",
+    "ga-gtag",
+    "google-analytics",
+    "ga4",
+    "firebase-analytics",
+    "firebase-crashlytics",
+    "crashlytics",
+    "glean",
+    "telemetry",
+    "telemetry-sdk",
+    "apptelemetry",
+    "countly",
+    "matomo",
+    "moesif",
+    "moengage",
+    "clevertap",
+    "braze",
+    "kissmetrics",
+    "honeycomb",
+    "honeycomb-beeline",
+    "libhoney",
+    "beeline",
+    "beeline-node",
+    "lightstep",
+    "instana",
+    "appdynamics",
+    "dynatrace",
+    "scoutapm",
+    "elastic-apm",
+    "airbrake",
+    "airbrake-js",
+    "errbit",
+    "bugsee",
+    "aptabase",
+    "openreplay",
+    "embrace",
+    "smartlook",
+    "uxray",
+    "logrocket",
+];
+
+/// Runtime name prefixes checked with an anchored `[0-9.]*` suffix.
+const PYTHON_RUNTIME_PREFIXES: &[&str] = &["python", "cpython", "pypy"];
+/// Node.js runtime name prefixes checked with an anchored `[0-9.]*` suffix.
+const NODE_RUNTIME_PREFIXES: &[&str] = &["node", "nodejs"];
+
+/// Fully parsed `verify-sbom` invocation.
+pub(crate) enum VerifySbomCommand {
+    /// Verify the CycloneDX document at this path.
+    Check(PathBuf),
+    /// Run the built-in fixture suite covering the policy checks.
+    SelfTest,
+}
+
+/// Result of a successful verification.
+struct VerificationSummary {
+    /// Number of components inspected, at every nesting depth.
+    components: usize,
+    /// Component counts keyed by purl ecosystem.
+    purl_types: BTreeMap<String, usize>,
+}
+
+impl VerificationSummary {
+    /// Render the one-line pass summary.
+    fn line(&self) -> String {
+        let types_summary = self
+            .purl_types
+            .iter()
+            .map(|(kind, count)| format!("{kind}:{count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "PASS: {} components ({types_summary}); zero banned telemetry SDKs \
+             (denylist-checked); zero Python and zero Node.js runtime dependencies \
+             in the shipped Rust release binary",
+            self.components
+        )
+    }
+}
+
+/// Executes the `verify-sbom` subcommand.
+pub(crate) fn run_verify(command: &VerifySbomCommand) -> Result<(), String> {
+    match command {
+        VerifySbomCommand::Check(path) => {
+            let summary = verify_sbom_path(path)?;
+            println!("hermes-xtask verify-sbom: {}", summary.line());
+            Ok(())
+        }
+        VerifySbomCommand::SelfTest => self_test(),
+    }
+}
+
+/// Verifies one CycloneDX SBOM file, failing closed on read or policy errors.
+fn verify_sbom_path(path: &Path) -> Result<VerificationSummary, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    verify_sbom_text(&text).map_err(|reason| format!("{}: FAIL: {reason}", path.display()))
+}
+
+/// Verifies CycloneDX SBOM text against the release dependency policy.
+fn verify_sbom_text(text: &str) -> Result<VerificationSummary, String> {
+    let document: Value = serde_json::from_str(text)
+        .map_err(|error| format!("cannot parse SBOM as JSON: {error}"))?;
+    if !document.is_object() {
+        return Err("document is not a JSON object".to_owned());
+    }
+    if document.get("bomFormat").and_then(Value::as_str) != Some("CycloneDX") {
+        return Err("bomFormat is not CycloneDX".to_owned());
+    }
+    let Some(spec_version) = document.get("specVersion").and_then(Value::as_str) else {
+        return Err("specVersion is missing or empty".to_owned());
+    };
+    if spec_version.is_empty() {
+        return Err("specVersion is missing or empty".to_owned());
+    }
+    if !SUPPORTED_SPEC_VERSIONS.contains(&spec_version) {
+        return Err(format!(
+            "unsupported specVersion '{spec_version}' (expected one of {})",
+            SUPPORTED_SPEC_VERSIONS.join(", ")
+        ));
+    }
+    let Some(metadata) = document.get("metadata").and_then(Value::as_object) else {
+        return Err("metadata is missing".to_owned());
+    };
+    let Some(application) = metadata.get("component").and_then(Value::as_object) else {
+        return Err("metadata.component is missing".to_owned());
+    };
+    for field in ["name", "version"] {
+        let valid = application
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty());
+        if !valid {
+            return Err(format!("metadata.component.{field} is missing or empty"));
+        }
+    }
+    let Some(components) = document
+        .get("components")
+        .and_then(Value::as_array)
+        .filter(|components| !components.is_empty())
+    else {
+        return Err("components list is missing or empty".to_owned());
+    };
+
+    let mut checker = ComponentChecker::default();
+    for (index, component) in components.iter().enumerate() {
+        checker.check_component(component, &format!("components[{index}]"), 0)?;
+    }
+    Ok(checker.summary())
+}
+
+/// Accumulates component facts while recursively walking `components[]`.
+#[derive(Default)]
+struct ComponentChecker {
+    /// Number of components checked so far.
+    total: usize,
+    /// Component counts keyed by purl ecosystem.
+    purl_types: BTreeMap<String, usize>,
+}
+
+impl ComponentChecker {
+    /// Checks one component and every nested component below it.
+    fn check_component(
+        &mut self,
+        component: &Value,
+        location: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > MAX_COMPONENT_NESTING {
+            return Err("component nesting is too deep to inspect".to_owned());
+        }
+        let Some(object) = component.as_object() else {
+            return Err(format!("{location} is not an object"));
+        };
+        let Some(name) = object
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+        else {
+            return Err(format!("{location} has no name"));
+        };
+        let Some(purl) = object
+            .get("purl")
+            .and_then(Value::as_str)
+            .filter(|purl| purl.starts_with("pkg:"))
+        else {
+            return Err(format!(
+                "{location} ({name:?}) has no purl — ecosystem cannot be verified"
+            ));
+        };
+        let rest = purl.strip_prefix("pkg:").unwrap_or_default();
+        let (purl_type, path_and_more) = rest.split_once('/').unwrap_or((rest, ""));
+        *self.purl_types.entry(purl_type.to_owned()).or_insert(0) += 1;
+        if purl_type == "pypi" {
+            return Err(format!("Python runtime dependency present: {purl}"));
+        }
+        if purl_type == "npm" {
+            return Err(format!("Node.js runtime dependency present: {purl}"));
+        }
+        if purl_type != "cargo" {
+            return Err(format!(
+                "unexpected package ecosystem '{purl_type}': {purl}"
+            ));
+        }
+
+        let path_part = path_and_more
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .split('#')
+            .next()
+            .unwrap_or_default();
+        let segments: Vec<String> = path_part.split('/').map(percent_decode).collect();
+        let name_without_version = purl_package_name(&segments);
+        let mut candidates = BTreeSet::new();
+        for candidate in segments
+            .iter()
+            .map(String::as_str)
+            .chain([name_without_version.as_str(), name.trim()])
+        {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() {
+                candidates.insert(trimmed.to_lowercase());
+            }
+        }
+        if candidates
+            .iter()
+            .any(|candidate| TELEMETRY_PACKAGES.contains(&candidate.as_str()))
+        {
+            return Err(format!(
+                "banned telemetry SDK component present: {name} ({purl})"
+            ));
+        }
+        for candidate in &candidates {
+            if matches_runtime(candidate, PYTHON_RUNTIME_PREFIXES) {
+                return Err(format!("Python runtime component present: {candidate}"));
+            }
+            if matches_runtime(candidate, NODE_RUNTIME_PREFIXES) {
+                return Err(format!("Node.js runtime component present: {candidate}"));
+            }
+        }
+        if name_without_version.trim().to_lowercase() != name.trim().to_lowercase() {
+            return Err(format!(
+                "component name {name:?} does not match its purl package name \
+                 {name_without_version:?}: {purl}"
+            ));
+        }
+
+        self.total += 1;
+        if let Some(nested) = object.get("components") {
+            let Some(children) = nested.as_array() else {
+                return Err(format!(
+                    "{location} ({name:?}) has a non-list components field"
+                ));
+            };
+            for (index, child) in children.iter().enumerate() {
+                self.check_component(child, &format!("{location}.components[{index}]"), depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Produces the pass summary for the checked document.
+    fn summary(&self) -> VerificationSummary {
+        VerificationSummary {
+            components: self.total,
+            purl_types: self.purl_types.clone(),
+        }
+    }
+}
+
+/// Derives the package name a purl declares: the final path segment with any
+/// version stripped, prefixed with an npm-style `@scope` segment when present.
+fn purl_package_name(segments: &[String]) -> String {
+    let Some(last) = segments.last() else {
+        return String::new();
+    };
+    let mut name = last.split('@').next().unwrap_or_default().to_owned();
+    if segments.len() >= 2 && segments[0].starts_with('@') {
+        name = format!("{}/{name}", segments[0]);
+    }
+    name
+}
+
+/// Anchored runtime-name check: a prefix followed only by ASCII digits or dots.
+fn matches_runtime(candidate: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| {
+        candidate.strip_prefix(prefix).is_some_and(|suffix| {
+            suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        })
+    })
+}
+
+/// Decodes percent escapes exactly like a URL path component decoder: valid
+/// `%XX` triples become bytes, invalid escapes stay literal, and the resulting
+/// byte stream is decoded as UTF-8 with replacement characters for malformed
+/// sequences.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&b'%') {
+        return input.to_owned();
+    }
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) = (
+                percent_hex_digit(bytes.get(index + 1).copied()),
+                percent_hex_digit(bytes.get(index + 2).copied()),
+            )
+        {
+            decoded.push((high << 4) | low);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Returns the value of one hexadecimal digit byte, when valid.
+fn percent_hex_digit(byte: Option<u8>) -> Option<u8> {
+    let byte = byte?;
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Temporary directory removed when the self-test finishes.
+struct TempDirectory {
+    /// Directory path owned by this guard.
+    path: PathBuf,
+}
+
+impl Drop for TempDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Runs the built-in fixture suite over the same file-based verification path
+/// used by the command line.
+fn self_test() -> Result<(), String> {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let directory = std::env::temp_dir().join(format!(
+        "hermes-xtask-sbom-selftest-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+    let _cleanup = TempDirectory {
+        path: directory.clone(),
+    };
+    write_self_test_fixtures(&directory)?;
+
+    let cases = [
+        ("clean SBOM passes", "clean.json", true),
+        ("telemetry SDK rejected", "telemetry.json", false),
+        ("npm dependency rejected", "npm.json", false),
+        ("scoped npm dependency rejected", "npm-scoped.json", false),
+        ("pypi dependency rejected", "pypi.json", false),
+        ("python runtime rejected", "runtime.json", false),
+        ("node runtime rejected", "node-runtime.json", false),
+        ("purl-less component rejected", "no-purl.json", false),
+        ("empty components rejected", "empty.json", false),
+        ("invalid JSON rejected", "invalid.json", false),
+        ("missing file rejected", "does-not-exist.json", false),
+        (
+            "telemetry purl behind clean name",
+            "name-purl-mismatch.json",
+            false,
+        ),
+        ("renamed purl rejected", "renamed.json", false),
+        ("nested telemetry rejected", "nested-telemetry.json", false),
+        ("nested malformed rejected", "nested-malformed.json", false),
+        ("unsupported specVersion 9.9", "spec-9.9.json", false),
+        ("unsupported specVersion 1.4", "spec-1.4.json", false),
+        ("specVersion 1.6 accepted", "spec-1.6.json", true),
+    ];
+    let mut failures = 0_usize;
+    for (label, file, expect_success) in cases {
+        let outcome = verify_sbom_path(&directory.join(file));
+        if outcome.is_ok() == expect_success {
+            println!("self-test PASS ({label}): {file}");
+        } else {
+            eprintln!("self-test FAIL ({label}): {file}: expected success={expect_success}");
+            failures += 1;
+        }
+    }
+    if failures > 0 {
+        return Err(format!("self-test: {failures} unexpected result(s)"));
+    }
+    println!("self-test: all {} cases behaved as expected", cases.len());
+    Ok(())
+}
+
+/// Writes the self-test fixture set into `directory`.
+fn write_self_test_fixtures(directory: &Path) -> Result<(), String> {
+    let clean = fixture_clean_components();
+    write_json_fixture(directory, "clean.json", &fixture_document(&clean, "1.5"))?;
+    write_self_test_ecosystem_fixtures(directory, &clean)?;
+    write_self_test_structural_fixtures(directory, &clean)
+}
+
+/// Writes the self-test fixtures that exercise ecosystem and runtime policy.
+fn write_self_test_ecosystem_fixtures(directory: &Path, clean: &[Value]) -> Result<(), String> {
+    let mut telemetry = clean.to_vec();
+    telemetry.push(fixture_component(
+        "opentelemetry",
+        "0.27.0",
+        "pkg:cargo/opentelemetry@0.27.0",
+        None,
+    ));
+    write_json_fixture(
+        directory,
+        "telemetry.json",
+        &fixture_document(&telemetry, "1.5"),
+    )?;
+
+    let mut npm = clean.to_vec();
+    npm.push(fixture_component(
+        "left-pad",
+        "1.3.0",
+        "pkg:npm/left-pad@1.3.0",
+        None,
+    ));
+    write_json_fixture(directory, "npm.json", &fixture_document(&npm, "1.5"))?;
+
+    let mut scoped_npm = clean.to_vec();
+    scoped_npm.push(fixture_component(
+        "@posthog/node",
+        "4.2.0",
+        "pkg:npm/%40posthog/node@4.2.0",
+        None,
+    ));
+    write_json_fixture(
+        directory,
+        "npm-scoped.json",
+        &fixture_document(&scoped_npm, "1.5"),
+    )?;
+
+    let mut pypi = clean.to_vec();
+    pypi.push(fixture_component(
+        "requests",
+        "2.32.3",
+        "pkg:pypi/requests@2.32.3",
+        None,
+    ));
+    write_json_fixture(directory, "pypi.json", &fixture_document(&pypi, "1.5"))?;
+
+    let mut python_runtime = clean.to_vec();
+    python_runtime.push(fixture_component(
+        "python3.12",
+        "3.12.4",
+        "pkg:generic/python3.12@3.12.4",
+        None,
+    ));
+    write_json_fixture(
+        directory,
+        "runtime.json",
+        &fixture_document(&python_runtime, "1.5"),
+    )?;
+
+    let mut node_runtime = clean.to_vec();
+    node_runtime.push(fixture_component(
+        "node20",
+        "20.11.0",
+        "pkg:generic/node20@20.11.0",
+        None,
+    ));
+    write_json_fixture(
+        directory,
+        "node-runtime.json",
+        &fixture_document(&node_runtime, "1.5"),
+    )
+}
+
+/// Writes the self-test fixtures that exercise structural and naming policy.
+fn write_self_test_structural_fixtures(directory: &Path, clean: &[Value]) -> Result<(), String> {
+    write_json_fixture(
+        directory,
+        "no-purl.json",
+        &fixture_document(
+            &[json!({"type": "library", "name": "mystery", "version": "1.0.0"})],
+            "1.5",
+        ),
+    )?;
+    write_json_fixture(directory, "empty.json", &fixture_document(&[], "1.5"))?;
+
+    let mut name_purl_mismatch = clean.to_vec();
+    name_purl_mismatch.push(fixture_component(
+        "metrics-helper",
+        "1.0.0",
+        "pkg:cargo/opentelemetry@0.27.0",
+        None,
+    ));
+    write_json_fixture(
+        directory,
+        "name-purl-mismatch.json",
+        &fixture_document(&name_purl_mismatch, "1.5"),
+    )?;
+
+    let mut renamed = clean.to_vec();
+    renamed.push(fixture_component(
+        "renamed-crate",
+        "1.0.0",
+        "pkg:cargo/serde@1.0.210",
+        None,
+    ));
+    write_json_fixture(
+        directory,
+        "renamed.json",
+        &fixture_document(&renamed, "1.5"),
+    )?;
+
+    let mut nested_telemetry = clean.to_vec();
+    nested_telemetry.push(fixture_component(
+        "shim",
+        "0.1.0",
+        "pkg:cargo/shim@0.1.0",
+        Some(vec![fixture_component(
+            "opentelemetry",
+            "0.27.0",
+            "pkg:cargo/opentelemetry@0.27.0",
+            None,
+        )]),
+    ));
+    write_json_fixture(
+        directory,
+        "nested-telemetry.json",
+        &fixture_document(&nested_telemetry, "1.5"),
+    )?;
+
+    let mut nested_malformed = clean.to_vec();
+    nested_malformed.push(fixture_component(
+        "shim",
+        "0.1.0",
+        "pkg:cargo/shim@0.1.0",
+        Some(vec![
+            json!({"type": "library", "name": "mystery", "version": "1.0.0"}),
+        ]),
+    ));
+    write_json_fixture(
+        directory,
+        "nested-malformed.json",
+        &fixture_document(&nested_malformed, "1.5"),
+    )?;
+
+    write_json_fixture(directory, "spec-9.9.json", &fixture_document(clean, "9.9"))?;
+    write_json_fixture(directory, "spec-1.4.json", &fixture_document(clean, "1.4"))?;
+    write_json_fixture(directory, "spec-1.6.json", &fixture_document(clean, "1.6"))?;
+    fs::write(directory.join("invalid.json"), "{ this is not json ")
+        .map_err(|error| format!("cannot write invalid.json: {error}"))?;
+    Ok(())
+}
+
+/// Writes one pretty-printed JSON fixture.
+fn write_json_fixture(directory: &Path, name: &str, value: &Value) -> Result<(), String> {
+    let rendered = serde_json::to_vec_pretty(value)
+        .map_err(|error| format!("cannot serialize {name}: {error}"))?;
+    fs::write(directory.join(name), rendered)
+        .map_err(|error| format!("cannot write {name}: {error}"))
+}
+
+/// Builds the default application component for self-test documents.
+fn fixture_application() -> Value {
+    json!({
+        "bom-ref": "pkg:cargo/hermes@0.1.0",
+        "type": "application",
+        "name": "hermes",
+        "version": "0.1.0",
+        "purl": "pkg:cargo/hermes@0.1.0"
+    })
+}
+
+/// Builds a complete self-test CycloneDX document.
+fn fixture_document(components: &[Value], spec_version: &str) -> Value {
+    let application = fixture_application();
+    json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": spec_version,
+        "version": 1,
+        "metadata": {"component": application},
+        "components": components
+    })
+}
+
+/// Builds one self-test component entry, optionally with nested components.
+fn fixture_component(name: &str, version: &str, purl: &str, nested: Option<Vec<Value>>) -> Value {
+    let mut component = json!({
+        "type": "library",
+        "name": name,
+        "version": version,
+        "purl": purl
+    });
+    if let Some(children) = nested {
+        component["components"] = Value::Array(children);
+    }
+    component
+}
+
+/// Builds the three-component clean self-test baseline.
+fn fixture_clean_components() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "library",
+            "name": "async-trait",
+            "version": "0.1.89",
+            "purl": "pkg:cargo/async-trait@0.1.89"
+        }),
+        json!({
+            "type": "library",
+            "name": "unicode-segmentation",
+            "version": "1.12.0",
+            "purl": "pkg:cargo/unicode-segmentation@1.12.0"
+        }),
+        json!({
+            "type": "library",
+            "name": "tracing",
+            "version": "0.1.41",
+            "purl": "pkg:cargo/tracing@0.1.41"
+        }),
+    ]
 }
 
 #[cfg(test)]
@@ -1786,5 +2490,203 @@ checksum = "1111111111111111111111111111111111111111111111111111111111111111"
         assert_eq!(written, GOLDEN_FULL);
         let _ = fs::remove_dir_all(&directory);
         Ok(())
+    }
+
+    fn verified(document: &Value) -> Result<VerificationSummary, String> {
+        verify_sbom_text(&document.to_string())
+    }
+
+    fn assert_rejected(document: &Value) {
+        assert!(
+            verified(document).is_err(),
+            "expected the SBOM to be rejected"
+        );
+    }
+
+    #[test]
+    fn verify_sbom_accepts_a_clean_document() {
+        let document = fixture_document(&fixture_clean_components(), "1.5");
+        match verified(&document) {
+            Ok(summary) => {
+                assert_eq!(summary.components, 3);
+                assert_eq!(summary.purl_types.get("cargo"), Some(&3));
+            }
+            Err(error) => panic!("expected a clean SBOM to pass: {error}"),
+        }
+    }
+
+    #[test]
+    fn verify_sbom_rejects_denylisted_telemetry_packages() {
+        let mut components = fixture_clean_components();
+        components.push(fixture_component(
+            "opentelemetry",
+            "0.27.0",
+            "pkg:cargo/opentelemetry@0.27.0",
+            None,
+        ));
+        assert_rejected(&fixture_document(&components, "1.5"));
+    }
+
+    #[test]
+    fn verify_sbom_rejects_npm_and_scoped_npm_packages() {
+        let mut npm = fixture_clean_components();
+        npm.push(fixture_component(
+            "left-pad",
+            "1.3.0",
+            "pkg:npm/left-pad@1.3.0",
+            None,
+        ));
+        assert_rejected(&fixture_document(&npm, "1.5"));
+
+        let mut scoped = fixture_clean_components();
+        scoped.push(fixture_component(
+            "@posthog/node",
+            "4.2.0",
+            "pkg:npm/%40posthog/node@4.2.0",
+            None,
+        ));
+        assert_rejected(&fixture_document(&scoped, "1.5"));
+    }
+
+    #[test]
+    fn verify_sbom_rejects_pypi_packages() {
+        let mut components = fixture_clean_components();
+        components.push(fixture_component(
+            "requests",
+            "2.32.3",
+            "pkg:pypi/requests@2.32.3",
+            None,
+        ));
+        assert_rejected(&fixture_document(&components, "1.5"));
+    }
+
+    #[test]
+    fn verify_sbom_rejects_python_and_node_runtime_components() {
+        let mut python = fixture_clean_components();
+        python.push(fixture_component(
+            "python3.12",
+            "3.12.4",
+            "pkg:cargo/python3.12@3.12.4",
+            None,
+        ));
+        assert_rejected(&fixture_document(&python, "1.5"));
+
+        let mut node = fixture_clean_components();
+        node.push(fixture_component(
+            "node20",
+            "20.11.0",
+            "pkg:cargo/node20@20.11.0",
+            None,
+        ));
+        assert_rejected(&fixture_document(&node, "1.5"));
+    }
+
+    #[test]
+    fn verify_sbom_rejects_purl_less_and_empty_component_sets() {
+        assert_rejected(&fixture_document(
+            &[json!({"type": "library", "name": "mystery", "version": "1.0.0"})],
+            "1.5",
+        ));
+        assert_rejected(&fixture_document(&[], "1.5"));
+    }
+
+    #[test]
+    fn verify_sbom_rejects_invalid_json_and_missing_files() {
+        assert!(
+            verify_sbom_text("{ this is not json ").is_err(),
+            "expected invalid JSON to be rejected"
+        );
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let missing = std::env::temp_dir().join(format!(
+            "hermes-xtask-sbom-missing-{}-{unique}.json",
+            std::process::id()
+        ));
+        assert!(
+            verify_sbom_path(&missing).is_err(),
+            "expected a missing file to be rejected"
+        );
+    }
+
+    #[test]
+    fn verify_sbom_rejects_renamed_purls_and_name_mismatches() {
+        let mut telemetry = fixture_clean_components();
+        telemetry.push(fixture_component(
+            "metrics-helper",
+            "1.0.0",
+            "pkg:cargo/opentelemetry@0.27.0",
+            None,
+        ));
+        assert_rejected(&fixture_document(&telemetry, "1.5"));
+
+        let mut renamed = fixture_clean_components();
+        renamed.push(fixture_component(
+            "renamed-crate",
+            "1.0.0",
+            "pkg:cargo/serde@1.0.210",
+            None,
+        ));
+        assert_rejected(&fixture_document(&renamed, "1.5"));
+    }
+
+    #[test]
+    fn verify_sbom_rejects_nested_telemetry_and_nested_malformed_entries() {
+        let mut telemetry = fixture_clean_components();
+        telemetry.push(fixture_component(
+            "shim",
+            "0.1.0",
+            "pkg:cargo/shim@0.1.0",
+            Some(vec![fixture_component(
+                "opentelemetry",
+                "0.27.0",
+                "pkg:cargo/opentelemetry@0.27.0",
+                None,
+            )]),
+        ));
+        assert_rejected(&fixture_document(&telemetry, "1.5"));
+
+        let mut malformed = fixture_clean_components();
+        malformed.push(fixture_component(
+            "shim",
+            "0.1.0",
+            "pkg:cargo/shim@0.1.0",
+            Some(vec![
+                json!({"type": "library", "name": "mystery", "version": "1.0.0"}),
+            ]),
+        ));
+        assert_rejected(&fixture_document(&malformed, "1.5"));
+    }
+
+    #[test]
+    fn verify_sbom_rejects_unsupported_spec_versions_and_accepts_1_6() {
+        for version in ["9.9", "1.4"] {
+            match verified(&fixture_document(&fixture_clean_components(), version)) {
+                Ok(_) => panic!("expected specVersion {version} to be rejected"),
+                Err(error) => assert!(error.contains("unsupported specVersion")),
+            }
+        }
+        match verified(&fixture_document(&fixture_clean_components(), "1.6")) {
+            Ok(summary) => assert_eq!(summary.components, 3),
+            Err(error) => panic!("expected specVersion 1.6 to pass: {error}"),
+        }
+    }
+
+    #[test]
+    fn verify_sbom_decodes_percent_escaped_purl_segments() {
+        let mut components = fixture_clean_components();
+        components.push(fixture_component(
+            "%6Fpentelemetry",
+            "0.27.0",
+            "pkg:cargo/%6Fpentelemetry@0.27.0",
+            None,
+        ));
+        match verified(&fixture_document(&components, "1.5")) {
+            Ok(_) => panic!("expected the decoded telemetry package to be rejected"),
+            Err(error) => assert!(error.contains("banned telemetry SDK component present")),
+        }
+        assert_eq!(percent_decode("%E4%B8%AD"), "中");
+        assert_eq!(percent_decode("a%ZZb"), "a%ZZb");
+        assert_eq!(percent_decode("x%2fy"), "x/y");
     }
 }

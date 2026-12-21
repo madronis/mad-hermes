@@ -53,6 +53,22 @@ const MCP_STDIO_INHERITED_ENV: &[&str] = &[
     "HERMES_EXTRA_CA_CERT",
 ];
 
+/// Apply the explicit transport environment first, then the allowlisted host
+/// environment, so a server configuration can never shadow host-owned values
+/// such as `HOME`, `TMPDIR`, `USER`, `TERM`, or `PATH`.
+fn apply_stdio_environment<I>(
+    command: &mut Command,
+    environment: &BTreeMap<String, zeroize::Zeroizing<String>>,
+    inherited: I,
+) where
+    I: IntoIterator<Item = (&'static str, std::ffi::OsString)>,
+{
+    command.envs(environment.iter().map(|(key, value)| (key, value.as_str())));
+    for (key, value) in inherited {
+        command.env(key, value);
+    }
+}
+
 const RESERVED_BUILTIN_TOOL_NAMES: &[&str] = &[
     "terminal",
     "process_manage",
@@ -1080,16 +1096,10 @@ impl McpStdioClient {
         }
         let mut process = Command::new(&self.command);
         process.args(&self.args).env_clear();
-        for key in MCP_STDIO_INHERITED_ENV {
-            if let Some(value) = std::env::var_os(key) {
-                process.env(key, value);
-            }
-        }
-        process.envs(
-            self.environment
-                .iter()
-                .map(|(key, value)| (key, value.as_str())),
-        );
+        let inherited = MCP_STDIO_INHERITED_ENV
+            .iter()
+            .filter_map(|key| std::env::var_os(*key).map(|value| (*key, value)));
+        apply_stdio_environment(&mut process, &self.environment, inherited);
         #[cfg(unix)]
         process.process_group(0);
         let mut child = process
@@ -2678,6 +2688,52 @@ mod tests {
             assert!(!err.to_string().contains("/tmp/evil.so"), "{err}");
             assert!(!err.to_string().contains("bad\nvalue"), "{err}");
         }
+    }
+
+    #[test]
+    fn stdio_environment_inherited_keys_override_explicit_entries() {
+        let environment = BTreeMap::from([
+            (
+                "HOME".to_owned(),
+                zeroize::Zeroizing::new("/explicit/home".to_owned()),
+            ),
+            (
+                "LANG".to_owned(),
+                zeroize::Zeroizing::new("explicit-lang".to_owned()),
+            ),
+            (
+                "CUSTOM_TOKEN".to_owned(),
+                zeroize::Zeroizing::new("explicit-value".to_owned()),
+            ),
+        ]);
+        let mut command = Command::new("git");
+        apply_stdio_environment(
+            &mut command,
+            &environment,
+            [
+                ("HOME", std::ffi::OsString::from("/host/home")),
+                ("LANG", std::ffi::OsString::from("C")),
+            ],
+        );
+        let values: BTreeMap<String, Option<String>> = command
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            values.get("HOME").and_then(Option::as_deref),
+            Some("/host/home")
+        );
+        assert_eq!(values.get("LANG").and_then(Option::as_deref), Some("C"));
+        assert_eq!(
+            values.get("CUSTOM_TOKEN").and_then(Option::as_deref),
+            Some("explicit-value")
+        );
     }
 
     #[tokio::test]

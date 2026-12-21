@@ -260,7 +260,7 @@ jobs:
           scripts/gen-parity-pages.sh --check
           scripts/check-containerfile.sh
           scripts/check-oci-smoke.sh --self-test
-          benchmarks/verify_sbom_guarantees.sh --self-test
+          env -u GH_TOKEN -u GITHUB_TOKEN cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom --self-test
           benchmarks/bench_hermes.sh --self-test
           scripts/test_install.sh
 

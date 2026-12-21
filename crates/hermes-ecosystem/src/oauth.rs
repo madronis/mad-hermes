@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration as TimeDuration, OffsetDateTime, UtcOffset};
 use url::Url;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::support::{
     DEFAULT_HTTP_TIMEOUT_SECS, read_bounded_bytes, reject_redirect, resolve_and_build_client,
@@ -462,6 +462,13 @@ const fn default_device_interval() -> u64 {
     DEFAULT_DEVICE_POLL_INTERVAL_SECS
 }
 
+impl Drop for WireDeviceCodeResponse {
+    fn drop(&mut self) {
+        self.device_code.zeroize();
+        self.user_code.zeroize();
+    }
+}
+
 #[derive(Deserialize)]
 struct WireTokenResponse {
     access_token: String,
@@ -473,6 +480,15 @@ struct WireTokenResponse {
     scope: Option<String>,
     #[serde(default)]
     expires_in: Option<i64>,
+}
+
+impl Drop for WireTokenResponse {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+        if let Some(refresh_token) = self.refresh_token.as_mut() {
+            refresh_token.zeroize();
+        }
+    }
 }
 
 fn default_token_type() -> String {
@@ -604,7 +620,7 @@ impl OAuthClient {
         if !status.is_success() {
             return Err(parse_oauth_error(status, &body, &[]));
         }
-        let wire: WireDeviceCodeResponse = serde_json::from_slice(&body)?;
+        let mut wire: WireDeviceCodeResponse = serde_json::from_slice(&body)?;
         if wire.device_code.is_empty() || wire.user_code.is_empty() {
             return Err(HermesError::Protocol(
                 "device authorization response missing device_code or user_code".to_owned(),
@@ -622,9 +638,11 @@ impl OAuthClient {
                 validate_verification_uri(raw, "verification_uri_complete", self.allow_private)
             })
             .transpose()?;
+        let device_code = std::mem::take(&mut wire.device_code);
+        let user_code = std::mem::take(&mut wire.user_code);
         Ok(DeviceCodeResponse {
-            device_code: Zeroizing::new(wire.device_code),
-            user_code: wire.user_code,
+            device_code: Zeroizing::new(device_code),
+            user_code,
             verification_uri,
             verification_uri_complete,
             expires_in: wire.expires_in,
@@ -813,7 +831,7 @@ impl OAuthClient {
         &self,
         raw_url: &str,
         form: &[(&str, &str)],
-    ) -> HermesResult<(reqwest::StatusCode, Vec<u8>)> {
+    ) -> HermesResult<(reqwest::StatusCode, Zeroizing<Vec<u8>>)> {
         let explicit_secrets: Vec<&str> = form
             .iter()
             .filter(|(key, value)| {
@@ -838,7 +856,7 @@ impl OAuthClient {
             })?;
         reject_redirect(&response)?;
         let status = response.status();
-        let body = read_bounded_bytes(response, MAX_OAUTH_RESPONSE_BYTES).await?;
+        let body = Zeroizing::new(read_bounded_bytes(response, MAX_OAUTH_RESPONSE_BYTES).await?);
         Ok((status, body))
     }
 }
@@ -990,24 +1008,26 @@ fn parse_token_response(
     if !status.is_success() {
         return Err(parse_oauth_error(status, body, explicit_secrets));
     }
-    let wire: WireTokenResponse = serde_json::from_slice(body)?;
+    let mut wire: WireTokenResponse = serde_json::from_slice(body)?;
     if wire.access_token.trim().is_empty() {
         return Err(HermesError::Protocol(
             "OAuth token response contained an empty access_token".to_owned(),
         ));
     }
     let expires_at = wire.expires_in.map(token_expiry).transpose()?;
-    let refresh_token = wire
-        .refresh_token
+    let access_token = std::mem::take(&mut wire.access_token);
+    let refresh_token = std::mem::take(&mut wire.refresh_token)
         .filter(|tok| !tok.is_empty())
         .map(Zeroizing::new)
         .or(fallback_refresh);
+    let token_type = std::mem::take(&mut wire.token_type);
+    let scope = std::mem::take(&mut wire.scope);
 
     Ok(OAuthTokenSet {
-        access_token: Zeroizing::new(wire.access_token),
+        access_token: Zeroizing::new(access_token),
         refresh_token,
-        token_type: wire.token_type,
-        scope: wire.scope,
+        token_type,
+        scope,
         expires_at,
     })
 }

@@ -605,6 +605,12 @@ impl WorktreeManager {
 
     /// Capture the unified diff (`git diff HEAD`) inside worktree `name`, optionally writing
     /// the patch atomically to `output_path`.
+    ///
+    /// Caller path-trust contract: `name` must identify an existing worktree managed by this
+    /// manager; it is resolved through the registry and [`PathPolicy`] rooted at the worktrees
+    /// base, so repository content never selects the Git working directory. `output_path` is
+    /// the caller's own trusted destination, never derived from the captured diff: the write
+    /// refuses symlink targets and creates the parent as a private directory.
     pub async fn archive_diff(
         &self,
         name: &str,
@@ -726,8 +732,9 @@ where
 }
 
 /// Build an argv-only `git` [`Command`] with a cleared, allowlisted environment,
-/// disabled repository hooks/fsmonitor/sshCommand, null stdin, piped stdout/stderr,
-/// dedicated Unix process group, and `kill_on_drop(true)`.
+/// disabled repository hooks/fsmonitor/sshCommand/network file transport, a
+/// non-interactive pager, null stdin, piped stdout/stderr, dedicated Unix process
+/// group, and `kill_on_drop(true)`.
 pub(crate) fn build_git_command(cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.args([
@@ -737,6 +744,10 @@ pub(crate) fn build_git_command(cwd: &Path, args: &[&str]) -> Command {
         "core.fsmonitor=false",
         "-c",
         "core.sshCommand=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "protocol.file.allow=never",
     ])
     .args(args)
     .current_dir(cwd)
@@ -1664,6 +1675,11 @@ mod ownership_tests {
         assert!(
             args.windows(2)
                 .any(|w| w == ["-c", "core.sshCommand=false"])
+        );
+        assert!(args.windows(2).any(|w| w == ["-c", "core.pager=cat"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", "protocol.file.allow=never"])
         );
         assert_eq!(args.last().map(String::as_str), Some("status"));
     }

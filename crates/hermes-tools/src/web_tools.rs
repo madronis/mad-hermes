@@ -526,8 +526,9 @@ impl WebSearchTool {
         let status = response.status().as_u16();
         let body = read_bounded_response(response, secrets).await?;
         let text = String::from_utf8_lossy(&body.bytes);
-        let payload = serde_json::from_slice::<Value>(&body.bytes)
+        let mut payload = serde_json::from_slice::<Value>(&body.bytes)
             .unwrap_or_else(|_| json!({"text": text.trim()}));
+        sanitize_payload_value(&mut payload);
         json_output(json!({
             "query": query,
             "status": "ok",
@@ -1039,6 +1040,36 @@ fn scrub_inline_text(input: &str) -> String {
 fn sanitize_result_text(input: &str, max_chars: usize) -> String {
     let cleaned = scrub_inline_text(input);
     cleaned.chars().take(max_chars).collect()
+}
+
+/// Strip bidi/formatting controls while preserving ordinary whitespace so
+/// custom-endpoint payloads keep their JSON/text structure.
+fn sanitize_payload_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|character| {
+            (*character == '\n' || *character == '\r' || *character == '\t')
+                || (!character.is_control() && !crate::mcp::is_dangerous_invisible(*character))
+        })
+        .collect()
+}
+
+/// Recursively sanitize every string value in a custom-endpoint response.
+fn sanitize_payload_value(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = sanitize_payload_text(text),
+        Value::Array(items) => {
+            for item in items {
+                sanitize_payload_value(item);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                sanitize_payload_value(field);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 fn sanitize_result_url(raw: &str) -> Option<String> {
@@ -1864,6 +1895,44 @@ mod tests {
         assert!(!err.contains("synthetic-search-secret-999"), "{err}");
         assert!(!err.contains("apikey="), "{err}");
         assert!(!err.contains(&format!("http://{addr}/fail")), "{err}");
+    }
+
+    #[tokio::test]
+    async fn custom_endpoint_payload_text_strips_bidi_and_control_characters() {
+        use axum::routing::get;
+
+        let app = Router::new().route(
+            "/search",
+            get(|| async {
+                Json(json!({
+                    "results": [{
+                        "title": "safe\u{202e}title\u{200b}",
+                        "snippet": "line one\nline two\u{7}end"
+                    }],
+                    "nested": {"deep": "a\u{202d}b\u{1b}c"},
+                    "count": 1
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path(), SecretScope::in_memory());
+        let tool =
+            WebSearchTool::new_allow_private(Some(format!("http://{addr}/search?q={{query}}")));
+        let result = tool.execute(json!({"query": "rust"}), &ctx).await.unwrap();
+        let response = &result.metadata["response"];
+        assert_eq!(response["results"][0]["title"], "safetitle");
+        assert_eq!(response["results"][0]["snippet"], "line one\nline twoend");
+        assert_eq!(response["nested"]["deep"], "abc");
+        assert_eq!(response["count"], 1);
+        for forbidden in ['\u{202e}', '\u{200b}', '\u{202d}', '\u{1b}', '\u{7}'] {
+            assert!(!result.output.contains(forbidden), "{forbidden:?}");
+        }
     }
 
     #[tokio::test]

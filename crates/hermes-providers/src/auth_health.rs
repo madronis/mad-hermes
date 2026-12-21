@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use hermes_security::Redactor;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// Providers whose OAuth grant health is tracked by the status surface.
 pub const WATCHED_OAUTH_PROVIDERS: &[&str] = &["openai-codex", "anthropic", "nous"];
@@ -132,8 +133,8 @@ impl AuthEvalError {
 /// A usable credential returned by a successful refresh.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RefreshedCredential {
-    /// Bearer access token; never included in debug output.
-    pub access_token: String,
+    /// Bearer access token; zeroized on drop and never included in debug output.
+    access_token: Zeroizing<String>,
     /// Optional provider base URL associated with the token.
     pub base_url: Option<String>,
 }
@@ -143,7 +144,7 @@ impl RefreshedCredential {
     #[must_use]
     pub fn new(access_token: impl Into<String>) -> Self {
         Self {
-            access_token: access_token.into(),
+            access_token: Zeroizing::new(access_token.into()),
             base_url: None,
         }
     }
@@ -155,7 +156,7 @@ impl RefreshedCredential {
             .map(|url| url.trim().to_owned())
             .filter(|url| !url.is_empty());
         Self {
-            access_token: access_token.into(),
+            access_token: Zeroizing::new(access_token.into()),
             base_url,
         }
     }
@@ -172,13 +173,13 @@ impl RefreshedCredential {
     /// Return the bearer access token.
     #[must_use]
     pub fn access_token(&self) -> &str {
-        &self.access_token
+        self.access_token.as_str()
     }
 
     /// Return the bearer access token.
     #[must_use]
     pub fn token(&self) -> &str {
-        &self.access_token
+        self.access_token.as_str()
     }
 
     /// Return the optional provider base URL.
@@ -201,7 +202,7 @@ impl RefreshedCredential {
             .map(|url| url.trim().to_owned())
             .filter(|url| !url.is_empty());
         Some(Self {
-            access_token: access_token.to_owned(),
+            access_token: Zeroizing::new(access_token.to_owned()),
             base_url,
         })
     }
@@ -1066,7 +1067,7 @@ mod tests {
             self.probe_calls
                 .lock()
                 .expect("probe calls")
-                .push((provider.to_owned(), credential.access_token.clone()));
+                .push((provider.to_owned(), credential.access_token().to_owned()));
             self.probe_results
                 .lock()
                 .expect("probe queue")

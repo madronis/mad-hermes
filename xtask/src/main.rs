@@ -18,7 +18,7 @@ mod sbom;
 
 use crate::ci::CiError;
 use crate::package::PackageCommand;
-use crate::sbom::SbomCommand;
+use crate::sbom::{SbomCommand, VerifySbomCommand};
 
 /// Exit status for command-line misuse, matching the reference parser.
 const USAGE_EXIT: u8 = 2;
@@ -39,6 +39,8 @@ Subcommands:
   sbom                 Generate the deterministic CycloneDX 1.5 SBOM for
                        the hermes release binary from the pinned
                        release inputs.
+  verify-sbom          Verify a CycloneDX 1.5/1.6 SBOM against the
+                       telemetry, Python, and Node.js dependency policy.
   package              Package the hermes release archive, staged SBOM,
                        and checksums for one target.
   workspace-version    Read a [workspace.package] field of the workspace
@@ -62,6 +64,11 @@ Options (sbom):
   --toolchain-file <PATH>   pinned toolchain file [default: rust-toolchain.toml]
   --toolchain <PATH>        alias for --toolchain-file
   --output <PATH>           output path, or - for standard output [default: -]
+  --help                    print this help
+
+Options (verify-sbom):
+  <PATH>                    CycloneDX SBOM file to verify (required)
+  --self-test               run the built-in fixture suite
   --help                    print this help
 
 Options (package):
@@ -125,6 +132,7 @@ fn run(arguments: &[String]) -> Result<(), Failure> {
     };
     match subcommand.as_str() {
         "sbom" => sbom::run(&parse_sbom_args(rest)?).map_err(Failure::Fatal),
+        "verify-sbom" => sbom::run_verify(&parse_verify_sbom_args(rest)?).map_err(Failure::Fatal),
         "package" => package::run(&parse_package_args(rest)?).map_err(Failure::Fatal),
         "workspace-version"
         | "release-manifest"
@@ -251,6 +259,41 @@ fn parse_sbom_args(tokens: &[String]) -> Result<SbomCommand, Failure> {
         toolchain,
         output,
     })
+}
+
+/// Parses the `verify-sbom` subcommand arguments: one SBOM path or
+/// `--self-test`.
+fn parse_verify_sbom_args(tokens: &[String]) -> Result<VerifySbomCommand, Failure> {
+    // The reference parser exits successfully wherever --help appears.
+    if tokens
+        .iter()
+        .any(|token| token == "--help" || token == "-h")
+    {
+        print!("{USAGE}");
+        std::process::exit(0);
+    }
+    let mut path: Option<PathBuf> = None;
+    let mut self_test = false;
+    for token in tokens {
+        let token = token.as_str();
+        if token == "--self-test" && !self_test && path.is_none() {
+            self_test = true;
+            continue;
+        }
+        if token.starts_with('-') || self_test || path.is_some() {
+            return Err(Failure::Usage(format!("unrecognized argument `{token}`")));
+        }
+        path = Some(PathBuf::from(token));
+    }
+    if self_test {
+        return Ok(VerifySbomCommand::SelfTest);
+    }
+    match path {
+        Some(path) => Ok(VerifySbomCommand::Check(path)),
+        None => Err(Failure::Usage(
+            "missing required SBOM path (see --help)".to_owned(),
+        )),
+    }
 }
 
 /// Parses the `package` subcommand options, mirroring the reference
@@ -530,9 +573,41 @@ mod tests {
     #[test]
     fn dispatches_subcommands() {
         assert!(run(&tokens(&["sbom", "--target"])).is_err());
+        assert!(run(&tokens(&["verify-sbom"])).is_err());
         assert!(run(&tokens(&["package", "--target"])).is_err());
         assert!(run(&tokens(&["unknown"])).is_err());
         assert!(run(&tokens(&[])).is_err());
+    }
+
+    #[test]
+    fn parses_verify_sbom_path_and_self_test() {
+        match parse_verify_sbom_args(&tokens(&["sbom.cdx.json"])) {
+            Ok(VerifySbomCommand::Check(path)) => {
+                assert_eq!(path, PathBuf::from("sbom.cdx.json"));
+            }
+            Ok(VerifySbomCommand::SelfTest) | Err(_) => {
+                panic!("expected an SBOM path invocation");
+            }
+        }
+        match parse_verify_sbom_args(&tokens(&["--self-test"])) {
+            Ok(VerifySbomCommand::SelfTest) => {}
+            Ok(VerifySbomCommand::Check(_)) | Err(_) => {
+                panic!("expected the self-test invocation");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_verify_sbom_misuse() {
+        let cases: [&[&str]; 3] = [&[], &["--verbose"], &["one.json", "two.json"]];
+        for bad in cases {
+            match parse_verify_sbom_args(&tokens(bad)) {
+                Err(Failure::Usage(_)) => {}
+                Ok(_) | Err(Failure::Fatal(_) | Failure::Retryable(_)) => {
+                    panic!("expected a usage error for {bad:?}");
+                }
+            }
+        }
     }
 
     #[test]
