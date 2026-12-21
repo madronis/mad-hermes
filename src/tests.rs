@@ -2625,6 +2625,35 @@ mod driver_tests {
     }
 
     #[test]
+    fn gateway_email_trust_env_flag_requires_explicit_opt_in() {
+        let config = HermesConfig::default().gateway;
+        assert!(!config.email_trust_from_header);
+        assert!(
+            !commands::apply_gateway_env_settings(config.clone(), &SecretScope::in_memory())
+                .email_trust_from_header
+        );
+
+        for raw in ["true", "TRUE", "  TrUe  ", "1", " 1 "] {
+            let mut secrets = SecretScope::in_memory();
+            secrets.set("EMAIL_TRUST_FROM_HEADER", raw).unwrap();
+            assert!(
+                commands::apply_gateway_env_settings(config.clone(), &secrets)
+                    .email_trust_from_header,
+                "opt-in value rejected: {raw:?}"
+            );
+        }
+        for raw in ["", "   ", "false", "0", "yes", "on", "2", "true-ish"] {
+            let mut secrets = SecretScope::in_memory();
+            secrets.set("EMAIL_TRUST_FROM_HEADER", raw).unwrap();
+            assert!(
+                !commands::apply_gateway_env_settings(config.clone(), &secrets)
+                    .email_trust_from_header,
+                "non-opt-in value accepted: {raw:?}"
+            );
+        }
+    }
+
+    #[test]
     fn telegram_security_env_flags_parse_and_default_safely() {
         let secrets = SecretScope::in_memory();
         let defaults = commands::apply_telegram_poller_env_settings(

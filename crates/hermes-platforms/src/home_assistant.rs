@@ -12,6 +12,9 @@
 //!   are restricted to the `notify` domain so only notification services
 //!   can ever be invoked;
 //! - inbound payloads are bounded in event count and text size;
+//! - inbound webhook events are classified as shared (`group`) chats and keyed
+//!   by the validated `entity_id` (or notify target) so distinct household
+//!   devices never share a session or gain private-chat privileges;
 //! - the Home Assistant base URL is SSRF-validated, resolved, and
 //!   address-pinned with redirects disabled;
 //! - the long-lived access token is held in [`Zeroizing`] and never rendered by
@@ -43,6 +46,9 @@ use crate::{
 
 /// Stable lowercase platform label.
 pub const HOME_ASSISTANT_PLATFORM: &str = "home_assistant";
+
+/// Shared chat kind for every inbound Home Assistant webhook event.
+const HOME_ASSISTANT_CHAT_TYPE: &str = "group";
 
 /// Maximum UTF-8 characters per notification chunk.
 pub const HOME_ASSISTANT_MAX_MESSAGE_CHARS: usize = 4_096;
@@ -911,7 +917,10 @@ fn home_assistant_timestamp(raw: Option<&Value>) -> OffsetDateTime {
 /// Parse an authenticated Home Assistant relay event or bounded `events` batch.
 ///
 /// Entity and user IDs, message text, event ID, and timestamp are required.
-/// The event ID is scoped by canonical entity for replay protection.
+/// Every event is classified as a shared `group` chat keyed by the validated
+/// entity or notify target, so distinct entities never share a session or
+/// private-chat privileges. The event ID is scoped by canonical entity for
+/// replay protection.
 ///
 /// # Errors
 /// Returns `TooManyItems` when a batch exceeds the inspection cap.
@@ -982,8 +991,8 @@ fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebho
     Some(crate::webhook::InboundWebhook {
         sender_id: Some(sender_id.to_owned()),
         channel_id: Some(channel_id.to_owned()),
-        chat_type: Some("dm".to_owned()),
-        reported_chat_type: crate::webhook::reported_chat_type(Some("dm")),
+        chat_type: Some(HOME_ASSISTANT_CHAT_TYPE.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(HOME_ASSISTANT_CHAT_TYPE)),
         event_id: Some(event_id),
         text: text.to_owned(),
         timestamp,
@@ -1315,6 +1324,74 @@ mod tests {
                 .unwrap()
                 .len(),
             0
+        );
+    }
+
+    #[test]
+    fn gateway_events_are_shared_chats_keyed_by_validated_entity() {
+        let batch = parse_gateway_webhook(&serde_json::json!({
+            "events": [
+                {
+                    "entity_id": "light.kitchen",
+                    "user_id": "user_1",
+                    "message": "turn on the kitchen light",
+                    "event_id": "event-kitchen",
+                    "timestamp": "2023-11-14T22:13:20Z"
+                },
+                {
+                    "event": {
+                        "entity_id": "switch.garage",
+                        "user_id": "user_1",
+                        "message": "close the garage door",
+                        "event_id": "event-garage",
+                        "timestamp": "2023-11-14T22:13:21Z"
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(batch.len(), 2);
+        for message in &batch {
+            assert_eq!(message.chat_type.as_deref(), Some("group"));
+            assert_eq!(message.reported_chat_type.as_deref(), Some("group"));
+            assert_eq!(message.sender_id.as_deref(), Some("user_1"));
+        }
+        assert_eq!(batch[0].channel_id.as_deref(), Some("light.kitchen"));
+        assert_eq!(batch[1].channel_id.as_deref(), Some("switch.garage"));
+        assert_ne!(batch[0].channel_id, batch[1].channel_id);
+        let kitchen_event = format!("{}:light.kitchen:event-kitchen", "light.kitchen".len());
+        let garage_event = format!("{}:switch.garage:event-garage", "switch.garage".len());
+        assert_eq!(batch[0].event_id.as_deref(), Some(kitchen_event.as_str()));
+        assert_eq!(batch[1].event_id.as_deref(), Some(garage_event.as_str()));
+
+        let notify = parse_gateway_webhook(&serde_json::json!({
+            "target": "notify.mobile_app_phone",
+            "user_id": "user_1",
+            "message": "ping",
+            "event_id": "event-notify",
+            "timestamp": 1_700_000_000_i64
+        }))
+        .unwrap();
+        assert_eq!(notify.len(), 1);
+        assert_eq!(
+            notify[0].channel_id.as_deref(),
+            Some("notify.mobile_app_phone")
+        );
+        assert_eq!(notify[0].chat_type.as_deref(), Some("group"));
+        assert_eq!(notify[0].reported_chat_type.as_deref(), Some("group"));
+
+        // An invalid entity id is rejected rather than sharing a fallback target.
+        assert!(
+            parse_gateway_webhook(&serde_json::json!({
+                "entity_id": "../bad",
+                "target": "notify.mobile_app_phone",
+                "user_id": "user_1",
+                "message": "bad",
+                "event_id": "event-bad",
+                "timestamp": 1_700_000_000_i64
+            }))
+            .unwrap()
+            .is_empty()
         );
     }
 

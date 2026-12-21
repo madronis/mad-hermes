@@ -3216,7 +3216,19 @@ pub(crate) fn apply_gateway_env_settings(
         .map(|value| value.as_str().trim().to_owned())
         .filter(|value| !value.is_empty())
         .or(config.msgraph_tenant_id);
+    config.email_trust_from_header = gateway_opt_in_flag(secrets, "EMAIL_TRUST_FROM_HEADER");
     config
+}
+
+/// Read an explicit opt-in boolean flag.
+///
+/// Trimmed `"true"` (case-insensitive) or `"1"` enables the flag; every other
+/// value and an unset environment variable leave it disabled.
+fn gateway_opt_in_flag(secrets: &SecretScope, name: &str) -> bool {
+    secrets.get(name).is_some_and(|value| {
+        let trimmed = value.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
 }
 
 fn gateway_secret_setting(secrets: &SecretScope, name: &str) -> Option<String> {

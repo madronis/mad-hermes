@@ -7649,6 +7649,15 @@ async fn native_platform_webhook(
     if !authenticated {
         return error_response(StatusCode::UNAUTHORIZED, "Invalid webhook signature");
     }
+    // Email payloads carry a relay-asserted `from` mailbox that becomes the
+    // gateway sender principal. Refuse authenticated deliveries unless the
+    // operator explicitly opted in, before parsing or dispatching any payload.
+    if platform == "email" && !state.config.email_trust_from_header {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "email webhook ingress requires EMAIL_TRUST_FROM_HEADER=true to trust relay-asserted sender addresses",
+        );
+    }
 
     let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
         return error_response_with_secrets(

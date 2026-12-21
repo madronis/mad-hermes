@@ -1156,6 +1156,12 @@ pub struct GatewayConfig {
     /// Optional Microsoft Graph `tenantId` required on inbound webhooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msgraph_tenant_id: Option<String>,
+    /// Explicit opt-in to trust relay-asserted `from` mailboxes on `/webhooks/email`.
+    ///
+    /// Disabled by default so an unverified JSON sender cannot become the
+    /// authenticated gateway sender principal. Populated from the
+    /// `EMAIL_TRUST_FROM_HEADER` environment variable.
+    pub email_trust_from_header: bool,
     /// Opt-in A2A adapter configuration.
     pub a2a: A2AConfig,
 }
@@ -1170,6 +1176,7 @@ impl Default for GatewayConfig {
             allow_admin_from: Vec::new(),
             whatsapp_phone_number_id: None,
             msgraph_tenant_id: None,
+            email_trust_from_header: false,
             a2a: A2AConfig::default(),
         }
     }

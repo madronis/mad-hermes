@@ -10,7 +10,9 @@ use base64::Engine as _;
 use hermes_agent::{AIAgent, AgentConfig};
 use hermes_core::{GatewayConfig, HermesConfig, HermesHome, Role};
 use hermes_cron::{CronScheduler, MissedRunPolicy};
-use hermes_gateway::{GatewayState, SessionTurnCoordinator, TurnControls, build_router};
+use hermes_gateway::{
+    GatewayState, SessionTurnCoordinator, TurnControls, build_router, is_private_chat,
+};
 use hermes_security::PairingGate;
 use hermes_storage::StateStore;
 use hmac::{Hmac, Mac};
@@ -58,22 +60,30 @@ impl RouterFixture {
     /// Spawn a router whose native platform webhook secrets are unconfigured,
     /// exercising the fail-closed `503` path.
     async fn spawn_without_platform_tokens() -> Self {
-        Self::spawn_with_config(false, false, false, 1).await
+        Self::spawn_with_config(false, false, false, 1, false).await
     }
 
     async fn spawn_with_replies(reply_count: usize) -> Self {
-        Self::spawn_with_config(true, true, true, reply_count).await
+        Self::spawn_with_config(true, true, true, reply_count, false).await
+    }
+
+    /// Spawn a router that explicitly opts in to trusting relay-asserted email
+    /// `from` mailboxes on `/webhooks/email`.
+    async fn spawn_with_email_trust_from_header() -> Self {
+        Self::spawn_with_config(true, true, true, 1, true).await
     }
 
     async fn spawn_with_platform_tokens(matrix: bool, mattermost: bool, signal: bool) -> Self {
-        Self::spawn_with_config(matrix, mattermost, signal, 1).await
+        Self::spawn_with_config(matrix, mattermost, signal, 1, false).await
     }
 
+    #[allow(clippy::fn_params_excessive_bools)]
     async fn spawn_with_config(
         matrix: bool,
         mattermost: bool,
         signal: bool,
         reply_count: usize,
+        email_trust_from_header: bool,
     ) -> Self {
         let directory = tempdir().unwrap();
         let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
@@ -168,6 +178,7 @@ impl RouterFixture {
                 ],
                 whatsapp_phone_number_id: Some("phone-integration".to_owned()),
                 msgraph_tenant_id: Some("tenant-integration".to_owned()),
+                email_trust_from_header,
                 ..GatewayConfig::default()
             },
         });
@@ -1213,7 +1224,14 @@ async fn unconfigured_platform_tokens_fail_closed_with_503() {
 #[tokio::test]
 async fn additional_platform_native_webhooks_dispatch_and_deduplicate() {
     for case in native_webhook_cases() {
-        let fixture = RouterFixture::spawn().await;
+        // Email sender identity is asserted by the relay rather than proven by
+        // the platform, so its explicit trust opt-in is enabled only for this
+        // email case.
+        let fixture = if case.platform == "email" {
+            RouterFixture::spawn_with_email_trust_from_header().await
+        } else {
+            RouterFixture::spawn().await
+        };
 
         let (status, response) = fixture.post(case.path, &case.body, &[]).await;
         assert_eq!(status, 401, "{}: {response}", case.platform);
@@ -1262,6 +1280,160 @@ async fn additional_platform_native_webhooks_dispatch_and_deduplicate() {
         assert_eq!(replay["outcome"], "duplicate");
         fixture.assert_single_turn(case.prompt, case.platform, case.event_id);
     }
+}
+
+#[tokio::test]
+async fn email_webhook_fails_closed_without_trust_from_header_opt_in() {
+    let fixture = RouterFixture::spawn().await;
+    let prompt = "hello from the shared email parser";
+    let event_id = "18:sender@example.org:email-message-1";
+    let body = json!({
+        "from": "sender@example.org",
+        "to": "recipient@example.org",
+        "subject": "Integration message",
+        "text": prompt,
+        "message_id": "email-message-1",
+        "timestamp": 1_700_000_000_i64
+    })
+    .to_string();
+    let headers = [("authorization", format!("Bearer {EMAIL_TOKEN}"))];
+
+    // Valid Bearer authentication with the default `email_trust_from_header:
+    // false` fails closed before parsing or dispatching the payload.
+    let (status, response) = fixture.post("/webhooks/email", &body, &headers).await;
+    assert_eq!(status, 403, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("EMAIL_TRUST_FROM_HEADER")),
+        "{response}"
+    );
+    fixture.assert_no_dispatch("email", event_id);
+
+    // The trust gate runs before JSON parsing, so an authenticated malformed
+    // body receives the same 403 rather than a parse diagnostic.
+    let (status, response) = fixture
+        .post("/webhooks/email", "{\"from\":", &headers)
+        .await;
+    assert_eq!(status, 403, "{response}");
+    fixture.assert_no_dispatch("email", event_id);
+
+    // Missing authentication still fails closed with 401 before the trust gate.
+    let (status, response) = fixture.post("/webhooks/email", &body, &[]).await;
+    assert_eq!(status, 401, "{response}");
+    fixture.assert_no_dispatch("email", event_id);
+}
+
+#[tokio::test]
+async fn home_assistant_webhooks_are_shared_and_isolated_per_entity() {
+    let fixture = RouterFixture::spawn_with_replies(2).await;
+    let kitchen_prompt = "light kitchen shared event";
+    let garage_prompt = "switch garage shared event";
+    let kitchen_event_id = format!("{}:light.kitchen:ha-event-kitchen", "light.kitchen".len());
+    let garage_event_id = format!("{}:switch.garage:ha-event-garage", "switch.garage".len());
+    let headers = [("authorization", format!("Bearer {HOME_ASSISTANT_TOKEN}"))];
+    let kitchen = json!({
+        "entity_id": "light.kitchen",
+        "user_id": "user_1",
+        "message": kitchen_prompt,
+        "event_id": "ha-event-kitchen",
+        "timestamp": "2023-11-14T22:13:20Z"
+    })
+    .to_string();
+    let garage = json!({
+        "event": {
+            "entity_id": "switch.garage",
+            "user_id": "user_1",
+            "message": garage_prompt,
+            "event_id": "ha-event-garage",
+            "timestamp": "2023-11-14T22:13:21Z"
+        }
+    })
+    .to_string();
+
+    for body in [&kitchen, &garage] {
+        let (status, response) = fixture
+            .post("/webhooks/home_assistant", body, &headers)
+            .await;
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["outcome"], "accepted", "{response}");
+    }
+
+    let sessions = fixture.store.list_sessions(16, 0).unwrap();
+    assert_eq!(sessions.len(), 2, "unexpected sessions: {sessions:?}");
+    let mut chat_ids = Vec::new();
+    let mut prompts = Vec::new();
+    for session in &sessions {
+        let origin = fixture
+            .store
+            .get_session_origin(&session.id)
+            .unwrap()
+            .expect("home assistant session origin");
+        assert_eq!(origin.user_id.as_deref(), Some("user_1"));
+        assert_eq!(origin.chat_type.as_deref(), Some("group"));
+        assert!(
+            !is_private_chat(
+                "home_assistant",
+                origin.chat_type.as_deref(),
+                origin.chat_id.as_deref(),
+                false
+            ),
+            "home assistant event classified as private: {origin:?}"
+        );
+        chat_ids.push(
+            origin
+                .chat_id
+                .expect("home assistant session origin chat id"),
+        );
+        let messages = fixture.store.load_messages(&session.id).unwrap();
+        assert_eq!(messages.len(), 3, "unexpected transcript: {messages:?}");
+        prompts.push(
+            messages
+                .iter()
+                .find(|message| message.role == Role::User)
+                .map(|message| message.content.clone()),
+        );
+    }
+    chat_ids.sort();
+    assert_eq!(
+        chat_ids,
+        vec!["light.kitchen".to_owned(), "switch.garage".to_owned()]
+    );
+    let mut expected_prompts = vec![kitchen_prompt.to_owned(), garage_prompt.to_owned()];
+    expected_prompts.sort();
+    prompts.sort();
+    assert_eq!(
+        prompts,
+        expected_prompts.into_iter().map(Some).collect::<Vec<_>>()
+    );
+
+    for event_id in [&kitchen_event_id, &garage_event_id] {
+        assert_eq!(
+            fixture
+                .store
+                .webhook_event_status_for_test("home_assistant", event_id)
+                .unwrap()
+                .as_deref(),
+            Some("completed"),
+            "missing completed replay row for {event_id}"
+        );
+    }
+
+    // Shared household events cannot change approval policy through /approvals.
+    let approvals = json!({
+        "entity_id": "light.kitchen",
+        "user_id": "user_1",
+        "message": "/approvals off",
+        "event_id": "ha-event-approvals",
+        "timestamp": "2023-11-14T22:13:22Z"
+    })
+    .to_string();
+    let (status, response) = fixture
+        .post("/webhooks/home_assistant", &approvals, &headers)
+        .await;
+    assert_eq!(status, 403, "{response}");
+    assert_eq!(response["accepted"], false, "{response}");
+    assert_eq!(fixture.store.list_sessions(16, 0).unwrap().len(), 2);
 }
 
 #[tokio::test]
