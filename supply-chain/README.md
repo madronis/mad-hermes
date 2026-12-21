@@ -36,10 +36,17 @@ Record imports through the normal vet import flow so the lockfile remains the
 source of truth for imported coverage.
 
 The exemption count may only decrease under `scripts/check-vet-ratchet.sh`.
-When reviews remove exemptions, lower the script's pinned default ceiling in
-the same change; never raise it to accommodate unreviewed dependencies. The
-`--max-exemptions N` option performs a one-off check without changing that
-default.
+The default read-only check enforces both the count ceiling and exact membership
+in `supply-chain/vet-exemption-baseline.txt`: every `(crate, version, criteria)`
+tuple in `config.toml` must occur in the baseline. Adding or swapping an
+exemption therefore fails even when the total count is unchanged. The baseline
+contains one tab-separated tuple per line in canonical sorted order.
+
+When reviews remove exemptions, rewrite the baseline explicitly with
+`./scripts/check-vet-ratchet.sh --write-baseline`, then lower the script's pinned
+default ceiling in the same change. Review both changes together; never use the
+update mode to accommodate unreviewed dependencies. The `--max-exemptions N`
+option performs a one-off check without changing the default ceiling.
 
 ## Priority reviews
 
