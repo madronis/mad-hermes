@@ -512,6 +512,13 @@ jobs:
           rustup toolchain install "$channel" --profile minimal
           rustc --version
 
+      - name: Build release xtask helper
+        # The job's only cargo invocation, and this step's environment
+        # carries no token: dependency build scripts and proc-macros never
+        # execute with write-capable credentials in reach. Every later
+        # step invokes the pre-built binary directly and never cargo.
+        run: cargo build --manifest-path xtask/Cargo.toml --locked --release
+
       - name: Download verified release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -540,7 +547,7 @@ jobs:
             echo "::error::tag '${tag}' resolves to ${tag_commit}, but this run was triggered for ${GITHUB_SHA}"
             exit 1
           fi
-          version="$(cargo run --manifest-path xtask/Cargo.toml --locked -- workspace-version)"
+          version="$(env -u GH_TOKEN -u GITHUB_TOKEN ./xtask/target/release/hermes-xtask workspace-version)"
           if [ "v${version}" != "$tag" ]; then
             echo "::error::tag ${tag} does not match Cargo workspace version ${version}"
             exit 1
@@ -607,29 +614,46 @@ jobs:
             --notes-file "$notes" \
             "${extra_args[@]}"
 
-      - name: Read back draft assets and verify the manifest
-        id: verify-draft
+      - name: Fetch draft release listing
+        # gh-only step: GH_TOKEN is confined to this GitHub API read and
+        # the listing lands in a file for offline parsing by the helper.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" > releases.json
-          RELEASE_ID="$(cargo run --manifest-path xtask/Cargo.toml --locked -- release-id \
+
+      - name: Resolve draft release ID
+        # Token-free step: the helper parses the listing fetched by the
+        # previous step with both token variables scrubbed from its
+        # environment.
+        id: resolve-draft
+        run: |
+          set -euo pipefail
+          RELEASE_ID="$(env -u GH_TOKEN -u GITHUB_TOKEN ./xtask/target/release/hermes-xtask release-id \
             --input releases.json \
             --tag "$TAG")"
           if ! [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]; then
             echo "::error::draft release ID '${RELEASE_ID}' is not numeric"
             exit 1
           fi
-          export RELEASE_ID
           echo "RELEASE_ID=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
           echo "Resolved draft release ${TAG} as release ID ${RELEASE_ID}."
+
+      - name: Read back draft assets and verify the manifest
+        # gh api is the only GH_TOKEN consumer in this step; the helper
+        # runs with both token variables scrubbed from its environment.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.resolve-draft.outputs.RELEASE_ID }}
+        run: |
+          set -euo pipefail
           verified=0
           for attempt in {1..12}; do
             echo "Read-back attempt ${attempt}/12 for release ID ${RELEASE_ID}."
             if gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > release.json; then
               verification_status=0
-              cargo run --manifest-path xtask/Cargo.toml --locked -- verify-draft-assets \
+              env -u GH_TOKEN -u GITHUB_TOKEN ./xtask/target/release/hermes-xtask verify-draft-assets \
                 --assets-json release.json \
                 --dist dist \
                 --tag "$TAG" \
@@ -658,7 +682,7 @@ jobs:
       - name: Publish the verified draft
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_ID: ${{ steps.verify-draft.outputs.RELEASE_ID }}
+          RELEASE_ID: ${{ steps.resolve-draft.outputs.RELEASE_ID }}
         run: |
           set -euo pipefail
           # Publish the exact draft whose assets were verified by release ID,
