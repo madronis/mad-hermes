@@ -362,6 +362,40 @@ async fn prompt_submit_starts_a_turn_with_upstream_result_shape() {
 }
 
 #[tokio::test]
+async fn prompt_cancel_before_submit_tombstones_without_running_a_turn() {
+    let mut fixture = WsFixture::connect(&["must not run"]).await;
+    let cancelled = fixture
+        .call(
+            1,
+            "prompt.cancel",
+            json!({"session_id": "pre-admission", "input_id": "ghost-1"}),
+        )
+        .await;
+    assert_eq!(cancelled["result"]["status"], "terminal");
+    assert_eq!(cancelled["result"]["outcome"], "cancelled");
+    assert_eq!(cancelled["result"]["cancelled"], true);
+    assert_eq!(cancelled["result"]["pre_admission"], true);
+    assert_eq!(cancelled["result"]["input_id"], "ghost-1");
+
+    let submitted = fixture
+        .call(
+            2,
+            "prompt.submit",
+            json!({
+                "session_id": "pre-admission",
+                "input_id": "ghost-1",
+                "text": "must not run"
+            }),
+        )
+        .await;
+    assert_eq!(submitted["id"], 2);
+    assert_eq!(submitted["result"]["status"], "terminal");
+    assert_eq!(submitted["result"]["outcome"], "cancelled");
+    assert_eq!(submitted["result"]["cancelled"], true);
+    assert_eq!(submitted["result"]["pre_admission"], true);
+}
+
+#[tokio::test]
 async fn prompt_submit_refuses_unimplemented_parameters() {
     let mut fixture = WsFixture::connect(&["accepted reply"]).await;
     let mut id = 1_i64;

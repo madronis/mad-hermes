@@ -1,6 +1,6 @@
 //! OpenAI-compatible HTTP, JSON-RPC WebSocket, and signed webhook servers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::io::{Read as _, Write as _};
@@ -154,6 +154,12 @@ static NEXT_WS_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Explicit safety cap on simultaneous active-turn entries inside `TurnControls`.
 const MAX_ACTIVE_TURNS_TRACKED: usize = 256;
+/// Bounded FIFO capacity for one principal's pre-admission cancellation tombstones.
+const MAX_CANCEL_TOMBSTONES_PER_PRINCIPAL: usize = 64;
+/// Maximum distinct principals retaining pre-admission cancellation tombstones.
+const MAX_CANCEL_TOMBSTONE_PRINCIPALS: usize = 256;
+/// Maximum number of Unicode scalar values accepted for an upstream `input_id`.
+const MAX_INPUT_ID_CHARS: usize = 128;
 /// Maximum number of distinct sessions holding queued steering messages.
 const MAX_STEERING_SESSIONS: usize = 1_024;
 /// Maximum number of queued steering messages retained per session.
@@ -1678,6 +1684,7 @@ pub(crate) struct WsConnectionState {
     pub(crate) conn_id: u64,
     owned_sessions: HashSet<String>,
     owners: Arc<Mutex<HashMap<String, u64>>>,
+    controls: Arc<TurnControls>,
 }
 
 impl WsConnectionState {
@@ -1686,6 +1693,7 @@ impl WsConnectionState {
             conn_id: NEXT_WS_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             owned_sessions: HashSet::new(),
             owners: Arc::clone(&state.active_ws_session_owners),
+            controls: Arc::clone(&state.controls),
         }
     }
 
@@ -1727,11 +1735,17 @@ impl WsConnectionState {
 
 impl Drop for WsConnectionState {
     fn drop(&mut self) {
-        let mut owners = match self.owners.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        owners.retain(|_, owner| *owner != self.conn_id);
+        {
+            let mut owners = match self.owners.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            owners.retain(|_, owner| *owner != self.conn_id);
+        }
+        // The WebSocket principal is the connection ID; a disconnect must release
+        // its pre-admission tombstone slot so closed connections cannot exhaust
+        // the principal capacity.
+        self.controls.clear_principal_tombstones(self.conn_id);
     }
 }
 
@@ -2597,6 +2611,102 @@ pub(crate) fn approvals_command_reply(
     }
 }
 
+/// Bounded FIFO of one principal's pre-admission cancellation tombstones.
+#[derive(Default)]
+struct PrincipalTombstones {
+    order: VecDeque<String>,
+    entries: HashSet<String>,
+}
+
+/// Per-principal bounded FIFO registry of pre-admission cancellations.
+///
+/// Every principal owns an isolated queue capped at
+/// [`MAX_CANCEL_TOMBSTONES_PER_PRINCIPAL`] tombstones that evicts only that
+/// principal's oldest entry, so flooding one queue can never evict another
+/// principal's pending tombstones. The outer map is capped at
+/// [`MAX_CANCEL_TOMBSTONE_PRINCIPALS`] distinct principals and fails closed
+/// instead of evicting any existing principal.
+#[derive(Default)]
+struct CancelTombstones {
+    principals: HashMap<u64, PrincipalTombstones>,
+}
+
+impl CancelTombstones {
+    fn record(&mut self, principal_id: u64, input_id: &str) -> HermesResult<()> {
+        if !self.principals.contains_key(&principal_id)
+            && self.principals.len() >= MAX_CANCEL_TOMBSTONE_PRINCIPALS
+        {
+            return Err(HermesError::Security(
+                "cancel tombstone capacity reached".to_owned(),
+            ));
+        }
+        let queue = self.principals.entry(principal_id).or_default();
+        if !queue.entries.insert(input_id.to_owned()) {
+            return Ok(());
+        }
+        queue.order.push_back(input_id.to_owned());
+        while queue.entries.len() > MAX_CANCEL_TOMBSTONES_PER_PRINCIPAL {
+            let Some(oldest) = queue.order.pop_front() else {
+                break;
+            };
+            queue.entries.remove(&oldest);
+        }
+        Ok(())
+    }
+
+    fn consume(&mut self, principal_id: u64, input_id: &str) -> bool {
+        let Some(queue) = self.principals.get_mut(&principal_id) else {
+            return false;
+        };
+        if !queue.entries.remove(input_id) {
+            return false;
+        }
+        if let Some(index) = queue.order.iter().position(|entry| entry == input_id) {
+            queue.order.remove(index);
+        }
+        if queue.entries.is_empty() {
+            self.principals.remove(&principal_id);
+        }
+        true
+    }
+
+    fn clear_principal(&mut self, principal_id: u64) {
+        self.principals.remove(&principal_id);
+    }
+
+    #[cfg(test)]
+    fn principal_count(&self) -> usize {
+        self.principals.len()
+    }
+
+    #[cfg(test)]
+    fn len(&self, principal_id: u64) -> usize {
+        self.principals
+            .get(&principal_id)
+            .map_or(0, |queue| queue.entries.len())
+    }
+
+    #[cfg(test)]
+    fn contains(&self, principal_id: u64, input_id: &str) -> bool {
+        self.principals
+            .get(&principal_id)
+            .is_some_and(|queue| queue.entries.contains(input_id))
+    }
+}
+
+/// Result of attempting to admit an upstream turn carrying an `input_id`.
+pub(crate) enum InputAdmission {
+    Admitted((watch::Receiver<bool>, ActiveTurn)),
+    PreCancelled,
+}
+
+/// Result of cancelling an upstream turn by `input_id`.
+#[derive(Debug)]
+pub(crate) enum InputCancelOutcome {
+    InFlight(u64),
+    PreAdmission,
+}
+
 /// Shared per-session active-turn cancellation and steering registry.
 #[derive(Default)]
 pub struct TurnControls {
@@ -2604,17 +2714,28 @@ pub struct TurnControls {
     shutting_down: AtomicBool,
     next_generation: AtomicU64,
     steering: Mutex<HashMap<SessionId, Vec<String>>>,
+    cancel_tombstones: Mutex<CancelTombstones>,
 }
 
 struct ActiveTurnSlot {
     generation: u64,
     cancel: watch::Sender<bool>,
+    principal_id: Option<u64>,
+    input_id: Option<String>,
 }
 
 impl TurnControls {
     pub(crate) fn begin(
         self: &Arc<Self>,
         session_id: SessionId,
+    ) -> HermesResult<(watch::Receiver<bool>, ActiveTurn)> {
+        self.begin_slot(session_id, None)
+    }
+
+    fn begin_slot(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        attribution: Option<(u64, String)>,
     ) -> HermesResult<(watch::Receiver<bool>, ActiveTurn)> {
         let mut active = self.active.lock().map_err(|_| {
             HermesError::Storage("turn cancellation registry is poisoned".to_owned())
@@ -2642,11 +2763,16 @@ impl TurnControls {
             .map_err(|_| HermesError::Storage("turn generation exhausted".to_owned()))?;
         let generation = previous.saturating_add(1);
         let (sender, receiver) = watch::channel(false);
+        let (principal_id, input_id) = attribution.map_or((None, None), |(principal, input)| {
+            (Some(principal), Some(input))
+        });
         active.insert(
             session_id.clone(),
             ActiveTurnSlot {
                 generation,
                 cancel: sender,
+                principal_id,
+                input_id,
             },
         );
         drop(active);
@@ -2658,6 +2784,64 @@ impl TurnControls {
                 generation,
             },
         ))
+    }
+
+    /// Admit a turn carrying an upstream `input_id`, consuming a matching pre-admission
+    /// tombstone atomically so a cancel racing a submit can never be lost.
+    pub(crate) fn begin_input(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        principal_id: u64,
+        input_id: String,
+    ) -> HermesResult<InputAdmission> {
+        let mut tombstones = self.cancel_tombstones.lock().map_err(|_| {
+            HermesError::Storage("cancel tombstone registry is poisoned".to_owned())
+        })?;
+        if tombstones.consume(principal_id, &input_id) {
+            return Ok(InputAdmission::PreCancelled);
+        }
+        let pair = self.begin_slot(session_id, Some((principal_id, input_id)))?;
+        drop(tombstones);
+        Ok(InputAdmission::Admitted(pair))
+    }
+
+    /// Cancel the caller's active turn for `input_id`, or record a pre-admission tombstone
+    /// when no such turn is running. The tombstone key includes the principal so one caller
+    /// can never cancel or pre-cancel another caller's `input_id`; each principal's queue
+    /// is bounded independently, and recording fails closed once the registry already
+    /// tracks tombstones for the maximum number of distinct principals.
+    pub(crate) fn cancel_input_or_tombstone(
+        &self,
+        session_id: &SessionId,
+        principal_id: u64,
+        input_id: &str,
+    ) -> HermesResult<InputCancelOutcome> {
+        let mut tombstones = self.cancel_tombstones.lock().map_err(|_| {
+            HermesError::Storage("cancel tombstone registry is poisoned".to_owned())
+        })?;
+        let active = self.active.lock().map_err(|_| {
+            HermesError::Storage("turn cancellation registry is poisoned".to_owned())
+        })?;
+        if let Some(slot) = active.get(session_id)
+            && slot.principal_id == Some(principal_id)
+            && slot.input_id.as_deref() == Some(input_id)
+        {
+            let _ = slot.cancel.send(true);
+            return Ok(InputCancelOutcome::InFlight(slot.generation));
+        }
+        drop(active);
+        tombstones.record(principal_id, input_id)?;
+        Ok(InputCancelOutcome::PreAdmission)
+    }
+
+    /// Drop every tombstone recorded by `principal_id`, releasing its registry slot.
+    /// Called on connection teardown so closed connections never leak principal slots.
+    pub(crate) fn clear_principal_tombstones(&self, principal_id: u64) {
+        let mut tombstones = self
+            .cancel_tombstones
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tombstones.clear_principal(principal_id);
     }
 
     pub(crate) fn cancel(&self, session_id: &SessionId) -> bool {
@@ -2761,6 +2945,8 @@ impl TurnControls {
             ActiveTurnSlot {
                 generation,
                 cancel: sender,
+                principal_id: None,
+                input_id: None,
             },
         );
         drop(active);
@@ -4904,6 +5090,7 @@ const PROMPT_SUBMIT_PARAM_KEYS: &[&str] = &[
     "session_id",
     "profile",
     "text",
+    "input_id",
     "goal_resume",
     "display_kind",
     "interrupted",
@@ -4977,6 +5164,106 @@ fn parse_upstream_session_params(
 ) -> Result<SessionId, (i64, String)> {
     validate_upstream_params(params, method, contract_keys, SESSION_ONLY_PARAM_KEYS)?;
     required_ws_session(params)
+}
+
+fn validate_ws_input_id(input_id: &str) -> Result<String, (i64, String)> {
+    if input_id.is_empty()
+        || input_id.chars().count() > MAX_INPUT_ID_CHARS
+        || !input_id.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/' | b'+' | b'=' | b'@')
+        })
+    {
+        return Err((
+            -32602,
+            format!("input_id must be 1..={MAX_INPUT_ID_CHARS} characters from a safe ASCII set"),
+        ));
+    }
+    Ok(input_id.to_owned())
+}
+
+fn optional_ws_input_id(params: &Value, method: &str) -> Result<Option<String>, (i64, String)> {
+    match params.get("input_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(input_id)) => validate_ws_input_id(input_id).map(Some),
+        Some(_) => Err((-32602, format!("{method} input_id must be a string"))),
+    }
+}
+
+fn parse_prompt_submit_params(
+    params: &Value,
+) -> Result<(SessionId, String, Option<String>), (i64, String)> {
+    validate_upstream_params(
+        params,
+        "prompt.submit",
+        PROMPT_SUBMIT_PARAM_KEYS,
+        &["session_id", "text", "input_id"],
+    )?;
+    let session_id = required_ws_session(params)?;
+    let text = match params.get("text").and_then(Value::as_str) {
+        Some(text) if !text.trim().is_empty() => text.to_owned(),
+        _ => {
+            return Err((
+                -32602,
+                "prompt.submit requires non-empty string text".to_owned(),
+            ));
+        }
+    };
+    let input_id = optional_ws_input_id(params, "prompt.submit")?;
+    Ok((session_id, text, input_id))
+}
+
+fn cancelled_input_receipt(
+    session_id: &SessionId,
+    input_id: &str,
+    outcome: &InputCancelOutcome,
+) -> Value {
+    let (pre_admission, execution_generation) = match outcome {
+        InputCancelOutcome::InFlight(generation) => (false, Some(*generation)),
+        InputCancelOutcome::PreAdmission => (true, None),
+    };
+    json!({
+        "session_id": session_id,
+        "input_id": input_id,
+        "admission_id": "",
+        "sequence": 0,
+        "status": "terminal",
+        "outcome": "cancelled",
+        "cancelled": true,
+        "pre_admission": pre_admission,
+        "cancelled_input_ids": [input_id],
+        "terminal_input_ids": [input_id],
+        "execution_generation": execution_generation,
+    })
+}
+
+fn handle_prompt_cancel(
+    state: &Arc<RuntimeState>,
+    conn_control_permits: &Arc<tokio::sync::Semaphore>,
+    conn_id: u64,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
+    if params.get("admission_id").is_some() || params.get("admission_ids").is_some() {
+        return Err((
+            -32602,
+            "prompt.cancel supports input_id cancellation only".to_owned(),
+        ));
+    }
+    let session_id = required_ws_session(params)?;
+    let Some(input_id) = optional_ws_input_id(params, "prompt.cancel")? else {
+        return Err((-32602, "prompt.cancel requires input_id".to_owned()));
+    };
+    let Ok(_conn_permit) = Arc::clone(conn_control_permits).try_acquire_owned() else {
+        return Err((
+            -32029,
+            "Too many concurrent control commands on this connection".to_owned(),
+        ));
+    };
+    let outcome = state
+        .controls
+        .cancel_input_or_tombstone(&session_id, conn_id, &input_id)
+        .map_err(|error| (-32603, sanitize_hermes_error_message(&error)))?;
+    Ok(cancelled_input_receipt(&session_id, &input_id, &outcome))
 }
 
 fn queue_ws_steering(state: &RuntimeState, session_id: &SessionId, text: &str) -> HermesResult<()> {
@@ -5087,6 +5374,7 @@ pub(crate) fn ensure_ws_request_ownership(
             | "turn.steer"
             | "turn.cancel"
             | "prompt.submit"
+            | "prompt.cancel"
             | "approval.respond"
             | "detached.deliver"
     ) && let Some(session_id) = optional_session(params)
@@ -5151,6 +5439,7 @@ async fn handle_ws_request(
             | "turn.steer"
             | "turn.cancel"
             | "prompt.submit"
+            | "prompt.cancel"
             | "detached.deliver"
             | "process.kill"
             | "process.stop"
@@ -5326,6 +5615,8 @@ async fn handle_ws_request(
                         prompt.to_owned(),
                         response_id.clone(),
                         WsTurnMode::Native,
+                        connection.conn_id,
+                        None,
                     )
                     .await;
                 }
@@ -5336,24 +5627,27 @@ async fn handle_ws_request(
             },
             Err(error) => Err(error),
         },
-        "prompt.submit" => {
-            match parse_upstream_text_params(&params, "prompt.submit", PROMPT_SUBMIT_PARAM_KEYS) {
-                Ok((session_id, text)) => {
-                    return spawn_ws_turn(
-                        state,
-                        outgoing,
-                        conn_turn_permits,
-                        conn_control_permits,
-                        tasks,
-                        session_id,
-                        text,
-                        response_id.clone(),
-                        WsTurnMode::PromptSubmit,
-                    )
-                    .await;
-                }
-                Err(error) => Err(error),
+        "prompt.submit" => match parse_prompt_submit_params(&params) {
+            Ok((session_id, text, input_id)) => {
+                return spawn_ws_turn(
+                    state,
+                    outgoing,
+                    conn_turn_permits,
+                    conn_control_permits,
+                    tasks,
+                    session_id,
+                    text,
+                    response_id.clone(),
+                    WsTurnMode::PromptSubmit,
+                    connection.conn_id,
+                    input_id,
+                )
+                .await;
             }
+            Err(error) => Err(error),
+        },
+        "prompt.cancel" => {
+            handle_prompt_cancel(state, conn_control_permits, connection.conn_id, &params)
         }
         "turn.steer" => match required_ws_session(&params) {
             Ok(session_id) => match params
@@ -5386,8 +5680,16 @@ async fn handle_ws_request(
             }
         }
         "turn.cancel" => match required_ws_session(&params) {
-            Ok(session_id) => match cancel_ws_turn(state, &session_id).await {
-                Ok(cancelled) => Ok(json!({ "session_id": session_id, "cancelled": cancelled })),
+            Ok(session_id) => match optional_ws_input_id(&params, "turn.cancel") {
+                Ok(Some(_)) => {
+                    handle_prompt_cancel(state, conn_control_permits, connection.conn_id, &params)
+                }
+                Ok(None) => match cancel_ws_turn(state, &session_id).await {
+                    Ok(cancelled) => {
+                        Ok(json!({ "session_id": session_id, "cancelled": cancelled }))
+                    }
+                    Err(error) => Err(error),
+                },
                 Err(error) => Err(error),
             },
             Err(error) => Err(error),
@@ -5633,6 +5935,8 @@ async fn spawn_ws_turn(
     prompt: String,
     response_id: Value,
     mode: WsTurnMode,
+    principal_id: u64,
+    input_id: Option<String>,
 ) -> Option<Value> {
     let immediate_control = mode == WsTurnMode::Native
         && matches!(
@@ -5699,8 +6003,30 @@ async fn spawn_ws_turn(
     let prebooked = if immediate_control {
         None
     } else {
-        match state.controls.begin(session_id.clone()) {
-            Ok(pair) => Some(pair),
+        let admission = match input_id.as_deref() {
+            Some(input_id) if mode == WsTurnMode::PromptSubmit => {
+                state
+                    .controls
+                    .begin_input(session_id.clone(), principal_id, input_id.to_owned())
+            }
+            _ => state
+                .controls
+                .begin(session_id.clone())
+                .map(InputAdmission::Admitted),
+        };
+        match admission {
+            Ok(InputAdmission::Admitted(pair)) => Some(pair),
+            Ok(InputAdmission::PreCancelled) => {
+                let input_id = input_id.as_deref().unwrap_or_default();
+                return Some(ws_rpc_result(
+                    response_id,
+                    cancelled_input_receipt(
+                        &session_id,
+                        input_id,
+                        &InputCancelOutcome::PreAdmission,
+                    ),
+                ));
+            }
             Err(error) => {
                 let code = if mode == WsTurnMode::PromptSubmit
                     && matches!(&error, HermesError::Validation(_))
@@ -10286,6 +10612,197 @@ mod turn_control_tests {
     }
 
     #[test]
+    fn pre_admission_input_cancel_tombstones_then_consumes_on_submit() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("tombstone-submit".to_owned());
+
+        assert!(matches!(
+            controls.cancel_input_or_tombstone(&session, 7, "input-a"),
+            Ok(InputCancelOutcome::PreAdmission)
+        ));
+        assert!(matches!(
+            controls.begin_input(session.clone(), 7, "input-a".to_owned()),
+            Ok(InputAdmission::PreCancelled)
+        ));
+
+        let Ok(InputAdmission::Admitted((cancel, active))) =
+            controls.begin_input(session, 7, "input-a".to_owned())
+        else {
+            panic!("consumed tombstone must admit the next submit");
+        };
+        assert!(!*cancel.borrow());
+        drop(active);
+    }
+
+    #[test]
+    fn input_cancel_tombstones_are_scoped_to_the_calling_principal() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("cross-principal".to_owned());
+
+        assert!(matches!(
+            controls.cancel_input_or_tombstone(&session, 2, "shared-input"),
+            Ok(InputCancelOutcome::PreAdmission)
+        ));
+        let Ok(InputAdmission::Admitted((cancel, active))) =
+            controls.begin_input(session.clone(), 1, "shared-input".to_owned())
+        else {
+            panic!("another principal's tombstone must not block admission");
+        };
+        assert!(!*cancel.borrow());
+
+        assert!(matches!(
+            controls.cancel_input_or_tombstone(&session, 3, "shared-input"),
+            Ok(InputCancelOutcome::PreAdmission)
+        ));
+        assert!(!*cancel.borrow());
+        drop(active);
+    }
+
+    #[test]
+    fn input_cancel_targets_only_the_matching_active_turn() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("in-flight-input".to_owned());
+        let Ok(InputAdmission::Admitted((cancel, active))) =
+            controls.begin_input(session.clone(), 1, "target".to_owned())
+        else {
+            panic!("fresh input must be admitted");
+        };
+        let generation = active.generation;
+
+        assert!(matches!(
+            controls.cancel_input_or_tombstone(&session, 1, "other"),
+            Ok(InputCancelOutcome::PreAdmission)
+        ));
+        assert!(!*cancel.borrow());
+        assert!(matches!(
+            controls.cancel_input_or_tombstone(&session, 2, "target"),
+            Ok(InputCancelOutcome::PreAdmission)
+        ));
+        assert!(!*cancel.borrow());
+
+        match controls.cancel_input_or_tombstone(&session, 1, "target") {
+            Ok(InputCancelOutcome::InFlight(cancelled)) => assert_eq!(cancelled, generation),
+            _ => panic!("matching input must cancel the active turn"),
+        }
+        assert!(*cancel.borrow());
+        drop(active);
+    }
+
+    #[test]
+    fn stale_generation_never_cancels_a_newer_input_turn() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("stale-generation".to_owned());
+        let Ok(InputAdmission::Admitted((_old_cancel, old_active))) =
+            controls.begin_input(session.clone(), 1, "old".to_owned())
+        else {
+            panic!("fresh input must be admitted");
+        };
+        let stale_generation = old_active.generation;
+        drop(old_active);
+
+        let Ok(InputAdmission::Admitted((new_cancel, new_active))) =
+            controls.begin_input(session.clone(), 1, "new".to_owned())
+        else {
+            panic!("fresh input must be admitted after the previous turn ended");
+        };
+        assert!(!*new_cancel.borrow());
+        assert!(!controls.cancel_generation(&session, stale_generation));
+        assert!(!*new_cancel.borrow());
+        assert!(controls.cancel_generation(&session, new_active.generation));
+        assert!(*new_cancel.borrow());
+        drop(new_active);
+    }
+
+    #[test]
+    fn cancel_tombstones_are_bounded_and_evict_oldest_first() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("bounded-tombstones".to_owned());
+        let total = MAX_CANCEL_TOMBSTONES_PER_PRINCIPAL + 16;
+        for index in 0..total {
+            let input_id = format!("input-{index}");
+            controls
+                .cancel_input_or_tombstone(&session, 1, &input_id)
+                .unwrap();
+        }
+
+        let tombstones = controls.cancel_tombstones.lock().unwrap();
+        assert_eq!(tombstones.len(1), MAX_CANCEL_TOMBSTONES_PER_PRINCIPAL);
+        assert_eq!(tombstones.principal_count(), 1);
+        assert!(!tombstones.contains(1, "input-0"));
+        assert!(tombstones.contains(1, &format!("input-{}", total - 1)));
+    }
+
+    #[test]
+    fn tombstone_flood_from_one_principal_never_starves_another() {
+        let controls = Arc::new(TurnControls::default());
+        let session_a = SessionId("victim-connection".to_owned());
+        let session_b = SessionId("flooding-connection".to_owned());
+
+        assert!(matches!(
+            controls.cancel_input_or_tombstone(&session_a, 1, "victim-input"),
+            Ok(InputCancelOutcome::PreAdmission)
+        ));
+        for index in 0..=255 {
+            let input_id = format!("flood-{index}");
+            controls
+                .cancel_input_or_tombstone(&session_b, 2, &input_id)
+                .unwrap();
+        }
+
+        {
+            let tombstones = controls.cancel_tombstones.lock().unwrap();
+            assert_eq!(
+                tombstones.len(2),
+                MAX_CANCEL_TOMBSTONES_PER_PRINCIPAL,
+                "the flooding principal's queue must stay capped"
+            );
+            assert!(tombstones.contains(1, "victim-input"));
+        }
+        assert!(matches!(
+            controls.begin_input(session_a, 1, "victim-input".to_owned()),
+            Ok(InputAdmission::PreCancelled)
+        ));
+    }
+
+    #[test]
+    fn tombstone_principal_capacity_fails_closed_and_teardown_frees_slots() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("principal-capacity".to_owned());
+        let saturating_principal = MAX_CANCEL_TOMBSTONE_PRINCIPALS as u64;
+        for principal in 1..=saturating_principal {
+            controls
+                .cancel_input_or_tombstone(&session, principal, "shared-input")
+                .unwrap();
+        }
+
+        let newcomer = saturating_principal + 1;
+        let refused = controls
+            .cancel_input_or_tombstone(&session, newcomer, "shared-input")
+            .unwrap_err();
+        assert!(matches!(refused, HermesError::Security(_)));
+        {
+            let tombstones = controls.cancel_tombstones.lock().unwrap();
+            assert_eq!(
+                tombstones.principal_count(),
+                MAX_CANCEL_TOMBSTONE_PRINCIPALS
+            );
+            assert!(tombstones.contains(1, "shared-input"));
+            assert!(!tombstones.contains(newcomer, "shared-input"));
+        }
+
+        controls.clear_principal_tombstones(1);
+        controls
+            .cancel_input_or_tombstone(&session, newcomer, "shared-input")
+            .unwrap();
+        let tombstones = controls.cancel_tombstones.lock().unwrap();
+        assert_eq!(
+            tombstones.principal_count(),
+            MAX_CANCEL_TOMBSTONE_PRINCIPALS
+        );
+        assert!(tombstones.contains(newcomer, "shared-input"));
+    }
+
+    #[test]
     fn begin_shutdown_cancels_active_turns_rejects_new_and_handles_poison() {
         let empty = Arc::new(TurnControls::default());
         empty.begin_shutdown();
@@ -13090,6 +13607,36 @@ mod security_hardening_tests {
         assert!(runtime.active_ws_session_owners.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn websocket_teardown_clears_that_connections_tombstone_slot() {
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        let connection = WsConnectionState::new(&runtime);
+        let session = SessionId("teardown-tombstones".to_owned());
+        let principal = connection.conn_id;
+        runtime
+            .controls
+            .cancel_input_or_tombstone(&session, principal, "pending-input")
+            .unwrap();
+        assert!(
+            runtime
+                .controls
+                .cancel_tombstones
+                .lock()
+                .unwrap()
+                .contains(principal, "pending-input")
+        );
+
+        drop(connection);
+        let tombstones = runtime.controls.cancel_tombstones.lock().unwrap();
+        assert_eq!(tombstones.principal_count(), 0);
+        assert!(!tombstones.contains(principal, "pending-input"));
+    }
+
     #[tokio::test]
     async fn websocket_batch_one_rejects_foreign_sessions_and_hides_reads() {
         let broker = Arc::new(GatewayApprovalBroker::new());
@@ -14351,6 +14898,8 @@ mod hs16_35_tests {
                 "/stop".to_owned(),
                 json!(i),
                 WsTurnMode::Native,
+                0,
+                None,
             )
             .await;
             assert!(
@@ -14378,6 +14927,8 @@ mod hs16_35_tests {
             "/stop".to_owned(),
             json!(3),
             WsTurnMode::Native,
+            0,
+            None,
         )
         .await
         .unwrap();
@@ -14403,6 +14954,8 @@ mod hs16_35_tests {
             "/stop".to_owned(),
             json!(4),
             WsTurnMode::Native,
+            0,
+            None,
         )
         .await;
         assert!(recovered.is_none());
