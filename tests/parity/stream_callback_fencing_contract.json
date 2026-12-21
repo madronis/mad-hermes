@@ -3,7 +3,7 @@
   "upstream_paths": [
     "agent/stream_delivery.py"
   ],
-  "derivation": "Monotonic writer-token supersession fencing across content, reasoning, tool-gen, and post-delivery confirmed commentary callbacks with bounded drop audit and dedup.",
+  "derivation": "Monotonic writer-token supersession fencing across content, reasoning, generation-started, and post-delivery confirmed commentary callbacks with bounded drop accounting.",
   "family": "stream_callback_fencing_contract",
   "description": "Deterministic single-writer stream delivery fencing contract covering monotonic token claims, superseded writer callback rejection, native reasoning versus inline think ordering, Codex commentary visibility and confirmed-delivery dedup, retry after failed or held delivery, tool-generation fencing, first-output precedence, turn reset, and bounded dropped-callback diagnostics.",
   "cases": [
