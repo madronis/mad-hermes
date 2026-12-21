@@ -13,8 +13,7 @@ mod cli_tests {
 
     use crate::{
         Cli, Command, CronCommand, EvolveCommand, GatewayCommand, ImportSourceArg, McpCommand,
-        SkillsCommand,
-        SkillsHubCommand, UpdateCommand, app, commands,
+        SkillsCommand, SkillsHubCommand, UpdateCommand, app, commands,
     };
 
     async fn invoke_result(home: &TempDir, args: &[&str]) -> hermes_core::HermesResult<String> {
