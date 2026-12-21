@@ -1,7 +1,7 @@
 //! `hermes-platforms`: production-grade, pure-Rust adapters for extended chat
 //! platforms.
 //!
-//! The crate ships thirteen adapters on top of the shared
+//! The crate ships nineteen adapters on top of the shared
 //! [`hermes_gateway::PlatformAdapter`] contract:
 //!
 //! - [`whatsapp`]: WhatsApp Cloud API (Graph API `v21.0`) with webhook
@@ -36,7 +36,19 @@
 //! - [`irc`]: RFC 1459/IRCv3 parsing and formatting with strict nick/channel
 //!   grammars, byte-bounded `PRIVMSG` splitting, and a validated relay;
 //! - [`simplex`]: SimpleX bridge delivery with strict `@contact`/`#group`
-//!   targets, command-injection defenses, and `newChatItem` event parsing.
+//!   targets, command-injection defenses, and `newChatItem` event parsing;
+//! - [`dingtalk`]: DingTalk custom robots with timestamped HMAC-SHA256
+//!   signatures, replay bounds, and validated conversation identifiers;
+//! - [`feishu`]: Feishu / Lark event callbacks with SHA-256 signatures,
+//!   verification-token checks, challenge handling, and tenant-token sends;
+//! - [`wecom`]: WeCom callbacks with pure-Rust SHA-1 `msg_signature`
+//!   verification, DOCTYPE-free XML parsing, and recipient validation;
+//! - [`weixin`]: Weixin Official Account callbacks with SHA-1 signatures,
+//!   bounded entity-free XML parsing, and custom-message delivery;
+//! - [`qq`]: QQ Bot v2 delivery with pure-Rust Ed25519 or HMAC-SHA256
+//!   signature verification and opcode 13 validation handling;
+//! - [`home_assistant`]: Home Assistant notify and Assist calls with strict
+//!   `domain.service` grammar and constant-time webhook secrets.
 //!
 //! [`delivery`] provides the shared outbound plumbing: UTF-8-boundary-safe
 //! text chunking, a bounded idempotent delivery ledger, a media sniffer that
@@ -63,10 +75,16 @@
 /// BlueBubbles Private/REST outbound adapter.
 pub mod bluebubbles;
 pub mod delivery;
+/// DingTalk custom robot adapter.
+pub mod dingtalk;
 /// HTTP email-gateway and webhook-ingress adapter.
 pub mod email;
+/// Feishu / Lark Open Platform adapter.
+pub mod feishu;
 /// Google Chat API v1 adapter.
 pub mod google_chat;
+/// Home Assistant notify and Assist adapter.
+pub mod home_assistant;
 /// IRC protocol parser, formatter, and relay adapter.
 pub mod irc;
 /// LINE Messaging API v2 adapter.
@@ -78,12 +96,18 @@ pub mod mattermost;
 pub mod msgraph;
 /// Self-hosted ntfy notification adapter.
 pub mod ntfy;
+/// QQ Bot Open API v2 adapter.
+pub mod qq;
 /// signal-cli REST bridge adapter.
 pub mod signal;
 /// SimpleX Chat bridge adapter.
 pub mod simplex;
 /// Twilio SMS adapter.
 pub mod sms;
+/// WeCom (WeChat Work) adapter.
+pub mod wecom;
+/// Weixin Official Account adapter.
+pub mod weixin;
 pub mod whatsapp;
 
 use std::fmt;
@@ -95,6 +119,7 @@ use hermes_core::{HermesError, HermesResult};
 use hermes_gateway::{IntoPairingGate, OutboundMessage};
 use hermes_security::{PairingGate, Redactor, SsrfPolicy};
 use serde::Serialize;
+use serde_json::Value;
 use url::Url;
 
 pub use bluebubbles::{BlueBubblesAdapter, BlueBubblesConfig};
@@ -108,17 +133,23 @@ pub use delivery::{
     sanitize_attachment_stem, sniff_media_kind, validate_media_payload,
     write_long_reply_attachment,
 };
+pub use dingtalk::{DingTalkAdapter, DingTalkConfig};
 pub use email::{EmailAdapter, EmailConfig, EmailInbound};
+pub use feishu::{FeishuAdapter, FeishuConfig};
 pub use google_chat::{GoogleChatAdapter, GoogleChatConfig};
+pub use home_assistant::{HomeAssistantAdapter, HomeAssistantConfig};
 pub use irc::{IrcAdapter, IrcConfig, IrcMessage};
 pub use line::{LineAdapter, LineConfig};
 pub use matrix::{MatrixAdapter, MatrixConfig};
 pub use mattermost::{MattermostAdapter, MattermostConfig};
 pub use msgraph::{MsGraphAdapter, MsGraphConfig};
 pub use ntfy::{NtfyAdapter, NtfyConfig};
+pub use qq::{QqAdapter, QqConfig};
 pub use signal::{SignalAdapter, SignalConfig};
 pub use simplex::{SimpleXAdapter, SimpleXConfig};
 pub use sms::{SmsAdapter, SmsConfig};
+pub use wecom::{WecomAdapter, WecomConfig, WecomEncryptedEnvelope};
+pub use weixin::{WeixinAdapter, WeixinConfig};
 pub use whatsapp::{WhatsAppAdapter, WhatsAppConfig};
 
 /// Crate semantic version string.
@@ -126,6 +157,10 @@ pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Maximum number of raw bytes streamed from an upstream error response body.
 pub(crate) const MAX_ERROR_BODY_BYTES: usize = 8_192;
+
+/// Maximum number of raw bytes read from a successful response to inspect an
+/// application-level error envelope.
+pub(crate) const MAX_APPLICATION_BODY_BYTES: usize = 64 * 1024;
 
 /// Maximum number of characters of an upstream response body echoed in errors.
 pub(crate) const MAX_ERROR_BODY_CHARS: usize = 512;
@@ -396,6 +431,23 @@ async fn read_error_body_bounded(mut response: reqwest::Response, max_bytes: usi
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Extract a non-zero integer application error code from a JSON response body.
+///
+/// Empty, non-JSON, and non-object bodies yield `None`, so 2xx responses
+/// without an application envelope remain successful. A present integer field
+/// that is nonzero always yields `Some`, so callers fail closed.
+pub(crate) fn application_error_code(body: &str, field: &str) -> Option<i64> {
+    let body = body.trim();
+    if body.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()?
+        .get(field)
+        .and_then(Value::as_i64)
+        .filter(|code| *code != 0)
+}
+
 /// Scrub secrets and any echoed `bearer_token` from an upstream error string
 /// before bounding it to [`MAX_ERROR_BODY_CHARS`].
 pub(crate) fn scrub_error_preview(raw: &str, bearer_token: &str) -> String {
@@ -480,6 +532,8 @@ pub(crate) mod testutil {
         pub(crate) method: String,
         /// Request path (for example `/1234567890/messages`).
         pub(crate) path: String,
+        /// Raw query string, when present.
+        pub(crate) query: Option<String>,
         /// Raw `Authorization` header, when present.
         pub(crate) authorization: Option<String>,
         /// Request body parsed as JSON (`Null` when not valid JSON).
@@ -496,15 +550,24 @@ pub(crate) mod testutil {
 
     impl MockServer {
         /// Spawn a mock server on a random loopback port that always answers
-        /// with `status`.
+        /// with `status` and an empty body.
         pub(crate) async fn spawn(status: StatusCode) -> Self {
+            Self::spawn_with_body(status, "").await
+        }
+
+        /// Spawn a mock server on a random loopback port that always answers
+        /// with `status` and the supplied response body.
+        pub(crate) async fn spawn_with_body(status: StatusCode, body: impl Into<String>) -> Self {
+            let response_body = body.into();
             let requests: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
             let requests_for_handler = requests.clone();
+            let body_for_handler = response_body.clone();
             let app = Router::new().route(
                 "/{*path}",
                 post(
                     move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
                         let requests = requests_for_handler.clone();
+                        let response_body = body_for_handler.clone();
                         async move {
                             let parsed =
                                 serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
@@ -514,13 +577,14 @@ pub(crate) mod testutil {
                                 .push(CapturedRequest {
                                     method: method.to_string(),
                                     path: uri.path().to_owned(),
+                                    query: uri.query().map(str::to_owned),
                                     authorization: headers
                                         .get(AUTHORIZATION)
                                         .and_then(|value| value.to_str().ok())
                                         .map(str::to_owned),
                                     body: parsed,
                                 });
-                            status
+                            (status, response_body)
                         }
                     },
                 ),
@@ -649,8 +713,14 @@ mod tests {
             "email",
             "irc",
             "simplex",
+            "dingtalk",
+            "feishu",
+            "wecom",
+            "weixin",
+            "qq",
+            "home_assistant",
         ];
-        assert_eq!(platforms.len(), 13);
+        assert_eq!(platforms.len(), 19);
         for platform in platforms {
             assert!(
                 validate_outbound(
