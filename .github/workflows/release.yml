@@ -20,8 +20,8 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-      id-token: write
-      attestations: write
+      id-token: write # Mint keyless Sigstore certificates through GitHub OIDC.
+      attestations: write # Publish SLSA build-provenance attestations.
     strategy:
       fail-fast: false
       matrix:
@@ -170,15 +170,8 @@ jobs:
           printf 'AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar\n' >> "$GITHUB_ENV"
           printf 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc\n' >> "$GITHUB_ENV"
 
-      - name: Restore cargo cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: release-cargo-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-
+      # Release artifacts are intentionally built from a clean, uncached
+      # workspace so every published binary is reproducible from pinned inputs.
       - name: Build release binary
         run: cargo build --release --locked --bin hermes --target "$TARGET"
 
@@ -275,7 +268,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      attestations: read
+      attestations: read # Verify the SLSA build-provenance attestations.
     env:
       IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
       ISSUER: https://token.actions.githubusercontent.com
@@ -490,7 +483,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: write # Create the GitHub Release and upload the verified assets.
     defaults:
       run:
         shell: bash

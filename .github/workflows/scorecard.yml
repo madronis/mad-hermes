@@ -21,8 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      # Required to upload SARIF results to code scanning.
-      security-events: write
+      security-events: write # Required to upload SARIF results to code scanning.
       contents: read
     steps:
       # Same actions/checkout pin as rust-workspace.yml (the v7.0.1 tag commit).
