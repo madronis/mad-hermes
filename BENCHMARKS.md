@@ -143,9 +143,16 @@ toolchain `<rustc --version>`.
 
 | Implementation | Commit / tag | Upstream pin age (days) | Test pass rate | Binary size (bytes) | Cold startup, median (ms) | Peak RSS (KiB) |
 |---|---|---|---|---|---|---|
-| Rust port (`hermes`) | `f13ae67291d` (merging `81cf2095621`) | 0 | `2979 passed; 0 failed; 1 ignored (100.0%)` across 71 suites | `38627984` (`36.8 MiB`) | `3.697` (min `3.559`, max `3.930`, 10 runs after 2 warm-ups) | `14808` |
-| Upstream at pin | `5ed9f859d02d` | 0 | — | — | — | — |
+| Rust port (`hermes`) | `9306ff76d26` (merging `dcead035721`) | 0 | `3148 passed; 0 failed; 1 ignored (100.0%) across 78 suites` | `39311648` (`37.5 MiB`; archive `13531729` bytes / `12.9 MiB`) | `3.951` (min `3.458`, max `4.238`, 10 runs after 1 warm-up) | `14668` |
+| Upstream at pin | `24acad4b6075` | 0 | — | — | — | — |
 
-Upstream pin age `0` days: `5ed9f859d02d` pinned 2026-12-20; measured 2026-12-21.
+Upstream pin age 0 days: 24acad4b6075 committed 2026-12-20T22:31:16-08:00 (2026-12-21T06:31:16Z); 9306ff76d26 committed 2026-12-21T06:48:57Z; measured 2026-12-21.
 Measured at: `2026-12-21`, environment: `Linux 6.12.118+deb13-cloud-amd64 x86_64`, `24` CPUs,
 toolchain `rustc 1.100.1 (20ddd0171 2026-11-25)`.
+
+SBOM and packaging verification: `scripts/generate_cyclonedx_sbom.py` emitted `325`
+`cargo` components for `x86_64-unknown-linux-gnu`; `benchmarks/verify_sbom_guarantees.sh`
+passed (`17/17` self-tests and live SBOM: `0` banned telemetry SDKs, `0` Python runtime
+dependencies, `0` Node.js runtime dependencies); `scripts/package_archive.py` checksums
+passed; `scripts/test_install.sh` passed `35/35` offline verification checks;
+`cargo vet --locked` passed (`350` third-party crates locked).
