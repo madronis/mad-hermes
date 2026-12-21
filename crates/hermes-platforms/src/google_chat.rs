@@ -669,6 +669,67 @@ fn google_chat_timestamp(raw: Option<&Value>) -> OffsetDateTime {
         .unwrap_or_else(OffsetDateTime::now_utc)
 }
 
+/// Parse one authenticated native callback for gateway dispatch.
+///
+/// Native IDs must be present and are scoped by space for replay protection.
+/// Invalid timestamps, identities, resource names, and text are rejected.
+///
+/// # Errors
+/// Returns `TooManyItems` if an unsupported batch exceeds the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    if payload
+        .as_array()
+        .is_some_and(|items| items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS)
+    {
+        return Err(crate::webhook::WebhookParseError::TooManyItems);
+    }
+    Ok(parse_gateway_message(payload).into_iter().collect())
+}
+
+fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    let (message, space) = google_message_and_space(payload)?;
+    if (payload.get("type").and_then(Value::as_str) != Some("MESSAGE")
+        && payload.pointer("/chat/messagePayload").is_none()
+        && payload.get("type").is_some())
+        || message.pointer("/sender/type").and_then(Value::as_str) == Some("BOT")
+    {
+        return None;
+    }
+    let space_name = validate_google_chat_space_name(space?.get("name")?.as_str()?).ok()?;
+    if let Some(thread_name) = message.pointer("/thread/name").and_then(Value::as_str) {
+        validate_google_chat_thread_name(thread_name).ok()?;
+    }
+    let sender = message.get("sender")?;
+    let email = sender
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let sender_id = email.as_deref().or_else(|| sender.get("name")?.as_str())?;
+    validate_identity_field("google chat sender", sender_id, MAX_SENDER_CHARS).ok()?;
+    let text = ["argumentText", "text"]
+        .iter()
+        .find_map(|key| crate::webhook::bounded_text(message.get(*key)))?;
+    let created = OffsetDateTime::parse(message.get("createTime")?.as_str()?, &Rfc3339).ok()?;
+    let timestamp = OffsetDateTime::from_unix_timestamp(created.unix_timestamp()).ok()?;
+    let event_id = crate::webhook::scoped_event_id(space_name, message.get("name"))?;
+    let chat_type = if space?.get("type").and_then(Value::as_str) == Some("DIRECT_MESSAGE") {
+        "dm"
+    } else {
+        "group"
+    };
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id.to_owned()),
+        channel_id: Some(space_name.to_owned()),
+        chat_type: Some(chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {

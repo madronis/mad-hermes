@@ -6,6 +6,7 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use hermes_agent::{AIAgent, AgentConfig};
 use hermes_core::{GatewayConfig, HermesConfig, HermesHome, Role};
 use hermes_cron::{CronScheduler, MissedRunPolicy};
@@ -25,6 +26,10 @@ const MS_STATE: &str = "msgraph-integration-client-state";
 const MATRIX_TOKEN: &str = "matrix-integration-webhook-token";
 const MATTERMOST_TOKEN: &str = "mattermost-integration-webhook-token";
 const SIGNAL_TOKEN: &str = "signal-integration-webhook-token";
+const GOOGLE_CHAT_TOKEN: &str = "google-chat-integration-webhook-token";
+const LINE_SECRET: &str = "line-integration-channel-secret";
+const BLUEBUBBLES_TOKEN: &str = "bluebubbles-integration-webhook-token";
+const NTFY_TOKEN: &str = "ntfy-integration-webhook-token";
 const AGENT_REPLY: &str = "shared-platform-response";
 
 struct RouterFixture {
@@ -40,8 +45,8 @@ impl RouterFixture {
         Self::spawn_with_platform_tokens(true, true, true).await
     }
 
-    /// Spawn a router whose Matrix, Mattermost, and Signal webhook secrets
-    /// are unconfigured, exercising the fail-closed `503` path.
+    /// Spawn a router whose native platform webhook secrets are unconfigured,
+    /// exercising the fail-closed `503` path.
     async fn spawn_without_platform_tokens() -> Self {
         Self::spawn_with_config(false, false, false, 1).await
     }
@@ -98,6 +103,14 @@ impl RouterFixture {
             mattermost_webhook_token: mattermost
                 .then(|| Zeroizing::new(MATTERMOST_TOKEN.to_owned())),
             signal_webhook_token: signal.then(|| Zeroizing::new(SIGNAL_TOKEN.to_owned())),
+            google_chat_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(GOOGLE_CHAT_TOKEN.to_owned())),
+            line_channel_secret: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(LINE_SECRET.to_owned())),
+            bluebubbles_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(BLUEBUBBLES_TOKEN.to_owned())),
+            ntfy_webhook_token: (matrix && mattermost && signal)
+                .then(|| Zeroizing::new(NTFY_TOKEN.to_owned())),
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
@@ -108,6 +121,10 @@ impl RouterFixture {
                     "matrix:@alice:example.org".to_owned(),
                     "mattermost:user-integration".to_owned(),
                     "signal:+15550001".to_owned(),
+                    "google_chat:users/123".to_owned(),
+                    "line:Uintegration".to_owned(),
+                    "bluebubbles:+15550001".to_owned(),
+                    "ntfy:alerts".to_owned(),
                 ],
                 whatsapp_phone_number_id: Some("phone-integration".to_owned()),
                 msgraph_tenant_id: Some("tenant-integration".to_owned()),
@@ -257,6 +274,124 @@ fn hermes_signed_headers(
         headers.push(("x-event-id", id.to_owned()));
     }
     headers
+}
+
+struct NativeWebhookCase {
+    path: &'static str,
+    platform: &'static str,
+    secret: &'static str,
+    native_header: &'static str,
+    event_id: &'static str,
+    prompt: &'static str,
+    timestamp_pointer: &'static str,
+    body: String,
+}
+
+fn native_webhook_cases() -> Vec<NativeWebhookCase> {
+    vec![
+        NativeWebhookCase {
+            path: "/webhooks/google_chat",
+            platform: "google_chat",
+            secret: GOOGLE_CHAT_TOKEN,
+            native_header: "authorization",
+            event_id: "11:spaces/AAAA:spaces/AAAA/messages/CCCC",
+            prompt: "hello from the shared Google Chat parser",
+            timestamp_pointer: "/message/createTime",
+            body: json!({
+                "type": "MESSAGE",
+                "space": {"name": "spaces/AAAA", "type": "ROOM"},
+                "message": {
+                    "name": "spaces/AAAA/messages/CCCC",
+                    "createTime": "2024-01-01T00:00:00Z",
+                    "text": "hello from the shared Google Chat parser",
+                    "sender": {"name": "users/123", "type": "HUMAN"}
+                }
+            })
+            .to_string(),
+        },
+        NativeWebhookCase {
+            path: "/webhooks/line",
+            platform: "line",
+            secret: LINE_SECRET,
+            native_header: "x-line-signature",
+            event_id: "12:Uintegration:line-message-1",
+            prompt: "hello from the shared LINE parser",
+            timestamp_pointer: "/events/0/timestamp",
+            body: json!({
+                "events": [{
+                    "type": "message",
+                    "timestamp": 1_700_000_000_000_i64,
+                    "source": {"type": "user", "userId": "Uintegration"},
+                    "message": {"id": "line-message-1", "type": "text", "text": "hello from the shared LINE parser"}
+                }]
+            })
+            .to_string(),
+        },
+        NativeWebhookCase {
+            path: "/webhooks/bluebubbles",
+            platform: "bluebubbles",
+            secret: BLUEBUBBLES_TOKEN,
+            native_header: "x-bluebubbles-password",
+            event_id: "20:iMessage;-;+15550001:bb-message-1",
+            prompt: "hello from the shared BlueBubbles parser",
+            timestamp_pointer: "/data/dateCreated",
+            body: json!({
+                "type": "new-message",
+                "data": {
+                    "guid": "bb-message-1",
+                    "text": "hello from the shared BlueBubbles parser",
+                    "chatGuid": "iMessage;-;+15550001",
+                    "handle": {"address": "+15550001"},
+                    "dateCreated": "2024-01-01T00:00:00Z"
+                }
+            })
+            .to_string(),
+        },
+        NativeWebhookCase {
+            path: "/webhooks/ntfy",
+            platform: "ntfy",
+            secret: NTFY_TOKEN,
+            native_header: "authorization",
+            event_id: "6:alerts:ntfy-message-1",
+            prompt: "hello from the shared ntfy parser",
+            timestamp_pointer: "/time",
+            body: json!({
+                "id": "ntfy-message-1",
+                "time": 1_700_000_000_i64,
+                "event": "message",
+                "topic": "alerts",
+                "message": "hello from the shared ntfy parser"
+            })
+            .to_string(),
+        },
+    ]
+}
+
+impl NativeWebhookCase {
+    fn native_headers(&self, body: &str, valid: bool) -> Vec<(&'static str, String)> {
+        let credential = if self.platform == "line" {
+            if valid {
+                let mut mac = Hmac::<Sha256>::new_from_slice(self.secret.as_bytes()).unwrap();
+                mac.update(body.as_bytes());
+                base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+            } else {
+                "invalid-signature".to_owned()
+            }
+        } else if self.native_header == "authorization" {
+            format!("Bearer {}", if valid { self.secret } else { "wrong-token" })
+        } else if valid {
+            self.secret.to_owned()
+        } else {
+            "wrong-token".to_owned()
+        };
+        vec![(self.native_header, credential)]
+    }
+
+    fn malformed_timestamp_body(&self) -> String {
+        let mut payload = serde_json::from_str::<Value>(&self.body).unwrap();
+        *payload.pointer_mut(self.timestamp_pointer).unwrap() = json!("not-a-timestamp");
+        payload.to_string()
+    }
 }
 
 #[tokio::test]
@@ -721,6 +856,18 @@ async fn malformed_unauthenticated_json_fails_closed_with_401() {
             "Invalid webhook token",
         ),
         ("/webhooks/signal", "signal", "Invalid webhook signature"),
+        (
+            "/webhooks/google_chat",
+            "google_chat",
+            "Invalid webhook signature",
+        ),
+        ("/webhooks/line", "line", "Invalid webhook signature"),
+        (
+            "/webhooks/bluebubbles",
+            "bluebubbles",
+            "Invalid webhook signature",
+        ),
+        ("/webhooks/ntfy", "ntfy", "Invalid webhook signature"),
     ] {
         let (status, response) = fixture.post(path, malformed, &[]).await;
         assert_eq!(status, 401, "{platform}: {response}");
@@ -786,6 +933,13 @@ async fn unconfigured_platform_tokens_fail_closed_with_503() {
         fixture.assert_no_dispatch(platform, "unconfigured-token");
     }
 
+    for case in native_webhook_cases() {
+        let headers = case.native_headers(&case.body, true);
+        let (status, response) = fixture.post(case.path, &case.body, &headers).await;
+        assert_eq!(status, 503, "{}: {response}", case.platform);
+        fixture.assert_no_dispatch(case.platform, case.event_id);
+    }
+
     // Even a correctly signed request fails closed before verification when
     // the shared secret is not configured.
     let headers = hermes_signed_headers(MATRIX_TOKEN, "matrix", None, &matrix_body);
@@ -794,6 +948,60 @@ async fn unconfigured_platform_tokens_fail_closed_with_503() {
         .await;
     assert_eq!(status, 503, "{response}");
     fixture.assert_no_dispatch("matrix", "unconfigured-token");
+}
+
+#[tokio::test]
+async fn additional_platform_native_webhooks_dispatch_and_deduplicate() {
+    for case in native_webhook_cases() {
+        let fixture = RouterFixture::spawn().await;
+
+        let (status, response) = fixture.post(case.path, &case.body, &[]).await;
+        assert_eq!(status, 401, "{}: {response}", case.platform);
+        fixture.assert_no_dispatch(case.platform, case.event_id);
+
+        let invalid = case.native_headers(&case.body, false);
+        let (status, response) = fixture.post(case.path, &case.body, &invalid).await;
+        assert_eq!(status, 401, "{}: {response}", case.platform);
+        fixture.assert_no_dispatch(case.platform, case.event_id);
+
+        let malformed_time = case.malformed_timestamp_body();
+        let valid = case.native_headers(&malformed_time, true);
+        let (status, response) = fixture.post(case.path, &malformed_time, &valid).await;
+        assert_eq!(status, 202, "{}: {response}", case.platform);
+        fixture.assert_no_dispatch(case.platform, case.event_id);
+
+        if case.platform == "bluebubbles" {
+            let query_path = format!("{}?password={}", case.path, case.secret);
+            let (status, response) = fixture.post(&query_path, &case.body, &[]).await;
+            assert_eq!(status, 401, "{response}");
+            fixture.assert_no_dispatch(case.platform, case.event_id);
+        }
+
+        let conflicting = hermes_signed_headers(
+            case.secret,
+            case.platform,
+            Some("different-event"),
+            &case.body,
+        );
+        let (status, response) = fixture.post(case.path, &case.body, &conflicting).await;
+        assert_eq!(status, 400, "{}: {response}", case.platform);
+        fixture.assert_no_dispatch(case.platform, case.event_id);
+
+        let valid = case.native_headers(&case.body, true);
+        let (status, response) = fixture.post(case.path, &case.body, &valid).await;
+        assert_eq!(status, 200, "{}: {response}", case.platform);
+        assert_eq!(response["response"], AGENT_REPLY);
+        assert_eq!(response["outcome"], "accepted");
+        fixture.assert_single_turn(case.prompt, case.platform, case.event_id);
+
+        let signed =
+            hermes_signed_headers(case.secret, case.platform, Some(case.event_id), &case.body);
+        let (status, replay) = fixture.post(case.path, &case.body, &signed).await;
+        assert_eq!(status, 200, "{}: {replay}", case.platform);
+        assert_eq!(replay["duplicate"], true);
+        assert_eq!(replay["outcome"], "duplicate");
+        fixture.assert_single_turn(case.prompt, case.platform, case.event_id);
+    }
 }
 
 #[tokio::test]

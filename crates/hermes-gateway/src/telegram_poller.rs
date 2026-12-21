@@ -8680,6 +8680,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn telegram_poller_and_gateway_runtime_share_turn_controls() {
         use hermes_core::GatewayConfig;
         use hermes_cron::{CronScheduler, MissedRunPolicy};
@@ -8750,6 +8751,10 @@ mod tests {
             matrix_webhook_token: None,
             mattermost_webhook_token: None,
             signal_webhook_token: None,
+            google_chat_webhook_token: None,
+            line_channel_secret: None,
+            bluebubbles_webhook_token: None,
+            ntfy_webhook_token: None,
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,

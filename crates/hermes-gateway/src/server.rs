@@ -1433,6 +1433,14 @@ pub struct GatewayState {
     pub mattermost_webhook_token: Option<Zeroizing<String>>,
     /// Optional Signal webhook token for `/webhooks/signal`.
     pub signal_webhook_token: Option<Zeroizing<String>>,
+    /// Optional Google Chat bearer/signature token for `/webhooks/google_chat`.
+    pub google_chat_webhook_token: Option<Zeroizing<String>>,
+    /// Optional LINE channel secret for `/webhooks/line`.
+    pub line_channel_secret: Option<Zeroizing<String>>,
+    /// Optional BlueBubbles callback token for `/webhooks/bluebubbles`.
+    pub bluebubbles_webhook_token: Option<Zeroizing<String>>,
+    /// Optional ntfy callback token for `/webhooks/ntfy`.
+    pub ntfy_webhook_token: Option<Zeroizing<String>>,
     /// Optional interactive approval broker shared with the gateway's [`AIAgent`].
     pub approval_broker: Option<Arc<GatewayApprovalBroker>>,
     /// Health of the outbound Telegram poller when that connector is enabled.
@@ -1464,6 +1472,10 @@ pub(crate) struct RuntimeState {
     matrix_webhook_token: Option<Zeroizing<String>>,
     mattermost_webhook_token: Option<Zeroizing<String>>,
     signal_webhook_token: Option<Zeroizing<String>>,
+    google_chat_webhook_token: Option<Zeroizing<String>>,
+    line_channel_secret: Option<Zeroizing<String>>,
+    bluebubbles_webhook_token: Option<Zeroizing<String>>,
+    ntfy_webhook_token: Option<Zeroizing<String>>,
     pub(crate) redaction_secrets: Arc<SecretScope>,
     pub(crate) approval_broker: Option<Arc<GatewayApprovalBroker>>,
     pub(crate) telegram_health: Option<Arc<TelegramPollerHealth>>,
@@ -1644,27 +1656,9 @@ fn normalize_secret(secret: Option<Zeroizing<String>>) -> Option<Zeroizing<Strin
     secret.filter(|value| !value.trim().is_empty())
 }
 
-fn build_gateway_secret_scope(
-    bearer_token: Option<&Zeroizing<String>>,
-    webhook_secret: Option<&Zeroizing<String>>,
-    whatsapp_app_secret: Option<&Zeroizing<String>>,
-    whatsapp_verify_token: Option<&Zeroizing<String>>,
-    msgraph_client_state: Option<&Zeroizing<String>>,
-    matrix_webhook_token: Option<&Zeroizing<String>>,
-    mattermost_webhook_token: Option<&Zeroizing<String>>,
-    signal_webhook_token: Option<&Zeroizing<String>>,
-) -> SecretScope {
+fn build_gateway_secret_scope(secrets: &[(&str, Option<&Zeroizing<String>>)]) -> SecretScope {
     let mut scope = SecretScope::in_memory();
-    for (name, value) in [
-        ("HERMES_GATEWAY_BEARER_TOKEN", bearer_token),
-        ("HERMES_GATEWAY_WEBHOOK_SECRET", webhook_secret),
-        ("HERMES_WHATSAPP_APP_SECRET", whatsapp_app_secret),
-        ("HERMES_WHATSAPP_VERIFY_TOKEN", whatsapp_verify_token),
-        ("HERMES_MSGRAPH_CLIENT_STATE", msgraph_client_state),
-        ("MATRIX_WEBHOOK_TOKEN", matrix_webhook_token),
-        ("MATTERMOST_WEBHOOK_TOKEN", mattermost_webhook_token),
-        ("SIGNAL_WEBHOOK_TOKEN", signal_webhook_token),
-    ] {
+    for (name, value) in secrets {
         if let Some(secret) = value {
             let _ = scope.set(name, secret.as_str());
         }
@@ -3184,16 +3178,36 @@ fn runtime_from_gateway(
     let matrix_webhook_token = normalize_secret(state.matrix_webhook_token.clone());
     let mattermost_webhook_token = normalize_secret(state.mattermost_webhook_token.clone());
     let signal_webhook_token = normalize_secret(state.signal_webhook_token.clone());
-    let redaction_secrets = Arc::new(build_gateway_secret_scope(
-        bearer_token.as_ref(),
-        webhook_secret.as_ref(),
-        whatsapp_app_secret.as_ref(),
-        whatsapp_verify_token.as_ref(),
-        msgraph_client_state.as_ref(),
-        matrix_webhook_token.as_ref(),
-        mattermost_webhook_token.as_ref(),
-        signal_webhook_token.as_ref(),
-    ));
+    let google_chat_webhook_token = normalize_secret(state.google_chat_webhook_token.clone());
+    let line_channel_secret = normalize_secret(state.line_channel_secret.clone());
+    let bluebubbles_webhook_token = normalize_secret(state.bluebubbles_webhook_token.clone());
+    let ntfy_webhook_token = normalize_secret(state.ntfy_webhook_token.clone());
+    let redaction_secrets = Arc::new(build_gateway_secret_scope(&[
+        ("HERMES_GATEWAY_BEARER_TOKEN", bearer_token.as_ref()),
+        ("HERMES_GATEWAY_WEBHOOK_SECRET", webhook_secret.as_ref()),
+        ("HERMES_WHATSAPP_APP_SECRET", whatsapp_app_secret.as_ref()),
+        (
+            "HERMES_WHATSAPP_VERIFY_TOKEN",
+            whatsapp_verify_token.as_ref(),
+        ),
+        ("HERMES_MSGRAPH_CLIENT_STATE", msgraph_client_state.as_ref()),
+        ("MATRIX_WEBHOOK_TOKEN", matrix_webhook_token.as_ref()),
+        (
+            "MATTERMOST_WEBHOOK_TOKEN",
+            mattermost_webhook_token.as_ref(),
+        ),
+        ("SIGNAL_WEBHOOK_TOKEN", signal_webhook_token.as_ref()),
+        (
+            "GOOGLE_CHAT_WEBHOOK_TOKEN",
+            google_chat_webhook_token.as_ref(),
+        ),
+        ("LINE_CHANNEL_SECRET", line_channel_secret.as_ref()),
+        (
+            "BLUEBUBBLES_WEBHOOK_TOKEN",
+            bluebubbles_webhook_token.as_ref(),
+        ),
+        ("NTFY_WEBHOOK_TOKEN", ntfy_webhook_token.as_ref()),
+    ]));
     Arc::new(RuntimeState {
         agent: state.agent.clone(),
         store: state.store.clone(),
@@ -3208,6 +3222,10 @@ fn runtime_from_gateway(
         matrix_webhook_token,
         mattermost_webhook_token,
         signal_webhook_token,
+        google_chat_webhook_token,
+        line_channel_secret,
+        bluebubbles_webhook_token,
+        ntfy_webhook_token,
         redaction_secrets,
         approval_broker: state.approval_broker.clone(),
         telegram_health: state.telegram_health.clone(),
@@ -3336,6 +3354,10 @@ fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
         .route("/webhooks/matrix", post(matrix_webhook))
         .route("/webhooks/mattermost", post(mattermost_webhook))
         .route("/webhooks/signal", post(signal_webhook))
+        .route("/webhooks/google_chat", post(google_chat_webhook))
+        .route("/webhooks/line", post(line_webhook))
+        .route("/webhooks/bluebubbles", post(bluebubbles_webhook))
+        .route("/webhooks/ntfy", post(ntfy_webhook))
         .route("/webhooks/{platform}", post(webhook))
         .with_state(state);
 
@@ -7341,6 +7363,182 @@ async fn signal_webhook(
     process_webhook_messages(&state, "signal", messages).await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeWebhookAuth {
+    Bearer,
+    BlueBubblesPassword,
+    LineSignature,
+}
+
+type NativeWebhookParser = fn(&Value) -> hermes_platforms::webhook::WebhookParseResult;
+
+macro_rules! native_webhook_routes {
+    ($(($handler:ident, $platform:literal, $secret:ident, $auth:expr, $parse:path)),+ $(,)?) => {$(
+        async fn $handler(
+            State(state): State<Arc<RuntimeState>>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            let secret = state.$secret.clone();
+            native_platform_webhook(state, $platform, secret, $auth, $parse, headers, body).await
+        }
+    )+};
+}
+
+native_webhook_routes!(
+    (
+        google_chat_webhook,
+        "google_chat",
+        google_chat_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::google_chat::parse_gateway_webhook
+    ),
+    (
+        line_webhook,
+        "line",
+        line_channel_secret,
+        NativeWebhookAuth::LineSignature,
+        hermes_platforms::line::parse_gateway_webhook
+    ),
+    (
+        bluebubbles_webhook,
+        "bluebubbles",
+        bluebubbles_webhook_token,
+        NativeWebhookAuth::BlueBubblesPassword,
+        hermes_platforms::bluebubbles::parse_gateway_webhook
+    ),
+    (
+        ntfy_webhook,
+        "ntfy",
+        ntfy_webhook_token,
+        NativeWebhookAuth::Bearer,
+        hermes_platforms::ntfy::parse_gateway_webhook
+    ),
+);
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn native_platform_webhook(
+    state: Arc<RuntimeState>,
+    platform: &'static str,
+    secret: Option<Zeroizing<String>>,
+    native_auth: NativeWebhookAuth,
+    parse: NativeWebhookParser,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(secret) = secret else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Webhook authentication is not configured",
+        );
+    };
+    let authorization = match optional_single_header(&headers, "authorization") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let hermes_sig = match optional_single_header(&headers, "x-hermes-signature") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let header_event_id = match optional_single_header(&headers, "x-event-id") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let timestamp = match optional_single_header(&headers, "x-webhook-timestamp") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let native_header = match native_auth {
+        NativeWebhookAuth::Bearer => None,
+        NativeWebhookAuth::BlueBubblesPassword => Some("x-bluebubbles-password"),
+        NativeWebhookAuth::LineSignature => Some("x-line-signature"),
+    };
+    let native_credential = if let Some(name) = native_header {
+        match optional_single_header(&headers, name) {
+            Ok(value) => value,
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
+
+    let mut authenticated = false;
+    let mut signed_hermes = false;
+    if let Some(header) = authorization {
+        if native_auth == NativeWebhookAuth::LineSignature
+            || !hermes_platforms::webhook::verify_webhook_bearer(secret.as_bytes(), header)
+        {
+            return error_response(StatusCode::UNAUTHORIZED, "Invalid webhook signature");
+        }
+        authenticated = true;
+    }
+    if let Some(credential) = native_credential {
+        let valid = match native_auth {
+            NativeWebhookAuth::LineSignature => hermes_platforms::line::verify_gateway_signature(
+                secret.as_bytes(),
+                &body,
+                credential,
+            ),
+            NativeWebhookAuth::BlueBubblesPassword => {
+                hermes_platforms::webhook::verify_webhook_token(secret.as_bytes(), credential)
+            }
+            NativeWebhookAuth::Bearer => false,
+        };
+        if !valid {
+            return error_response(StatusCode::UNAUTHORIZED, "Invalid webhook signature");
+        }
+        authenticated = true;
+    }
+    if let Some(signature) = hermes_sig {
+        if let Err(response) = verify_hermes_webhook_headers(
+            platform,
+            timestamp,
+            header_event_id,
+            signature,
+            &body,
+            &[secret.as_bytes()],
+        ) {
+            return response;
+        }
+        authenticated = true;
+        signed_hermes = true;
+    }
+    if !authenticated {
+        return error_response(StatusCode::UNAUTHORIZED, "Invalid webhook signature");
+    }
+
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return error_response_with_secrets(
+            StatusCode::BAD_REQUEST,
+            "Invalid JSON payload",
+            state.secrets(),
+        );
+    };
+    let messages = match parse(&payload) {
+        Ok(messages) => messages,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, error.message()),
+    };
+    if messages.is_empty() {
+        return (
+            StatusCode::ACCEPTED,
+            axum::Json(json!({ "accepted": true, "processed": 0 })),
+        )
+            .into_response();
+    }
+    let mut messages: Vec<WebhookMessage> =
+        messages.into_iter().map(platform_webhook_message).collect();
+    if signed_hermes
+        && messages.len() == 1
+        && let Some(message) = messages.first_mut()
+    {
+        match resolve_webhook_event_id(header_event_id, message.event_id.clone()) {
+            Ok(event_id) => message.event_id = event_id,
+            Err(response) => return response,
+        }
+    }
+    process_webhook_messages(&state, platform, messages).await
+}
+
 async fn webhook(
     State(state): State<Arc<RuntimeState>>,
     Path(platform): Path<String>,
@@ -9064,16 +9262,26 @@ fn build_runtime_for_test_with_options(
     let matrix_webhook_token = normalize_secret(options.matrix_webhook_token);
     let mattermost_webhook_token = normalize_secret(options.mattermost_webhook_token);
     let signal_webhook_token = normalize_secret(options.signal_webhook_token);
-    let redaction_secrets = Arc::new(build_gateway_secret_scope(
-        bearer_token.as_ref(),
-        webhook_secret.as_ref(),
-        whatsapp_app_secret.as_ref(),
-        whatsapp_verify_token.as_ref(),
-        msgraph_client_state.as_ref(),
-        matrix_webhook_token.as_ref(),
-        mattermost_webhook_token.as_ref(),
-        signal_webhook_token.as_ref(),
-    ));
+    let redaction_secrets = Arc::new(build_gateway_secret_scope(&[
+        ("HERMES_GATEWAY_BEARER_TOKEN", bearer_token.as_ref()),
+        ("HERMES_GATEWAY_WEBHOOK_SECRET", webhook_secret.as_ref()),
+        ("HERMES_WHATSAPP_APP_SECRET", whatsapp_app_secret.as_ref()),
+        (
+            "HERMES_WHATSAPP_VERIFY_TOKEN",
+            whatsapp_verify_token.as_ref(),
+        ),
+        ("HERMES_MSGRAPH_CLIENT_STATE", msgraph_client_state.as_ref()),
+        ("MATRIX_WEBHOOK_TOKEN", matrix_webhook_token.as_ref()),
+        (
+            "MATTERMOST_WEBHOOK_TOKEN",
+            mattermost_webhook_token.as_ref(),
+        ),
+        ("SIGNAL_WEBHOOK_TOKEN", signal_webhook_token.as_ref()),
+        ("GOOGLE_CHAT_WEBHOOK_TOKEN", None),
+        ("LINE_CHANNEL_SECRET", None),
+        ("BLUEBUBBLES_WEBHOOK_TOKEN", None),
+        ("NTFY_WEBHOOK_TOKEN", None),
+    ]));
     Ok(Arc::new(RuntimeState {
         agent,
         store: store.clone(),
@@ -9088,6 +9296,10 @@ fn build_runtime_for_test_with_options(
         matrix_webhook_token,
         mattermost_webhook_token,
         signal_webhook_token,
+        google_chat_webhook_token: None,
+        line_channel_secret: None,
+        bluebubbles_webhook_token: None,
+        ntfy_webhook_token: None,
         redaction_secrets,
         approval_broker: options.approval_broker,
         telegram_health: options.telegram_health,
@@ -9156,6 +9368,10 @@ pub(crate) async fn serve_for_test(
         matrix_webhook_token: None,
         mattermost_webhook_token: None,
         signal_webhook_token: None,
+        google_chat_webhook_token: None,
+        line_channel_secret: None,
+        bluebubbles_webhook_token: None,
+        ntfy_webhook_token: None,
         redaction_secrets: Arc::new(SecretScope::in_memory()),
         approval_broker: None,
         telegram_health: None,
@@ -9845,6 +10061,10 @@ mod security_hardening_tests {
             matrix_webhook_token: None,
             mattermost_webhook_token: None,
             signal_webhook_token: None,
+            google_chat_webhook_token: None,
+            line_channel_secret: None,
+            bluebubbles_webhook_token: None,
+            ntfy_webhook_token: None,
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
@@ -13528,6 +13748,10 @@ mod tests {
             matrix_webhook_token: None,
             mattermost_webhook_token: None,
             signal_webhook_token: None,
+            google_chat_webhook_token: None,
+            line_channel_secret: None,
+            bluebubbles_webhook_token: None,
+            ntfy_webhook_token: None,
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,

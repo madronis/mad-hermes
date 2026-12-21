@@ -1,5 +1,6 @@
 //! Normalized inbound webhook records shared by adapters and HTTP servers.
 
+use hermes_security::Redactor;
 use serde_json::Value;
 use time::OffsetDateTime;
 
@@ -66,6 +67,57 @@ impl WebhookParseError {
             Self::TooManyItems => "webhook payload exceeds the inspected-item limit",
         }
     }
+}
+
+/// Result of bounded normalized webhook parsing.
+pub type WebhookParseResult = Result<Vec<InboundWebhook>, WebhookParseError>;
+
+/// Constant-time verification of a shared callback token.
+#[must_use]
+pub fn verify_webhook_token(secret: &[u8], supplied: &str) -> bool {
+    !secret.is_empty()
+        && !supplied.is_empty()
+        && Redactor::constant_time_eq(secret, supplied.as_bytes())
+}
+
+/// Constant-time verification of an `Authorization: Bearer` callback.
+#[must_use]
+pub fn verify_webhook_bearer(secret: &[u8], header: &str) -> bool {
+    bearer_token(header).is_some_and(|token| verify_webhook_token(secret, token))
+}
+
+/// Length-prefix a provider event ID by its canonical conversation.
+pub(crate) fn scoped_event_id(scope: &str, value: Option<&Value>) -> Option<String> {
+    let provider_id = bounded_event_id_value(value)?;
+    let event_id = format!("{}:{scope}:{provider_id}", scope.len());
+    (event_id.len() <= MAX_WEBHOOK_EVENT_ID_BYTES && !event_id.chars().any(char::is_control))
+        .then_some(event_id)
+}
+
+/// Parse a strict non-negative integer scalar into a canonical Unix timestamp.
+fn strict_unix_timestamp(raw: Option<&Value>, divisor: i64) -> Option<OffsetDateTime> {
+    let value = match raw? {
+        Value::Number(number) => number.as_i64().filter(|value| *value >= 0)?,
+        Value::String(text)
+            if !text.is_empty()
+                && text.len() <= 32
+                && text.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            text.parse::<i64>().ok()?
+        }
+        _ => return None,
+    };
+    OffsetDateTime::from_unix_timestamp(value.checked_div(divisor)?).ok()
+}
+
+/// Parse a strict Unix-millisecond timestamp without a wall-clock fallback.
+pub(crate) fn strict_unix_millis(raw: Option<&Value>) -> Option<OffsetDateTime> {
+    strict_unix_timestamp(raw, 1_000)
+}
+
+/// Parse a strict Unix-second timestamp without a wall-clock fallback.
+pub(crate) fn strict_unix_seconds(raw: Option<&Value>) -> Option<OffsetDateTime> {
+    strict_unix_timestamp(raw, 1)
 }
 
 /// Reason a plain-text webhook echo value is unsafe.

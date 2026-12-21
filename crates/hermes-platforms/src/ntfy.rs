@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::SsrfPolicy;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::delivery::chunk_platform_text;
@@ -501,6 +502,60 @@ impl PlatformAdapter for NtfyAdapter {
 fn transport_error(error: reqwest::Error, token: Option<&str>) -> HermesError {
     let detail = crate::scrub_error_preview(&error.without_url().to_string(), token.unwrap_or(""));
     HermesError::Provider(format!("ntfy publish transport failure: {detail}"))
+}
+
+/// Parse an authenticated ntfy message or bounded `messages` batch.
+///
+/// ntfy topics supply both sender identity and reply channel because the
+/// protocol does not carry an authenticated per-user identity field.
+///
+/// # Errors
+/// Returns `TooManyItems` when the message batch exceeds the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    let mut messages = Vec::new();
+    if let Some(items) = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .or_else(|| payload.as_array())
+    {
+        if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+            return Err(crate::webhook::WebhookParseError::TooManyItems);
+        }
+        for item in items {
+            if let Some(message) = parse_gateway_message(item) {
+                messages.push(message);
+                if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                    break;
+                }
+            }
+        }
+    } else {
+        messages.extend(parse_gateway_message(payload));
+    }
+    Ok(messages)
+}
+
+fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    if payload
+        .get("event")
+        .and_then(Value::as_str)
+        .is_some_and(|event| event != "message")
+    {
+        return None;
+    }
+    let topic = validate_ntfy_topic(payload.get("topic")?.as_str()?).ok()?;
+    let text = crate::webhook::bounded_text(payload.get("message"))?;
+    let timestamp = crate::webhook::strict_unix_seconds(payload.get("time"))?;
+    let event_id = crate::webhook::scoped_event_id(topic, payload.get("id"))?;
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(topic.to_owned()),
+        channel_id: Some(topic.to_owned()),
+        chat_type: Some("group".to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some("group")),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
 }
 
 #[cfg(test)]

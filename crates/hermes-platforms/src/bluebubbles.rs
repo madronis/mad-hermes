@@ -669,6 +669,97 @@ fn bluebubbles_timestamp(raw: Option<&Value>) -> OffsetDateTime {
         .unwrap_or_else(OffsetDateTime::now_utc)
 }
 
+/// Parse one authenticated BlueBubbles callback for gateway dispatch.
+///
+/// # Errors
+/// Returns `TooManyItems` when nested chats exceed the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    if payload
+        .get("data")
+        .filter(|value| value.is_object())
+        .unwrap_or(payload)
+        .get("chats")
+        .and_then(Value::as_array)
+        .is_some_and(|chats| chats.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS)
+    {
+        return Err(crate::webhook::WebhookParseError::TooManyItems);
+    }
+    Ok(parse_gateway_message(payload).into_iter().collect())
+}
+
+fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebhook> {
+    let record = payload
+        .get("data")
+        .filter(|value| value.is_object())
+        .unwrap_or(payload);
+    let event_type = payload
+        .get("type")
+        .or_else(|| payload.get("event"))
+        .or_else(|| record.get("type"))
+        .and_then(Value::as_str);
+    if event_type.is_some_and(|kind| !matches!(kind, "new-message" | "message" | "updated-message"))
+        || record
+            .get("isFromMe")
+            .or_else(|| record.get("fromMe"))
+            .or_else(|| record.get("is_from_me"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        || record
+            .get("associatedMessageType")
+            .and_then(Value::as_i64)
+            .is_some_and(|code| (2_000..=2_005).contains(&code) || (3_000..=3_005).contains(&code))
+    {
+        return None;
+    }
+    let text = ["text", "message", "body"]
+        .iter()
+        .find_map(|key| crate::webhook::bounded_text(record.get(*key)))?;
+    let chat = record
+        .get("chats")
+        .and_then(Value::as_array)
+        .and_then(|chats| chats.first())
+        .and_then(|chat| chat.get("guid").or_else(|| chat.get("chatGuid")))
+        .or_else(|| {
+            record
+                .get("chatGuid")
+                .or_else(|| record.get("chat_guid"))
+                .or_else(|| payload.get("chatGuid"))
+                .or_else(|| payload.get("chat_guid"))
+        });
+    let chat_guid = validate_bluebubbles_chat_guid(chat?.as_str()?).ok()?;
+    let sender_id = record
+        .pointer("/handle/address")
+        .or_else(|| record.get("sender"))
+        .or_else(|| record.get("from"))
+        .or_else(|| record.get("address"))
+        .or_else(|| record.get("chatIdentifier"))
+        .or_else(|| record.get("identifier"))?
+        .as_str()?
+        .trim();
+    validate_identity_field("bluebubbles sender", sender_id, MAX_SENDER_CHARS).ok()?;
+    let raw_timestamp = record.get("dateCreated").or_else(|| record.get("date"));
+    let timestamp = raw_timestamp
+        .and_then(Value::as_str)
+        .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok())
+        .or_else(|| crate::webhook::strict_unix_millis(raw_timestamp))?;
+    let timestamp = OffsetDateTime::from_unix_timestamp(timestamp.unix_timestamp()).ok()?;
+    let event_id = crate::webhook::scoped_event_id(chat_guid, record.get("guid"))?;
+    let chat_type = if chat_guid.contains(";-;") {
+        "dm"
+    } else {
+        "group"
+    };
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id.to_owned()),
+        channel_id: Some(chat_guid.to_owned()),
+        chat_type: Some(chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {

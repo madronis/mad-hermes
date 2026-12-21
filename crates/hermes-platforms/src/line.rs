@@ -333,21 +333,11 @@ impl LineAdapter {
     /// Base64, a nonmatching digest, and an empty or oversized header all
     /// return `false`; digest comparison is constant time.
     pub fn verify_webhook_signature(&self, body: &[u8], signature: &str) -> bool {
-        let signature = signature.trim();
-        if signature.is_empty() || signature.len() > MAX_SIGNATURE_CHARS {
-            return false;
-        }
-        let Ok(provided) = base64::engine::general_purpose::STANDARD.decode(signature) else {
-            return false;
-        };
-        let Ok(mut mac) =
-            HmacSha256::new_from_slice(self.config.channel_secret.as_str().as_bytes())
-        else {
-            return false;
-        };
-        mac.update(body);
-        let expected = mac.finalize().into_bytes();
-        Redactor::constant_time_eq(expected.as_slice(), provided.as_slice())
+        verify_gateway_signature(
+            self.config.channel_secret.as_str().as_bytes(),
+            body,
+            signature,
+        )
     }
 
     /// Alias for [`LineAdapter::verify_webhook_signature`].
@@ -703,6 +693,89 @@ fn line_timestamp(raw: Option<&Value>) -> OffsetDateTime {
             OffsetDateTime::from_unix_timestamp(seconds).ok()
         })
         .unwrap_or_else(OffsetDateTime::now_utc)
+}
+
+/// Verify a native Base64 HMAC-SHA256 signature without constructing an adapter.
+#[must_use]
+pub fn verify_gateway_signature(secret: &[u8], body: &[u8], signature: &str) -> bool {
+    let signature = signature.trim();
+    if secret.is_empty() || signature.is_empty() || signature.len() > MAX_SIGNATURE_CHARS {
+        return false;
+    }
+    let Ok(provided) = base64::engine::general_purpose::STANDARD.decode(signature) else {
+        return false;
+    };
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
+        return false;
+    };
+    mac.update(body);
+    let expected = mac.finalize().into_bytes();
+    Redactor::constant_time_eq(expected.as_slice(), provided.as_slice())
+}
+
+/// Parse a bounded LINE event batch for authenticated gateway dispatch.
+///
+/// # Errors
+/// Returns `TooManyItems` when the event batch exceeds the inspection cap.
+pub fn parse_gateway_webhook(payload: &Value) -> crate::webhook::WebhookParseResult {
+    let mut messages = Vec::new();
+    let Some(events) = payload.get("events").and_then(Value::as_array) else {
+        return Ok(messages);
+    };
+    if events.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+        return Err(crate::webhook::WebhookParseError::TooManyItems);
+    }
+    for event in events {
+        if let Some(message) = parse_gateway_event(event) {
+            messages.push(message);
+            if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
+                break;
+            }
+        }
+    }
+    Ok(messages)
+}
+
+fn parse_gateway_event(event: &Value) -> Option<crate::webhook::InboundWebhook> {
+    if event.get("type").and_then(Value::as_str) != Some("message") {
+        return None;
+    }
+    let message = event.get("message")?;
+    if message.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    let text = crate::webhook::bounded_text(message.get("text"))?;
+    let source = event.get("source")?;
+    let user = || {
+        source
+            .get("userId")
+            .and_then(Value::as_str)
+            .and_then(|raw| validate_line_user_id(raw).ok())
+    };
+    let sender_id = user()?;
+    let (channel_id, chat_type) = match source.get("type").and_then(Value::as_str)? {
+        "user" => (sender_id, "dm"),
+        "group" => (
+            validate_line_group_id(source.get("groupId")?.as_str()?).ok()?,
+            "group",
+        ),
+        "room" => (
+            validate_line_room_id(source.get("roomId")?.as_str()?).ok()?,
+            "group",
+        ),
+        _ => return None,
+    };
+    let timestamp = crate::webhook::strict_unix_millis(event.get("timestamp"))?;
+    let event_id = crate::webhook::scoped_event_id(channel_id, message.get("id"))?;
+    Some(crate::webhook::InboundWebhook {
+        sender_id: Some(sender_id.to_owned()),
+        channel_id: Some(channel_id.to_owned()),
+        chat_type: Some(chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
+        event_id: Some(event_id),
+        text: text.to_owned(),
+        timestamp,
+    })
 }
 
 #[cfg(test)]
