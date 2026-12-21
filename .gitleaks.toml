@@ -1,0 +1,23 @@
+# Gitleaks configuration for this repository.
+#
+# Policy:
+#   - the full upstream default rule set applies;
+#   - the single allowlist below covers only exact, verified synthetic
+#     placeholder literals that are deliberately part of the golden parity
+#     fixtures under tests/parity/ (they are not secrets and must stay
+#     non-realistic);
+#   - no broad ignores: no path patterns, no disabled rules, no wildcard
+#     regexes. Extend the allowlist only with exact literals verified
+#     against the fixtures, and keep scripts/check-fixture-anonymization.sh
+#     green so fixtures stay free of real personal data and credentials.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exact synthetic credential-shaped placeholders in golden parity fixtures (tests/parity/*.json)"
+regexes = [
+    '^ghp_sample$',
+    '^sk-sample$',
+    '^sk-abcdefghijklmnop$',
+]

@@ -1,0 +1,84 @@
+# Label taxonomy for the GitHub issue tracker.
+#
+# Every label referenced by docs/issues-draft/*.md must be defined here;
+# scripts/create-issues.sh validates draft labels against this file before
+# creating issues. Standard community labels keep their widely recognized
+# colors, `parity` marks upstream-parity work, and all `area:*` labels share
+# one neutral tone so area grouping reads at a glance. Keep descriptions
+# free of secrets and personal data.
+
+- name: "bug"
+  color: "d73a4a"
+  description: "Something is not working as documented"
+
+- name: "enhancement"
+  color: "a2eeef"
+  description: "New feature or improvement of existing behavior"
+
+- name: "documentation"
+  color: "0075ca"
+  description: "Documentation, guides, examples, and comment accuracy"
+
+- name: "good first issue"
+  color: "7057ff"
+  description: "Small, well-scoped change suitable for a first contribution"
+
+- name: "help wanted"
+  color: "008672"
+  description: "Extra attention or expertise is needed; community input welcome"
+
+- name: "parity"
+  color: "5319e7"
+  description: "Work tracked by PARITY.md toward upstream feature parity"
+
+- name: "security"
+  color: "b60205"
+  description: "Security boundary, vulnerability, or hardening work"
+
+- name: "ci"
+  color: "fbca04"
+  description: "Build, test, lint, and release workflow changes"
+
+- name: "dependencies"
+  color: "0366d6"
+  description: "Dependency additions, upgrades, or advisories"
+
+- name: "area:gateway"
+  color: "c5def5"
+  description: "hermes-gateway: HTTP and WebSocket serving, webhooks, and dashboard API"
+
+- name: "area:platforms"
+  color: "c5def5"
+  description: "hermes-platforms: extended chat platform adapters and delivery ledger"
+
+- name: "area:providers"
+  color: "c5def5"
+  description: "hermes-providers: chat completion providers, streaming, and routing"
+
+- name: "area:tools"
+  color: "c5def5"
+  description: "hermes-tools: native tools and MCP client adapters"
+
+- name: "area:storage"
+  color: "c5def5"
+  description: "hermes-storage: SQLite sessions, transcripts, and memory"
+
+- name: "area:tui"
+  color: "c5def5"
+  description: "hermes-tui: terminal user interface"
+
+- name: "area:browser"
+  color: "c5def5"
+  description: "hermes-browser: CDP browser control, URL policy, and computer use"
+
+- name: "area:media"
+  color: "c5def5"
+  description: "hermes-media: speech synthesis, transcription, and media generation"
+
+- name: "area:ecosystem"
+  color: "c5def5"
+  description: "hermes-ecosystem: skills hub, OAuth, plugins, and updater"
+
+- name: "area:sandbox"
+  color: "c5def5"
+  description: "hermes-sandbox: code execution kernel and cloud sandbox backends"
