@@ -1,0 +1,16 @@
+# Upstream sync state — single source of truth for the recorded upstream
+# snapshot this branch tracks. Consumed by the repository statistics
+# generator, which cross-checks every field against the SYNC_STATE marker
+# file and refuses to generate statistics when the two disagree.
+#
+# utc_date is the recorded snapshot time (UTC); it is the only timestamp
+# statistics generation ever emits, so output never depends on the clock.
+#
+# Comment safety: keep comments free of slash-bearing paths and of
+# commit-shaped hex strings. The daily drift report reads this file by
+# taking its first repository slug and its first 40-hex commit, so a
+# path inside a comment would be grabbed as the upstream repository.
+upstream_repo = "NousResearch/hermes-agent"
+commit_sha = "6d7a800b0cf3aa68c07c38bc4683a0481af95a0f"
+utc_date = "2026-12-21T16:46:00Z"
+base_branch = "main"

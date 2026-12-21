@@ -122,7 +122,7 @@ These are the exact `rust_string_mentions_by_category` counts:
 | `prompt_modules` | `22 upstream Python modules mapped across crates/hermes-core, crates/hermes-agent, and crates/hermes-providers.` |
 | `error_modules` | `12 upstream Python modules mapped across crates/hermes-core/src/error.rs, crates/hermes-providers, and crates/hermes-agent.` |
 | `contract_modules` | `25 upstream Python modules mapped across crates/hermes-core, crates/hermes-gateway, and crates/hermes-tui.` |
-| `platforms` | `23 verified Rust chat adapters across crates/hermes-platforms (19) and crates/hermes-gateway (4) versus 53 upstream Python helper files.` |
+| `platforms` | `4 gateway-wired adapters in crates/hermes-gateway (telegram, discord, slack, webhook), 2 authenticated gateway webhook routes (whatsapp, msgraph), and 19 library-tested PlatformAdapter implementations in crates/hermes-platforms (versus 53 upstream Python helper files).` |
 
 The deterministic `tests/parity/` golden fixture families number 45, with 1786 cases; each family is one JSON contract file whose golden test evaluates it twice and compares byte-identical results, as item-level anchors for the subsystem rows above.
 
