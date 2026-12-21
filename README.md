@@ -1,9 +1,21 @@
 # Mad Hermes Rust port of Hermes Agent
 
 > **Independent Rust port of
-> [Hermes Agent](https://github.com/NousResearch/hermes-agent). **With full parity** the upstream
-> project's MIT license and copyright are preserved in [`LICENSE`](LICENSE),
-> and the porting relationship is documented in [`UPSTREAM.md`](UPSTREAM.md).
+> [Hermes Agent](https://github.com/NousResearch/hermes-agent).** Preserving the upstream
+> project's MIT license and copyright in [`LICENSE`](LICENSE),
+> with the porting relationship documented in [`UPSTREAM.md`](UPSTREAM.md).
+
+[![Rust workspace](https://github.com/madronis/mad-hermes/actions/workflows/rust-workspace.yml/badge.svg?branch=main)](https://github.com/madronis/mad-hermes/actions/workflows/rust-workspace.yml)
+[![Workflow security](https://github.com/madronis/mad-hermes/actions/workflows/zizmor.yml/badge.svg?branch=main)](https://github.com/madronis/mad-hermes/actions/workflows/zizmor.yml)
+[![Scorecard](https://github.com/madronis/mad-hermes/actions/workflows/scorecard.yml/badge.svg?branch=main)](https://github.com/madronis/mad-hermes/actions/workflows/scorecard.yml)
+[![CodeQL](https://github.com/madronis/mad-hermes/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/madronis/mad-hermes/actions/workflows/codeql.yml)
+
+![Rust 1.100.1 / Edition 2024](https://img.shields.io/badge/Rust-1.100.1%20%2F%20Edition%202024-4C1D95?style=flat-square&logo=rust&logoColor=white)
+![Unsafe Code: forbidden](https://img.shields.io/badge/Unsafe%20Code-forbidden-6D28D9?style=flat-square)
+![17-Crate Acyclic Workspace](https://img.shields.io/badge/Workspace-17%20Acyclic%20Crates-6D28D9?style=flat-square)
+![Zero Runtime Python](https://img.shields.io/badge/Runtime%20Python-0%20files-3B0764?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/License-MIT-5B21B6?style=flat-square)](LICENSE)
+[![Support on Ko-fi](https://img.shields.io/badge/Support-Ko--fi-6D28D9?style=flat-square&logo=kofi&logoColor=white)](https://ko-fi.com/madronis)
 
 `hermes` is a single Edition 2024 Rust binary that unifies an agent runtime, an Axum
 HTTP/WebSocket/ACP gateway with optional hardened static serving for the React 19 Web
@@ -21,8 +33,8 @@ Every claim below is backed by a file in this repository; the claim-by-claim aud
 
 | Area | Current status |
 |---|---|
-| Upstream pin | [`SYNC_STATE`](SYNC_STATE) records the tracked upstream repository and merge-base (currently `NousResearch/hermes-agent@b938355219d`). |
-| Parity | [`PARITY.md`](PARITY.md) tracks 67 subsystem rows: 59 `verified`, 2 `ported`, 3 `diverged`, 3 `todo`. This is a bootstrap inventory — **not** a claim of complete behavioral equivalence or "100% parity". |
+| Upstream pin | [`SYNC_STATE`](SYNC_STATE) records the tracked upstream repository and merge-base (currently `NousResearch/hermes-agent@<!-- stats:begin:upstream_sha_short -->7945d567ccba<!-- stats:end:upstream_sha_short -->`). |
+| Parity | [`PARITY.md`](PARITY.md) tracks <!-- stats:begin:parity_total -->67<!-- stats:end:parity_total --> subsystem rows: <!-- stats:begin:parity_verified -->55<!-- stats:end:parity_verified --> `verified`, <!-- stats:begin:parity_ported -->6<!-- stats:end:parity_ported --> `ported`, <!-- stats:begin:parity_diverged -->3<!-- stats:end:parity_diverged --> `diverged`, <!-- stats:begin:parity_todo -->3<!-- stats:end:parity_todo --> `todo`. This is a bootstrap inventory — **not** a claim of complete behavioral equivalence or "100% parity". |
 | Regression anchors | 45 deterministic golden fixture families with 1,786 cases under `tests/parity/`, provenance-checked by the `parity_provenance` suite. See [`tests/parity/README.md`](tests/parity/README.md) and [`docs/parity/README.md`](docs/parity/README.md). |
 | Supply chain | `cargo audit` (one allowed unmaintained advisory: `RUSTSEC-2024-0449`), `cargo deny check`, and `cargo vet --locked` (`281` set-ratcheted exemptions plus `69` imported audited crates across 6 official registries, enforced by `scripts/check-vet-ratchet.sh`) run in CI and in [`scripts/ci-local.sh`](scripts/ci-local.sh). |
 | Release | Signing is **configured** in [`.github/workflows/release.yml`](.github/workflows/release.yml) (`cosign` bundles verified with `cosign verify-blob`, SLSA provenance, per-target CycloneDX SBOM, `SHA256SUMS`). No `v0.1.0` release tag has been published yet, so **published artifacts are `UNVERIFIED` until tagged and measured**. |
@@ -36,78 +48,164 @@ The `hermes` CLI is the composition root for all **17 workspace crates** (`herme
 HTTP/WebSocket/Webhook/ACP surfaces and serves the compiled React 19 Web Dashboard
 (`web/dist`) with the `Content-Security-Policy` pinned in
 `crates/hermes-gateway/src/server.rs:74` plus the other hardened security headers;
-`hermes-platforms` layers WhatsApp Cloud API, Microsoft Graph/Teams, and the idempotent
-`DeliveryLedger` cleanly *above* `hermes-gateway` (preserving an acyclic DAG); and
-`hermes-core` anchors every crate.
+`hermes-gateway` consumes `hermes-platforms` (WhatsApp Cloud API, Microsoft Graph/Teams, and
+the idempotent `DeliveryLedger`), preserving an acyclic DAG; and `hermes-core` anchors every
+crate.
+
+**1. Workspace Dependency DAG (17 Acyclic Crates + Web Dashboard)**
 
 ```mermaid
 flowchart TB
-    WEB["web/ React 19 dashboard (Vite 8 + Tailwind v4 + Biome + Vitest)"]
-    CLI["hermes unified CLI (clap 4.6 + AgentTuiDriver + native tools + sandbox backends)"]
-    TUI["hermes-tui (ratatui 0.30 + 4 themes + NO_COLOR)"]
-    PLATFORMS["hermes-platforms (WhatsApp Cloud API + MS Graph/Teams + DeliveryLedger + Media Sniffer)"]
-    GATEWAY["hermes-gateway (axum 0.8 OpenAI /v1/* + WS /ws & /api/ws + Webhooks + SPA + ACP)"]
-    CRON["hermes-cron (bounded job runner + natural-language expressions)"]
-    AGENT["hermes-agent (byte-stable system prompt + strict alternation + compression + subagents)"]
-    BROWSER["hermes-browser (SSRF-guarded CDP client + BrowserTool + ComputerUseTool)"]
-    MEDIA["hermes-media (TTS/STT + VAD/WakeWord Voice + Image/Video Gen tools)"]
-    SANDBOX["hermes-sandbox (CodeExecutionKernel/Tool + Modal/Daytona/Vercel cloud sandboxes)"]
-    ECOSYSTEM["hermes-ecosystem (Skills Hub + OAuth PKCE/Device + Plugins + Kanban + Worktrees + Evals + Updater)"]
-    TOOLS["hermes-tools (native tool registry + SHA-256 rug-pull-pinned MCP HTTP/stdio clients)"]
-    PROVIDERS["hermes-providers (OpenAI-compatible + Anthropic prompt caching + SSE + credential pool)"]
-    SKILLS["hermes-skills (agentskills.io catalog + learning curator)"]
-    TERMINAL["hermes-terminal (Local + hardened Docker/SSH/Kubernetes backends + background registry)"]
-    STORAGE["hermes-storage (SQLite WAL + FTS5 + transactional compaction + atomic VACUUM INTO)"]
-    SECURITY["hermes-security (4-mode approvals + fail-closed PathPolicy + IPv4/IPv6 SSRF + HMAC pairing + Redactor)"]
-    CORE["hermes-core (multi-profile HermesHome, YAML config, Zeroizing SecretScope, SOUL/AGENTS context, i18n)"]
+    subgraph Entry["Entry"]
+        WEB["web/ React 19 dashboard<br/>Vite 8 · Tailwind v4 · Biome · Vitest"]
+        CLI["hermes binary<br/>clap 4.6 composition root"]
+    end
+    subgraph Ingress["Ingress"]
+        TUI["hermes-tui<br/>ratatui 0.30 · 4 themes · NO_COLOR"]
+        GATEWAY["hermes-gateway<br/>axum 0.8 · WS JSON-RPC · webhooks · ACP"]
+        PLATFORMS["hermes-platforms<br/>23 mounted platforms: 4 gateway-native, 5 core, 14 relay + DeliveryLedger"]
+    end
+    subgraph Runtime["Runtime"]
+        AGENT["hermes-agent<br/>turn engine · compression · subagents"]
+        CRON["hermes-cron<br/>bounded job runner"]
+        ECOSYSTEM["hermes-ecosystem<br/>Skills Hub · OAuth · plugins · Kanban · evals"]
+    end
+    subgraph Backends["Backends"]
+        TOOLS["hermes-tools<br/>native registry · SHA-256 pinned MCP clients"]
+        BROWSER["hermes-browser<br/>SSRF-guarded CDP"]
+        MEDIA["hermes-media<br/>TTS/STT · voice · image/video"]
+        SANDBOX["hermes-sandbox<br/>code execution · Modal/Daytona/Vercel"]
+        PROVIDERS["hermes-providers<br/>OpenAI-compatible · Anthropic caching · SSE"]
+        SKILLS["hermes-skills<br/>catalog · learning curator"]
+        TERMINAL["hermes-terminal<br/>Local · Docker · SSH · Kubernetes"]
+    end
+    subgraph Base["Base"]
+        STORAGE["hermes-storage<br/>SQLite WAL · FTS5 · compaction"]
+        SECURITY["hermes-security<br/>approvals · PathPolicy · SSRF · pairing · redaction"]
+        CORE["hermes-core<br/>HermesHome · config · SecretScope · context · i18n"]
+    end
 
     WEB -. "HTTP / WS JSON-RPC 2.0" .-> GATEWAY
     CLI --> TUI
-    CLI --> PLATFORMS
     CLI --> GATEWAY
-    CLI --> CRON
+    CLI --> PLATFORMS
     CLI --> AGENT
+    CLI --> CRON
+    CLI --> ECOSYSTEM
+    CLI --> TOOLS
     CLI --> BROWSER
     CLI --> MEDIA
     CLI --> SANDBOX
-    CLI --> ECOSYSTEM
-    PLATFORMS --> GATEWAY
-    PLATFORMS --> SECURITY
+    CLI --> PROVIDERS
+    CLI --> SKILLS
+    CLI --> TERMINAL
+    CLI --> STORAGE
+    CLI --> SECURITY
+    CLI --> CORE
+
     GATEWAY --> AGENT
     GATEWAY --> CRON
     GATEWAY --> STORAGE
     GATEWAY --> SECURITY
+    GATEWAY --> CORE
+    GATEWAY --> PLATFORMS
+    GATEWAY -. "optional media-stt" .-> MEDIA
+    PLATFORMS --> SECURITY
+    PLATFORMS --> CORE
     TUI --> SECURITY
     TUI --> CORE
-    CRON --> STORAGE
-    CRON --> SECURITY
     AGENT --> TOOLS
     AGENT --> PROVIDERS
     AGENT --> SKILLS
     AGENT --> TERMINAL
     AGENT --> STORAGE
     AGENT --> SECURITY
-    BROWSER --> TOOLS
-    BROWSER --> SECURITY
-    MEDIA --> TOOLS
-    MEDIA --> SECURITY
-    SANDBOX --> TOOLS
-    SANDBOX --> TERMINAL
-    SANDBOX --> SECURITY
+    AGENT --> CORE
+    CRON --> STORAGE
+    CRON --> SECURITY
+    CRON --> CORE
     ECOSYSTEM --> TOOLS
     ECOSYSTEM --> SKILLS
     ECOSYSTEM --> STORAGE
     ECOSYSTEM --> SECURITY
+    ECOSYSTEM --> CORE
+    BROWSER --> TOOLS
+    BROWSER --> SECURITY
+    BROWSER --> CORE
+    MEDIA --> TOOLS
+    MEDIA --> SECURITY
+    MEDIA --> CORE
+    SANDBOX --> TOOLS
+    SANDBOX --> TERMINAL
+    SANDBOX --> SECURITY
+    SANDBOX --> CORE
     TOOLS --> CRON
+    TOOLS --> PROVIDERS
     TOOLS --> SKILLS
-    TOOLS --> TERMINAL
     TOOLS --> STORAGE
+    TOOLS --> TERMINAL
     TOOLS --> SECURITY
+    TOOLS --> CORE
     PROVIDERS --> SECURITY
+    PROVIDERS --> CORE
     SKILLS --> SECURITY
+    SKILLS --> CORE
     TERMINAL --> SECURITY
+    TERMINAL --> CORE
     STORAGE --> CORE
     SECURITY --> CORE
+
+    classDef surface fill:#6D28D9,stroke:#EDE9FE,stroke-width:2px,color:#FFFFFF;
+    classDef root fill:#7C3AED,stroke:#F5F3FF,stroke-width:2px,color:#FFFFFF;
+    classDef edge fill:#5B21B6,stroke:#EDE9FE,stroke-width:2px,color:#FFFFFF;
+    classDef engine fill:#4C1D95,stroke:#DDD6FE,stroke-width:2px,color:#FFFFFF;
+    classDef cap fill:#3B0764,stroke:#C4B5FD,stroke-width:1.5px,color:#F5F3FF;
+    classDef infra fill:#2E1065,stroke:#A78BFA,stroke-width:2px,color:#EDE9FE;
+    classDef foundation fill:#1E1B4B,stroke:#8B5CF6,stroke-width:2px,color:#EDE9FE;
+    class WEB,TUI surface
+    class CLI root
+    class GATEWAY,PLATFORMS edge
+    class AGENT,CRON,ECOSYSTEM engine
+    class TOOLS,BROWSER,MEDIA,SANDBOX,PROVIDERS,SKILLS,TERMINAL cap
+    class STORAGE infra
+    class SECURITY,CORE foundation
+    style Entry fill:#130B24,stroke:#7C3AED,stroke-width:2px,color:#EDE9FE
+    style Ingress fill:#1B1033,stroke:#6D28D9,stroke-width:2px,color:#EDE9FE
+    style Runtime fill:#221041,stroke:#5B21B6,stroke-width:2px,color:#EDE9FE
+    style Backends fill:#2A1450,stroke:#4C1D95,stroke-width:2px,color:#EDE9FE
+    style Base fill:#1E1B4B,stroke:#8B5CF6,stroke-width:2px,color:#EDE9FE
+```
+
+**2. Request & Security Boundary Flow**
+
+```mermaid
+flowchart LR
+    CLIENT["Client<br/>CLI · TUI · React dashboard"]
+    EDGE["HTTP Edge & Auth<br/>axum · bearer · HMAC-SHA256 · size limits"]
+    TURN["AIAgent Turn Engine<br/>byte-stable prompt · strict alternation"]
+    GATE["LLM / Policy Gate<br/>providers · PathPolicy · SSRF · approvals"]
+    TOOLS["Tools / MCP / Sandboxes<br/>SHA-256 pinned · confined"]
+    STORE["SQLite WAL + FTS5<br/>sessions · memory · audit"]
+
+    CLIENT --> EDGE
+    EDGE --> TURN
+    TURN --> GATE
+    GATE --> TOOLS
+    GATE --> STORE
+    TOOLS --> STORE
+
+    classDef surface fill:#6D28D9,stroke:#EDE9FE,stroke-width:2px,color:#FFFFFF;
+    classDef root fill:#7C3AED,stroke:#F5F3FF,stroke-width:2px,color:#FFFFFF;
+    classDef edge fill:#5B21B6,stroke:#EDE9FE,stroke-width:2px,color:#FFFFFF;
+    classDef engine fill:#4C1D95,stroke:#DDD6FE,stroke-width:2px,color:#FFFFFF;
+    classDef cap fill:#3B0764,stroke:#C4B5FD,stroke-width:1.5px,color:#F5F3FF;
+    classDef infra fill:#2E1065,stroke:#A78BFA,stroke-width:2px,color:#EDE9FE;
+    classDef foundation fill:#1E1B4B,stroke:#8B5CF6,stroke-width:2px,color:#EDE9FE;
+    class CLIENT root
+    class EDGE edge
+    class TURN,GATE engine
+    class TOOLS cap
+    class STORE infra
 ```
 
 ## Feature matrix
