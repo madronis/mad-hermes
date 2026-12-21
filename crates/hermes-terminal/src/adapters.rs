@@ -1,6 +1,7 @@
 //! Hardened command adapters for isolated Docker, SSH, and Kubernetes backends.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -63,9 +64,18 @@ pub const MAX_DOCKER_PIDS_LIMIT: u32 = 4_096;
 /// name after a timeout or cancellation.
 pub const DOCKER_CONTAINER_NAME_PREFIX: &str = "hermes-exec-";
 
-/// Maximum time spent reaping a named Docker container after a timeout or
-/// cancellation before giving up, bounding the cleanup to a short window.
-const DOCKER_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time spent on the `docker kill` step of a named Docker container
+/// reap after a timeout or cancellation.
+const DOCKER_KILL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum time spent on the `docker rm -f` step of a named Docker container
+/// reap after a timeout or cancellation.
+///
+/// Forced removal always receives this full budget afresh: it is never shared
+/// with the preceding `docker kill`, so a kill that burns its whole window
+/// cannot shorten or skip container removal. Both steps together stay within a
+/// five-second window.
+const DOCKER_RM_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Polling cadence of the bounded, non-Tokio reap child wait.
 const DOCKER_REAP_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -855,81 +865,125 @@ fn validate_docker_container_name(name: &str) -> Result<(), TerminalErr> {
     Ok(())
 }
 
-/// Build the ordered cleanup sequence for a named Docker container.
+/// One bounded cleanup step for a named Docker container.
+struct DockerReapStep {
+    /// Cleanup verb (`kill` or `rm`) used in diagnostics.
+    action: &'static str,
+    /// Full argv, including the `docker` program.
+    argv: Vec<String>,
+    /// Dedicated worst-case budget for this step alone.
+    budget: Duration,
+}
+
+impl DockerReapStep {
+    /// Container name targeted by this step, used in diagnostics.
+    fn container(&self) -> &str {
+        self.argv.last().map_or("<unknown>", String::as_str)
+    }
+
+    /// Build the shell-free cleanup command for this step.
+    fn command(&self) -> Option<std::process::Command> {
+        let (program, args) = self.argv.split_first()?;
+        let mut command = std::process::Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Some(command)
+    }
+}
+
+/// Build the ordered cleanup steps for a named Docker container.
 ///
 /// Killing is always attempted before forced removal so no running container
-/// is reaped without first receiving an explicit termination request.
-fn docker_reap_commands(name: &str) -> [Vec<String>; 2] {
+/// is reaped without first receiving an explicit termination request. Each
+/// step carries its own dedicated budget, so a `docker kill` that burns all of
+/// [`DOCKER_KILL_TIMEOUT`] still leaves [`DOCKER_RM_TIMEOUT`] for removal.
+fn docker_reap_steps(name: &str) -> [DockerReapStep; 2] {
     [
-        vec!["docker".to_owned(), "kill".to_owned(), name.to_owned()],
-        vec![
-            "docker".to_owned(),
-            "rm".to_owned(),
-            "-f".to_owned(),
-            name.to_owned(),
-        ],
+        DockerReapStep {
+            action: "kill",
+            argv: vec!["docker".to_owned(), "kill".to_owned(), name.to_owned()],
+            budget: DOCKER_KILL_TIMEOUT,
+        },
+        DockerReapStep {
+            action: "rm",
+            argv: vec![
+                "docker".to_owned(),
+                "rm".to_owned(),
+                "-f".to_owned(),
+                name.to_owned(),
+            ],
+            budget: DOCKER_RM_TIMEOUT,
+        },
     ]
 }
 
-/// Best-effort `docker kill` followed by `docker rm -f`, sharing one deadline.
+/// Run every cleanup step under its own fresh, dedicated deadline.
+///
+/// Each deadline is derived from the step's own budget immediately before that
+/// step starts, so a step that exhausts its budget only costs its own bounded
+/// window: the following step still runs with its full, untouched budget and
+/// can never be skipped by an earlier stall.
+async fn drive_docker_reap_steps<F, Fut>(steps: [DockerReapStep; 2], mut run: F)
+where
+    F: FnMut(&DockerReapStep) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    for step in steps {
+        let deadline = tokio::time::Instant::now() + step.budget;
+        if tokio::time::timeout_at(deadline, run(&step)).await.is_err() {
+            tracing::debug!(
+                container = step.container(),
+                action = step.action,
+                "Docker container cleanup step exhausted its own budget"
+            );
+        }
+    }
+}
+
+/// Best-effort `docker kill` followed by `docker rm -f`, one budget each.
 ///
 /// The cleanup runs without a shell and only logs failures: by the time it
 /// runs the local client is already gone, so this is a cleanup fallback rather
 /// than an execution step. A missing container or Docker daemon simply
-/// surfaces as an unsuccessful status.
+/// surfaces as an unsuccessful status. Every step is bounded independently, so
+/// a hung `docker kill` can never skip the forced removal.
 async fn reap_docker_container(name: &str) {
-    let deadline = tokio::time::Instant::now() + DOCKER_REAP_TIMEOUT;
-    for argv in docker_reap_commands(name) {
-        if tokio::time::Instant::now() >= deadline {
-            tracing::debug!(
-                container = name,
-                "Docker container cleanup exhausted its shared deadline"
-            );
-            break;
+    drive_docker_reap_steps(docker_reap_steps(name), |step| {
+        let action = step.action;
+        let command = step.command().map(|command| {
+            let mut command = Command::from(command);
+            command.kill_on_drop(true);
+            command
+        });
+        async move {
+            let Some(mut command) = command else {
+                return;
+            };
+            match command.status().await {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    tracing::debug!(
+                        container = name,
+                        action,
+                        exit_code = ?status.code(),
+                        "Docker container cleanup step did not succeed"
+                    );
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        container = name,
+                        action,
+                        error = %error,
+                        "failed to spawn a Docker container cleanup step"
+                    );
+                }
+            }
         }
-        run_docker_reap_command(&argv, deadline).await;
-    }
-}
-
-async fn run_docker_reap_command(argv: &[String], deadline: tokio::time::Instant) {
-    let Some((program, tail)) = argv.split_first() else {
-        return;
-    };
-    let action = tail.first().map_or("cleanup", String::as_str);
-    let container = argv.last().map_or("<unknown>", String::as_str);
-    let command = Command::new(program)
-        .args(tail)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status();
-    match tokio::time::timeout_at(deadline, command).await {
-        Ok(Ok(status)) if status.success() => {}
-        Ok(Ok(status)) => {
-            tracing::debug!(
-                container,
-                action,
-                exit_code = ?status.code(),
-                "Docker container cleanup step did not succeed"
-            );
-        }
-        Ok(Err(error)) => {
-            tracing::debug!(
-                container,
-                action,
-                error = %error,
-                "failed to spawn a Docker container cleanup step"
-            );
-        }
-        Err(_) => {
-            tracing::debug!(
-                container,
-                action,
-                "Docker container cleanup step exceeded the shared deadline"
-            );
-        }
-    }
+    })
+    .await;
 }
 
 /// Wait for a child process to exit, killing it once `timeout` elapses.
@@ -963,36 +1017,24 @@ fn wait_child_bounded(child: &mut std::process::Child, timeout: Duration) {
 /// Synchronous fallback cleanup outside a Tokio runtime context.
 ///
 /// Runs both cleanup steps on a detached helper thread so dropping the guard
-/// never blocks the dropping thread. They share [`DOCKER_REAP_TIMEOUT`], and
-/// each child is reaped by [`wait_child_bounded`] so a hung Docker CLI cannot
-/// leak the thread indefinitely.
+/// never blocks the dropping thread. Each step gets its own dedicated budget
+/// from [`docker_reap_steps`], and [`wait_child_bounded`] kills and reaps a
+/// child that outlives that budget, so a hung `docker kill` can neither skip
+/// the forced removal nor leak the thread indefinitely.
 fn reap_docker_container_detached(name: String) {
     let spawned = std::thread::Builder::new()
         .name("hermes-docker-reap".to_owned())
         .spawn(move || {
-            let deadline = std::time::Instant::now() + DOCKER_REAP_TIMEOUT;
-            for argv in docker_reap_commands(&name) {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    tracing::debug!(
-                        container = %name,
-                        "detached Docker container cleanup exhausted its shared deadline"
-                    );
-                    break;
-                }
-                let Some((program, args)) = argv.split_first() else {
+            for step in docker_reap_steps(&name) {
+                let Some(mut command) = step.command() else {
                     continue;
                 };
-                let child = std::process::Command::new(program)
-                    .args(args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                match child {
-                    Ok(mut child) => wait_child_bounded(&mut child, remaining),
+                match command.spawn() {
+                    Ok(mut child) => wait_child_bounded(&mut child, step.budget),
                     Err(error) => {
                         tracing::debug!(
+                            container = %name,
+                            action = step.action,
                             error = %error,
                             "failed to spawn a detached Docker container cleanup step"
                         );
@@ -2793,12 +2835,13 @@ mod tests {
     }
 
     #[test]
-    fn docker_reap_commands_kill_before_force_removing() {
+    fn docker_reap_steps_kill_first_with_independent_budgets() {
         let name = format!("{DOCKER_CONTAINER_NAME_PREFIX}{}", uuid::Uuid::new_v4());
-        let commands = docker_reap_commands(&name);
-        let rendered: Vec<Vec<&str>> = commands
+        let steps = docker_reap_steps(&name);
+        assert_eq!(steps.len(), 2);
+        let rendered: Vec<Vec<&str>> = steps
             .iter()
-            .map(|argv| argv.iter().map(String::as_str).collect())
+            .map(|step| step.argv.iter().map(String::as_str).collect())
             .collect();
         assert_eq!(
             rendered,
@@ -2807,7 +2850,82 @@ mod tests {
                 vec!["docker", "rm", "-f", name.as_str()],
             ]
         );
-        assert_eq!(DOCKER_REAP_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(
+            steps.iter().map(|step| step.action).collect::<Vec<_>>(),
+            vec!["kill", "rm"]
+        );
+        // Each step carries its own budget instead of sharing one deadline:
+        // exhausting the kill window leaves the removal window untouched.
+        assert_eq!(steps[0].budget, DOCKER_KILL_TIMEOUT);
+        assert_eq!(steps[1].budget, DOCKER_RM_TIMEOUT);
+        assert_eq!(DOCKER_KILL_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(DOCKER_RM_TIMEOUT, Duration::from_secs(3));
+        for step in &steps {
+            assert!(
+                step.budget > Duration::ZERO,
+                "step {} must carry a non-zero positive budget",
+                step.action
+            );
+        }
+        let total_budget: Duration = steps.iter().map(|step| step.budget).sum();
+        assert!(
+            total_budget <= Duration::from_secs(5),
+            "combined reap budgets must stay within a five-second window"
+        );
+    }
+
+    #[tokio::test]
+    async fn forced_removal_keeps_its_full_budget_after_a_starved_kill() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let name = format!("{DOCKER_CONTAINER_NAME_PREFIX}{}", uuid::Uuid::new_v4());
+        // Keep the production step order and commands, but give the kill step a
+        // tiny window and the removal step a wide one, so the starvation
+        // scenario runs quickly without becoming timing-sensitive.
+        let mut steps = docker_reap_steps(&name);
+        steps[0].budget = Duration::from_millis(40);
+        steps[1].budget = Duration::from_secs(1);
+        let kill_finished = AtomicBool::new(false);
+        let rm_finished = AtomicBool::new(false);
+        let mut observed: Vec<(&'static str, Duration)> = Vec::new();
+        let started = std::time::Instant::now();
+        drive_docker_reap_steps(steps, |step| {
+            observed.push((step.action, step.budget));
+            let finished = if step.action == "kill" {
+                &kill_finished
+            } else {
+                &rm_finished
+            };
+            // The kill step outlives its whole budget; the removal step stays
+            // well inside its own.
+            let work = if step.action == "kill" {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(20)
+            };
+            async move {
+                tokio::time::sleep(work).await;
+                finished.store(true, Ordering::SeqCst);
+            }
+        })
+        .await;
+        assert_eq!(
+            observed,
+            vec![
+                ("kill", Duration::from_millis(40)),
+                ("rm", Duration::from_secs(1)),
+            ]
+        );
+        // The hung kill burned its entire window and was cut off...
+        assert!(!kill_finished.load(Ordering::SeqCst));
+        // ...yet forced removal still started and finished under its own,
+        // untouched budget, so removal was never starved.
+        assert!(rm_finished.load(Ordering::SeqCst));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "reap took {:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(unix)]
@@ -2990,7 +3108,7 @@ mod tests {
         // With no matching container (or no daemon at all) the reap must simply
         // log and return rather than fail or hang past its bounded window.
         reap_docker_container(&name).await;
-        let bound = DOCKER_REAP_TIMEOUT + std::time::Duration::from_secs(5);
+        let bound = DOCKER_KILL_TIMEOUT + DOCKER_RM_TIMEOUT + std::time::Duration::from_secs(5);
         assert!(
             started.elapsed() < bound,
             "reap ran unbounded for {:?}",
