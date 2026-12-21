@@ -1,16 +1,14 @@
 //! Deterministic CycloneDX 1.5 SBOM generation for the `hermes` release
 //! binary.
 //!
-//! The generator reads the same pinned inputs as the reference
-//! implementation (`scripts/generate_cyclonedx_sbom.py`): per-target
-//! `cargo metadata` output, the workspace lockfile, the workspace
-//! manifest, and the pinned toolchain file. The graph walk starts at
-//! the package that builds the `hermes` binary and follows only
-//! normal (`null`) and `build` dependency kinds, so dev-only and
-//! target-irrelevant packages never reach the SBOM; the root binary
-//! package becomes `metadata.component` instead of a regular
-//! component. Any dependency whose kind cannot be classified fails
-//! closed.
+//! The generator reads per-target `cargo metadata` output, the
+//! workspace lockfile, the workspace manifest, and the pinned
+//! toolchain file. The graph walk starts at the package that builds
+//! the `hermes` binary and follows only normal (`null`) and `build`
+//! dependency kinds, so dev-only and target-irrelevant packages never
+//! reach the SBOM; the root binary package becomes
+//! `metadata.component` instead of a regular component. Any dependency
+//! whose kind cannot be classified fails closed.
 //!
 //! Output is byte-deterministic for identical inputs: no wall-clock
 //! time, no environment capture, stable key order, and a UUIDv5 serial
@@ -26,12 +24,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-/// Tool identity recorded in `metadata.tools.components`, pinned to
-/// the reference generator so both producers emit identical bytes
-/// while the migration parity gate is in force.
-const GENERATOR_NAME: &str = "generate_cyclonedx_sbom.py";
+/// Tool identity recorded in `metadata.tools.components`.
+const GENERATOR_NAME: &str = "hermes-xtask";
 /// Version of the tool identity above.
-const GENERATOR_VERSION: &str = "2";
+const GENERATOR_VERSION: &str = "0.1.0";
 /// CycloneDX specification version emitted by this generator.
 const SPEC_VERSION: &str = "1.5";
 /// JSON schema URL recorded in the document header.
@@ -139,9 +135,9 @@ pub(crate) fn run(command: &SbomCommand) -> Result<(), String> {
 
 /// Generates the rendered document from raw input text.
 ///
-/// The parse and validation order mirrors the reference generator
-/// exactly: workspace version, toolchain channel, lockfile digest,
-/// metadata packages, root resolution, graph walk, lockfile entries.
+/// Parsing and validation proceed from workspace version, toolchain
+/// channel, and lockfile digest through metadata packages, root
+/// resolution, graph walk, and lockfile entries.
 fn generate(command: &SbomCommand, files: &InputText<'_>) -> Result<Generated, String> {
     let version = workspace_package_version(files.manifest, &command.manifest)?;
     let channel = read_channel(files.toolchain, &command.toolchain)?;
@@ -275,9 +271,9 @@ fn fail(source: &Path, message: &str) -> String {
     format!("{} {message}", source.display())
 }
 
-/// Checks a target triple against the reference grammar: three or
-/// more non-empty groups of `[A-Za-z0-9_-]` joined by at least two
-/// hyphen separators (hyphens are also legal inside groups).
+/// Checks a target triple: three or more non-empty groups of
+/// `[A-Za-z0-9_-]` joined by at least two hyphen separators (hyphens
+/// are also legal inside groups).
 pub(crate) fn is_valid_target_triple(target: &str) -> bool {
     let bytes = target.as_bytes();
     if !bytes
@@ -497,8 +493,8 @@ fn find_root_binary_package(index: &MetadataIndex, source: &Path) -> Result<usiz
 /// normal (`null`) and `build` dependency kinds.
 ///
 /// Node ids are validated up front; each node's dependency edges are
-/// validated lazily as the walk reaches them, mirroring the reference
-/// generator. Any unclassifiable dependency kind fails closed.
+/// validated lazily as the walk reaches them. Any unclassifiable
+/// dependency kind fails closed.
 fn resolved_runtime_ids(
     document: &Value,
     root_id: &str,
@@ -729,9 +725,9 @@ fn quoted_value(line: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
-/// Minimal JSON tree used to render the document with the reference
-/// generator's exact formatting: two-space indentation, insertion
-/// order for object keys, and ASCII-only string escaping.
+/// Minimal JSON tree used to render the document with deterministic
+/// formatting: two-space indentation, insertion order for object keys,
+/// and ASCII-only string escaping.
 enum Node {
     /// String value.
     Str(String),
@@ -815,12 +811,11 @@ fn push_indent(depth: usize, out: &mut String) {
     }
 }
 
-/// Appends `text` as a JSON string literal, escaping exactly like the
-/// reference generator's ASCII-only encoder: short escapes for the
-/// two mandatory characters plus `\b`, `\f`, `\n`, `\r`, `\t`,
-/// `\u00xx` for the remaining control characters, and `\uxxxx`
-/// (lowercase, surrogate pairs beyond the BMP) for everything outside
-/// the printable ASCII range.
+/// Appends `text` as a JSON string literal with ASCII-only escaping:
+/// short escapes for the two mandatory characters plus `\b`, `\f`,
+/// `\n`, `\r`, `\t`, `\u00xx` for the remaining control characters,
+/// and `\uxxxx` (lowercase, surrogate pairs beyond the BMP) for
+/// everything outside the printable ASCII range.
 fn push_escaped(text: &str, out: &mut String) {
     out.push('"');
     for character in text.chars() {
@@ -1058,8 +1053,8 @@ checksum = "6666666666666666666666666666666666666666666666666666666666666666666"
       "components": [
         {
           "type": "application",
-          "name": "generate_cyclonedx_sbom.py",
-          "version": "2"
+          "name": "hermes-xtask",
+          "version": "0.1.0"
         }
       ]
     },
@@ -1228,8 +1223,8 @@ checksum = "1111111111111111111111111111111111111111111111111111111111111111"
       "components": [
         {
           "type": "application",
-          "name": "generate_cyclonedx_sbom.py",
-          "version": "2"
+          "name": "hermes-xtask",
+          "version": "0.1.0"
         }
       ]
     },
@@ -1336,7 +1331,7 @@ checksum = "1111111111111111111111111111111111111111111111111111111111111111"
     }
 
     #[test]
-    fn matches_reference_output() -> Result<(), String> {
+    fn matches_golden_output() -> Result<(), String> {
         let generated = generate_with(METADATA_FULL, LOCK_FULL, MANIFEST, TOOLCHAIN)?;
         assert_eq!(generated.document, GOLDEN_FULL);
         Ok(())
@@ -1436,7 +1431,7 @@ checksum = "1111111111111111111111111111111111111111111111111111111111111111"
     }
 
     #[test]
-    fn escapes_like_the_reference_encoder() {
+    fn escapes_json_strings_with_ascii_only_output() {
         let mut out = String::new();
         push_escaped("a\"b\\c\nd\u{7}\u{7f}\u{e9}\u{1f600}", &mut out);
         assert_eq!(

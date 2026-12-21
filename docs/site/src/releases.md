@@ -12,9 +12,9 @@ a separate job before the GitHub Release is created. The pipeline lives in
 |---|---|
 | Tag/version binding | The run must be on `refs/tags/vX.Y.Z`; the tag must resolve to the triggering commit, and the tag must match the workspace version in `Cargo.toml`. Any mismatch fails the build. |
 | Reproducible inputs | Builds use the toolchain pinned by `rust-toolchain.toml` and `cargo build --release --locked`. |
-| Deterministic SBOM | A CycloneDX SBOM per target (`scripts/generate_cyclonedx_sbom.py`), with no timestamps and a stable serial, generated from `cargo metadata --locked`. |
+| Deterministic SBOM | A CycloneDX SBOM per target (`cargo run --manifest-path xtask/Cargo.toml --locked -- sbom`), with no timestamps and a stable serial, generated from `cargo metadata --locked`. |
 | SBOM policy gate | `benchmarks/verify_sbom_guarantees.sh` fails the release if the resolved runtime SBOM contains a banned telemetry SDK or any Python/Node.js runtime dependency. |
-| Deterministic archives | `scripts/package_archive.py` packs fixed timestamps and modes; each target ships `.tar.gz` (or `.zip` on Windows) plus `SHA256SUMS-<target>`. |
+| Deterministic archives | `cargo run --manifest-path xtask/Cargo.toml --locked -- package` packs fixed timestamps and modes; each target ships `.tar.gz` (or `.zip` on Windows) plus `SHA256SUMS-<target>`. |
 | Signing | Every archive, SBOM, and checksum file gets a keyless Sigstore bundle (`cosign sign-blob`) under the workflow's OIDC identity — no long-lived signing key exists anywhere. |
 | Provenance | SLSA build-provenance attestations cover the archive, SBOM, and checksums. |
 | Verify before publish | A separate `verify` job re-downloads everything, asserts the complete artifact set, re-runs the SBOM gate, re-verifies every signature and attestation, and re-checks every checksum — before the publish job may run. |

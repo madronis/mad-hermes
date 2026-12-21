@@ -1,14 +1,13 @@
 //! Deterministic release archive packaging for the `hermes` binary.
 //!
-//! The packager re-implements `scripts/package_archive.py`: it builds
-//! the per-target release archive (`.tar.gz` on Unix targets, `.zip`
-//! on Windows targets), stages the CycloneDX SBOM under its
-//! target-suffixed name, and writes the `SHA256SUMS-<target>`
-//! checksum file. Archive members carry fixed metadata — zero mtimes,
-//! zero ownership, explicit modes, and the earliest representable DOS
-//! timestamp — so identical inputs produce byte-identical archives on
-//! every run. Every input fails closed: it must exist as a regular
-//! file and must not be a symlink.
+//! The packager builds the per-target release archive (`.tar.gz` on
+//! Unix targets, `.zip` on Windows targets), stages the CycloneDX SBOM
+//! under its target-suffixed name, and writes the
+//! `SHA256SUMS-<target>` checksum file. Archive members carry fixed
+//! metadata — zero mtimes, zero ownership, explicit modes, and the
+//! earliest representable DOS timestamp — so identical inputs produce
+//! byte-identical archives on every run. Every input fails closed: it
+//! must exist as a regular file and must not be a symlink.
 
 use std::fs;
 use std::io::{Cursor, Write};

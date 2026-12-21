@@ -44,9 +44,8 @@
 #   rust_msrv        Cargo.toml [workspace.package] rust-version.
 #   python_skills_count, python_runtime_core_count
 #       Tracked .py files (git ls-files): under skills/ or optional-skills/
-#       versus everywhere outside the skills trees and the release build
-#       helpers listed in scripts/check-no-python.sh. The runtime core is
-#       expected to stay at 0; the gate that enforces it is
+#       versus everywhere outside those two skill trees. The runtime core
+#       is expected to stay at 0; the gate that enforces it is
 #       scripts/check-no-python.sh, this script only reports the count.
 #
 # Determinism: LC_ALL=C everywhere, fixed key order, sorted listings, no
@@ -401,9 +400,6 @@ git ls-files -z -- '*.py' >"$WORK/python-files.z" \
 while IFS= read -r -d '' py_path; do
     case "$py_path" in
         skills/*|optional-skills/*) python_skills_count=$((python_skills_count + 1)) ;;
-        # Release build helpers invoked by .github/workflows/release.yml;
-        # keep in sync with scripts/check-no-python.sh.
-        scripts/generate_cyclonedx_sbom.py|scripts/package_archive.py) : ;;
         *) python_runtime_core_count=$((python_runtime_core_count + 1)) ;;
     esac
 done <"$WORK/python-files.z"

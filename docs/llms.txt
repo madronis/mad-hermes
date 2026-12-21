@@ -92,6 +92,5 @@
 - [.github/workflows/upstream-drift.yml](../.github/workflows/upstream-drift.yml): Read-only daily upstream drift report against the `SYNC_STATE` pin.
 - [.github/dependabot.yml](../.github/dependabot.yml): Dependency update workflow configuration.
 - [scripts/test_install.sh](../scripts/test_install.sh): Offline installer self-test.
-- [scripts/generate_cyclonedx_sbom.py](../scripts/generate_cyclonedx_sbom.py): Release-workflow CycloneDX SBOM generator (build-time only; planned for Rust replacement).
-- [scripts/package_archive.py](../scripts/package_archive.py): Release-workflow deterministic archive packager (build-time only; planned for Rust replacement).
+- [xtask/](../xtask): Rust release-workflow helpers for deterministic CycloneDX SBOM generation and archive packaging (`cargo run --manifest-path xtask/Cargo.toml --locked -- sbom|package`; build-time only).
 - [scripts/update-upstream-changelog.sh](../scripts/update-upstream-changelog.sh): Regenerates the upstream changelog.

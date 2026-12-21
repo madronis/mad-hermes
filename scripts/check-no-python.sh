@@ -2,21 +2,12 @@
 #
 # check-no-python.sh — fail-closed gate on the repository's Python scope.
 #
-# The shipped product is the Rust workspace. Python is admitted only as:
+# The shipped product is the Rust workspace. Python is admitted only as
+# skill assets under skills/ and optional-skills/ — the user-facing
+# scripting surface of optional skills, never part of the runtime.
 #
-#   1. skill assets under skills/ and optional-skills/ — the user-facing
-#      scripting surface of optional skills, never part of the runtime;
-#   2. the two release build helpers invoked by
-#      .github/workflows/release.yml:
-#        scripts/generate_cyclonedx_sbom.py  (CycloneDX SBOM generation)
-#        scripts/package_archive.py          (release archive packaging)
-#
-# The gate fails when:
-#
-#   - a .py file is tracked, or appears untracked but not ignored (a
-#     candidate commit), anywhere outside the scope above; or
-#   - an allowlisted release build helper is no longer tracked, so the
-#     allowlist cannot silently grow stale.
+# The gate fails when a .py file is tracked, or appears untracked but not
+# ignored (a candidate commit), anywhere outside those two skill trees.
 #
 # Determinism: LC_ALL=C, sorted listings, no network, no clock reads.
 #
@@ -31,10 +22,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Keep in sync with the classification in scripts/gen-stats.sh, which
 # reports the same scope as python_skills_count / python_runtime_core_count.
-BUILD_HELPERS=(
-    scripts/generate_cyclonedx_sbom.py
-    scripts/package_archive.py
-)
 
 die() {
     printf '%s: error: %s\n' "$PROGRAM" "$*" >&2
@@ -45,8 +32,8 @@ usage() {
     cat >&2 <<USAGE
 usage: scripts/${PROGRAM}
 
-  Fail when any .py file outside skills/, optional-skills/, and the
-  allowlisted release build helpers is tracked or untracked-but-not-ignored.
+  Fail when any .py file outside skills/ and optional-skills/ is tracked
+  or untracked-but-not-ignored.
 USAGE
     exit 2
 }
@@ -73,38 +60,22 @@ git ls-files -z --others --exclude-standard -- '*.py' >"$WORK/untracked.py"
 sort -z -o "$WORK/all.py" "$WORK/tracked.py" "$WORK/untracked.py"
 
 skill_count=0
-helper_count=0
 violations=()
 while IFS= read -r -d '' py_path; do
     case "$py_path" in
         skills/*|optional-skills/*) skill_count=$((skill_count + 1)) ;;
-        scripts/generate_cyclonedx_sbom.py|scripts/package_archive.py)
-            helper_count=$((helper_count + 1)) ;;
         *) violations+=("$py_path") ;;
     esac
 done <"$WORK/all.py"
 
-stale_helpers=()
-for helper in "${BUILD_HELPERS[@]}"; do
-    if ! git ls-files -- "$helper" | grep -q .; then
-        stale_helpers+=("$helper")
-    fi
-done
-
 if [ "${#violations[@]}" -gt 0 ]; then
-    printf '%s: %d Python file(s) outside the allowed scope (skills/, optional-skills/, release build helpers):\n' \
+    printf '%s: %d Python file(s) outside skills/ and optional-skills/:\n' \
         "$PROGRAM" "${#violations[@]}" >&2
     printf '  %s\n' "${violations[@]}" >&2
-    printf '%s: the runtime is Rust-only; move the file into skills/ or optional-skills/, or extend the documented allowlist deliberately\n' \
+    printf '%s: the runtime is Rust-only; keep Python only as skill assets under skills/ or optional-skills/\n' \
         "$PROGRAM" >&2
     exit 1
 fi
 
-if [ "${#stale_helpers[@]}" -gt 0 ]; then
-    printf '%s: stale allowlist entries (no longer tracked): %s\n' \
-        "$PROGRAM" "${stale_helpers[*]}" >&2
-    exit 1
-fi
-
-printf 'python scope ok: %d skill asset(s) under skills/ and optional-skills/, %d release build helper(s), 0 outside the allowlist\n' \
-    "$skill_count" "$helper_count"
+printf 'python scope ok: %d skill asset(s) under skills/ and optional-skills/, 0 outside skill trees\n' \
+    "$skill_count"

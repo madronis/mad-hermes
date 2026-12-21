@@ -341,21 +341,24 @@ only list and manage **configured client servers**. There is **no MCP server**, 
 gateway `/mcp` route, and no MCP Registry `server.json` (not applicable). This direction
 was verified during the repository audit ([`docs/AUDIT.md`](docs/AUDIT.md)).
 
-### Python scope: zero Python runtime, 161 files total
+### Python scope: zero Python runtime, 159 files total
 
 The shipped binary is pure Rust with zero Python (and zero Node.js) runtime dependencies —
-a fail-closed release gate checks the shipped binary's SBOM for exactly this. Python
-exists in the repository in two scoped places only:
+a fail-closed release gate checks the shipped binary's SBOM for exactly this. The
+repository's 159 Python files are bundled skill assets under [`skills/`](skills) (52
+files) and [`optional-skills/`](optional-skills) (107 files), mirrored verbatim from
+upstream. Bundled skills that call Python need an interpreter that the release image does
+not ship. There are **0 Python files outside those skill trees**.
 
-- **159 bundled skill assets** under [`skills/`](skills) (52 files) and
-  [`optional-skills/`](optional-skills) (107 files), mirrored verbatim from upstream.
-  Bundled skills that call Python need an interpreter that the release image does not
-  ship.
-- **2 release-packaging helper scripts** used only by the release workflow —
-  [`scripts/generate_cyclonedx_sbom.py`](scripts/generate_cyclonedx_sbom.py) and
-  [`scripts/package_archive.py`](scripts/package_archive.py). They never ship in the
-  release binary and are excluded from the runtime SBOM supply-chain claims; they are
-  planned to be replaced by Rust tooling in the workspace.
+Release SBOM generation and archive packaging use the Rust helpers in [`xtask/`](xtask):
+
+```bash
+cargo run --manifest-path xtask/Cargo.toml --locked -- sbom --help
+cargo run --manifest-path xtask/Cargo.toml --locked -- package --help
+```
+
+These build-time helpers never ship in the release binary and are excluded from the
+runtime SBOM supply-chain claims.
 
 ### Platform status: library adapters vs wired routes
 

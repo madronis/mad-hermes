@@ -38,6 +38,9 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
 
+      - name: Check xtask
+        run: cargo clippy --manifest-path xtask/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path xtask/Cargo.toml --locked
+
       - name: Check formatting
         run: cargo fmt --all --check
 

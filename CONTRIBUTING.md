@@ -64,7 +64,7 @@ crates; both tools must pass with the advisory database current.
 ```bash
 bash benchmarks/verify_sbom_guarantees.sh --self-test   # SBOM guarantee checker
 cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-gnu > /tmp/cargo-metadata.json
-python3 scripts/generate_cyclonedx_sbom.py --target x86_64-unknown-linux-gnu --metadata /tmp/cargo-metadata.json --output /tmp/sbom.cdx.json
+cargo run --manifest-path xtask/Cargo.toml --locked -- sbom --target x86_64-unknown-linux-gnu --metadata /tmp/cargo-metadata.json --output /tmp/sbom.cdx.json
 bash benchmarks/verify_sbom_guarantees.sh /tmp/sbom.cdx.json
 ```
 

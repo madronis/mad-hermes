@@ -5,11 +5,8 @@
 //!
 //! The helper lives in its own workspace so the audited release
 //! workspace keeps its member set, lockfile, and vet store untouched.
-//! The `sbom` subcommand re-implements the reference generator
-//! byte-for-byte; see the `sbom` module for the guarantees. The
-//! `package` subcommand re-implements the reference packager with
-//! byte-deterministic archives; see the `package` module for the
-//! guarantees.
+//! The `sbom` and `package` subcommands produce deterministic release
+//! artifacts; see their modules for the exact guarantees.
 
 use std::path::PathBuf;
 use std::process::ExitCode;

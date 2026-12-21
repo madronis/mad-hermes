@@ -121,7 +121,7 @@ expect_output() {
 
 make_fixture() {
     # make_fixture <dir> <with-bundles: yes|no>
-    # Mirrors package_archive.py: a flat archive holding hermes, LICENSE,
+    # Mirrors xtask package: a flat archive holding hermes, LICENSE,
     # and README.md, plus archive and SBOM rows in SHA256SUMS-${TARGET}.
     local dir="$1" with_bundles="$2"
     local stage="${dir}/.stage"

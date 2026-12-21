@@ -182,7 +182,7 @@ jobs:
       - name: Generate CycloneDX SBOM
         run: |
           cargo metadata --format-version 1 --locked --filter-platform "${TARGET}" > "${METADATA_JSON}"
-          python scripts/generate_cyclonedx_sbom.py --target "$TARGET" --metadata "${METADATA_JSON}" --output sbom.cdx.json
+          cargo run --manifest-path xtask/Cargo.toml --locked -- sbom --target "$TARGET" --metadata "${METADATA_JSON}" --output sbom.cdx.json
           python -m json.tool sbom.cdx.json > /dev/null
 
       - name: Enforce SBOM guarantees (fail-closed)
@@ -199,7 +199,7 @@ jobs:
             echo "::error::release binary not found at ${binary}"
             exit 1
           fi
-          python scripts/package_archive.py \
+          cargo run --manifest-path xtask/Cargo.toml --locked -- package \
             --binary "$binary" \
             --sbom sbom.cdx.json \
             --target "$TARGET" \
