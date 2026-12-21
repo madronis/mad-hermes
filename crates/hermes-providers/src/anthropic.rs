@@ -10,6 +10,7 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
+use crate::catalog::ModelCatalog;
 use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
@@ -430,11 +431,20 @@ pub(crate) fn request_body_with_ttl(
     cache_last_message(messages.last_mut(), &marker);
 
     let thinking_budget = request.thinking_budget.filter(|budget| *budget > 0);
-    let max_tokens = match thinking_budget {
-        Some(budget) => thinking_max_tokens(request.max_tokens, budget)?,
-        None => request.max_tokens.unwrap_or(4_096),
+    let adaptive = supports_adaptive_thinking(&request.model);
+    let effort = if adaptive {
+        adaptive_effort(request.reasoning_effort.as_deref())
+    } else {
+        None
     };
-    if thinking_budget.is_some()
+    let adaptive_requested = adaptive && (effort.is_some() || thinking_budget.is_some());
+    let manual_budget = if adaptive { None } else { thinking_budget };
+    let model_limit = model_output_limit(&request.model);
+    let max_tokens = match manual_budget {
+        Some(budget) => thinking_max_tokens(request.max_tokens, budget, model_limit)?,
+        None => request.max_tokens.or(model_limit).unwrap_or(4_096),
+    };
+    if manual_budget.is_some()
         && matches!(
             request.tool_choice,
             Some(ToolChoice::Required | ToolChoice::Tool { .. })
@@ -449,12 +459,32 @@ pub(crate) fn request_body_with_ttl(
     body.insert("messages".to_owned(), Value::Array(messages));
     body.insert("stream".to_owned(), Value::Bool(request.stream));
     body.insert("max_tokens".to_owned(), json!(max_tokens));
-    if thinking_budget.is_none()
+    if manual_budget.is_none()
+        && !forbids_sampling_params(&request.model)
         && let Some(temperature) = request.temperature
     {
         body.insert("temperature".to_owned(), json!(temperature));
     }
-    if let Some(budget) = thinking_budget {
+    if adaptive_requested {
+        if effort == Some("none") {
+            if uses_between_tools_off(&request.model) {
+                body.insert("thinking".to_owned(), json!({"type": "between_tools"}));
+            } else if accepts_thinking_disable(&request.model) {
+                body.insert("thinking".to_owned(), json!({"type": "disabled"}));
+            }
+        } else {
+            let effort = if effort == Some("xhigh") && !supports_xhigh_effort(&request.model) {
+                "max"
+            } else {
+                effort.unwrap_or("medium")
+            };
+            body.insert(
+                "thinking".to_owned(),
+                json!({"type": "adaptive", "display": "summarized"}),
+            );
+            body.insert("output_config".to_owned(), json!({"effort": effort}));
+        }
+    } else if let Some(budget) = manual_budget {
         body.insert(
             "thinking".to_owned(),
             json!({"type": "enabled", "budget_tokens": budget}),
@@ -493,7 +523,102 @@ pub(crate) fn request_body_with_ttl(
     Ok(Value::Object(body))
 }
 
-fn thinking_max_tokens(configured: Option<u32>, budget: u32) -> Result<u32, ProviderError> {
+fn normalized_model_id(model: &str) -> String {
+    model.trim().to_ascii_lowercase().replace('.', "-")
+}
+
+fn model_matches(model: &str, families: &[&str]) -> bool {
+    let model = normalized_model_id(model);
+    families.iter().any(|family| model.contains(family))
+}
+
+fn is_claude_model(model: &str) -> bool {
+    normalized_model_id(model).contains("claude")
+}
+
+fn supports_adaptive_thinking(model: &str) -> bool {
+    const LEGACY: &[&str] = &[
+        "claude-3",
+        "claude-opus-4-0",
+        "claude-opus-4-1",
+        "claude-sonnet-4-0",
+        "claude-opus-4-2025",
+        "claude-sonnet-4-2025",
+        "claude-opus-4-5",
+        "claude-sonnet-4-5",
+        "claude-haiku-4-5",
+    ];
+    is_claude_model(model) && !model_matches(model, LEGACY)
+}
+
+fn supports_xhigh_effort(model: &str) -> bool {
+    const NO_XHIGH: &[&str] = &["claude-opus-4-6", "claude-sonnet-4-6"];
+    supports_adaptive_thinking(model) && !model_matches(model, NO_XHIGH)
+}
+
+fn uses_between_tools_off(model: &str) -> bool {
+    model_matches(model, &["claude-sonnet-5-5"])
+}
+
+fn accepts_thinking_disable(model: &str) -> bool {
+    const NO_DISABLE: &[&str] = &[
+        "claude-fable",
+        "claude-mythos",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+    ];
+    supports_adaptive_thinking(model)
+        && !uses_between_tools_off(model)
+        && !model_matches(model, NO_DISABLE)
+}
+
+fn forbids_sampling_params(model: &str) -> bool {
+    const ALLOWS_SAMPLING: &[&str] = &[
+        "claude-3",
+        "claude-opus-4-0",
+        "claude-opus-4-1",
+        "claude-sonnet-4-0",
+        "claude-opus-4-2025",
+        "claude-sonnet-4-2025",
+        "claude-opus-4-5",
+        "claude-sonnet-4-5",
+        "claude-haiku-4-5",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+    ];
+    is_claude_model(model) && !model_matches(model, ALLOWS_SAMPLING)
+}
+
+fn adaptive_effort(value: Option<&str>) -> Option<&'static str> {
+    let effort = value?.trim();
+    if !effort.is_ascii() {
+        return None;
+    }
+    match effort.to_ascii_lowercase().as_str() {
+        "none" => Some("none"),
+        "minimal" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "persistent" | "ultra" | "max" => Some("max"),
+        _ => None,
+    }
+}
+
+fn model_output_limit(model: &str) -> Option<u32> {
+    let normalized = normalized_model_id(model);
+    let model = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    ModelCatalog::shared()
+        .lookup(model)
+        .and_then(|info| u32::try_from(info.max_output_tokens).ok())
+}
+
+fn thinking_max_tokens(
+    configured: Option<u32>,
+    budget: u32,
+    model_limit: Option<u32>,
+) -> Result<u32, ProviderError> {
     if budget < 1_024 {
         return Err(ProviderError::Http(
             "Anthropic thinking_budget must be at least 1024 tokens".to_owned(),
@@ -510,7 +635,7 @@ fn thinking_max_tokens(configured: Option<u32>, budget: u32) -> Result<u32, Prov
                     "Anthropic thinking_budget is too large for an implicit max_tokens".to_owned(),
                 )
             })?;
-            Ok(minimum.max(4_096))
+            Ok(minimum.max(4_096).max(model_limit.unwrap_or(0)))
         }
     }
 }
@@ -2015,6 +2140,40 @@ mod tests {
         let body = request_body(&req).unwrap();
         assert!(body.get("thinking").is_none());
         assert_eq!(body["temperature"], 0.25);
+    }
+
+    #[test]
+    fn request_body_serializes_claude_5_6_adaptive_thinking_and_limits() {
+        let mut req = request(false);
+        req.temperature = Some(0.25);
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            req.model = model.to_owned();
+            req.max_tokens = None;
+            req.reasoning_effort = Some("minimal".to_owned());
+            req.thinking_budget = Some(8_192);
+            let body = request_body(&req).unwrap();
+            assert_eq!(body["max_tokens"], 128_000);
+            assert_eq!(
+                body["thinking"],
+                json!({"type": "adaptive", "display": "summarized"})
+            );
+            assert_eq!(body["output_config"], json!({"effort": "low"}));
+            assert!(body.get("temperature").is_none());
+
+            req.reasoning_effort = Some("none".to_owned());
+            let body = request_body(&req).unwrap();
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("output_config").is_none());
+        }
+
+        req.model = "claude-opus-5-6".to_owned();
+        req.max_tokens = Some(48_000);
+        req.reasoning_effort = Some("xhigh".to_owned());
+        req.thinking_budget = None;
+        let body = request_body(&req).unwrap();
+        assert_eq!(body["max_tokens"], 48_000);
+        assert_eq!(body["output_config"], json!({"effort": "xhigh"}));
+        assert!(body["thinking"].get("budget_tokens").is_none());
     }
 
     #[test]

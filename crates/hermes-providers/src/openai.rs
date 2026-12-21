@@ -1519,6 +1519,16 @@ mod tests {
     }
 
     #[test]
+    fn request_body_serializes_token_limit_and_reasoning_effort() {
+        let mut req = request(false);
+        req.max_tokens = Some(8_192);
+        req.reasoning_effort = Some("high".to_owned());
+        let body = request_body(&req).unwrap();
+        assert_eq!(body["max_tokens"], 8_192);
+        assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    #[test]
     fn request_body_serializes_every_tool_choice_only_with_tools() {
         let mut req = request(false);
         req.tools.push(crate::types::ToolDefinition {

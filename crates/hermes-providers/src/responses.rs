@@ -1593,6 +1593,16 @@ mod tests {
     }
 
     #[test]
+    fn request_body_serializes_output_limit_and_reasoning_effort() {
+        let mut req = request(false);
+        req.max_tokens = Some(8_192);
+        req.reasoning_effort = Some("high".to_owned());
+        let body = request_body(&req).unwrap();
+        assert_eq!(body["max_output_tokens"], 8_192);
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    }
+
+    #[test]
     fn request_body_preserves_plain_user_message_wire_shape() {
         let body = request_body(&request(false)).unwrap();
         assert_eq!(body["input"], json!([{"role": "user", "content": "hello"}]));

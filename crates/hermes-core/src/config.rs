@@ -67,6 +67,12 @@ pub struct HermesConfig {
     pub provider: String,
     /// Default model identifier.
     pub model: String,
+    /// Optional completion-token ceiling for primary model requests.
+    pub max_tokens: Option<u32>,
+    /// Optional reasoning effort for primary model requests.
+    pub reasoning_effort: Option<String>,
+    /// Optional budget for budget-based extended thinking.
+    pub thinking_budget: Option<u32>,
     /// Ordered fallback providers tried after transient primary failures.
     pub fallbacks: Vec<FallbackProviderConfig>,
     /// Optional custom OpenAI-compatible base URL.
@@ -139,16 +145,35 @@ struct ModelMapping {
     provider: Option<String>,
     /// OpenAI-compatible endpoint.
     base_url: Option<String>,
+    /// Optional completion-token ceiling.
+    max_tokens: Option<u32>,
+    /// Optional reasoning effort.
+    reasoning_effort: Option<String>,
+    /// Optional budget for budget-based extended thinking.
+    thinking_budget: Option<u32>,
+}
+
+#[derive(Default)]
+struct ResolvedModelSetting {
+    model: Option<String>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    max_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
+    thinking_budget: Option<u32>,
 }
 
 impl ModelMapping {
     /// Normalize the mapping into the flat configuration fields.
-    fn resolve(self) -> HermesResult<(Option<String>, Option<String>, Option<String>)> {
+    fn resolve(self) -> HermesResult<ResolvedModelSetting> {
         let Self {
             default,
             model,
             provider,
             base_url,
+            max_tokens,
+            reasoning_effort,
+            thinking_budget,
         } = self;
         let model = match (default, model) {
             (Some(default), Some(model)) if default != model => {
@@ -162,7 +187,14 @@ impl ModelMapping {
             (None, None) => None,
         };
         let provider = provider.filter(|provider| !provider.trim().eq_ignore_ascii_case("auto"));
-        Ok((model, provider, base_url))
+        Ok(ResolvedModelSetting {
+            model,
+            provider,
+            base_url,
+            max_tokens,
+            reasoning_effort,
+            thinking_budget,
+        })
     }
 }
 
@@ -172,6 +204,9 @@ impl ModelMapping {
 struct HermesConfigSeed {
     provider: Option<String>,
     model: Option<ModelSetting>,
+    max_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
+    thinking_budget: Option<u32>,
     fallbacks: Option<Vec<FallbackProviderConfig>>,
     base_url: Option<String>,
     api_mode: Option<String>,
@@ -211,15 +246,18 @@ const TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "gateway",
     "group_sessions",
     "max_iterations",
+    "max_tokens",
     "mcp_servers",
     "memory",
     "model",
     "personality",
     "privacy",
     "provider",
+    "reasoning_effort",
     "save_trajectories",
     "security",
     "terminal",
+    "thinking_budget",
     "toolsets",
 ];
 
@@ -354,22 +392,23 @@ pub fn parse_and_classify_config_keys(raw: &str) -> HermesResult<Vec<ConfigKeyCl
 }
 
 /// Resolve either flat or structured `model` syntax into flat field values.
-fn resolve_model_setting(
-    setting: Option<ModelSetting>,
-) -> HermesResult<(Option<String>, Option<String>, Option<String>)> {
+fn resolve_model_setting(setting: Option<ModelSetting>) -> HermesResult<ResolvedModelSetting> {
     match setting {
-        Some(ModelSetting::Name(model)) => Ok((Some(model), None, None)),
+        Some(ModelSetting::Name(model)) => Ok(ResolvedModelSetting {
+            model: Some(model),
+            ..ResolvedModelSetting::default()
+        }),
         Some(ModelSetting::Mapping(mapping)) => mapping.resolve(),
-        None => Ok((None, None, None)),
+        None => Ok(ResolvedModelSetting::default()),
     }
 }
 
 /// Reject a structured `model` value that conflicts with its flat counterpart.
-fn merge_model_setting(
+fn merge_model_setting<T: PartialEq>(
     name: &str,
-    top_level: Option<String>,
-    mapped: Option<String>,
-) -> HermesResult<Option<String>> {
+    top_level: Option<T>,
+    mapped: Option<T>,
+) -> HermesResult<Option<T>> {
     match (top_level, mapped) {
         (Some(top_level), Some(mapped)) if top_level != mapped => Err(HermesError::Config(
             format!("'{name}' and 'model.{name}' specify conflicting values"),
@@ -420,6 +459,9 @@ impl Default for HermesConfig {
         Self {
             provider: "openai".to_owned(),
             model: "gpt-4o".to_owned(),
+            max_tokens: None,
+            reasoning_effort: None,
+            thinking_budget: None,
             fallbacks: Vec::new(),
             base_url: None,
             api_mode: "chat_completions".to_owned(),
@@ -453,6 +495,15 @@ impl Serialize for HermesConfig {
         let mut mapping = serializer.serialize_map(None)?;
         mapping.serialize_entry("provider", &self.provider)?;
         mapping.serialize_entry("model", &self.model)?;
+        if let Some(max_tokens) = self.max_tokens {
+            mapping.serialize_entry("max_tokens", &max_tokens)?;
+        }
+        if let Some(reasoning_effort) = self.reasoning_effort.as_ref() {
+            mapping.serialize_entry("reasoning_effort", reasoning_effort)?;
+        }
+        if let Some(thinking_budget) = self.thinking_budget {
+            mapping.serialize_entry("thinking_budget", &thinking_budget)?;
+        }
         if !self.fallbacks.is_empty() {
             mapping.serialize_entry("fallbacks", &self.fallbacks)?;
         }
@@ -2016,11 +2067,12 @@ impl HermesConfig {
     /// Load configuration from `path`, returning [`HermesConfig::default`] if the file does not exist.
     ///
     /// The top-level `model` key accepts either a model identifier string or a
-    /// mapping with optional `default`/`model`, `provider`, and `base_url`
-    /// fields. A mapping is normalized into the flat in-memory fields.
+    /// mapping with optional `default`/`model`, `provider`, `base_url`,
+    /// `max_tokens`, `reasoning_effort`, and `thinking_budget` fields. A
+    /// mapping is normalized into the flat in-memory fields.
     /// [`HermesConfig::save_atomic`] always writes the flat form: `model` as a
-    /// string plus top-level `provider` and `base_url`. The mapping syntax is
-    /// accepted only while loading and is not preserved when saving.
+    /// string plus top-level provider, endpoint, and generation controls. The
+    /// mapping syntax is accepted only while loading and is not preserved when saving.
     pub fn load(path: &Path) -> HermesResult<Self> {
         let Some(raw) = crate::paths::read_regular_string_bounded(
             path,
@@ -2069,6 +2121,9 @@ impl HermesConfig {
         let HermesConfigSeed {
             provider,
             model,
+            max_tokens,
+            reasoning_effort,
+            thinking_budget,
             fallbacks,
             base_url,
             api_mode,
@@ -2090,9 +2145,24 @@ impl HermesConfig {
             mcp_servers,
             upstream,
         } = seed;
-        let (model, mapped_provider, mapped_base_url) = resolve_model_setting(model)?;
+        let ResolvedModelSetting {
+            model,
+            provider: mapped_provider,
+            base_url: mapped_base_url,
+            max_tokens: mapped_max_tokens,
+            reasoning_effort: mapped_reasoning_effort,
+            thinking_budget: mapped_thinking_budget,
+        } = resolve_model_setting(model)?;
         let provider = merge_model_setting("provider", provider, mapped_provider)?;
         let base_url = merge_model_setting("base_url", base_url, mapped_base_url)?;
+        let max_tokens = merge_model_setting("max_tokens", max_tokens, mapped_max_tokens)?;
+        let reasoning_effort = merge_model_setting(
+            "reasoning_effort",
+            reasoning_effort,
+            mapped_reasoning_effort,
+        )?;
+        let thinking_budget =
+            merge_model_setting("thinking_budget", thinking_budget, mapped_thinking_budget)?;
         let mut upstream = upstream;
         upstream.retain(|key, _| !TOP_LEVEL_CONFIG_KEYS.contains(&key.as_str()));
         let defaults = Self::default();
@@ -2103,6 +2173,9 @@ impl HermesConfig {
         Ok(Self {
             provider: provider.unwrap_or(defaults.provider),
             model: model.unwrap_or(defaults.model),
+            max_tokens,
+            reasoning_effort,
+            thinking_budget,
             fallbacks: fallbacks.unwrap_or(defaults.fallbacks),
             base_url,
             api_mode: api_mode.unwrap_or(defaults.api_mode),
@@ -2371,7 +2444,7 @@ fn is_comment_only_yaml(raw: &str) -> bool {
 fn is_known_omitted_config_key(segments: &[&str]) -> bool {
     matches!(
         segments,
-        ["base_url" | "fallbacks"]
+        ["base_url" | "fallbacks" | "max_tokens" | "reasoning_effort" | "thinking_budget"]
             | ["approval", "tools"]
             | ["terminal", "docker_image" | "ssh_target" | "k8s_namespace"]
             | ["compression", "model"]
@@ -2418,6 +2491,30 @@ fn parse_scalar_or_json(raw: &str) -> serde_json::Value {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_controls_round_trip_from_model_mapping() -> HermesResult<()> {
+        let config: HermesConfig = serde_yaml_ng::from_str(concat!(
+            "model:\n",
+            "  default: claude-opus-5-6\n",
+            "  provider: anthropic\n",
+            "  max_tokens: 48000\n",
+            "  reasoning_effort: high\n",
+            "  thinking_budget: 8192\n",
+        ))?;
+        assert_eq!(config.max_tokens, Some(48_000));
+        assert_eq!(config.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(config.thinking_budget, Some(8_192));
+        let encoded = serde_yaml_ng::to_string(&config)?;
+        let decoded: HermesConfig = serde_yaml_ng::from_str(&encoded)?;
+        assert_eq!(decoded, config);
+
+        let defaults = serde_json::to_value(HermesConfig::default())?;
+        assert!(defaults.get("max_tokens").is_none());
+        assert!(defaults.get("reasoning_effort").is_none());
+        assert!(defaults.get("thinking_budget").is_none());
+        Ok(())
+    }
 
     #[test]
     fn upstream_config_registry_is_sorted_and_unique() {

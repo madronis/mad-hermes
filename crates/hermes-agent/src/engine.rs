@@ -15,6 +15,7 @@ use hermes_core::{
     SessionMetadata, TerminalBackendKind, TokenUsage, ToolCall, truncate_head_tail,
 };
 use hermes_providers::MAX_PENDING_TOOL_CALLS;
+use hermes_providers::catalog::ModelCatalog;
 use hermes_providers::diagnostics::{
     ProviderFailureClass, ProviderTurnTracker, TurnTrace, TurnTraceGuard, current_provider_turn,
     current_turn_trace, is_refusal_finish, scope_provider_turn, scope_turn_trace,
@@ -163,6 +164,45 @@ pub struct AgentConfig {
     pub workspace_root: PathBuf,
     /// Profile-scoped Hermes home directory.
     pub home: HermesHome,
+}
+
+struct ReasoningEffortProvider {
+    inner: Arc<dyn LlmProvider>,
+    effort: String,
+}
+
+impl ReasoningEffortProvider {
+    fn request(&self, request: &ChatRequest) -> ChatRequest {
+        let mut request = request.clone();
+        request.reasoning_effort = Some(self.effort.clone());
+        request
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for ReasoningEffortProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn complete(
+        &self,
+        request: &ChatRequest,
+        stream_tx: Option<hermes_providers::types::ChunkSender>,
+    ) -> HermesResult<ChatResponse> {
+        self.inner.complete(&self.request(request), stream_tx).await
+    }
+
+    async fn complete_with_cancellation(
+        &self,
+        request: &ChatRequest,
+        stream_tx: Option<hermes_providers::types::ChunkSender>,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<ChatResponse> {
+        self.inner
+            .complete_with_cancellation(&self.request(request), stream_tx, cancel)
+            .await
+    }
 }
 
 /// Result of a completed user turn.
@@ -946,9 +986,24 @@ impl AIAgent {
     ) -> Self {
         let model = model.into();
         let model = model.trim();
+        let effort = self
+            .config
+            .config
+            .auxiliary
+            .get(COMPRESSION_TASK_ID)
+            .and_then(|route| route.reasoning_effort.clone())
+            .or_else(|| self.config.config.reasoning_effort.clone())
+            .filter(|effort| !effort.trim().is_empty());
         self.compression_provider = if model.is_empty() {
             None
         } else {
+            let provider = match effort {
+                Some(effort) => Arc::new(ReasoningEffortProvider {
+                    inner: provider,
+                    effort,
+                }) as Arc<dyn LlmProvider>,
+                None => provider,
+            };
             Some((provider, model.to_owned()))
         };
         self
@@ -3322,6 +3377,18 @@ impl AIAgent {
             .collect()
     }
 
+    fn effective_max_tokens(&self, model: &str) -> Option<u32> {
+        let configured = self.config.config.max_tokens?;
+        let context_limit = u32::try_from(self.config.context_window).unwrap_or(u32::MAX);
+        let model_limit = ModelCatalog::shared()
+            .lookup(model)
+            .map_or(context_limit, |info| {
+                u32::try_from(info.max_output_tokens).unwrap_or(u32::MAX)
+            });
+        let upper = context_limit.min(model_limit).max(1);
+        Some(configured.clamp(1, upper))
+    }
+
     /// Execute one streaming completion while translating chunks into events.
     async fn complete(
         &self,
@@ -3330,15 +3397,16 @@ impl AIAgent {
         tools: Vec<ToolDefinition>,
         cancel: watch::Receiver<bool>,
     ) -> HermesResult<ChatResponse> {
+        let model = self.current_model();
         let request = ChatRequest {
-            model: self.current_model(),
+            max_tokens: self.effective_max_tokens(&model),
+            model,
             messages,
             tools,
-            max_tokens: None,
             temperature: None,
             stream: self.config.config.display.streaming,
-            reasoning_effort: None,
-            thinking_budget: None,
+            reasoning_effort: self.config.config.reasoning_effort.clone(),
+            thinking_budget: self.config.config.thinking_budget,
             tool_choice: None,
         };
         let (sender, mut receiver) = mpsc::channel::<StreamChunk>(128);
@@ -9501,6 +9569,53 @@ mod tests {
             finish_reason: "stop".to_owned(),
             model: "mock-model".to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn completion_forwards_configured_limits_and_reasoning() {
+        let dir = tempdir().unwrap();
+        let home = HermesHome::new(dir.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let skills = Arc::new(SkillManager::new(&home, Vec::new()));
+        let config = HermesConfig {
+            max_tokens: Some(12_345),
+            reasoning_effort: Some("high".to_owned()),
+            thinking_budget: Some(4_096),
+            ..Default::default()
+        };
+        let provider = Arc::new(MockProvider::new(vec![stop_response()]));
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        let agent = AIAgent::new(
+            AgentConfig {
+                config,
+                context_window: 32_768,
+                workspace_root: workspace.clone(),
+                home,
+            },
+            provider_dyn,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(StateStore::open_in_memory().unwrap()),
+            skills,
+            Arc::new(SecretScope::in_memory()),
+            Arc::new(AllowAllApprovalHandler),
+            Arc::new(NullTerminal),
+            Arc::new(BackgroundProcessRegistry::new(&workspace)),
+            Vec::new(),
+        )
+        .unwrap();
+        let session = agent.new_session("request controls", "test").unwrap();
+        agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].max_tokens, Some(12_345));
+        assert_eq!(requests[0].reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(requests[0].thinking_budget, Some(4_096));
     }
 
     fn stop_text_response(text: impl Into<String>) -> ChatResponse {

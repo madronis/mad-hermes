@@ -37,6 +37,13 @@ pub struct ModelCatalog {
 }
 
 impl ModelCatalog {
+    /// Returns the process-wide curated catalog.
+    pub fn shared() -> &'static Self {
+        static CATALOG: std::sync::LazyLock<ModelCatalog> =
+            std::sync::LazyLock::new(ModelCatalog::default_catalog);
+        &CATALOG
+    }
+
     /// Builds the curated catalog spanning hosted and local providers.
     #[allow(clippy::too_many_lines)]
     pub fn default_catalog() -> Self {
@@ -74,6 +81,28 @@ impl ModelCatalog {
                     supports_reasoning: true,
                     input_cost_per_mtok: 3.0,
                     output_cost_per_mtok: 15.0,
+                },
+                ModelInfo {
+                    id: "claude-opus-5-6".to_owned(),
+                    provider: "anthropic".to_owned(),
+                    display_name: "Claude Opus 5.6".to_owned(),
+                    context_window: 1_000_000,
+                    max_output_tokens: 128_000,
+                    supports_tools: true,
+                    supports_reasoning: true,
+                    input_cost_per_mtok: 4.0,
+                    output_cost_per_mtok: 20.0,
+                },
+                ModelInfo {
+                    id: "claude-sonnet-5-6".to_owned(),
+                    provider: "anthropic".to_owned(),
+                    display_name: "Claude Sonnet 5.6".to_owned(),
+                    context_window: 1_000_000,
+                    max_output_tokens: 128_000,
+                    supports_tools: true,
+                    supports_reasoning: true,
+                    input_cost_per_mtok: 2.0,
+                    output_cost_per_mtok: 10.0,
                 },
                 ModelInfo {
                     id: "claude-opus-4-5".to_owned(),
@@ -684,6 +713,26 @@ pub const fn list_provider_presets() -> &'static [ProviderPreset] {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_5_6_entries_carry_limits_capabilities_and_pricing() {
+        let catalog = ModelCatalog::shared();
+        for (id, input_cost, output_cost) in [
+            ("claude-opus-5-6", 4.0, 20.0),
+            ("claude-sonnet-5-6", 2.0, 10.0),
+        ] {
+            let model = catalog.lookup(id).unwrap();
+            assert_eq!(model.provider, "anthropic");
+            assert_eq!(model.context_window, 1_000_000);
+            assert_eq!(model.max_output_tokens, 128_000);
+            assert!(model.supports_tools);
+            assert!(model.supports_reasoning);
+            assert_eq!(model.input_cost_per_mtok, input_cost);
+            assert_eq!(model.output_cost_per_mtok, output_cost);
+            let qualified = format!("anthropic/{id}");
+            assert_eq!(catalog.lookup(&qualified), Some(model));
+        }
+    }
 
     #[test]
     fn preset_registry_ids_are_unique() {
