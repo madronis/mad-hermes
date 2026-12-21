@@ -51,14 +51,38 @@ jobs:
           fi
 
           # --- Parse the upstream repository and pinned merge-base -------
-          # The plain SYNC_STATE format is one line:
-          #   "<name> <owner/repo> <40-hex merge-base> base=<owner/repo>:<ref>"
-          # A future SYNC_STATE.toml carries the same two values; the first
-          # owner/repo slug and the first 40-hex commit in the file are used.
-          upstream_repo="$(grep -oE '[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+' "${state_file}" | head -n 1 || true)"
-          pinned_commit="$(grep -oE '\b[0-9a-f]{40}\b' "${state_file}" | head -n 1 || true)"
-          if [ -z "${upstream_repo}" ] || [ -z "${pinned_commit}" ]; then
-              echo "::error::${state_file} does not record an upstream owner/repo slug and a 40-hex merge-base commit"
+          if [ "${state_file}" = "SYNC_STATE.toml" ]; then
+              parsed="$(python3 - "${state_file}" <<'PY'
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          source = Path(sys.argv[1]).read_text(encoding="utf-8")
+          uncommented = "".join(line for line in source.splitlines(keepends=True) if not line.lstrip().startswith("#"))
+          state = tomllib.loads(uncommented)
+          repo = state.get("upstream_repo", "")
+          commit = state.get("commit_sha", "")
+          if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
+              raise SystemExit("invalid upstream_repo in SYNC_STATE.toml")
+          if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+              raise SystemExit("invalid commit_sha in SYNC_STATE.toml")
+          print(f"{repo}\t{commit}")
+          PY
+          )"
+              IFS=$'\t' read -r upstream_repo pinned_commit <<< "${parsed}"
+          else
+              # Legacy one-line form: name owner/repo 40-hex base=owner/repo:ref
+              legacy_line="$(sed '/^[[:space:]]*#/d; s/[[:space:]]#.*$//' "${state_file}" | awk 'NF { print; exit }')"
+              upstream_repo="$(awk '{print $2}' <<< "${legacy_line}")"
+              pinned_commit="$(awk '{print $3}' <<< "${legacy_line}")"
+          fi
+          if ! [[ "${upstream_repo}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::${state_file} does not record a valid upstream owner/repo slug"
+              exit 1
+          fi
+          if ! [[ "${pinned_commit}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::${state_file} does not record a valid 40-hex merge-base commit"
               exit 1
           fi
 

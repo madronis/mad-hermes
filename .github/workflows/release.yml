@@ -5,11 +5,6 @@ on:
     tags:
       - 'v*.*.*'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag (vX.Y.Z). Manual runs must be dispatched from ref refs/tags/<tag>.'
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -50,72 +45,88 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
 
       - name: Validate release tag binding (fail-closed)
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
-          if [ "$GITHUB_REF" != "refs/tags/${tag}" ]; then
-            echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; dispatch manual runs from ref refs/tags/<tag> so GitHub OIDC claims, the cosign certificate identity, and gh attestation verify --source-ref stay consistent"
+          set -euo pipefail
+          PYTHON_BIN="$(command -v python3 || command -v python)"
+          tag="$GITHUB_REF_NAME"
+          run_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$("${PYTHON_BIN}" -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+            tag="v${version}-dryrun"
+          elif [ "$GITHUB_REF" != "refs/tags/${tag}" ]; then
+            echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; real releases trigger only on pushed v* tags, while workflow_dispatch runs a non-publishing dry-run from github.sha"
             exit 1
           fi
-          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          if ! [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::release tag '${tag}' is not a semantic version tag (vX.Y.Z)"
             exit 1
           fi
-          if ! git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null; then
-            echo "::error::release tag '${tag}' does not exist in git"
+          major="${BASH_REMATCH[1]}"
+          if [ "${#major}" -gt 4 ] || [ "$major" -ge 2000 ]; then
+            echo "::error::release tag '${tag}' has a calendar-style major version; refusing to publish an upstream mirror tag"
             exit 1
           fi
-          tag_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
-          if ! git cat-file -e "${GITHUB_SHA}" 2>/dev/null; then
-            echo "::error::commit ${GITHUB_SHA} that triggered this run is not reachable from tag '${tag}'"
-            exit 1
+          if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+            if ! git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null; then
+              echo "::error::release tag '${tag}' does not exist in git"
+              exit 1
+            fi
+            tag_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
+            if ! git cat-file -e "${GITHUB_SHA}" 2>/dev/null || [ "$tag_commit" != "$run_commit" ]; then
+              echo "::error::tag '${tag}' does not resolve to this run's commit ${GITHUB_SHA}"
+              exit 1
+            fi
           fi
-          run_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
-          if [ "$tag_commit" != "$run_commit" ]; then
-            echo "::error::tag '${tag}' resolves to ${tag_commit}, but this run was triggered for ${GITHUB_SHA}"
-            exit 1
-          fi
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
           echo "Release tag ${tag} is bound to commit ${run_commit}."
 
       - name: Release preflight (fail-closed)
-        # A tagged release must never publish with unresolved owner
-        # placeholders or a version/tag mismatch. Manual workflow_dispatch
-        # runs are dry-runs and skip this preflight; they also never publish
-        # a GitHub Release.
-        if: github.event_name != 'workflow_dispatch'
         run: |
           set -euo pipefail
+          PYTHON_BIN="$(command -v python3 || command -v python)"
           failed=0
+          severity=error
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            severity=notice
+          fi
+          owner_marker='TODO'
+          owner_marker="${owner_marker}(owner):"
           for doc in SECURITY.md CODE_OF_CONDUCT.md GOVERNANCE.md README.md; do
               if [ ! -f "${doc}" ]; then
-                  echo "::error::required release document ${doc} is missing; it must exist and carry no unresolved TODO(owner): markers before a release is tagged"
+                  echo "::${severity}::required release document ${doc} is missing"
                   failed=1
                   continue
               fi
-              if grep -n 'TODO(owner):' "${doc}"; then
-                  echo "::error::${doc} still carries unresolved TODO(owner): markers; resolve them before tagging a release"
+              if grep -nF "${owner_marker}" "${doc}"; then
+                  echo "::${severity}::${doc} still carries unresolved owner placeholders"
                   failed=1
               fi
           done
-          version="$(awk '/^\[workspace\.package\]$/ { in_workspace_package = 1; next }
-                         /^\[/ { in_workspace_package = 0 }
-                         in_workspace_package && $1 == "version" { gsub(/"/, "", $3); print $3; exit }' Cargo.toml)"
-          if [ -z "${version}" ]; then
-              echo "::error::could not read the workspace version from Cargo.toml"
-              failed=1
-          elif [ "v${version}" != "${RELEASE_TAG}" ]; then
-              echo "::error::Cargo workspace version ${version} does not match release tag ${RELEASE_TAG}"
+          repository="$("${PYTHON_BIN}" -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["repository"].removesuffix(".git"))')"
+          repo_slug="${repository#https://github.com/}"
+          if [ "$repository" != "https://github.com/${repo_slug}" ] || [ "$repo_slug" != "$GITHUB_REPOSITORY" ]; then
+              echo "::${severity}::Cargo repository '${repository}' does not match this repository '${GITHUB_REPOSITORY}'"
               failed=1
           fi
-          if [ "${failed}" -ne 0 ]; then
+          version="$("${PYTHON_BIN}" -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          expected_tag="v${version}"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            expected_tag="${expected_tag}-dryrun"
+          fi
+          if [ "$expected_tag" != "$RELEASE_TAG" ]; then
+              echo "::error::Cargo workspace version ${version} does not match release ref ${RELEASE_TAG}"
               exit 1
           fi
-          echo "Release preflight passed: no unresolved TODO(owner): markers and Cargo workspace version ${version} matches ${RELEASE_TAG}."
+          if [ "${failed}" -ne 0 ] && [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+              exit 1
+          fi
+          echo "Release preflight completed for ${RELEASE_TAG}; owner-readiness findings are fatal only for tag pushes."
 
       - name: Install cross-compilation toolchain (aarch64-linux)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -162,7 +173,7 @@ jobs:
             echo "::error::unexpected workspace version '${version}'"
             exit 1
           fi
-          if [ "v${version}" != "$RELEASE_TAG" ]; then
+          if [ "v${version}" != "${RELEASE_TAG%-dryrun}" ]; then
             echo "::error::release tag '${RELEASE_TAG}' does not match Cargo workspace version ${version}"
             exit 1
           fi
@@ -255,15 +266,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
 
       - name: Validate release tag binding (fail-closed)
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
+        if: github.event_name != 'workflow_dispatch'
         run: |
-          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          tag="$GITHUB_REF_NAME"
           if [ "$GITHUB_REF" != "refs/tags/${tag}" ]; then
-            echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; dispatch manual runs from ref refs/tags/<tag> so GitHub OIDC claims, the cosign certificate identity, and gh attestation verify --source-ref stay consistent"
+            echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; real releases trigger only on pushed v* tags, while workflow_dispatch runs a non-publishing dry-run from github.sha"
             exit 1
           fi
           if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -306,16 +316,22 @@ jobs:
 
       - name: Read workspace version
         run: |
+          set -euo pipefail
           version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::unexpected workspace version '${version}'"
             exit 1
           fi
-          if [ "v${version}" != "$RELEASE_TAG" ]; then
-            echo "::error::release tag '${RELEASE_TAG}' does not match Cargo workspace version ${version}"
+          tag="v${version}"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="${tag}-dryrun"
+          elif [ "$tag" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::release tag '${GITHUB_REF_NAME}' does not match Cargo workspace version ${version}"
             exit 1
           fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          printf 'VERSION=%s\nRELEASE_TAG=%s\nSOURCE_DATE_EPOCH=%s\n' "$version" "$tag" "$SOURCE_DATE_EPOCH" >> "$GITHUB_ENV"
 
       - name: Assert complete artifact set (fail-closed)
         run: |
@@ -370,7 +386,7 @@ jobs:
               "$file"
           done
 
-      - name: Verify checksums (sha256sum -c)
+      - name: Verify checksums offline (sha256sum -c)
         run: |
           for sums in dist/SHA256SUMS-*; do
             (cd dist && sha256sum -c "$(basename "$sums")")
@@ -388,11 +404,44 @@ jobs:
                 gh attestation verify "$entry" \
                   --repo "${GITHUB_REPOSITORY}" \
                   --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
-                  --source-ref "refs/tags/${RELEASE_TAG}" \
+                  --source-ref "${GITHUB_REF}" \
                   --source-digest "${GITHUB_SHA}"
                 ;;
             esac
           done
+
+      - name: Verify aggregate checksums and write release manifest
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum hermes-* sbom-* SHA256SUMS-* > SHA256SUMS && sha256sum -c SHA256SUMS)
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          files = sorted(path for path in Path("dist").iterdir() if path.is_file())
+          if len(files) != 25:
+              raise SystemExit(f"expected 25 release assets, found {len(files)}")
+          manifest = {
+              "tag": os.environ["RELEASE_TAG"],
+              "commit_sha": os.environ["GITHUB_SHA"],
+              "source_date_epoch": int(os.environ["SOURCE_DATE_EPOCH"]),
+              "assets": [
+                  {"name": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest(), "bytes": p.stat().st_size}
+                  for p in files
+              ],
+          }
+          Path("dist/RELEASE-MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-verified
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
 
   publish:
     name: publish
@@ -401,7 +450,7 @@ jobs:
     # reconstruct and fully check every archive, SBOM, checksum, and
     # signature, but no GitHub Release is created and no tag or repository
     # state is mutated. Only a pushed v*.*.* tag publishes.
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -414,26 +463,20 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
 
-      - name: Download all target artifacts
+      - name: Download verified release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
+          name: release-verified
           path: dist
-          merge-multiple: true
 
       - name: Resolve and validate release tag (fail-closed)
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
           if [ "$GITHUB_REF" != "refs/tags/${tag}" ]; then
-            echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; dispatch manual runs from ref refs/tags/<tag> so GitHub OIDC claims, the cosign certificate identity, and gh attestation verify --source-ref stay consistent"
-            exit 1
-          fi
-          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::release tag '${tag}' is not a semantic version tag (vX.Y.Z)"
+            echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; real releases trigger only on pushed v* tags, while workflow_dispatch runs a non-publishing dry-run from github.sha"
             exit 1
           fi
           if ! git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null; then
@@ -457,7 +500,31 @@ jobs:
           fi
           echo "TAG=$tag" >> "$GITHUB_ENV"
 
-      - name: Create GitHub Release and upload assets
+      - name: Enforce release owner readiness (fail-closed)
+        run: |
+          set -euo pipefail
+          owner_marker='TODO'
+          owner_marker="${owner_marker}(owner):"
+          release_items='project-name|repo-slug|security-contact|coc-contact|public-domain|maintainers|oauth-cimd-url'
+          release_items="${release_items}|first-release-tag|crates-io-token|homebrew-tap|ghcr-namespace|npm-scope|create-issues-run"
+          if ! test -r docs/OWNER_ACTIONS.md; then
+            echo "::error::docs/OWNER_ACTIONS.md is missing or unreadable; leaving the release unpublished"
+            exit 1
+          fi
+          docs_grep_status=0
+          grep -nE "TODO[(]owner[)]:(${release_items})" docs/OWNER_ACTIONS.md || docs_grep_status=$?
+          workflow_grep_status=0
+          grep -nF "${owner_marker}" .github/workflows/release.yml || workflow_grep_status=$?
+          if [ "$docs_grep_status" -gt 1 ] || [ "$workflow_grep_status" -gt 1 ]; then
+            echo "::error::failed to inspect release owner readiness files; leaving the release unpublished"
+            exit 1
+          fi
+          if [ "$docs_grep_status" -eq 0 ] || [ "$workflow_grep_status" -eq 0 ]; then
+            echo "::error::release-critical owner placeholders remain; leaving the release unpublished"
+            exit 1
+          fi
+
+      - name: Create draft GitHub Release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -474,7 +541,102 @@ jobs:
             exit 1
           fi
           gh release create "$TAG" dist/* \
+            --draft \
             --target "$GITHUB_SHA" \
             --title "hermes ${TAG}" \
             --notes-file "$notes"
-          gh release view "$TAG"
+
+      - name: Read back draft assets and verify the manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" > releases.json
+          RELEASE_ID="$(python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          releases = json.loads(Path("releases.json").read_text(encoding="utf-8"))
+          matches = [
+              release
+              for release in releases
+              if release.get("tag_name") == os.environ["TAG"] and release.get("draft") is True
+          ]
+          if len(matches) != 1:
+              raise SystemExit(f"expected exactly one draft release for {os.environ['TAG']}, found {len(matches)}")
+          release_id = matches[0].get("id")
+          if not isinstance(release_id, int) or release_id <= 0:
+              raise SystemExit("draft release has no valid numeric ID")
+          print(release_id)
+          PY
+          )"
+          if ! [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::draft release ID '${RELEASE_ID}' is not numeric"
+            exit 1
+          fi
+          export RELEASE_ID
+          echo "Resolved draft release ${TAG} as release ID ${RELEASE_ID}."
+          verified=0
+          for attempt in {1..12}; do
+            echo "Read-back attempt ${attempt}/12 for release ID ${RELEASE_ID}."
+            if gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > release.json; then
+              verification_status=0
+              python3 - <<'PY' || verification_status=$?
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          manifest_path = Path("dist/RELEASE-MANIFEST.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          if manifest["tag"] != os.environ["TAG"] or manifest["commit_sha"] != os.environ["GITHUB_SHA"]:
+              raise SystemExit("manifest release coordinates do not match this run")
+          expected = {asset["name"]: asset for asset in manifest["assets"]}
+          expected[manifest_path.name] = {"sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(), "bytes": manifest_path.stat().st_size}
+          release = json.loads(Path("release.json").read_text(encoding="utf-8"))
+          if release.get("id") != int(os.environ["RELEASE_ID"]) or release.get("tag_name") != os.environ["TAG"] or release.get("draft") is not True:
+              raise SystemExit("release read-back does not match the resolved draft; draft remains unpublished")
+          assets = release.get("assets")
+          if not isinstance(assets, list):
+              raise SystemExit("release read-back has no asset list; draft remains unpublished")
+          actual = {asset.get("name"): asset for asset in assets}
+          if len(assets) != len(expected) or set(actual) != set(expected):
+              print("release asset names or count do not yet match the manifest")
+              raise SystemExit(10)
+          missing_digests = [name for name in expected if actual[name].get("digest") is None]
+          if missing_digests:
+              print(f"release asset digests are not yet available: {', '.join(missing_digests)}")
+              raise SystemExit(10)
+          for name, wanted in expected.items():
+              actual_asset = actual[name]
+              if actual_asset.get("size") != wanted["bytes"]:
+                  raise SystemExit(f"size mismatch for {name}; draft remains unpublished")
+              if actual_asset.get("digest") != "sha256:" + wanted["sha256"]:
+                  raise SystemExit(f"digest mismatch for {name}; draft remains unpublished")
+          print(f"Verified {len(expected)} draft assets against the manifest.")
+          PY
+              if [ "$verification_status" -eq 0 ]; then
+                verified=1
+                break
+              fi
+              if [ "$verification_status" -ne 10 ]; then
+                echo "::error::draft release asset verification failed; draft remains unpublished"
+                exit 1
+              fi
+            else
+              echo "GitHub release read-back failed on attempt ${attempt}/12."
+            fi
+            if [ "$attempt" -lt 12 ]; then
+              sleep 5
+            fi
+          done
+          if [ "$verified" -ne 1 ]; then
+            echo "::error::draft release read-back did not verify a complete asset set with non-null digests after 12 attempts; draft remains unpublished"
+            exit 1
+          fi
+
+      - name: Publish the verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$TAG" --draft=false
