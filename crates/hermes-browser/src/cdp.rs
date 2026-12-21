@@ -44,9 +44,53 @@ const FETCH_POLICY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest DOM snapshot accepted by the high-level page helpers.
 pub const MAX_DOM_SNAPSHOT_CHARS: usize = 1024 * 1024;
 
-/// JavaScript expression evaluated to capture the serialized page DOM.
-const DOM_SNAPSHOT_EXPRESSION: &str =
-    "document.documentElement ? document.documentElement.outerHTML : ''";
+/// Additional DOM characters read beyond `max_chars` so secrets straddling
+/// the truncation boundary are still fully visible to the redactor.
+const DOM_SNAPSHOT_SLICE_HEADROOM: usize = 512;
+
+/// Maximum full-page screenshot clip width in CSS pixels.
+const MAX_SCREENSHOT_CLIP_WIDTH: f64 = 4096.0;
+/// Maximum full-page screenshot clip height in CSS pixels.
+const MAX_SCREENSHOT_CLIP_HEIGHT: f64 = 8192.0;
+/// Safe full-page clip width when `Page.getLayoutMetrics` is unavailable.
+const FALLBACK_SCREENSHOT_CLIP_WIDTH: f64 = 1280.0;
+/// Safe full-page clip height when `Page.getLayoutMetrics` is unavailable.
+const FALLBACK_SCREENSHOT_CLIP_HEIGHT: f64 = 720.0;
+/// Largest base64 screenshot payload accepted by the page helpers.
+const MAX_SCREENSHOT_BASE64_BYTES: usize = DEFAULT_MAX_PAYLOAD_BYTES;
+/// PNG file signature at the start of every decoded screenshot.
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+/// Overall budget for best-effort browser security setup on connect.
+const CDP_SECURITY_SETUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Privileged CDP methods that are available only to transport-internal setup
+/// and must never be reachable through the public `CdpTransport::command` API.
+const PRIVILEGED_CDP_METHODS: &[&str] = &[
+    "Fetch.disable",
+    "Fetch.enable",
+    "Page.setDownloadBehavior",
+    "Browser.setDownloadBehavior",
+    "DOM.setFileInputFiles",
+    "Page.setInterceptFileChooserDialog",
+    "Page.navigate",
+    "Page.navigateToHistoryEntry",
+    "Network.getAllCookies",
+    "Network.getCookies",
+    "Network.setCookie",
+    "Network.setCookies",
+    "Network.deleteCookies",
+    "Network.clearBrowserCookies",
+    "Storage.getCookies",
+    "Storage.setCookies",
+    "Storage.clearCookies",
+    "Target.createTarget",
+    "Target.createBrowserContext",
+    "Target.attachToTarget",
+    "Target.attachToBrowserTarget",
+    "Target.setAutoAttach",
+    "Browser.crash",
+    "Browser.close",
+];
 
 /// Browser executable suggested when Hermes launches or discovers a browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -100,12 +144,12 @@ pub struct CdpConfig {
     pub headless: bool,
     /// Browser executable hint retained for launcher integrations.
     pub binary_hint: BrowserBinary,
-    /// Whether loopback WebSocket and discovery targets are permitted even
-    /// when the configured `endpoint` is not itself loopback.
+    /// Retained for configuration compatibility.
     ///
-    /// Loopback is always allowed when the configured endpoint is a literal
-    /// loopback address or a `localhost` hostname; this flag is the explicit
-    /// operator opt-in for everything else.
+    /// Loopback CDP targets are admitted only when the configured `endpoint`
+    /// authority is itself loopback (`127.0.0.0/8`, `::1`, or `localhost`).
+    /// A non-loopback endpoint can never use this flag to resolve or pivot onto
+    /// host loopback addresses.
     #[serde(default)]
     pub allow_loopback: bool,
 }
@@ -173,22 +217,135 @@ pub struct CdpVersion {
 }
 
 /// A page or other target returned by `/json/list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CdpTarget {
     /// Stable browser target identifier.
     pub id: String,
     /// Target kind, usually `page`, `iframe`, `worker`, or `browser`.
     #[serde(rename = "type")]
     pub kind: String,
-    /// Last known target title.
-    #[serde(default)]
+    /// Last known target title, redacted on ingress and egress.
+    #[serde(
+        default,
+        serialize_with = "serialize_redacted_target_field",
+        deserialize_with = "deserialize_redacted_target_field"
+    )]
     pub title: String,
-    /// Last known target URL.
-    #[serde(default)]
+    /// Last known target URL, stripped of credentials/query/fragment and redacted.
+    #[serde(
+        default,
+        serialize_with = "serialize_redacted_target_field",
+        deserialize_with = "deserialize_redacted_target_field"
+    )]
     pub url: String,
     /// Target-level WebSocket debugger URL.
-    #[serde(rename = "webSocketDebuggerUrl", default)]
+    ///
+    /// Retained raw on ingress so internal discovery can validate the exact
+    /// endpoint origin, but stripped of credentials/query/fragment and redacted
+    /// on every serialized or debug representation.
+    #[serde(
+        rename = "webSocketDebuggerUrl",
+        default,
+        serialize_with = "serialize_redacted_optional_target_field"
+    )]
     pub web_socket_debugger_url: Option<String>,
+}
+
+impl std::fmt::Debug for CdpTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CdpTarget")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field(
+                "title",
+                &crate::url_policy::redact_display_text(&self.title),
+            )
+            .field("url", &crate::url_policy::redact_display_text(&self.url))
+            .field(
+                "web_socket_debugger_url",
+                &self
+                    .web_socket_debugger_url
+                    .as_deref()
+                    .map(redact_web_socket_debugger_url),
+            )
+            .finish()
+    }
+}
+
+#[allow(clippy::ptr_arg)]
+fn serialize_redacted_target_field<S>(value: &String, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&crate::url_policy::redact_display_text(value))
+}
+
+#[allow(clippy::ref_option)]
+fn serialize_redacted_optional_target_field<S>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(value) => serializer.serialize_some(&redact_web_socket_debugger_url(value)),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Strip WebSocket/HTTP URL credentials, query, and fragment, then redact
+/// credential shapes from the remaining display text.
+fn redact_web_socket_debugger_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let sanitized = if let Ok(mut parsed) = Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "ws" | "wss" | "http" | "https") {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.as_str().to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        strip_malformed_web_socket_url(trimmed)
+    };
+    crate::url_policy::redact_display_text(&sanitized)
+}
+
+/// Fail-closed sanitation for a `ws`/`wss`/`http`/`https` URL that does not
+/// parse, removing userinfo and truncating at the first query or fragment.
+fn strip_malformed_web_socket_url(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        let cut = raw.find(['?', '#']).unwrap_or(raw.len());
+        return raw.get(..cut).unwrap_or(raw).to_owned();
+    };
+    if !scheme.eq_ignore_ascii_case("ws")
+        && !scheme.eq_ignore_ascii_case("wss")
+        && !scheme.eq_ignore_ascii_case("http")
+        && !scheme.eq_ignore_ascii_case("https")
+    {
+        return raw.to_owned();
+    }
+    let cut = rest.find(['?', '#']).unwrap_or(rest.len());
+    let before_query = rest.get(..cut).unwrap_or(rest);
+    let authority_end = before_query.find('/').unwrap_or(before_query.len());
+    let after_userinfo = before_query
+        .get(..authority_end)
+        .and_then(|authority| authority.rfind('@'))
+        .and_then(|at| before_query.get(at + 1..))
+        .unwrap_or(before_query);
+    format!("{scheme}://{after_userinfo}")
+}
+
+fn deserialize_redacted_target_field<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok(crate::url_policy::redact_display_text(&value))
 }
 
 type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -201,6 +358,7 @@ const MAX_CHILD_SESSIONS_PER_TARGET: usize = 128;
 const MAX_ATTACHED_PARENTS: usize = 128;
 const MAX_AUTO_DISMISSED_TARGETS: usize = 128;
 const MAX_CONCURRENT_EVENT_TASKS: usize = 64;
+const MAX_FETCH_FAIL_FALLBACK_TASKS: usize = 64;
 
 #[derive(Debug)]
 struct OwnedTarget {
@@ -229,6 +387,7 @@ struct CdpShared {
     dialog_registry: StdMutex<Option<DialogRegistryBinding>>,
     next_dialog_id: AtomicU64,
     event_task_permits: Arc<tokio::sync::Semaphore>,
+    fetch_fail_fallback_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// A concurrent CDP client with one locked write half and one background reader.
@@ -302,8 +461,8 @@ impl CdpClient {
     ///
     /// The discovered `webSocketDebuggerUrl` must target the exact host and
     /// port of the configured endpoint, and loopback is only permitted when
-    /// the endpoint itself is loopback (or explicitly allowed via
-    /// [`CdpConfig::allow_loopback`]). Closing the client closes its target,
+    /// the configured endpoint authority itself is loopback. Closing the
+    /// client closes its target,
     /// disposes its browser context, and closes the WebSocket within a bounded
     /// timeout.
     pub async fn connect(config: CdpConfig) -> HermesResult<Self> {
@@ -358,17 +517,34 @@ impl CdpClient {
     /// creating a browser context.
     ///
     /// Loopback targets are accepted only when the configured endpoint is
-    /// itself loopback or [`CdpConfig::allow_loopback`] is set. The socket URL
-    /// is additionally pinned to the exact host and port of the configured
-    /// endpoint, so a discovery response pivoting the connection onto another
-    /// origin — including loopback — is refused with
-    /// [`HermesError::Security`] before any network connection is attempted.
-    /// Remote targets must pass the same SSRF and resolved-address validation
-    /// as other outbound requests. Plain `ws` sockets are connected to the
-    /// exact validated addresses. Secure `wss` upgrade is refused cleanly
-    /// unless the build supplies a TLS transport.
+    /// itself loopback. The socket URL is additionally pinned to the exact
+    /// host and port of the configured endpoint, so a discovery response
+    /// pivoting the connection onto another origin — including loopback — is
+    /// refused with [`HermesError::Security`] before any network connection is
+    /// attempted. Remote targets must pass the same SSRF and resolved-address
+    /// validation as other outbound requests. Plain `ws` sockets are connected
+    /// to the exact validated addresses. Secure `wss` upgrade is refused
+    /// cleanly unless the build supplies a TLS transport.
+    ///
+    /// The connection always carries a strict [`BrowserUrlPolicy::default`]
+    /// URL policy, browser-level `Fetch` interception, target auto-attach, and
+    /// a best-effort `Browser.setDownloadBehavior` denial.
     pub async fn connect_websocket(config: CdpConfig, socket_url: &str) -> HermesResult<Self> {
-        Self::connect_websocket_inner(config, socket_url, None).await
+        Self::connect_websocket_inner(config, socket_url, Some(BrowserUrlPolicy::default())).await
+    }
+
+    /// Open a validated raw WebSocket with an explicit navigation URL policy.
+    ///
+    /// The policy is enforced for both `navigate` pre-validation and browser
+    /// `Fetch.requestPaused` events. Browser-level `Fetch` interception,
+    /// target auto-attach, and download denial are installed best-effort just
+    /// like [`CdpClient::connect_websocket`].
+    pub async fn connect_websocket_with_policy(
+        config: CdpConfig,
+        socket_url: &str,
+        policy: BrowserUrlPolicy,
+    ) -> HermesResult<Self> {
+        Self::connect_websocket_inner(config, socket_url, Some(policy)).await
     }
 
     /// Attach a [`BrowserUrlPolicy`] used to adjudicate `Fetch.requestPaused`
@@ -407,7 +583,7 @@ impl CdpClient {
         let endpoint = Url::parse(config.endpoint.as_str())
             .map_err(|error| HermesError::Config(format!("invalid CDP endpoint: {error}")))?;
         pin_websocket_origin(&endpoint, &websocket)?;
-        let allow_loopback = loopback_permitted(&config);
+        let allow_loopback = websocket_loopback_permitted(&config, &websocket);
         let ws_config = WebSocketConfig::default()
             .max_message_size(Some(config.max_payload_bytes))
             .max_frame_size(Some(config.max_payload_bytes));
@@ -452,20 +628,25 @@ impl CdpClient {
             browser_fetch_enabled: AtomicBool::new(false),
             browser_fetch_lock: Mutex::new(()),
             default_session_id: StdMutex::new(None),
-            url_policy: StdMutex::new(url_policy),
+            url_policy: StdMutex::new(Some(url_policy.unwrap_or_default())),
             dialog_queue: StdMutex::new(DialogQueue::new()),
             auto_dismissed_dialogs: StdMutex::new(HashMap::new()),
             attached_sessions: StdMutex::new(HashMap::new()),
             dialog_registry: StdMutex::new(None),
             next_dialog_id: AtomicU64::new(1),
             event_task_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EVENT_TASKS)),
+            fetch_fail_fallback_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_FETCH_FAIL_FALLBACK_TASKS,
+            )),
         });
         drop(tokio::spawn(read_socket(reader, Arc::downgrade(&shared))));
-        Ok(Self {
+        let client = Self {
             shared,
             default_session_id: None,
             owned_target: Mutex::new(None),
-        })
+        };
+        client.initialize_websocket_security().await;
+        Ok(client)
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -623,6 +804,82 @@ impl CdpClient {
         self.shared.close_socket_by(deadline).await
     }
 
+    /// Send a CDP command for transport-internal setup. Public
+    /// [`CdpTransport::command`] rejects privileged methods; this helper is the
+    /// only path used for `Fetch.enable`, target auto-attach, and download
+    /// denial.
+    async fn command_internal(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> HermesResult<Value> {
+        self.shared
+            .command_internal(session_id, method, params)
+            .await
+    }
+
+    /// Best-effort browser-level enforcement installed before a raw WebSocket
+    /// is handed to callers: Fetch interception, target auto-attach, and
+    /// download denial.
+    async fn initialize_websocket_security(&self) {
+        let setup_budget = self
+            .shared
+            .config
+            .timeout
+            .max(Duration::from_millis(500))
+            .min(CDP_SECURITY_SETUP_TIMEOUT);
+        // Per-command deadlines stay above the overall budget so the outer
+        // timeout can abandon a non-responsive peer without terminating the
+        // freshly opened socket through the command timeout path.
+        let command_budget = setup_budget.saturating_add(Duration::from_secs(1));
+        let setup = async {
+            match self
+                .shared
+                .command_internal_with_budget(
+                    None,
+                    "Fetch.enable",
+                    fetch_enable_params(),
+                    command_budget,
+                )
+                .await
+            {
+                Ok(_) => self
+                    .shared
+                    .browser_fetch_enabled
+                    .store(true, Ordering::Release),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "failed to enable browser-level CDP Fetch interception"
+                    );
+                }
+            }
+            if let Err(error) = self
+                .shared
+                .command_internal_with_budget(
+                    None,
+                    "Target.setAutoAttach",
+                    auto_attach_params(),
+                    command_budget,
+                )
+                .await
+            {
+                tracing::warn!(
+                    %error,
+                    "failed to enable browser-level CDP target auto-attach"
+                );
+            }
+            deny_downloads_best_effort_with_budget(&self.shared, command_budget, None).await;
+        };
+        if timeout(setup_budget, setup).await.is_err() {
+            tracing::warn!(
+                timeout_ms = setup_budget.as_millis(),
+                "timed out during best-effort CDP browser security setup"
+            );
+        }
+    }
+
     /// Enable browser-level `Fetch` interception (`sessionId` omitted) at most
     /// once per WebSocket connection so targets outside an already-attached page
     /// session cannot issue uninspected requests.
@@ -643,7 +900,7 @@ impl CdpClient {
         if self.shared.browser_fetch_enabled.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.command_with_session(None, "Fetch.enable", fetch_enable_params())
+        self.command_internal(None, "Fetch.enable", fetch_enable_params())
             .await?;
         self.shared
             .browser_fetch_enabled
@@ -653,6 +910,47 @@ impl CdpClient {
 }
 
 impl CdpShared {
+    /// Send a CDP command that bypasses the public API's privileged-method
+    /// denial. Reserved for transport-managed setup and policy enforcement.
+    async fn command_internal(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> HermesResult<Value> {
+        self.command_internal_with_budget(session_id, method, params, self.config.timeout)
+            .await
+    }
+
+    async fn command_internal_with_budget(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        budget: Duration,
+    ) -> HermesResult<Value> {
+        self.command_with_session_timeout(session_id, method, params, budget)
+            .await
+            .map_err(CdpCommandError::into_error)
+    }
+
+    async fn validate_navigation_url(&self, url: &str) -> HermesResult<ValidatedBrowserUrl> {
+        let policy = match self.url_policy.lock() {
+            Ok(policy) => policy.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let Some(policy) = policy else {
+            return Err(HermesError::Security(
+                "CDP navigation refused: no browser URL policy is attached".to_owned(),
+            ));
+        };
+        policy.validate_url(url)?;
+        let budget = self.config.timeout.min(FETCH_POLICY_TIMEOUT);
+        timeout(budget, policy.resolve_and_validate_url(url))
+            .await
+            .map_err(|_| HermesError::Timeout("CDP navigation URL validation".to_owned()))?
+    }
+
     fn remove_pending(&self, id: u64) {
         let mut pending = match self.pending.lock() {
             Ok(pending) => pending,
@@ -925,18 +1223,19 @@ impl CdpShared {
         increment_auto_dismissed(&mut dismissed, target_id);
     }
 
-    fn spawn_event_task<F>(&self, task: F)
+    fn spawn_event_task<F>(&self, task: F) -> bool
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let Ok(permit) = Arc::clone(&self.event_task_permits).try_acquire_owned() else {
             tracing::warn!("CDP event task limit reached; failing closed by dropping the event");
-            return;
+            return false;
         };
         drop(tokio::spawn(async move {
             let _permit = permit;
             task.await;
         }));
+        true
     }
 
     fn record_dialog_opening(&self, opened: DialogOpenedEvent) -> Option<String> {
@@ -1133,49 +1432,129 @@ async fn configure_attached_target(
     shared: Arc<CdpShared>,
     parent_session_id: Option<String>,
     child_session_id: String,
+    browser_context_id: Option<String>,
 ) {
     shared.record_attached_session(parent_session_id.as_deref(), &child_session_id);
     for (method, params) in [
         ("Page.enable", json!({})),
         ("Fetch.enable", fetch_enable_params()),
-        (
-            "Target.setAutoAttach",
-            json!({
-                "autoAttach": true,
-                "waitForDebuggerOnStart": true,
-                "flatten": true,
-            }),
-        ),
+        ("Target.setAutoAttach", auto_attach_params()),
     ] {
         let result = shared
-            .command_with_session_timeout(
-                Some(&child_session_id),
-                method,
-                params,
-                shared.config.timeout,
-            )
-            .await
-            .map_err(CdpCommandError::into_error);
+            .command_internal(Some(&child_session_id), method, params)
+            .await;
         if let Err(error) = result {
             tracing::warn!(%error, method, child_session_id, "failed to initialize auto-attached CDP session");
             return;
         }
     }
+    deny_downloads_best_effort(&shared, browser_context_id.as_deref()).await;
     // Sent only after Fetch interception is armed on the child session: any
     // earlier failure must leave the child target paused (fail closed) rather
     // than letting it run without URL-policy request interception.
     let result = shared
-        .command_with_session_timeout(
+        .command_internal(
             Some(&child_session_id),
             "Runtime.runIfWaitingForDebugger",
             json!({}),
+        )
+        .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, method = "Runtime.runIfWaitingForDebugger", child_session_id, "failed to initialize auto-attached CDP session");
+    }
+}
+
+fn auto_attach_params() -> Value {
+    json!({
+        "autoAttach": true,
+        "waitForDebuggerOnStart": true,
+        "flatten": true,
+    })
+}
+
+async fn deny_downloads_best_effort(shared: &CdpShared, browser_context_id: Option<&str>) {
+    deny_downloads_best_effort_with_budget(shared, shared.config.timeout, browser_context_id).await;
+}
+
+async fn deny_downloads_best_effort_with_budget(
+    shared: &CdpShared,
+    budget: Duration,
+    browser_context_id: Option<&str>,
+) {
+    let params = match browser_context_id {
+        Some(browser_context_id) => {
+            json!({"behavior": "deny", "browserContextId": browser_context_id})
+        }
+        None => json!({"behavior": "deny"}),
+    };
+    let result = shared
+        .command_internal_with_budget(None, "Browser.setDownloadBehavior", params, budget)
+        .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "failed to deny CDP browser downloads");
+    }
+}
+
+fn queue_target_attached_event(
+    shared: &Arc<CdpShared>,
+    session_id: String,
+    parent_session_id: Option<String>,
+    browser_context_id: Option<String>,
+) -> bool {
+    let parent_session_id = parent_session_id.or_else(|| match shared.default_session_id.lock() {
+        Ok(session) => session.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    });
+    shared.spawn_event_task(configure_attached_target(
+        Arc::clone(shared),
+        parent_session_id,
+        session_id,
+        browser_context_id,
+    ))
+}
+
+async fn fail_fetch_request_best_effort(
+    shared: Arc<CdpShared>,
+    session_id: Option<String>,
+    request_id: String,
+) {
+    let result = shared
+        .command_with_session_timeout(
+            session_id.as_deref(),
+            "Fetch.failRequest",
+            json!({
+                "requestId": request_id,
+                "errorReason": "BlockedByClient",
+            }),
             shared.config.timeout,
         )
         .await
         .map_err(CdpCommandError::into_error);
     if let Err(error) = result {
-        tracing::warn!(%error, method = "Runtime.runIfWaitingForDebugger", child_session_id, "failed to initialize auto-attached CDP session");
+        tracing::warn!(
+            %error,
+            "failed to fail closed a paused CDP request after event task exhaustion"
+        );
     }
+}
+
+fn spawn_fetch_fail_fallback(
+    shared: &Arc<CdpShared>,
+    session_id: Option<String>,
+    request_id: String,
+) -> bool {
+    let Ok(permit) = Arc::clone(&shared.fetch_fail_fallback_permits).try_acquire_owned() else {
+        tracing::warn!(
+            "CDP paused Fetch fail-closed fallback capacity exhausted; closing connection"
+        );
+        return false;
+    };
+    let shared = Arc::clone(shared);
+    drop(tokio::spawn(async move {
+        let _permit = permit;
+        fail_fetch_request_best_effort(shared, session_id, request_id).await;
+    }));
+    true
 }
 
 async fn dismiss_untracked_dialog(shared: Arc<CdpShared>, target_id: String) {
@@ -1335,27 +1714,33 @@ async fn read_socket(mut reader: CdpSocketStream, shared: Weak<CdpShared>) {
                 }
             }
             Ok(SocketMessage::Event(InboundMessage::FetchPaused(paused))) => {
-                shared.spawn_event_task(handle_fetch_event(Arc::clone(&shared), paused));
+                let request_id = paused.request_id.clone();
+                let session_id = paused.session_id.clone();
+                if !shared.spawn_event_task(handle_fetch_event(Arc::clone(&shared), paused))
+                    && !spawn_fetch_fail_fallback(&shared, session_id, request_id)
+                {
+                    shared.terminate(HermesError::Protocol(
+                        "CDP paused Fetch fail-closed fallback capacity exhausted; closing connection"
+                            .to_owned(),
+                    ));
+                    return;
+                }
             }
             Ok(SocketMessage::Event(InboundMessage::TargetAttached {
                 session_id,
                 parent_session_id,
+                browser_context_id,
             })) => {
-                let parent_session_id =
-                    parent_session_id.or_else(|| match shared.default_session_id.lock() {
-                        Ok(session) => session.clone(),
-                        Err(poisoned) => poisoned.into_inner().clone(),
-                    });
-                shared.record_attached_session(parent_session_id.as_deref(), &session_id);
-                shared.spawn_event_task(configure_attached_target(
-                    Arc::clone(&shared),
-                    parent_session_id,
+                let _ = queue_target_attached_event(
+                    &shared,
                     session_id,
-                ));
+                    parent_session_id,
+                    browser_context_id,
+                );
             }
             Ok(SocketMessage::Event(InboundMessage::DialogOpened(opened))) => {
                 if let Some(target_id) = shared.record_dialog_opening(opened) {
-                    shared
+                    let _ = shared
                         .spawn_event_task(dismiss_untracked_dialog(Arc::clone(&shared), target_id));
                 }
             }
@@ -1436,39 +1821,56 @@ pub trait CdpTransport: Send + Sync {
                 "expression": expression,
                 "awaitPromise": true,
                 "returnByValue": true,
-                "userGesture": true
+                "userGesture": false
             }),
         )
         .await
     }
 
-    /// Return the page DOM truncated to at most `max_chars` Unicode characters.
+    /// Return the page DOM redacted and truncated to at most `max_chars`
+    /// Unicode characters.
     ///
-    /// This low-level helper truncates without redacting secrets; callers that
-    /// expose snapshots to models or users must redact before truncating.
+    /// The in-page JavaScript slice reads at most `max_chars + 512` UTF-16
+    /// code units so a multi-megabyte DOM never serializes through V8, and
+    /// secrets straddling the truncation boundary are redacted before the
+    /// final character bound is applied.
     async fn dom_snapshot(&self, max_chars: usize) -> HermesResult<String> {
         if max_chars == 0 || max_chars > MAX_DOM_SNAPSHOT_CHARS {
             return Err(HermesError::Validation(format!(
                 "DOM snapshot size must be between 1 and {MAX_DOM_SNAPSHOT_CHARS} characters"
             )));
         }
-        let response = self.evaluate_js(DOM_SNAPSHOT_EXPRESSION).await?;
+        let expression = dom_snapshot_expression(max_chars);
+        let response = self.evaluate_js(&expression).await?;
         let html = evaluation_string(&response)?;
-        Ok(truncate_chars(&html, max_chars))
+        let redacted = Redactor::redact_text(&html, None);
+        Ok(truncate_chars(&redacted, max_chars))
     }
 
     /// Capture a PNG and return its base64 payload without a data-URL prefix.
+    ///
+    /// Full-page captures query `Page.getLayoutMetrics` and apply a bounded
+    /// clip (`width <= 4096`, `height <= 8192`, `scale = 1`) so a page cannot
+    /// force an unbounded surface allocation. Base64 alphabet, padding, and
+    /// length are validated and only a constant-size prefix is decoded to
+    /// verify the decoded PNG signature.
     async fn screenshot_png_base64(&self, full_page: bool) -> HermesResult<String> {
-        let result = self
-            .command(
-                "Page.captureScreenshot",
-                json!({
-                    "format": "png",
-                    "fromSurface": true,
-                    "captureBeyondViewport": full_page
-                }),
-            )
-            .await?;
+        let params = if full_page {
+            let metrics = self.command("Page.getLayoutMetrics", json!({})).await.ok();
+            json!({
+                "format": "png",
+                "fromSurface": true,
+                "captureBeyondViewport": true,
+                "clip": bounded_full_page_clip(metrics.as_ref()),
+            })
+        } else {
+            json!({
+                "format": "png",
+                "fromSurface": true,
+                "captureBeyondViewport": false,
+            })
+        };
+        let result = self.command("Page.captureScreenshot", params).await?;
         let data = result
             .get("data")
             .and_then(Value::as_str)
@@ -1476,11 +1878,13 @@ pub trait CdpTransport: Send + Sync {
             .ok_or_else(|| {
                 HermesError::Protocol("CDP screenshot response has no PNG data".to_owned())
             })?;
-        base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|error| {
-                HermesError::Protocol(format!("CDP screenshot data is not valid base64: {error}"))
-            })?;
+        if data.len() > MAX_SCREENSHOT_BASE64_BYTES {
+            return Err(HermesError::Protocol(format!(
+                "CDP screenshot base64 payload of {} bytes exceeds the {MAX_SCREENSHOT_BASE64_BYTES}-byte limit",
+                data.len()
+            )));
+        }
+        validate_screenshot_png_base64(data)?;
         Ok(data.to_owned())
     }
 
@@ -1506,20 +1910,22 @@ pub trait CdpTransport: Send + Sync {
 
     /// Find a CSS selector, scroll it into view, and click its center.
     async fn click_selector(&self, selector: &str) -> HermesResult<()> {
-        if selector.trim().is_empty() {
+        let raw_selector = selector.trim();
+        if raw_selector.is_empty() {
             return Err(HermesError::Validation(
                 "CSS selector must not be empty".to_owned(),
             ));
         }
-        let selector = serde_json::to_string(selector)?;
+        let encoded = serde_json::to_string(raw_selector)?;
         let expression = format!(
-            "(()=>{{const e=document.querySelector({selector});if(!e)return null;e.scrollIntoView({{block:'center',inline:'center'}});const r=e.getBoundingClientRect();return {{x:r.x+r.width/2,y:r.y+r.height/2}};}})()"
+            "(()=>{{const e=document.querySelector({encoded});if(!e)return null;e.scrollIntoView({{block:'center',inline:'center'}});const r=e.getBoundingClientRect();return {{x:r.x+r.width/2,y:r.y+r.height/2}};}})()"
         );
         let response = self.evaluate_js(&expression).await?;
         let point = evaluation_value(&response)?;
         if point.is_null() {
+            let redacted = crate::url_policy::redact_display_text(raw_selector);
             return Err(HermesError::NotFound(format!(
-                "no element matches CSS selector {selector}"
+                "no element matches CSS selector {redacted}"
             )));
         }
         let x = point.get("x").and_then(Value::as_f64).ok_or_else(|| {
@@ -1557,8 +1963,24 @@ pub trait CdpTransport: Send + Sync {
 #[async_trait]
 impl CdpTransport for CdpClient {
     async fn command(&self, method: &str, params: Value) -> HermesResult<Value> {
+        reject_privileged_cdp_method(method)?;
         self.command_with_session(self.default_session_id.as_deref(), method, params)
             .await
+    }
+
+    async fn navigate(&self, url: &str) -> HermesResult<Value> {
+        if self.is_closed() {
+            return Err(HermesError::Cancelled(
+                "CDP WebSocket is already closed".to_owned(),
+            ));
+        }
+        let validated = self.shared.validate_navigation_url(url).await?;
+        self.command_internal(
+            self.default_session_id.as_deref(),
+            "Page.navigate",
+            json!({"url": validated.as_str()}),
+        )
+        .await
     }
 
     fn is_closed(&self) -> bool {
@@ -1645,6 +2067,161 @@ fn fetch_enable_params() -> Value {
     })
 }
 
+fn is_privileged_cdp_method(method: &str) -> bool {
+    let method = method.trim();
+    if method
+        .get(.."SystemInfo.".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SystemInfo."))
+        || method
+            .get(.."IO.".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("IO."))
+    {
+        return true;
+    }
+    PRIVILEGED_CDP_METHODS
+        .iter()
+        .any(|blocked| method.eq_ignore_ascii_case(blocked))
+}
+
+fn reject_privileged_cdp_method(method: &str) -> HermesResult<()> {
+    if is_privileged_cdp_method(method) {
+        return Err(HermesError::Security(format!(
+            "CDP method '{}' is restricted to internal browser transport setup",
+            sanitize_cdp_error_text(method.trim())
+        )));
+    }
+    Ok(())
+}
+
+fn dom_snapshot_slice_expression(char_limit: usize) -> String {
+    format!(
+        "(()=>{{const h=document.documentElement?document.documentElement.outerHTML:'';return h.length>{char_limit}?h.slice(0,{char_limit}):h;}})()"
+    )
+}
+
+fn dom_snapshot_expression(max_chars: usize) -> String {
+    let limit = max_chars.saturating_add(DOM_SNAPSHOT_SLICE_HEADROOM);
+    dom_snapshot_slice_expression(limit)
+}
+
+fn dom_snapshot_untruncated_expression(max_chars: usize) -> String {
+    let limit = max_chars
+        .min(MAX_DOM_SNAPSHOT_CHARS)
+        .saturating_add(DOM_SNAPSHOT_SLICE_HEADROOM);
+    dom_snapshot_slice_expression(limit)
+}
+
+fn bounded_full_page_clip(metrics: Option<&Value>) -> Value {
+    let content = metrics.and_then(|value| {
+        value
+            .get("contentSize")
+            .or_else(|| value.get("cssContentSize"))
+    });
+    let viewport = metrics.and_then(|value| value.get("layoutViewport"));
+    let positive = |value: Option<f64>| value.filter(|value| value.is_finite() && *value > 0.0);
+    let width = positive(
+        content
+            .and_then(|size| size.get("width"))
+            .and_then(Value::as_f64),
+    )
+    .or_else(|| {
+        positive(
+            viewport
+                .and_then(|size| size.get("clientWidth"))
+                .and_then(Value::as_f64),
+        )
+    })
+    .map_or(FALLBACK_SCREENSHOT_CLIP_WIDTH, |value| {
+        value.min(MAX_SCREENSHOT_CLIP_WIDTH)
+    });
+    let height = positive(
+        content
+            .and_then(|size| size.get("height"))
+            .and_then(Value::as_f64),
+    )
+    .or_else(|| {
+        positive(
+            viewport
+                .and_then(|size| size.get("clientHeight"))
+                .and_then(Value::as_f64),
+        )
+    })
+    .map_or(FALLBACK_SCREENSHOT_CLIP_HEIGHT, |value| {
+        value.min(MAX_SCREENSHOT_CLIP_HEIGHT)
+    });
+    json!({
+        "x": 0,
+        "y": 0,
+        "width": width,
+        "height": height,
+        "scale": 1,
+    })
+}
+
+fn validate_screenshot_png_base64(data: &str) -> HermesResult<()> {
+    let bytes = data.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err(HermesError::Protocol(
+            "CDP screenshot data is not valid base64: length must be a non-zero multiple of 4"
+                .to_owned(),
+        ));
+    }
+    let body_end = if bytes.ends_with(b"==") {
+        bytes.len() - 2
+    } else if bytes.ends_with(b"=") {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
+    let base64_value = |byte: u8| match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    if body_end == 0
+        || !bytes[..body_end]
+            .iter()
+            .all(|byte| base64_value(*byte).is_some())
+    {
+        return Err(HermesError::Protocol(
+            "CDP screenshot data is not valid base64: invalid alphabet or padding".to_owned(),
+        ));
+    }
+    let padding = bytes.len() - body_end;
+    let canonical = bytes
+        .get(body_end - 1)
+        .and_then(|byte| base64_value(*byte))
+        .is_some_and(|last| match padding {
+            0 => true,
+            1 => last.trailing_zeros() >= 2,
+            2 => last.trailing_zeros() >= 4,
+            _ => false,
+        });
+    if !canonical {
+        return Err(HermesError::Protocol(
+            "CDP screenshot data is not valid base64: non-canonical trailing bits".to_owned(),
+        ));
+    }
+    // Decode only a constant-size prefix (at most 18 bytes) so a multi-MiB
+    // screenshot never allocates a second full decoded buffer just to check its
+    // PNG signature.
+    let prefix = &bytes[..bytes.len().min(24)];
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(prefix)
+        .map_err(|error| {
+            HermesError::Protocol(format!("CDP screenshot data is not valid base64: {error}"))
+        })?;
+    if decoded.get(..8) != Some(&PNG_SIGNATURE[..]) {
+        return Err(HermesError::Protocol(
+            "CDP screenshot data does not contain a PNG signature".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawTargetInfos {
@@ -1678,7 +2255,7 @@ async fn create_and_attach_target(
     let target_id =
         create_target_outcome(client, browser_context_id, targets_before.as_ref()).await?;
     let attached = match client
-        .command_with_session(
+        .command_internal(
             None,
             "Target.attachToTarget",
             json!({
@@ -1702,7 +2279,7 @@ async fn create_and_attach_target(
         }
     };
     if let Err(error) = client
-        .command_with_session(Some(&session_id), "Page.enable", json!({}))
+        .command_internal(Some(&session_id), "Page.enable", json!({}))
         .await
     {
         close_target_best_effort(client, &target_id, close_deadline()).await;
@@ -1710,21 +2287,17 @@ async fn create_and_attach_target(
     }
     if enable_fetch {
         if let Err(error) = client
-            .command_with_session(Some(&session_id), "Fetch.enable", fetch_enable_params())
+            .command_internal(Some(&session_id), "Fetch.enable", fetch_enable_params())
             .await
         {
             close_target_best_effort(client, &target_id, close_deadline()).await;
             return Err(error);
         }
         if let Err(error) = client
-            .command_with_session(
+            .command_internal(
                 Some(&session_id),
                 "Target.setAutoAttach",
-                json!({
-                    "autoAttach": true,
-                    "waitForDebuggerOnStart": true,
-                    "flatten": true,
-                }),
+                auto_attach_params(),
             )
             .await
         {
@@ -1732,6 +2305,7 @@ async fn create_and_attach_target(
             return Err(error);
         }
     }
+    deny_downloads_best_effort(&client.shared, Some(browser_context_id)).await;
     Ok((target_id, session_id))
 }
 
@@ -2094,6 +2668,7 @@ struct CdpTargetTransport {
 #[async_trait]
 impl CdpTransport for CdpTargetTransport {
     async fn command(&self, method: &str, params: Value) -> HermesResult<Value> {
+        reject_privileged_cdp_method(method)?;
         if self.is_closed() {
             return Err(HermesError::Cancelled(
                 "CDP target session is already closed".to_owned(),
@@ -2102,6 +2677,28 @@ impl CdpTransport for CdpTargetTransport {
         self.context
             .client
             .command_with_session(Some(&self.cdp_session_id), method, params)
+            .await
+    }
+
+    async fn navigate(&self, url: &str) -> HermesResult<Value> {
+        if self.is_closed() {
+            return Err(HermesError::Cancelled(
+                "CDP target session is already closed".to_owned(),
+            ));
+        }
+        let validated = self
+            .context
+            .client
+            .shared
+            .validate_navigation_url(url)
+            .await?;
+        self.context
+            .client
+            .command_internal(
+                Some(&self.cdp_session_id),
+                "Page.navigate",
+                json!({"url": validated.as_str()}),
+            )
             .await
     }
 
@@ -2435,12 +3032,14 @@ async fn resolve_cdp_url(raw: &str, allow_loopback: bool) -> HermesResult<Valida
 /// Resolve and validate a CDP HTTP(S) target on a blocking DNS worker.
 ///
 /// Loopback destinations are admitted only when `allow_loopback` is set,
-/// which callers derive from the configured endpoint (loopback endpoints
-/// stay usable) or an explicit [`CdpConfig::allow_loopback`] opt-in. This
-/// prevents a remote discovery response or DNS rebinding from pivoting the
-/// connection onto the agent host's loopback interface. All non-loopback
-/// destinations must pass [`SsrfPolicy::validate_ip`] on every resolved
-/// address, which also rejects private, link-local, and metadata ranges.
+/// which callers derive solely from the configured endpoint authority being
+/// loopback (`127.0.0.0/8`, `::1`, or `localhost`). The retained
+/// [`CdpConfig::allow_loopback`] flag never grants loopback for a
+/// non-loopback endpoint. This prevents a remote discovery response or DNS
+/// rebinding from pivoting the connection onto the agent host's loopback
+/// interface. All non-loopback destinations must pass
+/// [`SsrfPolicy::validate_ip`] on every resolved address, which also rejects
+/// private, link-local, and metadata ranges.
 fn resolve_cdp_url_blocking(raw: &str, allow_loopback: bool) -> HermesResult<ValidatedBrowserUrl> {
     let url = validate_http_endpoint(raw)?;
     let port = url
@@ -2483,13 +3082,22 @@ fn resolve_cdp_url_blocking(raw: &str, allow_loopback: bool) -> HermesResult<Val
 
 /// Whether the configured endpoint permits loopback destinations.
 ///
-/// The endpoint's own literal authority grants loopback: an endpoint such as
-/// `http://127.0.0.1:9222` or `http://localhost:9222` is an explicit operator
-/// choice to talk to a local browser. Every other endpoint — including
-/// remote hostnames that rebind to loopback — refuses loopback targets
-/// unless [`CdpConfig::allow_loopback`] is set.
+/// Only the endpoint's own literal loopback authority grants loopback: an
+/// endpoint such as `http://127.0.0.1:9222` or `http://localhost:9222` is an
+/// explicit operator choice to talk to a local browser. Every other endpoint —
+/// including remote hostnames that resolve or rebind to loopback — refuses
+/// loopback targets even when [`CdpConfig::allow_loopback`] is set.
 fn loopback_permitted(config: &CdpConfig) -> bool {
-    config.allow_loopback || endpoint_host_is_loopback(&config.endpoint)
+    endpoint_host_is_loopback(&config.endpoint)
+}
+
+/// Whether a WebSocket endpoint may resolve to loopback addresses.
+///
+/// Both the configured CDP endpoint authority and the actual `ws://` URL host
+/// must be literal loopback; a non-loopback endpoint can never use
+/// `allow_loopback` or a crafted WebSocket URL to pivot onto host loopback.
+fn websocket_loopback_permitted(config: &CdpConfig, websocket: &Url) -> bool {
+    loopback_permitted(config) && endpoint_host_is_loopback(websocket.as_str())
 }
 
 /// Whether the endpoint URL names a loopback destination by its literal
@@ -2612,6 +3220,7 @@ enum InboundMessage {
     TargetAttached {
         session_id: String,
         parent_session_id: Option<String>,
+        browser_context_id: Option<String>,
     },
     DialogOpened(DialogOpenedEvent),
     DialogClosed {
@@ -2692,21 +3301,24 @@ fn parse_socket_message(text: &str) -> HermesResult<SocketMessage> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
-                message: params
-                    .and_then(|params| params.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                default_prompt: params
-                    .and_then(|params| params.get("defaultPrompt"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                url: params
-                    .and_then(|params| params.get("url"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                message: crate::url_policy::redact_display_text(
+                    params
+                        .and_then(|params| params.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                ),
+                default_prompt: crate::url_policy::redact_display_text(
+                    params
+                        .and_then(|params| params.get("defaultPrompt"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                ),
+                url: crate::url_policy::redact_display_text(
+                    params
+                        .and_then(|params| params.get("url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                ),
                 session_id,
             },
         )));
@@ -2726,11 +3338,21 @@ fn parse_socket_message(text: &str) -> HermesResult<SocketMessage> {
             .and_then(Value::as_str)
             .filter(|sid| !sid.trim().is_empty())
     {
+        let browser_context_id = message
+            .params
+            .as_ref()
+            .and_then(|params| params.get("targetInfo"))
+            .and_then(|target_info| target_info.get("browserContextId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|browser_context_id| !browser_context_id.is_empty())
+            .map(str::to_owned);
         return Ok(SocketMessage::Event(InboundMessage::TargetAttached {
             session_id: child_session_id.to_owned(),
             parent_session_id: message
                 .session_id
                 .filter(|session_id| !session_id.trim().is_empty()),
+            browser_context_id,
         }));
     }
     Ok(SocketMessage::Event(InboundMessage::Ignored))
@@ -2842,19 +3464,23 @@ fn validate_coordinate(value: f64, name: &str) -> HermesResult<()> {
     Ok(())
 }
 
-/// Fetch the untruncated page DOM so tool adapters can redact secrets before
-/// truncating.
+/// Fetch the page DOM with an in-page slice so a multi-megabyte document is
+/// never serialized through V8, while leaving enough headroom above
+/// `max_chars` for secrets straddling the truncation boundary to be redacted in
+/// full before truncation.
 ///
-/// The raw HTML is rejected with [`HermesError::Protocol`] when it exceeds
-/// `max_raw_bytes`, bounding memory and CPU before any caller-side redaction
-/// scan or truncation clone can run. Callers must size the cap so a secret
-/// straddling the eventual truncation point still lies fully inside the
-/// accepted read and therefore redacts in full.
+/// The in-page expression slices to
+/// `max_chars.min(MAX_DOM_SNAPSHOT_CHARS) + DOM_SNAPSHOT_SLICE_HEADROOM` UTF-16
+/// code units. The returned HTML is additionally rejected with
+/// [`HermesError::Protocol`] when it exceeds `max_raw_bytes`, bounding memory
+/// and CPU before any caller-side redaction scan or truncation clone can run.
 pub(crate) async fn dom_snapshot_untruncated(
     transport: &dyn CdpTransport,
+    max_chars: usize,
     max_raw_bytes: usize,
 ) -> HermesResult<String> {
-    let response = transport.evaluate_js(DOM_SNAPSHOT_EXPRESSION).await?;
+    let expression = dom_snapshot_untruncated_expression(max_chars);
+    let response = transport.evaluate_js(&expression).await?;
     let html = evaluation_string(&response)?;
     if html.len() > max_raw_bytes {
         return Err(HermesError::Protocol(format!(
@@ -3086,10 +3712,20 @@ mod tests {
         let config = CdpConfig::default();
         assert!(!config.allow_loopback);
         assert!(loopback_permitted(&config));
+        let local_ws = Url::parse("ws://127.0.0.1:9222/devtools/browser/1").unwrap();
+        assert!(websocket_loopback_permitted(&config, &local_ws));
+
         let mut remote = CdpConfig::new("http://browser.example.test:9222");
         assert!(!loopback_permitted(&remote));
         remote.allow_loopback = true;
-        assert!(loopback_permitted(&remote));
+        assert!(
+            !loopback_permitted(&remote),
+            "allow_loopback must not let a non-loopback endpoint resolve to loopback"
+        );
+        let remote_ws = Url::parse("ws://browser.example.test:9222/devtools/browser/1").unwrap();
+        assert!(!websocket_loopback_permitted(&remote, &remote_ws));
+        let pivoted_ws = Url::parse("ws://127.0.0.1:9222/devtools/browser/1").unwrap();
+        assert!(!websocket_loopback_permitted(&remote, &pivoted_ws));
     }
 
     #[test]
@@ -3148,7 +3784,7 @@ mod tests {
     fn target_attached_event_parses_child_session_and_ignores_missing_session_id() {
         let mut ignored = BTreeSet::new();
         let attached = parse_inbound_message(
-            r#"{"method":"Target.attachedToTarget","sessionId":"parent-1","params":{"sessionId":"child-1","waitingForDebugger":true}}"#,
+            r#"{"method":"Target.attachedToTarget","sessionId":"parent-1","params":{"sessionId":"child-1","waitingForDebugger":true,"targetInfo":{"targetId":"child-target","type":"page","browserContextId":"ctx-child"}}}"#,
             7,
             &mut ignored,
         )
@@ -3158,7 +3794,25 @@ mod tests {
             InboundMessage::TargetAttached {
                 session_id,
                 parent_session_id: Some(parent_session_id),
-            } if session_id == "child-1" && parent_session_id == "parent-1"
+                browser_context_id: Some(browser_context_id),
+            } if session_id == "child-1"
+                && parent_session_id == "parent-1"
+                && browser_context_id == "ctx-child"
+        ));
+
+        let attached_without_context = parse_inbound_message(
+            r#"{"method":"Target.attachedToTarget","params":{"sessionId":"child-2","waitingForDebugger":true}}"#,
+            7,
+            &mut ignored,
+        )
+        .unwrap();
+        assert!(matches!(
+            attached_without_context,
+            InboundMessage::TargetAttached {
+                session_id,
+                parent_session_id: None,
+                browser_context_id: None,
+            } if session_id == "child-2"
         ));
 
         for malformed in [
@@ -3249,6 +3903,9 @@ mod tests {
             dialog_registry: StdMutex::new(None),
             next_dialog_id: AtomicU64::new(1),
             event_task_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EVENT_TASKS)),
+            fetch_fail_fallback_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_FETCH_FAIL_FALLBACK_TASKS,
+            )),
         }
     }
 
@@ -3553,6 +4210,9 @@ mod tests {
         let client = CdpClient::connect_websocket(config, &format!("ws://{address}/ws"))
             .await
             .unwrap();
+        // Drop the recorded browser-level security setup commands so the
+        // assertions below observe only commands issued by the tested paths.
+        commands.lock().await.clear();
         let error = {
             let _socket_guard = client.shared.writer.lock().await;
             create_target_outcome(&client, "ctx-1", Some(&BTreeSet::new()))
@@ -3562,13 +4222,31 @@ mod tests {
         assert!(matches!(&error, HermesError::Timeout(_)), "{error}");
         assert!(error.to_string().contains("Target.createTarget"));
         assert!(!client.is_closed());
-        assert!(commands.lock().await.is_empty());
+        let unexpected = commands
+            .lock()
+            .await
+            .iter()
+            .filter(|method| {
+                !matches!(
+                    method.as_str(),
+                    "Fetch.enable" | "Target.setAutoAttach" | "Browser.setDownloadBehavior"
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(unexpected.is_empty(), "{unexpected:?}");
 
         client
             .command_with_session(None, "Hermes.ping", json!({}))
             .await
             .unwrap();
-        assert_eq!(commands.lock().await.as_slice(), ["Hermes.ping"]);
+        let recorded = commands.lock().await.clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|method| method == "Target.createTarget")
+        );
+        assert_eq!(recorded.last().map(String::as_str), Some("Hermes.ping"));
         client.close().await.unwrap();
         server_task.abort();
     }
@@ -3836,5 +4514,866 @@ mod tests {
             Err(HermesError::Security(_))
         ));
         assert!(pin_websocket_origin(&plain_endpoint, &plain_socket).is_ok());
+    }
+
+    type RecordingHandler = Box<dyn Fn(&str, &Value) -> HermesResult<Value> + Send + Sync>;
+
+    struct RecordingTransport {
+        handler: RecordingHandler,
+        commands: StdMutex<Vec<(String, Value)>>,
+    }
+
+    impl RecordingTransport {
+        fn new<F>(handler: F) -> Self
+        where
+            F: Fn(&str, &Value) -> HermesResult<Value> + Send + Sync + 'static,
+        {
+            Self {
+                handler: Box::new(handler),
+                commands: StdMutex::new(Vec::new()),
+            }
+        }
+
+        fn commands(&self) -> Vec<(String, Value)> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl CdpTransport for RecordingTransport {
+        async fn command(&self, method: &str, params: Value) -> HermesResult<Value> {
+            self.commands
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            (self.handler)(method, &params)
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_websocket_installs_strict_policy_and_browser_guards() {
+        let server = RecoveryServer::start(CreateTargetFailure::Timeout).await;
+        let socket_url = server.state.socket_url.clone();
+        let client = CdpClient::connect_websocket(server.config(), &socket_url)
+            .await
+            .unwrap();
+
+        let commands = server.commands().await;
+        let fetch = commands
+            .iter()
+            .find(|command| {
+                command["method"] == "Fetch.enable" && command.get("sessionId").is_none()
+            })
+            .unwrap_or_else(|| panic!("missing browser Fetch.enable: {commands:?}"));
+        assert_eq!(fetch["params"], fetch_enable_params());
+        let auto_attach = commands
+            .iter()
+            .find(|command| {
+                command["method"] == "Target.setAutoAttach" && command.get("sessionId").is_none()
+            })
+            .unwrap_or_else(|| panic!("missing browser Target.setAutoAttach: {commands:?}"));
+        assert_eq!(auto_attach["params"], auto_attach_params());
+        let download = commands
+            .iter()
+            .find(|command| {
+                command["method"] == "Browser.setDownloadBehavior"
+                    && command.get("sessionId").is_none()
+            })
+            .unwrap_or_else(|| panic!("missing Browser.setDownloadBehavior: {commands:?}"));
+        assert_eq!(download["params"], json!({"behavior": "deny"}));
+        assert!(client.shared.url_policy.lock().unwrap().is_some());
+
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "chrome://settings",
+            "view-source:https://example.test/",
+            "http://127.0.0.1:9222/",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            let error = client.navigate(url).await.unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{url}: {error}");
+        }
+        assert!(
+            !server
+                .commands()
+                .await
+                .iter()
+                .any(|command| command["method"] == "Page.navigate")
+        );
+
+        client.navigate("https://8.8.8.8/start").await.unwrap();
+        let commands = server.commands().await;
+        let navigated = commands
+            .iter()
+            .find(|command| command["method"] == "Page.navigate")
+            .unwrap_or_else(|| panic!("missing Page.navigate: {commands:?}"));
+        assert_eq!(navigated["params"]["url"], "https://8.8.8.8/start");
+
+        // A test-local allow-private policy still works without weakening the
+        // strict production default installed by connect_websocket.
+        let loopback_client = CdpClient::connect_websocket(server.config(), &socket_url)
+            .await
+            .unwrap()
+            .with_url_policy(BrowserUrlPolicy::new_allow_private());
+        loopback_client
+            .navigate("http://127.0.0.1:9222/")
+            .await
+            .unwrap();
+        assert_eq!(
+            server
+                .commands()
+                .await
+                .iter()
+                .filter(|command| command["method"] == "Page.navigate")
+                .count(),
+            2
+        );
+        client.close().await.unwrap();
+        loopback_client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn navigate_fails_closed_without_attached_url_policy() {
+        let client = CdpClient {
+            shared: Arc::new(shared_for_dialog_routing()),
+            default_session_id: None,
+            owned_target: Mutex::new(None),
+        };
+        let error = client.navigate("https://8.8.8.8/").await.unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(
+            error.to_string().contains("no browser URL policy"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_command_rejects_privileged_cdp_methods() {
+        let server = RecoveryServer::start(CreateTargetFailure::Timeout).await;
+        let socket_url = server.state.socket_url.clone();
+        let client = Arc::new(
+            CdpClient::connect_websocket(server.config(), &socket_url)
+                .await
+                .unwrap(),
+        );
+        let blocked = [
+            ("Fetch.disable", json!({})),
+            ("Fetch.enable", fetch_enable_params()),
+            ("Page.setDownloadBehavior", json!({"behavior": "allow"})),
+            ("Browser.setDownloadBehavior", json!({"behavior": "allow"})),
+            ("DOM.setFileInputFiles", json!({"files": []})),
+            (
+                "Page.setInterceptFileChooserDialog",
+                json!({"enabled": false}),
+            ),
+            ("Page.navigate", json!({"url": "file:///etc/passwd"})),
+            ("Page.navigateToHistoryEntry", json!({"entryId": 1})),
+            ("Network.getAllCookies", json!({})),
+            ("Network.getCookies", json!({})),
+            (
+                "Network.setCookie",
+                json!({"name": "session", "value": "secret", "url": "https://example.test/"}),
+            ),
+            ("Network.setCookies", json!({"cookies": []})),
+            ("Network.deleteCookies", json!({"name": "session"})),
+            ("Network.clearBrowserCookies", json!({})),
+            ("Storage.getCookies", json!({})),
+            ("Storage.setCookies", json!({"cookies": []})),
+            ("Storage.clearCookies", json!({})),
+            ("Target.createTarget", json!({"url": "about:blank"})),
+            ("Target.createBrowserContext", json!({})),
+            (
+                "Target.attachToTarget",
+                json!({"targetId": "t", "flatten": true}),
+            ),
+            ("Target.attachToBrowserTarget", json!({})),
+            ("Target.setAutoAttach", json!({"autoAttach": false})),
+            ("Browser.crash", json!({})),
+            ("Browser.close", json!({})),
+            ("SystemInfo.getInfo", json!({})),
+            ("SystemInfo.getProcessInfo", json!({})),
+            ("IO.read", json!({"handle": "h"})),
+        ];
+        let baseline = server.commands().await.len();
+        for (method, params) in &blocked {
+            let error = client.command(method, params.clone()).await.unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{method}: {error}"
+            );
+        }
+        assert_eq!(
+            server.commands().await.len(),
+            baseline,
+            "privileged methods must never reach the CDP peer"
+        );
+
+        let registry = Arc::new(BrowserContextRegistry::default());
+        let context = Arc::new(CdpBrowserContext {
+            session_id: "sess-sec".to_owned(),
+            browser_context_id: "ctx-sec".to_owned(),
+            client: Arc::clone(&client),
+            target_open_lock: Mutex::new(()),
+            state: StdMutex::new(ContextState {
+                active_tabs: 1,
+                disposed: false,
+            }),
+            registry: Arc::downgrade(&registry),
+        });
+        let tab = CdpTargetTransport {
+            context,
+            target_id: "target-sec".to_owned(),
+            cdp_session_id: "sid-sec".to_owned(),
+            closed: AtomicBool::new(false),
+        };
+        let error = tab
+            .command("Network.getCookies", json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        let error = tab
+            .command("SystemInfo.getInfo", json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        let error = tab
+            .command("Page.navigate", json!({"url": "file:///etc/passwd"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        let error = tab
+            .command("Page.navigate", json!({"url": "https://8.8.8.8/"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        let error = tab.navigate("file:///etc/passwd").await.unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert_eq!(server.commands().await.len(), baseline);
+
+        client.command("Page.stopLoading", json!({})).await.unwrap();
+        assert_eq!(server.commands().await.len(), baseline + 1);
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_command_cannot_bypass_page_navigation_validation() {
+        let server = RecoveryServer::start(CreateTargetFailure::Timeout).await;
+        let socket_url = server.state.socket_url.clone();
+        let client = CdpClient::connect_websocket(server.config(), &socket_url)
+            .await
+            .unwrap();
+        let baseline = server.commands().await.len();
+
+        for (method, params) in [
+            ("Page.navigate", json!({"url": "file:///etc/passwd"})),
+            ("Page.navigate", json!({"url": "https://8.8.8.8/"})),
+            ("Page.navigateToHistoryEntry", json!({"entryId": 1})),
+        ] {
+            let error = client.command(method, params).await.unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{method}: {error}"
+            );
+        }
+        assert_eq!(
+            server.commands().await.len(),
+            baseline,
+            "direct Page.navigate commands must never reach the CDP peer"
+        );
+
+        // Navigation still works through the validated internal path.
+        client.navigate("https://8.8.8.8/start").await.unwrap();
+        let commands = server.commands().await;
+        assert_eq!(commands.len(), baseline + 1);
+        assert_eq!(commands.last().unwrap()["method"], "Page.navigate");
+        assert_eq!(
+            commands.last().unwrap()["params"]["url"],
+            "https://8.8.8.8/start"
+        );
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dom_snapshot_redacts_secrets_before_truncating_and_slices_in_page() {
+        let dom = format!(
+            "{} {} {}",
+            "a".repeat(39),
+            ["sk-", "abcdefghijklmnop"].concat(),
+            "b".repeat(39)
+        );
+        let transport = RecordingTransport::new({
+            let dom = dom.clone();
+            move |method, _params| match method {
+                "Runtime.evaluate" => Ok(json!({
+                    "result": {"type": "string", "value": dom.clone()}
+                })),
+                _ => Ok(json!({})),
+            }
+        });
+        let snapshot = transport.dom_snapshot(45).await.unwrap();
+        assert_eq!(snapshot.chars().count(), 45, "{snapshot}");
+        assert!(!snapshot.contains("sk-ab"), "{snapshot}");
+        assert!(!snapshot.contains("secret"), "{snapshot}");
+        let commands = transport.commands();
+        let (method, params) = commands.first().expect("missing Runtime.evaluate");
+        assert_eq!(method.as_str(), "Runtime.evaluate");
+        assert_eq!(params["userGesture"], false);
+        let expression = params["expression"].as_str().unwrap();
+        assert!(expression.contains("slice(0,557)"), "{expression}");
+
+        let full = transport.dom_snapshot(200).await.unwrap();
+        assert_eq!(
+            full,
+            format!("{} [REDACTED] {}", "a".repeat(39), "b".repeat(39))
+        );
+    }
+
+    #[tokio::test]
+    async fn full_page_screenshot_uses_bounded_clip_and_validates_png_base64() {
+        let transport = RecordingTransport::new(|method, _params| match method {
+            "Page.getLayoutMetrics" => Ok(json!({
+                "contentSize": {"width": 12_000.0, "height": 50_000.0}
+            })),
+            "Page.captureScreenshot" => Ok(json!({"data": "iVBORw0KGgo="})),
+            _ => Ok(json!({})),
+        });
+        let image = transport.screenshot_png_base64(true).await.unwrap();
+        assert_eq!(image, "iVBORw0KGgo=");
+        let commands = transport.commands();
+        assert_eq!(commands[0].0, "Page.getLayoutMetrics");
+        let (method, params) = commands
+            .iter()
+            .find(|(method, _)| method.as_str() == "Page.captureScreenshot")
+            .expect("missing Page.captureScreenshot");
+        assert_eq!(method.as_str(), "Page.captureScreenshot");
+        assert_eq!(params["captureBeyondViewport"], true);
+        assert_eq!(
+            params["clip"]["width"].as_f64().unwrap(),
+            MAX_SCREENSHOT_CLIP_WIDTH
+        );
+        assert_eq!(
+            params["clip"]["height"].as_f64().unwrap(),
+            MAX_SCREENSHOT_CLIP_HEIGHT
+        );
+        assert_eq!(params["clip"]["scale"].as_f64().unwrap(), 1.0);
+
+        let fallback = RecordingTransport::new(|method, _params| match method {
+            "Page.getLayoutMetrics" => Err(HermesError::Protocol("unavailable".to_owned())),
+            "Page.captureScreenshot" => Ok(json!({"data": "iVBORw0KGgo="})),
+            _ => Ok(json!({})),
+        });
+        fallback.screenshot_png_base64(true).await.unwrap();
+        let fallback_commands = fallback.commands();
+        let (_, fallback_params) = fallback_commands
+            .iter()
+            .find(|(method, _)| method.as_str() == "Page.captureScreenshot")
+            .expect("missing fallback Page.captureScreenshot");
+        let clip_width = fallback_params["clip"]["width"].as_f64().unwrap();
+        let clip_height = fallback_params["clip"]["height"].as_f64().unwrap();
+        assert!((1.0..=MAX_SCREENSHOT_CLIP_WIDTH).contains(&clip_width));
+        assert!((1.0..=MAX_SCREENSHOT_CLIP_HEIGHT).contains(&clip_height));
+        assert_eq!(fallback_params["clip"]["scale"].as_f64().unwrap(), 1.0);
+
+        let non_png = RecordingTransport::new(|method, _params| match method {
+            "Page.captureScreenshot" => Ok(json!({"data": "AAAA"})),
+            _ => Ok(json!({})),
+        });
+        let error = non_png.screenshot_png_base64(false).await.unwrap_err();
+        assert!(matches!(error, HermesError::Protocol(_)), "{error}");
+        for invalid in [
+            "AAAA",
+            "iVBORw0KGgo",
+            "iVBORw0KGgo=!!!!",
+            "AAAA====",
+            "not base64!",
+        ] {
+            assert!(
+                validate_screenshot_png_base64(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(validate_screenshot_png_base64("iVBORw0KGgo=").is_ok());
+    }
+
+    #[tokio::test]
+    async fn permit_exhaustion_fails_closed_paused_fetch_and_avoids_attached_session_leak() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        type Log = Arc<Mutex<Vec<Value>>>;
+
+        async fn upgrade(State(log): State<Log>, ws: WebSocketUpgrade) -> impl IntoResponse {
+            ws.on_upgrade(move |socket| serve(socket, log))
+        }
+
+        async fn serve(mut socket: WebSocket, log: Log) {
+            while let Some(Ok(WsMessage::Text(text))) = socket.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let id = request["id"].as_u64().unwrap();
+                let method = request["method"].as_str().unwrap_or_default().to_owned();
+                log.lock().await.push(request.clone());
+                if method == "Hermes.emitFetch" {
+                    let event = json!({
+                        "method": "Fetch.requestPaused",
+                        "sessionId": "paused-session",
+                        "params": {
+                            "requestId": "paused-req",
+                            "request": {"url": "https://8.8.8.8/allowed", "method": "GET"},
+                        },
+                    });
+                    if socket
+                        .send(WsMessage::Text(event.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                if method == "Hermes.emitAttach" {
+                    let event = json!({
+                        "method": "Target.attachedToTarget",
+                        "sessionId": "parent-session",
+                        "params": {"sessionId": "child-session", "waitingForDebugger": true},
+                    });
+                    if socket
+                        .send(WsMessage::Text(event.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                let reply = json!({"id": id, "result": {}});
+                if socket
+                    .send(WsMessage::Text(reply.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+
+        let log: Log = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/ws", get(upgrade))
+            .with_state(Arc::clone(&log));
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = CdpConfig::new(format!("http://{address}"));
+        config.timeout = Duration::from_secs(2);
+        let client = CdpClient::connect_websocket(config, &format!("ws://{address}/ws"))
+            .await
+            .unwrap();
+
+        let permits = Arc::clone(&client.shared.event_task_permits);
+        let mut held = Vec::new();
+        while let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), MAX_CONCURRENT_EVENT_TASKS);
+
+        client.command("Hermes.emitFetch", json!({})).await.unwrap();
+        client
+            .command("Hermes.emitAttach", json!({}))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let has_fail = log.lock().await.iter().any(|request| {
+                    request["method"] == "Fetch.failRequest"
+                        && request["params"]["requestId"] == "paused-req"
+                        && request["params"]["errorReason"] == "BlockedByClient"
+                        && request["sessionId"] == "paused-session"
+                });
+                if has_fail {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            client.shared.attached_sessions.lock().unwrap().is_empty(),
+            "permit exhaustion must not record attached sessions"
+        );
+
+        drop(held);
+        assert!(queue_target_attached_event(
+            &client.shared,
+            "child-2".to_owned(),
+            Some("parent-2".to_owned()),
+            None,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let present = client
+                    .shared
+                    .attached_sessions
+                    .lock()
+                    .unwrap()
+                    .get("parent-2")
+                    .is_some_and(|children| children.contains("child-2"));
+                if present {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        client.close().await.unwrap();
+        server_task.abort();
+    }
+
+    #[test]
+    fn cdp_target_redacts_title_and_url_on_serde_roundtrip() {
+        let target: CdpTarget = serde_json::from_value(json!({
+            "id": "target-1",
+            "type": "page",
+            "title": "Signed in with password=hunter2secret https://alice:top_secret_pw@example.test/private?token=tok_leak_99#frag",
+            "url": "https://alice:top_secret_pw@example.test/private?token=tok_leak_99#frag",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/1"
+        }))
+        .unwrap();
+        assert!(target.title.contains("[REDACTED]"), "{}", target.title);
+        assert!(
+            target.title.contains("https://example.test/private"),
+            "{}",
+            target.title
+        );
+        assert_eq!(target.url, "https://example.test/private");
+        let rendered = serde_json::to_string(&target).unwrap();
+        for secret in ["hunter2secret", "top_secret_pw", "tok_leak_99"] {
+            assert!(!rendered.contains(secret), "{secret}: {rendered}");
+        }
+    }
+
+    #[test]
+    fn cdp_target_redacts_web_socket_debugger_url_on_serde_and_debug() {
+        let raw = "ws://alice:top_secret_pw@example.test:9222/devtools/sk-abcdefghijklmnop?token=tok_leak_99#frag";
+        let target: CdpTarget = serde_json::from_value(json!({
+            "id": "target-1",
+            "type": "page",
+            "title": "Page",
+            "url": "https://example.test/",
+            "webSocketDebuggerUrl": raw
+        }))
+        .unwrap();
+        assert_eq!(target.web_socket_debugger_url.as_deref(), Some(raw));
+
+        let rendered = serde_json::to_string(&target).unwrap();
+        let debug = format!("{target:?}");
+        for secret in [
+            "alice",
+            "top_secret_pw",
+            "tok_leak_99",
+            "sk-abcdefghijklmnop",
+            "#frag",
+        ] {
+            assert!(!rendered.contains(secret), "{secret}: {rendered}");
+            assert!(!debug.contains(secret), "{secret}: {debug}");
+        }
+        assert!(
+            rendered.contains("ws://example.test:9222/devtools/[REDACTED]"),
+            "{rendered}"
+        );
+        assert!(
+            debug.contains("ws://example.test:9222/devtools/[REDACTED]"),
+            "{debug}"
+        );
+
+        let without_url: CdpTarget = serde_json::from_value(json!({
+            "id": "target-2",
+            "type": "page"
+        }))
+        .unwrap();
+        assert!(without_url.web_socket_debugger_url.is_none());
+        let rendered = serde_json::to_string(&without_url).unwrap();
+        assert!(
+            rendered.contains("\"webSocketDebuggerUrl\":null"),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dom_snapshot_untruncated_slices_in_page_and_enforces_raw_cap() {
+        let transport = RecordingTransport::new(|method, _params| match method {
+            "Runtime.evaluate" => Ok(json!({
+                "result": {"type": "string", "value": "x".repeat(32)}
+            })),
+            _ => Ok(json!({})),
+        });
+        let html = dom_snapshot_untruncated(&transport, 45, 1_024)
+            .await
+            .unwrap();
+        assert_eq!(html.len(), 32);
+        let commands = transport.commands();
+        let (method, params) = commands.first().expect("missing Runtime.evaluate");
+        assert_eq!(method.as_str(), "Runtime.evaluate");
+        assert_eq!(params["userGesture"], false);
+        let expression = params["expression"].as_str().unwrap();
+        assert!(
+            expression.contains("document.documentElement.outerHTML"),
+            "{expression}"
+        );
+        assert!(expression.contains("slice(0,557)"), "{expression}");
+
+        let clamped = RecordingTransport::new(|method, _params| match method {
+            "Runtime.evaluate" => Ok(json!({
+                "result": {"type": "string", "value": "x".repeat(32)}
+            })),
+            _ => Ok(json!({})),
+        });
+        dom_snapshot_untruncated(&clamped, MAX_DOM_SNAPSHOT_CHARS + 50, 1_024)
+            .await
+            .unwrap();
+        let clamped_commands = clamped.commands();
+        let expression = clamped_commands
+            .first()
+            .expect("missing Runtime.evaluate")
+            .1["expression"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let expected_limit = MAX_DOM_SNAPSHOT_CHARS + DOM_SNAPSHOT_SLICE_HEADROOM;
+        let expected_slice = format!("slice(0,{expected_limit})");
+        assert!(expression.contains(expected_slice.as_str()), "{expression}");
+
+        let oversized = RecordingTransport::new(|method, _params| match method {
+            "Runtime.evaluate" => Ok(json!({
+                "result": {"type": "string", "value": "x".repeat(65)}
+            })),
+            _ => Ok(json!({})),
+        });
+        let error = dom_snapshot_untruncated(&oversized, 1, 64)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Protocol(_)), "{error}");
+        assert!(error.to_string().contains("pre-redaction cap"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn fetch_fail_fallback_is_bounded_and_closes_connection_under_flood() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        type Log = Arc<Mutex<Vec<Value>>>;
+
+        async fn upgrade(State(log): State<Log>, ws: WebSocketUpgrade) -> impl IntoResponse {
+            ws.on_upgrade(move |socket| serve(socket, log))
+        }
+
+        async fn serve(mut socket: WebSocket, log: Log) {
+            while let Some(Ok(WsMessage::Text(text))) = socket.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let id = request["id"].as_u64().unwrap();
+                let method = request["method"].as_str().unwrap_or_default().to_owned();
+                log.lock().await.push(request.clone());
+                if method == "Hermes.emitFetchFlood" {
+                    for index in 0..=MAX_FETCH_FAIL_FALLBACK_TASKS {
+                        let event = json!({
+                            "method": "Fetch.requestPaused",
+                            "sessionId": "paused-session",
+                            "params": {
+                                "requestId": format!("flood-{index}"),
+                                "request": {
+                                    "url": "https://8.8.8.8/allowed",
+                                    "method": "GET",
+                                },
+                            },
+                        });
+                        if socket
+                            .send(WsMessage::Text(event.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                if method == "Fetch.failRequest" {
+                    // Keep the fallback task's response pending so its bounded
+                    // permit stays occupied during the flood.
+                    continue;
+                }
+                let reply = json!({"id": id, "result": {}});
+                if socket
+                    .send(WsMessage::Text(reply.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+
+        let log: Log = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/ws", get(upgrade))
+            .with_state(Arc::clone(&log));
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = CdpConfig::new(format!("http://{address}"));
+        config.timeout = Duration::from_secs(2);
+        let client = CdpClient::connect_websocket(config, &format!("ws://{address}/ws"))
+            .await
+            .unwrap();
+
+        let permits = Arc::clone(&client.shared.event_task_permits);
+        let mut held = Vec::new();
+        while let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), MAX_CONCURRENT_EVENT_TASKS);
+        assert_eq!(
+            client
+                .shared
+                .fetch_fail_fallback_permits
+                .available_permits(),
+            MAX_FETCH_FAIL_FALLBACK_TASKS
+        );
+
+        let result = client.command("Hermes.emitFetchFlood", json!({})).await;
+        assert!(
+            result.is_err(),
+            "fallback capacity exhaustion must fail the in-flight command: {result:?}"
+        );
+        assert!(
+            client.is_closed(),
+            "fallback capacity exhaustion must close the CDP connection"
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if client
+                    .shared
+                    .fetch_fail_fallback_permits
+                    .available_permits()
+                    == MAX_FETCH_FAIL_FALLBACK_TASKS
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("bounded fallback tasks must release permits after connection close");
+
+        let fail_count = log
+            .lock()
+            .await
+            .iter()
+            .filter(|request| request["method"] == "Fetch.failRequest")
+            .count();
+        assert!(
+            fail_count <= MAX_FETCH_FAIL_FALLBACK_TASKS,
+            "unbounded fallback tasks escaped the cap: {fail_count}"
+        );
+
+        drop(held);
+        client.close().await.unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dialog_events_redact_message_prompt_and_url_credentials() {
+        let raw = json!({
+            "method": "Page.javascriptDialogOpening",
+            "sessionId": "dialog-session",
+            "params": {
+                "type": "prompt",
+                "message": "password=hunter2secret sk-abcdefghijklmnop",
+                "defaultPrompt": "Bearer abcdefghijklmnop",
+                "url": "https://alice:top_secret_pw@example.test/private?token=tok_leak_99#frag"
+            }
+        });
+        let parsed = parse_socket_message(&raw.to_string()).unwrap();
+        let SocketMessage::Event(InboundMessage::DialogOpened(opened)) = parsed else {
+            panic!("unexpected parsed message: {parsed:?}");
+        };
+        assert!(
+            !opened.message.contains("hunter2secret"),
+            "{}",
+            opened.message
+        );
+        assert!(!opened.message.contains("sk-abcdef"), "{}", opened.message);
+        assert!(
+            !opened.default_prompt.contains("abcdefghijklmnop"),
+            "{}",
+            opened.default_prompt
+        );
+        assert_eq!(opened.url, "https://example.test/private");
+
+        let shared = shared_for_dialog_routing();
+        *shared.default_session_id.lock().unwrap() = Some("dialog-session".to_owned());
+        assert_eq!(shared.record_dialog_opening(opened), None);
+        let pending = shared.pending_dialogs();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert!(
+            !pending[0].message.contains("hunter2secret"),
+            "{}",
+            pending[0].message
+        );
+        assert!(
+            !pending[0].default_prompt.contains("abcdefghijklmnop"),
+            "{}",
+            pending[0].default_prompt
+        );
+        assert_eq!(pending[0].url, "https://example.test/private");
+    }
+
+    #[tokio::test]
+    async fn evaluate_js_keeps_user_gesture_false_and_selector_errors_are_redacted() {
+        let transport = RecordingTransport::new(|method, params| {
+            if method != "Runtime.evaluate" {
+                return Ok(json!({}));
+            }
+            if params["expression"]
+                .as_str()
+                .is_some_and(|expression| expression.contains("document.querySelector"))
+            {
+                Ok(json!({"result": {"type": "object", "value": null}}))
+            } else {
+                Ok(json!({"result": {"type": "number", "value": 42}}))
+            }
+        });
+        let value = transport.evaluate_js("40 + 2").await.unwrap();
+        assert_eq!(value["result"]["value"], 42);
+        let commands = transport.commands();
+        assert_eq!(commands[0].0, "Runtime.evaluate");
+        assert_eq!(commands[0].1["userGesture"], false);
+
+        let error = transport
+            .click_selector("#token=sk-abcdefghijklmnop")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::NotFound(_)), "{error}");
+        let rendered = error.to_string();
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains("sk-abcdefghijklmnop"), "{rendered}");
     }
 }

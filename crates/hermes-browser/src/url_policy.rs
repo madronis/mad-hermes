@@ -121,6 +121,13 @@ pub(crate) fn sanitize_url_error(error: HermesError, raw_url: &str) -> HermesErr
     }
 }
 
+/// Redact credential shapes and strip URL userinfo, query strings, and
+/// fragments from model-visible display text without truncating it.
+pub(crate) fn redact_display_text(input: &str) -> String {
+    let stripped = crate::session::strip_url_sensitive_parts(input);
+    Redactor::redact_text(&stripped, None)
+}
+
 /// A URL whose literal authority and every resolved address passed SSRF checks.
 ///
 /// The fields are private and the type is deliberately not deserializable:

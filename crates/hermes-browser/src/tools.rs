@@ -301,8 +301,12 @@ impl BrowserTool {
         // `MAX_DOM_SNAPSHOT_CHARS` can slice a secret mid-value and bypass matching.
         // The raw read is capped first so a multi-megabyte DOM bomb is rejected
         // before the redaction scan or any truncation clone can allocate.
-        let raw_html =
-            dom_snapshot_untruncated(transport.as_ref(), raw_dom_snapshot_bytes(max_chars)).await?;
+        let raw_html = dom_snapshot_untruncated(
+            transport.as_ref(),
+            max_chars,
+            raw_dom_snapshot_bytes(max_chars),
+        )
+        .await?;
         let redacted_html = self.redactor.redact_with_scope(&raw_html, &ctx.secrets);
         let (html, truncated) = truncate_chars_checked(&redacted_html, max_chars);
         let session_id = self

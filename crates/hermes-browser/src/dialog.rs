@@ -44,11 +44,24 @@ pub struct PendingDialog {
     /// CDP dialog type: `alert`, `confirm`, `prompt`, or `beforeunload`.
     #[serde(alias = "type")]
     pub dialog_type: String,
-    /// Page-supplied dialog message.
+    /// Page-supplied dialog message, redacted on ingress and egress.
+    #[serde(
+        serialize_with = "serialize_dialog_text",
+        deserialize_with = "deserialize_dialog_text"
+    )]
     pub message: String,
-    /// Page-supplied initial `prompt()` value.
+    /// Page-supplied initial `prompt()` value, redacted on ingress and egress.
+    #[serde(
+        serialize_with = "serialize_dialog_text",
+        deserialize_with = "deserialize_dialog_text"
+    )]
     pub default_prompt: String,
-    /// Page URL that opened the dialog, when known.
+    /// Page URL that opened the dialog, with credentials/query/fragment
+    /// stripped and remaining credential shapes redacted.
+    #[serde(
+        serialize_with = "serialize_dialog_text",
+        deserialize_with = "deserialize_dialog_text"
+    )]
     pub url: String,
     /// Attached CDP target/session identifier that reported the dialog.
     pub target_id: String,
@@ -67,12 +80,15 @@ impl PendingDialog {
         url: impl Into<String>,
         target_id: impl Into<String>,
     ) -> Self {
+        let message = message.into();
+        let default_prompt = default_prompt.into();
+        let url = url.into();
         Self {
             id: id.into(),
             dialog_type: dialog_type.into(),
-            message: message.into(),
-            default_prompt: default_prompt.into(),
-            url: url.into(),
+            message: redact_dialog_baseline(&message),
+            default_prompt: redact_dialog_baseline(&default_prompt),
+            url: redact_dialog_baseline(&url),
             target_id: target_id.into(),
             original_text: None,
         }
@@ -82,21 +98,25 @@ impl PendingDialog {
     pub fn bounded(mut self) -> HermesResult<Self> {
         validate_dialog_id(&self.id)?;
         validate_dialog_type(&self.dialog_type)?;
+        let message = redact_dialog_baseline(&self.message);
+        let default_prompt = redact_dialog_baseline(&self.default_prompt);
+        let url = redact_dialog_baseline(&self.url);
         if self.original_text.is_none()
-            && [&self.message, &self.default_prompt, &self.url]
+            && [&message, &default_prompt, &url]
                 .iter()
                 .any(|text| text.len() > MAX_DIALOG_TEXT_BYTES)
         {
             self.original_text = Some(OriginalDialogText {
-                message: self.message.clone(),
-                default_prompt: self.default_prompt.clone(),
-                url: self.url.clone(),
+                message: message.clone(),
+                default_prompt: default_prompt.clone(),
+                url: url.clone(),
             });
         }
-        self.message = truncate_utf8(&self.message, MAX_DIALOG_TEXT_BYTES).to_owned();
-        self.default_prompt = truncate_utf8(&self.default_prompt, MAX_DIALOG_TEXT_BYTES).to_owned();
-        self.url = truncate_utf8(&self.url, MAX_DIALOG_TEXT_BYTES).to_owned();
-        self.target_id = truncate_utf8(&self.target_id, MAX_DIALOG_TEXT_BYTES).to_owned();
+        truncate_utf8(&message, MAX_DIALOG_TEXT_BYTES).clone_into(&mut self.message);
+        truncate_utf8(&default_prompt, MAX_DIALOG_TEXT_BYTES).clone_into(&mut self.default_prompt);
+        truncate_utf8(&url, MAX_DIALOG_TEXT_BYTES).clone_into(&mut self.url);
+        let bounded_target_id = truncate_utf8(&self.target_id, MAX_DIALOG_TEXT_BYTES).to_owned();
+        self.target_id = bounded_target_id;
         Ok(self)
     }
 
@@ -134,9 +154,29 @@ fn validate_dialog_type(dialog_type: &str) -> HermesResult<()> {
     ))
 }
 
+fn redact_dialog_baseline(text: &str) -> String {
+    Redactor::redact_text(text, None)
+}
+
 fn redact_dialog_text(text: &str, secrets: Option<&SecretScope>) -> String {
     let redacted = Redactor::redact_text(text, secrets);
     truncate_utf8(&redacted, MAX_DIALOG_TEXT_BYTES).to_owned()
+}
+
+#[allow(clippy::ptr_arg)]
+fn serialize_dialog_text<S>(value: &String, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&redact_dialog_text(value, None))
+}
+
+fn deserialize_dialog_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok(redact_dialog_baseline(&value))
 }
 
 /// Validate one bounded ASCII dialog identifier.

@@ -29,8 +29,8 @@ use tempfile::TempDir;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 
-const DOM: &str =
-    "<html><head><title>Loopback</title></head><body>password=hunter2secret</body></html>";
+const DOM: &str = "<html><head><title>Loopback</title></head><body><p>Hello loopback</p><p>password=hunter2secret and visible text</p></body></html>";
+const REDACTED_DOM: &str = "<html><head><title>Loopback</title></head><body><p>Hello loopback</p><p>password=[REDACTED] and visible text</p></body></html>";
 const PNG_BASE64: &str = "iVBORw0KGgo=";
 
 #[derive(Debug, Clone)]
@@ -43,7 +43,7 @@ struct RecordedCommand {
 type Commands = Arc<Mutex<Vec<RecordedCommand>>>;
 type SharedSocketUrl = Arc<RwLock<String>>;
 type PausedQueue = Arc<Mutex<Vec<(Option<String>, String, String)>>>;
-type AttachedQueue = Arc<Mutex<Vec<Option<String>>>>;
+type AttachedQueue = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
 type RawEventQueue = Arc<Mutex<Vec<Value>>>;
 type DialogEventQueue = Arc<Mutex<Vec<Value>>>;
 type PendingEvaluation = Arc<Mutex<Option<(u64, Option<String>)>>>;
@@ -227,10 +227,17 @@ async fn serve_socket(mut socket: WebSocket, state: MockCdpState) {
 
         if method == "Page.navigate" {
             let queued_attaches = std::mem::take(&mut *state.attached_targets.lock().await);
-            for child_sid in queued_attaches {
+            for (child_sid, browser_context_id) in queued_attaches {
                 let mut params = json!({"waitingForDebugger": true});
                 if let Some(child_sid) = child_sid {
                     params["sessionId"] = Value::String(child_sid);
+                }
+                if let Some(browser_context_id) = browser_context_id {
+                    params["targetInfo"] = json!({
+                        "targetId": "child-target",
+                        "type": "page",
+                        "browserContextId": browser_context_id,
+                    });
                 }
                 let mut attached = json!({
                     "method": "Target.attachedToTarget",
@@ -395,6 +402,9 @@ async fn serve_socket(mut socket: WebSocket, state: MockCdpState) {
                     };
                     json!({"result": {"type": "object", "value": value}})
                 }
+                "Page.getLayoutMetrics" => json!({
+                    "contentSize": {"width": 640.0, "height": 480.0},
+                }),
                 "Page.captureScreenshot" => json!({"data": PNG_BASE64}),
                 _ => json!({}),
             };
@@ -427,7 +437,10 @@ async fn discovery_and_websocket_navigation_roundtrip() {
     assert_eq!(targets[0].id, "hermes");
     assert_eq!(targets[0].kind, "page");
 
-    let response = client.navigate("http://example.test/start").await.unwrap();
+    let response = client
+        .navigate("https://93.184.216.34/start")
+        .await
+        .unwrap();
     assert_eq!(response["frameId"], "main");
     assert_eq!(response["title"], "Navigated loopback page");
     let commands = server.commands().await;
@@ -437,37 +450,63 @@ async fn discovery_and_websocket_navigation_roundtrip() {
             .map(|c| c.method.as_str())
             .collect::<Vec<_>>(),
         vec![
-            "Target.createBrowserContext",
             "Fetch.enable",
+            "Target.setAutoAttach",
+            "Browser.setDownloadBehavior",
+            "Target.createBrowserContext",
             "Target.createTarget",
             "Target.attachToTarget",
             "Page.enable",
             "Fetch.enable",
             "Target.setAutoAttach",
+            "Browser.setDownloadBehavior",
             "Page.navigate",
         ]
+    );
+    // Browser-level hardening setup installed by `connect`.
+    assert_eq!(commands[0].session_id, None);
+    assert_eq!(
+        commands[0].params,
+        json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
     );
     assert_eq!(commands[1].session_id, None);
     assert_eq!(
         commands[1].params,
-        json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
-    );
-    assert_eq!(commands[3].params["flatten"], true);
-    assert_eq!(commands[4].method, "Page.enable");
-    assert!(commands[4].session_id.is_some());
-    assert_eq!(commands[4].params, json!({}));
-    assert_eq!(commands[5].session_id, commands[4].session_id);
-    assert_eq!(commands[6].session_id, commands[4].session_id);
-    assert_eq!(
-        commands[6].params,
         json!({
             "autoAttach": true,
             "waitForDebuggerOnStart": true,
             "flatten": true,
         })
     );
-    assert_eq!(commands[7].session_id, commands[4].session_id);
-    assert_eq!(commands[7].params["url"], "http://example.test/start");
+    assert_eq!(commands[2].session_id, None);
+    assert_eq!(commands[2].params, json!({"behavior": "deny"}));
+    // Target and attached-session setup.
+    assert_eq!(commands[5].params["flatten"], true);
+    assert_eq!(commands[6].method, "Page.enable");
+    assert!(commands[6].session_id.is_some());
+    assert_eq!(commands[6].params, json!({}));
+    assert_eq!(commands[7].session_id, commands[6].session_id);
+    assert_eq!(
+        commands[7].params,
+        json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+    );
+    assert_eq!(commands[8].session_id, commands[6].session_id);
+    assert_eq!(
+        commands[8].params,
+        json!({
+            "autoAttach": true,
+            "waitForDebuggerOnStart": true,
+            "flatten": true,
+        })
+    );
+    assert_eq!(commands[9].session_id, None);
+    let managed_context_id = commands[4].params["browserContextId"].clone();
+    assert_eq!(
+        commands[9].params,
+        json!({"behavior": "deny", "browserContextId": managed_context_id})
+    );
+    assert_eq!(commands[10].session_id, commands[6].session_id);
+    assert_eq!(commands[10].params["url"], "https://93.184.216.34/start");
     client.close().await.unwrap();
     let after_close = server.commands().await;
     assert!(after_close.iter().any(|c| c.method == "Target.closeTarget"));
@@ -479,14 +518,54 @@ async fn discovery_and_websocket_navigation_roundtrip() {
 }
 
 #[tokio::test]
+async fn managed_incognito_context_download_denial_scopes_browser_context_id() {
+    let server = MockCdpServer::start().await;
+    let client = CdpClient::connect(server.config()).await.unwrap();
+    let commands = server.commands().await;
+    let context_id = commands
+        .iter()
+        .find(|command| command.method == "Target.createTarget")
+        .and_then(|command| command.params["browserContextId"].as_str())
+        .unwrap_or_else(|| panic!("missing managed incognito context id: {commands:?}"))
+        .to_owned();
+    let download_commands = commands
+        .iter()
+        .filter(|command| command.method == "Browser.setDownloadBehavior")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        download_commands.len(),
+        2,
+        "expected browser-wide setup plus context-scoped denial: {download_commands:?}"
+    );
+    assert!(download_commands.iter().any(|command| {
+        command.params.get("browserContextId").is_none() && command.params["behavior"] == "deny"
+    }));
+    let scoped = download_commands
+        .iter()
+        .find(|command| command.params.get("browserContextId").is_some())
+        .unwrap_or_else(|| panic!("download denial omitted browserContextId: {commands:?}"));
+    assert_eq!(scoped.params["behavior"], "deny");
+    assert_eq!(
+        scoped.params["browserContextId"].as_str(),
+        Some(context_id.as_str())
+    );
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn evaluation_snapshot_and_screenshot_roundtrip() {
     let server = MockCdpServer::start().await;
     let client = CdpClient::connect(server.config()).await.unwrap();
+    let baseline = server.commands().await.len();
 
     let evaluation = client.evaluate_js("40 + 2").await.unwrap();
     assert_eq!(evaluation["result"]["value"], 42);
     let dom = client.dom_snapshot(1_024).await.unwrap();
-    assert_eq!(dom, DOM);
+    assert_eq!(dom, REDACTED_DOM);
+    assert!(!dom.contains("hunter2secret"), "{dom}");
+    assert!(dom.contains("<title>Loopback</title>"), "{dom}");
+    assert!(dom.contains("Hello loopback"), "{dom}");
+    assert!(dom.contains("password=[REDACTED]"), "{dom}");
     let truncated = client.dom_snapshot(24).await.unwrap();
     assert_eq!(truncated.chars().count(), 24);
     assert!(truncated.contains("truncated"));
@@ -497,17 +576,30 @@ async fn evaluation_snapshot_and_screenshot_roundtrip() {
     assert_eq!(decoded, b"\x89PNG\r\n\x1a\n");
 
     let commands = server.commands().await;
-    let non_setup: Vec<_> = commands
-        .iter()
-        .filter(|c| {
-            !c.method.starts_with("Target.")
-                && c.method != "Fetch.enable"
-                && c.method != "Page.enable"
-        })
-        .collect();
-    assert_eq!(non_setup.len(), 4);
-    assert_eq!(non_setup[3].method, "Page.captureScreenshot");
-    assert_eq!(non_setup[3].params["captureBeyondViewport"], true);
+    let issued = &commands[baseline..];
+    assert_eq!(
+        issued
+            .iter()
+            .map(|command| command.method.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "Runtime.evaluate",
+            "Runtime.evaluate",
+            "Runtime.evaluate",
+            "Page.getLayoutMetrics",
+            "Page.captureScreenshot",
+        ]
+    );
+    assert_eq!(issued[0].params["expression"], "40 + 2");
+    let capture = issued.last().unwrap();
+    assert_eq!(capture.method, "Page.captureScreenshot");
+    assert_eq!(capture.params["format"], "png");
+    assert_eq!(capture.params["captureBeyondViewport"], true);
+    assert_eq!(capture.params["clip"]["x"].as_f64(), Some(0.0));
+    assert_eq!(capture.params["clip"]["y"].as_f64(), Some(0.0));
+    assert_eq!(capture.params["clip"]["width"].as_f64(), Some(640.0));
+    assert_eq!(capture.params["clip"]["height"].as_f64(), Some(480.0));
+    assert_eq!(capture.params["clip"]["scale"].as_f64(), Some(1.0));
     client.close().await.unwrap();
 }
 
@@ -515,6 +607,7 @@ async fn evaluation_snapshot_and_screenshot_roundtrip() {
 async fn click_type_and_dialog_commands_roundtrip() {
     let server = MockCdpServer::start().await;
     let client = CdpClient::connect(server.config()).await.unwrap();
+    let baseline = server.commands().await.len();
 
     client.click(2.5, 3.5).await.unwrap();
     client.click_selector("#submit").await.unwrap();
@@ -525,16 +618,23 @@ async fn click_type_and_dialog_commands_roundtrip() {
         .unwrap();
 
     let commands = server.commands().await;
-    let non_setup: Vec<_> = commands
-        .iter()
-        .filter(|c| {
-            !c.method.starts_with("Target.")
-                && c.method != "Fetch.enable"
-                && c.method != "Page.enable"
-        })
-        .collect();
-    assert_eq!(non_setup.len(), 7);
-    let click = commands
+    let issued = &commands[baseline..];
+    assert_eq!(
+        issued
+            .iter()
+            .map(|command| command.method.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "Input.dispatchMouseEvent",
+            "Input.dispatchMouseEvent",
+            "Runtime.evaluate",
+            "Input.dispatchMouseEvent",
+            "Input.dispatchMouseEvent",
+            "Input.insertText",
+            "Page.handleJavaScriptDialog",
+        ]
+    );
+    let click = issued
         .iter()
         .find(|command| {
             command.method == "Input.dispatchMouseEvent" && command.params["type"] == "mousePressed"
@@ -544,11 +644,11 @@ async fn click_type_and_dialog_commands_roundtrip() {
     assert_eq!(click.params["y"], 3.5);
     assert_eq!(click.params["button"], "left");
     assert!(
-        commands
+        issued
             .iter()
             .any(|command| command.params["text"] == "héllo")
     );
-    let dialog = commands.last().unwrap();
+    let dialog = issued.last().unwrap();
     assert_eq!(dialog.method, "Page.handleJavaScriptDialog");
     assert_eq!(dialog.params["accept"], true);
     assert_eq!(dialog.params["promptText"], "typed answer");
@@ -620,15 +720,33 @@ async fn outbound_payload_limit_is_enforced_before_sending() {
         .await
         .unwrap();
 
+    // `connect_websocket` installs the browser-level security guards on connect.
+    let setup = server.commands().await;
+    assert_eq!(
+        setup
+            .iter()
+            .map(|command| command.method.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "Fetch.enable",
+            "Target.setAutoAttach",
+            "Browser.setDownloadBehavior",
+        ]
+    );
+    assert!(setup.iter().all(|command| command.session_id.is_none()));
+    let baseline = setup.len();
+
     let error = client
         .command("Runtime.evaluate", json!({"expression": "x".repeat(1_024)}))
         .await
         .unwrap_err();
     assert!(matches!(error, HermesError::Validation(_)));
-    assert_eq!(server.commands().await.len(), 0);
+    assert_eq!(server.commands().await.len(), baseline);
 
     client.command("Page.stopLoading", json!({})).await.unwrap();
-    assert_eq!(server.commands().await.len(), 1);
+    let commands = server.commands().await;
+    assert_eq!(commands.len(), baseline + 1);
+    assert_eq!(commands.last().unwrap().method, "Page.stopLoading");
     client.close().await.unwrap();
 }
 
@@ -701,6 +819,7 @@ async fn command_timeouts_close_socket_for_clean_subsequent_failures() {
     let mut config = server.config();
     config.timeout = Duration::from_millis(250);
     let client = CdpClient::connect(config).await.unwrap();
+    let baseline = server.commands().await.len();
 
     let error = client.command("Hermes.hang", json!({})).await.unwrap_err();
     assert!(matches!(error, HermesError::Timeout(_)), "{error}");
@@ -712,17 +831,11 @@ async fn command_timeouts_close_socket_for_clean_subsequent_failures() {
         .await
         .unwrap_err();
     assert!(matches!(error, HermesError::Cancelled(_)), "{error}");
-    // Only the hung command (after the 8 isolated target setup commands) reached the server.
+    // Only the hung command (after the post-connect security setup) reached the server.
     let commands = server.commands().await;
-    let non_setup: Vec<_> = commands
-        .iter()
-        .filter(|c| {
-            !c.method.starts_with("Target.")
-                && c.method != "Fetch.enable"
-                && c.method != "Page.enable"
-        })
-        .collect();
-    assert_eq!(non_setup.len(), 1);
+    let issued = &commands[baseline..];
+    assert_eq!(issued.len(), 1);
+    assert_eq!(issued[0].method, "Hermes.hang");
 }
 
 #[tokio::test]
@@ -805,7 +918,10 @@ async fn target_attached_enables_fetch_resumes_and_blocks_denied_child_requests(
 
     // Include one malformed `Target.attachedToTarget` lacking `sessionId` to verify
     // it is ignored cleanly without hanging, followed by a real child session.
-    *server.attached_targets.lock().await = vec![None, Some("child-sid-1".to_owned())];
+    *server.attached_targets.lock().await = vec![
+        (None, None),
+        (Some("child-sid-1".to_owned()), Some("ctx-child".to_owned())),
+    ];
     *server.paused_fetches.lock().await = vec![
         (
             Some("child-sid-1".to_owned()),
@@ -897,6 +1013,13 @@ async fn target_attached_enables_fetch_resumes_and_blocks_denied_child_requests(
         })
         .unwrap_or_else(|| panic!("missing Fetch.continueRequest for child-req-ok: {commands:?}"));
     assert_eq!(allowed.session_id.as_deref(), Some("child-sid-1"));
+    let scoped_download = commands
+        .iter()
+        .find(|c| {
+            c.method == "Browser.setDownloadBehavior" && c.params["browserContextId"] == "ctx-child"
+        })
+        .unwrap_or_else(|| panic!("missing child-context download denial: {commands:?}"));
+    assert_eq!(scoped_download.params["behavior"], "deny");
     client.close().await.unwrap();
 }
 
@@ -1088,7 +1211,10 @@ async fn native_dialog_event_is_captured_and_answered_over_loopback_cdp() {
             "url": "https://example.test/start",
         }))
         .await;
-    client.navigate("http://example.test/start").await.unwrap();
+    client
+        .navigate("https://93.184.216.34/start")
+        .await
+        .unwrap();
 
     let pending = client.pending_dialogs();
     assert_eq!(pending.len(), 1, "{pending:?}");
@@ -1188,7 +1314,7 @@ async fn auto_attached_child_dialog_uses_the_exact_child_session() {
     let ctx = dialog_context(directory.path());
     let server = MockCdpServer::start().await;
     let client = Arc::new(CdpClient::connect(server.config()).await.unwrap());
-    *server.attached_targets.lock().await = vec![Some("child-dialog-sid".to_owned())];
+    *server.attached_targets.lock().await = vec![(Some("child-dialog-sid".to_owned()), None)];
     server
         .queue_dialog_opening(json!({
             "_sessionId": "child-dialog-sid",
@@ -1197,7 +1323,10 @@ async fn auto_attached_child_dialog_uses_the_exact_child_session() {
             "url": "https://example.test/child",
         }))
         .await;
-    client.navigate("https://example.test/child").await.unwrap();
+    client
+        .navigate("https://93.184.216.34/child")
+        .await
+        .unwrap();
     let pending = client.pending_dialogs();
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0].target_id, "child-dialog-sid");
@@ -1255,7 +1384,7 @@ async fn overflow_dialog_is_dismissed_without_evicting_queued_dialogs() {
             .await;
     }
     client
-        .navigate("https://example.test/overflow")
+        .navigate("https://93.184.216.34/overflow")
         .await
         .unwrap();
 
