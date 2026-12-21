@@ -16,7 +16,7 @@ cargo test --test parity_provenance --locked   # required when tests/parity/ cha
 and, when dependencies changed, the supply-chain gates (`cargo audit`,
 `cargo deny check`, `cargo vet --locked`). If your change affects binary size,
 cold startup, or peak memory, include `benchmarks/bench_hermes.sh` output and
-follow the reporting rules in `BENCHMARKS.md`.
+follow the reporting rules in `docs/BENCHMARKS.md`.
 
 `./scripts/ci-local.sh` reproduces the CI gate in one command, and
 `.github/pull_request_template.md` carries the verification checklist a pull

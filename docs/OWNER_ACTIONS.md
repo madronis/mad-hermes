@@ -3,7 +3,7 @@
 - **Date:** `2026-12-21`
 - **Scope:** every irreversible, account-level, or contact-setting action that only the repository owner can approve or execute. Maintainers must not perform these on the owner's behalf.
 - **Usage:** work top to bottom and tick boxes in batches. Batch A unblocks naming/attribution (Workstream 2), release engineering (Workstream 4), and documentation (Workstream 6); Batch B covers repository/org settings and bus-factor continuity; Batch C is the first public release and registry approvals.
-- **Hard stop:** do not approve Batch C while any P0 item in `docs/LAUNCH_PLAN.md` is open. Published releases are immutable (`release.yml:432-435`). Never place tokens or credentials in the repository; use GitHub Environments/secrets and OIDC.
+- **Hard stop:** do not approve Batch C while any P0 item in `docs/LAUNCH_PLAN.md` is open. Published releases are immutable (`release.yml:602-605`). Never place tokens or credentials in the repository; use GitHub Environments/secrets and OIDC.
 
 ## `TODO(owner)` register
 
@@ -25,7 +25,7 @@ Every owner-supplied value used anywhere in `docs/AUDIT.md` and `docs/LAUNCH_PLA
 | `TODO(owner):upstream-drift-issues` | Opt-in `issues: write` for `.github/workflows/upstream-drift.yml` | B | Workstream 3 |
 | `TODO(owner):secondary-maintainer-access` | Second maintainer access for bus-factor continuity | B | Workstream 7 |
 | `TODO(owner):open-ssf-questionnaire` | OpenSSF Best Practices questionnaire completion | B | Workstream 7 |
-| `TODO(owner):first-release-tag` | Approval to push the first stable `vX.Y.Z` release tag (69 upstream mirror canary tags already exist) | C | Workstream 4, Workstream 7 |
+| `TODO(owner):first-release-tag` | Approval to push the first stable `vX.Y.Z` release tag (inherited upstream mirror tags such as `v0.21.6`–`v1.0.8` already exist and must be archived or clarified first) | C | Workstream 4, Workstream 7 |
 | `TODO(owner):crates-io-token` | `CARGO_REGISTRY_TOKEN` or trusted-publisher binding (only if crates.io publishing is approved; packages are `publish = false` today at `Cargo.toml:29,110`) | C | Workstream 4 |
 | `TODO(owner):homebrew-tap` | Homebrew tap repository and token | C | Workstream 4 |
 | `TODO(owner):ghcr-namespace` | GHCR namespace (only if OCI image publishing is approved) | C | Workstream 4 |
@@ -35,7 +35,7 @@ Every owner-supplied value used anywhere in `docs/AUDIT.md` and `docs/LAUNCH_PLA
 ## Batch A — Naming and contacts (unblocks Workstream 2, Workstream 4-release, Workstream 6)
 
 - [ ] **Pick the project name:** choose one candidate in `docs/LAUNCH_PLAN.md` §3 (recommended: `hermes-oxide`; `hermes-rs` is excluded by the crates.io collision) and record it as `TODO(owner):project-name`.
-- [ ] **Confirm repository identity:** approve the final GitHub slug as `TODO(owner):repo-slug` and confirm that the rename updates `Cargo.toml:27,103-115`, `.github/FUNDING.yml:1-2`, `MAINTAINERS.md:3`, `SECURITY.md:397,408,416,417`, `scripts/install.sh:3,29,35,56`, `scripts/package_archive.py:94,98`, and `release.yml:148-165,295-298`.
+- [ ] **Confirm repository identity:** approve the final GitHub slug as `TODO(owner):repo-slug` and confirm that the rename updates `Cargo.toml:27,103-115`, `.github/FUNDING.yml:1-2`, `MAINTAINERS.md:3`, `SECURITY.md:397,408,416,417`, `scripts/install.sh:3,29,35,56`, and the archive naming and target checks in `release.yml:230-234,380-385`.
 - [ ] **Security contact:** provide the private reporting address as `TODO(owner):security-contact`; decide whether to enable GitHub Security Advisories (`TODO(owner):private-vuln-reporting` in Batch B) and retire upstream contacts in `SECURITY.md:9-10,347`.
 - [ ] **Code of Conduct contact:** provide the reporting contact as `TODO(owner):coc-contact` for `CODE_OF_CONDUCT.md`.
 - [ ] **Public domain:** provide the project domain as `TODO(owner):public-domain` for documentation and release links; no project domain exists in the repository today.
@@ -47,14 +47,15 @@ Every owner-supplied value used anywhere in `docs/AUDIT.md` and `docs/LAUNCH_PLA
 - [ ] **Branch protection (`TODO(owner):branch-protection`):** protect `main` with pull requests, at least one review, required check `All required checks pass (v2)` (`rust-workspace.yml:83-98`), no force pushes or deletions, and protected `v*.*.*` tags.
 - [ ] **Private vulnerability reporting (`TODO(owner):private-vuln-reporting`):** enable GitHub private vulnerability reporting/advisories and confirm the security contact from Batch A works.
 - [ ] **GitHub Pages (`TODO(owner):github-pages`):** enable Pages for the docs site after Workstream 6 lands, bound to `TODO(owner):public-domain`.
-- [ ] **Actions OIDC permissions (`TODO(owner):actions-oidc-policy`):** set default `GITHUB_TOKEN` permissions to read-only; allow `id-token: write` and `attestations: write` only for release builds (`release.yml:26-29`), and `contents: write` only for the publish job (`release.yml:367-368`); restrict allowed Actions to approved pins.
+- [ ] **Actions OIDC permissions (`TODO(owner):actions-oidc-policy`):** set default `GITHUB_TOKEN` permissions to read-only; allow `id-token: write` and `attestations: write` only for release builds (`release.yml:23-24`), and `contents: write` only for the publish job (`release.yml:507`); restrict allowed Actions to approved pins.
 - [ ] **`issues: write` opt-in (`TODO(owner):upstream-drift-issues`):** approve or deny write access for `.github/workflows/upstream-drift.yml` once Workstream 3 adds it; keep read-only/fail-closed if denied.
 - [ ] **Secondary maintainer access (`TODO(owner):secondary-maintainer-access`):** grant a second maintainer repository admin, tag/release execution, and recovery access to the registries and domains covered by this document; record a recovery drill (no credentials stored in the repository).
 - [ ] **OpenSSF Best Practices (`TODO(owner):open-ssf-questionnaire`):** complete the questionnaire after Workstream 1 governance files merge, and record the badge/listing only once approved.
 
 ## Batch C — First public release and registries (after P0 is green)
 
-- [ ] **First release tag (`TODO(owner):first-release-tag`):** confirm the release dry-run is green on the renamed repository, `Cargo.toml:23` version matches the intended tag (currently `0.1.0`), then push the first stable `vX.Y.Z` release tag; never re-tag an immutable release (`release.yml:432-435`).
+- [ ] **Archive or clarify inherited upstream tags (`v0.21.6`–`v1.0.8`):** before pushing the first `v0.1.0-rc.1` tag, archive, delete, or clearly annotate the inherited upstream mirror tags (`v0.21.6`–`v1.0.8`) so they cannot be mistaken for releases of this Rust port or collide with the release workflow's tag/version binding; record the chosen treatment before the release dry-run.
+- [ ] **First release tag (`TODO(owner):first-release-tag`):** confirm the release dry-run is green on the renamed repository, `Cargo.toml:23` version matches the intended tag (currently `0.1.0`), then push the first stable `vX.Y.Z` release tag; never re-tag an immutable release (`release.yml:602-605`).
 - [ ] **crates.io (`TODO(owner):crates-io-token`):** supply `CARGO_REGISTRY_TOKEN` or a trusted-publisher binding **only if** crates.io publishing is approved; renaming and changing `publish = false` (`Cargo.toml:29,110`; `VERSIONING.md:29-30`) are prerequisites.
 - [ ] **Homebrew tap (`TODO(owner):homebrew-tap`):** create the tap repository and token after the Workstream 4 formula exists.
 - [ ] **GHCR publishing (`TODO(owner):ghcr-namespace`):** approve the GHCR namespace only if an OCI image workflow is added; `release.yml` has no image job today.

@@ -22,10 +22,10 @@ Every claim below is backed by a file in this repository; the claim-by-claim aud
 
 | Area | Current status |
 |---|---|
-| Upstream pin | [`SYNC_STATE`](SYNC_STATE) records the tracked upstream repository and merge-base (currently `NousResearch/hermes-agent@6d7a800b0cf`). |
+| Upstream pin | [`SYNC_STATE`](SYNC_STATE) records the tracked upstream repository and merge-base (currently `NousResearch/hermes-agent@b938355219d`). |
 | Parity | [`PARITY.md`](PARITY.md) tracks 67 subsystem rows: 59 `verified`, 2 `ported`, 3 `diverged`, 3 `todo`. This is a bootstrap inventory — **not** a claim of complete behavioral equivalence or "100% parity". |
 | Regression anchors | 45 deterministic golden fixture families with 1,786 cases under `tests/parity/`, provenance-checked by the `parity_provenance` suite. See [`tests/parity/README.md`](tests/parity/README.md) and [`docs/parity/README.md`](docs/parity/README.md). |
-| Supply chain | `cargo audit` (one allowed unmaintained advisory: `RUSTSEC-2024-0449`), `cargo deny check`, and `cargo vet --locked` (350 locked exemptions) run in CI and in [`scripts/ci-local.sh`](scripts/ci-local.sh). |
+| Supply chain | `cargo audit` (one allowed unmaintained advisory: `RUSTSEC-2024-0449`), `cargo deny check`, and `cargo vet --locked` (`281` set-ratcheted exemptions plus `69` imported audited crates across 6 official registries, enforced by `scripts/check-vet-ratchet.sh`) run in CI and in [`scripts/ci-local.sh`](scripts/ci-local.sh). |
 | Release | Signing is **configured** in [`.github/workflows/release.yml`](.github/workflows/release.yml) (`cosign` bundles verified with `cosign verify-blob`, SLSA provenance, per-target CycloneDX SBOM, `SHA256SUMS`). No `v0.1.0` release tag has been published yet, so **published artifacts are `UNVERIFIED` until tagged and measured**. |
 | Benchmarks | Methodology and recorded numbers live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md); reproducible measurements are marked `UNVERIFIED` until taken at a tagged release. |
 
@@ -117,8 +117,8 @@ flowchart TB
 |---|---|---|
 | **Native tools** | `read_file`, `write_file`, `patch_file`, `search_files`, `terminal`, `process_manage`, `web_fetch`, `web_search`, `todo`, `memory`, `session_search`, `skills`, `skill_view`, `cronjob`, `clarify`, `delegate_task`, `browser`, `browser_exec`, `computer_use`, `speak`, `transcribe`, `image_generation`, `video_generation`, `code_execution`, `kanban` — the set `hermes tools list` prints | Per-toolset enable/disable filtering; `PathPolicy` confinement; fail-closed SSRF; redacted outputs; whole-skill loading without premature previews. |
 | **7 terminal & cloud sandbox backends** | `Local`, `Docker`, `SSH`, `Kubernetes`, `Modal`, `Daytona`, `Vercel Sandbox` | Clean env filtering (`LD_PRELOAD`/`PATH` hygiene); hard timeouts; bounded head-and-tail capture; DNS-pinned cloud APIs. |
-| **Chat platforms** | Gateway-wired webhook routes (`telegram`, `discord`, `slack`, `whatsapp`, `msgraph`, generic signed `webhook`) plus 19 pure-Rust `PlatformAdapter` implementations in `crates/hermes-platforms` | Constant-time HMAC/token verification; `GET /webhooks/whatsapp` challenge; `POST /webhooks/msgraph?validationToken=...`; per-platform `PairingGate`; bounded `DeliveryLedger`. See [Platform status](#platform-status-library-adapters-vs-wired-routes). |
-| **Network & editor protocols** | OpenAI `/v1/chat/completions` (SSE), WebSocket JSON-RPC 2.0 (`/ws`, `/api/ws`), stdio ACP, **MCP clients (HTTP & stdio — client-only, no MCP server)** | Constant-time bearer auth; race-free pre-booked cancellation; SHA-256 MCP descriptor rug-pull pinning. See [MCP scope](#mcp-scope-client-only). |
+| **Chat platforms** | 23 mounted gateway webhook routes — 4 built-in adapters (`telegram`, `slack`, `discord`, `webhook`), 5 core routed `hermes-platforms` routes (`whatsapp`, `msgraph`, `matrix`, `mattermost`, `signal`), and 14 `gateway_relay` routes (`google_chat`, `line`, `bluebubbles`, `ntfy`, `dingtalk`, `feishu`, `wecom`, `weixin`, `qq`, `sms`, `email`, `irc`, `simplex`, `home_assistant`) — plus 19 pure-Rust `PlatformAdapter` implementations in `crates/hermes-platforms` | Constant-time HMAC/token verification; `GET /webhooks/whatsapp` challenge; `POST /webhooks/msgraph?validationToken=...`; per-platform `PairingGate`; bounded `DeliveryLedger`; `email` fails closed (`403`) unless `EMAIL_TRUST_FROM_HEADER=true`; `home_assistant` uses shared `group` classification with per-entity sessions. Native vendor handshakes/streaming transports remain tracked follow-up work (see [Platform status](#platform-status-mounted-routes-vs-native-vendor-transports)). |
+| **Network & editor protocols** | OpenAI `/v1/chat/completions` (SSE), WebSocket JSON-RPC 2.0 (`/ws`, `/api/ws` — **73** live methods), stdio ACP, **MCP clients (HTTP & stdio — client-only, no MCP server)** | Constant-time bearer auth; race-free pre-booked cancellation; SHA-256 MCP descriptor rug-pull pinning. See [MCP scope](#mcp-scope-client-only). |
 | **Ecosystem & developer workflows** | OAuth 2.0 PKCE/Device (`hermes auth`), Remote Skills Hub (`hermes skills hub`), Local Plugins (`hermes plugins`), Kanban (`hermes kanban`), Git Worktrees (`hermes worktree`), Evals (`hermes eval`), Self-Update Guard (`hermes update`) | Static 14+-rule skill security scanner; capability-guarded plugin lockfile; strict SemVer downgrade blocking; argv-only Git worktrees; bounded-concurrency JSONL evals. |
 | **Browser, media & voice** | CDP WebSocket client, Vault Preview Redactor, OpenAI/ElevenLabs/Command TTS, Whisper/Command STT, VAD & Wake-Word Controller, OpenAI/FAL Image & Video Gen | Session-scoped browser tabs; `about:blank` + public-HTTP(S) URL policy; sentence-aware TTS streaming chunks; bounded audio/media downloads. |
 | **Dual UIs** | Ratatui 0.30 TUI (`hermes`) + React 19 Web Dashboard (`web/`, `hermes web serve`) | Shared Dark / Light / HC-Dark / HC-Light semantic palettes; `NO_COLOR` TUI mode; `Content-Security-Policy: default-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'` plus `X-Frame-Options: DENY`, `nosniff`, and `no-referrer` on Web assets. |
@@ -146,7 +146,7 @@ the companion `web/` React 19 dashboard. Every first-party workspace crate compi
 | **`hermes-ecosystem`** | Remote Skills Hub + scanner, OAuth PKCE/Device flow, plugin manager, `KanbanStore`/`KanbanTool`, Git worktrees, eval runner, update checker, and the read-only home importer. | 14+-rule static security scanner; symlink-refusing `0600` atomic persistence; strict SemVer downgrade guard; dry-run-by-default imports. |
 | **`hermes-agent`** | Prompt-stable turn engine, context compression, depth-capped subagent delegation, and redacted trajectory persistence. | Byte-stable index-0 system prompt; strict role alternation; single tools-disabled grace turn; deterministic compression fallback. |
 | **`hermes-cron`** | Persistent job runner with standard 5-field cron, `@macro`, interval, and natural-language schedule parsing. | `Semaphore`-bounded concurrency; explicit `MissedRunPolicy`; redacted run summaries; graceful watch shutdown. |
-| **`hermes-gateway`** | `axum 0.8` OpenAI-compatible API, WebSocket JSON-RPC (`/ws`, `/api/ws`), signed webhooks (incl. WhatsApp & MS Graph), hardened SPA static serving, and stdio ACP. | Constant-time bearer & HMAC-SHA256 verification; the `DASHBOARD_CSP` policy pinned at `crates/hermes-gateway/src/server.rs:74` and applied at `crates/hermes-gateway/src/server.rs:3312`, with the other hardened security headers on dashboard assets; race-free cancellation. |
+| **`hermes-gateway`** | `axum 0.8` OpenAI-compatible API, WebSocket JSON-RPC (`/ws`, `/api/ws`), 23 mounted platform webhook routes (4 built-in, 5 core routed `hermes-platforms`, 14 `gateway_relay`), hardened SPA static serving, and stdio ACP. | Constant-time bearer & HMAC-SHA256 verification; the `DASHBOARD_CSP` policy pinned at `crates/hermes-gateway/src/server.rs:74` and applied at `crates/hermes-gateway/src/server.rs:3312`, with the other hardened security headers on dashboard assets; race-free cancellation. |
 | **`hermes-platforms`** | WhatsApp Cloud API (`v21.0`) adapter, Microsoft Graph/Teams adapter, bounded `DeliveryLedger`, polyglot-rejecting media sniffer, and 19 pure-Rust `PlatformAdapter` implementations in total. | Layered above `hermes-gateway` (acyclic); DNS-pinned clients with redirects disabled; constant-time webhook/clientState checks. |
 | **`hermes-tui`** | Ratatui terminal interface with Markdown rendering, streaming caret, tool cards, and modals. | `ratatui 0.30`; four semantic themes plus `NO_COLOR`; panic-safe `TerminalGuard`; `TestBackend` snapshot coverage. |
 | **`web/`** | React 19 Web Dashboard (`@hermes/web`) built with Vite 8, Tailwind v4, Biome, and Vitest. | Live WebSocket JSON-RPC client; chat/sessions/tools/approvals/Kanban/telemetry views; WCAG AA theme parity and axe-core tests. |
@@ -299,9 +299,11 @@ hermes version
   are SHA-256 verified in constant time with strict SemVer downgrade blocking.
 - **Supply-chain gates.** `cargo audit` (one allowed unmaintained warning:
   `RUSTSEC-2024-0449`, `unsafe-libyaml 0.2.11`), `cargo deny check` (with `openssl`/
-  `openssl-sys` banned), and `cargo vet --locked` (350 third-party crates locked in
-  `supply-chain/config.toml`, with audit progression tracked in `supply-chain/audits.toml`)
-  run in CI and locally. The release SBOM gate additionally enforces **zero banned
+  `openssl-sys` banned), and `cargo vet --locked` (`281` set-ratcheted exemptions in
+  `supply-chain/vet-exemption-baseline.txt` plus `69` imported audited crates across 6
+  official `cargo-vet` registries: `mozilla`, `google`, `isrg`, `bytecode-alliance`,
+  `embark-studios`, and `zcash`; enforced by `scripts/check-vet-ratchet.sh`) run in CI
+  and locally. The release SBOM gate additionally enforces **zero banned
   telemetry SDKs** and **zero Python/Node.js runtime dependencies** on the shipped
   binary's resolved runtime dependency SBOM (see
   [`benchmarks/verify_sbom_guarantees.sh`](benchmarks/verify_sbom_guarantees.sh)).
@@ -360,10 +362,10 @@ cargo run --manifest-path xtask/Cargo.toml --locked -- package --help
 These build-time helpers never ship in the release binary and are excluded from the
 runtime SBOM supply-chain claims.
 
-### Platform status: library adapters vs wired routes
+### Platform status: mounted routes vs native vendor transports
 
-Do not read "23 platform adapters" as "23 verified platforms" or as parity with hosted
-services. The precise status:
+Do not read "23 platform adapters" as "23 native vendor-protocol platforms" or as parity
+with hosted services. The precise status:
 
 - `crates/hermes-platforms` provides **19 pure-Rust `PlatformAdapter` implementations**
   (WhatsApp Cloud API, Microsoft Graph/Teams, Signal, Google Chat, LINE, BlueBubbles,
@@ -371,17 +373,30 @@ services. The precise status:
   Matrix, Mattermost, and ntfy), each carrying **library-level regression coverage**
   (crate-local tests plus shared hardened primitives: DNS-pinned redirect-disabled
   clients, constant-time auth, `PairingGate`).
-- `crates/hermes-gateway` adds 4 more adapters (Telegram, Discord, Slack, generic signed
-  webhooks) — **23 library-verified adapters in total** across the workspace.
-- **Binary-wired end-to-end routes are a smaller subset**: the gateway mounts the signed
-  webhook routes (`POST /webhooks/{telegram,discord,slack,webhook}`,
-  `GET`+`POST /webhooks/whatsapp`, `POST /webhooks/msgraph`) and the binary supervises
-  the Telegram `getUpdates` long-poller and the Slack Socket Mode runner;
-  `hermes gateway platforms` reports configuration status for WhatsApp, MS Graph, ntfy,
-  Matrix, and Mattermost.
-- A library-verified adapter is a claim about the adapter and its tests — **not** a claim
-  that the platform is wired end-to-end in the binary, and **not** a hosted-service
-  parity claim. Row-by-row status is in [`PARITY.md`](PARITY.md).
+- `crates/hermes-gateway` adds 4 built-in adapters (Telegram, Discord, Slack, generic
+  signed webhook) — **23 workspace adapters in total**.
+- **The gateway mounts all 23 platform webhook routes** in
+  `crates/hermes-gateway/src/server.rs`:
+  - **4 built-in routes:** `POST /webhooks/{telegram,discord,slack,webhook}`; the binary
+    also supervises the Telegram `getUpdates` long-poller and the Slack Socket Mode
+    runner.
+  - **5 core routed `hermes-platforms` routes:** `GET`+`POST /webhooks/whatsapp`,
+    `POST /webhooks/msgraph`, `POST /webhooks/matrix`, `POST /webhooks/mattermost`, and
+    `POST /webhooks/signal`.
+  - **14 `gateway_relay` routes:**
+    `POST /webhooks/{google_chat,line,bluebubbles,ntfy,dingtalk,feishu,wecom,weixin,qq,sms,email,irc,simplex,home_assistant}`,
+    each dispatched through its `hermes_platforms` parser with live TCP E2E coverage in
+    `crates/hermes-gateway/tests/platform_webhooks.rs`. Relay ingress accepts bearer or
+    Hermes HMAC signatures; `email` fails closed with HTTP `403` unless
+    `EMAIL_TRUST_FROM_HEADER=true` is explicitly opted in, and `home_assistant`
+    classifies every event as a shared `group` chat keyed per entity with isolated
+    per-entity sessions. `hermes gateway platforms` reports configuration status for
+    WhatsApp, MS Graph, ntfy, Matrix, and Mattermost.
+- **Native vendor handshakes and streaming transports remain tracked follow-up work**
+  rather than claimed native parity: Discord Gateway WebSocket, Matrix `/sync`,
+  Mattermost WebSocket, signal-cli SSE, Twilio form/HMAC-SHA1 verification, Google Chat
+  JWT verification, the Feishu URL challenge, WeCom XML/AES encryption, Weixin iLink,
+  and QQ Ed25519 verification. Row-by-row status is in [`PARITY.md`](PARITY.md).
 
 ### Release & benchmark status
 
@@ -404,10 +419,12 @@ until taken at a tagged release.
 
 ## What is not implemented
 
-- The WebSocket JSON-RPC dispatcher serves its own method names; only `session.create`,
-  `session.list`, `session.history`, and `approval.respond` also exist in upstream's
-  gateway contract. Hosted billing, telemetry, and raw shell/CLI execution surfaces are
-  deliberately excluded.
+- The WebSocket JSON-RPC dispatcher serves all **73** live WebSocket JSON-RPC methods
+  from the contract table in `tests/parity/gateway_ws_rpc_contract.json` (implemented in
+  `crates/hermes-gateway/src/ws_rpc.rs` and asserted against the live dispatcher by
+  `crates/hermes-gateway/tests/parity_golden_gateway_ws_rpc.rs`); hosted billing,
+  telemetry, and raw shell/CLI execution surfaces are deliberately excluded. Native
+  vendor platform handshakes and streaming transports remain tracked follow-up work.
 - The React web dashboard is a different application from upstream's; there is no
   hosted-portal or Electron desktop counterpart.
 - `config.yaml` compatibility is partial; not every upstream key has a counterpart here.

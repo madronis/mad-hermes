@@ -23,8 +23,31 @@ const GATEWAY_SERVER_SOURCE: &str = "crates/hermes-gateway/src/server.rs";
 const GATEWAY_ADAPTERS_SOURCE: &str = "crates/hermes-gateway/src/adapters.rs";
 const GATEWAY_PLATFORM_WEBHOOKS_TEST: &str = "crates/hermes-gateway/tests/platform_webhooks.rs";
 const PLATFORMS_LIB_SOURCE: &str = "crates/hermes-platforms/src/lib.rs";
-const REQUIRED_GATEWAY_PLATFORMS: &[&str] =
+const CORE_NATIVE_GATEWAY_PLATFORMS: &[&str] =
     &["whatsapp", "msgraph", "matrix", "mattermost", "signal"];
+const RELAY_GATEWAY_PLATFORMS: &[&str] = &[
+    "google_chat",
+    "line",
+    "bluebubbles",
+    "ntfy",
+    "dingtalk",
+    "feishu",
+    "wecom",
+    "weixin",
+    "qq",
+    "sms",
+    "email",
+    "irc",
+    "simplex",
+    "home_assistant",
+];
+const BUILTIN_GATEWAY_PLATFORMS: &[&str] = &["telegram", "discord", "slack", "webhook"];
+const TABLE_DRIVEN_WEBHOOK_TEST: &str =
+    "async fn additional_platform_native_webhooks_dispatch_and_deduplicate";
+const EMAIL_FAIL_CLOSED_WEBHOOK_TEST: &str =
+    "async fn email_webhook_fails_closed_without_trust_from_header_opt_in";
+const HOME_ASSISTANT_SHARED_WEBHOOK_TEST: &str =
+    "async fn home_assistant_webhooks_are_shared_and_isolated_per_entity";
 
 const ALLOWED_RUST_CRATES: &[&str] = &[
     "hermes",
@@ -607,7 +630,21 @@ fn validate_gateway_platform_classification(
         webhook_test_source.contains("TcpListener::bind"),
         "{GATEWAY_PLATFORM_WEBHOOKS_TEST} must run live TCP listeners for E2E coverage"
     );
-    for &platform in REQUIRED_GATEWAY_PLATFORMS {
+    let expected_route_count = CORE_NATIVE_GATEWAY_PLATFORMS.len()
+        + RELAY_GATEWAY_PLATFORMS.len()
+        + BUILTIN_GATEWAY_PLATFORMS.len();
+    assert_eq!(
+        live_routes.len(),
+        expected_route_count,
+        "{GATEWAY_SERVER_SOURCE} must mount exactly {expected_route_count} webhook routes ({} core hermes-platforms, {} relay hermes-platforms, {} built-in)",
+        CORE_NATIVE_GATEWAY_PLATFORMS.len(),
+        RELAY_GATEWAY_PLATFORMS.len(),
+        BUILTIN_GATEWAY_PLATFORMS.len()
+    );
+    for &platform in CORE_NATIVE_GATEWAY_PLATFORMS
+        .iter()
+        .chain(RELAY_GATEWAY_PLATFORMS.iter())
+    {
         assert!(
             live_routes.contains(platform),
             "{GATEWAY_SERVER_SOURCE} must mount the live /webhooks/{platform} route"
@@ -619,6 +656,12 @@ fn validate_gateway_platform_classification(
         assert!(
             gateway_platform_has_e2e_coverage(&webhook_test_source, platform),
             "{GATEWAY_PLATFORM_WEBHOOKS_TEST} must exercise /webhooks/{platform} with a matching live E2E test"
+        );
+    }
+    for &platform in BUILTIN_GATEWAY_PLATFORMS {
+        assert!(
+            live_routes.contains(platform),
+            "{GATEWAY_SERVER_SOURCE} must mount the built-in /webhooks/{platform} route"
         );
     }
 
@@ -684,8 +727,9 @@ fn validate_platform_item(item: &InventoryItem, label: &str, has_live_route: boo
 
     if item.rust_crate == "hermes-platforms" {
         assert!(
-            REQUIRED_GATEWAY_PLATFORMS.contains(&label),
-            "hermes-platforms platform {} has a live gateway route not listed in REQUIRED_GATEWAY_PLATFORMS",
+            CORE_NATIVE_GATEWAY_PLATFORMS.contains(&label)
+                || RELAY_GATEWAY_PLATFORMS.contains(&label),
+            "hermes-platforms platform {} has a live gateway route not listed in CORE_NATIVE_GATEWAY_PLATFORMS or RELAY_GATEWAY_PLATFORMS",
             item.id
         );
         assert!(
@@ -693,6 +737,12 @@ fn validate_platform_item(item: &InventoryItem, label: &str, has_live_route: boo
                 .iter()
                 .any(|target| target.as_str() == GATEWAY_PLATFORM_WEBHOOKS_TEST),
             "platform {} must cite {GATEWAY_PLATFORM_WEBHOOKS_TEST} as live E2E coverage",
+            item.id
+        );
+    } else {
+        assert!(
+            BUILTIN_GATEWAY_PLATFORMS.contains(&label),
+            "hermes-gateway platform {} has a live gateway route not listed in BUILTIN_GATEWAY_PLATFORMS",
             item.id
         );
     }
@@ -940,8 +990,24 @@ fn gateway_depends_on_platforms(root: &Path) -> bool {
 }
 
 fn gateway_platform_has_e2e_coverage(source: &str, platform: &str) -> bool {
-    source.contains(&format!("\"/webhooks/{platform}\""))
-        && source.contains(&format!("async fn {platform}_native_webhook_"))
+    if !source.contains(&format!("\"/webhooks/{platform}\"")) {
+        return false;
+    }
+    if CORE_NATIVE_GATEWAY_PLATFORMS.contains(&platform) {
+        return source.contains(&format!("async fn {platform}_native_webhook_"));
+    }
+    if !RELAY_GATEWAY_PLATFORMS.contains(&platform) {
+        return false;
+    }
+    let covered_by_table = source.contains(TABLE_DRIVEN_WEBHOOK_TEST)
+        && source.contains(&format!("path: \"/webhooks/{platform}\""))
+        && source.contains(&format!("platform: \"{platform}\""));
+    let has_dedicated_case = match platform {
+        "email" => source.contains(EMAIL_FAIL_CLOSED_WEBHOOK_TEST),
+        "home_assistant" => source.contains(HOME_ASSISTANT_SHARED_WEBHOOK_TEST),
+        _ => true,
+    };
+    covered_by_table && has_dedicated_case
 }
 
 fn platform_label_for_item(item: &InventoryItem) -> String {
@@ -1085,4 +1151,42 @@ fn verified_binary_requires_a_test_target() {
         Vec::new(),
     );
     validate_entrypoint(&item);
+}
+
+#[test]
+fn relay_platform_coverage_requires_table_and_dedicated_cases() {
+    let source = format!(
+        "{TABLE_DRIVEN_WEBHOOK_TEST} {{}}\n\
+         path: \"/webhooks/email\"\n\
+         platform: \"email\"\n\
+         path: \"/webhooks/home_assistant\"\n\
+         platform: \"home_assistant\"\n\
+         {EMAIL_FAIL_CLOSED_WEBHOOK_TEST} {{}}\n\
+         {HOME_ASSISTANT_SHARED_WEBHOOK_TEST} {{}}\n"
+    );
+    assert!(gateway_platform_has_e2e_coverage(&source, "email"));
+    assert!(gateway_platform_has_e2e_coverage(&source, "home_assistant"));
+    assert!(!gateway_platform_has_e2e_coverage(&source, "irc"));
+    assert!(!gateway_platform_has_e2e_coverage(&source, "matrix"));
+
+    let missing_dedicated = format!(
+        "{TABLE_DRIVEN_WEBHOOK_TEST} {{}}\n\
+         path: \"/webhooks/email\"\n\
+         platform: \"email\"\n"
+    );
+    assert!(!gateway_platform_has_e2e_coverage(
+        &missing_dedicated,
+        "email"
+    ));
+    assert!(!gateway_platform_has_e2e_coverage(
+        &missing_dedicated,
+        "line"
+    ));
+}
+
+#[test]
+fn core_platform_coverage_requires_per_platform_native_test() {
+    let source = "path: \"/webhooks/matrix\"\nasync fn matrix_native_webhook_case() {}";
+    assert!(gateway_platform_has_e2e_coverage(source, "matrix"));
+    assert!(!gateway_platform_has_e2e_coverage(source, "mattermost"));
 }

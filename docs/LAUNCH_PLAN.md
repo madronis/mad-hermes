@@ -5,6 +5,7 @@
 - **Positioning:** strictly **an unofficial Rust port of Hermes Agent**; no official Nous Research endorsement is implied anywhere.
 - **Workstream map:** Workstream 0 truth audit; Workstream 1 governance and community files; Workstream 2 naming, attribution, and legal; Workstream 3 CI and security scanning; Workstream 4 release engineering and distribution; Workstream 5 supply-chain and reproducibility; Workstream 6 documentation and developer experience; Workstream 7 launch operations and continuity.
 - **Conventions:** effort `S`/`M`/`L`; owner values are roles (`owner`, `maintainer`, `release manager`); status is `[x] done`, `[ ] todo`, or `[ ] blocked`. Every `TODO(owner):...` token is enumerated in `docs/OWNER_ACTIONS.md`.
+- **Upstream sync strategy:** [`docs/UPSTREAM_SYNC_STRATEGY.md`](UPSTREAM_SYNC_STRATEGY.md) is the public maintainer guide for read-only upstream tracking and security-first screening, clean-`main` trunk integration, and the Workstreams 0–7 release lifecycle below.
 
 ## 1. Prioritized checklist
 

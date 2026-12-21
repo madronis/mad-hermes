@@ -156,6 +156,13 @@ struct StatusCounts {
     ported: usize,
     diverged: usize,
     todo: usize,
+    na: usize,
+}
+
+impl StatusCounts {
+    fn status_total(self) -> usize {
+        self.verified + self.ported + self.diverged + self.todo + self.na
+    }
 }
 
 fn parse_usize(digits: &str, label: &str) -> usize {
@@ -204,6 +211,19 @@ fn parse_status_field(field: Option<&str>, expected: &str) -> usize {
     parse_usize(count, &format!("PARITY.md {expected} count"))
 }
 
+fn parse_optional_na_status_field(field: &str) -> usize {
+    let mut tokens = field.split_whitespace();
+    let Some(count) = tokens.next() else {
+        panic!("PARITY.md status counts is missing the n/a count");
+    };
+    let label = tokens.collect::<Vec<_>>().join(" ");
+    assert!(
+        matches!(label.as_str(), "n/a" | "not applicable"),
+        "PARITY.md status counts label mismatch"
+    );
+    parse_usize(count, "PARITY.md n/a count")
+}
+
 fn parse_status_counts_header(parity: &str) -> StatusCounts {
     let mut matching_lines = parity
         .lines()
@@ -230,6 +250,7 @@ fn parse_status_counts_header(parity: &str) -> StatusCounts {
     let ported = parse_status_field(fields.next(), "ported");
     let diverged = parse_status_field(fields.next(), "diverged");
     let todo = parse_status_field(fields.next(), "todo");
+    let na = fields.next().map_or(0, parse_optional_na_status_field);
     assert!(
         fields.next().is_none(),
         "PARITY.md status counts has unexpected trailing fields"
@@ -241,10 +262,11 @@ fn parse_status_counts_header(parity: &str) -> StatusCounts {
         ported,
         diverged,
         todo,
+        na,
     };
     assert_eq!(
         counts.rows,
-        counts.verified + counts.ported + counts.diverged + counts.todo,
+        counts.status_total(),
         "PARITY.md status-counts header row total must equal its status counts"
     );
     counts
@@ -286,6 +308,7 @@ fn parse_status_table(parity: &str) -> StatusCounts {
             "ported" => counts.ported += 1,
             "diverged" => counts.diverged += 1,
             "todo" => counts.todo += 1,
+            "n/a" | "not applicable" => counts.na += 1,
             other => panic!("PARITY.md status table has an unknown status: {other:?}"),
         }
         counts.rows += 1;
@@ -558,7 +581,7 @@ fn parity_counts_match_tree() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(
         header_counts.rows,
-        header_counts.verified + header_counts.ported + header_counts.diverged + header_counts.todo,
+        header_counts.status_total(),
         "PARITY.md status-counts header row total must equal its status counts"
     );
 
@@ -792,4 +815,48 @@ fn placeholder_derivation_is_rejected() {
 #[should_panic(expected = "derivation must not contain a placeholder word")]
 fn validate_derivation_rejects_placeholder_derivation() {
     validate_derivation("todo todo todo todo", Path::new("synthetic.json"));
+}
+
+#[test]
+fn status_table_treats_n_a_and_not_applicable_identically() {
+    let parity = "| Upstream feature | Rust location | Status | Test / evidence |\n\
+                  |---|---|---|---|\n\
+                  | A | `src/` | verified | test |\n\
+                  | B | `src/` | n/a | test |\n\
+                  | C | `src/` | not applicable | test |\n";
+    let counts = parse_status_table(parity);
+    assert_eq!(
+        counts,
+        StatusCounts {
+            rows: 3,
+            verified: 1,
+            na: 2,
+            ..StatusCounts::default()
+        }
+    );
+}
+
+#[test]
+#[should_panic(expected = "PARITY.md status table has an unknown status: \"not-applicable\"")]
+fn status_table_rejects_hyphenated_not_applicable() {
+    let parity = "| Upstream feature | Rust location | Status | Test / evidence |\n\
+                  |---|---|---|---|\n\
+                  | A | `src/` | not-applicable | test |\n";
+    parse_status_table(parity);
+}
+
+#[test]
+fn status_counts_header_accepts_optional_n_a_field() {
+    let with_na =
+        "**Status counts (3 rows):** 1 `verified`, 0 `ported`, 0 `diverged`, 0 `todo`, 2 `n/a`.\n";
+    let counts = parse_status_counts_header(with_na);
+    assert_eq!(counts.rows, 3);
+    assert_eq!(counts.na, 2);
+    assert_eq!(counts.status_total(), 3);
+
+    let without_na =
+        "**Status counts (1 rows):** 1 `verified`, 0 `ported`, 0 `diverged`, 0 `todo`.\n";
+    let counts = parse_status_counts_header(without_na);
+    assert_eq!(counts.rows, 1);
+    assert_eq!(counts.na, 0);
 }

@@ -119,3 +119,8 @@ pinned merge-base, and `UPSTREAM_CHANGELOG.md` maps upstream pull
 requests to the commits that ported or accounted for them (regenerate it
 with `scripts/update-upstream-changelog.sh --write`). Keep all three
 consistent in any change that synchronizes with upstream.
+
+See [`docs/UPSTREAM_SYNC_STRATEGY.md`](docs/UPSTREAM_SYNC_STRATEGY.md) for the
+read-only upstream tracking and security-screening process, the clean-`main`
+integration cadence and fail-closed gates, and the standalone OSS release
+lifecycle (Workstreams 0–7).

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_repo": "NousResearch/hermes-agent",
-  "upstream_commit": "6d7a800b0cf3aa68c07c38bc4683a0481af95a0f",
+  "upstream_commit": "b938355219d76359b5a86d3a5622ca0b523dcf6b",
   "items": [
     {
       "id": "platform-bluebubbles",
@@ -12,11 +12,12 @@
         "plugins/platforms/bluebubbles/plugin.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "BlueBubbles PlatformAdapter is implemented and unit-tested in hermes-platforms; hermes-gateway exposes no live BlueBubbles route.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/bluebubbles",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/bluebubbles (gateway_relay: x-bluebubbles-password or Hermes HMAC signature) dispatches hermes_platforms::bluebubbles with live TCP E2E coverage in platform_webhooks.rs; the BlueBubbles PlatformAdapter remains unit-tested in hermes-platforms and native vendor protocol parity is not claimed.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::bluebubbles::tests",
         "hermes-platforms::tests"
       ]
@@ -29,11 +30,12 @@
         "plugin-catalog/dingtalk.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "DingTalk PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/dingtalk",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/dingtalk (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::dingtalk with live TCP E2E coverage in platform_webhooks.rs; the DingTalk PlatformAdapter remains unit-tested in hermes-platforms while upstream pins it as an external plugin catalog entry, and native DingTalk signature transport parity is not claimed.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::dingtalk::tests",
         "hermes-platforms::tests"
       ]
@@ -66,11 +68,12 @@
         "plugins/platforms/email/plugin.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Email PlatformAdapter is implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway for the email adapter.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/email (fail-closed 403 unless EMAIL_TRUST_FROM_HEADER=true)",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/email (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::email with live TCP E2E coverage in platform_webhooks.rs, but fails closed with HTTP 403 unless EMAIL_TRUST_FROM_HEADER=true is explicitly opted in; the Email PlatformAdapter remains unit-tested in hermes-platforms and native IMAP/SMTP transport parity is not claimed.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::email::tests",
         "hermes-platforms::tests"
       ]
@@ -83,11 +86,12 @@
         "plugin-catalog/feishu.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Feishu PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/feishu",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/feishu (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::feishu with live TCP E2E coverage in platform_webhooks.rs; the Feishu PlatformAdapter remains unit-tested in hermes-platforms while upstream pins it as an external plugin catalog entry, and the native Feishu URL challenge handshake remains tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::feishu::tests",
         "hermes-platforms::tests"
       ]
@@ -101,11 +105,12 @@
         "plugins/platforms/google_chat/oauth.py"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Google Chat PlatformAdapter is implemented and unit-tested in hermes-platforms; hermes-gateway has no live Google Chat route.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/google_chat",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/google_chat (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::google_chat with live TCP E2E coverage in platform_webhooks.rs; the Google Chat PlatformAdapter remains unit-tested in hermes-platforms, and native Google Chat JWT verification remains tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::google_chat::tests",
         "hermes-platforms::tests"
       ]
@@ -118,11 +123,12 @@
         "plugin-catalog/homeassistant.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Home Assistant PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/home_assistant",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/home_assistant (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::home_assistant with live TCP E2E coverage in platform_webhooks.rs and classifies every event as a shared group chat keyed per entity with isolated sessions; the Home Assistant PlatformAdapter remains unit-tested in hermes-platforms while upstream pins it as an external plugin catalog entry, and native Home Assistant transport parity is not claimed.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::home_assistant::tests",
         "hermes-platforms::tests"
       ]
@@ -135,11 +141,12 @@
         "plugins/platforms/irc/plugin.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "IRC PlatformAdapter is implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/irc",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/irc (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::irc with live TCP E2E coverage in platform_webhooks.rs; the IRC PlatformAdapter remains unit-tested in hermes-platforms and native IRC socket transport remains tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::irc::tests",
         "hermes-platforms::tests"
       ]
@@ -152,11 +159,12 @@
         "plugins/platforms/line/plugin.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "LINE PlatformAdapter is implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/line",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/line (gateway_relay: X-Line-Signature HMAC-SHA256 or Hermes HMAC signature) dispatches hermes_platforms::line with live TCP E2E coverage in platform_webhooks.rs; the LINE PlatformAdapter remains unit-tested in hermes-platforms and native LINE webhook handshake and streaming transport parity is not claimed.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::line::tests",
         "hermes-platforms::tests"
       ]
@@ -228,11 +236,12 @@
         "plugins/platforms/ntfy/plugin.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "ntfy PlatformAdapter is implemented and unit-tested in hermes-platforms; hermes gateway platforms inspects its configuration, but no live gateway route exists.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/ntfy",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/ntfy (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::ntfy with live TCP E2E coverage in platform_webhooks.rs; the ntfy PlatformAdapter remains unit-tested in hermes-platforms, and native ntfy transport parity is not claimed.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::ntfy::tests",
         "hermes-platforms::tests"
       ]
@@ -245,11 +254,12 @@
         "plugin-catalog/qqbot.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "QQ Bot PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/qq",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/qq (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::qq with live TCP E2E coverage in platform_webhooks.rs; the QQ Bot PlatformAdapter remains unit-tested in hermes-platforms while upstream pins it as an external plugin catalog entry, and native QQ Ed25519 verification remains tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::qq::tests",
         "hermes-platforms::tests"
       ]
@@ -281,11 +291,12 @@
         "plugins/platforms/simplex/plugin.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "SimpleX PlatformAdapter is implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/simplex",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/simplex (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::simplex with live TCP E2E coverage in platform_webhooks.rs; the SimpleX PlatformAdapter remains unit-tested in hermes-platforms and native SimpleX messaging transport remains tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::simplex::tests",
         "hermes-platforms::tests"
       ]
@@ -322,11 +333,12 @@
         "plugins/platforms/sms/plugin.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Twilio SMS PlatformAdapter is implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/sms",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/sms (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::sms with live TCP E2E coverage in platform_webhooks.rs; the Twilio SMS PlatformAdapter remains unit-tested in hermes-platforms and native Twilio form-encoded HMAC-SHA1 verification remains tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::sms::tests",
         "hermes-platforms::tests"
       ]
@@ -382,11 +394,12 @@
         "plugin-catalog/wecom.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "WeCom PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/wecom",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/wecom (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::wecom with live TCP E2E coverage in platform_webhooks.rs; the WeCom PlatformAdapter remains unit-tested in hermes-platforms while upstream pins it as an external plugin catalog entry, and native WeCom XML/AES message encryption remains tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::tests",
         "hermes-platforms::wecom::tests"
       ]
@@ -399,11 +412,12 @@
         "plugin-catalog/weixin.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Weixin PlatformAdapter is implemented and unit-tested in hermes-platforms; upstream pins it as an external plugin catalog entry and no live gateway route exists.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/weixin",
+      "disposition": "diverged",
+      "reason": "Gateway relay route POST /webhooks/weixin (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::weixin with live TCP E2E coverage in platform_webhooks.rs; the Weixin PlatformAdapter remains unit-tested in hermes-platforms while upstream pins it as an external plugin catalog entry, and native Weixin iLink transport remains tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::tests",
         "hermes-platforms::weixin::tests"
       ]
@@ -1309,13 +1323,14 @@
         "plugin-catalog/weixin.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "DingTalk, Feishu, WeCom, Weixin, QQ, and Home Assistant PlatformAdapters are implemented and unit-tested in hermes-platforms; upstream pins them as external plugins and no live gateway route exists.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/{dingtalk,feishu,wecom,weixin,qq,home_assistant}",
+      "disposition": "diverged",
+      "reason": "DingTalk, Feishu, WeCom, Weixin, QQ, and Home Assistant PlatformAdapters are implemented and unit-tested in hermes-platforms and each is now mounted as a gateway_relay webhook route (POST /webhooks/{dingtalk,feishu,wecom,weixin,qq,home_assistant}) with live TCP E2E coverage; Home Assistant classifies all events as shared group chats keyed per entity, while native vendor handshakes and streaming transports remain tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [
         "platform_media_markers_contract.json"
       ],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
         "hermes-platforms::dingtalk::tests",
         "hermes-platforms::feishu::tests",
@@ -1336,13 +1351,14 @@
         "plugins/platforms/signal/adapter.py"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Signal, Google Chat, LINE, and BlueBubbles PlatformAdapters are implemented and unit-tested in hermes-platforms; Google Chat, LINE, and BlueBubbles remain library-only, while Signal webhook ingress is classified separately on platform-signal.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/{signal,google_chat,line,bluebubbles}",
+      "disposition": "diverged",
+      "reason": "Signal, Google Chat, LINE, and BlueBubbles PlatformAdapters are implemented and unit-tested in hermes-platforms and each has a mounted webhook route (POST /webhooks/{signal,google_chat,line,bluebubbles}): Signal is core routed, while Google Chat, LINE, and BlueBubbles are gateway_relay routes with live TCP E2E coverage; native signal-cli SSE and vendor handshakes/streaming transports remain tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [
         "platform_media_markers_contract.json"
       ],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
         "hermes-platforms::bluebubbles::tests",
         "hermes-platforms::google_chat::tests",
@@ -1361,13 +1377,14 @@
         "plugins/platforms/sms/adapter.py"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "SMS, Email, IRC, and SimpleX PlatformAdapters are implemented and unit-tested in hermes-platforms; no live gateway route exists in hermes-gateway.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/{sms,email,irc,simplex}",
+      "disposition": "diverged",
+      "reason": "SMS, Email, IRC, and SimpleX PlatformAdapters are implemented and unit-tested in hermes-platforms and each is mounted as a gateway_relay webhook route (POST /webhooks/{sms,email,irc,simplex}) with live TCP E2E coverage; the Email route fails closed with HTTP 403 unless EMAIL_TRUST_FROM_HEADER=true is explicitly opted in, and native Twilio form/HMAC-SHA1 and vendor streaming transports remain tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [
         "platform_media_markers_contract.json"
       ],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_webhooks.rs",
         "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
         "hermes-platforms::email::tests",
         "hermes-platforms::irc::tests",
