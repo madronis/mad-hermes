@@ -488,6 +488,112 @@ impl SkillManager {
         (cache.entries.len(), cache.hits, cache.misses)
     }
 
+    /// Walk one existing root in deterministic entry order.
+    ///
+    /// Returns whether the walk stopped at a bounded limit while more
+    /// candidates may remain, so the caller can retry the root after the
+    /// other roots have had their fair share. The raw directory-entry walk is
+    /// always bounded by `walk_limit`, so a hostile directory cannot cause
+    /// unbounded I/O regardless of how many files it contains.
+    fn walk_skill_root<F>(
+        &self,
+        source: SkillSource,
+        root: &Path,
+        candidate_limit: usize,
+        attempt_limit: usize,
+        walk_limit: usize,
+        mut visit: F,
+    ) -> HermesResult<bool>
+    where
+        F: FnMut(SkillRecord) -> bool,
+    {
+        let eff_root = effective_root(root);
+        if !eff_root.is_dir() {
+            tracing::debug!(root = %eff_root.display(), source = ?source, "skill root missing; skipping");
+            return Ok(false);
+        }
+        tracing::trace!(root = %eff_root.display(), "scanning skill root");
+        let policy = PathPolicy::new(&eff_root)?;
+        let walk = WalkDir::new(&eff_root)
+            .follow_links(false)
+            .max_depth(MAX_SKILL_DISCOVERY_DEPTH + 1)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || !entry.file_type().is_dir()
+                    || !entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(STAGING_DIR_PREFIX.as_bytes())
+            });
+        let mut root_walked = 0_usize;
+        let mut root_attempts = 0_usize;
+        let mut root_candidates = 0_usize;
+        let mut truncated = false;
+        for entry in walk {
+            root_walked = root_walked.saturating_add(1);
+            if root_walked > walk_limit {
+                tracing::warn!(
+                    limit = walk_limit,
+                    root = %eff_root.display(),
+                    "skill discovery per-root directory walk budget reached"
+                );
+                truncated = true;
+                break;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    tracing::warn!(error = %err, "skipping unreadable entry during skill discovery");
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() || entry.file_name() != OsStr::new(SKILL_FILE) {
+                continue;
+            }
+            root_attempts = root_attempts.saturating_add(1);
+            if root_attempts > attempt_limit {
+                tracing::warn!(
+                    limit = attempt_limit,
+                    root = %eff_root.display(),
+                    "skill discovery per-root candidate attempt limit reached"
+                );
+                truncated = true;
+                break;
+            }
+            if root_candidates >= candidate_limit {
+                tracing::warn!(
+                    limit = candidate_limit,
+                    root = %eff_root.display(),
+                    "skill discovery per-root limit reached"
+                );
+                truncated = true;
+                break;
+            }
+            let path = entry.path();
+            let file = match policy.open_read(path) {
+                Ok(file) => file,
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), error = %err, "refusing unconfined skill read");
+                    continue;
+                }
+            };
+            let record = match self.cached_record_from_file(source, path, &file) {
+                Ok(record) => record,
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), error = %err, "skipping unreadable or malformed skill document");
+                    continue;
+                }
+            };
+            root_candidates = root_candidates.saturating_add(1);
+            if !visit(record) {
+                break;
+            }
+        }
+        Ok(truncated)
+    }
+
     /// Discover all skills across the configured roots.
     ///
     /// Skills are de-duplicated by name with `UserHome` winning over
@@ -495,19 +601,23 @@ impl SkillManager {
     /// (ties broken by lexicographically smallest path so the result never
     /// depends on filesystem iteration order), and the result is sorted
     /// deterministically by name. Malformed or rejected `SKILL.md` documents
-    /// are skipped with a warning instead of failing the whole scan. Every
-    /// root may use the remaining discovery budget minus a bounded hold-back
-    /// reserved for the roots still to be scanned, so no untrusted root can
-    /// exhaust [`MAX_DISCOVERED_SKILLS`] before the remaining roots are
-    /// scanned while roots that are empty or missing cannot starve the user
-    /// home out of the budget it is entitled to.
+    /// are skipped with a warning instead of failing the whole scan.
+    ///
+    /// Discovery runs in two deterministic phases. The first walk of each
+    /// existing root is capped by a fair slice that keeps
+    /// [`RESERVED_PER_REMAINING_ROOT`] slots for every later existing root, so
+    /// no untrusted root can exhaust [`MAX_DISCOVERED_SKILLS`] before the
+    /// remaining roots are scanned. If any root was truncated by that slice
+    /// while budget is still available, a second bounded walk of those roots
+    /// redistributes the unused slots. Empty or missing roots therefore waste
+    /// no capacity, and duplicate names do not consume the unique-skill budget
+    /// because only de-duplicated names count against it.
     ///
     /// # Errors
     ///
     /// Returns a [`HermesError`] if the scan cannot be completed.
     pub fn discover(&self) -> HermesResult<Vec<SkillRecord>> {
         let mut best: BTreeMap<String, SkillRecord> = BTreeMap::new();
-        let mut discovered_count = 0_usize;
         // Only roots that exist on disk participate in the budget, so a tail
         // of configured-but-missing roots cannot dilute the shares of the
         // roots that are actually scanned.
@@ -516,8 +626,9 @@ impl SkillManager {
             .iter()
             .map(|(_, root)| effective_root(root).is_dir())
             .collect();
+        let mut truncated = vec![false; self.roots.len()];
         for (root_index, (source, root)) in self.roots.iter().enumerate() {
-            if discovered_count >= MAX_DISCOVERED_SKILLS {
+            if best.len() >= MAX_DISCOVERED_SKILLS {
                 break;
             }
             let later_existing_roots = root_exists
@@ -525,112 +636,55 @@ impl SkillManager {
                 .skip(root_index + 1)
                 .filter(|exists| **exists)
                 .count();
-            let remaining_budget = MAX_DISCOVERED_SKILLS.saturating_sub(discovered_count);
+            let remaining_budget = MAX_DISCOVERED_SKILLS.saturating_sub(best.len());
             // Hold back a bounded minimum for every later root that exists,
-            // capped at half the remaining budget: an earlier root can never
-            // fully starve the roots still to be scanned, and no number of
-            // empty or missing extra roots can starve the current one (the
-            // user home first and foremost), which keeps the rest.
+            // leaving at least one slot for the current root. An earlier root
+            // can never fully starve the roots still to be scanned, and any
+            // slots reserved for empty roots are reclaimed by the second pass
+            // rather than lost.
             let reserved = later_existing_roots
                 .saturating_mul(RESERVED_PER_REMAINING_ROOT)
-                .min(remaining_budget / 2);
-            let per_root_limit = remaining_budget.saturating_sub(reserved).max(1);
-            let per_root_attempt_limit = per_root_limit.saturating_mul(2).max(64);
-            let per_root_walk_limit = per_root_attempt_limit.saturating_mul(16);
-            let mut root_discovered = 0_usize;
-            let mut root_attempts = 0_usize;
-            let mut root_walked = 0_usize;
-            let eff_root = effective_root(root);
-            if !eff_root.is_dir() {
-                tracing::debug!(root = %eff_root.display(), source = ?source, "skill root missing; skipping");
-                continue;
-            }
-            tracing::trace!(root = %eff_root.display(), "scanning skill root");
-            let policy = PathPolicy::new(&eff_root)?;
-            let walk = WalkDir::new(&eff_root)
-                .follow_links(false)
-                .max_depth(MAX_SKILL_DISCOVERY_DEPTH + 1)
-                .into_iter()
-                .filter_entry(|entry| {
-                    entry.depth() == 0
-                        || !entry.file_type().is_dir()
-                        || !entry
-                            .file_name()
-                            .as_encoded_bytes()
-                            .starts_with(STAGING_DIR_PREFIX.as_bytes())
-                });
-            for entry in walk {
-                root_walked = root_walked.saturating_add(1);
-                if root_walked > per_root_walk_limit {
-                    tracing::warn!(
-                        limit = per_root_walk_limit,
-                        root = %eff_root.display(),
-                        "skill discovery per-root directory walk budget reached"
-                    );
-                    break;
-                }
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "skipping unreadable entry during skill discovery");
-                        continue;
-                    }
-                };
-                if !entry.file_type().is_file() || entry.file_name() != OsStr::new(SKILL_FILE) {
+                .min(remaining_budget.saturating_sub(1));
+            let candidate_limit = remaining_budget.saturating_sub(reserved).max(1);
+            let attempt_limit = candidate_limit.saturating_mul(2).max(64);
+            let walk_limit = attempt_limit.saturating_mul(16);
+            truncated[root_index] = self.walk_skill_root(
+                *source,
+                root,
+                candidate_limit,
+                attempt_limit,
+                walk_limit,
+                |record| {
+                    insert_discovered_record(&mut best, record);
+                    best.len() < MAX_DISCOVERED_SKILLS
+                },
+            )?;
+        }
+        if best.len() < MAX_DISCOVERED_SKILLS {
+            for (root_index, (source, root)) in self.roots.iter().enumerate() {
+                if !root_exists[root_index] || !truncated[root_index] {
                     continue;
                 }
-                root_attempts = root_attempts.saturating_add(1);
-                if root_attempts > per_root_attempt_limit {
-                    tracing::warn!(
-                        limit = per_root_attempt_limit,
-                        root = %eff_root.display(),
-                        "skill discovery per-root candidate attempt limit reached"
-                    );
+                if best.len() >= MAX_DISCOVERED_SKILLS {
                     break;
                 }
-                if root_discovered >= per_root_limit {
-                    tracing::warn!(
-                        limit = per_root_limit,
-                        root = %eff_root.display(),
-                        "skill discovery per-root limit reached"
-                    );
-                    break;
-                }
-                if discovered_count >= MAX_DISCOVERED_SKILLS {
-                    tracing::warn!(
-                        limit = MAX_DISCOVERED_SKILLS,
-                        "skill discovery limit reached"
-                    );
-                    break;
-                }
-                let path = entry.path();
-                let file = match policy.open_read(path) {
-                    Ok(file) => file,
-                    Err(err) => {
-                        tracing::warn!(path = %path.display(), error = %err, "refusing unconfined skill read");
-                        continue;
-                    }
-                };
-                let record = match self.cached_record_from_file(*source, path, &file) {
-                    Ok(record) => record,
-                    Err(err) => {
-                        tracing::warn!(path = %path.display(), error = %err, "skipping unreadable or malformed skill document");
-                        continue;
-                    }
-                };
-                root_discovered = root_discovered.saturating_add(1);
-                discovered_count = discovered_count.saturating_add(1);
-                let replace = match best.get(&record.name) {
-                    None => true,
-                    Some(existing) => {
-                        record.source.precedence() > existing.source.precedence()
-                            || (record.source.precedence() == existing.source.precedence()
-                                && record.path < existing.path)
-                    }
-                };
-                if replace {
-                    best.insert(record.name.clone(), record);
-                }
+                let attempt_limit = MAX_DISCOVERED_SKILLS.saturating_mul(2).max(64);
+                let walk_limit = attempt_limit.saturating_mul(16);
+                self.walk_skill_root(
+                    *source,
+                    root,
+                    MAX_DISCOVERED_SKILLS,
+                    attempt_limit,
+                    walk_limit,
+                    |record| {
+                        let is_new = !best.contains_key(&record.name);
+                        if is_new && best.len() >= MAX_DISCOVERED_SKILLS {
+                            return false;
+                        }
+                        insert_discovered_record(&mut best, record);
+                        best.len() < MAX_DISCOVERED_SKILLS
+                    },
+                )?;
             }
         }
         let count = best.len();
@@ -1195,6 +1249,23 @@ impl SkillManager {
             }
         }
         policy.remove_dir_recursive(skill_dir)
+    }
+}
+
+/// Insert a discovered record under its name, keeping the highest-precedence
+/// record and breaking equal-precedence ties by the lexicographically smallest
+/// path.
+fn insert_discovered_record(best: &mut BTreeMap<String, SkillRecord>, record: SkillRecord) {
+    let replace = match best.get(&record.name) {
+        None => true,
+        Some(existing) => {
+            record.source.precedence() > existing.source.precedence()
+                || (record.source.precedence() == existing.source.precedence()
+                    && record.path < existing.path)
+        }
+    };
+    if replace {
+        best.insert(record.name.clone(), record);
     }
 }
 
@@ -1876,6 +1947,80 @@ mod tests {
         missing.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
         let rediscovered = missing.discover().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(rediscovered.len(), expected);
+    }
+
+    fn write_skills(root: &Path, prefix: &str, count: usize, description: &str) {
+        for index in 0..count {
+            let name = format!("{prefix}-{index:04}");
+            let skill_dir = root.join("custom").join(&name);
+            std::fs::create_dir_all(&skill_dir).unwrap_or_else(|error| panic!("mkdir: {error}"));
+            write_skill(&skill_dir.join(SKILL_FILE), &name, description);
+        }
+    }
+
+    #[test]
+    fn discover_reclaims_reserved_budget_from_empty_extra_roots() {
+        let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(directory.path(), "default")
+            .unwrap_or_else(|error| panic!("home: {error}"));
+        let extra_roots = vec![
+            (
+                SkillSource::Project,
+                directory.path().join("project-skills"),
+            ),
+            (
+                SkillSource::Bundled,
+                directory.path().join("bundled-skills"),
+            ),
+            (
+                SkillSource::Optional,
+                directory.path().join("optional-skills"),
+            ),
+        ];
+        for (_, root) in &extra_roots {
+            std::fs::create_dir_all(root).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        }
+        let manager = SkillManager::new(&home, extra_roots);
+        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        write_skills(&home.skills_dir(), "home", 900, "from the user home");
+
+        let discovered = manager.discover().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(discovered.len(), 900);
+        assert!(
+            discovered
+                .iter()
+                .all(|record| record.source == SkillSource::UserHome)
+        );
+    }
+
+    #[test]
+    fn discover_redistributes_unused_budget_after_fair_reservation() {
+        let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(directory.path(), "default")
+            .unwrap_or_else(|error| panic!("home: {error}"));
+        let extra_root = directory.path().join("project-skills");
+        std::fs::create_dir_all(&extra_root).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        let manager = SkillManager::new(&home, vec![(SkillSource::Project, extra_root.clone())]);
+        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        write_skills(&home.skills_dir(), "home", 1_000, "from the user home");
+        write_skills(&extra_root, "extra", 50, "from the project root");
+
+        let discovered = manager.discover().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(discovered.len(), MAX_DISCOVERED_SKILLS);
+        assert_eq!(
+            discovered
+                .iter()
+                .filter(|record| record.source == SkillSource::UserHome)
+                .count(),
+            974
+        );
+        assert_eq!(
+            discovered
+                .iter()
+                .filter(|record| record.source == SkillSource::Project)
+                .count(),
+            50
+        );
     }
 
     #[cfg(unix)]
