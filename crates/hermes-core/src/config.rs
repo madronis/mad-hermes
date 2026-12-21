@@ -523,7 +523,7 @@ const fn default_true() -> bool {
     true
 }
 
-/// Security controls for externally retrieved artifacts.
+/// Security controls for externally retrieved artifacts and provider endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
@@ -532,12 +532,24 @@ pub struct SecurityConfig {
     /// `false` only when explicitly opting into plaintext internal mirrors.
     #[serde(default = "default_true")]
     pub require_https_downloads: bool,
+    /// Explicitly permit private/internal provider endpoints, for example a
+    /// cluster-internal HTTPS LLM router reachable at
+    /// `https://router.svc.cluster.local:443/v1`.
+    ///
+    /// Defaults to `false`, preserving strict public-IP SSRF protection for
+    /// configured provider `base_url` values. Setting this to `true` relaxes
+    /// only the private-address check: cloud metadata and link-local addresses
+    /// (`169.254.0.0/16`, `fe80::/10`) remain unconditionally blocked by
+    /// `SsrfPolicy` / `validate_provider_base_url`.
+    #[serde(default)]
+    pub allow_private_urls: bool,
 }
 
 impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             require_https_downloads: true,
+            allow_private_urls: false,
         }
     }
 }
@@ -3147,6 +3159,59 @@ mod tests {
                 "failed {key} assignment must leave approval unchanged"
             );
         }
+    }
+
+    #[test]
+    fn security_allow_private_urls_defaults_false_and_roundtrips() -> HermesResult<()> {
+        let defaults = SecurityConfig::default();
+        assert!(!defaults.allow_private_urls);
+        assert!(defaults.require_https_downloads);
+
+        let legacy: HermesConfig = serde_yaml_ng::from_str("model: gpt-4o\n")?;
+        assert!(!legacy.security.allow_private_urls);
+
+        let omitted: HermesConfig = serde_yaml_ng::from_str("security: {}\n")?;
+        assert!(!omitted.security.allow_private_urls);
+
+        let explicit: HermesConfig = serde_yaml_ng::from_str(concat!(
+            "provider: compatible\n",
+            "model: internal-model\n",
+            "base_url: https://10.0.0.5:443/v1\n",
+            "security:\n",
+            "  allow_private_urls: true\n",
+        ))?;
+        assert!(explicit.security.allow_private_urls);
+        assert!(explicit.security.require_https_downloads);
+        explicit.validate()?;
+
+        let yaml = serde_yaml_ng::to_string(&explicit)?;
+        let reparsed: HermesConfig = serde_yaml_ng::from_str(&yaml)?;
+        assert_eq!(reparsed, explicit);
+        assert!(reparsed.security.allow_private_urls);
+
+        let mut updated = HermesConfig::default();
+        assert!(!updated.security.allow_private_urls);
+        updated.set_dot_path("security.allow_private_urls", "true")?;
+        assert!(updated.security.allow_private_urls);
+        assert_eq!(
+            updated.get_dot_path("security.allow_private_urls")?,
+            serde_json::json!(true)
+        );
+        assert!(
+            updated
+                .set_dot_path("security.allow_private_urls", "yes")
+                .is_err()
+        );
+        assert!(updated.security.allow_private_urls);
+        updated.set_dot_path("security.allow_private_urls", "false")?;
+        assert!(!updated.security.allow_private_urls);
+
+        let malformed =
+            serde_yaml_ng::from_str::<HermesConfig>("security:\n  allow_private_urls: \"yes\"\n")
+                .unwrap_err();
+        assert!(malformed.to_string().contains("boolean"), "{malformed}");
+
+        Ok(())
     }
 
     #[test]

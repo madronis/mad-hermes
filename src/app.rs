@@ -253,7 +253,7 @@ impl Environment {
         let workspace_root = canonical_workspace()?;
         let store = self.store()?;
         let skills = self.skills();
-        let provider_router = ProviderRouter::from_config(&config, self.secrets.as_ref(), false)?;
+        let provider_router = provider_router_from_config(&config, self.secrets.as_ref())?;
         let context_window = provider_router.catalog().context_window_for(&config.model);
         let provider = provider_router.primary();
         let terminal =
@@ -341,6 +341,15 @@ impl Environment {
         self.home.ensure_layout()?;
         config.save_atomic(&self.home.config_file())
     }
+}
+
+/// Build the provider router, honoring the explicit `security.allow_private_urls`
+/// opt-in while preserving the fail-closed default.
+fn provider_router_from_config(
+    config: &HermesConfig,
+    secrets: &SecretScope,
+) -> HermesResult<ProviderRouter> {
+    ProviderRouter::from_config(config, secrets, config.security.allow_private_urls)
 }
 
 /// Fully constructed agent dependencies used by chat, ACP, and the gateway.
@@ -1815,6 +1824,62 @@ mod tests {
     fn write_test_web_dist(path: &std::path::Path) {
         std::fs::create_dir_all(path).unwrap();
         std::fs::write(path.join("index.html"), "<html></html>").unwrap();
+    }
+
+    #[test]
+    fn provider_router_honors_explicit_allow_private_urls_and_blocks_metadata() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("COMPATIBLE_API_KEY", "fixture-internal-router-key")
+            .unwrap();
+
+        // Explicit opt-in enables internal HTTPS routers for the compatible provider.
+        for private_url in [
+            "https://10.0.0.5:443/v1",
+            "https://router.internal.local:443/v1",
+        ] {
+            let yaml = format!(
+                "provider: compatible\nmodel: internal-model\nbase_url: {private_url}\nsecurity:\n  allow_private_urls: true\n"
+            );
+            let enabled: HermesConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert!(enabled.security.allow_private_urls);
+            enabled.validate().unwrap();
+            assert!(
+                super::provider_router_from_config(&enabled, &secrets).is_ok(),
+                "{private_url} must be allowed when security.allow_private_urls is true"
+            );
+
+            // The default fail-closed policy still rejects the same endpoint.
+            let mut disabled = enabled.clone();
+            disabled.security.allow_private_urls = false;
+            let Err(error) = super::provider_router_from_config(&disabled, &secrets) else {
+                panic!("{private_url} must fail closed when allow_private_urls is false");
+            };
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{private_url}: expected Security error, got {error}"
+            );
+        }
+
+        // Cloud metadata endpoints remain unconditionally blocked.
+        for metadata_url in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/",
+        ] {
+            let yaml = format!(
+                "provider: compatible\nmodel: internal-model\nbase_url: {metadata_url}\nsecurity:\n  allow_private_urls: true\n"
+            );
+            let config: HermesConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert!(config.security.allow_private_urls);
+            config.validate().unwrap();
+            let Err(error) = super::provider_router_from_config(&config, &secrets) else {
+                panic!("{metadata_url} must stay blocked when allow_private_urls is true");
+            };
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{metadata_url}: expected Security error, got {error}"
+            );
+        }
     }
 
     #[test]
