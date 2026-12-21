@@ -1293,19 +1293,55 @@ fn record_failure_transcript(
     let store = agent.store_handle();
     let mut messages = store.load_messages(session_id)?;
 
-    match messages.last().map(|message| message.role) {
-        None | Some(Role::System) => {
-            let mut user = Message::user(prompt);
-            user.ensure_uid();
-            store.append_message(session_id, &user)?;
-            messages.push(user);
+    // Results are persisted one at a time as each call finishes, so an
+    // interrupted batch can leave a contiguous run of tool results at the end
+    // with the declaring assistant turn somewhere before them. Walk back over
+    // that run to find the declaring turn and every result already on disk.
+    let trailing_tools = messages
+        .iter()
+        .rev()
+        .take_while(|message| message.role == Role::Tool)
+        .count();
+    let trailing_start = messages.len().saturating_sub(trailing_tools);
+    let mut answered: HashSet<String> = messages
+        .iter()
+        .skip(trailing_start)
+        .filter_map(|message| message.tool_call_id.clone())
+        .collect();
+
+    let declaring_index = if trailing_tools == 0 {
+        messages.len().checked_sub(1)
+    } else {
+        trailing_start.checked_sub(1)
+    };
+    let pending_calls = declaring_index
+        .and_then(|index| messages.get(index))
+        .filter(|message| message.role == Role::Assistant)
+        .map_or_else(Vec::new, |message| message.tool_calls.clone());
+
+    if pending_calls.is_empty() {
+        match messages.last().map(|message| message.role) {
+            None | Some(Role::System) => {
+                let mut user = Message::user(prompt);
+                user.ensure_uid();
+                store.append_message(session_id, &user)?;
+                messages.push(user);
+            }
+            Some(Role::Assistant) => {
+                let mut user = Message::user(
+                    "The delegated model turn failed before producing a final answer.",
+                );
+                user.ensure_uid();
+                store.append_message(session_id, &user)?;
+                messages.push(user);
+            }
+            Some(Role::User | Role::Tool) => {}
         }
-        Some(Role::Assistant) => {
-            let pending_calls = messages
-                .last()
-                .map_or_else(Vec::new, |message| message.tool_calls.clone());
-            let had_pending_calls = !pending_calls.is_empty();
-            for call in pending_calls {
+    } else {
+        for call in pending_calls {
+            // A declared call may already have produced its result before the
+            // interruption; never append a second result for the same id.
+            if answered.insert(call.id.clone()) {
                 let mut tool = Message::tool_result(
                     call.id,
                     call.name,
@@ -1315,16 +1351,7 @@ fn record_failure_transcript(
                 store.append_message(session_id, &tool)?;
                 messages.push(tool);
             }
-            if !had_pending_calls {
-                let mut user = Message::user(
-                    "The delegated model turn failed before producing a final answer.",
-                );
-                user.ensure_uid();
-                store.append_message(session_id, &user)?;
-                messages.push(user);
-            }
         }
-        Some(Role::User | Role::Tool) => {}
     }
 
     let mut failure =
@@ -2032,6 +2059,67 @@ mod tests {
         guard.disarm();
 
         assert_scoped_prompt_redacted(&harness, &child_session_id);
+    }
+
+    #[test]
+    fn interrupted_multi_tool_batch_keeps_completed_results_and_fills_gaps() {
+        let harness = parallel_harness();
+        let session = harness
+            .agent
+            .new_session("Interrupted tool batch", "cli")
+            .unwrap();
+
+        let calls = ["call_1", "call_2", "call_3"]
+            .into_iter()
+            .map(|id| hermes_core::ToolCall {
+                id: id.to_owned(),
+                name: format!("tool-{id}"),
+                arguments: json!({}),
+            })
+            .collect();
+        let mut assistant = Message::assistant("running batch", None, calls);
+        assistant.ensure_uid();
+        harness
+            .store
+            .append_message(&session.id, &assistant)
+            .unwrap();
+
+        let mut completed = Message::tool_result("call_1", "tool-call_1", "completed");
+        completed.ensure_uid();
+        harness
+            .store
+            .append_message(&session.id, &completed)
+            .unwrap();
+
+        record_failure_transcript(&harness.agent, &session.id, "prompt", "interrupted").unwrap();
+
+        let messages = harness.store.load_messages(&session.id).unwrap();
+        let tool_messages: Vec<&Message> = messages
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .collect();
+        assert_eq!(tool_messages.len(), 3);
+
+        let result_ids: Vec<&str> = tool_messages
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(result_ids, ["call_1", "call_2", "call_3"]);
+        let unique_ids: HashSet<&str> = result_ids.iter().copied().collect();
+        assert_eq!(unique_ids.len(), result_ids.len());
+
+        assert_eq!(tool_messages[0].content, "completed");
+        for (message, expected_id) in tool_messages.iter().skip(1).zip(["call_2", "call_3"]) {
+            assert_eq!(message.tool_call_id.as_deref(), Some(expected_id));
+            assert_eq!(
+                message.content,
+                "Delegated turn interrupted before this tool produced a result."
+            );
+        }
+
+        let failure = messages.last().unwrap();
+        assert_eq!(failure.role, Role::Assistant);
+        assert!(failure.content.starts_with("Subagent turn failed:"));
     }
 
     #[test]
