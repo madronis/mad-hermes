@@ -21,7 +21,7 @@ pub mod worktree;
 pub use evals::{BatchRunner, EvalCase, EvalReport, EvalResult, EvalRunner};
 pub use importer::{
     HomeImporter, ImportApplyReport, ImportArtifactKind, ImportDisposition, ImportItem,
-    ImportOptions, ImportPlan, ImportSource,
+    ImportOptions, ImportPlan, ImportSource, PythonSessionImportReport, import_python_sessions,
 };
 pub use kanban::{
     KanbanBoard, KanbanCard, KanbanCardPatch, KanbanColumn, KanbanPriority, KanbanStore, KanbanTool,

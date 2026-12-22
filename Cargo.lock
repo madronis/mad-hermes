@@ -912,6 +912,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

@@ -7,7 +7,12 @@
 //! filesystem; applying writes only planned items through an atomic `0600`
 //! temporary file published by hard link when overwrite is disabled and by
 //! rename only when replacement was explicitly requested.
+//!
+//! The same module also imports chat sessions and ordered transcripts from an
+//! upstream Python Hermes `state.db` (see [`import_python_sessions`]); the
+//! source database is opened strictly read-only and is never modified.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -15,16 +20,19 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hermes_core::SecretScope;
 use hermes_core::error::{HermesError, HermesResult};
-use hermes_core::paths::ensure_private_dir;
+use hermes_core::paths::{ensure_private_dir, open_regular_nofollow};
+use hermes_core::{Message, Role, SecretScope, SessionId, SessionMetadata, TokenUsage};
 use hermes_security::outbound_safety::{OutboundSafetyPolicy, OutboundUploadScanner};
 use hermes_security::path::PathPolicy;
 use hermes_security::redact::Redactor;
+use hermes_storage::StateStore;
+use rusqlite::{Connection, OpenFlags, Row, params};
 use serde::de::{DeserializeSeed, Deserializer, Error as DeError, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 use walkdir::WalkDir;
 
 /// Default per-file byte ceiling (`1 MiB`).
@@ -560,6 +568,733 @@ struct PendingEntry {
     kind: ImportArtifactKind,
     source_rel: String,
     unsafe_reason: Option<String>,
+}
+
+/// Outcome of one Python Hermes `state.db` session-history import.
+///
+/// Repeated imports of the same source database are strictly idempotent:
+/// every session that already exists in the target store is skipped together
+/// with all of its messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonSessionImportReport {
+    /// Sessions copied from the Python database into the target store.
+    pub imported_sessions: usize,
+    /// Sessions already present in the target store and left untouched.
+    pub skipped_sessions: usize,
+    /// Messages appended by this run.
+    pub imported_messages: usize,
+    /// Messages belonging to already-present sessions and left untouched.
+    pub skipped_messages: usize,
+}
+
+/// Columns that must exist in the Python `sessions` table.
+const PYTHON_SESSIONS_REQUIRED_COLUMNS: &[&str] = &["id", "source", "started_at"];
+/// Columns read from the Python `sessions` table when present.
+const PYTHON_SESSIONS_OPTIONAL_COLUMNS: &[&str] = &[
+    "title",
+    "model",
+    "last_activity_at",
+    "cwd",
+    "parent_session_id",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+];
+/// Columns that must exist in the Python `messages` table.
+const PYTHON_MESSAGES_REQUIRED_COLUMNS: &[&str] = &["session_id", "role", "content", "timestamp"];
+/// Columns read from the Python `messages` table when present.
+const PYTHON_MESSAGES_OPTIONAL_COLUMNS: &[&str] = &["reasoning", "tool_call_id", "tool_name"];
+/// Chunk size used while streaming the SHA-256 digest of a source database.
+const PYTHON_IMPORT_HASH_CHUNK: usize = 65_536;
+/// Messages fetched from the Python database per keyed page while importing.
+const PYTHON_IMPORT_MESSAGE_PAGE: usize = 256;
+/// Hard cap on messages imported per session, matching the transcript budget
+/// enforced by `StateStore::load_messages`.
+const PYTHON_IMPORT_MAX_MESSAGES_PER_SESSION: usize = 1_000_000;
+/// Maximum Unicode scalar values preserved in an imported session title.
+const PYTHON_IMPORT_MAX_TITLE_CHARS: usize = 200;
+/// Platform recorded for Python sessions whose `source` column is blank.
+const PYTHON_IMPORT_FALLBACK_PLATFORM: &str = "python";
+/// Result alias given to the keyed pagination column of `messages`.
+const PYTHON_IMPORT_ORDER_ALIAS: &str = "_hermes_import_order";
+
+/// Import chat sessions and ordered transcripts from an upstream Python Hermes
+/// `state.db` into `target_store`.
+///
+/// The source database is never written or opened by SQLite by pathname. It is
+/// opened once without following symlinks, copied byte-for-byte into a private
+/// `0600` temporary file while its SHA-256 digest is computed, and then
+/// re-opened to prove the file identity and digest were unchanged. SQLite then
+/// reads only the verified private copy with `immutable=1` (so no locks,
+/// journals, or `-wal`/`-shm` sidecars are created next to either file).
+/// A source carrying an uncheckpointed `-wal` sidecar is rejected before any
+/// copy starts and re-checked at every verification checkpoint, and a source
+/// that changed while being imported fails closed.
+///
+/// Python session ids, titles, sources, models, working directories, token
+/// usage, timestamps, message roles, message content, and message ordering are
+/// preserved. Every session's transcript is read and validated from the
+/// private copy before it is written atomically in a single transaction, so a
+/// malformed row never leaves a durable partial session. Sessions already
+/// present in the target store (by id) are skipped wholesale, so re-running
+/// the import adds zero duplicate sessions or messages. Python tool-call
+/// payloads, images, and compaction metadata are not carried over. Sessions
+/// are visited in `(started_at, id)` order and their messages in Python row
+/// order, so imports are deterministic.
+///
+/// # Errors
+///
+/// Returns an error when the source is missing, a symlink, or not a regular
+/// file; when it carries an uncheckpointed WAL sidecar at capture time or one
+/// appears later; when it is not a
+/// readable SQLite database carrying the expected Python `sessions` and
+/// `messages` tables; when a message carries a role the Rust transcript model
+/// does not support; when the source changes mid-import; or when writing to
+/// the target store fails.
+pub fn import_python_sessions(
+    source_db_path: &Path,
+    target_store: &StateStore,
+) -> HermesResult<PythonSessionImportReport> {
+    let snapshot = PythonStateSnapshot::capture(source_db_path)?;
+    let connection = snapshot.open_connection()?;
+    let report =
+        import_python_sessions_connection(&connection, target_store, source_db_path, &snapshot)?;
+    drop(connection);
+    snapshot.verify_source_unchanged(source_db_path)?;
+    Ok(report)
+}
+
+/// Maximum size of a Python `state.db` accepted for import (`512 MiB`).
+const PYTHON_IMPORT_MAX_DB_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum cumulative approximate transcript bytes imported for one session.
+const PYTHON_IMPORT_MAX_SESSION_BYTES: usize = 32 * 1024 * 1024;
+
+/// Filesystem identity of the source database captured when it was opened.
+#[cfg(unix)]
+type PythonFileIdentity = (u64, u64);
+/// Filesystem identity of the source database captured when it was opened.
+#[cfg(not(unix))]
+type PythonFileIdentity = ();
+
+/// A verified private snapshot of a Python `state.db`.
+///
+/// The original source is copied once into `directory/state.db` while its
+/// digest is computed, so SQLite never opens the caller-supplied pathname. The
+/// temporary directory is removed when the snapshot is dropped.
+struct PythonStateSnapshot {
+    directory: PathBuf,
+    database: PathBuf,
+    digest: String,
+    identity: PythonFileIdentity,
+}
+
+impl Drop for PythonStateSnapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+impl PythonStateSnapshot {
+    /// Capture, hash, and verify a private copy of `source`.
+    fn capture(source: &Path) -> HermesResult<Self> {
+        reject_uncheckpointed_wal(source)?;
+        let (mut file, metadata) = open_regular_nofollow(source, "Python state.db", false)?
+            .ok_or_else(|| {
+                HermesError::Validation(format!(
+                    "Python state.db does not exist: {}",
+                    source.display()
+                ))
+            })?;
+        if metadata.len() > PYTHON_IMPORT_MAX_DB_BYTES {
+            return Err(HermesError::Validation(format!(
+                "Python state.db exceeds the {PYTHON_IMPORT_MAX_DB_BYTES}-byte import cap: {}",
+                source.display()
+            )));
+        }
+        let identity = python_file_identity(&metadata);
+        let directory = unique_temp_path(&std::env::temp_dir());
+        create_private_directory_new(&directory)?;
+        let database = directory.join("state.db");
+        let captured = copy_python_state_db(&mut file, &database);
+        match captured {
+            Ok(digest) => {
+                let snapshot = Self {
+                    directory,
+                    database,
+                    digest,
+                    identity,
+                };
+                snapshot.verify_source_unchanged(source)?;
+                Ok(snapshot)
+            }
+            Err(error) => {
+                let _ = fs::remove_dir_all(&directory);
+                Err(error)
+            }
+        }
+    }
+
+    /// Open SQLite strictly read-only against the private verified copy.
+    fn open_connection(&self) -> HermesResult<Connection> {
+        let uri = sqlite_read_only_uri(&self.database)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        Connection::open_with_flags(uri, flags).map_err(python_storage_error)
+    }
+
+    /// Re-check the WAL sidecar, then re-open `source` and prove it still
+    /// matches the captured identity and digest.
+    ///
+    /// This runs after the copy, before every session commit, and at final
+    /// completion, so a `-wal` sidecar that appears or grows after the initial
+    /// pre-capture check fails closed at every checkpoint.
+    fn verify_source_unchanged(&self, source: &Path) -> HermesResult<()> {
+        reject_uncheckpointed_wal(source)?;
+        let (mut file, metadata) = open_regular_nofollow(source, "Python state.db", false)?
+            .ok_or_else(|| {
+                HermesError::Validation(format!(
+                    "Python state.db disappeared while it was being imported: {}",
+                    source.display()
+                ))
+            })?;
+        if !python_file_identity_matches(self.identity, &metadata) {
+            return Err(HermesError::Security(format!(
+                "Python state.db was replaced while it was being imported: {}",
+                source.display()
+            )));
+        }
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0_u8; PYTHON_IMPORT_HASH_CHUNK];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        if hex::encode(hasher.finalize()) != self.digest {
+            return Err(HermesError::Security(format!(
+                "Python state.db changed while it was being imported: {}",
+                source.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Append `-wal` to a database path without interpreting the path as UTF-8.
+fn python_wal_path(path: &Path) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push("-wal");
+    PathBuf::from(raw)
+}
+
+/// Refuse a source with committed-but-uncheckpointed WAL rows.
+///
+/// The import copies only the main database file. A non-empty `-wal` sidecar
+/// would hold rows that are not yet in that file, so the import fails closed
+/// instead of silently dropping them. Sidecars that are symlinks or otherwise
+/// not regular files are refused as well, because their contents cannot be
+/// verified by length; only a missing or empty regular sidecar is accepted.
+fn reject_uncheckpointed_wal(path: &Path) -> HermesResult<()> {
+    let wal = python_wal_path(path);
+    match fs::symlink_metadata(&wal) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(HermesError::Validation(format!(
+            "Python state.db has an unverifiable symbolic-link WAL sidecar; close Python Hermes \
+             or checkpoint the WAL first so committed rows are not missed: {}",
+            wal.display()
+        ))),
+        Ok(metadata) if !metadata.file_type().is_file() => Err(HermesError::Validation(format!(
+            "Python state.db has an unverifiable non-regular WAL sidecar; close Python Hermes \
+             or checkpoint the WAL first so committed rows are not missed: {}",
+            wal.display()
+        ))),
+        Ok(metadata) if metadata.len() > 0 => Err(HermesError::Validation(format!(
+            "Python state.db has an uncheckpointed WAL sidecar ({} bytes); close Python Hermes \
+             or run `PRAGMA wal_checkpoint(TRUNCATE)` first so committed WAL rows are not \
+             silently missed: {}",
+            metadata.len(),
+            wal.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Copy the already-open source file into `destination` while hashing it.
+fn copy_python_state_db(file: &mut fs::File, destination: &Path) -> HermesResult<String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut target = options.open(destination)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; PYTHON_IMPORT_HASH_CHUNK];
+    let mut total = 0_u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        if total > PYTHON_IMPORT_MAX_DB_BYTES {
+            return Err(HermesError::Validation(format!(
+                "Python state.db exceeds the {PYTHON_IMPORT_MAX_DB_BYTES}-byte import cap"
+            )));
+        }
+        hasher.update(&buffer[..read]);
+        target.write_all(&buffer[..read])?;
+    }
+    target.sync_all()?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Read the `(device, inode)` identity of a file on Unix.
+#[cfg(unix)]
+fn python_file_identity(metadata: &fs::Metadata) -> PythonFileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+/// Read the source identity on platforms without Unix inode pairs.
+#[cfg(not(unix))]
+fn python_file_identity(_metadata: &fs::Metadata) -> PythonFileIdentity {}
+
+/// Compare a captured source identity with freshly inspected metadata.
+#[cfg(unix)]
+fn python_file_identity_matches(expected: PythonFileIdentity, metadata: &fs::Metadata) -> bool {
+    python_file_identity(metadata) == expected
+}
+
+/// Compare a captured source identity on platforms without Unix inode pairs.
+#[cfg(not(unix))]
+fn python_file_identity_matches(_expected: PythonFileIdentity, _metadata: &fs::Metadata) -> bool {
+    true
+}
+
+/// Create a fresh private temporary directory, refusing an existing path.
+fn create_private_directory_new(path: &Path) -> HermesResult<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    Ok(())
+}
+
+/// Percent-encode `path` into a `file:` URI selecting `immutable=1`.
+///
+/// SQLite only honors the `immutable` query parameter through URI filenames,
+/// so every byte of the (absolutized) path that is not URI-unreserved is
+/// percent-encoded to survive SQLite's URI parser. Non-UTF-8 paths are
+/// refused on platforms without byte-oriented path handling.
+fn sqlite_read_only_uri(path: &Path) -> HermesResult<String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    #[cfg(unix)]
+    let (uri_prefix, raw_bytes): (&str, Vec<u8>) = {
+        use std::os::unix::ffi::OsStrExt;
+        ("file://", absolute.as_os_str().as_bytes().to_vec())
+    };
+    #[cfg(not(unix))]
+    let (uri_prefix, raw_bytes): (&str, Vec<u8>) = {
+        let text = absolute.as_os_str().to_str().ok_or_else(|| {
+            HermesError::Validation(format!(
+                "Python state.db path must be valid UTF-8: {}",
+                path.display()
+            ))
+        })?;
+        ("file:///", text.replace('\\', "/").into_bytes())
+    };
+    let mut uri = String::from(uri_prefix);
+    for byte in raw_bytes {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(char::from(byte));
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(uri, "%{byte:02X}");
+            }
+        }
+    }
+    uri.push_str("?immutable=1");
+    Ok(uri)
+}
+
+/// Translate a source-database read failure into a storage error.
+#[allow(clippy::needless_pass_by_value)]
+fn python_storage_error(error: rusqlite::Error) -> HermesError {
+    HermesError::Storage(format!("reading Python state.db failed: {error}"))
+}
+
+/// Copy every Python session and its ordered messages into `target_store`.
+fn import_python_sessions_connection(
+    connection: &Connection,
+    target_store: &StateStore,
+    source_path: &Path,
+    snapshot: &PythonStateSnapshot,
+) -> HermesResult<PythonSessionImportReport> {
+    let sessions_projection = python_select_projection(
+        connection,
+        "sessions",
+        PYTHON_SESSIONS_REQUIRED_COLUMNS,
+        PYTHON_SESSIONS_OPTIONAL_COLUMNS,
+    )?;
+    let messages_projection = python_select_projection(
+        connection,
+        "messages",
+        PYTHON_MESSAGES_REQUIRED_COLUMNS,
+        PYTHON_MESSAGES_OPTIONAL_COLUMNS,
+    )?;
+    let order_column = python_message_order_column(connection)?;
+    let sessions_sql =
+        format!("SELECT {sessions_projection} FROM sessions ORDER BY started_at, id");
+    let messages_sql = format!(
+        "SELECT {messages_projection}, {order_column} AS {PYTHON_IMPORT_ORDER_ALIAS} \
+         FROM messages WHERE session_id = ?1 \
+         AND (?2 IS NULL OR {order_column} > ?2) \
+         ORDER BY {order_column} LIMIT {PYTHON_IMPORT_MESSAGE_PAGE}"
+    );
+
+    let mut report = PythonSessionImportReport::default();
+    let mut sessions_statement = connection
+        .prepare(&sessions_sql)
+        .map_err(python_storage_error)?;
+    let mut sessions_rows = sessions_statement.query([]).map_err(python_storage_error)?;
+    while let Some(row) = sessions_rows.next().map_err(python_storage_error)? {
+        let metadata = python_session_metadata_from_row(row)?;
+        if target_store.get_session(&metadata.id)?.is_some() {
+            report.skipped_sessions += 1;
+            report.skipped_messages += python_message_count(connection, metadata.id.as_str())?;
+            continue;
+        }
+        let messages = load_python_session_messages(connection, &messages_sql, &metadata)?;
+        snapshot.verify_source_unchanged(source_path)?;
+        if target_store.import_session_atomic(&metadata, &messages)? {
+            report.imported_sessions += 1;
+            report.imported_messages += messages.len();
+        } else {
+            report.skipped_sessions += 1;
+            report.skipped_messages += messages.len();
+        }
+    }
+    Ok(report)
+}
+
+/// Count the messages one Python session carries in the source database.
+fn python_message_count(connection: &Connection, session_id: &str) -> HermesResult<usize> {
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .map_err(python_storage_error)?;
+    usize::try_from(count).map_err(|_| {
+        HermesError::Storage("Python state.db reported a negative message count".to_owned())
+    })
+}
+
+/// Approximate the in-memory bytes one imported message occupies.
+fn python_message_budget_bytes(message: &Message) -> usize {
+    message
+        .content
+        .len()
+        .saturating_add(message.reasoning.as_deref().map_or(0, str::len))
+        .saturating_add(message.tool_call_id.as_deref().map_or(0, str::len))
+        .saturating_add(message.name.as_deref().map_or(0, str::len))
+}
+
+/// Read and validate every message of one Python session from the private copy.
+///
+/// The one-million-row cap and 32 MiB transcript budget are checked before the
+/// caller writes anything to `target_store`, so a failure here cannot leave a
+/// partial session behind.
+fn load_python_session_messages(
+    connection: &Connection,
+    messages_sql: &str,
+    metadata: &SessionMetadata,
+) -> HermesResult<Vec<Message>> {
+    let total = python_message_count(connection, metadata.id.as_str())?;
+    if total > PYTHON_IMPORT_MAX_MESSAGES_PER_SESSION {
+        return Err(HermesError::Validation(format!(
+            "Python session {} carries {total} messages, above the \
+             {PYTHON_IMPORT_MAX_MESSAGES_PER_SESSION}-message import cap",
+            metadata.id
+        )));
+    }
+    let mut statement = connection
+        .prepare(messages_sql)
+        .map_err(python_storage_error)?;
+    let mut messages = Vec::new();
+    let mut last_order: Option<i64> = None;
+    let mut used_bytes = 0_usize;
+    loop {
+        let page: Vec<(i64, Message)> = {
+            let mut rows = statement
+                .query(params![metadata.id.as_str(), last_order])
+                .map_err(python_storage_error)?;
+            let mut collected = Vec::new();
+            while let Some(row) = rows.next().map_err(python_storage_error)? {
+                collected.push(python_message_from_row(row)?);
+            }
+            collected
+        };
+        let Some(last_seen_order) = page.last().map(|(order, _)| *order) else {
+            break;
+        };
+        let page_len = page.len();
+        for (_, message) in page {
+            used_bytes = used_bytes.saturating_add(python_message_budget_bytes(&message));
+            if used_bytes > PYTHON_IMPORT_MAX_SESSION_BYTES {
+                return Err(HermesError::Validation(format!(
+                    "Python session {} transcript exceeds the \
+                     {PYTHON_IMPORT_MAX_SESSION_BYTES}-byte import budget",
+                    metadata.id
+                )));
+            }
+            messages.push(message);
+        }
+        if page_len < PYTHON_IMPORT_MESSAGE_PAGE {
+            break;
+        }
+        last_order = Some(last_seen_order);
+    }
+    Ok(messages)
+}
+
+/// Build the `SELECT` column list for one Python table.
+///
+/// Required columns must exist or the import fails closed; optional columns
+/// are replaced by `NULL AS <name>` so row readers can always address every
+/// column by name regardless of which Python schema version produced the file.
+fn python_select_projection(
+    connection: &Connection,
+    table: &str,
+    required: &[&str],
+    optional: &[&str],
+) -> HermesResult<String> {
+    let available = python_table_columns(connection, table)?;
+    for column in required {
+        if !available.contains(*column) {
+            return Err(HermesError::Validation(format!(
+                "Python state.db {table} table is missing required column '{column}'"
+            )));
+        }
+    }
+    let mut columns: Vec<String> = required.iter().map(|column| (*column).to_owned()).collect();
+    columns.extend(optional.iter().map(|column| {
+        if available.contains(*column) {
+            (*column).to_owned()
+        } else {
+            format!("NULL AS {column}")
+        }
+    }));
+    Ok(columns.join(", "))
+}
+
+/// Column names present on one Python table (empty when the table is absent).
+fn python_table_columns(connection: &Connection, table: &str) -> HermesResult<BTreeSet<String>> {
+    let mut statement = connection
+        .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+        .map_err(python_storage_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(python_storage_error)?;
+    let mut names = BTreeSet::new();
+    for row in rows {
+        names.insert(row.map_err(python_storage_error)?);
+    }
+    Ok(names)
+}
+
+/// Resolve the row-ordering column for the Python `messages` table.
+///
+/// Prefers the explicit `id` column and falls back to SQLite's implicit
+/// `rowid`; both are monotonically increasing insertion stamps, so either one
+/// preserves the Python transcript order.
+fn python_message_order_column(connection: &Connection) -> HermesResult<String> {
+    let available = python_table_columns(connection, "messages")?;
+    if available.contains("id") {
+        Ok("id".to_owned())
+    } else {
+        Ok("rowid".to_owned())
+    }
+}
+
+/// Read one Python `sessions` row into target-store session metadata.
+fn python_session_metadata_from_row(row: &Row<'_>) -> HermesResult<SessionMetadata> {
+    let id: String = row.get("id").map_err(python_storage_error)?;
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(HermesError::Validation(
+            "Python session row has a blank id".to_owned(),
+        ));
+    }
+    let source: String = row.get("source").map_err(python_storage_error)?;
+    let title: Option<String> = row.get("title").map_err(python_storage_error)?;
+    let model: Option<String> = row.get("model").map_err(python_storage_error)?;
+    let cwd: Option<String> = row.get("cwd").map_err(python_storage_error)?;
+    let parent_session_id: Option<String> =
+        row.get("parent_session_id").map_err(python_storage_error)?;
+    let started_at: f64 = row.get("started_at").map_err(python_storage_error)?;
+    let last_activity_at: Option<f64> =
+        row.get("last_activity_at").map_err(python_storage_error)?;
+    let input_tokens: Option<i64> = row.get("input_tokens").map_err(python_storage_error)?;
+    let output_tokens: Option<i64> = row.get("output_tokens").map_err(python_storage_error)?;
+    let cache_read_tokens: Option<i64> =
+        row.get("cache_read_tokens").map_err(python_storage_error)?;
+    let cache_write_tokens: Option<i64> = row
+        .get("cache_write_tokens")
+        .map_err(python_storage_error)?;
+    let reasoning_tokens: Option<i64> =
+        row.get("reasoning_tokens").map_err(python_storage_error)?;
+
+    Ok(SessionMetadata {
+        id: SessionId(id.to_owned()),
+        title: python_session_title(title, id),
+        platform: python_session_platform(&source),
+        // The Python schema does not record the model provider used for a
+        // session; the field stays empty rather than guessing one.
+        provider: String::new(),
+        model: model.unwrap_or_default().trim().to_owned(),
+        cwd: cwd.unwrap_or_default().trim().to_owned(),
+        parent_session_id: parent_session_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(SessionId),
+        usage: TokenUsage {
+            input_tokens: python_nonnegative_u64(input_tokens),
+            output_tokens: python_nonnegative_u64(output_tokens),
+            cache_read_tokens: python_nonnegative_u64(cache_read_tokens),
+            cache_write_tokens: python_nonnegative_u64(cache_write_tokens),
+            reasoning_tokens: python_nonnegative_u64(reasoning_tokens),
+        },
+        message_count: 0,
+        created_at: python_unix_seconds(started_at, "session started_at")?,
+        updated_at: match last_activity_at {
+            Some(value) => python_unix_seconds(value, "session last_activity_at")?,
+            None => python_unix_seconds(started_at, "session started_at")?,
+        },
+    })
+}
+
+/// Sanitize a Python session title, deriving a fallback from the session id.
+fn python_session_title(raw: Option<String>, id: &str) -> String {
+    let sanitized: String = raw
+        .unwrap_or_default()
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        format!("Python session {id}")
+    } else {
+        collapsed
+            .chars()
+            .take(PYTHON_IMPORT_MAX_TITLE_CHARS)
+            .collect()
+    }
+}
+
+/// Sanitize a Python session `source` into a target platform label.
+fn python_session_platform(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        PYTHON_IMPORT_FALLBACK_PLATFORM.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Clamp an optional Python token counter into a nonnegative `u64`.
+fn python_nonnegative_u64(value: Option<i64>) -> u64 {
+    u64::try_from(value.unwrap_or(0).max(0)).unwrap_or(0)
+}
+
+/// Convert Python's Unix-epoch `REAL` seconds into an [`OffsetDateTime`].
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn python_unix_seconds(value: f64, label: &str) -> HermesResult<OffsetDateTime> {
+    if !value.is_finite() {
+        return Err(HermesError::Validation(format!(
+            "Python {label} timestamp is not finite: {value}"
+        )));
+    }
+    let nanos = value * 1_000_000_000.0;
+    OffsetDateTime::from_unix_timestamp_nanos(nanos as i128).map_err(|_| {
+        HermesError::Validation(format!("Python {label} timestamp is out of range: {value}"))
+    })
+}
+
+/// Map a Python message role onto the Rust transcript role.
+fn python_role(raw: &str) -> HermesResult<Role> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "system" => Ok(Role::System),
+        "user" => Ok(Role::User),
+        "assistant" => Ok(Role::Assistant),
+        "tool" => Ok(Role::Tool),
+        other => Err(HermesError::Validation(format!(
+            "Python message role '{other}' has no Rust Hermes equivalent"
+        ))),
+    }
+}
+
+/// Read one Python `messages` row, paired with its pagination order key.
+fn python_message_from_row(row: &Row<'_>) -> HermesResult<(i64, Message)> {
+    let ordering_id: i64 = row
+        .get(PYTHON_IMPORT_ORDER_ALIAS)
+        .map_err(python_storage_error)?;
+    let role: String = row.get("role").map_err(python_storage_error)?;
+    let content: Option<String> = row.get("content").map_err(python_storage_error)?;
+    let timestamp: f64 = row.get("timestamp").map_err(python_storage_error)?;
+    let reasoning: Option<String> = row.get("reasoning").map_err(python_storage_error)?;
+    let tool_call_id: Option<String> = row.get("tool_call_id").map_err(python_storage_error)?;
+    let tool_name: Option<String> = row.get("tool_name").map_err(python_storage_error)?;
+    Ok((
+        ordering_id,
+        Message {
+            role: python_role(&role)?,
+            content: content.unwrap_or_default(),
+            images: Vec::new(),
+            videos: Vec::new(),
+            reasoning,
+            tool_calls: Vec::new(),
+            tool_call_id,
+            name: tool_name,
+            display_kind: None,
+            uid: None,
+            created_at: python_unix_seconds(timestamp, "message timestamp")?,
+        },
+    ))
 }
 
 /// Canonical target root used for path validation.
@@ -5342,5 +6077,424 @@ mod tests {
         assert!(scrubbed.contains("SAFE_SETTING=plain"));
         assert!(scrubbed.contains("PLACEHOLDER_VALUE=${API_KEY}"));
         assert_eq!(scrubbed.matches(REDACTED_ENV_VALUE).count(), 2);
+    }
+
+    fn create_python_tables(connection: &Connection) {
+        connection
+            .execute_batch(
+                "CREATE TABLE sessions (
+                     id TEXT PRIMARY KEY,
+                     source TEXT NOT NULL,
+                     model TEXT,
+                     title TEXT,
+                     started_at REAL NOT NULL,
+                     last_activity_at REAL,
+                     cwd TEXT,
+                     parent_session_id TEXT,
+                     input_tokens INTEGER DEFAULT 0,
+                     output_tokens INTEGER DEFAULT 0,
+                     cache_read_tokens INTEGER DEFAULT 0,
+                     cache_write_tokens INTEGER DEFAULT 0,
+                     reasoning_tokens INTEGER DEFAULT 0,
+                     display_name TEXT,
+                     archived INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                     role TEXT NOT NULL,
+                     content TEXT,
+                     timestamp REAL NOT NULL,
+                     reasoning TEXT,
+                     tool_call_id TEXT,
+                     tool_name TEXT,
+                     active INTEGER NOT NULL DEFAULT 1,
+                     compacted INTEGER NOT NULL DEFAULT 0,
+                     display_kind TEXT
+                 );",
+            )
+            .unwrap();
+    }
+
+    fn write_python_state_db(path: &Path) {
+        let connection = Connection::open(path).unwrap();
+        create_python_tables(&connection);
+        connection
+            .execute_batch(
+                "INSERT INTO sessions (id, source, model, title, started_at, last_activity_at, \
+                 cwd, input_tokens, output_tokens)
+                 VALUES ('py-alpha', 'cli', 'gpt-oss-120b', 'Alpha chat', 1700000000.5, \
+                 1700006000.25, '/tmp/py', 11, 22);
+                 INSERT INTO messages (id, session_id, role, content, timestamp)
+                 VALUES (1, 'py-alpha', 'user', 'hello from python', 1700000000.75);
+                 INSERT INTO messages (id, session_id, role, content, timestamp)
+                 VALUES (2, 'py-alpha', 'assistant', 'hi from python hermes', 1700000001.25);
+                 INSERT INTO sessions (id, source, model, title, started_at, last_activity_at, \
+                 cwd, parent_session_id)
+                 VALUES ('py-beta', 'telegram', NULL, NULL, 1700010000.0, NULL, NULL, 'py-alpha');
+                 INSERT INTO messages (id, session_id, role, content, timestamp)
+                 VALUES (3, 'py-beta', 'system', 'you are hermes', 1700010000.5);
+                 INSERT INTO messages (id, session_id, role, content, timestamp)
+                 VALUES (4, 'py-beta', 'user', 'run the tool', 1700010001.0);
+                 INSERT INTO messages (id, session_id, role, content, timestamp, reasoning)
+                 VALUES (5, 'py-beta', 'assistant', 'calling now', 1700010002.0, 'thinking hard');
+                 INSERT INTO messages (id, session_id, role, content, timestamp, tool_call_id, \
+                 tool_name)
+                 VALUES (6, 'py-beta', 'tool', '42', 1700010003.0, 'call-7', 'weather');",
+            )
+            .unwrap();
+    }
+
+    fn python_session_id(raw: &str) -> SessionId {
+        SessionId(raw.to_owned())
+    }
+
+    #[test]
+    fn python_session_import_copies_rows_and_leaves_source_untouched() {
+        let directory = tempdir().unwrap();
+        let source_db = directory.path().join("state.db");
+        write_python_state_db(&source_db);
+        let before = fs::read(&source_db).unwrap();
+
+        let store = StateStore::open_in_memory().unwrap();
+        let report = import_python_sessions(&source_db, &store).unwrap();
+        assert_eq!(report.imported_sessions, 2);
+        assert_eq!(report.skipped_sessions, 0);
+        assert_eq!(report.imported_messages, 6);
+        assert_eq!(report.skipped_messages, 0);
+
+        let alpha = store
+            .get_session(&python_session_id("py-alpha"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(alpha.title, "Alpha chat");
+        assert_eq!(alpha.platform, "cli");
+        assert_eq!(alpha.provider, "");
+        assert_eq!(alpha.model, "gpt-oss-120b");
+        assert_eq!(alpha.cwd, "/tmp/py");
+        assert_eq!(alpha.parent_session_id, None);
+        assert_eq!(alpha.usage.input_tokens, 11);
+        assert_eq!(alpha.usage.output_tokens, 22);
+        assert_eq!(alpha.message_count, 2);
+        assert_eq!(alpha.created_at.unix_timestamp(), 1_700_000_000);
+        assert_eq!(alpha.updated_at.unix_timestamp(), 1_700_006_000);
+
+        let beta = store
+            .get_session(&python_session_id("py-beta"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(beta.title, "Python session py-beta");
+        assert_eq!(beta.platform, "telegram");
+        assert_eq!(beta.model, "");
+        assert_eq!(beta.parent_session_id, Some(python_session_id("py-alpha")));
+
+        let alpha_messages = store.load_messages(&python_session_id("py-alpha")).unwrap();
+        assert_eq!(alpha_messages.len(), 2);
+        assert_eq!(alpha_messages[0].role, Role::User);
+        assert_eq!(alpha_messages[0].content, "hello from python");
+        assert_eq!(alpha_messages[0].created_at.unix_timestamp(), 1_700_000_000);
+        assert_eq!(alpha_messages[1].role, Role::Assistant);
+        assert_eq!(alpha_messages[1].content, "hi from python hermes");
+
+        let beta_messages = store.load_messages(&python_session_id("py-beta")).unwrap();
+        assert_eq!(beta_messages.len(), 4);
+        assert_eq!(beta_messages[0].role, Role::System);
+        assert_eq!(beta_messages[1].role, Role::User);
+        assert_eq!(beta_messages[2].role, Role::Assistant);
+        assert_eq!(beta_messages[2].reasoning.as_deref(), Some("thinking hard"));
+        assert_eq!(beta_messages[3].role, Role::Tool);
+        assert_eq!(beta_messages[3].content, "42");
+        assert_eq!(beta_messages[3].tool_call_id.as_deref(), Some("call-7"));
+        assert_eq!(beta_messages[3].name.as_deref(), Some("weather"));
+
+        // The Python database is byte-for-byte unchanged and grew no sidecars.
+        assert_eq!(fs::read(&source_db).unwrap(), before);
+        assert!(!directory.path().join("state.db-wal").exists());
+        assert!(!directory.path().join("state.db-shm").exists());
+        assert!(!directory.path().join("state.db-journal").exists());
+    }
+
+    #[test]
+    fn python_session_import_second_run_is_strictly_idempotent() {
+        let directory = tempdir().unwrap();
+        let source_db = directory.path().join("state.db");
+        write_python_state_db(&source_db);
+
+        let store = StateStore::open_in_memory().unwrap();
+        let first = import_python_sessions(&source_db, &store).unwrap();
+        assert_eq!(first.imported_sessions, 2);
+        assert_eq!(first.imported_messages, 6);
+        assert_eq!(first.skipped_sessions, 0);
+        assert_eq!(first.skipped_messages, 0);
+
+        let second = import_python_sessions(&source_db, &store).unwrap();
+        assert_eq!(second.imported_sessions, 0);
+        assert_eq!(second.imported_messages, 0);
+        assert_eq!(second.skipped_sessions, 2);
+        assert_eq!(second.skipped_messages, 6);
+
+        assert_eq!(store.count_sessions().unwrap(), 2);
+        assert_eq!(
+            store
+                .load_messages(&python_session_id("py-alpha"))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn python_session_import_pages_large_transcripts_in_order() {
+        let directory = tempdir().unwrap();
+        let source_db = directory.path().join("state.db");
+        {
+            let connection = Connection::open(&source_db).unwrap();
+            create_python_tables(&connection);
+            connection
+                .execute(
+                    "INSERT INTO sessions (id, source, started_at)
+                     VALUES ('py-wide', 'cli', 1700000000.0)",
+                    [],
+                )
+                .unwrap();
+            for index in 0..700 {
+                connection
+                    .execute(
+                        "INSERT INTO messages (session_id, role, content, timestamp)
+                         VALUES ('py-wide', 'user', ?1, 1700000000.0)",
+                        params![format!("message-{index}")],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let store = StateStore::open_in_memory().unwrap();
+        let report = import_python_sessions(&source_db, &store).unwrap();
+        assert_eq!(report.imported_sessions, 1);
+        assert_eq!(report.imported_messages, 700);
+
+        let messages = store.load_messages(&python_session_id("py-wide")).unwrap();
+        assert_eq!(messages.len(), 700);
+        assert_eq!(messages[0].content, "message-0");
+        assert_eq!(messages[255].content, "message-255");
+        assert_eq!(messages[256].content, "message-256");
+        assert_eq!(messages[699].content, "message-699");
+    }
+
+    #[test]
+    fn python_session_import_rejects_unrelated_sqlite_databases() {
+        let directory = tempdir().unwrap();
+        let foreign_db = directory.path().join("foreign.db");
+        {
+            let connection = Connection::open(&foreign_db).unwrap();
+            connection
+                .execute_batch("CREATE TABLE unrelated (payload INTEGER);")
+                .unwrap();
+        }
+
+        let store = StateStore::open_in_memory().unwrap();
+        let error = import_python_sessions(&foreign_db, &store).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Validation(message)
+                    if message.contains("missing required column")
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn python_session_import_refuses_symlink_and_missing_sources() {
+        let directory = tempdir().unwrap();
+        let real_db = directory.path().join("real-state.db");
+        write_python_state_db(&real_db);
+        let symlink_db = directory.path().join("linked-state.db");
+        std::os::unix::fs::symlink(&real_db, &symlink_db).unwrap();
+
+        let store = StateStore::open_in_memory().unwrap();
+        assert!(matches!(
+            import_python_sessions(&symlink_db, &store),
+            Err(HermesError::Security(_))
+        ));
+        assert!(matches!(
+            import_python_sessions(&directory.path().join("missing.db"), &store),
+            Err(HermesError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn python_session_import_malformed_page_two_leaves_no_partial_session() {
+        let directory = tempdir().unwrap();
+        let source_db = directory.path().join("state.db");
+        {
+            let connection = Connection::open(&source_db).unwrap();
+            create_python_tables(&connection);
+            connection
+                .execute(
+                    "INSERT INTO sessions (id, source, started_at)
+                     VALUES ('py-page-two', 'cli', 1700000000.0)",
+                    [],
+                )
+                .unwrap();
+            for index in 0..300 {
+                let role = if index == 257 { "not-a-role" } else { "user" };
+                connection
+                    .execute(
+                        "INSERT INTO messages (session_id, role, content, timestamp)
+                         VALUES ('py-page-two', ?1, ?2, 1700000000.0)",
+                        params![role, format!("message-{index}")],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let store = StateStore::open_in_memory().unwrap();
+        let error = import_python_sessions(&source_db, &store).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Validation(message) if message.contains("not-a-role")
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            store
+                .get_session(&python_session_id("py-page-two"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.count_sessions().unwrap(), 0);
+
+        {
+            let connection = Connection::open(&source_db).unwrap();
+            connection
+                .execute(
+                    "UPDATE messages SET role = 'user' WHERE role = 'not-a-role'",
+                    [],
+                )
+                .unwrap();
+        }
+        let report = import_python_sessions(&source_db, &store).unwrap();
+        assert_eq!(report.imported_sessions, 1);
+        assert_eq!(report.imported_messages, 300);
+        assert_eq!(
+            store
+                .load_messages(&python_session_id("py-page-two"))
+                .unwrap()
+                .len(),
+            300
+        );
+    }
+
+    #[test]
+    fn python_session_import_rejects_nonempty_wal_sidecar() {
+        let directory = tempdir().unwrap();
+        let source_db = directory.path().join("state.db");
+        write_python_state_db(&source_db);
+        let before = fs::read(&source_db).unwrap();
+        let wal = python_wal_path(&source_db);
+        fs::write(&wal, b"uncheckpointed rows").unwrap();
+        let wal_before = fs::read(&wal).unwrap();
+
+        let store = StateStore::open_in_memory().unwrap();
+        let error = import_python_sessions(&source_db, &store).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Validation(message)
+                    if message.contains("WAL") && message.contains("checkpoint")
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(store.count_sessions().unwrap(), 0);
+        assert_eq!(fs::read(&source_db).unwrap(), before);
+        assert_eq!(fs::read(&wal).unwrap(), wal_before);
+    }
+
+    #[test]
+    fn python_state_snapshot_rejects_wal_created_after_capture() {
+        let directory = tempdir().unwrap();
+        let source_db = directory.path().join("state.db");
+        write_python_state_db(&source_db);
+
+        let snapshot = PythonStateSnapshot::capture(&source_db).unwrap();
+        let wal = python_wal_path(&source_db);
+        fs::write(&wal, b"late uncheckpointed rows").unwrap();
+        let error = snapshot.verify_source_unchanged(&source_db).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Validation(message)
+                    if message.contains("WAL") && message.contains("checkpoint")
+            ),
+            "unexpected error: {error:?}"
+        );
+
+        // A 0-byte WAL holds no committed rows and stays acceptable.
+        fs::write(&wal, b"").unwrap();
+        snapshot.verify_source_unchanged(&source_db).unwrap();
+    }
+
+    #[test]
+    fn python_session_import_accepts_empty_wal_sidecar() {
+        let directory = tempdir().unwrap();
+        let source_db = directory.path().join("state.db");
+        write_python_state_db(&source_db);
+        let wal = python_wal_path(&source_db);
+        fs::write(&wal, b"").unwrap();
+
+        let store = StateStore::open_in_memory().unwrap();
+        let report = import_python_sessions(&source_db, &store).unwrap();
+        assert_eq!(report.imported_sessions, 2);
+        assert_eq!(report.imported_messages, 6);
+        assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn python_session_import_rejects_symlink_wal_sidecar() {
+        let directory = tempdir().unwrap();
+        let source_db = directory.path().join("state.db");
+        write_python_state_db(&source_db);
+        let wal = python_wal_path(&source_db);
+        let decoy = directory.path().join("decoy-wal");
+        fs::write(&decoy, b"redirected rows").unwrap();
+        std::os::unix::fs::symlink(&decoy, &wal).unwrap();
+
+        let store = StateStore::open_in_memory().unwrap();
+        let error = import_python_sessions(&source_db, &store).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Validation(message)
+                    if message.contains("WAL") && message.contains("symbolic-link")
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(store.count_sessions().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn python_session_import_rejects_non_regular_wal_sidecar() {
+        let directory = tempdir().unwrap();
+        let source_db = directory.path().join("state.db");
+        write_python_state_db(&source_db);
+        let wal = python_wal_path(&source_db);
+        let _socket = std::os::unix::net::UnixListener::bind(&wal).unwrap();
+
+        let store = StateStore::open_in_memory().unwrap();
+        let error = import_python_sessions(&source_db, &store).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Validation(message)
+                    if message.contains("WAL") && message.contains("non-regular")
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(store.count_sessions().unwrap(), 0);
     }
 }

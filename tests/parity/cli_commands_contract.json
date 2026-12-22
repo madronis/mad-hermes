@@ -81,6 +81,9 @@
       "platforms",
       "serve"
     ],
+    "hermes import": [
+      "sessions"
+    ],
     "hermes kanban": [
       "create",
       "delete",
@@ -309,6 +312,10 @@
     ],
     [
       "import"
+    ],
+    [
+      "import",
+      "sessions"
     ],
     [
       "kanban"
@@ -4172,6 +4179,14 @@
         "import"
       ],
       "classification": "diverged"
+    },
+    {
+      "name": "local_import_sessions",
+      "path": [
+        "import",
+        "sessions"
+      ],
+      "classification": "local_only"
     },
     {
       "name": "upstream_insights",

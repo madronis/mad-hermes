@@ -521,7 +521,7 @@ fn inspect_database_ownership(conn: &Connection) -> HermesResult<DatabaseOwnersh
             "database belongs to a different application (application_id mismatch: found \
              0x{app_id:08X}, expected Hermes Rust application_id \
              0x{HERMES_RUST_APPLICATION_ID:08X}); it must not be migrated in place - perform a \
-             read-only import instead"
+             read-only import with `hermes import sessions --from <PATH>` instead"
         )));
     }
 
@@ -536,7 +536,7 @@ fn inspect_database_ownership(conn: &Connection) -> HermesResult<DatabaseOwnersh
         "database belongs to a different application: PRAGMA application_id is 0 and its \
          existing tables are not a recognized Rust Hermes schema (expected a valid \
          schema_version table and Rust Hermes core tables); it must not be migrated in place - \
-         perform a read-only import instead"
+         perform a read-only import with `hermes import sessions --from <PATH>` instead"
             .to_owned(),
     ))
 }

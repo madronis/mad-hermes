@@ -195,7 +195,8 @@ pub(crate) enum Command {
     /// Inspect and serve the React 19 web dashboard.
     #[command(subcommand)]
     Web(WebCommand),
-    /// Import instructions, memory, skills, and MCP configuration from another agent home.
+    /// Import instructions, memory, skills, and MCP configuration from another
+    /// agent home, or chat sessions from a Python Hermes `state.db`.
     Import(ImportArguments),
     /// Check the health of the active profile without exposing secrets.
     Doctor,
@@ -233,15 +234,20 @@ pub(crate) struct ChatArguments {
 ///
 /// Every flag defaults to the safe choice: the command plans a dry run, blocks
 /// secret-bearing files, and never replaces existing targets unless asked.
+///
+/// The agent-home flags carry defaults so the optional
+/// [`ImportCommand::Sessions`] subcommand can be invoked on its own; the flat
+/// `hermes import --from <SOURCE> <SOURCE_DIR>` form behaves exactly as
+/// before.
 #[derive(Debug, clap::Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ImportArguments {
     /// External agent home format to read.
-    #[arg(long, value_enum, value_name = "SOURCE")]
+    #[arg(long, value_enum, value_name = "SOURCE", default_value = "hermes")]
     pub(crate) from: ImportSourceArg,
 
     /// Path to the source agent home directory.
-    #[arg(value_name = "SOURCE_DIR")]
+    #[arg(value_name = "SOURCE_DIR", default_value = "")]
     pub(crate) source_dir: PathBuf,
 
     /// Write the import; without this flag the command only prints the plan.
@@ -262,6 +268,27 @@ pub(crate) struct ImportArguments {
     /// for this subcommand; this field mirrors it for direct construction.
     #[arg(skip)]
     pub(crate) json: bool,
+
+    /// Optional subcommand; `hermes import sessions --from <PATH>` imports an
+    /// upstream Python Hermes `state.db` read-only.
+    #[command(subcommand)]
+    pub(crate) command: Option<ImportCommand>,
+}
+
+/// Subcommands of `hermes import`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum ImportCommand {
+    /// Import chat sessions and ordered transcripts from an upstream Python
+    /// Hermes `state.db` without writing to it.
+    Sessions(ImportSessionsArguments),
+}
+
+/// Arguments for `hermes import sessions`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ImportSessionsArguments {
+    /// Path to the upstream Python Hermes `state.db` (opened strictly read-only).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) from: PathBuf,
 }
 
 /// External agent home formats accepted by `hermes import --from`.

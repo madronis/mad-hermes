@@ -21,6 +21,7 @@ use hermes_core::{
 use hermes_cron::{
     CronExpr, CronScheduler, DeliveryQueue, JobExecutor, MissedRunPolicy, parse_schedule_input,
 };
+use hermes_ecosystem::import_python_sessions;
 use hermes_gateway::telegram_media::DEFAULT_TELEGRAM_MEDIA_CACHE_BYTES;
 use hermes_gateway::{
     A2ARuntimeConfig, DEFAULT_MAX_SLACK_SEEN_ENVELOPES, GatewayApprovalBroker, GatewayState,
@@ -54,9 +55,9 @@ use crate::output::{
 };
 use crate::{
     BackupCommand, ChatArguments, CheckpointsCommand, Cli, Command, ConfigCommand, CronCommand,
-    GatewayCommand, McpAddArguments, McpCommand, MemoryCommand, ModelCommand, PairingCommand,
-    ProfileCommand, SessionExportFormat, SessionsCommand, SkillsCommand, ThemeCommand,
-    ToolsCommand, commands_extra, doctor,
+    GatewayCommand, ImportCommand, ImportSessionsArguments, McpAddArguments, McpCommand,
+    MemoryCommand, ModelCommand, PairingCommand, ProfileCommand, SessionExportFormat,
+    SessionsCommand, SkillsCommand, ThemeCommand, ToolsCommand, commands_extra, doctor,
 };
 
 /// Maximum Unicode scalar values accepted for `sessions fork --title`.
@@ -145,9 +146,17 @@ pub(crate) async fn execute(cli: &Cli, output: &mut dyn Write) -> HermesResult<(
         }
         Some(Command::Voice(command)) => commands_extra::run_voice(cli, command, &mut printer),
         Some(Command::Web(command)) => commands_extra::run_web(cli, command, &mut printer).await,
-        Some(Command::Import(arguments)) => {
-            commands_extra::handle_import(cli, arguments, &mut printer)
-        }
+        Some(Command::Import(arguments)) => match &arguments.command {
+            Some(ImportCommand::Sessions(sessions_arguments)) => {
+                handle_import_sessions(cli, sessions_arguments, &mut printer)
+            }
+            None if arguments.source_dir.as_os_str().is_empty() => Err(HermesError::Validation(
+                "import source directory is required; pass SOURCE_DIR, or import a Python \
+                 Hermes database with `hermes import sessions --from <PATH>`"
+                    .to_owned(),
+            )),
+            None => commands_extra::handle_import(cli, arguments, &mut printer),
+        },
         Some(Command::Doctor) => doctor::execute(cli, &mut printer),
         Some(Command::Status) => run_status(cli, &mut printer),
         Some(Command::Backup(command)) => run_backup(cli, command, &mut printer),
@@ -743,6 +752,51 @@ fn cmp_checkpoint(left: &CheckpointInfo, right: &CheckpointInfo) -> Ordering {
         .cmp(&right.turn)
         .then_with(|| left.created_at_epoch_secs.cmp(&right.created_at_epoch_secs))
         .then_with(|| left.id.cmp(&right.id))
+}
+
+/// Import chat sessions and transcripts from an upstream Python Hermes
+/// `state.db` into the active profile's store.
+///
+/// The source database is opened strictly read-only (see
+/// [`import_python_sessions`]); sessions already present in the store are
+/// skipped, so re-running the command is idempotent.
+fn handle_import_sessions(
+    cli: &Cli,
+    arguments: &ImportSessionsArguments,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
+    let environment = Environment::load(cli)?;
+    let store = environment.store()?;
+    let report = import_python_sessions(&arguments.from, &store)
+        .map_err(|error| redact_cli_error(error, &environment.secrets))?;
+    let target_db = environment.home.db_file();
+    let source_db =
+        redact_display_text(&arguments.from.display().to_string(), &environment.secrets);
+    let target_db = redact_display_text(&target_db.display().to_string(), &environment.secrets);
+
+    if printer.json {
+        printer.value(&json!({
+            "source_db": source_db,
+            "target_db": target_db,
+            "counts": {
+                "imported_sessions": report.imported_sessions,
+                "skipped_sessions": report.skipped_sessions,
+                "imported_messages": report.imported_messages,
+                "skipped_messages": report.skipped_messages,
+            },
+        }))
+    } else {
+        printer.line(&format!(
+            "Imported {} session(s) with {} message(s); skipped {} existing session(s) \
+             with {} message(s).",
+            report.imported_sessions,
+            report.imported_messages,
+            report.skipped_sessions,
+            report.skipped_messages
+        ))?;
+        printer.line(&format!("Source database: {source_db}"))?;
+        printer.line(&format!("Target database: {target_db}"))
+    }
 }
 
 async fn run_checkpoints(

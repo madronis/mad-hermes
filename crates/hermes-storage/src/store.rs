@@ -1510,6 +1510,77 @@ impl StateStore {
         Ok(row_id)
     }
 
+    /// Atomically import one complete session and its transcript.
+    ///
+    /// Inside a single `IMMEDIATE` transaction this checks whether `meta.id`
+    /// already exists and returns `Ok(false)` without writing anything when it
+    /// does. Otherwise the session row and every message are inserted in order,
+    /// the session's original `updated_at` is restored, and the transaction is
+    /// committed once. Any malformed message or storage failure rolls back the
+    /// whole session, so a retry can never observe a partial transcript.
+    pub fn import_session_atomic(
+        &self,
+        meta: &SessionMetadata,
+        messages: &[Message],
+    ) -> HermesResult<bool> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![meta.id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if exists {
+            return Ok(false);
+        }
+        insert_session_row(&transaction, meta, false)?;
+        for msg in messages {
+            insert_message_in_tx(&transaction, &meta.id, msg)?;
+        }
+        transaction
+            .execute(
+                "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+                params![encode_time(meta.updated_at), meta.id.as_str()],
+            )
+            .storage()?;
+        transaction.commit().storage()?;
+        Ok(true)
+    }
+
+    /// Append a batch of imported messages inside one `IMMEDIATE` transaction
+    /// and preserve the session's original `updated_at` timestamp.
+    ///
+    /// This is a batch append to an existing session. Use
+    /// [`Self::import_session_atomic`] when the session row itself still has to
+    /// be created, so a validation failure cannot leave a durable partial
+    /// session behind.
+    pub fn append_imported_messages(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+        updated_at: OffsetDateTime,
+    ) -> HermesResult<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        for msg in messages {
+            insert_message_in_tx(&transaction, session_id, msg)?;
+        }
+        transaction
+            .execute(
+                "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+                params![encode_time(updated_at), session_id.as_str()],
+            )
+            .storage()?;
+        transaction.commit().storage()?;
+        Ok(())
+    }
+
     /// Load all messages for a session in transcript order.
     ///
     /// Fails closed with [`HermesError::Storage`] once the transcript's
