@@ -5,8 +5,11 @@ use std::error::Error;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use clap::Parser;
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::{Cli, Command, ConnectorsCommand};
 
 const UPSTREAM_SHA: &str = "5ed9f859d02d6cf711a23576700905dc7d913ae4";
 const FIXTURE_FAMILY: &str = "cli_commands_contract";
@@ -249,4 +252,63 @@ fn cli_commands_contract_matches_every_golden_case_twice() -> Result<(), Box<dyn
     assert!(omitted > 0);
     assert!(local_only > 0);
     Ok(())
+}
+
+#[test]
+fn connectors_call_parses_json_arguments_and_defaults() -> Result<(), Box<dyn Error>> {
+    let cli = Cli::try_parse_from([
+        "hermes",
+        "connectors",
+        "call",
+        "gmail",
+        "GMAIL_FETCH_EMAILS",
+        "--args",
+        r#"{"max_results": 5, "query": "billing"}"#,
+    ])?;
+    let Some(Command::Connectors(ConnectorsCommand::Call(arguments))) = cli.command else {
+        return Err(invalid("connectors call did not parse"));
+    };
+    assert_eq!(arguments.connector, "gmail");
+    assert_eq!(arguments.tool, "GMAIL_FETCH_EMAILS");
+    assert_eq!(arguments.call_args["max_results"], json!(5));
+    assert_eq!(arguments.call_args["query"], "billing");
+
+    let cli = Cli::try_parse_from(["hermes", "connectors", "call", "mcp:docs", "search"])?;
+    let Some(Command::Connectors(ConnectorsCommand::Call(arguments))) = cli.command else {
+        return Err(invalid("connectors call did not parse"));
+    };
+    assert_eq!(arguments.call_args, json!({}));
+    Ok(())
+}
+
+#[test]
+fn connectors_call_rejects_non_object_json_as_usage_error() {
+    for bad in ["{", "[1]", "true"] {
+        let error = Cli::try_parse_from([
+            "hermes",
+            "connectors",
+            "call",
+            "gmail",
+            "GMAIL_FETCH_EMAILS",
+            "--args",
+            bad,
+        ])
+        .err()
+        .unwrap_or_else(|| unreachable!("argument must be rejected"));
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ValueValidation,
+            "{bad}"
+        );
+        assert_eq!(error.exit_code(), 2, "{bad}");
+    }
+}
+
+#[test]
+fn connectors_call_help_exits_zero() {
+    let error = Cli::try_parse_from(["hermes", "connectors", "call", "--help"])
+        .err()
+        .unwrap_or_else(|| unreachable!("help is not a successful parse"));
+    assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+    assert_eq!(error.exit_code(), 0);
 }

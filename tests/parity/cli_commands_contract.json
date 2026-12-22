@@ -22,6 +22,7 @@
       "chat",
       "checkpoints",
       "config",
+      "connectors",
       "cron",
       "doctor",
       "eval",
@@ -177,6 +178,9 @@
     "hermes eval": [
       "inspect",
       "run"
+    ],
+    "hermes connectors": [
+      "call"
     ]
   },
   "local_command_paths": [
@@ -605,6 +609,13 @@
     [
       "worktree",
       "remove"
+    ],
+    [
+      "connectors"
+    ],
+    [
+      "connectors",
+      "call"
     ]
   ],
   "upstream_command_paths": [
@@ -3306,7 +3317,7 @@
       "path": [
         "connectors"
       ],
-      "classification": "omitted"
+      "classification": "diverged"
     },
     {
       "name": "upstream_connectors_accounts",
@@ -7499,6 +7510,14 @@
         "restore"
       ],
       "classification": "omitted"
+    },
+    {
+      "name": "local_connectors_call",
+      "path": [
+        "connectors",
+        "call"
+      ],
+      "classification": "local_only"
     }
   ]
 }

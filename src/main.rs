@@ -172,6 +172,9 @@ pub(crate) enum Command {
     /// List configured Model Context Protocol servers.
     #[command(subcommand)]
     Mcp(McpCommand),
+    /// Run one read-only connected-app call for a script.
+    #[command(subcommand)]
+    Connectors(ConnectorsCommand),
     /// Manage OAuth 2.0 PKCE authorization and stored provider tokens.
     #[command(subcommand)]
     Auth(AuthCommand),
@@ -771,6 +774,44 @@ pub(crate) struct McpAddArguments {
     pub(crate) overwrite: bool,
 }
 
+/// Connected-app commands that do not need an interactive session.
+#[derive(Debug, Subcommand)]
+pub(crate) enum ConnectorsCommand {
+    /// Run one read-only app call and print its result as JSON.
+    ///
+    /// For scripts: no model, no prompts, and no browser. Only tools labelled
+    /// read-only run. Prints one JSON document. Exit codes: 0 result, 1 failed
+    /// or refused, 2 bad usage, 3 sign-in needed.
+    Call(ConnectorCallArguments),
+}
+
+/// Arguments for `connectors call`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ConnectorCallArguments {
+    /// App, for example gmail, or `mcp:<server>` for a configured MCP server.
+    pub(crate) connector: String,
+    /// Tool to run, for example GMAIL_FETCH_EMAILS.
+    pub(crate) tool: String,
+    /// The tool's arguments as a JSON object.
+    #[arg(
+        long = "args",
+        value_name = "JSON",
+        default_value = "{}",
+        value_parser = parse_connector_call_arguments
+    )]
+    pub(crate) call_args: serde_json::Value,
+}
+
+/// Parse `--args` as a JSON object, rejecting every other top-level shape.
+fn parse_connector_call_arguments(raw: &str) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| format!("not valid JSON: {error}"))?;
+    if !value.is_object() {
+        return Err("must be a JSON object".to_owned());
+    }
+    Ok(value)
+}
+
 /// OAuth 2.0 authentication commands.
 #[derive(Debug, Subcommand)]
 pub(crate) enum AuthCommand {
@@ -1172,6 +1213,11 @@ async fn main() -> ExitCode {
     // Do NOT hold `stdout.lock()` across async subcommands (`acp` and interactive TUI
     // perform their own stdout I/O via Tokio/Crossterm and would otherwise deadlock).
     let mut output = io::stdout();
+    if let Some(Command::Connectors(command)) = &cli.command {
+        return ExitCode::from(
+            commands_extra::run_connectors_cli(&cli, command, &mut output).await,
+        );
+    }
     match commands::execute(&cli, &mut output).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

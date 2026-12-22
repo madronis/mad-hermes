@@ -11,7 +11,11 @@
 //! exact snapshot — even by a same-type value substitution — fails closed as
 //! [`PostAuthorizationArgumentDrift`] / [`HermesError::Security`].
 //! Coercion is conservative: originals are kept whenever a repair is not
-//! unambiguous.
+//! unambiguous. Authorization fingerprints come from a bounded iterative
+//! canonical encoder, so argument payloads beyond its depth, node-count, or
+//! byte-size bounds are refused as `invalid_arguments` instead of being
+//! authorized, and closed-schema checks fail closed on non-object arguments and
+//! on unknown keys nested inside closed sub-objects.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -41,6 +45,18 @@ const MAX_SCHEMA_REF_DEPTH: usize = 16;
 /// Nesting bound for JSON-string normalization; values below it are kept as
 /// received rather than recursed into.
 const MAX_NORMALIZE_DEPTH: usize = 64;
+
+/// Nesting bound for the canonical argument encoder; values nested deeper than
+/// this fail closed instead of overflowing the stack.
+pub const MAX_CANONICAL_DEPTH: usize = 64;
+
+/// Total JSON values the canonical argument encoder may visit; payloads
+/// visiting more fail closed instead of growing the walk without bound.
+pub const MAX_CANONICAL_NODES: usize = 8192;
+
+/// Maximum byte length of a canonical argument encoding; larger payloads fail
+/// closed instead of growing the output without bound.
+pub const MAX_CANONICAL_BYTES: usize = 65_536;
 
 /// Largest decimal shift worth attempting on a non-zero `i64`: `i64::MAX` is
 /// below `10^19`, so any larger power of ten overflows or leaves a remainder.
@@ -633,52 +649,81 @@ pub fn tool_error(message: &str, error_type: Option<&str>) -> ToolResult {
     }
 }
 
-/// Refusal for names a schema that closes its object
-/// (`additionalProperties: false`) does not declare.
-///
-/// A closed schema is a promise about what the handler accepts, so an undeclared
-/// name is refused before the call runs instead of being silently stripped. The
-/// refusal names the unknown keys and the valid parameters, and — only when the
-/// tool declares strict arguments — carries the
-/// [`INVALID_ARGUMENTS_ERROR_TYPE`] classification. Schemas left open (missing
-/// or truthy `additionalProperties`, or any `OPEN_ROOT_KEYWORDS` at the root)
-/// never produce a refusal; omitted `properties` with a closed object declares no
-/// arguments at all, so every key is unknown.
-#[must_use]
-pub fn closed_schema_refusal(
+/// The JSON type name of `value` for refusal messages.
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// The `Valid parameters` label listing the names `declared` enumerates, or
+/// `none` when nothing (or nothing well-formed) is declared.
+fn declared_parameters_label(declared: Option<&Map<String, Value>>) -> String {
+    let names: Vec<&str> = declared
+        .into_iter()
+        .flat_map(Map::keys)
+        .map(String::as_str)
+        .collect();
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// Wrap `message` in the bounded tool refusal, classifying it with the
+/// [`INVALID_ARGUMENTS_ERROR_TYPE`] error type only for strict tools.
+fn classified_tool_error(message: &str, strict_args: bool) -> ToolResult {
+    if strict_args {
+        tool_error(message, Some(INVALID_ARGUMENTS_ERROR_TYPE))
+    } else {
+        tool_error(message, None)
+    }
+}
+
+/// Refusal for arguments that are not the JSON object a closed or
+/// object-typed schema requires; null stays allowed when the schema admits it.
+fn non_object_arguments_refusal(
     tool_name: &str,
     args: &Value,
     parameters: &Value,
     strict_args: bool,
 ) -> Option<ToolResult> {
-    let object = args.as_object()?;
-    let params = parameters.as_object()?;
-    let empty_properties = Value::Object(Map::new());
-    let properties = params
-        .get("properties")
-        .unwrap_or(&empty_properties)
-        .as_object()?;
-    if params.get("additionalProperties") != Some(&Value::Bool(false))
-        || OPEN_ROOT_KEYWORDS
-            .iter()
-            .any(|keyword| params.contains_key(*keyword))
-    {
+    if args.is_null() && schema_allows_null(parameters) {
         return None;
     }
+    let declared = parameters.get("properties").and_then(Value::as_object);
+    let message = format!(
+        "{tool_name} arguments must be a JSON object, got {}. The tool was NOT invoked. \
+         Valid parameters: {}.",
+        json_type_name(args),
+        declared_parameters_label(declared)
+    );
+    Some(classified_tool_error(&message, strict_args))
+}
+
+/// Refusal for top-level keys a closed schema does not declare, or `None` when
+/// every supplied key is declared.
+fn unknown_top_level_parameters_refusal(
+    tool_name: &str,
+    object: &Map<String, Value>,
+    declared: Option<&Map<String, Value>>,
+    strict_args: bool,
+) -> Option<ToolResult> {
     let unknown: Vec<&str> = object
         .keys()
         .map(String::as_str)
-        .filter(|key| !properties.contains_key(*key))
+        .filter(|key| !declared.is_some_and(|properties| properties.contains_key(*key)))
         .collect();
     if unknown.is_empty() {
         return None;
     }
-    let declared: Vec<&str> = properties.keys().map(String::as_str).collect();
-    let valid = if declared.is_empty() {
-        "none".to_owned()
-    } else {
-        declared.join(", ")
-    };
+    let valid = declared_parameters_label(declared);
     let unwrap = if unknown.contains(&"arguments") {
         " Do not wrap the arguments in an \"arguments\" field (that shape is only for tool_call); \
          pass each one at the top level."
@@ -690,11 +735,178 @@ pub fn closed_schema_refusal(
          {valid}.{unwrap}",
         unknown.join(", ")
     );
-    Some(if strict_args {
-        tool_error(&message, Some(INVALID_ARGUMENTS_ERROR_TYPE))
-    } else {
-        tool_error(&message, None)
-    })
+    Some(classified_tool_error(&message, strict_args))
+}
+
+/// Collect fail-closed violations of closed object schemas nested under `value`.
+///
+/// The walk resolves document-local `$ref`s (bounded by
+/// [`resolve_local_schema_ref`]), enforces `additionalProperties: false` at
+/// every object level it can statically verify, and is bounded by `depth` so
+/// cyclic schemas terminate. `path` is the dotted location of `value` under the
+/// arguments (a property name for top-level properties); each violation is
+/// appended to `violations` as a ready-to-render refusal sentence.
+fn collect_closed_schema_violations(
+    value: &Value,
+    schema: &Value,
+    root: &Value,
+    tool_name: &str,
+    path: &str,
+    depth: usize,
+    violations: &mut Vec<String>,
+) {
+    if depth == 0 {
+        return;
+    }
+    let resolved = resolve_local_schema_ref(schema, root);
+    let Some(object_schema) = resolved.as_object() else {
+        return;
+    };
+    let declared = object_schema.get("properties").and_then(Value::as_object);
+    let verifiable = object_schema.get("additionalProperties") == Some(&Value::Bool(false))
+        && !OPEN_ROOT_KEYWORDS
+            .iter()
+            .any(|keyword| object_schema.contains_key(*keyword));
+    if verifiable {
+        match value.as_object() {
+            Some(fields) => {
+                let valid = declared_parameters_label(declared);
+                for key in fields
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|key| !declared.is_some_and(|properties| properties.contains_key(*key)))
+                {
+                    violations.push(format!(
+                        "{path}.{key}: not a parameter of {tool_name}. The tool was NOT invoked. \
+                         Valid parameters for {path}: {valid}."
+                    ));
+                }
+            }
+            None if !value.is_null() || !schema_allows_null(&resolved) => {
+                violations.push(format!(
+                    "{path}: must be a JSON object for {tool_name}, got {}. The tool was NOT \
+                     invoked.",
+                    json_type_name(value)
+                ));
+                return;
+            }
+            None => return,
+        }
+    }
+    if let Some(fields) = value.as_object() {
+        for (name, property_schema) in declared.into_iter().flatten() {
+            let Some(field) = fields.get(name) else {
+                continue;
+            };
+            if !property_schema.is_object() {
+                continue;
+            }
+            let child_path = if path.is_empty() {
+                name.clone()
+            } else {
+                format!("{path}.{name}")
+            };
+            collect_closed_schema_violations(
+                field,
+                property_schema,
+                root,
+                tool_name,
+                &child_path,
+                depth - 1,
+                violations,
+            );
+        }
+    }
+    if let Some(items) = value.as_array()
+        && let Some(items_schema) = object_schema.get("items").filter(|items| items.is_object())
+    {
+        for (index, item) in items.iter().enumerate() {
+            let child_path = format!("{path}[{index}]");
+            collect_closed_schema_violations(
+                item,
+                items_schema,
+                root,
+                tool_name,
+                &child_path,
+                depth - 1,
+                violations,
+            );
+        }
+    }
+}
+
+/// Refusal for names a schema that closes its object
+/// (`additionalProperties: false`) does not declare.
+///
+/// A closed schema is a promise about what the handler accepts, so an undeclared
+/// name is refused before the call runs instead of being silently stripped. The
+/// refusal names the unknown keys and the valid parameters, and — only when the
+/// tool declares strict arguments — carries the
+/// [`INVALID_ARGUMENTS_ERROR_TYPE`] classification. Schemas left open (missing
+/// or truthy `additionalProperties`, or any `OPEN_ROOT_KEYWORDS` at the root)
+/// never produce a refusal; omitted or malformed `properties` with a closed
+/// object declares no arguments at all, so every key is unknown.
+///
+/// The check also fails closed on shapes a closed schema cannot accept.
+/// Arguments that are not a JSON object are refused when the schema closes its
+/// root or declares `type: "object"`, except `null` when the schema itself
+/// admits null. `additionalProperties: false` is enforced recursively into
+/// nested object properties and array items — including schemas reached through
+/// a document-local `$ref` — so unknown keys inside nested sub-objects and
+/// nested non-object values are refused instead of slipping past validation.
+/// The nested walk is bounded by `MAX_NORMALIZE_DEPTH` and the `$ref` hop bound
+/// of `resolve_local_schema_ref`, so cyclic schemas terminate.
+#[must_use]
+pub fn closed_schema_refusal(
+    tool_name: &str,
+    args: &Value,
+    parameters: &Value,
+    strict_args: bool,
+) -> Option<ToolResult> {
+    let params = parameters.as_object()?;
+    if OPEN_ROOT_KEYWORDS
+        .iter()
+        .any(|keyword| params.contains_key(*keyword))
+    {
+        return None;
+    }
+    let closed = params.get("additionalProperties") == Some(&Value::Bool(false));
+    let declares_object = params.get("type").and_then(Value::as_str) == Some("object");
+    if !closed && !declares_object {
+        return None;
+    }
+    let declared = params.get("properties").and_then(Value::as_object);
+    let Some(object) = args.as_object() else {
+        return non_object_arguments_refusal(tool_name, args, parameters, strict_args);
+    };
+    if closed
+        && let Some(refusal) =
+            unknown_top_level_parameters_refusal(tool_name, object, declared, strict_args)
+    {
+        return Some(refusal);
+    }
+    let mut violations = Vec::new();
+    for (name, property_schema) in declared.into_iter().flatten() {
+        let Some(field) = object.get(name) else {
+            continue;
+        };
+        if !property_schema.is_object() {
+            continue;
+        }
+        collect_closed_schema_violations(
+            field,
+            property_schema,
+            parameters,
+            tool_name,
+            name,
+            MAX_NORMALIZE_DEPTH,
+            &mut violations,
+        );
+    }
+    if violations.is_empty() {
+        return None;
+    }
+    Some(classified_tool_error(&violations.join("; "), strict_args))
 }
 
 /// Exact refusal message returned when arguments change after authorization.
@@ -801,7 +1013,11 @@ impl AuthorizedToolArguments {
 /// capture the exact pre-wrapper snapshot.
 ///
 /// The authorizer observes the same value that the snapshot holds, so a policy
-/// decision is always made on the arguments that can reach dispatch.
+/// decision is always made on the arguments that can reach dispatch. Arguments
+/// the canonical encoder cannot bound — deeper than [`MAX_CANONICAL_DEPTH`],
+/// visiting more than [`MAX_CANONICAL_NODES`] values, or encoding beyond
+/// [`MAX_CANONICAL_BYTES`] bytes — are refused as `invalid_arguments` instead
+/// of being authorized.
 pub fn authorize_tool_arguments<Authorize>(
     args: &Value,
     parameters: &Value,
@@ -815,7 +1031,9 @@ where
     if let Some(refusal) = authorize(&normalized) {
         return Err(refusal);
     }
-    let fingerprint = canonical_argument_fingerprint(&normalized);
+    let fingerprint = canonical_argument_fingerprint(&normalized).map_err(|bound| {
+        tool_error(&bound.refusal_message(), Some(INVALID_ARGUMENTS_ERROR_TYPE))
+    })?;
     Ok(AuthorizedToolArguments {
         args: normalized,
         parameters: parameters.clone(),
@@ -829,9 +1047,10 @@ where
 ///
 /// The wrapper receives the authorized snapshot, never the raw request, and its
 /// proposal is re-coerced and fingerprinted. Any drift returns
-/// [`PostAuthorizationArgumentDrift`] and `dispatch` is not called. On success
-/// `dispatch` receives the authorized snapshot that was fingerprinted, so even a
-/// wrapper that returned an equal value cannot widen what runs.
+/// [`PostAuthorizationArgumentDrift`] and `dispatch` is not called; a proposal
+/// the canonical encoder cannot bound is drift too. On success `dispatch`
+/// receives the authorized snapshot that was fingerprinted, so even a wrapper
+/// that returned an equal value cannot widen what runs.
 #[must_use]
 pub fn run_authorized_tool_execution<Transform, Dispatch>(
     authorized: &AuthorizedToolArguments,
@@ -843,8 +1062,10 @@ where
     Dispatch: FnOnce(&Value) -> ToolResult,
 {
     let proposed = transform(authorized.args());
-    if proposed != *authorized.args()
-        || canonical_argument_fingerprint(&proposed).as_str() != authorized.fingerprint()
+    let fingerprint_matches = proposed == *authorized.args()
+        && canonical_argument_fingerprint(&proposed)
+            .is_ok_and(|fingerprint| fingerprint.as_str() == authorized.fingerprint());
+    if !fingerprint_matches
         || coerce_tool_args(&proposed, authorized.parameters(), authorized.strict()) != proposed
     {
         return PostAuthorizationArgumentDrift.into_tool_result();
@@ -901,75 +1122,192 @@ where
     run_checked_tool_execution(args, parameters, strict, authorize, Value::clone, dispatch)
 }
 
-/// Canonical, order-stable encoding of one JSON value used to compare an
-/// authorized snapshot with a wrapper proposal.
-fn canonical_argument_fingerprint(value: &Value) -> String {
-    let mut fingerprint = String::new();
-    append_canonical_argument(value, &mut fingerprint);
-    fingerprint
+/// Why the canonical encoder refused a value: one deterministic bound was hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanonicalBound {
+    /// Nesting exceeded [`MAX_CANONICAL_DEPTH`].
+    Depth,
+    /// More than [`MAX_CANONICAL_NODES`] JSON values were visited.
+    Nodes,
+    /// The encoding exceeded [`MAX_CANONICAL_BYTES`] bytes.
+    Bytes,
 }
 
-/// Append one unambiguous canonical encoding of `value`.
+impl CanonicalBound {
+    /// The fail-closed refusal message naming the exceeded bound.
+    fn refusal_message(self) -> String {
+        match self {
+            Self::Depth => format!(
+                "tool arguments nest beyond the canonical depth limit of {MAX_CANONICAL_DEPTH}; \
+                 the tool was NOT invoked"
+            ),
+            Self::Nodes => format!(
+                "tool arguments exceed the canonical limit of {MAX_CANONICAL_NODES} values; \
+                 the tool was NOT invoked"
+            ),
+            Self::Bytes => format!(
+                "tool arguments exceed the canonical size limit of {MAX_CANONICAL_BYTES} bytes; \
+                 the tool was NOT invoked"
+            ),
+        }
+    }
+}
+
+/// One pending step of the iterative canonical encoding.
+enum CanonicalFrame<'value> {
+    /// Encode the JSON value itself.
+    Value { value: &'value Value, depth: usize },
+    /// Encode the object key, a separator, and the value that follows it.
+    Entry {
+        key: &'value str,
+        value: &'value Value,
+        depth: usize,
+    },
+    /// Close the container whose opening delimiter was already written.
+    Close { delimiter: &'static str },
+}
+
+/// Append `text` to the canonical output unless it would pass the byte cap.
+fn push_canonical_text(output: &mut String, text: &str) -> Result<(), CanonicalBound> {
+    if output.len() + text.len() > MAX_CANONICAL_BYTES {
+        return Err(CanonicalBound::Bytes);
+    }
+    output.push_str(text);
+    Ok(())
+}
+
+/// Append one `character` to the canonical output unless it would pass the byte
+/// cap.
+fn push_canonical_char(output: &mut String, character: char) -> Result<(), CanonicalBound> {
+    if output.len() + character.len_utf8() > MAX_CANONICAL_BYTES {
+        return Err(CanonicalBound::Bytes);
+    }
+    output.push(character);
+    Ok(())
+}
+
+/// Canonical, order-stable encoding of one JSON value used to compare an
+/// authorized snapshot with a wrapper proposal.
+///
+/// Encoding is iterative and bounded: values nested deeper than
+/// [`MAX_CANONICAL_DEPTH`], payloads visiting more than [`MAX_CANONICAL_NODES`]
+/// values, and encodings beyond [`MAX_CANONICAL_BYTES`] bytes fail closed
+/// instead of overflowing the stack or exhausting memory.
+fn canonical_argument_fingerprint(value: &Value) -> Result<String, CanonicalBound> {
+    let mut fingerprint = String::new();
+    append_canonical_argument(value, &mut fingerprint)?;
+    Ok(fingerprint)
+}
+
+/// Append one unambiguous canonical encoding of `value` to `output`.
 ///
 /// Type markers and delimiters keep neighboring values distinct; object keys
 /// are sorted so map iteration order cannot affect the fingerprint, while array
-/// order is preserved because it is semantically significant.
-fn append_canonical_argument(value: &Value, output: &mut String) {
+/// order is preserved because it is semantically significant. The walk uses an
+/// explicit stack instead of recursion and enforces the [`MAX_CANONICAL_DEPTH`],
+/// [`MAX_CANONICAL_NODES`], and [`MAX_CANONICAL_BYTES`] bounds, so a hostile
+/// payload fails closed instead of exhausting the stack or memory; the
+/// partially written `output` is discarded by callers when an error is
+/// returned.
+fn append_canonical_argument(value: &Value, output: &mut String) -> Result<(), CanonicalBound> {
+    let mut nodes = 0usize;
+    let mut stack = vec![CanonicalFrame::Value { value, depth: 1 }];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            CanonicalFrame::Value { value, depth } => {
+                append_canonical_value(value, depth, &mut nodes, &mut stack, output)?;
+            }
+            CanonicalFrame::Entry { key, value, depth } => {
+                append_canonical_string(key, output)?;
+                push_canonical_char(output, ':')?;
+                stack.push(CanonicalFrame::Value { value, depth });
+            }
+            CanonicalFrame::Close { delimiter } => push_canonical_text(output, delimiter)?,
+        }
+    }
+    Ok(())
+}
+
+/// Encode one JSON value at `depth`, pushing the children of a container onto
+/// `stack` so [`append_canonical_argument`] can walk them without recursion.
+fn append_canonical_value<'value>(
+    value: &'value Value,
+    depth: usize,
+    nodes: &mut usize,
+    stack: &mut Vec<CanonicalFrame<'value>>,
+    output: &mut String,
+) -> Result<(), CanonicalBound> {
+    if depth > MAX_CANONICAL_DEPTH {
+        return Err(CanonicalBound::Depth);
+    }
+    *nodes += 1;
+    if *nodes > MAX_CANONICAL_NODES {
+        return Err(CanonicalBound::Nodes);
+    }
     match value {
-        Value::Null => output.push('n'),
-        Value::Bool(true) => output.push_str("b1"),
-        Value::Bool(false) => output.push_str("b0"),
+        Value::Null => push_canonical_char(output, 'n'),
+        Value::Bool(true) => push_canonical_text(output, "b1"),
+        Value::Bool(false) => push_canonical_text(output, "b0"),
         Value::Number(number) => {
-            output.push('d');
-            output.push_str(&number.to_string());
-            output.push(';');
+            push_canonical_char(output, 'd')?;
+            push_canonical_text(output, &number.to_string())?;
+            push_canonical_char(output, ';')
         }
         Value::String(text) => {
-            output.push('s');
-            append_canonical_string(text, output);
+            push_canonical_char(output, 's')?;
+            append_canonical_string(text, output)
         }
         Value::Array(items) => {
-            output.push('[');
-            for item in items {
-                append_canonical_argument(item, output);
-            }
-            output.push(']');
+            push_canonical_char(output, '[')?;
+            stack.push(CanonicalFrame::Close { delimiter: "]" });
+            stack.extend(items.iter().rev().map(|item| CanonicalFrame::Value {
+                value: item,
+                depth: depth + 1,
+            }));
+            Ok(())
         }
         Value::Object(fields) => {
-            output.push('{');
-            let mut keys: Vec<&String> = fields.keys().collect();
-            keys.sort_unstable();
-            for key in keys {
-                append_canonical_string(key, output);
-                output.push(':');
-                if let Some(field) = fields.get(key) {
-                    append_canonical_argument(field, output);
-                }
-            }
-            output.push('}');
+            push_canonical_char(output, '{')?;
+            let mut entries: Vec<(&String, &Value)> = fields.iter().collect();
+            entries.sort_unstable_by_key(|(left, _)| *left);
+            stack.push(CanonicalFrame::Close { delimiter: "}" });
+            stack.extend(
+                entries
+                    .into_iter()
+                    .rev()
+                    .map(|(key, field)| CanonicalFrame::Entry {
+                        key,
+                        value: field,
+                        depth: depth + 1,
+                    }),
+            );
+            Ok(())
         }
     }
 }
 
 /// Append a quoted, escape-stable encoding of one string.
-fn append_canonical_string(text: &str, output: &mut String) {
-    output.push('"');
+///
+/// Every append re-checks the [`MAX_CANONICAL_BYTES`] bound, so one huge string
+/// fails closed instead of being copied into the output without bound.
+fn append_canonical_string(text: &str, output: &mut String) -> Result<(), CanonicalBound> {
+    push_canonical_char(output, '"')?;
     for character in text.chars() {
         match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
+            '"' => push_canonical_text(output, "\\\"")?,
+            '\\' => push_canonical_text(output, "\\\\")?,
+            '\n' => push_canonical_text(output, "\\n")?,
+            '\r' => push_canonical_text(output, "\\r")?,
+            '\t' => push_canonical_text(output, "\\t")?,
             control if control.is_control() => {
-                output.push_str("\\u{");
-                output.push_str(&u32::from(control).to_string());
-                output.push('}');
+                push_canonical_text(output, "\\u{")?;
+                push_canonical_text(output, &u32::from(control).to_string())?;
+                push_canonical_char(output, '}')?;
             }
-            other => output.push(other),
+            other => push_canonical_char(output, other)?,
         }
     }
-    output.push('"');
+    push_canonical_char(output, '"')
 }
 
 #[cfg(test)]
@@ -1658,5 +1996,378 @@ mod tests {
         for kept in &chain[MAX_NORMALIZE_DEPTH..] {
             assert_eq!(kept["tags"], json!("[1,2]"));
         }
+    }
+
+    /// Wrap `value` in `levels` nested single-element arrays.
+    fn nested_arrays(levels: usize, value: Value) -> Value {
+        let mut node = value;
+        for _ in 0..levels {
+            node = Value::Array(vec![node]);
+        }
+        node
+    }
+
+    /// Drop a deeply nested fixture iteratively so the drop itself cannot
+    /// recurse through the whole nesting depth.
+    fn dismantle_iteratively(value: Value) {
+        let mut pending = vec![value];
+        while let Some(current) = pending.pop() {
+            match current {
+                Value::Array(items) => pending.extend(items),
+                Value::Object(fields) => pending.extend(fields.into_values()),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_fingerprint_keeps_the_sorted_marked_encoding() {
+        let fingerprint = canonical_argument_fingerprint(
+            &json!({"b": [1, "x"], "a": true, "c": null, "d": {"z": 1.5, "y": false}}),
+        )
+        .unwrap();
+        assert_eq!(
+            fingerprint,
+            "{\"a\":b1\"b\":[d1;s\"x\"]\"c\":n\"d\":{\"y\":b0\"z\":d1.5;}}"
+        );
+    }
+
+    #[test]
+    fn canonical_fingerprint_enforces_its_depth_node_and_byte_bounds() {
+        // Depth: a leaf at exactly MAX_CANONICAL_DEPTH encodes; one deeper
+        // fails closed instead of recursing.
+        let within = nested_arrays(MAX_CANONICAL_DEPTH - 1, Value::Null);
+        assert!(canonical_argument_fingerprint(&within).is_ok());
+        let too_deep = nested_arrays(MAX_CANONICAL_DEPTH, Value::Null);
+        assert_eq!(
+            canonical_argument_fingerprint(&too_deep),
+            Err(CanonicalBound::Depth)
+        );
+        dismantle_iteratively(too_deep);
+        dismantle_iteratively(within);
+
+        // Nodes: an array visiting exactly MAX_CANONICAL_NODES values encodes;
+        // one more value fails closed.
+        let within = Value::Array(vec![Value::Bool(true); MAX_CANONICAL_NODES - 1]);
+        assert!(canonical_argument_fingerprint(&within).is_ok());
+        let too_wide = Value::Array(vec![Value::Bool(true); MAX_CANONICAL_NODES]);
+        assert_eq!(
+            canonical_argument_fingerprint(&too_wide),
+            Err(CanonicalBound::Nodes)
+        );
+
+        // Bytes: an encoding at the cap encodes; one more byte fails closed
+        // instead of truncating.
+        let within = json!({"text": "x".repeat(MAX_CANONICAL_BYTES - 32)});
+        assert!(canonical_argument_fingerprint(&within).is_ok());
+        let too_big = json!({"text": "x".repeat(MAX_CANONICAL_BYTES)});
+        assert_eq!(
+            canonical_argument_fingerprint(&too_big),
+            Err(CanonicalBound::Bytes)
+        );
+    }
+
+    #[test]
+    fn authorization_refuses_unboundable_arguments_fail_closed() {
+        let parameters = json!({
+            "type": "object",
+            "properties": {"data": {}, "text": {"type": "string"}},
+            "additionalProperties": false
+        });
+        let mut within = Map::new();
+        within.insert(
+            "data".to_owned(),
+            nested_arrays(MAX_CANONICAL_DEPTH - 2, Value::Null),
+        );
+        assert!(
+            authorize_tool_arguments(&Value::Object(within), &parameters, true, |_args| None)
+                .is_ok()
+        );
+        let mut deep = Map::new();
+        deep.insert(
+            "data".to_owned(),
+            nested_arrays(MAX_CANONICAL_DEPTH, Value::Null),
+        );
+        let deep = Value::Object(deep);
+        let refusal = authorize_tool_arguments(&deep, &parameters, true, |_args| None).unwrap_err();
+        assert!(refusal.is_error);
+        assert_eq!(
+            refusal.metadata.get("error_type"),
+            Some(&json!(INVALID_ARGUMENTS_ERROR_TYPE))
+        );
+        assert!(
+            refusal
+                .output
+                .contains(&format!("depth limit of {MAX_CANONICAL_DEPTH}")),
+            "{}",
+            refusal.output
+        );
+        dismantle_iteratively(deep);
+
+        let mut within = Map::new();
+        within.insert(
+            "data".to_owned(),
+            Value::Array(vec![Value::Bool(true); MAX_CANONICAL_NODES - 2]),
+        );
+        assert!(
+            authorize_tool_arguments(&Value::Object(within), &parameters, true, |_args| None)
+                .is_ok()
+        );
+        let mut wide = Map::new();
+        wide.insert(
+            "data".to_owned(),
+            Value::Array(vec![Value::Bool(true); MAX_CANONICAL_NODES]),
+        );
+        let wide = Value::Object(wide);
+        let refusal = authorize_tool_arguments(&wide, &parameters, true, |_args| None).unwrap_err();
+        assert!(refusal.is_error);
+        assert_eq!(
+            refusal.metadata.get("error_type"),
+            Some(&json!(INVALID_ARGUMENTS_ERROR_TYPE))
+        );
+        assert!(
+            refusal
+                .output
+                .contains(&format!("limit of {MAX_CANONICAL_NODES} values")),
+            "{}",
+            refusal.output
+        );
+
+        let mut within = Map::new();
+        within.insert(
+            "text".to_owned(),
+            Value::String("x".repeat(MAX_CANONICAL_BYTES - 32)),
+        );
+        assert!(
+            authorize_tool_arguments(&Value::Object(within), &parameters, true, |_args| None)
+                .is_ok()
+        );
+        let mut big = Map::new();
+        big.insert(
+            "text".to_owned(),
+            Value::String("x".repeat(MAX_CANONICAL_BYTES)),
+        );
+        let big = Value::Object(big);
+        let refusal = authorize_tool_arguments(&big, &parameters, true, |_args| None).unwrap_err();
+        assert!(refusal.is_error);
+        assert_eq!(
+            refusal.metadata.get("error_type"),
+            Some(&json!(INVALID_ARGUMENTS_ERROR_TYPE))
+        );
+        assert!(
+            refusal
+                .output
+                .contains(&format!("size limit of {MAX_CANONICAL_BYTES} bytes")),
+            "{}",
+            refusal.output
+        );
+    }
+
+    #[test]
+    fn checked_execution_refuses_unboundable_arguments_before_wrapper_and_dispatch() {
+        let parameters = json!({
+            "type": "object",
+            "properties": {"data": {}},
+            "additionalProperties": false
+        });
+        let mut args = Map::new();
+        args.insert(
+            "data".to_owned(),
+            nested_arrays(MAX_CANONICAL_DEPTH, Value::Null),
+        );
+        let arguments = Value::Object(args);
+        let mut wrapped = false;
+        let mut dispatched = false;
+        let result = run_checked_tool_execution(
+            &arguments,
+            &parameters,
+            true,
+            |args| closed_schema_refusal("sink", args, &parameters, true),
+            |_args| {
+                wrapped = true;
+                Value::Null
+            },
+            |_args| {
+                dispatched = true;
+                ToolResult::ok("ran")
+            },
+        );
+        assert!(!wrapped, "unboundable arguments must not reach a wrapper");
+        assert!(!dispatched, "unboundable arguments must not dispatch");
+        assert!(result.is_error);
+        assert_eq!(
+            result.metadata.get("error_type"),
+            Some(&json!(INVALID_ARGUMENTS_ERROR_TYPE))
+        );
+        dismantle_iteratively(arguments);
+    }
+
+    #[test]
+    fn closed_schema_refusal_fails_closed_when_arguments_are_not_an_object() {
+        let parameters = json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "additionalProperties": false
+        });
+        for args in [json!("text"), json!(7), json!([1]), json!(null)] {
+            let refusal = closed_schema_refusal("read_file", &args, &parameters, true).unwrap();
+            assert!(refusal.is_error);
+            assert!(
+                refusal.output.contains("must be a JSON object"),
+                "{}",
+                refusal.output
+            );
+            assert!(
+                refusal.output.contains("Valid parameters: text."),
+                "{}",
+                refusal.output
+            );
+            assert_eq!(
+                refusal.metadata.get("error_type"),
+                Some(&json!(INVALID_ARGUMENTS_ERROR_TYPE))
+            );
+        }
+        // null stays allowed when the schema itself admits null
+        let nullable = json!({
+            "type": ["object", "null"],
+            "properties": {"text": {"type": "string"}},
+            "additionalProperties": false
+        });
+        assert!(closed_schema_refusal("read_file", &json!(null), &nullable, true).is_none());
+        // an object-typed open schema refuses non-object arguments, unclassified
+        let open_object = json!({"type": "object", "properties": {"text": {"type": "string"}}});
+        let refusal =
+            closed_schema_refusal("read_file", &json!("text"), &open_object, false).unwrap();
+        assert!(refusal.output.contains("must be a JSON object"));
+        assert!(!refusal.output.contains(INVALID_ARGUMENTS_ERROR_TYPE));
+        // schemas declaring neither a closed root nor an object type stay open
+        let open = json!({"properties": {"text": {"type": "string"}}});
+        assert!(closed_schema_refusal("read_file", &json!("text"), &open, true).is_none());
+    }
+
+    #[test]
+    fn closed_schema_refusal_enforces_nested_closed_objects_and_ref_targets() {
+        let parameters = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "$defs": {
+                "Config": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {"alpha": {"type": "string"}}
+                }
+            },
+            "properties": {
+                "config": {"$ref": "#/$defs/Config"},
+                "rows": {"type": "array", "items": {"$ref": "#/$defs/Config"}},
+                "open": {"type": "object", "properties": {"inner": {"type": "string"}}}
+            }
+        });
+        let refusal = closed_schema_refusal(
+            "configure",
+            &json!({"config": {"alpha": "a", "rogue": 1}}),
+            &parameters,
+            true,
+        )
+        .unwrap();
+        assert!(
+            refusal
+                .output
+                .contains("config.rogue: not a parameter of configure"),
+            "{}",
+            refusal.output
+        );
+        assert!(
+            refusal
+                .output
+                .contains("Valid parameters for config: alpha."),
+            "{}",
+            refusal.output
+        );
+        assert_eq!(
+            refusal.metadata.get("error_type"),
+            Some(&json!(INVALID_ARGUMENTS_ERROR_TYPE))
+        );
+
+        let refusal = closed_schema_refusal(
+            "configure",
+            &json!({"rows": [{"alpha": "a"}, {"rogue": 1}]}),
+            &parameters,
+            true,
+        )
+        .unwrap();
+        assert!(
+            refusal
+                .output
+                .contains("rows[1].rogue: not a parameter of configure"),
+            "{}",
+            refusal.output
+        );
+
+        let refusal =
+            closed_schema_refusal("configure", &json!({"config": "nope"}), &parameters, true)
+                .unwrap();
+        assert!(
+            refusal
+                .output
+                .contains("config: must be a JSON object for configure, got string"),
+            "{}",
+            refusal.output
+        );
+
+        assert!(
+            closed_schema_refusal(
+                "configure",
+                &json!({
+                    "config": {"alpha": "a"},
+                    "rows": [{"alpha": "b"}],
+                    "open": {"inner": "c", "extra": 1}
+                }),
+                &parameters,
+                true,
+            )
+            .is_none(),
+            "valid nested arguments must pass"
+        );
+    }
+
+    #[test]
+    fn nested_closed_schema_walk_terminates_under_cyclic_refs() {
+        let parameters = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"child": {"$ref": "#"}}
+        });
+        let mut node = json!({"rogue": 1});
+        for _ in 0..(MAX_NORMALIZE_DEPTH - 2) {
+            node = json!({"child": node});
+        }
+        let refusal = closed_schema_refusal("descend", &node, &parameters, true).unwrap();
+        assert!(
+            refusal
+                .output
+                .contains(".rogue: not a parameter of descend"),
+            "{}",
+            refusal.output
+        );
+        dismantle_iteratively(node);
+
+        let mut deeper = json!({"rogue": 1});
+        for _ in 0..(MAX_NORMALIZE_DEPTH * 4) {
+            deeper = json!({"child": deeper});
+        }
+        // the bounded walk stops instead of recursing without end; the canonical
+        // encoder refuses the depth the walk cannot reach
+        assert!(closed_schema_refusal("descend", &deeper, &parameters, true).is_none());
+        let refusal =
+            authorize_tool_arguments(&deeper, &parameters, true, |_args| None).unwrap_err();
+        assert!(
+            refusal
+                .output
+                .contains(&format!("depth limit of {MAX_CANONICAL_DEPTH}")),
+            "{}",
+            refusal.output
+        );
+        dismantle_iteratively(deeper);
     }
 }

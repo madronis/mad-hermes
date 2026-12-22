@@ -1,9 +1,9 @@
 //! Local shell backend with bounded capture and deadline enforcement.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::bounded::{BoundedBuffer, TRUNCATION_MARKER, try_build_clean_env};
-use crate::process_group::{kill_optional_process_group, wait_and_cleanup_group};
+use crate::process_group::{kill_optional_process_group, wait_and_cleanup_group_then};
 use crate::types::{ExecOutput, ExecRequest, PinnedCwd, TerminalBackend, TerminalErr};
 use crate::worker_limits::{
     MemoryScopeSpawn, worker_oom_score_policy, wrap_with_systemd_memory_scope,
@@ -33,8 +33,11 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 const MAX_LOCAL_OUTPUT_BYTES: usize = hermes_core::config::MAX_TERMINAL_OUTPUT_BYTES;
 
-/// Grace period used to drain output readers after a child reaches a terminal state.
-const READER_DRAIN_GRACE: Duration = Duration::from_secs(1);
+/// Maximum time spent draining output readers after a child reaches a terminal
+/// state. A detached descendant that inherited an output pipe can keep it open
+/// indefinitely, so this deadline is enforced before the reader tasks are
+/// aborted and the captured output is returned.
+const READER_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// Maximum time spent reaping a child after its process group is killed.
 const REAP_GRACE: Duration = Duration::from_secs(2);
@@ -81,7 +84,9 @@ impl ChildCleanupGuard {
 
 impl Drop for ChildCleanupGuard {
     fn drop(&mut self) {
-        kill_optional_process_group(self.pgid);
+        // Take the group so a later signal can never target a numeric PGID
+        // after the leader has been reaped and the kernel has recycled it.
+        kill_optional_process_group(self.pgid.take());
         if let Some(abort) = &self.stdout_abort {
             abort.abort();
         }
@@ -291,16 +296,13 @@ pub(crate) async fn run_argv_with_options(
 
     let started = Instant::now();
     let timeout_secs = options.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
-    let (exit_status, timed_out) = match tokio::time::timeout(
+    let wait_outcome = tokio::time::timeout(
         Duration::from_secs(timeout_secs),
-        wait_and_cleanup_group(&mut child, pgid, || {}),
+        wait_and_cleanup_group_then(&mut child, pgid, || {}, || cleanup.child_reaped()),
     )
-    .await
-    {
-        Ok(Ok(status)) => {
-            cleanup.child_reaped();
-            (Some(status), false)
-        }
+    .await;
+    let (exit_status, timed_out) = match wait_outcome {
+        Ok(Ok(status)) => (Some(status), false),
         Ok(Err(error)) => {
             stdout_task.abort();
             stderr_task.abort();
@@ -340,7 +342,16 @@ pub(crate) async fn run_argv_with_options(
                     "failed to signal timed-out terminal process"
                 );
             }
-            let wait_result = tokio::time::timeout(REAP_GRACE, child.wait()).await;
+            // Disarm inside the wait future as soon as the child is reaped,
+            // before a cancellation point can leave a stale PGID armed.
+            let wait_result = tokio::time::timeout(REAP_GRACE, async {
+                let result = child.wait().await;
+                if child.id().is_none() || wait_result_confirms_reaped(&result) {
+                    cleanup.child_reaped();
+                }
+                result
+            })
+            .await;
             let reaped = wait_result.as_ref().is_ok_and(wait_result_confirms_reaped);
             if child.id().is_none() || reaped {
                 cleanup.child_reaped();
@@ -462,12 +473,14 @@ pub(crate) fn child_spawn_env(
 /// starting with `-` plus more characters is therefore re-dispatched through
 /// `env --`, which takes it as a plain command name; an element that is
 /// exactly `-` stays on the plain `exec` path, because `env` reads that lone
-/// spelling as its obsolete ignore-environment option. The detour resolves
-/// `env` through `PATH` and costs one process only in that leading-dash
-/// case; the normal `sh -c` payload still execs directly.
+/// spelling as its obsolete ignore-environment option. The detour uses a
+/// trusted absolute `env` path (never a `PATH` lookup) and costs one process
+/// only in that leading-dash case; the normal `sh -c` payload still execs
+/// directly.
 pub(crate) fn scope_payload_argv(payload: &[String]) -> Vec<String> {
+    let env_program = trusted_env_program();
     let relay = format!(
-        "unset {}; case \"$1\" in -?*) exec env -- \"$@\" ;; *) exec \"$@\" ;; esac",
+        "unset {}; case \"$1\" in -?*) exec {env_program} -- \"$@\" ;; *) exec \"$@\" ;; esac",
         SESSION_BUS_ENV_KEYS.join(" ")
     );
     let mut wrapped = vec![
@@ -478,6 +491,51 @@ pub(crate) fn scope_payload_argv(payload: &[String]) -> Vec<String> {
     ];
     wrapped.extend(payload.iter().cloned());
     wrapped
+}
+
+/// Absolute locations considered trustworthy for the `env` relay.
+#[cfg(not(windows))]
+const TRUSTED_ENV_PROGRAMS: &[&str] = &["/usr/bin/env", "/bin/env"];
+/// Absolute fail-closed fallback when no trusted `env` installation exists.
+#[cfg(not(windows))]
+const FALLBACK_ENV_PROGRAM: &str = "/usr/bin/env";
+/// Windows has no `env` relay target; use an absolute fail-closed path.
+#[cfg(windows)]
+const TRUSTED_ENV_PROGRAMS: &[&str] = &[r"C:\Windows\System32\env.exe"];
+/// Absolute fail-closed fallback for platforms without the `env` relay.
+#[cfg(windows)]
+const FALLBACK_ENV_PROGRAM: &str = r"C:\Windows\System32\env.exe";
+
+/// Pick an absolute, root-owned, non-group/world-writable `env` executable.
+///
+/// Returns the first trusted absolute path, or [`FALLBACK_ENV_PROGRAM`] so the
+/// relay fails closed instead of falling back to a `PATH` lookup when no
+/// trusted installation is present.
+fn trusted_env_program() -> &'static str {
+    TRUSTED_ENV_PROGRAMS
+        .iter()
+        .copied()
+        .find(|candidate| trusted_absolute_program(Path::new(candidate)))
+        .unwrap_or(FALLBACK_ENV_PROGRAM)
+}
+
+fn trusted_absolute_program(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Spawn an argv with null stdin, piped output, a clean environment, and
@@ -578,16 +636,15 @@ pub(crate) fn resolve_spawn_cwd(
     cwd_fd: Option<&PinnedCwd>,
 ) -> HermesResult<Option<SpawnCwd>> {
     let Some(pinned) = cwd_fd else {
-        if let Some(path) = cwd {
-            reject_symlink_cwd(path)?;
-        }
-        return Ok(cwd.map(|path| SpawnCwd::from_path(path.to_path_buf())));
+        let checked = cwd.map(reject_symlink_cwd).transpose()?;
+        return Ok(checked.map(SpawnCwd::from_path));
     };
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::{AsRawFd, OwnedFd};
         use std::os::unix::fs::MetadataExt;
 
+        require_cloexec(pinned.fd().as_raw_fd())?;
         let cloned = pinned.fd().try_clone().map_err(TerminalErr::Io)?;
         require_cloexec(cloned.as_raw_fd())?;
         let file = std::fs::File::from(cloned);
@@ -646,8 +703,41 @@ fn is_macos_system_root_alias(ancestor: &Path) -> bool {
     macos_system_root_alias_is_verified(ancestor, target.as_deref())
 }
 
-fn reject_symlink_cwd(path: &Path) -> HermesResult<()> {
-    let normalized = path.components().collect::<PathBuf>();
+/// Reject symlinked or parent-traversing working directories and return the
+/// absolute, lexically checked path that will be handed to `current_dir`.
+fn reject_symlink_cwd(path: &Path) -> HermesResult<PathBuf> {
+    // Anchor every check to an absolute path and refuse parent-directory
+    // traversal outright: a lexical `..` can otherwise skip a component whose
+    // symlink status was never inspected, or move the check to a different
+    // directory than the one `Command::current_dir` resolves later.
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(hermes_core::HermesError::Security(
+                    "working directory must not contain parent-directory traversal".to_owned(),
+                ));
+            }
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    if !normalized.is_absolute() {
+        let current = std::env::current_dir().map_err(|_| {
+            hermes_core::HermesError::Security(
+                "relative working directory could not be anchored to the current directory"
+                    .to_owned(),
+            )
+        })?;
+        normalized = current.join(normalized);
+        if !normalized.is_absolute() {
+            return Err(hermes_core::HermesError::Security(
+                "relative working directory could not be anchored to an absolute path".to_owned(),
+            ));
+        }
+    }
     for ancestor in normalized.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -674,7 +764,7 @@ fn reject_symlink_cwd(path: &Path) -> HermesResult<()> {
             }
         }
     }
-    Ok(())
+    Ok(normalized)
 }
 
 #[cfg(target_os = "linux")]
@@ -956,12 +1046,18 @@ impl std::fmt::Debug for ShortEnvironmentValues {
 }
 
 /// Secret scopes and explicit environment values applied to terminal records.
+///
+/// The merged view is computed once per execution and shared across clones:
+/// readers for both output streams and every line redaction reuse the snapshot
+/// instead of rescanning the process environment or rebuilding secret values
+/// for each line.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RedactScopes {
     primary: Option<Arc<SecretScope>>,
     secondary: Option<Arc<SecretScope>>,
     environment: Option<Arc<SecretScope>>,
     short_environment: Option<Arc<ShortEnvironmentValues>>,
+    merged: Arc<OnceLock<Option<SecretScope>>>,
 }
 
 impl RedactScopes {
@@ -978,6 +1074,7 @@ impl RedactScopes {
             secondary,
             environment: None,
             short_environment: None,
+            merged: Arc::new(OnceLock::new()),
         };
         scopes.collect_short_scope_values();
         scopes
@@ -992,6 +1089,13 @@ impl RedactScopes {
         self.primary.as_deref()
     }
 
+    /// Attach the request's explicit environment values as redaction sources.
+    ///
+    /// Only sensitive keys and sensitive values are retained, and 4-5 byte
+    /// values under sensitive keys are merged into the short-value set. This
+    /// must be called before `self` (or any scope built from it) is cloned:
+    /// clones share the merged-scope snapshot, so a clone taken first would
+    /// keep the empty-environment view and never see these values.
     pub(crate) fn with_env_values(mut self, env: &BTreeMap<String, String>) -> Self {
         let mut environment = SecretScope::in_memory();
         let mut short_values = Vec::new();
@@ -1009,6 +1113,7 @@ impl RedactScopes {
         if has_values {
             self.environment = Some(Arc::new(environment));
         }
+        self.merged = Arc::new(OnceLock::new());
         self.merge_short_environment(short_values);
         self
     }
@@ -1061,8 +1166,7 @@ impl RedactScopes {
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {
-        let merged = self.merged_scope();
-        let redacted = Redactor::redact_text(text, merged.as_ref());
+        let redacted = Redactor::redact_text(text, self.merged_scope());
         self.redact_short_environment(redacted)
     }
 
@@ -1090,7 +1194,16 @@ impl RedactScopes {
             .flatten()
     }
 
-    fn merged_scope(&self) -> Option<SecretScope> {
+    fn merged_scope(&self) -> Option<&SecretScope> {
+        self.merged
+            .get_or_init(|| self.build_merged_scope())
+            .as_ref()
+    }
+
+    /// Snapshot every attached scope and the process-environment fallback
+    /// exactly once. The merged scope is an isolated in-memory scope, so later
+    /// redaction calls cannot rescan `std::env` per output line.
+    fn build_merged_scope(&self) -> Option<SecretScope> {
         let mut merged = SecretScope::in_memory();
         let mut index = 0_usize;
         let mut has_values = false;
@@ -1225,6 +1338,12 @@ const MAX_REDACT_OVERLAP: usize = 256 * 1024;
 /// Minimum pending bytes before a single incomplete line triggers an overflow flush.
 const DEFAULT_REDACT_FLUSH_THRESHOLD: usize = 32 * 1024;
 
+/// Hard ceiling for the pending-line flush threshold, independent of how large
+/// a configured secret value claims to be. A secret longer than this window is
+/// never buffered whole: its arriving prefix is discarded with a single
+/// `[REDACTED]` emission and its continuation bytes are dropped on arrival.
+const MAX_REDACT_FLUSH_THRESHOLD: usize = 2 * MAX_REDACT_OVERLAP;
+
 /// Maximum raw slice appended per iteration so oversized pushes stay bounded.
 const REDACT_CHUNK_SIZE: usize = 8192;
 
@@ -1241,14 +1360,19 @@ struct SecretScanProperties {
     has_whitespace: bool,
 }
 
-/// Discard state for an oversized unclosed PEM block held open past a flush.
+/// Discard state for spans that must never reach the output as raw bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PemState {
+enum DiscardState {
     /// Pending bytes are redacted normally.
     Idle,
     /// Raw bytes are dropped until the exact pinned closing marker, or EOF when
     /// no complete label was available.
     Discarding { label: Option<String> },
+    /// Raw bytes are dropped until a pinned number of continuation bytes of an
+    /// oversized configured secret has been consumed. The pinned count is an
+    /// upper bound on the secret's remaining bytes, so the discard never stops
+    /// short of the secret's end and no fragment can surface.
+    DiscardingSecret { remaining: usize },
 }
 
 /// Bounded-memory streaming redactor applied *before* output truncation.
@@ -1259,16 +1383,20 @@ enum PemState {
 /// trailing overlap window sized to the longest configured secret, bounded below
 /// by [`DEFAULT_REDACT_OVERLAP`] and above by [`MAX_REDACT_OVERLAP`]. Split points
 /// are additionally clamped by active secret values so chunk or byte-budget
-/// boundaries cannot leak secret fragments.
+/// boundaries cannot leak secret fragments. When the whole pending text is a
+/// proper prefix of a configured secret longer than the flush window, the
+/// secret is still arriving: the stream then emits `[REDACTED]` once and
+/// discards the pinned continuation bytes instead of emitting any raw prefix.
 pub(crate) struct RedactingStream {
     secrets: RedactScopes,
     overlap_bytes: usize,
     flush_threshold: usize,
+    max_secret_len: usize,
     has_multiline_secret: bool,
     has_whitespace_secret: bool,
     pending: Vec<u8>,
     in_redacted_token: bool,
-    pem_state: PemState,
+    discard_state: DiscardState,
 }
 
 impl std::fmt::Debug for RedactingStream {
@@ -1280,6 +1408,7 @@ impl std::fmt::Debug for RedactingStream {
             .field("secrets", &self.secrets)
             .field("overlap_bytes", &self.overlap_bytes)
             .field("flush_threshold", &self.flush_threshold)
+            .field("max_secret_len", &self.max_secret_len)
             .field("has_multiline_secret", &self.has_multiline_secret)
             .field("has_whitespace_secret", &self.has_whitespace_secret)
             .field(
@@ -1287,7 +1416,7 @@ impl std::fmt::Debug for RedactingStream {
                 &format_args!("[REDACTED; {} bytes]", self.pending.len()),
             )
             .field("in_redacted_token", &self.in_redacted_token)
-            .field("pem_state", &self.pem_state)
+            .field("discard_state", &self.discard_state)
             .finish()
     }
 }
@@ -1302,33 +1431,36 @@ impl RedactingStream {
         // (including its encoded variants): while a still-arriving secret
         // streams in, the whole pending buffer can be a proper prefix of that
         // secret, so flushing any earlier would force a split inside secret
-        // material. Pending memory therefore never exceeds the caller's
-        // configured secret size plus one chunk.
+        // material. Pending memory is capped so an arbitrarily large configured
+        // value cannot force unbounded retention, and a secret longer than the
+        // cap is handled by discarding its continuation instead of buffering.
         let flush_threshold = overlap_bytes
             .saturating_mul(2)
             .max(DEFAULT_REDACT_FLUSH_THRESHOLD)
-            .max(props.max_len.saturating_add(REDACT_CHUNK_SIZE));
+            .max(props.max_len.saturating_add(REDACT_CHUNK_SIZE))
+            .min(MAX_REDACT_FLUSH_THRESHOLD);
         Self {
             secrets,
             overlap_bytes,
             flush_threshold,
+            max_secret_len: props.max_len,
             has_multiline_secret: props.has_multiline,
             has_whitespace_secret: props.has_whitespace,
             pending: Vec::new(),
             in_redacted_token: false,
-            pem_state: PemState::Idle,
+            discard_state: DiscardState::Idle,
         }
     }
 
     pub(crate) const fn is_empty(&self) -> bool {
-        self.pending.is_empty() && matches!(&self.pem_state, PemState::Idle)
+        self.pending.is_empty() && matches!(&self.discard_state, DiscardState::Idle)
     }
 
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
         self.pending.shrink_to_fit();
         self.in_redacted_token = false;
-        self.pem_state = PemState::Idle;
+        self.discard_state = DiscardState::Idle;
     }
 
     /// Feed raw bytes into the stream, invoking `emit` with already-redacted
@@ -1336,7 +1468,11 @@ impl RedactingStream {
     /// releases the internal staging buffer immediately.
     pub(crate) fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(&str) -> bool) {
         for mut sub in bytes.chunks(REDACT_CHUNK_SIZE) {
-            if let PemState::Discarding { label } = &self.pem_state {
+            sub = self.take_discarding_secret_bytes(sub);
+            if sub.is_empty() {
+                continue;
+            }
+            if let DiscardState::Discarding { label } = &self.discard_state {
                 let previous_len = self.pending.len();
                 self.pending.extend_from_slice(sub);
                 let Some(end) = pem_block_end(&self.pending, label.as_deref()) else {
@@ -1346,7 +1482,7 @@ impl RedactingStream {
                     continue;
                 };
                 self.pending.clear();
-                self.pem_state = PemState::Idle;
+                self.discard_state = DiscardState::Idle;
                 let consumed = end.saturating_sub(previous_len).min(sub.len());
                 sub = &sub[consumed..];
                 if sub.is_empty() {
@@ -1373,7 +1509,7 @@ impl RedactingStream {
 
     /// Redact and emit any remaining buffered bytes at end-of-stream.
     pub(crate) fn finish(&mut self, mut emit: impl FnMut(&str)) {
-        if matches!(&self.pem_state, PemState::Discarding { .. }) {
+        if !matches!(self.discard_state, DiscardState::Idle) {
             self.clear();
             return;
         }
@@ -1390,7 +1526,7 @@ impl RedactingStream {
 
     /// Redact any remaining buffered bytes without consuming them.
     pub(crate) fn finish_preview(&self) -> String {
-        if self.pending.is_empty() || matches!(&self.pem_state, PemState::Discarding { .. }) {
+        if self.pending.is_empty() || !matches!(self.discard_state, DiscardState::Idle) {
             return String::new();
         }
         let raw = String::from_utf8_lossy(&self.pending);
@@ -1402,6 +1538,64 @@ impl RedactingStream {
                 redacted
             }
         }
+    }
+
+    /// Consume `sub` against an active oversized-secret discard, returning the
+    /// residual bytes to process normally once the pinned count expires.
+    ///
+    /// The count is an upper bound on the arriving secret's remaining bytes, so
+    /// every dropped byte is potential secret material and the discard can only
+    /// over-shoot, never stop short.
+    fn take_discarding_secret_bytes<'sub>(&mut self, sub: &'sub [u8]) -> &'sub [u8] {
+        let DiscardState::DiscardingSecret { remaining } = &mut self.discard_state else {
+            return sub;
+        };
+        let taken = (*remaining).min(sub.len());
+        *remaining -= taken;
+        let residual = &sub[taken..];
+        if *remaining == 0 {
+            self.discard_state = DiscardState::Idle;
+        }
+        residual
+    }
+
+    /// Return the continuation byte count to discard when `text` is a proper
+    /// prefix of a configured secret that is still arriving across the flush
+    /// boundary, or `None` when `text` is not secret-bearing.
+    ///
+    /// A configured secret longer than the flush window cannot be buffered
+    /// whole, so its arrival is split across flushes. Redaction only matches
+    /// complete occurrences, which would let `flush_overflow` emit the raw
+    /// prefix as unchanged text. Detecting the split and pinning the
+    /// continuation keeps every fragment out of the output while memory stays
+    /// bounded by a single counter.
+    fn oversized_secret_continuation(&self, text: &str) -> Option<usize> {
+        // No variant can be longer than `text`, so no whole-text prefix match
+        // is possible and the scan can be skipped entirely.
+        if self.max_secret_len <= text.len() {
+            return None;
+        }
+        // The scope clamp covers raw and encoded variants: a split at the very
+        // end of `text` collapses to 0 only when the whole text matches a
+        // prefix of one variant.
+        if self.secrets.clamp_split(text, text.len()) != 0 {
+            return None;
+        }
+        // A complete occurrence would already have been redacted, so an
+        // unchanged redaction proves the text is a proper prefix still awaiting
+        // its tail.
+        if self.secrets.redact(text) != text {
+            return None;
+        }
+        // Pin the longest continuation among every raw and encoded variant
+        // that matches the pending prefix. A percent-encoded form can be
+        // longer than the raw secret, so using only raw lengths would stop the
+        // discard early and leak its encoded suffix bytes as ordinary output.
+        let matching = self
+            .secrets
+            .merged_scope()
+            .and_then(|scope| scope.max_secret_variant_continuation(text));
+        Some(matching.unwrap_or_else(|| self.max_secret_len.saturating_sub(text.len())))
     }
 
     fn flush_newline(&mut self, emit: &mut impl FnMut(&str) -> bool) -> bool {
@@ -1462,8 +1656,18 @@ impl RedactingStream {
             let mut redacted = self.secrets.redact(&text[..begin]);
             redacted.push_str(REDACTED_PLACEHOLDER);
             self.clear();
-            self.pem_state = PemState::Discarding { label };
+            self.discard_state = DiscardState::Discarding { label };
             return emit(&redacted);
+        }
+        // A configured secret longer than the flush window can still be
+        // arriving: the whole pending text may be a proper prefix of its raw
+        // or encoded form, which every redaction below would leave unchanged
+        // and emit raw. Fail closed instead: emit the placeholder once, drop
+        // the secret-bearing span, and discard the pinned continuation bytes.
+        if let Some(remaining) = self.oversized_secret_continuation(&text) {
+            self.clear();
+            self.discard_state = DiscardState::DiscardingSecret { remaining };
+            return emit(REDACTED_PLACEHOLDER);
         }
         let proposed = text.floor_char_boundary(text.len().saturating_sub(self.overlap_bytes));
         let mut keep_start = self.secrets.clamp_split(&text, proposed);
@@ -1862,14 +2066,16 @@ mod tests {
 
     use super::{
         ChildCleanupGuard, DEFAULT_REDACT_OVERLAP, LocalTerminal, MAX_LOCAL_OUTPUT_BYTES,
-        MAX_REDACT_OVERLAP, MAX_TIMEOUT_SECS, OutputStream, PemStatus, REDACT_CHUNK_SIZE,
-        RedactScopes, RedactingStream, RunOptions, SharedOutput, ends_with_pending_secret_prefix,
-        macos_system_root_alias_is_verified, pem_status, pinned_cwd_unsupported_platform_error,
-        resolve_spawn_cwd, run_argv_with_options,
+        MAX_REDACT_FLUSH_THRESHOLD, MAX_REDACT_OVERLAP, MAX_TIMEOUT_SECS, OutputStream, PemStatus,
+        REDACT_CHUNK_SIZE, RedactScopes, RedactingStream, RunOptions, SharedOutput,
+        ends_with_pending_secret_prefix, macos_system_root_alias_is_verified, pem_status,
+        pinned_cwd_unsupported_platform_error, resolve_spawn_cwd, run_argv_with_options,
     };
     #[cfg(unix)]
     use super::{wait_error_confirms_reaped, wait_result_confirms_reaped};
     use crate::bounded::TRUNCATION_MARKER;
+    #[cfg(unix)]
+    use crate::process_group::wait_and_cleanup_group_then;
     #[cfg(unix)]
     use crate::types::PinnedCwd;
     use crate::types::{ExecRequest, TerminalBackend};
@@ -3034,10 +3240,15 @@ mod tests {
         let relayed = super::scope_payload_argv(&payload);
         assert_eq!(relayed[0], "/bin/sh");
         assert_eq!(relayed[1], "-c");
+        let env_program = super::trusted_env_program();
+        assert!(Path::new(env_program).is_absolute());
         assert_eq!(
             relayed[2],
-            "unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; case \"$1\" in -?*) exec env -- \"$@\" ;; *) exec \"$@\" ;; esac"
+            format!(
+                "unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; case \"$1\" in -?*) exec {env_program} -- \"$@\" ;; *) exec \"$@\" ;; esac"
+            )
         );
+        assert!(!relayed[2].contains(" exec env --"));
         for key in super::SESSION_BUS_ENV_KEYS {
             assert!(
                 relayed[2].contains(*key),
@@ -3240,6 +3451,7 @@ mod tests {
             Path::new(&format!("/proc/self/fd/{}", guard.as_raw_fd()))
         );
 
+        assert!(super::require_cloexec(pinned.fd().as_raw_fd()).is_ok());
         assert!(super::require_cloexec(guard.as_raw_fd()).is_ok());
         let proc_meta = std::fs::metadata(proc_path).unwrap();
         let dir_meta = std::fs::metadata(directory.path()).unwrap();
@@ -3264,6 +3476,272 @@ mod tests {
                 message,
                 "pinned working directory execution is unsupported on this platform without /proc/self/fd"
             );
+        }
+    }
+
+    #[test]
+    fn redact_scopes_cache_merged_scope_across_redactions_and_clones() {
+        let scopes = scope_with("CACHED_SCOPE", "cached-secret-value-731");
+        let first = scopes.merged_scope().map(std::ptr::from_ref::<SecretScope>);
+        let second = scopes.merged_scope().map(std::ptr::from_ref::<SecretScope>);
+        assert_eq!(first, second);
+        let clone = scopes.clone();
+        let third = clone.merged_scope().map(std::ptr::from_ref::<SecretScope>);
+        assert_eq!(first, third);
+        assert_eq!(scopes.redact("cached-secret-value-731"), "[REDACTED]");
+    }
+
+    #[test]
+    fn redacting_stream_caps_flush_threshold_for_oversized_secret_values() {
+        let secret = format!(
+            "HUGE-{}",
+            "H".repeat(MAX_REDACT_FLUSH_THRESHOLD.saturating_add(1024))
+        );
+        let stream = RedactingStream::new(scope_with("HUGE_SECRET", &secret));
+        assert_eq!(stream.flush_threshold, MAX_REDACT_FLUSH_THRESHOLD);
+        assert!(stream.overlap_bytes <= MAX_REDACT_OVERLAP);
+    }
+
+    #[test]
+    fn redacting_stream_never_emits_raw_prefix_of_an_oversized_arriving_secret() {
+        // A secret longer than the flush window arrives on one line: the forced
+        // overflow flush only ever sees a proper prefix, which redaction cannot
+        // match yet. Every path must fail closed: one `[REDACTED]`, zero raw
+        // prefix bytes, bounded pending memory, and the following output kept.
+        let secret = format!(
+            "OVERSIZED-{}",
+            "S".repeat(MAX_REDACT_FLUSH_THRESHOLD + 4096)
+        );
+        let mut stream = RedactingStream::new(scope_with("OVERSIZED_SECRET", &secret));
+        let mut output = String::new();
+        let mut peak_pending = 0_usize;
+        for chunk in secret.as_bytes().chunks(1024) {
+            stream.push(chunk, |part| {
+                output.push_str(part);
+                true
+            });
+            peak_pending = peak_pending.max(stream.pending.len());
+        }
+        stream.push(b"\n", |part| {
+            output.push_str(part);
+            true
+        });
+        stream.push(b"after-secret-output\n", |part| {
+            output.push_str(part);
+            true
+        });
+        stream.finish(|part| output.push_str(part));
+
+        assert_eq!(output, "[REDACTED]\nafter-secret-output\n");
+        assert!(!output.contains(&secret[..64]));
+        assert!(
+            peak_pending <= MAX_REDACT_FLUSH_THRESHOLD + REDACT_CHUNK_SIZE,
+            "pending grew to {peak_pending} bytes"
+        );
+    }
+
+    #[test]
+    fn redacting_stream_never_emits_raw_prefix_of_an_oversized_encoded_secret() {
+        // The percent-encoded form of an oversized secret arrives instead of
+        // the raw value: detection must cover encoded variants, and the pinned
+        // continuation must still end exactly at the encoded secret's end so
+        // the following line survives.
+        let secret = format!(
+            "OVERSIZED&{}",
+            "&".repeat(MAX_REDACT_FLUSH_THRESHOLD + 4096)
+        );
+        let encoded = secret.replace('&', "%26");
+        let mut stream = RedactingStream::new(scope_with("OVERSIZED_SECRET", &secret));
+        let mut output = String::new();
+        let mut peak_pending = 0_usize;
+        for chunk in encoded.as_bytes().chunks(1024) {
+            stream.push(chunk, |part| {
+                output.push_str(part);
+                true
+            });
+            peak_pending = peak_pending.max(stream.pending.len());
+        }
+        stream.push(b"\n", |part| {
+            output.push_str(part);
+            true
+        });
+        stream.push(b"after-secret-output\n", |part| {
+            output.push_str(part);
+            true
+        });
+        stream.finish(|part| output.push_str(part));
+
+        assert_eq!(output, "[REDACTED]\nafter-secret-output\n");
+        assert!(!output.contains(&encoded[..64]));
+        assert!(!output.contains(&secret[..64]));
+        assert!(
+            peak_pending <= MAX_REDACT_FLUSH_THRESHOLD + REDACT_CHUNK_SIZE,
+            "pending grew to {peak_pending} bytes"
+        );
+    }
+
+    #[test]
+    fn redacting_stream_discards_full_encoded_tail_of_oversized_secret() {
+        // The raw secret and its percent-encoded form share the same long
+        // prefix, but the encoded form is longer. The pinned discard must use
+        // the longest matching variant, otherwise the final encoded bytes
+        // ("26") would be emitted as ordinary output.
+        let body = "A".repeat(MAX_REDACT_FLUSH_THRESHOLD + 10);
+        let secret = format!("{body}&");
+        let encoded = format!("{body}%26");
+        let mut stream = RedactingStream::new(scope_with("OVERSIZED_SECRET", &secret));
+        let mut output = String::new();
+        let mut peak_pending = 0_usize;
+        for chunk in encoded.as_bytes().chunks(1024) {
+            stream.push(chunk, |part| {
+                output.push_str(part);
+                true
+            });
+            peak_pending = peak_pending.max(stream.pending.len());
+        }
+        stream.push(b"\n", |part| {
+            output.push_str(part);
+            true
+        });
+        stream.push(b"after-secret-output\n", |part| {
+            output.push_str(part);
+            true
+        });
+        stream.finish(|part| output.push_str(part));
+
+        assert_eq!(output, "[REDACTED]\nafter-secret-output\n");
+        assert!(!output.contains('%'));
+        assert!(!output.contains('&'));
+        assert!(
+            peak_pending <= MAX_REDACT_FLUSH_THRESHOLD + REDACT_CHUNK_SIZE,
+            "pending grew to {peak_pending} bytes"
+        );
+    }
+
+    #[test]
+    fn redacting_stream_finish_discards_an_incomplete_oversized_secret() {
+        // The stream ends mid-secret with no newline: the pinned continuation
+        // is still active, so `finish` must emit nothing rather than flush the
+        // unmatched tail as raw text.
+        let secret = format!(
+            "OVERSIZED-{}",
+            "S".repeat(MAX_REDACT_FLUSH_THRESHOLD + 4096)
+        );
+        let mut stream = RedactingStream::new(scope_with("OVERSIZED_SECRET", &secret));
+        let mut output = String::new();
+        let arriving = &secret[..secret.len() - 4096];
+        for chunk in arriving.as_bytes().chunks(1024) {
+            stream.push(chunk, |part| {
+                output.push_str(part);
+                true
+            });
+        }
+        stream.finish(|part| output.push_str(part));
+
+        assert_eq!(output, "[REDACTED]");
+        assert!(!output.contains("OVERSIZED-"));
+        assert!(stream.is_empty());
+    }
+
+    #[test]
+    fn resolve_spawn_cwd_rejects_parent_directory_traversal() {
+        for path in [
+            Path::new("../escape"),
+            Path::new("nested/../escape"),
+            Path::new("/tmp/../escape"),
+        ] {
+            assert!(
+                matches!(
+                    resolve_spawn_cwd(Some(path), None),
+                    Err(HermesError::Security(_))
+                ),
+                "accepted traversing working directory: {}",
+                path.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_guard_disarms_when_wait_callback_observes_reap() {
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("exit 0")
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let pgid = child.id().unwrap();
+        let mut guard = ChildCleanupGuard::new(Some(pgid));
+        let status = wait_and_cleanup_group_then(
+            &mut child,
+            Some(pgid),
+            || {},
+            || {
+                guard.child_reaped();
+            },
+        )
+        .await
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(guard.armed_process_group(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_guard_drop_kills_an_unreaped_process_group() {
+        use std::time::Duration;
+
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 30")
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let pgid = child.id().unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(ChildCleanupGuard::new(Some(pgid)));
+        let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .expect("guard drop did not kill the child")
+            .unwrap();
+        assert!(!status.success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timed_out_command_with_detached_grandchild_returns_promptly() {
+        use std::time::{Duration, Instant};
+
+        let directory = tempdir().unwrap();
+        let pid_file = directory.path().join("detached.pid");
+        let pid_file_arg = pid_file.display().to_string();
+        let terminal = LocalTerminal::with_limits(directory.path().to_path_buf(), 1, 4096);
+        let command = format!(
+            "/usr/bin/setsid sh -c 'echo $$ > \"{pid_file_arg}\"; exec sleep 30' & while [ ! -s \"{pid_file_arg}\" ]; do sleep 0.01; done; printf 'detached-started\\n'; sleep 30"
+        );
+        let request = ExecRequest {
+            command,
+            ..ExecRequest::default()
+        };
+        let started = Instant::now();
+        let output = tokio::time::timeout(Duration::from_secs(10), terminal.execute(&request))
+            .await
+            .expect("timed-out command with a detached pipe holder hung")
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(output.timed_out);
+        assert!(output.stdout.contains("detached-started"));
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "detached grandchild stalled execute for {elapsed:?}"
+        );
+        if let Ok(pid_text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_text.trim().parse::<i32>()
+            && let Some(pid) = rustix::process::Pid::from_raw(pid)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
     }
 }

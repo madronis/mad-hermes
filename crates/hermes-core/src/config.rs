@@ -1701,6 +1701,24 @@ pub struct McpServerConfig {
     /// Remote tool names to expose; an empty list allows every discovered tool.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
+    /// Optional include/exclude name filter (`tools.include` / `tools.exclude`).
+    ///
+    /// Kept as raw JSON so upstream glob and string-or-list spellings survive
+    /// round-tripping; consumers validate it fail-closed before use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<serde_json::Value>,
+    /// Trust tier (`full` or `untrusted`); missing means the compatible `full` default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
+    /// Declared credits per tool, in the upstream number, range, or object form.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_costs: BTreeMap<String, serde_json::Value>,
+    /// Optional per-chat spend limit retained as raw JSON; reads refuse any nonzero tool cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_limit: Option<serde_json::Value>,
+    /// Optional label for declared costs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_unit: Option<String>,
     /// Enable/disable switch.
     pub enabled: bool,
     /// Explicit opt-in for trusted private/loopback endpoints such as LAN MCP peers.
@@ -1723,6 +1741,11 @@ impl Default for McpServerConfig {
             pinned_tool_hashes: BTreeMap::new(),
             require_pinned_tools: false,
             allowed_tools: Vec::new(),
+            tools: None,
+            trust: None,
+            tool_costs: BTreeMap::new(),
+            spend_limit: None,
+            cost_unit: None,
             enabled: true,
             allow_private: false,
         }

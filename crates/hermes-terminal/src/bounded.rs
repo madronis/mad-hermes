@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::{is_dangerous_env_key, validate_env_entry};
@@ -61,14 +63,15 @@ pub fn capture_bounded(bytes: &[u8], max_bytes: usize) -> (String, bool) {
 /// use [`try_build_clean_env`] so the same entries are rejected instead.
 #[must_use]
 pub fn build_clean_env(extra: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    let mut env_map = inherited_env();
+    let inherited = inherited_env();
+    let mut accepted = BTreeMap::new();
     for (key, value) in extra {
         if validate_env_entry(key, value).is_err() || is_dangerous_env_key(key) {
             continue;
         }
-        env_map.insert(key.clone(), value.clone());
+        accepted.insert(key.clone(), value.clone());
     }
-    env_map.into_iter().collect()
+    merge_env_entries(inherited, &accepted)
 }
 
 /// Build a child environment, rejecting malformed or dangerous explicit entries.
@@ -86,21 +89,88 @@ pub fn try_build_clean_env(
             )));
         }
     }
-    let mut env_map = inherited_env();
-    for (key, value) in extra {
-        env_map.insert(key.clone(), value.clone());
+    Ok(merge_env_entries(inherited_env(), extra))
+}
+
+/// Whether environment key identity ignores ASCII case on this platform.
+const ENV_KEYS_ARE_ASCII_CASE_INSENSITIVE: bool = cfg!(windows);
+
+/// Merge inherited and explicit entries, keeping one value per environment key
+/// identity. Windows environment lookup ignores ASCII case, so the last entry
+/// for an identity (the explicit value) wins and cannot be shadowed by a
+/// differently-cased inherited spelling.
+fn merge_env_entries(
+    inherited: BTreeMap<String, String>,
+    extra: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    merge_env_entries_with(inherited, extra, ENV_KEYS_ARE_ASCII_CASE_INSENSITIVE)
+}
+
+fn merge_env_entries_with(
+    inherited: BTreeMap<String, String>,
+    extra: &BTreeMap<String, String>,
+    ascii_case_insensitive: bool,
+) -> Vec<(String, String)> {
+    let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (key, value) in inherited {
+        insert_env_entry(&mut merged, &key, &value, ascii_case_insensitive);
     }
-    Ok(env_map.into_iter().collect())
+    for (key, value) in extra {
+        insert_env_entry(&mut merged, key, value, ascii_case_insensitive);
+    }
+    merged.into_values().collect()
+}
+
+fn insert_env_entry(
+    entries: &mut BTreeMap<String, (String, String)>,
+    key: &str,
+    value: &str,
+    ascii_case_insensitive: bool,
+) {
+    let identity = if ascii_case_insensitive {
+        key.to_ascii_lowercase()
+    } else {
+        key.to_owned()
+    };
+    entries.insert(identity, (key.to_owned(), value.to_owned()));
 }
 
 fn inherited_env() -> BTreeMap<String, String> {
+    inherited_env_from(|key| env::var_os(key))
+}
+
+fn inherited_env_from<F>(lookup: F) -> BTreeMap<String, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
     let mut env_map = BTreeMap::new();
     for key in INHERITABLE_ENV_KEYS {
-        if let Some(value) = env::var_os(key) {
-            env_map.insert((*key).to_owned(), value.to_string_lossy().into_owned());
+        let Some(value) = lookup(key) else {
+            continue;
+        };
+        if *key == "PATH" {
+            // Relative, empty, and `.` entries make executable lookup depend on
+            // the child's working directory. Keep only absolute entries so the
+            // allowlist cannot be turned into an implicit relative search path.
+            if let Some(path) = sanitize_inherited_path(&value) {
+                env_map.insert((*key).to_owned(), path.to_string_lossy().into_owned());
+            }
+            continue;
         }
+        env_map.insert((*key).to_owned(), value.to_string_lossy().into_owned());
     }
     env_map
+}
+
+/// Keep only absolute `PATH` entries, dropping empty, `.`, and relative ones.
+fn sanitize_inherited_path(value: &OsStr) -> Option<OsString> {
+    let absolute: Vec<PathBuf> = env::split_paths(value)
+        .filter(|entry| entry.is_absolute())
+        .collect();
+    if absolute.is_empty() {
+        return None;
+    }
+    env::join_paths(absolute).ok()
 }
 
 /// Internal bounded head-and-tail byte buffer used by stream readers.
@@ -238,5 +308,94 @@ const fn utf8_sequence_len(first_byte: u8) -> usize {
         0xe0..=0xef => 3,
         0xf0..=0xf4 => 4,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{inherited_env_from, merge_env_entries_with, sanitize_inherited_path};
+
+    fn absolute_paths() -> (PathBuf, PathBuf) {
+        #[cfg(windows)]
+        {
+            (PathBuf::from(r"C:\usr\bin"), PathBuf::from(r"C:\bin"))
+        }
+        #[cfg(not(windows))]
+        {
+            (PathBuf::from("/usr/bin"), PathBuf::from("/bin"))
+        }
+    }
+
+    fn path_with_relative_entries() -> OsString {
+        let (first, second) = absolute_paths();
+        std::env::join_paths([
+            first,
+            PathBuf::from("relative/bin"),
+            PathBuf::from("."),
+            PathBuf::from(""),
+            second,
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn inherited_env_keeps_only_absolute_path_entries() {
+        let mixed = path_with_relative_entries();
+        let env = inherited_env_from(|key| {
+            if key == "PATH" {
+                Some(mixed.clone())
+            } else {
+                None
+            }
+        });
+        let path = env.get("PATH").expect("sanitized PATH must remain");
+        let entries: Vec<PathBuf> = std::env::split_paths(path).collect();
+        let (first, second) = absolute_paths();
+        assert_eq!(entries, vec![first, second]);
+        assert!(entries.iter().all(|entry| entry.is_absolute()));
+    }
+
+    #[test]
+    fn inherited_env_drops_path_when_every_entry_is_relative() {
+        let relative =
+            std::env::join_paths([PathBuf::from("relative/bin"), PathBuf::from(".")]).unwrap();
+        let env = inherited_env_from(|key| {
+            if key == "PATH" {
+                Some(relative.clone())
+            } else {
+                None
+            }
+        });
+        assert!(!env.contains_key("PATH"));
+    }
+
+    #[test]
+    fn sanitize_inherited_path_rejects_empty_and_relative_entries() {
+        assert!(sanitize_inherited_path(&OsString::from("")).is_none());
+        assert!(sanitize_inherited_path(&OsString::from(".")).is_none());
+        assert!(sanitize_inherited_path(&OsString::from("relative/bin")).is_none());
+    }
+
+    #[test]
+    fn merge_env_entries_deduplicates_ascii_case_insensitively_when_requested() {
+        let inherited = BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+        let extra = BTreeMap::from([("Path".to_owned(), "/tmp/explicit".to_owned())]);
+        let merged = merge_env_entries_with(inherited, &extra, true);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0, "Path");
+        assert_eq!(merged[0].1, "/tmp/explicit");
+    }
+
+    #[test]
+    fn merge_env_entries_preserves_distinct_keys_when_case_sensitive() {
+        let inherited = BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+        let extra = BTreeMap::from([("Path".to_owned(), "/tmp/explicit".to_owned())]);
+        let merged = merge_env_entries_with(inherited, &extra, false);
+        assert_eq!(merged.len(), 2);
     }
 }

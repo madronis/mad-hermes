@@ -156,6 +156,13 @@ impl DingTalkConfig {
     pub fn has_credentials(&self) -> bool {
         !self.access_token.is_empty() && !self.signing_secret.is_empty()
     }
+
+    /// Register credentials for exact-match redaction without exposing their values.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set("DINGTALK_ACCESS_TOKEN", self.access_token.as_str())?;
+        scope.set("DINGTALK_SIGNING_SECRET", self.signing_secret.as_str())?;
+        Ok(())
+    }
 }
 
 impl fmt::Debug for DingTalkConfig {

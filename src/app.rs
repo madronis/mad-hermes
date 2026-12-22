@@ -1283,26 +1283,51 @@ fn build_mcp_transport_client(
     secrets: &SecretScope,
     env_require_pins: bool,
 ) -> Option<Arc<dyn McpClient>> {
-    let log_server = sanitize_mcp_diagnostic(name, secrets);
+    match build_mcp_transport_client_result(name, server, transport, secrets, env_require_pins) {
+        Ok(client) => Some(client),
+        Err(error) => {
+            let message = "skipping MCP server with invalid transport configuration";
+            warn_mcp_error(name, &error, secrets, message);
+            None
+        }
+    }
+}
+
+/// Build a transport client for one script-initiated MCP read.
+///
+/// Unlike discovery, the direct command path needs the concrete failure so it
+/// can emit a structured error instead of silently skipping the server.
+pub(crate) fn build_mcp_transport_client_for_read(
+    name: &str,
+    server: &hermes_core::McpServerConfig,
+    secrets: &SecretScope,
+) -> HermesResult<Arc<dyn McpClient>> {
+    let transport = server.transport.trim().to_ascii_lowercase();
+    let env_require_pins = mcp_require_pins_setting(secrets);
+    build_mcp_transport_client_result(name, server, &transport, secrets, env_require_pins)
+}
+
+fn build_mcp_transport_client_result(
+    name: &str,
+    server: &hermes_core::McpServerConfig,
+    transport: &str,
+    secrets: &SecretScope,
+    env_require_pins: bool,
+) -> HermesResult<Arc<dyn McpClient>> {
     let token_env = mcp_token_env(name, server);
     let credential = if let Some(key) = token_env {
         let token = secrets.get(&key);
         if token.is_none() && server.bearer_token_env.is_some() {
-            tracing::warn!(
-                server = %log_server,
-                env_key = %sanitize_mcp_diagnostic(&key, secrets),
-                "skipping MCP server with missing configured bearer credential"
-            );
-            return None;
+            return Err(HermesError::Config(format!(
+                "MCP server '{name}' references missing credential '{key}'"
+            )));
         }
         token.map(|token| (key, token))
     } else {
         if server.bearer_token_env.is_some() {
-            tracing::warn!(
-                server = %log_server,
-                "skipping MCP server with blank or unsafe configured bearer credential"
-            );
-            return None;
+            return Err(HermesError::Config(format!(
+                "MCP server '{name}' has a blank or unsafe bearer_token_env"
+            )));
         }
         None
     };
@@ -1316,7 +1341,7 @@ fn build_mcp_transport_client(
         Some(server.allowed_tools.iter().cloned().collect())
     };
     let oauth_cimd = mcp_oauth_cimd_setting(secrets, name);
-    let client_result: HermesResult<Arc<dyn McpClient>> = match transport {
+    match transport {
         "stdio" => {
             let command = server.command.clone().ok_or_else(|| {
                 HermesError::Config(format!("MCP stdio server '{name}' has no command"))
@@ -1387,14 +1412,6 @@ fn build_mcp_transport_client(
         _ => Err(HermesError::Config(format!(
             "MCP server '{name}' has unsupported transport '{transport}'"
         ))),
-    };
-    match client_result {
-        Ok(client) => Some(client),
-        Err(error) => {
-            let m = "skipping MCP server with invalid transport configuration";
-            warn_mcp_error(name, &error, secrets, m);
-            None
-        }
     }
 }
 
@@ -1923,9 +1940,18 @@ fn parse_mcp_server_inner(
         "args",
         "url",
         "bearer_token_env",
+        "env",
+        "headers",
+        "auth",
+        "description",
         "pinned_tool_hashes",
         "require_pinned_tools",
         "allowed_tools",
+        "tools",
+        "trust",
+        "tool_costs",
+        "spend_limit",
+        "cost_unit",
         "enabled",
         "allow_private",
         "oauth",

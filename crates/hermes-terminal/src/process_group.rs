@@ -56,6 +56,37 @@ pub async fn wait_and_cleanup_group(
     pgid: Option<u32>,
     before_reap: impl FnOnce(),
 ) -> std::io::Result<std::process::ExitStatus> {
+    wait_and_cleanup_group_then(child, pgid, before_reap, || {}).await
+}
+
+/// Wait for `child` like [`wait_and_cleanup_group`], invoking `after_reap`
+/// synchronously at the exact point the child is observed reaped.
+///
+/// The callback runs after `try_wait()` returns `Ok(Some(_))` or `wait()`
+/// returns a status or confirms the child is gone (`ECHILD`), with no `.await`
+/// between reaping and the callback. A cancellation-aware owner can therefore
+/// disarm its process-group guard before the wait future can be dropped,
+/// closing the window where a recycled PID/PGID could be signalled.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "wasi",
+    ))
+))]
+pub(crate) async fn wait_and_cleanup_group_then<B, A>(
+    child: &mut Child,
+    pgid: Option<u32>,
+    before_reap: B,
+    after_reap: A,
+) -> std::io::Result<std::process::ExitStatus>
+where
+    B: FnOnce(),
+    A: FnOnce(),
+{
     use rustix::process::Pid;
 
     let target = child
@@ -67,17 +98,54 @@ pub async fn wait_and_cleanup_group(
                 .and_then(Pid::from_raw)
                 .map(|p| (id, p))
         });
+    let mut after_reap = Some(after_reap);
 
     if let Some((raw_pid, pid)) = target
         && wait_for_exit_unreaped(pid).await
     {
         kill_process_group(raw_pid);
         before_reap();
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if let Some(callback) = after_reap.take() {
+                    callback();
+                }
+                return Ok(status);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if (child.id().is_none() || wait_error_confirms_reaped(&error))
+                    && let Some(callback) = after_reap.take()
+                {
+                    callback();
+                }
+                return Err(error);
+            }
         }
     }
-    child.wait().await
+
+    let result = child.wait().await;
+    if (result.is_ok()
+        || child.id().is_none()
+        || result
+            .as_ref()
+            .err()
+            .is_some_and(wait_error_confirms_reaped))
+        && let Some(callback) = after_reap.take()
+    {
+        callback();
+    }
+    result
+}
+
+#[cfg(unix)]
+pub(crate) fn wait_error_confirms_reaped(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn wait_error_confirms_reaped(_error: &std::io::Error) -> bool {
+    false
 }
 
 /// Fallback for platforms without `waitid(..., WNOWAIT)`.
@@ -99,6 +167,40 @@ pub async fn wait_and_cleanup_group(
     _before_reap: impl FnOnce(),
 ) -> std::io::Result<std::process::ExitStatus> {
     child.wait().await
+}
+
+/// Fallback version of [`wait_and_cleanup_group_then`] without `WNOWAIT`.
+#[cfg(not(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "wasi",
+    ))
+)))]
+pub(crate) async fn wait_and_cleanup_group_then<B, A>(
+    child: &mut Child,
+    _pgid: Option<u32>,
+    _before_reap: B,
+    after_reap: A,
+) -> std::io::Result<std::process::ExitStatus>
+where
+    B: FnOnce(),
+    A: FnOnce(),
+{
+    let result = child.wait().await;
+    if result.is_ok()
+        || child.id().is_none()
+        || result
+            .as_ref()
+            .err()
+            .is_some_and(wait_error_confirms_reaped)
+    {
+        after_reap();
+    }
+    result
 }
 
 #[cfg(all(

@@ -267,6 +267,18 @@ impl IrcConfig {
         !self.sasl_password.is_empty()
     }
 
+    /// Register credentials for exact-match redaction without exposing their values.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set("IRC_WEBHOOK_TOKEN", self.webhook_secret.as_str())?;
+        if self.has_server_password() {
+            scope.set("IRC_SERVER_PASSWORD", self.server_password.as_str())?;
+        }
+        if self.has_sasl_password() {
+            scope.set("IRC_SASL_PASSWORD", self.sasl_password.as_str())?;
+        }
+        Ok(())
+    }
+
     /// Build bounded non-interactive registration lines for a relay that does
     /// not use SASL.
     ///

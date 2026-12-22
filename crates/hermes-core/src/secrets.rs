@@ -534,6 +534,39 @@ impl SecretScope {
         stored.max(from_process_env)
     }
 
+    /// Return the longest continuation byte count among the raw and encoded
+    /// variants for which `prefix` is a proper prefix.
+    ///
+    /// Streaming redaction uses this to discard exactly the secret-bearing
+    /// tail that has not arrived yet. Checking every variant, not only the raw
+    /// value, keeps a percent-encoded or base64-encoded form from leaving a
+    /// suffix behind when it is longer than the raw form.
+    #[must_use]
+    pub fn max_secret_variant_continuation(&self, prefix: &str) -> Option<usize> {
+        let continuation = self
+            .entries
+            .values()
+            .chain(self.file_entries.values())
+            .flat_map(|value| secret_redaction_variants(value.as_str()))
+            .filter(|variant| variant.len() > prefix.len() && variant.starts_with(prefix))
+            .map(|variant| variant.len() - prefix.len())
+            .max();
+        if !self.fallback_process_env {
+            return continuation;
+        }
+        let from_process_env = KNOWN_ENV_SECRET_KEYS
+            .iter()
+            .filter_map(|key| self.get_respecting_empty(key))
+            .flat_map(|value| secret_redaction_variants(value.as_str()))
+            .filter(|variant| variant.len() > prefix.len() && variant.starts_with(prefix))
+            .map(|variant| variant.len() - prefix.len())
+            .max();
+        match (continuation, from_process_env) {
+            (Some(stored), Some(environment)) => Some(stored.max(environment)),
+            (stored, environment) => stored.or(environment),
+        }
+    }
+
     /// Clamp a streaming split point so no active secret value is bisected.
     ///
     /// A split is moved left to the start of a complete occurrence that would

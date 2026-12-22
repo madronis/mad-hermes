@@ -54,8 +54,12 @@
 //! `/tmp` tmpfs never creates.
 //! [`KernelLimits::require_os_isolation`] fails closed with a security
 //! error before the interpreter spawns when no supported sandbox binary is
-//! available. An unavailable explicitly pinned binary also fails closed
-//! instead of falling back to discovery. When automatic discovery finds no
+//! available. An explicitly pinned binary is honored only when it passes the
+//! pinned-binary trust verification — absolute, a real executable regular
+//! file that is not a symlink, non-symlinked ancestor directories, and an
+//! immediate parent directory that is not group- or world-writable — and
+//! otherwise fails closed instead of falling back to discovery. When
+//! automatic discovery finds no
 //! `bwrap` (and with `require_os_isolation` disabled), local execution
 //! provides process-group cleanup and scratch-directory
 //! confinement only — no PID, mount, or network namespaces — and actual
@@ -74,11 +78,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(all(unix, not(target_os = "linux")))]
-use rustix::fs::fstat;
 #[cfg(unix)]
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType as RustixFileType, Mode, OFlags, chmodat, fchmod, openat, statat,
+    AtFlags, CWD, Dir, FileType as RustixFileType, Mode, OFlags, chmodat, fchmod, fstat, openat,
+    statat,
 };
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -393,8 +396,13 @@ impl CodeExecutionKernel {
     /// Pin the OS-level sandbox binary (Linux `bwrap`) instead of automatic
     /// discovery through the trusted system binary directories.
     ///
-    /// The pinned binary is used only when it resolves to an executable
-    /// regular file. Otherwise execution fails closed with a security error,
+    /// The pinned binary is used only when it passes the pinned-binary trust
+    /// verification: it must be an absolute path resolving through
+    /// `symlink_metadata` to an executable regular file (never a symlink or
+    /// directory), its immediate parent directory must not be group- or
+    /// world-writable, every ancestor up to `/` must be a real non-symlinked
+    /// directory, and the file must be owned by its parent directory's owner
+    /// or by root. Otherwise execution fails closed with a security error,
     /// regardless of [`KernelLimits::require_os_isolation`], and never falls
     /// back to automatic discovery.
     #[must_use]
@@ -662,10 +670,8 @@ impl CodeExecutionKernel {
         if let Ok(mut sessions) = self.active_sessions.lock() {
             let mut retained = BTreeSet::new();
             for path in &*sessions {
-                restore_owner_permissions_no_follow(path);
-                match std::fs::remove_dir_all(path) {
+                match remove_session_tree(path) {
                     Ok(()) => removed += 1,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => removed += 1,
                     Err(error) => {
                         tracing::warn!(
                             path = %path.display(),
@@ -680,10 +686,8 @@ impl CodeExecutionKernel {
             }
             *sessions = retained;
         }
-        restore_owner_permissions_no_follow(&self.scratch_root);
-        match std::fs::remove_dir_all(&self.scratch_root) {
+        match remove_session_tree(&self.scratch_root) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 tracing::warn!(
                     path = %self.scratch_root.display(),
@@ -830,10 +834,8 @@ impl Drop for ScratchGuard {
         // A snippet can revoke permissions on a directory it created (for
         // example `chmod 000 sub`), which would otherwise leave the session
         // directory unremovable and unremovable-by-descendants forever.
-        restore_owner_permissions_no_follow(&self.path);
-        let removed = match std::fs::remove_dir_all(&self.path) {
+        let removed = match remove_session_tree(&self.path) {
             Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => {
                 // Keep the session registered so `shutdown()` retries its
                 // removal instead of silently leaking it to disk forever.
@@ -854,11 +856,12 @@ impl Drop for ScratchGuard {
 
 /// Maximum number of directory entries inspected when restoring owner
 /// permissions on a scratch tree before removal, including the root itself.
-/// The walk runs iteratively over an explicit worklist of pinned directory
-/// descriptors, so no recursion (and no call-stack overflow) is possible,
-/// arbitrarily deep nesting is handled, and an adversarially wide or deep
-/// tree degrades to a bounded amount of work before the removal attempt
-/// reports what it could not clear.
+/// The walk runs iteratively over an explicit worklist backed by an arena of
+/// shared directory descriptors, so no recursion (and no call-stack overflow)
+/// is possible, arbitrarily deep nesting is handled, the number of
+/// simultaneously open descriptors stays independent of a directory's width,
+/// and an adversarially wide or deep tree degrades to a bounded amount of
+/// work before the removal attempt reports what it could not clear.
 const MAX_CLEANUP_ENTRIES: usize = 65_536;
 
 /// Open `parent/name` as a directory without following a final symlink and
@@ -903,7 +906,9 @@ fn open_dir_and_restore_owner_perms(
 
 /// Linux recovery path for [`open_dir_and_restore_owner_perms`]: pin the
 /// directory with `O_PATH`, restore `0700` through `/proc/self/fd`, then
-/// reopen it for reading while the pinned descriptor is still alive.
+/// reopen it for reading while the pinned descriptor is still alive. When
+/// `/proc` is unavailable, the non-Linux inode-verified repair runs instead so
+/// a `0o000` directory is still restored.
 #[cfg(target_os = "linux")]
 fn open_unreadable_dir_and_restore_owner_perms(
     parent: BorrowedFd<'_>,
@@ -919,24 +924,57 @@ fn open_unreadable_dir_and_restore_owner_perms(
     .ok()?;
     let raw_fd = pinned.as_raw_fd();
     let proc_path = format!("/proc/self/fd/{raw_fd}");
-    chmodat(CWD, proc_path.as_str(), owner_mode, AtFlags::empty()).ok()?;
+    if chmodat(CWD, proc_path.as_str(), owner_mode, AtFlags::empty()).is_ok()
+        && let Ok(fd) = openat(
+            CWD,
+            proc_path.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    {
+        let _ = fchmod(&fd, owner_mode);
+        return Some(fd);
+    }
+    open_unreadable_dir_without_proc(parent, name, owner_mode)
+}
+
+/// Non-Linux Unix recovery path for [`open_dir_and_restore_owner_perms`] (the
+/// same repair the Linux path falls back to when `/proc` is unavailable):
+/// verify the entry is a real directory, chmod it without following symlinks,
+/// reopen it without following symlinks, and require the reopened descriptor
+/// to resolve to the exact inode that was inspected.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_unreadable_dir_and_restore_owner_perms(
+    parent: BorrowedFd<'_>,
+    name: impl rustix::path::Arg + Copy,
+    owner_mode: Mode,
+) -> Option<OwnedFd> {
+    let before = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    if RustixFileType::from_raw_mode(before.st_mode) != RustixFileType::Directory {
+        return None;
+    }
+    chmodat(parent, name, owner_mode, AtFlags::SYMLINK_NOFOLLOW).ok()?;
     let fd = openat(
-        CWD,
-        proc_path.as_str(),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .ok()?;
+    let after = fstat(&fd).ok()?;
+    if before.st_dev != after.st_dev || before.st_ino != after.st_ino {
+        return None;
+    }
     let _ = fchmod(&fd, owner_mode);
     Some(fd)
 }
 
-/// Non-Linux Unix recovery path for [`open_dir_and_restore_owner_perms`]:
-/// verify the entry is a real directory, chmod it without following
-/// symlinks, reopen it without following symlinks, and require the reopened
-/// descriptor to resolve to the exact inode that was inspected.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn open_unreadable_dir_and_restore_owner_perms(
+/// Linux fallback when `/proc` is unavailable: verify the entry is a real
+/// directory, chmod it without following symlinks, reopen it without
+/// following symlinks, and require the reopened descriptor to resolve to the
+/// exact inode that was inspected.
+#[cfg(target_os = "linux")]
+fn open_unreadable_dir_without_proc(
     parent: BorrowedFd<'_>,
     name: impl rustix::path::Arg + Copy,
     owner_mode: Mode,
@@ -993,42 +1031,150 @@ fn restore_owner_permissions_no_follow_bounded(root: &Path, max_entries: usize) 
     if max_entries == 0 || root.as_os_str().as_encoded_bytes().ends_with(b"/") {
         return 0;
     }
-    let Some(root_fd) = open_dir_and_restore_owner_perms(CWD, root) else {
-        return 0;
-    };
 
-    let mut worklist: Vec<OwnedFd> = vec![root_fd];
-    let mut visited = 1_usize;
-    while let Some(directory) = worklist.pop() {
-        let Ok(mut entries) = Dir::read_from(&directory) else {
+    // Pending subdirectories are queued as `(descriptor, name)` pairs where
+    // `descriptor` indexes an arena of shared open directory descriptors and
+    // `None` names the root path itself. Sharing one descriptor per level
+    // keeps the number of simultaneously open descriptors independent of a
+    // directory's width — a snippet can neither exhaust the descriptor limit
+    // to skip the permission restoration its `0o000` subdirectories need nor
+    // force unbounded recursion — and a descriptor is closed as soon as no
+    // queued name references it, so deep trees hold only a constant number
+    // open.
+    let mut descriptors: Vec<(Option<OwnedFd>, usize)> = Vec::new();
+    let mut pending: Vec<(Option<usize>, OsString)> = vec![(None, root.as_os_str().to_owned())];
+    let mut visited = 0_usize;
+    while let Some((parent, name)) = pending.pop() {
+        let opened = match parent {
+            None => {
+                if visited >= max_entries {
+                    return visited;
+                }
+                let opened = open_dir_and_restore_owner_perms(CWD, name.as_os_str());
+                // Only an opened root counts as visited, matching the
+                // documented "including the root when it opens" contract.
+                if opened.is_some() {
+                    visited += 1;
+                }
+                opened
+            }
+            Some(index) => {
+                let Some(parent_fd) = descriptors[index].0.as_ref() else {
+                    // The shared descriptor was already released; skip this
+                    // queued name without touching the slot again.
+                    continue;
+                };
+                open_dir_and_restore_owner_perms(parent_fd.as_fd(), name.as_os_str())
+            }
+        };
+        release_descriptor(&mut descriptors, parent);
+        let Some(fd) = opened else {
             continue;
         };
-        while let Some(entry) = entries.read() {
-            let Ok(entry) = entry else {
-                break;
-            };
-            let name_bytes = entry.file_name().to_bytes();
-            if name_bytes == b"." || name_bytes == b".." {
-                continue;
+
+        let (child_names, cap_hit) = scan_directory_entries(&fd, max_entries, &mut visited);
+        if cap_hit {
+            return visited;
+        }
+        if child_names.is_empty() {
+            // Nothing references this descriptor; close it immediately.
+            drop(fd);
+        } else {
+            let index = descriptors.len();
+            descriptors.push((Some(fd), child_names.len()));
+            for name in child_names {
+                pending.push((Some(index), name));
             }
-            if visited >= max_entries {
-                return visited;
-            }
-            visited += 1;
-            let name = OsStr::from_bytes(name_bytes);
-            let Ok(metadata) = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) else {
-                continue;
-            };
-            if RustixFileType::from_raw_mode(metadata.st_mode) != RustixFileType::Directory {
-                continue;
-            }
-            let Some(child_fd) = open_dir_and_restore_owner_perms(directory.as_fd(), name) else {
-                continue;
-            };
-            worklist.push(child_fd);
         }
     }
     visited
+}
+
+/// Enumerate the subdirectory names queued beneath one opened directory.
+/// Every yielded entry (file, symlink, or subdirectory) counts against
+/// `visited`, bounded by `max_entries`; the boolean result reports whether
+/// the bound was hit mid-scan, so the caller can stop the whole walk. A
+/// directory whose entries cannot be read yields no children without
+/// reporting the bound.
+#[cfg(unix)]
+fn scan_directory_entries(
+    fd: &OwnedFd,
+    max_entries: usize,
+    visited: &mut usize,
+) -> (Vec<OsString>, bool) {
+    let mut child_names: Vec<OsString> = Vec::new();
+    let Ok(mut entries) = Dir::read_from(fd) else {
+        return (child_names, false);
+    };
+    while let Some(entry) = entries.read() {
+        let Ok(entry) = entry else {
+            break;
+        };
+        let name_bytes = entry.file_name().to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        if *visited >= max_entries {
+            return (child_names, true);
+        }
+        *visited += 1;
+        let name = OsStr::from_bytes(name_bytes);
+        let Ok(metadata) = statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if RustixFileType::from_raw_mode(metadata.st_mode) != RustixFileType::Directory {
+            continue;
+        }
+        child_names.push(name.to_os_string());
+    }
+    (child_names, false)
+}
+
+/// Drop one queued reference to a shared directory descriptor, closing the
+/// descriptor when the last reference is gone.
+#[cfg(unix)]
+fn release_descriptor(descriptors: &mut [(Option<OwnedFd>, usize)], index: Option<usize>) {
+    if let Some(index) = index
+        && let Some(slot) = descriptors.get_mut(index)
+    {
+        slot.1 = slot.1.saturating_sub(1);
+        if slot.1 == 0 {
+            slot.0 = None;
+        }
+    }
+}
+
+/// Maximum number of restoration-plus-removal attempts for one scratch tree.
+/// A failed `remove_dir_all` still deletes every subtree it fully traversed,
+/// so a later attempt's bounded restoration walk reaches directories the
+/// previous attempt could not within its entry budget; the bound keeps the
+/// total work finite and the final failure explicit.
+const MAX_REMOVAL_ATTEMPTS: usize = 3;
+
+/// Restore owner permissions on `path` and remove the tree, retrying while
+/// the bounded restoration keeps uncovering removable content.
+///
+/// A snippet that revoked permissions on a nested directory (or created more
+/// entries than [`MAX_CLEANUP_ENTRIES`]) can make a single pass insufficient;
+/// each retry either finishes the removal or returns the explicit error that
+/// leaves the session registered for a later
+/// [`CodeExecutionKernel::shutdown`] retry. An already-absent path counts as
+/// removed.
+fn remove_session_tree(path: &Path) -> std::io::Result<()> {
+    let mut attempts = 0_usize;
+    loop {
+        restore_owner_permissions_no_follow(path);
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                attempts += 1;
+                if attempts >= MAX_REMOVAL_ATTEMPTS {
+                    return Err(error);
+                }
+            }
+        }
+    }
 }
 
 /// Non-Unix platforms have no directory permission bits to restore.
@@ -1266,7 +1412,8 @@ const SANDBOX_TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
 ///
 /// - dies with the kernel process (`--die-with-parent`) and starts a fresh
 ///   terminal session and PID, IPC, UTS, and (when the host allows it)
-///   cgroup namespaces, and drops every ambient Linux capability
+///   cgroup namespaces, attempts a user namespace so unprivileged callers
+///   keep the full namespace set, and drops every ambient Linux capability
 ///   (`--cap-drop ALL`);
 /// - unshares the network namespace whenever `allow_network` is false;
 /// - binds the system interpreter prefixes (`/usr`, `/bin`, `/lib`,
@@ -1296,6 +1443,10 @@ fn build_bwrap_args(
 ) -> HermesResult<Vec<OsString>> {
     let mut args: Vec<OsString> = [
         "--die-with-parent",
+        // Attempt a user namespace first so the remaining namespaces and the
+        // identity mapping work for unprivileged callers too; hosts without
+        // user-namespace support fall back to the plain process below.
+        "--unshare-user-try",
         "--unshare-pid",
         "--new-session",
         "--unshare-ipc",
@@ -1322,7 +1473,7 @@ fn build_bwrap_args(
     let work_source = std::fs::canonicalize(session_dir)?;
     args.extend([
         OsString::from("--bind"),
-        work_source.into_os_string(),
+        work_source.as_os_str().to_os_string(),
         OsString::from("/work"),
         OsString::from("--chdir"),
         OsString::from("/work"),
@@ -1336,7 +1487,7 @@ fn build_bwrap_args(
     // Custom interpreter mounts must follow the `/tmp` tmpfs: a custom bin
     // directory under `/tmp` would otherwise be masked by the fresh tmpfs.
     if let Some(path_value) = interpreter_path {
-        for (source, destination) in interpreter_bind_dirs(interpreter, path_value)? {
+        for (source, destination) in interpreter_bind_dirs(interpreter, path_value, &work_source)? {
             args.extend([
                 OsString::from("--ro-bind"),
                 source.into_os_string(),
@@ -1368,17 +1519,23 @@ fn build_bwrap_args(
 /// directory's normalized original spelling when the two differ.
 ///
 /// Every bound directory must be safe to expose to the sandbox: never `/`,
-/// never a special filesystem (`/proc`, `/sys`, `/dev`), and never the
-/// sandbox's own `/tmp` or `/work` mount points. A custom temporary
-/// subdirectory beneath `/tmp` is allowed; its mount is emitted after the
-/// fresh `/tmp` tmpfs so it remains visible. System interpreter prefixes are
-/// already covered by the read-only `/usr`, `/bin`, `/lib`, and `/lib64`
-/// binds. Bind destinations are deduplicated, and an executable or directory
-/// that cannot be canonicalized fails closed instead of mounting an
-/// unverifiable path.
+/// never a special or sensitive host tree ([`SENSITIVE_INTERPRETER_BIND_ROOTS`]),
+/// never the sandbox's own `/tmp` or `/work` mount points, never the session
+/// directory or anything beneath it, and never an ancestor of the session
+/// directory (the scratch root, the workspace root, and every directory above
+/// the workspace, which can hold private material unrelated to the mounted
+/// interpreters). Because every candidate is canonicalized first, a symlinked
+/// interpreter target is judged by its real location, so a symlink can never
+/// steer a bind into a sensitive tree. A custom temporary subdirectory beneath
+/// `/tmp` is allowed; its mount is emitted after the fresh `/tmp` tmpfs so it
+/// remains visible. System interpreter prefixes are already covered by the
+/// read-only `/usr`, `/bin`, `/lib`, and `/lib64` binds. Bind destinations are
+/// deduplicated, and an executable or directory that cannot be canonicalized
+/// fails closed instead of mounting an unverifiable path.
 fn interpreter_bind_dirs(
     interpreter: &str,
     interpreter_path: &OsStr,
+    session_dir: &Path,
 ) -> HermesResult<Vec<(PathBuf, PathBuf)>> {
     let executable =
         resolve_executable_on(interpreter, Some(interpreter_path)).ok_or_else(|| {
@@ -1401,7 +1558,7 @@ fn interpreter_bind_dirs(
             parent.display()
         ))
     })?;
-    if !canonical.is_dir() || !is_bindable_interpreter_dir(&canonical) {
+    if !canonical.is_dir() || !is_bindable_interpreter_dir(&canonical, session_dir) {
         return Err(HermesError::Security(format!(
             "refusing to bind unsafe custom interpreter directory '{}'",
             canonical.display()
@@ -1427,7 +1584,7 @@ fn interpreter_bind_dirs(
                 canonical_executable.display()
             ))
         })?;
-    if !executable_parent.is_dir() || !is_bindable_interpreter_dir(executable_parent) {
+    if !executable_parent.is_dir() || !is_bindable_interpreter_dir(executable_parent, session_dir) {
         return Err(HermesError::Security(format!(
             "refusing to bind unsafe canonical interpreter directory '{}'",
             executable_parent.display()
@@ -1445,7 +1602,7 @@ fn interpreter_bind_dirs(
     if let Some(destination) = normalized_absolute_path(parent)
         && destination != canonical
         && !is_system_interpreter_dir(&destination)
-        && is_bindable_interpreter_dir(&destination)
+        && is_bindable_interpreter_dir(&destination, session_dir)
         && binds.iter().all(|(_, existing)| existing != &destination)
     {
         binds.push((canonical, destination));
@@ -1461,16 +1618,44 @@ fn is_system_interpreter_dir(path: &Path) -> bool {
         .any(|prefix| path.starts_with(prefix))
 }
 
+/// Host trees whose contents must never be exposed inside the sandbox as a
+/// custom interpreter bind, matched component-wise against the canonicalized
+/// candidate (so `/etc` refuses `/etc/nginx` but not a sibling spelling such
+/// as `/etc-alternatives`).
+const SENSITIVE_INTERPRETER_BIND_ROOTS: &[&str] = &[
+    "/etc", "/root", "/home", "/var", "/run", "/proc", "/sys", "/dev",
+];
+
 /// Whether `path` is safe to expose read-only inside the sandbox as a custom
 /// interpreter directory.
-fn is_bindable_interpreter_dir(path: &Path) -> bool {
-    path.is_absolute()
-        && path != Path::new("/")
-        && path != Path::new("/tmp")
-        && !path.starts_with("/work")
-        && !path.starts_with("/proc")
-        && !path.starts_with("/sys")
-        && !path.starts_with("/dev")
+///
+/// Callers canonicalize every candidate first, so `path` is judged by its
+/// real location: a symlinked interpreter whose target lives under a
+/// sensitive tree is refused exactly like a direct spelling. `path` must
+/// never be the filesystem root, the sandbox's own `/tmp` tmpfs or `/work`
+/// mount, a special or sensitive host tree, the session directory or
+/// anything beneath it, or any ancestor of the session directory — the
+/// ancestors include the scratch root, the workspace root, and every
+/// directory above the workspace, which can hold private material unrelated
+/// to the mounted interpreters.
+fn is_bindable_interpreter_dir(path: &Path, session_dir: &Path) -> bool {
+    if !path.is_absolute()
+        || path == Path::new("/")
+        || path == Path::new("/tmp")
+        || path.starts_with("/work")
+        || SENSITIVE_INTERPRETER_BIND_ROOTS
+            .iter()
+            .any(|root| path.starts_with(root))
+    {
+        return false;
+    }
+    // Never bind the session tree itself (including anything a snippet could
+    // create beneath it) and never bind a directory that contains the
+    // session tree.
+    if path.starts_with(session_dir) || session_dir.starts_with(path) {
+        return false;
+    }
+    true
 }
 
 /// Lexically normalize an absolute path without resolving symlinks or touching
@@ -1520,7 +1705,8 @@ fn resolve_os_sandbox_binary(
                 .to_owned(),
         )),
         None if configured.is_some() => Err(HermesError::Security(
-            "configured OS-level sandbox binary is not an executable regular file".to_owned(),
+            "configured OS-level sandbox binary failed the trusted sandbox binary verification"
+                .to_owned(),
         )),
         None => Ok(None),
     }
@@ -1535,21 +1721,85 @@ struct SandboxSpec {
 
 /// Resolve the configured or auto-discovered OS-level sandbox binary.
 ///
-/// Only Linux `bwrap` is supported: an explicitly configured binary is
-/// honored only when it resolves to an executable regular file. Automatic
-/// discovery searches only the ambient `PATH` entries that name trusted
-/// standard system binary directories and pass full ancestor-chain
-/// verification ([`resolve_trusted_system_binary`]); callers pass the
-/// ambient system `PATH`.
+/// Only Linux `bwrap` is supported. An explicitly configured binary is
+/// honored only when it passes the full pinned-binary trust verification
+/// ([`is_trusted_pinned_sandbox_binary`]); it never falls back to automatic
+/// discovery when it does not. Automatic discovery searches only the ambient
+/// `PATH` entries that name trusted standard system binary directories and
+/// pass full ancestor-chain verification ([`resolve_trusted_system_binary`]);
+/// callers pass the ambient system `PATH`.
 #[cfg(target_os = "linux")]
 fn resolve_supported_sandbox_binary(
     configured: Option<&Path>,
     path_value: Option<&OsStr>,
 ) -> Option<PathBuf> {
     match configured {
-        Some(path) => is_executable_file(path).then(|| path.to_path_buf()),
+        Some(path) => is_trusted_pinned_sandbox_binary(path).then(|| path.to_path_buf()),
         None => resolve_trusted_system_binary(SANDBOX_BINARY_NAME, path_value),
     }
+}
+
+/// Whether an explicitly configured sandbox binary is trusted for use.
+///
+/// The wrapper enforces the kernel's namespace isolation, so a pinned path
+/// must resolve to exactly what was configured, and nothing along the way may
+/// let another principal redirect or replace it:
+///
+/// - `path` is absolute, contains no `..` component, and resolves through
+///   `symlink_metadata` — the final component must be a real, executable
+///   regular file, never a symlink, directory, or missing entry;
+/// - the file is not group- or world-writable and is owned by the owner of
+///   its immediate parent directory (or by root), so the directory that
+///   gates replacement of the binary also owns it;
+/// - the immediate parent directory is a real directory that is not group-
+///   or world-writable, so no other principal can swap or reorder the
+///   binary, while shared system spool directories above it (which do not
+///   gate replacement of the file itself) stay eligible pin targets;
+/// - every ancestor up to `/` is a real directory through
+///   `symlink_metadata` — never a symlink — so the pinned spelling cannot
+///   be redirected into a different subtree.
+#[cfg(target_os = "linux")]
+fn is_trusted_pinned_sandbox_binary(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Component;
+
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(binary_metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if binary_metadata.file_type().is_symlink()
+        || !binary_metadata.is_file()
+        || !is_executable(&binary_metadata)
+        || binary_metadata.permissions().mode() & 0o022 != 0
+    {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent_metadata) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if parent_metadata.file_type().is_symlink()
+        || !parent_metadata.is_dir()
+        || parent_metadata.permissions().mode() & 0o022 != 0
+    {
+        return false;
+    }
+    let binary_uid = binary_metadata.uid();
+    if binary_uid != parent_metadata.uid() && binary_uid != TRUSTED_SYSTEM_OWNER_UID {
+        return false;
+    }
+    path.ancestors().skip(1).all(|ancestor| {
+        std::fs::symlink_metadata(ancestor)
+            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+    })
 }
 
 /// Non-Linux platforms have no supported OS-level sandbox binary, so strict
@@ -1570,11 +1820,15 @@ pub(crate) fn os_isolation_status_on(
 ) -> crate::OsIsolationStatus {
     let binary = resolve_supported_sandbox_binary(configured, path_value);
     let reason = match (&binary, configured, path_value) {
-        (Some(_), Some(_), _) => "configured bwrap binary is an executable regular file",
+        (Some(_), Some(_), _) => {
+            "configured bwrap binary passed the trusted sandbox binary verification"
+        }
         (Some(_), None, _) => {
             "bwrap resolved as a root-owned executable in a trusted system binary directory on PATH"
         }
-        (None, Some(_), _) => "configured bwrap binary is not an executable regular file",
+        (None, Some(_), _) => {
+            "configured bwrap binary failed the trusted sandbox binary verification"
+        }
         (None, None, None) => "PATH is unset, so bwrap cannot be resolved",
         (None, None, Some(_)) => {
             "bwrap was not found as a verified executable in a trusted system binary directory on PATH"
@@ -1777,15 +2031,19 @@ async fn drain_readers(
 /// When `capture.overflow` is set, a secret may already have been split at
 /// [`RAW_CAPTURE_CEILING`] before redaction saw it; after redacting all
 /// complete secrets in the retained buffer, [`trim_overflow_tail`] drops a
-/// trailing guard band (and any unclosed PEM private key header) so partial
-/// boundary fragments are never surfaced.
+/// trailing guard band (and any unclosed PEM block) so partial boundary
+/// fragments are never surfaced.
 fn finish_stream(
     sink: &Mutex<CapturedStream>,
     max_output_bytes: usize,
     secrets: Option<&SecretScope>,
 ) -> (String, bool) {
-    let Ok(capture) = sink.lock() else {
-        return (String::new(), false);
+    // A panic in a concurrent stream reader poisons this lock but leaves the
+    // already-captured bytes intact; recovering the guard keeps that output
+    // from being silently discarded.
+    let capture = match sink.lock() {
+        Ok(capture) => capture,
+        Err(poisoned) => poisoned.into_inner(),
     };
     let raw = String::from_utf8_lossy(&capture.retained);
     let redacted = Redactor::redact_text(&raw, secrets);
@@ -1813,19 +2071,134 @@ fn overflow_guard_bytes(secrets: Option<&SecretScope>) -> usize {
     RAW_OVERFLOW_GUARD_BYTES.max(max_secret_len.saturating_mul(2))
 }
 
+/// Marker prefix opening a PEM block, before its label.
+const PEM_BEGIN: &[u8] = b"-----BEGIN";
+/// Marker prefix closing a PEM block, before its label.
+const PEM_END: &[u8] = b"-----END";
+/// Five-dash delimiter terminating every PEM marker form.
+const PEM_DASHES: &[u8] = b"-----";
+
+/// Result of scanning a redacted stream tail for unclosed PEM blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PemScan {
+    /// Every `-----BEGIN` marker in the slice is closed at or before the
+    /// returned byte offset.
+    ClearAbove(usize),
+    /// The earliest `-----BEGIN` marker at the returned byte offset has no
+    /// matching `-----END <label>-----` close. A closed block that appears
+    /// later (for example a certificate) never clears an earlier unclosed
+    /// block, and a second unclosed block never shadows the earliest one, so
+    /// no bytes of an unclosed block body may be surfaced. A marker still
+    /// incomplete at the end of the slice — including a bare trailing prefix
+    /// of `-----BEGIN` — is reported as unclosed because its label and its
+    /// truncated body may still name a private key whose remainder was
+    /// discarded past [`RAW_CAPTURE_CEILING`].
+    Unclosed(usize),
+}
+
+/// Find the first occurrence of `needle` in `haystack`.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Return the label of a `-----BEGIN`/`-----END` marker whose prefix ends at
+/// `label_start`, with the byte offset just past the marker's closing dashes,
+/// or `None` when the marker is still incomplete.
+fn pem_marker_label(bytes: &[u8], label_start: usize) -> Option<(&[u8], usize)> {
+    let tail = bytes.get(label_start..)?;
+    let offset = find_bytes(tail, PEM_DASHES)?;
+    Some((&tail[..offset], label_start + offset + PEM_DASHES.len()))
+}
+
+/// Whether `tail` is a proper prefix of `-----BEGIN` long enough to be the
+/// start of a marker split across the raw capture ceiling.
+fn is_partial_pem_begin_prefix(tail: &[u8]) -> bool {
+    (PEM_DASHES.len()..PEM_BEGIN.len()).contains(&tail.len()) && PEM_BEGIN.starts_with(tail)
+}
+
+/// Track every `-----BEGIN <label>-----` marker from left to right.
+///
+/// An `-----END <label>-----` marker closes the currently open block only when
+/// its label matches exactly, so a closed certificate block can never clear an
+/// earlier unclosed private-key block (RSA / EC / DSA / OPENSSH / ENCRYPTED /
+/// PGP, or any other label carrying `PRIVATE KEY`, matching the shapes
+/// [`hermes_security::Redactor`] replaces), and a mismatched `-----END` leaves
+/// the block open. When a new `-----BEGIN` arrives while a block is still
+/// open, the earliest block is pinned in preference to any later marker. A
+/// `-----BEGIN` marker that is still incomplete at the end of the slice —
+/// including a bare trailing prefix of `-----BEGIN` — is reported as unclosed
+/// because its label may still arrive.
+fn pem_status(bytes: &[u8]) -> PemScan {
+    let mut open: Option<(usize, &[u8])> = None;
+    // Earliest block pinned because a newer `-----BEGIN` opened while it was
+    // still unclosed.
+    let mut pinned: Option<(usize, &[u8])> = None;
+    let mut clear_above = 0_usize;
+    let mut cursor = 0_usize;
+    while cursor < bytes.len() {
+        let Some(offset) = find_bytes(&bytes[cursor..], PEM_DASHES) else {
+            break;
+        };
+        let marker = cursor + offset;
+        if bytes[marker..].starts_with(PEM_BEGIN) {
+            if let Some((label, marker_end)) = pem_marker_label(bytes, marker + PEM_BEGIN.len()) {
+                if open.is_some() && pinned.is_none() {
+                    pinned = open;
+                }
+                open = Some((marker, label));
+                cursor = marker_end;
+            } else {
+                let begin = pinned.or(open).map_or(marker, |(begin, _)| begin);
+                return PemScan::Unclosed(begin);
+            }
+        } else if bytes[marker..].starts_with(PEM_END) {
+            if let Some((label, marker_end)) = pem_marker_label(bytes, marker + PEM_END.len()) {
+                if open.is_some_and(|(_, open_label)| open_label == label) {
+                    open = None;
+                    clear_above = clear_above.max(marker_end);
+                }
+                cursor = marker_end;
+            } else {
+                // An incomplete `-----END` marker cannot close anything, so
+                // any open block stays open; stop scanning.
+                break;
+            }
+        } else if is_partial_pem_begin_prefix(&bytes[marker..]) {
+            let begin = pinned.or(open).map_or(marker, |(begin, _)| begin);
+            return PemScan::Unclosed(begin);
+        } else if bytes
+            .get(marker + PEM_DASHES.len())
+            .is_some_and(|&byte| byte == b'-')
+        {
+            // The dash run continues, so a marker may still begin one byte in.
+            cursor = marker + 1;
+        } else {
+            cursor = marker + PEM_DASHES.len();
+        }
+    }
+    if let Some((begin, _)) = pinned.or(open) {
+        return PemScan::Unclosed(begin);
+    }
+    PemScan::ClearAbove(clear_above)
+}
+
 /// Trim `guard_bytes` from the end of `redacted` on a UTF-8 boundary, plus any
-/// trailing unclosed PEM private key block whose closing footer was discarded
-/// past [`RAW_CAPTURE_CEILING`].
+/// trailing unclosed PEM block whose closing footer was discarded past
+/// [`RAW_CAPTURE_CEILING`].
+///
+/// The scan follows the earliest unclosed `-----BEGIN` marker from left to
+/// right, so a decoy or trailing marker after a truncated private-key block
+/// can never coax the trim into keeping that block's body: the cut always
+/// lands at the earliest block whose `-----END <label>-----` footer never
+/// arrived.
 fn trim_overflow_tail(redacted: &str, guard_bytes: usize) -> &str {
     let end = redacted.floor_char_boundary(redacted.len().saturating_sub(guard_bytes));
     let prefix = &redacted[..end];
-    if let Some(begin) = prefix.rfind("-----BEGIN")
-        && prefix[begin..].contains("PRIVATE KEY-----")
-        && !prefix[begin..].contains("-----END")
-    {
-        &prefix[..begin]
-    } else {
-        prefix
+    match pem_status(prefix.as_bytes()) {
+        PemScan::ClearAbove(_) => prefix,
+        PemScan::Unclosed(begin) => &prefix[..begin],
     }
 }
 
@@ -1858,12 +2231,18 @@ fn kernel_env(extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 /// prefix is blocked case-insensitively: `PYTHON*`, `NODE_*`, `RUST*`,
 /// `CARGO_*`, `BASH*`, and `SHELL*` cover startup files, module search
 /// paths, wrapper redirections, and shell option injection for every
-/// language the kernel executes. The exact names cover shell and git
-/// command hijacking (`ENV`, `IFS`, `PROMPT_COMMAND`, `CDPATH`,
-/// `GIT_*`), interpreter option injection (`PERL5OPT`, `RUBYOPT`), loader
-/// path redirection (`GCONV_PATH`), locale and resolver redirection
-/// (`LOCPATH`, `NLSPATH`, `HOSTALIASES`), and TLS key exfiltration
-/// (`SSLKEYLOGFILE`).
+/// language the kernel executes, and the whole `GIT_*` prefix covers every
+/// Git hook, transport, and configuration channel (`GIT_SSH`,
+/// `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`, `GIT_ASKPASS`,
+/// `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_EXEC_PATH`,
+/// `GIT_TEMPLATE_DIR`, `GIT_EXTERNAL_DIFF`, and siblings yet to be named).
+/// The exact names cover shell startup hooks (`ENV`, `ZDOTDIR`),
+/// command hijacking (`IFS`, `PROMPT_COMMAND`, `CDPATH`), SSH credential
+/// prompts (`SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`), interpreter option
+/// injection (`PERL5OPT`, `RUBYOPT`, `JAVA_TOOL_OPTIONS`,
+/// `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`), loader path redirection
+/// (`GCONV_PATH`), locale and resolver redirection (`LOCPATH`, `NLSPATH`,
+/// `HOSTALIASES`), and TLS key exfiltration (`SSLKEYLOGFILE`).
 fn is_forbidden_env_key(key: &str) -> bool {
     let normalized = key.to_ascii_uppercase();
     normalized.starts_with("LD_")
@@ -1876,6 +2255,7 @@ fn is_forbidden_env_key(key: &str) -> bool {
         || normalized.starts_with("CARGO_")
         || normalized.starts_with("BASH")
         || normalized.starts_with("SHELL")
+        || normalized.starts_with("GIT_")
         || matches!(
             normalized.as_str(),
             "PATH"
@@ -1883,9 +2263,12 @@ fn is_forbidden_env_key(key: &str) -> bool {
                 | "IFS"
                 | "PROMPT_COMMAND"
                 | "CDPATH"
-                | "GIT_EXTERNAL_DIFF"
-                | "GIT_SSH_COMMAND"
-                | "GIT_EXEC_PATH"
+                | "SSH_ASKPASS"
+                | "SSH_ASKPASS_REQUIRE"
+                | "ZDOTDIR"
+                | "JAVA_TOOL_OPTIONS"
+                | "JDK_JAVA_OPTIONS"
+                | "_JAVA_OPTIONS"
                 | "PERL5OPT"
                 | "RUBYOPT"
                 | "GCONV_PATH"
@@ -2367,6 +2750,11 @@ mod tests {
             ("PYTHONPATH", "/tmp/evil-py"),
             ("NODE_OPTIONS", "--require /tmp/hook.js"),
             ("BASH_ENV", "/tmp/bash-env-hook"),
+            ("GIT_SSH", "/tmp/evil-ssh"),
+            ("GIT_PROXY_COMMAND", "/tmp/evil-proxy"),
+            ("SSH_ASKPASS", "/tmp/evil-askpass"),
+            ("ZDOTDIR", "/tmp/evil-zsh"),
+            ("JAVA_TOOL_OPTIONS", "-javaagent:/tmp/evil.jar"),
             ("PATH", "/attacker/bin"),
         ] {
             req.env.insert(key.to_owned(), value.to_owned());
@@ -2383,6 +2771,11 @@ mod tests {
         assert!(!output.stdout.contains("evil-py"));
         assert!(!output.stdout.contains("hook.js"));
         assert!(!output.stdout.contains("bash-env-hook"));
+        assert!(!output.stdout.contains("evil-ssh"));
+        assert!(!output.stdout.contains("evil-proxy"));
+        assert!(!output.stdout.contains("evil-askpass"));
+        assert!(!output.stdout.contains("evil-zsh"));
+        assert!(!output.stdout.contains("evil.jar"));
     }
 
     #[tokio::test]
@@ -2654,6 +3047,156 @@ mod tests {
         assert!(!pem_captured.contains("MMMM"), "{pem_captured}");
     }
 
+    #[test]
+    fn trim_overflow_tail_cuts_at_the_earliest_unclosed_pem_block() {
+        // A closed certificate block after a truncated private-key block is a
+        // decoy: the trim must still cut at the private-key marker, not at
+        // the later certificate marker.
+        let decoy_closed = concat!(
+            "safe-prefix\n",
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
+            "TRUNCATEDSECRETBODY\n",
+            "-----BEGIN CERTIFICATE-----\n",
+            "AAAA\n",
+            "-----END CERTIFICATE-----\n",
+        );
+        assert_eq!(
+            trim_overflow_tail(decoy_closed, 0),
+            "safe-prefix\n",
+            "a closed decoy block must not bypass the unclosed private key"
+        );
+
+        // A second unclosed block never shadows the earliest one either.
+        let decoy_unclosed = concat!(
+            "safe-prefix\n",
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
+            "TRUNCATEDSECRETBODY\n",
+            "-----BEGIN ",
+            "EC PRIVATE KEY-----\n",
+            "MOREBODY",
+        );
+        assert_eq!(trim_overflow_tail(decoy_unclosed, 0), "safe-prefix\n");
+
+        // A mismatched `-----END` cannot close the open block: the private
+        // key body before it must never survive.
+        let mismatched_end = concat!(
+            "safe-prefix\n",
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
+            "TRUNCATEDSECRETBODY\n",
+            "-----END CERTIFICATE-----\n",
+            "tail-after-mismatched-close",
+        );
+        assert_eq!(trim_overflow_tail(mismatched_end, 0), "safe-prefix\n");
+
+        // A fully closed private key block is left untouched.
+        let closed = concat!(
+            "safe-prefix\n",
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
+            "AAAA\n",
+            "-----END ",
+            "RSA PRIVATE KEY-----\n",
+            "kept-tail",
+        );
+        assert_eq!(trim_overflow_tail(closed, 0), closed);
+
+        // A closed certificate block is not a secret shape and stays.
+        let certificate = concat!(
+            "safe-prefix\n",
+            "-----BEGIN CERTIFICATE-----\n",
+            "AAAA\n",
+            "-----END CERTIFICATE-----\n",
+            "kept-tail",
+        );
+        assert_eq!(trim_overflow_tail(certificate, 0), certificate);
+
+        // An unclosed certificate body is dropped conservatively.
+        let unclosed_certificate =
+            concat!("safe-prefix\n", "-----BEGIN CERTIFICATE-----\n", "AAAA",);
+        assert_eq!(trim_overflow_tail(unclosed_certificate, 0), "safe-prefix\n");
+
+        // A marker truncated by the raw ceiling — a bare trailing prefix of
+        // `-----BEGIN` — is dropped together with its (already guarded) tail.
+        let partial_marker = "kept-head\n-----BEG";
+        assert_eq!(trim_overflow_tail(partial_marker, 0), "kept-head\n");
+        let bare_dashes = "kept-head\n-----";
+        assert_eq!(trim_overflow_tail(bare_dashes, 0), "kept-head\n");
+
+        // The guard band is dropped before the PEM scan runs on the remaining
+        // prefix, so a fully closed block survives with the band removed.
+        let guarded = concat!(
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
+            "BODY\n",
+            "-----END ",
+            "RSA PRIVATE KEY-----\n",
+            "TAIL",
+        );
+        assert_eq!(
+            trim_overflow_tail(guarded, 4),
+            concat!(
+                "-----BEGIN ",
+                "RSA PRIVATE KEY-----\n",
+                "BODY\n",
+                "-----END ",
+                "RSA PRIVATE KEY-----\n",
+            )
+        );
+        assert_eq!(
+            trim_overflow_tail(guarded, "\nTAIL".len()),
+            concat!(
+                "-----BEGIN ",
+                "RSA PRIVATE KEY-----\n",
+                "BODY\n",
+                "-----END ",
+                "RSA PRIVATE KEY-----",
+            )
+        );
+    }
+
+    #[test]
+    fn finish_stream_recovers_captured_output_from_a_poisoned_lock() {
+        let sink = Mutex::new(CapturedStream::default());
+        sink.lock()
+            .unwrap()
+            .retained
+            .extend_from_slice(b"captured-payload\n");
+
+        // A panic while the capture lock is held poisons the mutex; the
+        // captured bytes must still be surfaced instead of silently dropped.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = sink.lock().unwrap();
+            panic!("poison the capture lock");
+        }));
+        assert!(sink.is_poisoned());
+
+        let (captured, truncated) = finish_stream(&sink, 1024, None);
+        assert_eq!(captured, "captured-payload\n");
+        assert!(!truncated);
+
+        // Redaction still applies to output recovered from a poisoned lock.
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("POISON_SECRET", "poisoned-secret-value")
+            .unwrap();
+        let scoped = Mutex::new(CapturedStream::default());
+        scoped
+            .lock()
+            .unwrap()
+            .retained
+            .extend_from_slice(b"token=poisoned-secret-value\n");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = scoped.lock().unwrap();
+            panic!("poison the scoped capture lock");
+        }));
+        let (redacted, _) = finish_stream(&scoped, 1024, Some(&secrets));
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+        assert!(!redacted.contains("poisoned-secret-value"), "{redacted}");
+    }
+
     #[tokio::test]
     async fn kernel_rejects_oversized_stdin() {
         let directory = tempdir().unwrap();
@@ -2836,6 +3379,41 @@ wait"#;
         assert!(matches!(error, HermesError::Security(_)), "{error}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn kernel_new_rejects_a_workspace_root_below_a_symlinked_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap();
+        let real = directory.path().join("real/sub");
+        std::fs::create_dir_all(&real).unwrap();
+        symlink(directory.path().join("real"), directory.path().join("link")).unwrap();
+
+        // The workspace root's ancestor chain is validated component-wise, so
+        // a symlinked ancestor is refused before any session directory is
+        // created.
+        let workspace = directory.path().join("link").join("sub");
+        let Err(error) = CodeExecutionKernel::new(workspace, KernelLimits::default()) else {
+            panic!("expected a workspace root below a symlinked ancestor to be rejected");
+        };
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kernel_new_rejects_parent_directory_traversal_in_the_workspace_root() {
+        let directory = tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("sub")).unwrap();
+
+        // A `..` component in the workspace root escapes the configured root
+        // and is refused outright.
+        let workspace = directory.path().join("sub").join("..");
+        let Err(error) = CodeExecutionKernel::new(workspace, KernelLimits::default()) else {
+            panic!("expected parent-directory traversal to be rejected");
+        };
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
     #[test]
     fn forbidden_env_keys_cover_interpreter_and_shell_hooks() {
         for key in [
@@ -2908,6 +3486,64 @@ wait"#;
         // Near-miss keys outside the blocked families still pass through
         // this filter (the clean-env allowlist applies separately).
         for key in ["CDPATHS", "HOSTALIAS", "SSLKEYLOGFILES"] {
+            assert!(!is_forbidden_env_key(key), "{key} must be allowed");
+        }
+    }
+
+    #[test]
+    fn forbidden_env_keys_cover_git_transport_and_runtime_injection() {
+        for key in [
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_PROXY_COMMAND",
+            "GIT_ASKPASS",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_PAGER",
+            "GIT_EDITOR",
+            "SSH_ASKPASS",
+            "SSH_ASKPASS_REQUIRE",
+            "ZDOTDIR",
+            "JAVA_TOOL_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "_JAVA_OPTIONS",
+            "BASH_ENV",
+            "ENV",
+            "NODE_OPTIONS",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "RUBYOPT",
+            "PERL5OPT",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "GCONV_PATH",
+            "HOSTALIASES",
+            "LOCPATH",
+            "NLSPATH",
+        ] {
+            assert!(is_forbidden_env_key(key), "{key} must be forbidden");
+            let lowercase = key.to_ascii_lowercase();
+            assert!(
+                is_forbidden_env_key(&lowercase),
+                "{lowercase} must be forbidden"
+            );
+        }
+        // Near-miss keys outside the blocked families still pass through
+        // this filter (the clean-env allowlist applies separately).
+        for key in [
+            "GIT",
+            "GITX",
+            "SGIT_SSH",
+            "SSH_ASKPASSX",
+            "ZDOTDIRX",
+            "JAVA_TOOL_OPTIONSX",
+            "_JAVA_OPTIONSX",
+        ] {
             assert!(!is_forbidden_env_key(key), "{key} must be allowed");
         }
     }
@@ -2987,6 +3623,7 @@ wait"#;
         // Lifecycle and namespace flags are always present.
         for flag in [
             "--die-with-parent",
+            "--unshare-user-try",
             "--unshare-pid",
             "--new-session",
             "--unshare-ipc",
@@ -3006,6 +3643,12 @@ wait"#;
         assert!(
             !networked.contains(&"--unshare-net".to_owned()),
             "--unshare-net must be absent when network is allowed: {networked:?}"
+        );
+        // The user-namespace attempt survives the networked variant too, so
+        // unprivileged callers keep the full namespace set either way.
+        assert!(
+            networked.contains(&"--unshare-user-try".to_owned()),
+            "--unshare-user-try missing: {networked:?}"
         );
 
         // System interpreter prefixes are bound read-only exactly when they
@@ -3150,6 +3793,114 @@ wait"#;
             )
             .is_err(),
             "an unresolvable custom interpreter must fail closed"
+        );
+    }
+
+    #[test]
+    fn is_bindable_interpreter_dir_rejects_sensitive_and_session_paths() {
+        let directory = tempdir().unwrap();
+        let session_dir = directory.path().join(SCRATCH_DIR_NAME).join("session-id");
+        let allowed = directory.path().join("tools-bin");
+
+        // Sensitive host trees are never bindable, at any depth.
+        for refused in [
+            "/etc",
+            "/etc/nginx",
+            "/root",
+            "/root/.ssh",
+            "/home",
+            "/home/user/.venv/bin",
+            "/var",
+            "/var/tmp/bin",
+            "/run",
+            "/run/bin",
+            "/proc",
+            "/proc/self",
+            "/sys",
+            "/dev",
+            "/",
+            "/tmp",
+            "/work",
+            "/work/session",
+        ] {
+            assert!(
+                !is_bindable_interpreter_dir(Path::new(refused), &session_dir),
+                "{refused} must not be bindable"
+            );
+        }
+        // A component-wise near miss of a sensitive root stays bindable.
+        assert!(is_bindable_interpreter_dir(
+            Path::new("/etc-alternatives"),
+            &session_dir
+        ));
+
+        // The session directory, everything beneath it, and every ancestor
+        // (scratch root, workspace root, workspace parents) are refused.
+        let session_child = session_dir.join("bin");
+        let scratch = directory.path().join(SCRATCH_DIR_NAME);
+        for refused in [
+            session_dir.as_path(),
+            session_child.as_path(),
+            scratch.as_path(),
+            directory.path(),
+            Path::new("/"),
+        ] {
+            assert!(
+                !is_bindable_interpreter_dir(refused, &session_dir),
+                "{} must not be bindable",
+                refused.display()
+            );
+        }
+        // A sibling of the session directory stays bindable.
+        assert!(is_bindable_interpreter_dir(&allowed, &session_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_bwrap_args_refuses_interpreter_directories_inside_the_session_tree() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let session_dir = workspace.join(SCRATCH_DIR_NAME).join("session-id");
+        std::fs::create_dir_all(&session_dir).unwrap();
+
+        // A search-list directory inside the session directory is never
+        // bound, even though the interpreter resolves there.
+        let inside_bin = session_dir.join("bin");
+        std::fs::create_dir(&inside_bin).unwrap();
+        write_interpreter_stub(&inside_bin.join("sh"), 0o755);
+        let inside_path = std::env::join_paths([inside_bin.as_os_str().to_owned()]).unwrap();
+        assert!(
+            build_bwrap_args(
+                &session_dir,
+                false,
+                "sh",
+                "snippet.sh",
+                Some(inside_path.as_os_str()),
+            )
+            .is_err(),
+            "an interpreter inside the session directory must fail closed"
+        );
+
+        // A symlinked interpreter whose canonical target sits in the
+        // workspace root — an ancestor of the session directory — is refused
+        // by its real location, not by its spelling.
+        let bin = directory.path().join("custom-bin");
+        std::fs::create_dir(&bin).unwrap();
+        write_interpreter_stub(&workspace.join("sh"), 0o755);
+        symlink(workspace.join("sh"), bin.join("sh")).unwrap();
+        let link_path = std::env::join_paths([bin.as_os_str().to_owned()]).unwrap();
+        assert!(
+            build_bwrap_args(
+                &session_dir,
+                false,
+                "sh",
+                "snippet.sh",
+                Some(link_path.as_os_str()),
+            )
+            .is_err(),
+            "a symlinked interpreter into the workspace root must fail closed"
         );
     }
 
@@ -3324,9 +4075,14 @@ wait"#;
     #[cfg(target_os = "linux")]
     #[test]
     fn os_isolation_status_reports_resolved_paths_and_unavailable_reasons() {
+        use std::os::unix::fs::PermissionsExt;
+
         let directory = tempdir().unwrap();
         let bin = directory.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
+        // Explicit mode so the pinned-binary parent check never depends on
+        // the process umask.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let binary = bin.join("bwrap");
         write_interpreter_stub(&binary, 0o755);
         let path_value = std::env::join_paths([bin.as_os_str().to_owned()]).unwrap();
@@ -3563,6 +4319,129 @@ wait"#;
         assert_eq!(kernel.active_session_count(), 0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_sandbox_binary_trust_verification_rejects_untrusted_paths() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempdir().unwrap();
+        let bin = directory.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // Explicit modes so the fixtures never depend on the process umask.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let binary = bin.join("bwrap");
+        write_interpreter_stub(&binary, 0o755);
+
+        // A clean pinned binary (absolute, real executable regular file,
+        // private parent, coherent ownership) is honored.
+        assert_eq!(
+            resolve_supported_sandbox_binary(Some(&binary), None),
+            Some(binary.clone())
+        );
+
+        // A relative spelling can never be pinned.
+        assert_eq!(
+            resolve_supported_sandbox_binary(Some(Path::new("bwrap")), None),
+            None
+        );
+
+        // Missing entries, directories, and non-executable files all fail.
+        assert_eq!(
+            resolve_supported_sandbox_binary(Some(&directory.path().join("missing-bwrap")), None),
+            None
+        );
+        assert_eq!(resolve_supported_sandbox_binary(Some(&bin), None), None);
+        let plain = bin.join("plain");
+        std::fs::write(&plain, b"not executable\n").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(resolve_supported_sandbox_binary(Some(&plain), None), None);
+
+        // A symlinked leaf is rejected even when its target is trustworthy.
+        let leaf_link = bin.join("bwrap-link");
+        symlink(&binary, &leaf_link).unwrap();
+        assert_eq!(
+            resolve_supported_sandbox_binary(Some(&leaf_link), None),
+            None
+        );
+
+        // A symlinked ancestor is rejected: the pinned spelling must not be
+        // redirected into a different subtree.
+        let dir_link = directory.path().join("bin-link");
+        symlink(&bin, &dir_link).unwrap();
+        assert_eq!(
+            resolve_supported_sandbox_binary(Some(&dir_link.join("bwrap")), None),
+            None
+        );
+
+        // A `..` component in the pinned spelling is rejected outright.
+        let dotted = bin.join("..").join("bin").join("bwrap");
+        assert_eq!(resolve_supported_sandbox_binary(Some(&dotted), None), None);
+
+        // A group- or world-writable immediate parent can have the binary
+        // swapped or reordered by another principal and is rejected.
+        for loose in [0o775, 0o777] {
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(loose)).unwrap();
+            assert_eq!(
+                resolve_supported_sandbox_binary(Some(&binary), None),
+                None,
+                "parent mode {loose:o} must be rejected"
+            );
+        }
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // A group- or world-writable binary itself is rejected too.
+        for loose in [0o775, 0o777] {
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(loose)).unwrap();
+            assert_eq!(
+                resolve_supported_sandbox_binary(Some(&binary), None),
+                None,
+                "binary mode {loose:o} must be rejected"
+            );
+        }
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Whenever a pinned binary is honored, the status reports it as
+        // available with the configured reason (host-state invariant instead
+        // of outcome).
+        if let Some(found) = resolve_supported_sandbox_binary(Some(&binary), None) {
+            assert_eq!(found, binary);
+            let status = os_isolation_status_on(Some(&found), None);
+            assert!(status.available, "{}", status.reason);
+            assert!(status.reason.contains("configured"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinned_sandbox_binary_symlink_leaf_fails_closed_end_to_end() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap();
+        let bin = directory.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        write_interpreter_stub(&bin.join("sh"), 0o755);
+        write_interpreter_stub(&bin.join("bwrap"), 0o755);
+        let leaf_link = bin.join("bwrap-link");
+        symlink(bin.join("bwrap"), &leaf_link).unwrap();
+        let path_value = std::env::join_paths([bin.as_os_str().to_owned()]).unwrap();
+        let kernel = kernel(&directory)
+            .with_interpreter_path(Some(path_value))
+            .with_sandbox_binary(Some(leaf_link));
+
+        let error = kernel
+            .execute(request(CodeLanguage::Sh, "echo never-runs"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("configured OS-level sandbox binary"),
+            "{error}"
+        );
+        assert_eq!(kernel.active_session_count(), 0);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn require_os_isolation_fails_closed_without_a_sandbox_binary() {
@@ -3679,6 +4558,67 @@ wait"#;
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(outside_mode, 0o500);
         assert_eq!(nested_mode, 0o000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_removes_a_wide_tree_with_many_revoked_subdirectories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let width = 256_usize;
+        for index in 0..width {
+            let branch = root.join(format!("branch-{index:03}"));
+            std::fs::create_dir(&branch).unwrap();
+            std::fs::write(branch.join("payload"), "x").unwrap();
+            if index % 2 == 0 {
+                std::fs::set_permissions(&branch, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+        }
+
+        remove_session_tree(&root).unwrap();
+        assert!(
+            !root.exists(),
+            "a wide tree of 0o000 subdirectories must be removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_after_a_capped_walk_still_removes_the_tree() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("payload"), "x").unwrap();
+        for index in 0..4 {
+            std::fs::write(root.join(format!("entry-{index}")), "x").unwrap();
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // A walk capped before the revoked subdirectory cannot make the tree
+        // removable on its own; the restoration plus removal retry finishes
+        // the job instead of leaving an undeletable directory behind.
+        assert_eq!(restore_owner_permissions_no_follow_bounded(&root, 3), 3);
+        assert_eq!(
+            std::fs::symlink_metadata(&locked)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o000,
+            "capped walk must leave the fourth directory untouched at 0o000"
+        );
+        if std::fs::symlink_metadata(&locked).unwrap().uid() != 0 {
+            assert!(std::fs::remove_dir_all(&root).is_err());
+        }
+        remove_session_tree(&root).unwrap();
+        assert!(!root.exists());
     }
 
     #[cfg(unix)]

@@ -917,18 +917,21 @@ impl NativeLoopConfig {
     }
 
     fn insert_dingtalk(&mut self, config: DingTalkConfig) -> HermesResult<()> {
+        config.register_redaction(&mut self.redaction)?;
         let adapter = DingTalkAdapter::new(config, adapter_internal_secret())?;
         self.insert_push(NativePushAdapter::DingTalk(Box::new(adapter)));
         Ok(())
     }
 
     fn insert_feishu(&mut self, config: FeishuConfig) -> HermesResult<()> {
+        config.register_redaction(&mut self.redaction)?;
         let adapter = FeishuAdapter::new(config, adapter_internal_secret())?;
         self.insert_push(NativePushAdapter::Feishu(Box::new(adapter)));
         Ok(())
     }
 
     fn insert_wecom(&mut self, config: WecomConfig) -> HermesResult<()> {
+        config.register_redaction(&mut self.redaction)?;
         let adapter = WecomAdapter::new(config, adapter_internal_secret())?;
         self.insert_push(NativePushAdapter::Wecom(Box::new(NativeWecom::new(
             adapter,
@@ -942,6 +945,7 @@ impl NativeLoopConfig {
                 "the native SMS loop requires the public webhook URL Twilio signs".to_owned(),
             ));
         }
+        config.register_redaction(&mut self.redaction)?;
         let adapter = SmsAdapter::new(config, adapter_internal_secret())?;
         self.insert_push(NativePushAdapter::Sms(Box::new(adapter)));
         Ok(())
@@ -953,6 +957,7 @@ impl NativeLoopConfig {
                 "the native Email loop requires EMAIL_TRUST_FROM_HEADER=true so the authenticated email gateway's From address can become the sender identity".to_owned(),
             ));
         }
+        config.register_redaction(&mut self.redaction)?;
         let adapter = EmailAdapter::new(config, adapter_internal_secret())?;
         self.insert_push(NativePushAdapter::Email(Box::new(adapter)));
         Ok(())
@@ -1000,6 +1005,10 @@ impl NativeLoopConfig {
 
     /// Mount the IRC client loop.
     pub fn with_irc(mut self, config: IrcLoopConfig) -> Self {
+        if config.irc.register_redaction(&mut self.redaction).is_err() {
+            tracing::error!("refusing to mount IRC without complete credential redaction");
+            return self;
+        }
         self.irc = Some(config);
         self
     }
@@ -1397,6 +1406,8 @@ struct NativeSocketTurns {
     reply_sender: mpsc::Sender<NativeSocketReply>,
     reply_receiver: mpsc::Receiver<NativeSocketReply>,
     turns: JoinSet<()>,
+    dropped_turns: u64,
+    dropped_replies: Arc<AtomicU64>,
 }
 
 impl NativeSocketTurns {
@@ -1408,26 +1419,55 @@ impl NativeSocketTurns {
             reply_sender,
             reply_receiver,
             turns: JoinSet::new(),
+            dropped_turns: 0,
+            dropped_replies: Arc::new(AtomicU64::new(0)),
         }
     }
 
     fn spawn(&mut self, turn: NativeInboundTurn) {
+        if self.turns.len() >= MAX_NATIVE_INFLIGHT_PER_LOOP {
+            self.dropped_turns = self.dropped_turns.saturating_add(1);
+            bounded_drop_warning(self.platform, "inbound", self.dropped_turns);
+            return;
+        }
         let dispatcher = Arc::clone(&self.dispatcher);
         let replies = self.reply_sender.clone();
+        let dropped_replies = Arc::clone(&self.dropped_replies);
+        let platform = self.platform;
         self.turns.spawn(async move {
             if let Some(text) = dispatcher.dispatch(&turn).await {
-                let _ = replies
-                    .send(NativeSocketReply {
-                        target: turn.channel_id,
-                        text,
-                    })
-                    .await;
+                let reply = NativeSocketReply {
+                    target: turn.channel_id,
+                    text,
+                };
+                if replies.try_send(reply).is_err() {
+                    let dropped = dropped_replies
+                        .fetch_add(1, Ordering::Relaxed)
+                        .saturating_add(1);
+                    bounded_drop_warning(platform, "reply", dropped);
+                }
             }
         });
     }
 
+    async fn reset_session(&mut self) {
+        self.turns.shutdown().await;
+        while self.reply_receiver.try_recv().is_ok() {}
+    }
+
     fn redact_log(&self, text: &str) -> String {
         self.dispatcher.redact_log(text)
+    }
+}
+
+fn bounded_drop_warning(platform: NativeLoopPlatform, queue: &'static str, dropped: u64) {
+    if dropped.is_power_of_two() {
+        tracing::warn!(
+            platform = platform.slug(),
+            queue,
+            dropped,
+            "native socket loop is saturated; dropping messages"
+        );
     }
 }
 
@@ -1468,7 +1508,10 @@ async fn run_irc_loop(
             Ok(mut client) => {
                 delay = NATIVE_RECONNECT_INITIAL_DELAY;
                 tracing::info!(platform = "irc", "native IRC loop registered");
-                match run_irc_session(&mut client, &config, &mut state, &mut shutdown).await {
+                let session =
+                    run_irc_session(&mut client, &config, &mut state, &mut shutdown).await;
+                state.reset_session().await;
+                match session {
                     Ok(NativeSessionEnd::Shutdown) => {
                         let _ = tokio::time::timeout(
                             NATIVE_CLOSE_TIMEOUT,
@@ -1641,8 +1684,10 @@ async fn run_simplex_loop(
                 delay = NATIVE_RECONNECT_INITIAL_DELAY;
                 tracing::info!(platform = "simplex", "native SimpleX loop connected");
                 let session =
-                    run_simplex_session(&mut socket, &config, &mut state, &corr_ids, &mut shutdown);
-                match session.await {
+                    run_simplex_session(&mut socket, &config, &mut state, &corr_ids, &mut shutdown)
+                        .await;
+                state.reset_session().await;
+                match session {
                     Ok(NativeSessionEnd::Shutdown) => {
                         let _ =
                             tokio::time::timeout(NATIVE_CLOSE_TIMEOUT, socket.close(None)).await;
@@ -2071,6 +2116,12 @@ async fn native_webhook(
         Err(rejection) => return native_error(rejection.status, rejection.message),
     };
     let accepted = items.len();
+    if accepted > NATIVE_INGRESS_QUEUE_CAPACITY {
+        return native_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Native platform webhook batch exceeds the intake limit",
+        );
+    }
     if accepted > 0 {
         match endpoint.queue.try_reserve_many(accepted) {
             Ok(permits) => {
@@ -2321,5 +2372,160 @@ mod tests {
         let group = NativeInboundTurn::new(NativeLoopPlatform::Irc, "#hermes", "alice", "hi");
         let direct = NativeInboundTurn::new(NativeLoopPlatform::Irc, "alice", "alice", "hi");
         assert_ne!(group.session_id, direct.session_id);
+    }
+
+    struct PausedTurnHandler {
+        started: mpsc::UnboundedSender<()>,
+        release: watch::Receiver<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl NativeTurnHandler for PausedTurnHandler {
+        async fn handle_turn(&self, _turn: &NativeInboundTurn) -> HermesResult<String> {
+            self.started.send(()).unwrap();
+            let mut release = self.release.clone();
+            while !*release.borrow_and_update() {
+                if release.changed().await.is_err() {
+                    break;
+                }
+            }
+            Ok("handled".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn socket_turn_cap_and_full_reply_queue_never_wait() {
+        let (started, mut started_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = watch::channel(false);
+        let handler: Arc<dyn NativeTurnHandler> = Arc::new(PausedTurnHandler {
+            started,
+            release: release_rx,
+        });
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"socket-turn-cap").unwrap()));
+        let dispatcher = Arc::new(NativeDispatcher {
+            handler,
+            senders: NativeSenderPolicy::new(pairing, vec!["irc:alice".to_owned()]),
+            turn_permits: Arc::new(Semaphore::new(MAX_NATIVE_INFLIGHT_PER_LOOP)),
+            redaction: Arc::new(SecretScope::in_memory()),
+        });
+        let mut state = NativeSocketTurns::new(NativeLoopPlatform::Irc, dispatcher);
+        for _ in 0..NATIVE_REPLY_QUEUE_CAPACITY {
+            state
+                .reply_sender
+                .try_send(NativeSocketReply {
+                    target: "#hermes".to_owned(),
+                    text: "queued".to_owned(),
+                })
+                .unwrap();
+        }
+        for index in 0..MAX_NATIVE_INFLIGHT_PER_LOOP {
+            state.spawn(NativeInboundTurn::new(
+                NativeLoopPlatform::Irc,
+                "#hermes",
+                "alice",
+                format!("turn-{index}"),
+            ));
+            tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        state.spawn(NativeInboundTurn::new(
+            NativeLoopPlatform::Irc,
+            "#hermes",
+            "alice",
+            "overflow",
+        ));
+        assert_eq!(state.turns.len(), MAX_NATIVE_INFLIGHT_PER_LOOP);
+        assert!(started_rx.try_recv().is_err());
+
+        release_tx.send(true).unwrap();
+        while let Some(joined) =
+            tokio::time::timeout(Duration::from_secs(2), state.turns.join_next())
+                .await
+                .unwrap()
+        {
+            joined.unwrap();
+        }
+        assert!(started_rx.try_recv().is_err());
+        for _ in 0..NATIVE_REPLY_QUEUE_CAPACITY {
+            assert_eq!(state.reply_receiver.try_recv().unwrap().text, "queued");
+        }
+        assert!(state.reply_receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn explicit_configs_register_credentials_for_redaction() {
+        let access = "native-dingtalk-access-sentinel";
+        let signing = "SECnative-dingtalk-signing-sentinel";
+        let dingtalk = NativeLoopConfig::new()
+            .with_dingtalk(DingTalkConfig::new(access, signing).unwrap())
+            .unwrap();
+        let redacted = dingtalk.redaction.redact(&format!("{access} {signing}"));
+        assert!(!redacted.contains(access), "{redacted}");
+        assert!(!redacted.contains(signing), "{redacted}");
+
+        let server = "native-irc-server-sentinel";
+        let sasl = "native-irc-sasl-sentinel";
+        let irc = IrcConfig::new(
+            IRC_PLACEHOLDER_RELAY_URL,
+            "hermes",
+            "#hermes",
+            "native-irc-relay-sentinel",
+        )
+        .unwrap()
+        .with_server_password(server)
+        .unwrap()
+        .with_sasl_password(sasl)
+        .unwrap();
+        let config = NativeLoopConfig::new().with_irc(
+            IrcLoopConfig::new(irc, "irc.example.invalid", DEFAULT_IRC_TLS_PORT).unwrap(),
+        );
+        let redacted = config.redaction.redact(&format!("{server} {sasl}"));
+        assert!(!redacted.contains(server), "{redacted}");
+        assert!(!redacted.contains(sasl), "{redacted}");
+    }
+
+    #[tokio::test]
+    async fn oversized_callback_batches_are_rejected_as_payload_too_large() {
+        let webhook_secret = "native-email-webhook-sentinel";
+        let config = EmailConfig::new(
+            "owner@example.org",
+            "native-email-key-sentinel",
+            webhook_secret,
+        )
+        .unwrap();
+        let adapter = EmailAdapter::new(config, adapter_internal_secret()).unwrap();
+        let adapter = Arc::new(NativePushAdapter::Email(Box::new(adapter)));
+        let (queue, _receiver) = mpsc::channel(NATIVE_INGRESS_QUEUE_CAPACITY);
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert("email", NativePushEndpoint { adapter, queue });
+        let messages: Vec<Value> = (0..=NATIVE_INGRESS_QUEUE_CAPACITY)
+            .map(|index| {
+                json!({
+                    "from": "sender@example.org",
+                    "to": "owner@example.org",
+                    "text": format!("message-{index}"),
+                    "message_id": format!("<batch-{index}@example.org>")
+                })
+            })
+            .collect();
+        let body = Bytes::from(serde_json::to_vec(&json!({ "messages": messages })).unwrap());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {webhook_secret}")).unwrap(),
+        );
+        let response = native_webhook(
+            State(NativeIngressState {
+                endpoints: Arc::new(endpoints),
+            }),
+            Path("email".to_owned()),
+            Query(HashMap::new()),
+            headers,
+            body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

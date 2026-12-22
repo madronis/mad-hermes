@@ -213,6 +213,20 @@ impl FeishuConfig {
     pub fn has_tenant_access_token(&self) -> bool {
         self.tenant_access_token.is_some()
     }
+
+    /// Register credentials for exact-match redaction without exposing their values.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set("FEISHU_APP_SECRET", self.app_secret.as_str())?;
+        scope.set(
+            "FEISHU_VERIFICATION_TOKEN",
+            self.verification_token.as_str(),
+        )?;
+        scope.set("FEISHU_ENCRYPT_KEY", self.encrypt_key.as_str())?;
+        if let Some(token) = self.tenant_access_token.as_ref() {
+            scope.set("FEISHU_TENANT_ACCESS_TOKEN", token.as_str())?;
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for FeishuConfig {

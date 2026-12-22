@@ -138,6 +138,9 @@ pub(crate) async fn execute(cli: &Cli, output: &mut dyn Write) -> HermesResult<(
         Some(Command::Gateway(command)) => run_gateway(cli, command, &mut printer).await,
         Some(Command::Acp) => run_acp(cli).await,
         Some(Command::Mcp(command)) => run_mcp(cli, command, &mut printer),
+        Some(Command::Connectors(command)) => {
+            commands_extra::run_connectors(cli, command, &mut printer).await
+        }
         Some(Command::Auth(command)) => commands_extra::run_auth(cli, command, &mut printer),
         Some(Command::Plugins(command)) => commands_extra::run_plugins(cli, command, &mut printer),
         Some(Command::Kanban(command)) => commands_extra::run_kanban(cli, command, &mut printer),

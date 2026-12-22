@@ -91,6 +91,11 @@ const MAX_CANONICAL_JSON_BYTES: usize = 1024 * 1024;
 /// Maximum JSON nodes inspected while canonicalizing one operation.
 const MAX_CANONICAL_JSON_NODES: usize = 65_536;
 
+/// Maximum nesting depth canonicalized inside one operation-arguments
+/// document.  The walk itself is iterative, so this bounds the walk's working
+/// set, not the call stack.
+const MAX_CANONICAL_JSON_DEPTH: usize = 4_096;
+
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// One pending tool-call occurrence from a saved transcript.
@@ -528,7 +533,7 @@ fn legacy_owner(
 /// Return the stable redacted identity of one call: equal for equal tool and
 /// canonical arguments.
 pub fn operation_digest(tool: &str, arguments: &Map<String, Value>) -> HermesResult<String> {
-    let canonical = canonical_json(&Value::Object(arguments.clone()))?;
+    let canonical = canonical_json_map(arguments)?;
     Ok(sha_prefix(&format!("{tool}\u{0}{canonical}"), 24))
 }
 
@@ -621,11 +626,21 @@ enum SavedArguments {
         /// Payload kept for tool-name extraction; `None` once oversized.
         retained: Option<String>,
     },
+    /// In-memory object arguments beyond a canonical depth, node, or width
+    /// bound.  The tree is never cloned, because cloning it would recurse
+    /// before the canonicalizer could reject it; only tool names at genuine
+    /// batch-entry positions are retained for wildcard fencing.
+    Unbounded {
+        /// Empty marker: no digest can identify an unbounded tree.
+        fingerprint: String,
+        /// Tools named at genuine batch-entry positions.
+        names: Vec<String>,
+    },
 }
 
 fn call_arguments(call: &RecoveryToolCall, name: &str) -> SavedArguments {
     match call.arguments.as_ref() {
-        Some(Value::Object(arguments)) => SavedArguments::Object(arguments.clone()),
+        Some(Value::Object(arguments)) => bounded_saved_arguments(name, arguments),
         Some(Value::String(encoded)) if !encoded.trim().is_empty() => {
             if encoded.len() <= MAX_BRIDGE_ARGS_BYTES
                 && let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(encoded)
@@ -642,6 +657,28 @@ fn call_arguments(call: &RecoveryToolCall, name: &str) -> SavedArguments {
         // presents the same object arguments and shares the digest.
         _ => SavedArguments::Object(Map::new()),
     }
+}
+
+/// Clone object arguments only after an iterative borrowed check proves they
+/// fit the canonical depth, node, and width bounds.
+///
+/// `serde_json::Value::clone` is recursive, so an over-deep in-memory tree can
+/// overflow the stack before the canonicalizer's iterative walk ever sees it.
+/// The borrowed check fails closed instead, and a bridge wrapper still yields
+/// the tool names at genuine batch-entry positions for wildcard fencing.
+fn bounded_saved_arguments(name: &str, arguments: &Map<String, Value>) -> SavedArguments {
+    if validate_canonical_json_map(arguments).is_err() {
+        let names = if name == TOOL_CALL_NAME {
+            raw_batch_tool_names_map(arguments)
+        } else {
+            Vec::new()
+        };
+        return SavedArguments::Unbounded {
+            fingerprint: String::new(),
+            names,
+        };
+    }
+    SavedArguments::Object(arguments.clone())
 }
 
 /// Unfold one pending call into the underlying mutating calls it may repeat.
@@ -684,6 +721,13 @@ fn underlying_calls(
                 }
             }
         }
+        SavedArguments::Unbounded { fingerprint, names } => {
+            let mut calls = vec![(name.to_owned(), Map::new(), Some(fingerprint.clone()))];
+            for tool in names {
+                calls.push((tool, Map::new(), Some(fingerprint.clone())));
+            }
+            calls
+        }
         SavedArguments::Unresolvable {
             fingerprint,
             retained,
@@ -708,56 +752,160 @@ fn underlying_calls(
 /// parsed inside the parse bound, and the payload is never cloned.
 fn raw_batch_tool_names(arguments: &Value) -> Vec<String> {
     let mut names = Vec::new();
-    // Legacy single-call shape `{name, arguments}` names its tool directly.
-    let payload = arguments.get("calls").unwrap_or(arguments);
-    collect_raw_batch_names(payload, 0, &mut names);
-    names
-}
-
-/// Walk one `calls` payload — an array, a stringified payload, or one call
-/// object — collecting the tool names it names.
-///
-/// Nesting is capped at [`MAX_RAW_BATCH_DEPTH`] parses, so a hostile payload
-/// cannot amplify memory by stacking stringified batches inside each other.
-fn collect_raw_batch_names(value: &Value, depth: usize, names: &mut Vec<String>) {
-    if depth > MAX_RAW_BATCH_DEPTH || names.len() >= MAX_EFFECT_FENCE_OPS {
-        return;
-    }
-    match value {
-        Value::Array(entries) => {
-            for entry in entries {
-                if names.len() >= MAX_EFFECT_FENCE_OPS {
-                    return;
-                }
-                collect_raw_batch_names(entry, depth, names);
-            }
-        }
-        Value::String(encoded) => {
-            if encoded.len() > MAX_RAW_BATCH_PARSE_BYTES {
-                return;
-            }
-            if let Ok(parsed) = serde_json::from_str::<Value>(encoded) {
-                collect_raw_batch_names(&parsed, depth.saturating_add(1), names);
-            }
-        }
-        Value::Object(object) => {
-            if let Some(nested) = object.get("calls") {
-                collect_raw_batch_names(nested, depth.saturating_add(1), names);
-                return;
-            }
-            let Some(name) = object.get("name").and_then(Value::as_str) else {
-                return;
-            };
-            if name.is_empty()
-                || NO_EFFECT_TOOL_NAMES.contains(&name)
-                || names.iter().any(|known| known.as_str() == name)
-            {
-                return;
-            }
-            names.push(name.to_owned());
+    match arguments {
+        Value::Object(object) => collect_raw_batch_names_from_object(object, &mut names),
+        Value::Array(_) | Value::String(_) => {
+            collect_raw_batch_names(arguments, 0, RawBatchPosition::Batch, &mut names);
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+    names
+}
+
+/// Best-effort batch names from one argument object, either the `calls` /
+/// `tool_calls` batch payload or the legacy single-call top-level object.
+fn raw_batch_tool_names_map(object: &Map<String, Value>) -> Vec<String> {
+    let mut names = Vec::new();
+    collect_raw_batch_names_from_object(object, &mut names);
+    names
+}
+
+fn collect_raw_batch_names_from_object(object: &Map<String, Value>, names: &mut Vec<String>) {
+    if let Some(payload) = raw_batch_payload(object) {
+        collect_raw_batch_names(payload, 0, RawBatchPosition::Batch, names);
+    } else {
+        // Legacy single-call shape `{name, arguments}` names its tool directly.
+        collect_raw_batch_entry(object, names);
+    }
+}
+
+/// Batch payload carried by one object under `calls` or `tool_calls`.
+///
+/// A null value means the key is absent for normalization purposes, so the
+/// caller falls back to the legacy single-call shape.
+fn raw_batch_payload(object: &Map<String, Value>) -> Option<&Value> {
+    object
+        .get("calls")
+        .filter(|payload| !payload.is_null())
+        .or_else(|| {
+            object
+                .get("tool_calls")
+                .filter(|payload| !payload.is_null())
+        })
+}
+
+/// Where one value sits inside a batch payload.
+#[derive(Clone, Copy)]
+enum RawBatchPosition {
+    /// A batch payload: an array of entries, one entry object, or a string
+    /// encoding either of those.
+    Batch,
+    /// One batch entry: an object naming a tool, or a string encoding one.
+    Entry,
+}
+
+/// Collect tool names from the genuine entry positions of one failed batch
+/// payload.
+///
+/// Only direct elements of a batch array and a single batch-entry object name
+/// tools, plus a legacy top-level call object and stringified payloads parsed
+/// at those same positions.  A nameless batch payload object that itself
+/// carries a `calls` / `tool_calls` key is followed as the payload wrapper it
+/// is, but nested arrays, `arguments` sub-objects, and arbitrary nested payload
+/// fields are never treated as entries.  A crafted payload can therefore
+/// neither spoof a fence name nor hide a genuine zero-argument call: an entry
+/// carrying a non-empty string `name` names its tool whether `arguments` is
+/// present, null, or omitted, matching the batch normalizer.
+///
+/// Nesting is capped at [`MAX_RAW_BATCH_DEPTH`] parses, so a hostile payload
+/// cannot amplify memory by stacking stringified batches inside each other.
+fn collect_raw_batch_names(
+    value: &Value,
+    depth: usize,
+    position: RawBatchPosition,
+    names: &mut Vec<String>,
+) {
+    if depth > MAX_RAW_BATCH_DEPTH || names.len() >= MAX_EFFECT_FENCE_OPS {
+        return;
+    }
+    match position {
+        RawBatchPosition::Batch => match value {
+            Value::Array(entries) => {
+                for entry in entries {
+                    if names.len() >= MAX_EFFECT_FENCE_OPS {
+                        return;
+                    }
+                    collect_raw_batch_names(entry, depth, RawBatchPosition::Entry, names);
+                }
+            }
+            Value::Object(object) => {
+                // A name makes this a genuine single batch entry; extra fields
+                // (including a nested `calls`) are that entry's data.  Only a
+                // nameless payload wrapper is followed to its batch payload.
+                if raw_batch_entry_name(object).is_some() {
+                    collect_raw_batch_entry(object, names);
+                } else if let Some(payload) = raw_batch_payload(object) {
+                    collect_raw_batch_names(
+                        payload,
+                        depth.saturating_add(1),
+                        RawBatchPosition::Batch,
+                        names,
+                    );
+                }
+            }
+            Value::String(encoded) => {
+                if encoded.len() <= MAX_RAW_BATCH_PARSE_BYTES
+                    && let Ok(parsed) = serde_json::from_str::<Value>(encoded)
+                {
+                    collect_raw_batch_names(
+                        &parsed,
+                        depth.saturating_add(1),
+                        RawBatchPosition::Batch,
+                        names,
+                    );
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        },
+        RawBatchPosition::Entry => match value {
+            Value::Object(object) => collect_raw_batch_entry(object, names),
+            Value::String(encoded) => {
+                if encoded.len() <= MAX_RAW_BATCH_PARSE_BYTES
+                    && let Ok(parsed) = serde_json::from_str::<Value>(encoded)
+                {
+                    collect_raw_batch_names(
+                        &parsed,
+                        depth.saturating_add(1),
+                        RawBatchPosition::Entry,
+                        names,
+                    );
+                }
+            }
+            Value::Array(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        },
+    }
+}
+
+/// Non-empty string `name` carried by one batch-entry-shaped object.
+fn raw_batch_entry_name(object: &Map<String, Value>) -> Option<&str> {
+    object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+fn collect_raw_batch_entry(object: &Map<String, Value>, names: &mut Vec<String>) {
+    if names.len() >= MAX_EFFECT_FENCE_OPS {
+        return;
+    }
+    let Some(name) = raw_batch_entry_name(object) else {
+        return;
+    };
+    if NO_EFFECT_TOOL_NAMES.contains(&name) || names.iter().any(|known| known.as_str() == name) {
+        return;
+    }
+    names.push(name.to_owned());
 }
 
 /// Redacted fingerprint of a raw argument payload.
@@ -841,7 +989,9 @@ impl EffectFence {
     /// The session's live fence is then recomputed from every cached record on
     /// that session, so the caller's in-memory view also carries the operations
     /// another instance merged into the durable record, and an operation this
-    /// run resolved never drops a fence another record still holds.
+    /// run resolved never drops a fence another record still holds.  When the
+    /// record previously lived on another session, that prior session's live
+    /// fence is rebuilt too, so it never keeps an operation whose record moved.
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub fn reconcile<F>(
         &mut self,
@@ -948,23 +1098,34 @@ impl EffectFence {
                 },
             );
         }
-        let fenced: Vec<FencedOperation> = operations
-            .values()
+        if operations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prior_session = record.session_id.clone();
+        owner.clone_into(&mut record.owner);
+        subagent_id.clone_into(&mut record.subagent_id);
+        session_id.clone_into(&mut record.session_id);
+        record.ops = operations.into_values().collect();
+        let stored = self.store_record(record)?;
+        // The stored record is the post-merge view read back under the record
+        // lock, so the returned fence reflects verdicts another instance
+        // merged, proved, or approved in the meantime.
+        let fenced: Vec<FencedOperation> = stored
+            .ops
+            .iter()
             .filter(|operation| operation.status.blocks_replay())
             .cloned()
             .collect();
-        if !operations.is_empty() {
-            owner.clone_into(&mut record.owner);
-            subagent_id.clone_into(&mut record.subagent_id);
-            session_id.clone_into(&mut record.session_id);
-            record.ops = operations.into_values().collect();
-            let stored = self.store_record(record)?;
-            let target_session = if stored.session_id.is_empty() {
-                session_id
-            } else {
-                stored.session_id.as_str()
-            };
-            self.rebuild_session_fence(target_session)?;
+        let target_session = if stored.session_id.is_empty() {
+            session_id
+        } else {
+            stored.session_id.as_str()
+        };
+        self.rebuild_session_fence(target_session)?;
+        if !prior_session.is_empty() && prior_session != target_session {
+            // The record moved to another session: rebuild the prior session's
+            // live fence so it never keeps an operation whose record moved.
+            self.rebuild_session_fence(&prior_session)?;
         }
         Ok(fenced)
     }
@@ -1005,9 +1166,11 @@ impl EffectFence {
     /// Keep an interrupted child's unresolved operations across a compression
     /// rotation.
     ///
-    /// Fences already live on the current session are merged, never clobbered;
-    /// a rotation that would exceed the fence limits fails explicitly with
-    /// both fence sets preserved.
+    /// Fences already live on the current session are merged, never clobbered:
+    /// for one operation identity the most conclusive verdict wins, so a
+    /// `Present` proof on the current session is never downgraded to an
+    /// unresolved copy from the previous session.  A rotation that would exceed
+    /// the fence limits fails explicitly with both fence sets preserved.
     pub fn carry_fence(&mut self, previous: &str, current: &str) -> HermesResult<()> {
         if previous.is_empty() || current.is_empty() || previous == current {
             return Ok(());
@@ -1055,7 +1218,20 @@ impl EffectFence {
             }
             let destination = self.fences.entry(current.to_owned()).or_default();
             for (operation, fenced_operation) in fenced {
-                destination.insert(operation, fenced_operation);
+                // Merging never downgrades the destination: a `Present` proof
+                // already live on the current session is never clobbered by an
+                // unresolved copy from the previous session, while a stronger
+                // verdict still upgrades the live entry.
+                match destination.get_mut(&operation) {
+                    Some(existing) => {
+                        if blocking_rank(fenced_operation.status) > blocking_rank(existing.status) {
+                            *existing = fenced_operation;
+                        }
+                    }
+                    None => {
+                        destination.insert(operation, fenced_operation);
+                    }
+                }
             }
         }
         let records: Vec<EffectFenceRecord> = self
@@ -1093,8 +1269,12 @@ impl EffectFence {
         if fenced.is_empty() {
             return Ok(None);
         }
+        // Validate the borrowed replay arguments before any clone: cloning an
+        // over-deep tree would recurse before the canonicalizer could reject
+        // it.  An over-bound tree still yields a wildcard candidate by name.
+        let saved = bounded_saved_arguments(tool, arguments);
         for (candidate_tool, candidate_arguments, unresolved_fingerprint) in
-            underlying_calls(tool, SavedArguments::Object(arguments.clone()))
+            underlying_calls(tool, saved)
         {
             // Wildcard fences match by tool name alone.  They must be
             // consulted before any digest attempt: an oversized replay's own
@@ -1345,8 +1525,12 @@ fn load_record(home: &Path, subagent_id: &str) -> HermesResult<EffectFenceRecord
 /// Store one record durably under the per-record exclusive lock.
 ///
 /// The on-disk record is re-read while the lock is held and the caller's
-/// operations are merged over it, so two instances updating different
-/// operations of the same subagent never clobber each other's durable record.
+/// operations are merged over it monotonically, so two instances updating
+/// different operations of the same subagent never clobber each other's
+/// durable record.  A verdict another instance already persisted is never
+/// downgraded by this instance's stale in-memory copy: a persisted
+/// [`FenceStatus::Approved`] release is terminal, and a persisted
+/// [`FenceStatus::Present`] proof is only released by an explicit approval.
 /// Ownership conflicts fail closed.
 fn store_record_locked(home: &Path, record: &EffectFenceRecord) -> HermesResult<EffectFenceRecord> {
     let path = record_path(home, &record.subagent_id);
@@ -1374,7 +1558,14 @@ fn store_record_locked(home: &Path, record: &EffectFenceRecord) -> HermesResult<
             .iter_mut()
             .find(|existing| existing.operation == operation.operation)
         {
-            *existing = operation.clone();
+            // Monotonic merge: keep the persisted verdict whenever it is one
+            // this instance's stale copy must not overwrite.
+            let persisted_is_terminal = existing.status == FenceStatus::Approved
+                || (existing.status == FenceStatus::Present
+                    && operation.status != FenceStatus::Approved);
+            if !persisted_is_terminal {
+                *existing = operation.clone();
+            }
         } else {
             if merged.ops.len() >= MAX_EFFECT_FENCE_OPS {
                 return Err(HermesError::Security(format!(
@@ -1637,56 +1828,155 @@ fn validate_record(record: &EffectFenceRecord) -> HermesResult<()> {
 }
 
 enum CanonicalStep<'a> {
-    Value(&'a Value),
+    Value(&'a Value, usize),
+    Map(&'a Map<String, Value>, usize),
     Text(String),
 }
 
+/// Fail closed when the running node total plus the width of one container
+/// about to be expanded would exceed the canonical node budget.
+fn check_canonical_width(nodes: usize, width: usize) -> HermesResult<()> {
+    if nodes.saturating_add(width) > MAX_CANONICAL_JSON_NODES {
+        return Err(HermesError::Security(format!(
+            "effect operation arguments exceed the {MAX_CANONICAL_JSON_NODES}-node limit"
+        )));
+    }
+    Ok(())
+}
+
+fn push_canonical_map<'a>(
+    map: &'a Map<String, Value>,
+    depth: usize,
+    nodes: usize,
+    output: &mut String,
+    stack: &mut Vec<CanonicalStep<'a>>,
+) -> HermesResult<()> {
+    append_canonical(output, "{")?;
+    // The node budget is checked before the sorted key vector or any child step
+    // is allocated, so one very wide object fails closed instead of allocating
+    // past the budget.
+    check_canonical_width(nodes, map.len())?;
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    if keys.is_empty() {
+        append_canonical(output, "}")?;
+        return Ok(());
+    }
+    stack.push(CanonicalStep::Text("}".to_owned()));
+    for (index, key) in keys.into_iter().enumerate().rev() {
+        if let Some(child) = map.get(key) {
+            stack.push(CanonicalStep::Value(child, depth.saturating_add(1)));
+        }
+        stack.push(CanonicalStep::Text(":".to_owned()));
+        stack.push(CanonicalStep::Text(
+            Value::String((*key).clone()).to_string(),
+        ));
+        if index > 0 {
+            stack.push(CanonicalStep::Text(",".to_owned()));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the canonical depth, node, and width bounds of one borrowed
+/// argument map without cloning or recursing.
+///
+/// Callers run this before `serde_json::Value::clone`, whose recursion would
+/// overflow the stack on an over-deep in-memory tree before the canonicalizer
+/// could reject it.  The walk mirrors the canonicalizer's node accounting so a
+/// tree accepted here is not rejected later for depth, width, or node count.
+fn validate_canonical_json_map(map: &Map<String, Value>) -> HermesResult<()> {
+    // The root map is one node, exactly as the canonicalizer counts it.
+    let mut nodes = 1usize;
+    check_canonical_width(nodes, map.len())?;
+    let mut stack: Vec<(&Value, usize)> = map.values().map(|value| (value, 1usize)).collect();
+    while let Some((value, depth)) = stack.pop() {
+        nodes = nodes.saturating_add(1);
+        if nodes > MAX_CANONICAL_JSON_NODES {
+            return Err(HermesError::Security(format!(
+                "effect operation arguments exceed the {MAX_CANONICAL_JSON_NODES}-node limit"
+            )));
+        }
+        if depth > MAX_CANONICAL_JSON_DEPTH {
+            return Err(HermesError::Security(format!(
+                "effect operation arguments exceed the {MAX_CANONICAL_JSON_DEPTH}-level nesting limit"
+            )));
+        }
+        match value {
+            Value::Object(map) => {
+                // Check width before allocating child steps, so one very wide
+                // object fails closed instead of stacking past the budget.
+                check_canonical_width(nodes, map.len())?;
+                stack.extend(map.values().map(|child| (child, depth.saturating_add(1))));
+            }
+            Value::Array(items) => {
+                check_canonical_width(nodes, items.len())?;
+                stack.extend(items.iter().map(|child| (child, depth.saturating_add(1))));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn canonical_json_map(map: &Map<String, Value>) -> HermesResult<String> {
+    canonical_json_steps(CanonicalStep::Map(map, 0))
+}
+
 fn canonical_json(value: &Value) -> HermesResult<String> {
+    canonical_json_steps(CanonicalStep::Value(value, 0))
+}
+
+fn canonical_json_steps(initial: CanonicalStep<'_>) -> HermesResult<String> {
     let mut output = String::new();
-    let mut stack = vec![CanonicalStep::Value(value)];
+    let mut stack = vec![initial];
     let mut nodes = 0usize;
     while let Some(step) = stack.pop() {
         match step {
             CanonicalStep::Text(text) => append_canonical(&mut output, &text)?,
-            CanonicalStep::Value(current) => {
+            CanonicalStep::Map(map, depth) => {
                 nodes = nodes.saturating_add(1);
                 if nodes > MAX_CANONICAL_JSON_NODES {
                     return Err(HermesError::Security(format!(
                         "effect operation arguments exceed the {MAX_CANONICAL_JSON_NODES}-node limit"
                     )));
                 }
+                if depth > MAX_CANONICAL_JSON_DEPTH {
+                    return Err(HermesError::Security(format!(
+                        "effect operation arguments exceed the {MAX_CANONICAL_JSON_DEPTH}-level nesting limit"
+                    )));
+                }
+                push_canonical_map(map, depth, nodes, &mut output, &mut stack)?;
+            }
+            CanonicalStep::Value(current, depth) => {
+                nodes = nodes.saturating_add(1);
+                if nodes > MAX_CANONICAL_JSON_NODES {
+                    return Err(HermesError::Security(format!(
+                        "effect operation arguments exceed the {MAX_CANONICAL_JSON_NODES}-node limit"
+                    )));
+                }
+                if depth > MAX_CANONICAL_JSON_DEPTH {
+                    return Err(HermesError::Security(format!(
+                        "effect operation arguments exceed the {MAX_CANONICAL_JSON_DEPTH}-level nesting limit"
+                    )));
+                }
                 match current {
                     Value::Object(map) => {
-                        append_canonical(&mut output, "{")?;
-                        let mut keys: Vec<&String> = map.keys().collect();
-                        keys.sort_unstable();
-                        if keys.is_empty() {
-                            append_canonical(&mut output, "}")?;
-                            continue;
-                        }
-                        stack.push(CanonicalStep::Text("}".to_owned()));
-                        for (index, key) in keys.into_iter().enumerate().rev() {
-                            if let Some(child) = map.get(key) {
-                                stack.push(CanonicalStep::Value(child));
-                            }
-                            stack.push(CanonicalStep::Text(":".to_owned()));
-                            stack.push(CanonicalStep::Text(
-                                Value::String((*key).clone()).to_string(),
-                            ));
-                            if index > 0 {
-                                stack.push(CanonicalStep::Text(",".to_owned()));
-                            }
-                        }
+                        push_canonical_map(map, depth, nodes, &mut output, &mut stack)?;
                     }
                     Value::Array(items) => {
                         append_canonical(&mut output, "[")?;
+                        // The node budget is checked before any child step is
+                        // allocated, so one very wide array fails closed
+                        // instead of stacking past the budget.
+                        check_canonical_width(nodes, items.len())?;
                         if items.is_empty() {
                             append_canonical(&mut output, "]")?;
                             continue;
                         }
                         stack.push(CanonicalStep::Text("]".to_owned()));
                         for (index, item) in items.iter().enumerate().rev() {
-                            stack.push(CanonicalStep::Value(item));
+                            stack.push(CanonicalStep::Value(item, depth.saturating_add(1)));
                             if index > 0 {
                                 stack.push(CanonicalStep::Text(",".to_owned()));
                             }
@@ -3386,5 +3676,701 @@ mod tests {
             call("c8", "kanban_attachments"),
         ])];
         assert_eq!(uncertain_calls(&history), Vec::<UncertainEffectCall>::new());
+    }
+
+    #[test]
+    fn a_stale_in_memory_record_never_downgrades_a_persisted_proof() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().to_owned();
+        let mut first = EffectFence::with_home(home.clone());
+        let mut second = EffectFence::with_home(home.clone());
+
+        // Both instances record the same pending operation.
+        first
+            .reconcile(
+                "sa-proof",
+                "parent",
+                "child",
+                &remote_history("T-1"),
+                |_, _| FenceStatus::Unresolved,
+            )
+            .unwrap();
+        // The other instance proves the effect present and persists the proof.
+        second
+            .reconcile(
+                "sa-proof",
+                "parent",
+                "child",
+                &remote_history("T-1"),
+                |_, _| FenceStatus::Present,
+            )
+            .unwrap();
+        assert_eq!(
+            load_record(&home, "sa-proof").unwrap().ops[0].status,
+            FenceStatus::Present
+        );
+
+        // The first instance still holds its stale unresolved copy; its next
+        // durable update must merge under the persisted proof, never overwrite
+        // it.
+        let fenced = first
+            .reconcile(
+                "sa-proof",
+                "parent",
+                "child",
+                &remote_history("T-2"),
+                |_, _| FenceStatus::Unresolved,
+            )
+            .unwrap();
+        let persisted = load_record(&home, "sa-proof").unwrap();
+        assert_eq!(persisted.ops.len(), 2);
+        let proven_digest = operation_digest("remote_submit", &ticket("T-1")).unwrap();
+        let proven = persisted
+            .ops
+            .iter()
+            .find(|operation| operation.digest == proven_digest)
+            .expect("the proven operation is persisted");
+        assert_eq!(proven.status, FenceStatus::Present);
+        assert!(
+            fenced
+                .iter()
+                .any(|operation| operation.status == FenceStatus::Present)
+        );
+        // The refreshed live fence still blocks the proven call and the new one.
+        assert!(
+            first
+                .refusal(Some("child"), "remote_submit", &ticket("T-1"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            first
+                .refusal(Some("child"), "remote_submit", &ticket("T-2"))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(first.fences.get("child").map(BTreeMap::len), Some(2usize));
+    }
+
+    #[test]
+    fn a_stale_in_memory_record_never_overwrites_a_persisted_approval() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().to_owned();
+        let mut approver = EffectFence::with_home(home.clone());
+        let mut stale = EffectFence::with_home(home.clone());
+
+        let history = remote_history("T-1");
+        let fenced = approver
+            .reconcile("sa-approval", "parent", "child", &history, |_, _| {
+                FenceStatus::Unresolved
+            })
+            .unwrap();
+        stale
+            .reconcile("sa-approval", "parent", "child", &history, |_, _| {
+                FenceStatus::Unresolved
+            })
+            .unwrap();
+        assert!(
+            approver
+                .approve("sa-approval", "parent", &fenced[0].operation)
+                .unwrap()
+        );
+        assert_eq!(
+            load_record(&home, "sa-approval").unwrap().ops[0].status,
+            FenceStatus::Approved
+        );
+
+        // The stale instance adds another operation; its stale unresolved copy
+        // of the approved operation must not overwrite the persisted approval.
+        stale
+            .reconcile(
+                "sa-approval",
+                "parent",
+                "child",
+                &remote_history("T-2"),
+                |_, _| FenceStatus::Unresolved,
+            )
+            .unwrap();
+        let persisted = load_record(&home, "sa-approval").unwrap();
+        assert_eq!(persisted.ops.len(), 2);
+        let approved_digest = operation_digest("remote_submit", &ticket("T-1")).unwrap();
+        let persisted_entry = persisted
+            .ops
+            .iter()
+            .find(|operation| operation.digest == approved_digest)
+            .expect("the approved operation is persisted");
+        assert_eq!(persisted_entry.status, FenceStatus::Approved);
+        // The released call runs again; the new one stays fenced.
+        assert!(
+            stale
+                .refusal(Some("child"), "remote_submit", &ticket("T-1"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            stale
+                .refusal(Some("child"), "remote_submit", &ticket("T-2"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_explicit_approval_releases_a_persisted_proof_of_presence() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut fence = EffectFence::with_home(directory.path());
+        let fenced = fence
+            .reconcile(
+                "sa-release-proof",
+                "parent",
+                "child",
+                &remote_history("T-1"),
+                |_, _| FenceStatus::Present,
+            )
+            .unwrap();
+        assert_eq!(fenced[0].status, FenceStatus::Present);
+        assert!(
+            fence
+                .approve("sa-release-proof", "parent", &fenced[0].operation)
+                .unwrap()
+        );
+        assert_eq!(
+            load_record(directory.path(), "sa-release-proof")
+                .unwrap()
+                .ops[0]
+                .status,
+            FenceStatus::Approved
+        );
+        assert!(
+            fence
+                .refusal(Some("child"), "remote_submit", &ticket("T-1"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn carrying_a_fence_never_downgrades_a_proven_present_operation() {
+        let mut fence = EffectFence::new();
+        fence
+            .reconcile(
+                "sa-carry-proof",
+                "parent",
+                "child-a",
+                &remote_history("T-1"),
+                |_, _| FenceStatus::Unresolved,
+            )
+            .unwrap();
+        fence
+            .reconcile(
+                "sa-carry-present",
+                "parent",
+                "child-b",
+                &remote_history("T-1"),
+                |_, _| FenceStatus::Present,
+            )
+            .unwrap();
+        fence.carry_fence("child-a", "child-b").unwrap();
+        let live = fence
+            .fences
+            .get("child-b")
+            .expect("the destination fence is live");
+        assert_eq!(live.len(), 1);
+        assert_eq!(
+            live.values().next().expect("one operation").status,
+            FenceStatus::Present
+        );
+        let blocked = fence
+            .refusal(Some("child-b"), "remote_submit", &ticket("T-1"))
+            .unwrap()
+            .expect("the proven call stays fenced");
+        let receipt: Value = serde_json::from_str(&blocked).unwrap();
+        assert_eq!(
+            receipt.get("readback").and_then(Value::as_str),
+            Some("present")
+        );
+
+        // The merge upgrades in the other direction: a proven present attempt
+        // replaces an unresolved copy on the destination session.
+        let mut upgrade = EffectFence::new();
+        upgrade
+            .reconcile(
+                "sa-upgrade-present",
+                "parent",
+                "child-a",
+                &remote_history("T-1"),
+                |_, _| FenceStatus::Present,
+            )
+            .unwrap();
+        upgrade
+            .reconcile(
+                "sa-upgrade-unresolved",
+                "parent",
+                "child-b",
+                &remote_history("T-1"),
+                |_, _| FenceStatus::Unresolved,
+            )
+            .unwrap();
+        upgrade.carry_fence("child-a", "child-b").unwrap();
+        let live = upgrade
+            .fences
+            .get("child-b")
+            .expect("the destination fence is live");
+        assert_eq!(
+            live.values().next().expect("one operation").status,
+            FenceStatus::Present
+        );
+    }
+
+    #[test]
+    fn reconciliation_rebuilds_the_prior_session_fence() {
+        let mut fence = EffectFence::new();
+        fence
+            .reconcile(
+                "sa-move",
+                "parent",
+                "child",
+                &remote_history("T-1"),
+                |_, _| FenceStatus::Unresolved,
+            )
+            .unwrap();
+        assert!(fence.has_fence("child"));
+
+        // The record moves to the rotated session; the prior session's live
+        // fence is rebuilt instead of keeping the moved operation.
+        fence
+            .reconcile(
+                "sa-move",
+                "parent",
+                "rotated",
+                &remote_history("T-1"),
+                |_, _| FenceStatus::Unresolved,
+            )
+            .unwrap();
+        assert!(fence.has_fence("rotated"));
+        assert!(!fence.has_fence("child"));
+        assert!(
+            fence
+                .refusal(Some("child"), "remote_submit", &ticket("T-1"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            fence
+                .refusal(Some("rotated"), "remote_submit", &ticket("T-1"))
+                .unwrap()
+                .is_some()
+        );
+
+        // Another record that stays on the prior session keeps its fence there.
+        fence
+            .reconcile(
+                "sa-stay",
+                "parent",
+                "child",
+                &remote_history("T-2"),
+                |_, _| FenceStatus::Unresolved,
+            )
+            .unwrap();
+        fence
+            .reconcile(
+                "sa-move-2",
+                "parent",
+                "child",
+                &remote_history("T-3"),
+                |_, _| FenceStatus::Unresolved,
+            )
+            .unwrap();
+        fence
+            .reconcile(
+                "sa-move-2",
+                "parent",
+                "rotated",
+                &remote_history("T-3"),
+                |_, _| FenceStatus::Unresolved,
+            )
+            .unwrap();
+        assert!(
+            fence
+                .refusal(Some("child"), "remote_submit", &ticket("T-2"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            fence
+                .refusal(Some("child"), "remote_submit", &ticket("T-3"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            fence
+                .refusal(Some("rotated"), "remote_submit", &ticket("T-3"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn raw_batch_names_read_only_batch_entry_positions() {
+        // Nested arrays are payload data, not batch entries.
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "calls": [[{"name": "write_file"}]]
+            }))
+            .len(),
+            0
+        );
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "calls": "[[{\"name\":\"write_file\"}]]"
+            }))
+            .len(),
+            0
+        );
+        // A name nested inside another entry's arguments is data.
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "calls": [{"name": "remote_submit", "arguments": {"nested": {"name": "write_file"}}}]
+            })),
+            ["remote_submit"]
+        );
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "calls": [{"name": "remote_submit", "arguments": {"items": [{"name": "write_file"}]}}]
+            })),
+            ["remote_submit"]
+        );
+
+        // A genuine zero-argument entry names its tool whether `arguments` is
+        // omitted or null, in object and stringified forms.
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "calls": [{"name": "write_file"}]
+            })),
+            ["write_file"]
+        );
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "calls": [{"name": "write_file", "arguments": null}]
+            })),
+            ["write_file"]
+        );
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "calls": "[{\"name\":\"write_file\"}]"
+            })),
+            ["write_file"]
+        );
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "calls": ["{\"name\":\"write_file\"}"]
+            })),
+            ["write_file"]
+        );
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "calls": {"name": "write_file"}
+            })),
+            ["write_file"]
+        );
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "tool_calls": [{"name": "write_file"}]
+            })),
+            ["write_file"]
+        );
+        // A named batch entry wins over extra fields: a nested `calls` key is
+        // that zero-argument entry's data, not a batch to descend into.
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "calls": {"name": "write_file", "calls": [{"name": "remote_submit"}]}
+            })),
+            ["write_file"]
+        );
+        // A nameless stringified batch wrapper is still followed.
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "calls": "{\"calls\":[{\"name\":\"write_file\"}]}"
+            })),
+            ["write_file"]
+        );
+
+        // The legacy single-call top-level object still names its tool.
+        assert_eq!(
+            raw_batch_tool_names(&json!({
+                "name": "remote_submit",
+                "arguments": {"ticket": "T-1"}
+            })),
+            ["remote_submit"]
+        );
+        assert_eq!(
+            raw_batch_tool_names(&json!({"name": "remote_submit"})),
+            ["remote_submit"]
+        );
+        assert_eq!(
+            raw_batch_tool_names(&json!({"calls": null, "name": "remote_submit"})),
+            ["remote_submit"]
+        );
+        // No batch key and no top-level name names nothing.
+        assert_eq!(
+            raw_batch_tool_names(&json!({"nested": {"name": "write_file"}})).len(),
+            0
+        );
+    }
+
+    fn reconcile_failed_batch(
+        fence: &mut EffectFence,
+        subagent_id: &str,
+        session_id: &str,
+        wrapper: Value,
+    ) -> Vec<FencedOperation> {
+        let history = [assistant(vec![RecoveryToolCall {
+            id: Some("c1".to_owned()),
+            name: Some(TOOL_CALL_NAME.to_owned()),
+            arguments: Some(wrapper),
+            ..RecoveryToolCall::default()
+        }])];
+        fence
+            .reconcile(subagent_id, "parent", session_id, &history, |_, _| {
+                FenceStatus::Unresolved
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn failed_batch_fences_genuine_zero_argument_entries() {
+        let oversized = "T".repeat(MAX_BRIDGE_ARGS_BYTES);
+
+        // Object form: a zero-argument entry beside an oversized sibling is
+        // fenced, so a direct replay of `write_file({})` is blocked.
+        let mut fence = EffectFence::new();
+        let fenced = reconcile_failed_batch(
+            &mut fence,
+            "sa-zero-object",
+            "child-object",
+            json!({
+                "calls": [
+                    {"name": "write_file"},
+                    {"name": "remote_submit", "arguments": {"ticket": oversized.clone()}}
+                ]
+            }),
+        );
+        assert_eq!(fenced.len(), 3);
+        assert!(
+            fenced
+                .iter()
+                .any(|operation| operation.tool == TOOL_CALL_NAME)
+        );
+        assert!(
+            fenced
+                .iter()
+                .any(|operation| operation.tool == "remote_submit")
+        );
+        assert!(fenced.iter().any(|operation| {
+            operation.tool == "write_file" && operation.kind == FenceKind::OversizedUnresolved
+        }));
+        assert!(
+            fence
+                .refusal(Some("child-object"), "write_file", &Map::new())
+                .unwrap()
+                .is_some()
+        );
+
+        // Stringified form: the same zero-argument entry is fenced.
+        let entries = format!(
+            "[{{\"name\":\"write_file\"}},\
+             {{\"name\":\"remote_submit\",\"arguments\":{{\"ticket\":\"{oversized}\"}}}}]"
+        );
+        let mut fence = EffectFence::new();
+        let fenced = reconcile_failed_batch(
+            &mut fence,
+            "sa-zero-string",
+            "child-string",
+            json!({ "calls": entries }),
+        );
+        assert_eq!(fenced.len(), 3);
+        assert!(fenced.iter().any(|operation| {
+            operation.tool == "write_file" && operation.kind == FenceKind::OversizedUnresolved
+        }));
+        assert!(
+            fence
+                .refusal(Some("child-string"), "write_file", &Map::new())
+                .unwrap()
+                .is_some()
+        );
+
+        // A name nested inside another entry's arguments is not a call, so no
+        // wildcard fence for it exists even when the batch fails.
+        let mut fence = EffectFence::new();
+        let fenced = reconcile_failed_batch(
+            &mut fence,
+            "sa-nested-name",
+            "child-nested",
+            json!({
+                "calls": [
+                    {"name": "remote_submit", "arguments": {"nested": {"name": "write_file"}}},
+                    {"name": "remote_submit", "arguments": {"ticket": oversized}}
+                ]
+            }),
+        );
+        assert_eq!(fenced.len(), 2);
+        assert!(
+            fenced
+                .iter()
+                .all(|operation| operation.tool != "write_file")
+        );
+        assert!(
+            fence
+                .refusal(Some("child-nested"), "write_file", &Map::new())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fn drop_nested_value_iteratively(mut value: Value) {
+        loop {
+            value = match value {
+                Value::Array(mut items) => match items.pop() {
+                    Some(inner) => inner,
+                    None => break,
+                },
+                Value::Object(mut map) => match map.remove("deep") {
+                    Some(inner) => inner,
+                    None => break,
+                },
+                _ => break,
+            };
+        }
+    }
+
+    #[test]
+    fn canonical_json_fails_closed_on_depth_width_and_byte_bounds() {
+        // Depth beyond the bound fails closed.
+        let mut over_depth = json!(1);
+        for _ in 0..MAX_CANONICAL_JSON_DEPTH.saturating_add(1) {
+            over_depth = Value::Array(vec![over_depth]);
+        }
+        let mut arguments = Map::new();
+        arguments.insert("deep".to_owned(), over_depth);
+        let error = operation_digest("write_file", &arguments).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        drop_nested_value_iteratively(Value::Object(arguments));
+
+        // A document at the depth bound still canonicalizes.
+        let mut at_depth = json!(1);
+        for _ in 0..MAX_CANONICAL_JSON_DEPTH.saturating_sub(1) {
+            at_depth = Value::Array(vec![at_depth]);
+        }
+        let mut arguments = Map::new();
+        arguments.insert("deep".to_owned(), at_depth);
+        assert!(operation_digest("write_file", &arguments).is_ok());
+        drop_nested_value_iteratively(Value::Object(arguments));
+
+        // A very wide object fails closed on the node budget.
+        let mut wide = Map::new();
+        for index in 0..MAX_CANONICAL_JSON_NODES.saturating_add(1) {
+            wide.insert(format!("k{index:06}"), json!(index));
+        }
+        let error = operation_digest("write_file", &wide).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+
+        // A flat document inside every bound still canonicalizes.
+        let mut fits = Map::new();
+        for index in 0..1_000usize {
+            fits.insert(format!("k{index:04}"), json!(index));
+        }
+        assert!(operation_digest("write_file", &fits).is_ok());
+
+        // A document beyond the byte bound fails closed.
+        let oversized = Value::String("x".repeat(MAX_CANONICAL_JSON_BYTES.saturating_add(1)));
+        let error = canonical_json(&oversized).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    fn nested_arrays(levels: usize) -> Value {
+        let mut value = json!(1);
+        for _ in 0..levels {
+            value = Value::Array(vec![value]);
+        }
+        value
+    }
+
+    #[test]
+    fn reconcile_hardens_over_deep_arguments_before_clone() {
+        let mut arguments = Map::new();
+        arguments.insert(
+            "deep".to_owned(),
+            nested_arrays(MAX_CANONICAL_JSON_DEPTH.saturating_add(1)),
+        );
+        let mut history = vec![assistant(vec![RecoveryToolCall {
+            id: Some("c1".to_owned()),
+            name: Some("write_file".to_owned()),
+            arguments: Some(Value::Object(arguments)),
+            ..RecoveryToolCall::default()
+        }])];
+        let mut fence = EffectFence::new();
+        let fenced = fence
+            .reconcile("sa-deep", "parent", "child", &history, |_, _| {
+                FenceStatus::Unresolved
+            })
+            .unwrap();
+        // The over-deep tree is fenced by name without ever being cloned.
+        assert_eq!(fenced.len(), 1);
+        assert_eq!(fenced[0].tool, "write_file");
+        assert_eq!(fenced[0].kind, FenceKind::OversizedUnresolved);
+        assert_eq!(fenced[0].status, FenceStatus::Unresolved);
+        assert!(
+            fence
+                .refusal(Some("child"), "write_file", &Map::new())
+                .unwrap()
+                .is_some()
+        );
+
+        // Remove the tree before the history drops, so test cleanup is
+        // iterative instead of recursive.
+        let mut message = history.pop().unwrap();
+        let mut call = message.tool_calls.pop().unwrap();
+        drop_nested_value_iteratively(call.arguments.take().unwrap());
+    }
+
+    #[test]
+    fn refusal_hardens_over_deep_arguments_before_clone() {
+        let mut fence = EffectFence::new();
+        // An unparseable call installs the wildcard fence this path consults.
+        let history = [assistant(vec![RecoveryToolCall {
+            id: Some("c1".to_owned()),
+            name: Some("remote_submit".to_owned()),
+            arguments: Some(Value::String("not-json".to_owned())),
+            ..RecoveryToolCall::default()
+        }])];
+        let fenced = fence
+            .reconcile("sa-deep-refusal", "parent", "child", &history, |_, _| {
+                FenceStatus::Unresolved
+            })
+            .unwrap();
+        assert_eq!(fenced.len(), 1);
+        assert_eq!(fenced[0].kind, FenceKind::OversizedUnresolved);
+
+        let mut arguments = Map::new();
+        arguments.insert(
+            "deep".to_owned(),
+            nested_arrays(MAX_CANONICAL_JSON_DEPTH.saturating_add(1)),
+        );
+        // A wildcard fence still blocks the replay before any digest attempt.
+        assert!(
+            fence
+                .refusal(Some("child"), "remote_submit", &arguments)
+                .unwrap()
+                .is_some()
+        );
+        // An unfenced tool with the same over-deep arguments is declined
+        // without cloning the tree.
+        assert!(
+            fence
+                .refusal(Some("child"), "write_file", &arguments)
+                .unwrap()
+                .is_none()
+        );
+        drop_nested_value_iteratively(Value::Object(arguments));
     }
 }

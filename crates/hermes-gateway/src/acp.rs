@@ -137,7 +137,12 @@ async fn serve_acp_io_inner<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                             ))),
                             secrets.as_deref(),
                         );
-                        let _ = write_json_line(&mut writer, &response).await;
+                        let _ = write_json_line_bounded(
+                            &mut writer,
+                            &response,
+                            ACP_SEND_TIMEOUT,
+                        )
+                        .await;
                         break;
                     }
                     Ok(BoundedLine::Eof) => break,
@@ -174,7 +179,8 @@ async fn serve_acp_io_inner<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                     )),
                 };
                 if let Some(response) = response
-                    && let Err(error) = write_json_line(&mut writer, &response).await
+                    && let Err(error) =
+                        write_json_line_bounded(&mut writer, &response, ACP_SEND_TIMEOUT).await
                 {
                     loop_error = Some(error);
                     break;
@@ -182,7 +188,8 @@ async fn serve_acp_io_inner<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             }
             outgoing = outgoing_rx.recv() => {
                 if let Some(outgoing) = outgoing
-                    && let Err(error) = write_json_line(&mut writer, &outgoing).await
+                    && let Err(error) =
+                        write_json_line_bounded(&mut writer, &outgoing, ACP_SEND_TIMEOUT).await
                 {
                     loop_error = Some(error);
                     break;
@@ -524,6 +531,13 @@ async fn cleanup_abandoned_session_bounded(
 /// after the caller's timeout, therefore still triggers the bounded
 /// stop-and-delete cleanup under the same permit, with no duplicate
 /// deletion and no second permit.
+///
+/// A successful creation is handed off explicitly. The supervisor delivers
+/// the success verdict and then waits for the caller to acknowledge ownership.
+/// If the caller times out first, is cancelled, or otherwise drops the
+/// acknowledgment sender, the supervisor retains ownership and tears down the
+/// newly created session. This closes the window where a success delivered at
+/// the timeout boundary could leave the session uncommitted and leaked.
 async fn create_session_bounded(
     agent: &Arc<dyn GatewayAgent>,
     session_id: &SessionId,
@@ -532,10 +546,33 @@ async fn create_session_bounded(
     cleanup: CreateFailureCleanup,
     secrets: Option<&Arc<SecretScope>>,
 ) -> Result<(), AcpControlError> {
+    create_session_bounded_with_timeout(
+        agent,
+        session_id,
+        control_slots,
+        abandoned,
+        cleanup,
+        secrets,
+        ACP_CONTROL_OP_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_session_bounded_with_timeout(
+    agent: &Arc<dyn GatewayAgent>,
+    session_id: &SessionId,
+    control_slots: &ControlSlots,
+    abandoned: &Arc<AtomicBool>,
+    cleanup: CreateFailureCleanup,
+    secrets: Option<&Arc<SecretScope>>,
+    timeout: Duration,
+) -> Result<(), AcpControlError> {
     let permit = Arc::clone(control_slots)
         .try_acquire_owned()
         .map_err(|_| AcpControlError::Busy)?;
     let (outcome_tx, outcome_rx) = oneshot::channel::<Result<(), AcpControlError>>();
+    let (ownership_tx, ownership_rx) = oneshot::channel::<()>();
     let supervisor_agent = Arc::clone(agent);
     let supervisor_session_id = session_id.clone();
     let supervisor_abandoned = Arc::clone(abandoned);
@@ -557,16 +594,25 @@ async fn create_session_bounded(
         };
         match outcome {
             Ok(()) => {
-                // The creation only commits while the caller keeps waiting,
-                // so the flag is re-checked after delivery: a send that races
-                // the caller's timeout leaves the session uncommitted.
-                if !supervisor_abandoned.load(Ordering::Acquire)
-                    && outcome_tx.send(Ok(())).is_ok()
-                    && !supervisor_abandoned.load(Ordering::Acquire)
-                {
+                // Deliver the success verdict first. A failed send means the
+                // caller dropped the receiver before the session was offered,
+                // so no caller can ever take ownership.
+                if outcome_tx.send(Ok(())).is_err() {
+                    if cleanup == CreateFailureCleanup::DeleteUncommitted {
+                        cleanup_abandoned_session_bounded(
+                            &supervisor_agent,
+                            &supervisor_session_id,
+                            supervisor_secrets.as_deref(),
+                        )
+                        .await;
+                    }
                     return;
                 }
-                if cleanup == CreateFailureCleanup::DeleteUncommitted {
+                // The caller acknowledges ownership before it can commit the
+                // session. Dropping the sender instead means the caller timed
+                // out or was cancelled, and the supervisor must clean up.
+                if ownership_rx.await.is_err() && cleanup == CreateFailureCleanup::DeleteUncommitted
+                {
                     cleanup_abandoned_session_bounded(
                         &supervisor_agent,
                         &supervisor_session_id,
@@ -596,13 +642,24 @@ async fn create_session_bounded(
             }
         }
     });
-    match tokio::time::timeout(ACP_CONTROL_OP_TIMEOUT, outcome_rx).await {
-        Ok(Ok(outcome)) => outcome,
+    match tokio::time::timeout(timeout, outcome_rx).await {
+        Ok(Ok(outcome)) => {
+            if outcome.is_ok() {
+                // Acknowledging transfers ownership. This send is synchronous
+                // and happens before any later await, so a caller that received
+                // the success verdict always commits the session afterward.
+                let _ = ownership_tx.send(());
+            }
+            outcome
+        }
         Ok(Err(_)) => Err(AcpControlError::SupervisorFailed(HermesError::Io(
             std::io::Error::other("ACP session creation supervisor ended without a verdict"),
         ))),
         Err(_) => {
             abandoned.store(true, Ordering::Release);
+            // Dropping the acknowledgment sender tells the supervisor that no
+            // caller owns a session that finishes creation after this timeout.
+            drop(ownership_tx);
             Err(AcpControlError::TimedOut)
         }
     }
@@ -2384,17 +2441,24 @@ async fn write_json_line<W: AsyncWrite + Unpin>(
     value: &Value,
 ) -> HermesResult<()> {
     let encoded = serde_json::to_vec(value)?;
-    match tokio::time::timeout(ACP_SEND_TIMEOUT, async {
-        writer.write_all(&encoded).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await
-    })
-    .await
-    {
-        Ok(result) => {
-            result?;
-            Ok(())
-        }
+    writer.write_all(&encoded).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Write one JSON-RPC frame while bounding the whole write/flush sequence.
+///
+/// A client that stops draining its pipe keeps individual writes pending
+/// indefinitely. The timeout owns the entire frame write, so the caller can
+/// break out of the transport loop and run session cleanup deterministically.
+async fn write_json_line_bounded<W: AsyncWrite + Unpin>(
+    writer: &mut BufWriter<W>,
+    value: &Value,
+    timeout: Duration,
+) -> HermesResult<()> {
+    match tokio::time::timeout(timeout, write_json_line(writer, value)).await {
+        Ok(result) => result,
         Err(_) => Err(HermesError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "ACP writer timed out",
@@ -4537,6 +4601,56 @@ mod tests {
         assert!(active.lock().unwrap().is_empty());
     }
 
+    struct StalledWriter;
+
+    impl AsyncWrite for StalledWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_writer_send_hits_bounded_timeout() {
+        let mut writer = BufWriter::new(StalledWriter);
+        let started = std::time::Instant::now();
+        let result = write_json_line_bounded(
+            &mut writer,
+            &json!({ "jsonrpc": "2.0", "id": 1, "result": {} }),
+            Duration::from_millis(20),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stalled write exceeded the bounded timeout"
+        );
+        match result {
+            Err(HermesError::Io(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+                assert_eq!(error.to_string(), "ACP writer timed out");
+            }
+            other => panic!("expected a timed-out writer error, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn writer_stall_during_in_flight_turn_calls_stop_session() {
         let mut agent = RecordingAgent::new();
@@ -5404,6 +5518,118 @@ mod tests {
         assert!(replacement.get("result").is_some(), "{replacement}");
         assert_eq!(context.sessions.lock().unwrap().len(), MAX_ACP_SESSIONS);
         assert!(context.pending_sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn timeout_completion_race_never_leaks_session_or_reservation() {
+        let agent = Arc::new(BlockingCreateAgent::new());
+        agent.block_create.store(true, Ordering::Release);
+        let backend: Arc<dyn GatewayAgent> = agent.clone();
+        let sessions: Arc<Mutex<HashSet<SessionId>>> = Arc::new(Mutex::new(HashSet::new()));
+        let pending_sessions: PendingSessions = Arc::new(Mutex::new(HashSet::new()));
+        let active_sessions: ActiveSessions = Arc::new(Mutex::new(HashMap::new()));
+        let control_slots: ControlSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
+        let session_id = SessionId("s-race-timeout".to_owned());
+        let reservation = SessionReservation::acquire(
+            &sessions,
+            &active_sessions,
+            &pending_sessions,
+            0,
+            session_id.clone(),
+        )
+        .unwrap();
+        assert_eq!(pending_sessions.lock().unwrap().len(), 1);
+
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let task_backend = Arc::clone(&backend);
+        let task_session_id = session_id.clone();
+        let task_slots = Arc::clone(&control_slots);
+        let task_abandoned = Arc::clone(&abandoned);
+        let create = tokio::spawn(async move {
+            create_session_bounded_with_timeout(
+                &task_backend,
+                &task_session_id,
+                &task_slots,
+                &task_abandoned,
+                CreateFailureCleanup::DeleteUncommitted,
+                None,
+                Duration::from_millis(20),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while agent.create_started.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let outcome = create.await.unwrap();
+        assert!(matches!(outcome, Err(AcpControlError::TimedOut)));
+        assert!(abandoned.load(Ordering::Acquire));
+        drop(reservation);
+        assert_eq!(pending_sessions.lock().unwrap().len(), 0);
+        assert_eq!(sessions.lock().unwrap().len(), 0);
+
+        // Let the creation succeed after the caller has already abandoned it.
+        agent.release_create.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while agent.delete_calls.load(Ordering::Acquire) == 0
+                || control_slots.available_permits() != MAX_ACP_CONTROL_WORKERS
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(agent.create_finished.load(Ordering::Acquire), 1);
+        assert_eq!(agent.stop_calls.load(Ordering::Acquire), 1);
+        assert_eq!(agent.delete_calls.load(Ordering::Acquire), 1);
+        assert!(!agent.cleanup_before_create_finished.load(Ordering::Acquire));
+        assert_eq!(sessions.lock().unwrap().len(), 0);
+        assert_eq!(pending_sessions.lock().unwrap().len(), 0);
+
+        // The other side of the handoff: a caller that receives the verdict
+        // acknowledges ownership, commits, and never triggers cleanup.
+        agent.block_create.store(false, Ordering::Release);
+        let claimed_id = SessionId("s-race-claim".to_owned());
+        let reservation = SessionReservation::acquire(
+            &sessions,
+            &active_sessions,
+            &pending_sessions,
+            0,
+            claimed_id.clone(),
+        )
+        .unwrap();
+        let claim_abandoned = Arc::new(AtomicBool::new(false));
+        let outcome = create_session_bounded_with_timeout(
+            &backend,
+            &claimed_id,
+            &control_slots,
+            &claim_abandoned,
+            CreateFailureCleanup::DeleteUncommitted,
+            None,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(outcome.is_ok());
+        reservation.commit(&sessions).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while control_slots.available_permits() != MAX_ACP_CONTROL_WORKERS {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(sessions.lock().unwrap().contains(&claimed_id));
+        assert_eq!(sessions.lock().unwrap().len(), 1);
+        assert_eq!(pending_sessions.lock().unwrap().len(), 0);
+        assert_eq!(agent.stop_calls.load(Ordering::Acquire), 1);
+        assert_eq!(agent.delete_calls.load(Ordering::Acquire), 1);
     }
 
     #[tokio::test]

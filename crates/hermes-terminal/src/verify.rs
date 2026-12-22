@@ -20,7 +20,9 @@ use tokio::process::Command;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::bounded::{BoundedBuffer, try_build_clean_env};
-use crate::process_group::{kill_optional_process_group, wait_and_cleanup_group};
+use crate::process_group::{
+    kill_optional_process_group, wait_and_cleanup_group_then, wait_error_confirms_reaped,
+};
 
 /// Maximum bytes retained independently for captured `stdout` and `stderr`.
 pub const MAX_VERIFY_OUTPUT_BYTES: usize = 64 * 1024;
@@ -352,18 +354,20 @@ impl fmt::Debug for VerifyError {
 /// On supported Unix platforms with `WNOWAIT`, the child leads a dedicated
 /// process group and timeout or cleanup paths signal that whole group, so
 /// descendants cannot survive the phase. On fallback Unix platforms without
-/// `WNOWAIT`, `wait_and_cleanup_group` waits only on the direct child leader, so
-/// same-group descendants that close stdout/stderr can survive a normal exit.
-/// On non-Unix platforms there is no process-group primitive; timeout and
-/// cleanup paths fall back to `kill_on_drop` and
+/// `WNOWAIT`, `wait_and_cleanup_group_then` waits only on the direct child
+/// leader, so same-group descendants that close stdout/stderr can survive a
+/// normal exit. On non-Unix platforms there is no process-group primitive;
+/// timeout and cleanup paths fall back to `kill_on_drop` and
 /// [`tokio::process::Child::start_kill`], which target only the direct child.
 ///
-/// The process-group guard stays armed until `wait_and_cleanup_group` succeeds
-/// or a timed-out child is reaped within its grace period; disarming at reaping
-/// prevents any later cleanup from signaling a recycled PID or PGID. Dropping
-/// an armed guard aborts its reader tasks and, on Unix, kills any remaining
-/// group members; on non-Unix platforms grandchildren may still survive
-/// cancellation.
+/// The process-group guard is disarmed synchronously at the exact point
+/// `wait_and_cleanup_group_then` observes the child reaped, before any reader
+/// drain or drop can run: a guard that stayed armed across the up to
+/// `READER_DRAIN_GRACE` drain window could signal a recycled PID or PGID after
+/// the leader was already reaped. A timed-out child disarms when it is reaped
+/// within its grace period. Dropping an armed guard aborts its reader tasks
+/// and, on Unix, kills any remaining group members; on non-Unix platforms
+/// grandchildren may still survive cancellation.
 pub async fn run_verify_phase(
     recipe: &VerifyRecipe,
     cwd: &Path,
@@ -411,9 +415,12 @@ pub async fn run_verify_phase(
     process_guard.track_reader_aborts(stdout_abort.clone(), stderr_abort.clone());
 
     let started = Instant::now();
+    // `after_reap` disarms the guard synchronously inside the wait future at
+    // the exact point the child is observed reaped, so the stale PGID can never
+    // be signalled across the reader drain below or from `Drop` afterwards.
     let wait_result = tokio::time::timeout(
         recipe.timeout,
-        wait_and_cleanup_group(&mut child, pgid, || {}),
+        wait_and_cleanup_group_then(&mut child, pgid, || {}, || process_guard.disarm()),
     )
     .await;
 
@@ -430,6 +437,9 @@ pub async fn run_verify_phase(
                 match tokio::time::timeout(REAP_GRACE, child.wait()).await {
                     Ok(Ok(_)) => process_guard.disarm(),
                     Ok(Err(error)) => {
+                        if child.id().is_none() || wait_error_confirms_reaped(&error) {
+                            process_guard.disarm();
+                        }
                         tracing::debug!(%error, "failed to reap timed-out verify command");
                     }
                     Err(_) => {
@@ -448,6 +458,9 @@ pub async fn run_verify_phase(
         match drain_reader_tasks(stdout_task, stderr_task, stdout_abort, stderr_abort).await {
             Ok(captures) => captures,
             Err(error) => {
+                // The guard is already disarmed whenever the leader was reaped,
+                // so this only signals a group that is still live (a timed-out
+                // child that never finished reaping within its grace period).
                 process_guard.kill_group();
                 if timed_out {
                     tracing::debug!(%error, "verify output readers did not close after timeout");
@@ -457,10 +470,6 @@ pub async fn run_verify_phase(
                 }
             }
         };
-
-    if wait_cleanup_succeeded {
-        process_guard.disarm();
-    }
 
     let exit_code = exit_status
         .as_ref()
@@ -1171,6 +1180,12 @@ impl ProcessGroupGuard {
 
     fn disarm(&mut self) {
         self.pgid = None;
+    }
+
+    /// The process group still signalled by `Drop`, or `None` when disarmed.
+    #[cfg(test)]
+    fn armed_process_group(&self) -> Option<u32> {
+        self.pgid
     }
 
     fn kill_group(&self) {
@@ -1922,5 +1937,42 @@ mod tests {
                 "unsafe working directory {cwd:?} must be rejected before spawn"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_wait_disarms_the_process_guard_synchronously_on_reap() {
+        // Mirrors the `run_verify_phase` wiring: `after_reap` must disarm the
+        // guard inside the wait future at the exact reap point, so neither the
+        // reader drain nor `Drop` can signal a recycled PGID after the leader
+        // was already reaped.
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("exit 0")
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let pgid = child.id();
+        let mut process_guard = ProcessGroupGuard::new(pgid);
+        assert_eq!(process_guard.armed_process_group(), pgid);
+
+        let status =
+            wait_and_cleanup_group_then(&mut child, pgid, || {}, || process_guard.disarm())
+                .await
+                .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            process_guard.armed_process_group(),
+            None,
+            "guard must be disarmed before reader drain and drop"
+        );
+        process_guard.kill_group();
+        drop(process_guard);
+
+        let mut disarmed = ProcessGroupGuard::new(pgid);
+        disarmed.disarm();
+        assert_eq!(disarmed.armed_process_group(), None);
+        disarmed.kill_group();
     }
 }

@@ -1,5 +1,5 @@
-//! Local plugin manifest validation, capability enforcement, tamper detection, lifecycle
-//! management, and per-manager lazy discovery sweep coordination.
+//! Local plugin manifest validation, catalog provenance linking, capability enforcement, tamper
+//! detection, lifecycle management, and per-manager lazy discovery sweep coordination.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -14,6 +14,7 @@ use hermes_core::{HermesError, HermesHome, HermesResult, ensure_private_dir, rej
 use hermes_security::{PathPolicy, Redactor};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use url::Url;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -309,6 +310,658 @@ pub fn validate_plugin_catalog_entry_file_name(file_name: &str, name: &str) -> H
         )));
     }
     Ok(())
+}
+
+/// One plugin catalog entry, as far as install provenance needs it.
+///
+/// `repo` and `subdir` together are the source an install records as `url#subdir`: a catalog
+/// entry clones exactly the same tree as a repository link naming that repository and
+/// subdirectory. `sha` is the reviewed pin the entry offers (a commit, or an annotated tag
+/// object), and `tier` the review tier a listing shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginCatalogEntry {
+    /// Catalog entry name (`[a-z0-9_-]{1,64}`).
+    pub name: String,
+    /// Repository URL the entry installs from.
+    pub repo: String,
+    /// Directory inside the repository that holds the plugin (empty at the repository root).
+    pub subdir: String,
+    /// Reviewed pin the entry offers.
+    pub sha: String,
+    /// Review tier (`official`, `verified`, `community`, ...).
+    pub tier: String,
+}
+
+/// Catalog provenance stored on an installer-owned install record, or computed from one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginCatalogBlock {
+    /// Catalog entry name the install belongs to.
+    pub name: String,
+    /// Repository the install was cloned from.
+    pub repo: String,
+    /// Review tier of the entry at read time.
+    pub tier: String,
+    /// Reviewed pin this install satisfies; empty for a deliberate off-pin install.
+    pub pin: String,
+    /// Commit that is checked out.
+    pub sha: String,
+}
+
+impl PluginCatalogBlock {
+    /// The review tier, falling back to `community` when the entry carried none.
+    #[must_use]
+    pub fn tier_or_community(&self) -> &str {
+        if self.tier.is_empty() {
+            "community"
+        } else {
+            self.tier.as_str()
+        }
+    }
+}
+
+/// Installer-owned provenance fields of one installed plugin record.
+///
+/// This is the record the installer writes, never anything inside the plugin tree: a repository
+/// that ships its own catalog file cannot make itself a reviewed catalog install.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginInstallRecord {
+    /// Source the installer cloned, `url#subdir` for a subdirectory install.
+    pub source: String,
+    /// Commit that is checked out.
+    pub revision: String,
+    /// Whether the install is pinned to `revision` rather than following a branch.
+    pub pinned: bool,
+    /// Nested catalog block written for an install made through a catalog entry.
+    pub catalog: Option<PluginCatalogBlock>,
+    /// Pre-nested catalog entry name from an older installer record.
+    pub catalog_name: Option<String>,
+    /// Pre-nested review tier from an older installer record.
+    pub catalog_tier: Option<String>,
+    /// Reviewed pin recorded when a pinned repository link was installed at that pin.
+    ///
+    /// One installer-owned fact: it keeps such an install following the catalog after its pin
+    /// moves, as a named install at the reviewed pin does, instead of reading as a deliberate
+    /// off-pin hold. The link itself is still computed on every read.
+    pub reviewed_pin: Option<String>,
+}
+
+/// Installer-owned install records plus the plugin folders that actually exist.
+///
+/// Only an installed folder is a claimant: a record left behind after its folder was deleted
+/// never blocks another copy from linking its catalog entry.
+#[derive(Debug, Clone, Default)]
+pub struct PluginCatalogClaims {
+    records: BTreeMap<String, PluginInstallRecord>,
+    installed: BTreeSet<String>,
+}
+
+impl PluginCatalogClaims {
+    /// An empty claim set.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one installer-owned record, marking whether its plugin folder is installed.
+    pub fn insert(&mut self, plugin: &str, record: PluginInstallRecord, installed: bool) {
+        self.set_installed(plugin, installed);
+        self.records.insert(plugin.to_owned(), record);
+    }
+
+    /// Add one installer-owned record (chainable).
+    #[must_use]
+    pub fn with_record(
+        mut self,
+        plugin: &str,
+        record: PluginInstallRecord,
+        installed: bool,
+    ) -> Self {
+        self.insert(plugin, record, installed);
+        self
+    }
+
+    /// Mark one plugin folder as present or absent without replacing its record.
+    pub fn set_installed(&mut self, plugin: &str, installed: bool) {
+        if installed {
+            self.installed.insert(plugin.to_owned());
+        } else {
+            self.installed.remove(plugin);
+        }
+    }
+
+    fn entry_owned_elsewhere(
+        &self,
+        catalog: PluginCatalogPass<'_>,
+        owner: &str,
+        name: &str,
+    ) -> bool {
+        for (key, row) in &self.records {
+            if key == owner || !self.installed.contains(key) {
+                continue;
+            }
+            let linked = match stored_catalog_name(row) {
+                Some(linked) => Some(linked),
+                None if row.pinned => catalog
+                    .document()
+                    .same_source(row.source.as_str())
+                    .map(|entry| entry.name.as_str()),
+                None => None,
+            };
+            if linked == Some(name) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// One catalog read, with the same-source index built once for the whole document.
+///
+/// A listing asks once per pinned repository link; probing a map built once per document keeps
+/// that from re-parsing the catalog for every record. Entries are indexed by normalized
+/// repository plus subdirectory with the first entry winning, and an entry whose name is
+/// malformed or whose repository is empty claims nothing.
+#[derive(Debug, Clone)]
+pub struct PluginCatalogDocument {
+    entries: Vec<PluginCatalogEntry>,
+    same_source_index: BTreeMap<(String, String), usize>,
+    by_name: BTreeMap<String, usize>,
+}
+
+impl PluginCatalogDocument {
+    /// Build one catalog document and its same-source index.
+    #[must_use]
+    pub fn new(entries: Vec<PluginCatalogEntry>) -> Self {
+        let mut same_source_index = BTreeMap::new();
+        let mut by_name = BTreeMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.repo.is_empty()
+                || validate_plugin_catalog_entry_name(entry.name.as_str()).is_err()
+            {
+                continue;
+            }
+            by_name.entry(entry.name.clone()).or_insert(index);
+            let key = (
+                normalize_plugin_catalog_repo(entry.repo.as_str()),
+                entry.subdir.trim_matches('/').to_owned(),
+            );
+            same_source_index.entry(key).or_insert(index);
+        }
+        Self {
+            entries,
+            same_source_index,
+            by_name,
+        }
+    }
+
+    /// Every catalog entry in document order.
+    #[must_use]
+    pub fn entries(&self) -> &[PluginCatalogEntry] {
+        &self.entries
+    }
+
+    /// Exact lookup by catalog entry name.
+    #[must_use]
+    pub fn entry(&self, name: &str) -> Option<&PluginCatalogEntry> {
+        let index = *self.by_name.get(name)?;
+        self.entries.get(index)
+    }
+
+    /// The entry whose repository and subdirectory are exactly this `url#subdir` source.
+    #[must_use]
+    pub fn same_source(&self, source: &str) -> Option<&PluginCatalogEntry> {
+        let (repo, subdir) = split_plugin_source(source);
+        let key = (normalize_plugin_catalog_repo(repo), subdir.to_owned());
+        let index = *self.same_source_index.get(&key)?;
+        self.entries.get(index)
+    }
+
+    /// A pass whose every lookup reads this one document.
+    #[must_use]
+    pub const fn pass(&self) -> PluginCatalogPass<'_> {
+        PluginCatalogPass::new(self)
+    }
+}
+
+/// A borrowed catalog read shared by every same-source lookup in one provenance pass.
+///
+/// The document is read and indexed once (see [`PluginCatalogDocument::new`]), so a lookup never
+/// re-reads or re-indexes the catalog. A pass is copyable: nested provenance work passes the same
+/// value down instead of reading the catalog again.
+#[derive(Debug, Clone, Copy)]
+pub struct PluginCatalogPass<'a> {
+    document: &'a PluginCatalogDocument,
+}
+
+impl<'a> PluginCatalogPass<'a> {
+    /// Wrap one catalog document for a provenance pass.
+    #[must_use]
+    pub const fn new(document: &'a PluginCatalogDocument) -> Self {
+        Self { document }
+    }
+
+    /// The catalog document every lookup in this pass reads from.
+    #[must_use]
+    pub const fn document(&self) -> &'a PluginCatalogDocument {
+        self.document
+    }
+}
+
+/// Reads the catalog document for a provenance pass.
+pub trait PluginCatalogRead {
+    /// Read the current catalog document once for the pass that asks for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the catalog cannot be read or parsed. A pass never substitutes a
+    /// partial or stale document on its own.
+    fn read_catalog(&self) -> HermesResult<PluginCatalogDocument>;
+}
+
+/// Run `body` with one catalog read that every lookup inside shares.
+///
+/// An already active pass is passed as `outer` and reused, so nested provenance work stays at one
+/// catalog read; outside any pass `read` is invoked exactly once.
+///
+/// # Errors
+///
+/// Propagates the reader's error and any error returned by `body`.
+pub fn with_catalog_pass<T>(
+    outer: Option<PluginCatalogPass<'_>>,
+    read: &dyn PluginCatalogRead,
+    body: impl for<'pass> FnOnce(PluginCatalogPass<'pass>) -> HermesResult<T>,
+) -> HermesResult<T> {
+    if let Some(pass) = outer {
+        return body(pass);
+    }
+    let document = read.read_catalog()?;
+    body(PluginCatalogPass::new(&document))
+}
+
+/// Normalize a repository URL to its origin and path identity: `host[:port]/path`.
+///
+/// Scheme, user info, a leading `www.`, a `.git` suffix, query/fragment and slashes are spelling,
+/// not identity, so `git@host:Owner/Repo.git` and `https://host/owner/repo` name the same entry.
+/// A non-default port is part of the origin, so `https://host:8443/owner/repo` never inherits the
+/// catalog entry or review tier of `https://host/owner/repo`. Text that is not a URL is compared
+/// as plain text, normalized the same way.
+fn normalize_plugin_catalog_repo(url: &str) -> String {
+    let text = url.trim();
+    let (host, path) = split_scp_repo(text)
+        .map(|(host, path)| (host.to_owned(), path))
+        .or_else(|| split_url_repo(text))
+        .unwrap_or_else(|| (String::new(), text));
+    let lowered = host.to_ascii_lowercase();
+    let host = lowered.strip_prefix("www.").unwrap_or(lowered.as_str());
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let path = path.trim_end_matches('/').to_ascii_lowercase();
+    if host.is_empty() {
+        path
+    } else {
+        format!("{host}/{path}")
+    }
+}
+
+/// Split `git@host:owner/repo` into host and path.
+fn split_scp_repo(text: &str) -> Option<(&str, &str)> {
+    let (head, tail) = text.split_once(':')?;
+    if tail.is_empty()
+        || tail.starts_with("//")
+        || head.is_empty()
+        || head.contains('/')
+        || head.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let host = match head.rsplit_once('@') {
+        Some((user, host)) => {
+            if user.is_empty()
+                || user
+                    .chars()
+                    .any(|c| c == '@' || c == '/' || c.is_whitespace())
+            {
+                return None;
+            }
+            host
+        }
+        None => head,
+    };
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c == ':' || c == '/' || c.is_whitespace())
+    {
+        return None;
+    }
+    Some((host, tail))
+}
+
+/// Split `scheme://user@host:port/path?query#fragment` into host and path.
+///
+/// The returned host includes a non-default port. `Url::port()` is `None` for
+/// the scheme's default port, so `https://host:443/owner/repo` keeps the same
+/// identity as `https://host/owner/repo` while `https://host:8443/owner/repo`
+/// stays a different origin.
+fn split_url_repo(text: &str) -> Option<(String, &str)> {
+    let (_, rest) = text.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let remainder = &rest[authority_end..];
+    let path_end = remainder.find(['?', '#']).unwrap_or(remainder.len());
+    let path = &remainder[..path_end];
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority,
+    };
+    let host = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split_once(']').map_or("", |(host, _rest)| host),
+        None => host_port
+            .split_once(':')
+            .map_or(host_port, |(host, _port)| host),
+    };
+    let host = if !host.is_empty()
+        && let Some(port) = Url::parse(text).ok().and_then(|url| url.port())
+    {
+        format!("{host}:{port}")
+    } else {
+        host.to_owned()
+    };
+    Some((host, path))
+}
+
+/// Split an installer-recorded `url#subdir` source into repository and subdirectory.
+fn split_plugin_source(source: &str) -> (&str, &str) {
+    match source.split_once('#') {
+        Some((repo, subdir)) => (repo, subdir.trim_matches('/')),
+        None => (source, ""),
+    }
+}
+
+/// The stored catalog identity of one record, without any computed link.
+fn stored_catalog_name(record: &PluginInstallRecord) -> Option<&str> {
+    match &record.catalog {
+        Some(block) => Some(block.name.as_str()),
+        None => record.catalog_name.as_deref(),
+    }
+}
+
+/// Whether an install satisfies the catalog pin `entry_pin`.
+///
+/// True when the checked-out commit is that pin, or when `pin` is an annotated tag object whose
+/// commit was checked out (`sha` records the peeled commit, `pin` the tag object the installer
+/// verified). An empty pin never matches.
+#[must_use]
+pub fn at_catalog_pin(sha: &str, pin: &str, entry_pin: &str) -> bool {
+    !entry_pin.is_empty()
+        && (sha.eq_ignore_ascii_case(entry_pin) || pin.eq_ignore_ascii_case(entry_pin))
+}
+
+fn revision_is_at_pin(revision: &str, entry_pin: &str, peeled_entry_pin: Option<&str>) -> bool {
+    if entry_pin.is_empty() {
+        return false;
+    }
+    at_catalog_pin(revision, "", entry_pin)
+        || peeled_entry_pin.is_some_and(|peeled| revision.eq_ignore_ascii_case(peeled))
+}
+
+/// The catalog block an install made through `entry` records.
+///
+/// `sha` is the commit that is checked out and `pin` the reviewed pin it satisfies — the
+/// annotated-tag object for a tag pin, whose commit the caller peeled into `peeled_entry_pin` —
+/// or empty when the install was made off that pin. `None` when the entry has no name or the
+/// install has no revision, so a record never carries an empty identity.
+#[must_use]
+pub fn catalog_block_for_install(
+    entry: &PluginCatalogEntry,
+    revision: &str,
+    peeled_entry_pin: Option<&str>,
+) -> Option<PluginCatalogBlock> {
+    if entry.name.is_empty() || revision.is_empty() {
+        return None;
+    }
+    let sha = revision.to_ascii_lowercase();
+    let pin = if revision_is_at_pin(&sha, entry.sha.as_str(), peeled_entry_pin) {
+        entry.sha.clone()
+    } else {
+        String::new()
+    };
+    Some(PluginCatalogBlock {
+        name: entry.name.clone(),
+        repo: entry.repo.clone(),
+        tier: entry.tier.clone(),
+        pin,
+        sha,
+    })
+}
+
+/// The `reviewed_pin` fact an install records for a pinned repository link.
+///
+/// `Some(entry.sha)` only when a pinned clone of the entry's own repository and subdirectory was
+/// checked out at that entry's reviewed pin, with `peeled_entry_pin` naming the commit an
+/// annotated-tag pin resolves to. The link itself is computed on every read; this one
+/// installer-owned fact keeps the install following the catalog after its pin moves.
+#[must_use]
+pub fn reviewed_link_pin(
+    record: &PluginInstallRecord,
+    through_catalog: bool,
+    catalog: PluginCatalogPass<'_>,
+    peeled_entry_pin: Option<&str>,
+) -> Option<String> {
+    if through_catalog || !record.pinned {
+        return None;
+    }
+    let entry = catalog.document().same_source(record.source.as_str())?;
+    if !revision_is_at_pin(
+        record.revision.as_str(),
+        entry.sha.as_str(),
+        peeled_entry_pin,
+    ) {
+        return None;
+    }
+    Some(entry.sha.clone())
+}
+
+/// The catalog block a pinned repository-link install carries, computed on every read.
+///
+/// This is the one rule every reader applies (install, adoption, checks and holds): a pinned
+/// clone of a catalog entry's own repository and subdirectory reads as that entry, with `pin` set
+/// to the reviewed pin when the install satisfies it or recorded it as `reviewed_pin`, else empty
+/// so an update offers the reviewed pin. `None` for an unpinned clone (it keeps its own git-pull
+/// updates), a source no entry claims, or an `owner` that is not the sole installed claimant of
+/// the entry. The result is never stored: it follows catalog refreshes and record changes, and
+/// the claimant scan reuses the one catalog read of `catalog`.
+#[must_use]
+pub fn same_source_link(
+    owner: Option<&str>,
+    record: &PluginInstallRecord,
+    catalog: PluginCatalogPass<'_>,
+    claims: &PluginCatalogClaims,
+) -> Option<PluginCatalogBlock> {
+    let source = record.source.as_str();
+    let sha = record.revision.to_ascii_lowercase();
+    if source.is_empty() || sha.is_empty() || !record.pinned {
+        return None;
+    }
+    let entry = catalog.document().same_source(source)?;
+    let owned_elsewhere =
+        owner.is_some_and(|owner| claims.entry_owned_elsewhere(catalog, owner, &entry.name));
+    if owned_elsewhere {
+        return None;
+    }
+    let reviewed = record.reviewed_pin.as_deref().unwrap_or("");
+    let pin = if at_catalog_pin(&sha, reviewed, entry.sha.as_str()) {
+        entry.sha.clone()
+    } else {
+        reviewed.to_owned()
+    };
+    let (repo, _subdir) = split_plugin_source(source);
+    Some(PluginCatalogBlock {
+        name: entry.name.clone(),
+        repo: repo.to_owned(),
+        tier: entry.tier.clone(),
+        pin,
+        sha,
+    })
+}
+
+/// Catalog entry name of one raw install record, without writing it.
+///
+/// The stored catalog block, the older top-level field, or the same-source link a pinned clone
+/// carries. A read-only check therefore sees an older pinned repository-link install as its
+/// entry without migrating the record.
+#[must_use]
+pub fn recorded_catalog_name(
+    owner: &str,
+    record: &PluginInstallRecord,
+    catalog: PluginCatalogPass<'_>,
+    claims: &PluginCatalogClaims,
+) -> Option<String> {
+    let stored = record
+        .catalog
+        .as_ref()
+        .map(|block| block.name.as_str())
+        .filter(|name| !name.is_empty())
+        .or(record.catalog_name.as_deref());
+    if let Some(name) = stored.filter(|name| !name.is_empty()) {
+        return Some(name.to_owned());
+    }
+    same_source_link(Some(owner), record, catalog, claims).map(|block| block.name)
+}
+
+/// Whether an unattended update must hold this install.
+///
+/// A catalog install the user pinned to a commit of their choosing (`pinned` with an empty
+/// catalog pin) is held until an explicit `update <name>`: unattended paths would otherwise
+/// silently undo a deliberate rollback. A pinned repository link that predates installs
+/// recording the link is judged by the block adoption gives it, so it is held unless it is at
+/// the reviewed pin. Unpinned installs are never held.
+#[must_use]
+pub fn held_with_ref(
+    record: &PluginInstallRecord,
+    catalog: PluginCatalogPass<'_>,
+    claims: &PluginCatalogClaims,
+) -> bool {
+    if !record.pinned {
+        return false;
+    }
+    if let Some(block) = &record.catalog {
+        return block.pin.is_empty();
+    }
+    if record
+        .catalog_name
+        .as_deref()
+        .is_some_and(|name| !name.is_empty())
+    {
+        return false;
+    }
+    same_source_link(None, record, catalog, claims).is_some_and(|link| link.pin.is_empty())
+}
+
+/// Which catalog links a provenance read answers for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginCatalogLinkMode {
+    /// Only identity stored on the installer-owned record.
+    ///
+    /// Unattended reuse (default installs, alias lookups) never treats a repository-link clone
+    /// as its catalog entry.
+    StoredOnly,
+    /// Also the computed same-source link.
+    ///
+    /// For what the user sees and explicitly updates: the catalog card, listings and
+    /// `update <name>`.
+    IncludeComputed,
+}
+
+/// Catalog provenance of one install record, or `None` for a non-catalog install.
+///
+/// Reads only the installer-owned record; a repository that ships its own catalog file must not
+/// render as a reviewed catalog install. A record that predates the nested block and carries the
+/// older top-level fields yields the block the migration stores, without touching the record.
+/// `mode` decides whether a pinned repository link also answers for its entry.
+#[must_use]
+pub fn read_catalog_provenance(
+    owner: &str,
+    record: &PluginInstallRecord,
+    mode: PluginCatalogLinkMode,
+    catalog: PluginCatalogPass<'_>,
+    claims: &PluginCatalogClaims,
+) -> Option<PluginCatalogBlock> {
+    if let Some(block) = record
+        .catalog
+        .as_ref()
+        .filter(|block| !block.name.is_empty())
+    {
+        return Some(block.clone());
+    }
+    if record.catalog.is_some() {
+        return None;
+    }
+    if let Some(name) = record
+        .catalog_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+    {
+        return Some(legacy_catalog_block(record, name));
+    }
+    match mode {
+        PluginCatalogLinkMode::StoredOnly => None,
+        PluginCatalogLinkMode::IncludeComputed => {
+            same_source_link(Some(owner), record, catalog, claims)
+        }
+    }
+}
+
+fn legacy_catalog_block(record: &PluginInstallRecord, name: &str) -> PluginCatalogBlock {
+    let sha = record.revision.to_ascii_lowercase();
+    let (repo, _subdir) = split_plugin_source(record.source.as_str());
+    let tier = match record.catalog_tier.as_deref() {
+        Some(tier) if !tier.is_empty() => tier.to_owned(),
+        _ => "community".to_owned(),
+    };
+    PluginCatalogBlock {
+        name: name.to_owned(),
+        repo: repo.to_owned(),
+        tier,
+        pin: sha.clone(),
+        sha,
+    }
+}
+
+/// The block a read-time migration may store for `current`, or `None` when it must not write.
+///
+/// `expected` is the record the caller read before it resolved `block`; a reinstall can replace
+/// the record in between, so the identity resolved for the predecessor is never grafted onto a
+/// different source, revision or pin state. A record that already carries a catalog block keeps
+/// it: if that block names the same entry it is returned (a reader that lost the adoption race
+/// answers with what the winner stored), and a different entry declines the migration.
+#[must_use]
+pub fn catalog_migration_block(
+    expected: &PluginInstallRecord,
+    current: &PluginInstallRecord,
+    block: &PluginCatalogBlock,
+) -> Option<PluginCatalogBlock> {
+    if block.name.is_empty()
+        || current.source != expected.source
+        || current.revision != expected.revision
+        || current.pinned != expected.pinned
+    {
+        return None;
+    }
+    match &current.catalog {
+        Some(stored) if stored.name == block.name => Some(stored.clone()),
+        Some(_) => None,
+        None => Some(block.clone()),
+    }
+}
+
+/// Whether the catalog card offers `entry`'s reviewed pin to this install.
+///
+/// False for an install that already satisfies the pin (including an annotated tag whose commit
+/// was checked out) and for a block without an installed commit.
+#[must_use]
+pub fn catalog_update_available(block: &PluginCatalogBlock, entry: &PluginCatalogEntry) -> bool {
+    !block.sha.is_empty() && !at_catalog_pin(&block.sha, &block.pin, entry.sha.as_str())
 }
 
 /// Maximum allowed size of one hosted plugin locale catalog file (256 KiB).
@@ -3061,6 +3714,7 @@ fn copy_directory_confined_with_limits(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::similar_names)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -3081,17 +3735,90 @@ mod tests {
         MAX_PLUGIN_LOCALE_ENTRIES, MAX_PLUGIN_LOCALE_FILE_BYTES, MAX_PLUGIN_WALK_DEPTH,
         MAX_SWEEP_WAIT_TIMEOUT, PLUGIN_HOOK_POLICIES, PLUGIN_LOCK_MUTEX_FILENAME,
         PLUGIN_LOCK_SCHEMA_VERSION, PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML,
-        PLUGIN_STAGING_PREFIX, PluginCapability, PluginGuard, PluginHookIsolation,
-        PluginLocaleCatalog, PluginLocaleRegistry, PluginLockFile, PluginManager, PluginManifest,
-        PluginRegistrationCategory, PluginSweepCoordinator, audit_plugin_hook_isolation,
-        copy_directory_confined_with_limits, dispatch_hosted_plugin_locale_call, env_flag_enabled,
+        PLUGIN_STAGING_PREFIX, PluginCapability, PluginCatalogBlock, PluginCatalogClaims,
+        PluginCatalogDocument, PluginCatalogEntry, PluginCatalogLinkMode, PluginCatalogRead,
+        PluginGuard, PluginHookIsolation, PluginInstallRecord, PluginLocaleCatalog,
+        PluginLocaleRegistry, PluginLockFile, PluginManager, PluginManifest,
+        PluginRegistrationCategory, PluginSweepCoordinator, at_catalog_pin,
+        audit_plugin_hook_isolation, catalog_block_for_install, catalog_migration_block,
+        catalog_update_available, copy_directory_confined_with_limits,
+        dispatch_hosted_plugin_locale_call, env_flag_enabled, held_with_ref,
         hosted_ctx_call_is_served, hosted_ctx_method_is_registration,
         is_plugin_catalog_removed_file, load_hosted_locale_catalog, load_hosted_locale_dir,
-        load_manifest_from_dir, normalize_plugin_extra_files, plugin_hook_policy,
-        register_hosted_category_plugin, register_hosted_locale_catalog,
-        validate_plugin_catalog_entry_file_name, validate_plugin_catalog_entry_name,
-        validate_plugin_hook_registration,
+        load_manifest_from_dir, normalize_plugin_catalog_repo, normalize_plugin_extra_files,
+        plugin_hook_policy, read_catalog_provenance, recorded_catalog_name,
+        register_hosted_category_plugin, register_hosted_locale_catalog, reviewed_link_pin,
+        same_source_link, validate_plugin_catalog_entry_file_name,
+        validate_plugin_catalog_entry_name, validate_plugin_hook_registration, with_catalog_pass,
     };
+
+    const CATALOG_REPO: &str = "https://github.com/example/plugins";
+    const CATALOG_SUBDIR: &str = "widget";
+    const PIN_ONE: &str = "1111111111111111111111111111111111111111";
+    const PIN_TWO: &str = "2222222222222222222222222222222222222222";
+    const TAG_PIN: &str = "3333333333333333333333333333333333333333";
+
+    fn catalog_entry(name: &str, repo: &str, subdir: &str, sha: &str) -> PluginCatalogEntry {
+        PluginCatalogEntry {
+            name: name.to_owned(),
+            repo: repo.to_owned(),
+            subdir: subdir.to_owned(),
+            sha: sha.to_owned(),
+            tier: "official".to_owned(),
+        }
+    }
+
+    fn widget_entry(sha: &str) -> PluginCatalogEntry {
+        catalog_entry("widget", CATALOG_REPO, CATALOG_SUBDIR, sha)
+    }
+
+    fn widget_document(sha: &str) -> PluginCatalogDocument {
+        PluginCatalogDocument::new(vec![widget_entry(sha)])
+    }
+
+    fn repo_link_source() -> String {
+        format!("{CATALOG_REPO}#{CATALOG_SUBDIR}")
+    }
+
+    fn install_record(source: &str, revision: &str, pinned: bool) -> PluginInstallRecord {
+        PluginInstallRecord {
+            source: source.to_owned(),
+            revision: revision.to_owned(),
+            pinned,
+            ..PluginInstallRecord::default()
+        }
+    }
+
+    fn stored_catalog_block(name: &str, pin: &str) -> PluginCatalogBlock {
+        PluginCatalogBlock {
+            name: name.to_owned(),
+            repo: CATALOG_REPO.to_owned(),
+            tier: "official".to_owned(),
+            pin: pin.to_owned(),
+            sha: PIN_ONE.to_owned(),
+        }
+    }
+
+    struct CountingCatalogRead {
+        document: PluginCatalogDocument,
+        reads: Cell<usize>,
+    }
+
+    impl CountingCatalogRead {
+        fn new(document: PluginCatalogDocument) -> Self {
+            Self {
+                document,
+                reads: Cell::new(0),
+            }
+        }
+    }
+
+    impl PluginCatalogRead for CountingCatalogRead {
+        fn read_catalog(&self) -> HermesResult<PluginCatalogDocument> {
+            self.reads.set(self.reads.get() + 1);
+            Ok(self.document.clone())
+        }
+    }
 
     fn write_plugin_with_capabilities(
         dir: &Path,
@@ -4397,6 +5124,629 @@ mod tests {
             );
             assert!(!rendered.contains("rename it to"), "{name:?}: {rendered}");
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Plugin catalog provenance: repository links, pins and holds
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn catalog_same_source_index_normalizes_spelling_and_keeps_the_first_claim() {
+        assert_eq!(
+            normalize_plugin_catalog_repo("git@GitHub.com:example/plugins.git/"),
+            "github.com/example/plugins"
+        );
+        assert_eq!(
+            normalize_plugin_catalog_repo("https://www.GitHub.com/Example/Plugins.git/?ref=main"),
+            "github.com/example/plugins"
+        );
+        assert_eq!(
+            normalize_plugin_catalog_repo("example/plugins"),
+            "example/plugins"
+        );
+
+        let first = catalog_entry(
+            "widget",
+            "https://github.com/Example/Plugins.git",
+            "widget/",
+            PIN_ONE,
+        );
+        let second = catalog_entry("widget-copy", CATALOG_REPO, CATALOG_SUBDIR, PIN_TWO);
+        let document = PluginCatalogDocument::new(vec![first, second]);
+        assert_eq!(
+            document.same_source_index.len(),
+            1,
+            "one index slot per normalized repository and subdirectory"
+        );
+        let matched = document
+            .same_source("git@github.com:example/plugins.git#/widget/")
+            .expect("the first entry claims the normalized source");
+        assert_eq!(matched.name, "widget");
+        assert!(std::ptr::eq(
+            matched,
+            document
+                .same_source(&repo_link_source())
+                .expect("the same source resolves through the index")
+        ));
+        assert!(
+            document
+                .same_source("https://github.com/example/plugins#other")
+                .is_none()
+        );
+        assert_eq!(document.entries().len(), 2);
+
+        let skipped = PluginCatalogDocument::new(vec![
+            catalog_entry("Bad Name", CATALOG_REPO, CATALOG_SUBDIR, PIN_ONE),
+            catalog_entry("empty-repo", "", CATALOG_SUBDIR, PIN_ONE),
+            widget_entry(PIN_TWO),
+        ]);
+        assert!(skipped.entry("Bad Name").is_none());
+        assert!(skipped.entry("empty-repo").is_none());
+        assert_eq!(
+            skipped
+                .same_source(&repo_link_source())
+                .expect("the valid entry still claims its source")
+                .name,
+            "widget"
+        );
+    }
+
+    #[test]
+    fn catalog_origin_identity_keeps_non_default_port() {
+        assert_eq!(
+            normalize_plugin_catalog_repo("https://example.invalid:443/owner/repo"),
+            "example.invalid/owner/repo"
+        );
+        assert_eq!(
+            normalize_plugin_catalog_repo("https://example.invalid/owner/repo"),
+            "example.invalid/owner/repo"
+        );
+        assert_eq!(
+            normalize_plugin_catalog_repo("https://example.invalid:8443/owner/repo"),
+            "example.invalid:8443/owner/repo"
+        );
+
+        let default_origin = PluginCatalogDocument::new(vec![catalog_entry(
+            "widget",
+            "https://example.invalid/owner/repo",
+            "",
+            PIN_ONE,
+        )]);
+        assert!(
+            default_origin
+                .same_source("https://example.invalid:443/owner/repo")
+                .is_some()
+        );
+        assert!(
+            default_origin
+                .same_source("https://example.invalid:8443/owner/repo")
+                .is_none()
+        );
+
+        let alternate_origin = PluginCatalogDocument::new(vec![catalog_entry(
+            "widget",
+            "https://example.invalid:8443/owner/repo",
+            "",
+            PIN_ONE,
+        )]);
+        assert!(
+            alternate_origin
+                .same_source("https://example.invalid/owner/repo")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pinned_repo_link_install_reads_as_its_entry_and_offers_the_reviewed_pin() {
+        let document = widget_document(PIN_ONE);
+        let pass = document.pass();
+        let entry = document.entry("widget").expect("the catalog entry");
+        let claims = PluginCatalogClaims::new();
+        let source = repo_link_source();
+
+        let unpinned = install_record(&source, PIN_ONE, false);
+        assert!(same_source_link(Some("widget"), &unpinned, pass, &claims).is_none());
+        assert!(!held_with_ref(&unpinned, pass, &claims));
+
+        let off_pin = install_record(&source, PIN_TWO, true);
+        let link = same_source_link(Some("widget"), &off_pin, pass, &claims)
+            .expect("a pinned clone of the entry's own source is that entry");
+        assert_eq!(link.name, "widget");
+        assert_eq!(link.repo, CATALOG_REPO);
+        assert_eq!(link.sha, PIN_TWO);
+        assert!(
+            link.pin.is_empty(),
+            "an off-pin clone is not a reviewed install"
+        );
+        assert!(catalog_update_available(&link, entry));
+        assert!(held_with_ref(&off_pin, pass, &claims));
+
+        let at_pin = install_record(&source, PIN_ONE, true);
+        let link = same_source_link(Some("widget"), &at_pin, pass, &claims)
+            .expect("the same rule applies at the reviewed pin");
+        assert_eq!(link.pin, PIN_ONE);
+        assert!(!catalog_update_available(&link, entry));
+        assert!(!held_with_ref(&at_pin, pass, &claims));
+
+        let mut empty_revision = at_pin.clone();
+        empty_revision.revision.clear();
+        assert!(same_source_link(Some("widget"), &empty_revision, pass, &claims).is_none());
+        let unrelated = install_record("https://elsewhere.invalid/repo#widget", PIN_ONE, true);
+        assert!(same_source_link(Some("widget"), &unrelated, pass, &claims).is_none());
+    }
+
+    #[test]
+    fn reviewed_pin_keeps_a_repo_link_install_following_the_catalog() {
+        let source = repo_link_source();
+        let mut record = install_record(&source, PIN_ONE, true);
+        let old = widget_document(PIN_ONE);
+        assert_eq!(
+            reviewed_link_pin(&record, false, old.pass(), None),
+            Some(PIN_ONE.to_owned())
+        );
+        record.reviewed_pin = Some(PIN_ONE.to_owned());
+
+        let moved = widget_document(PIN_TWO);
+        let pass = moved.pass();
+        let claims = PluginCatalogClaims::new();
+        let entry = moved.entry("widget").expect("the moved catalog entry");
+        let link = same_source_link(Some("widget"), &record, pass, &claims)
+            .expect("the install keeps following the catalog");
+        assert_eq!(
+            link.pin, PIN_ONE,
+            "the installer-recorded reviewed pin survives a catalog move"
+        );
+        assert!(
+            !held_with_ref(&record, pass, &claims),
+            "a reviewed install is never held"
+        );
+        assert!(
+            catalog_update_available(&link, entry),
+            "the moved pin is offered as an update"
+        );
+
+        let mut stale = record.clone();
+        stale.reviewed_pin = None;
+        assert!(
+            held_with_ref(&stale, pass, &claims),
+            "without the recorded fact the same install reads as an off-pin hold"
+        );
+    }
+
+    #[test]
+    fn named_installs_record_the_catalog_pin_and_repo_links_record_the_reviewed_fact() {
+        let entry = widget_entry(PIN_ONE);
+        let at_pin = catalog_block_for_install(&entry, PIN_ONE, None).expect("named install block");
+        assert_eq!(at_pin.sha, PIN_ONE);
+        assert_eq!(at_pin.pin, PIN_ONE);
+        assert!(!catalog_update_available(&at_pin, &entry));
+
+        let off_pin =
+            catalog_block_for_install(&entry, PIN_TWO, None).expect("named install block");
+        assert_eq!(off_pin.sha, PIN_TWO);
+        assert_eq!(off_pin.pin, "");
+        assert!(catalog_update_available(&off_pin, &entry));
+
+        let tag_entry = widget_entry(TAG_PIN);
+        let tagged = catalog_block_for_install(&tag_entry, PIN_ONE, Some(PIN_ONE))
+            .expect("tagged install block");
+        assert_eq!(
+            tagged.pin, TAG_PIN,
+            "an annotated-tag pin records the tag object it verified"
+        );
+        assert_eq!(tagged.sha, PIN_ONE);
+        let mut unnamed = entry.clone();
+        unnamed.name.clear();
+        assert!(catalog_block_for_install(&unnamed, PIN_ONE, None).is_none());
+        assert!(catalog_block_for_install(&entry, "", None).is_none());
+
+        let document = widget_document(PIN_ONE);
+        let pass = document.pass();
+        let record = install_record(&repo_link_source(), PIN_ONE, true);
+        assert_eq!(
+            reviewed_link_pin(&record, false, pass, None),
+            Some(PIN_ONE.to_owned())
+        );
+        let off_pin_record = install_record(&repo_link_source(), PIN_TWO, true);
+        assert_eq!(reviewed_link_pin(&off_pin_record, false, pass, None), None);
+        let unpinned = install_record(&repo_link_source(), PIN_ONE, false);
+        assert_eq!(reviewed_link_pin(&unpinned, false, pass, None), None);
+        assert_eq!(
+            reviewed_link_pin(&record, true, pass, None),
+            None,
+            "a named install stores its own block"
+        );
+        let tag_document = widget_document(TAG_PIN);
+        let tag_record = install_record(&repo_link_source(), PIN_ONE, true);
+        assert_eq!(
+            reviewed_link_pin(&tag_record, false, tag_document.pass(), Some(PIN_ONE)),
+            Some(TAG_PIN.to_owned())
+        );
+    }
+
+    #[test]
+    fn unattended_updates_hold_unadopted_pinned_repo_links() {
+        let document = widget_document(PIN_ONE);
+        let pass = document.pass();
+        let claims = PluginCatalogClaims::new();
+        let source = repo_link_source();
+
+        let off_pin = install_record(&source, PIN_TWO, true);
+        assert!(held_with_ref(&off_pin, pass, &claims));
+        assert!(!held_with_ref(
+            &install_record(&source, PIN_ONE, true),
+            pass,
+            &claims
+        ));
+        assert!(!held_with_ref(
+            &install_record(&source, PIN_TWO, false),
+            pass,
+            &claims
+        ));
+
+        let mut linked = off_pin.clone();
+        linked.catalog = Some(stored_catalog_block("widget", ""));
+        assert!(held_with_ref(&linked, pass, &claims));
+        linked.catalog = Some(stored_catalog_block("widget", PIN_ONE));
+        assert!(!held_with_ref(&linked, pass, &claims));
+
+        let mut legacy = off_pin.clone();
+        legacy.catalog_name = Some("widget".to_owned());
+        assert!(
+            !held_with_ref(&legacy, pass, &claims),
+            "a named catalog install is not a repository-link hold"
+        );
+
+        let unrelated = install_record("https://elsewhere.invalid/repo#widget", PIN_TWO, true);
+        assert!(!held_with_ref(&unrelated, pass, &claims));
+    }
+
+    #[test]
+    fn read_only_checks_resolve_older_pinned_repo_links_without_writing() {
+        let document = widget_document(PIN_ONE);
+        let pass = document.pass();
+        let claims = PluginCatalogClaims::new();
+        let record = install_record(&repo_link_source(), PIN_TWO, true);
+        let untouched = record.clone();
+
+        assert_eq!(
+            recorded_catalog_name("widget", &record, pass, &claims),
+            Some("widget".to_owned())
+        );
+        assert!(
+            read_catalog_provenance(
+                "widget",
+                &record,
+                PluginCatalogLinkMode::StoredOnly,
+                pass,
+                &claims,
+            )
+            .is_none()
+        );
+        let adopted = read_catalog_provenance(
+            "widget",
+            &record,
+            PluginCatalogLinkMode::IncludeComputed,
+            pass,
+            &claims,
+        )
+        .expect("the linked view sees the entry");
+        assert_eq!(adopted.name, "widget");
+        assert_eq!(adopted.pin, "");
+        assert_eq!(
+            record, untouched,
+            "a read-only check never rewrites the record"
+        );
+        assert!(
+            record.catalog.is_none(),
+            "a read-only check stores no catalog block"
+        );
+    }
+
+    #[test]
+    fn computed_repo_link_is_opt_in_for_visible_and_update_reads() {
+        let document = widget_document(PIN_TWO);
+        let pass = document.pass();
+        let claims = PluginCatalogClaims::new();
+        let record = install_record(&repo_link_source(), PIN_TWO, true);
+
+        assert!(
+            read_catalog_provenance(
+                "widget",
+                &record,
+                PluginCatalogLinkMode::StoredOnly,
+                pass,
+                &claims,
+            )
+            .is_none(),
+            "unattended reuse never sees the computed link"
+        );
+        let visible = read_catalog_provenance(
+            "widget",
+            &record,
+            PluginCatalogLinkMode::IncludeComputed,
+            pass,
+            &claims,
+        )
+        .expect("the visible read includes the computed link");
+        assert_eq!(visible.name, "widget");
+
+        let mut named = record.clone();
+        named.catalog = Some(stored_catalog_block("widget", PIN_TWO));
+        for mode in [
+            PluginCatalogLinkMode::StoredOnly,
+            PluginCatalogLinkMode::IncludeComputed,
+        ] {
+            let block = read_catalog_provenance("widget", &named, mode, pass, &claims)
+                .expect("a stored block is visible in both modes");
+            assert_eq!(block.pin, PIN_TWO);
+        }
+
+        let mut legacy = record.clone();
+        legacy.catalog_name = Some("widget".to_owned());
+        for mode in [
+            PluginCatalogLinkMode::StoredOnly,
+            PluginCatalogLinkMode::IncludeComputed,
+        ] {
+            let block = read_catalog_provenance("widget", &legacy, mode, pass, &claims)
+                .expect("older records are visible in both modes");
+            assert_eq!(
+                block.repo, CATALOG_REPO,
+                "the legacy block drops the subdirectory"
+            );
+            assert_eq!(block.tier_or_community(), "community");
+            assert_eq!(block.pin, PIN_TWO);
+            assert_eq!(block.sha, PIN_TWO);
+        }
+
+        let mut unnamed_block = record.clone();
+        unnamed_block.catalog = Some(PluginCatalogBlock {
+            name: String::new(),
+            ..stored_catalog_block("ignored", PIN_TWO)
+        });
+        assert!(
+            read_catalog_provenance(
+                "widget",
+                &unnamed_block,
+                PluginCatalogLinkMode::IncludeComputed,
+                pass,
+                &claims,
+            )
+            .is_none(),
+            "a block without a name is not an entry identity"
+        );
+        unnamed_block.catalog_name = Some("widget".to_owned());
+        assert_eq!(
+            recorded_catalog_name("widget", &unnamed_block, pass, &claims),
+            Some("widget".to_owned()),
+            "the older top-level field answers when the block has no name"
+        );
+        assert!(record.catalog.is_none());
+    }
+
+    #[test]
+    fn a_repo_link_is_linked_only_when_it_is_the_sole_claimant() {
+        let document = widget_document(PIN_ONE);
+        let pass = document.pass();
+        let record = install_record(&repo_link_source(), PIN_TWO, true);
+        let mut claims = PluginCatalogClaims::new();
+        claims.insert("widget", record.clone(), true);
+        assert!(same_source_link(Some("widget"), &record, pass, &claims).is_some());
+        assert_eq!(
+            recorded_catalog_name("widget", &record, pass, &claims),
+            Some("widget".to_owned())
+        );
+
+        claims.insert("widget-copy", record.clone(), true);
+        assert!(same_source_link(Some("widget"), &record, pass, &claims).is_none());
+        assert!(same_source_link(Some("widget-copy"), &record, pass, &claims).is_none());
+        assert!(
+            recorded_catalog_name("widget", &record, pass, &claims).is_none(),
+            "neither unlinked copy claims the entry"
+        );
+
+        claims.set_installed("widget-copy", false);
+        assert!(
+            same_source_link(Some("widget"), &record, pass, &claims).is_some(),
+            "a record whose folder is gone claims nothing"
+        );
+
+        let mut named = install_record(&repo_link_source(), PIN_ONE, true);
+        named.catalog = Some(stored_catalog_block("widget", PIN_ONE));
+        claims.insert("widget-named", named, true);
+        assert!(
+            same_source_link(Some("widget"), &record, pass, &claims).is_none(),
+            "a named catalog install owns its entry"
+        );
+    }
+
+    #[test]
+    fn replaced_records_never_receive_a_grafted_catalog_block() {
+        let expected = install_record(&repo_link_source(), PIN_TWO, true);
+        let block = stored_catalog_block("widget", "");
+
+        let current = expected.clone();
+        assert_eq!(
+            catalog_migration_block(&expected, &current, &block),
+            Some(block.clone())
+        );
+
+        let mut replaced_source = expected.clone();
+        replaced_source.source = format!("{CATALOG_REPO}#other");
+        assert_eq!(
+            catalog_migration_block(&expected, &replaced_source, &block),
+            None
+        );
+
+        let mut replaced_revision = expected.clone();
+        replaced_revision.revision = PIN_ONE.to_owned();
+        assert_eq!(
+            catalog_migration_block(&expected, &replaced_revision, &block),
+            None
+        );
+
+        let mut replaced_pin_state = expected.clone();
+        replaced_pin_state.pinned = false;
+        assert_eq!(
+            catalog_migration_block(&expected, &replaced_pin_state, &block),
+            None
+        );
+
+        let mut linked = expected.clone();
+        linked.catalog = Some(stored_catalog_block("widget", PIN_ONE));
+        assert_eq!(
+            catalog_migration_block(&expected, &linked, &block),
+            Some(stored_catalog_block("widget", PIN_ONE)),
+            "a reader that lost the race answers with the block the winner stored"
+        );
+        linked.catalog = Some(stored_catalog_block("other", PIN_ONE));
+        assert_eq!(catalog_migration_block(&expected, &linked, &block), None);
+
+        let mut unnamed = block.clone();
+        unnamed.name.clear();
+        assert_eq!(
+            catalog_migration_block(&expected, &expected, &unnamed),
+            None
+        );
+    }
+
+    #[test]
+    fn one_catalog_read_per_pass_and_nested_passes_reuse_it() {
+        let reader = CountingCatalogRead::new(widget_document(PIN_ONE));
+        let record = install_record(&repo_link_source(), PIN_TWO, true);
+        let claims = PluginCatalogClaims::new();
+        let mut linked = 0_usize;
+
+        with_catalog_pass(None, &reader, |pass| {
+            for _ in 0..5 {
+                if same_source_link(Some("widget"), &record, pass, &claims).is_some() {
+                    linked += 1;
+                }
+            }
+            with_catalog_pass(Some(pass), &reader, |nested| {
+                assert!(same_source_link(None, &record, nested, &claims).is_some());
+                assert_eq!(
+                    recorded_catalog_name("widget", &record, nested, &claims),
+                    Some("widget".to_owned())
+                );
+                Ok(())
+            })
+        })
+        .expect("the pass shares one catalog read");
+
+        assert_eq!(linked, 5);
+        assert_eq!(
+            reader.reads.get(),
+            1,
+            "every lookup inside the pass reused its one read"
+        );
+
+        with_catalog_pass(None, &reader, |pass| {
+            assert!(same_source_link(None, &record, pass, &claims).is_some());
+            Ok(())
+        })
+        .expect("a later pass reads the catalog as it is then");
+        assert_eq!(
+            reader.reads.get(),
+            2,
+            "reads are scoped to one pass, never process-wide"
+        );
+    }
+
+    #[test]
+    fn the_computed_link_is_rebuilt_from_the_current_catalog_and_never_stored() {
+        let record = install_record(&repo_link_source(), PIN_TWO, true);
+        let claims = PluginCatalogClaims::new();
+
+        let fallback = PluginCatalogDocument::new(Vec::new());
+        assert!(same_source_link(Some("widget"), &record, fallback.pass(), &claims).is_none());
+
+        let live = widget_document(PIN_ONE);
+        let link = same_source_link(Some("widget"), &record, live.pass(), &claims)
+            .expect("the live catalog answers for the source");
+        assert_eq!(link.pin, "");
+        assert!(
+            record.catalog.is_none(),
+            "a fallback-time verdict is never stored"
+        );
+
+        let removed = PluginCatalogDocument::new(Vec::new());
+        assert!(same_source_link(Some("widget"), &record, removed.pass(), &claims).is_none());
+        assert_eq!(
+            record,
+            install_record(&repo_link_source(), PIN_TWO, true),
+            "computing a link never changes the record"
+        );
+    }
+
+    #[test]
+    fn catalog_pins_match_the_commit_or_the_annotated_tag_object() {
+        assert!(at_catalog_pin(PIN_ONE, "", PIN_ONE));
+        assert!(at_catalog_pin(
+            PIN_ONE.to_ascii_uppercase().as_str(),
+            "",
+            PIN_ONE
+        ));
+        assert!(!at_catalog_pin(PIN_ONE, "", PIN_TWO));
+        assert!(
+            at_catalog_pin(PIN_TWO, PIN_ONE, PIN_ONE),
+            "the pin may be the tag object the installer verified"
+        );
+        assert!(!at_catalog_pin(PIN_TWO, "", PIN_ONE));
+        assert!(!at_catalog_pin(PIN_ONE, "", ""));
+        assert!(!at_catalog_pin("", "", ""));
+    }
+
+    #[test]
+    fn one_same_source_rule_covers_install_adoption_checks_and_holds() {
+        let document = widget_document(PIN_ONE);
+        let pass = document.pass();
+        let entry = document.entry("widget").expect("the catalog entry");
+        let claims = PluginCatalogClaims::new();
+        let source = repo_link_source();
+
+        let off_pin = install_record(&source, PIN_TWO, true);
+        let named_off_pin = catalog_block_for_install(entry, off_pin.revision.as_str(), None)
+            .expect("named install block");
+        assert_eq!(named_off_pin.pin, "");
+        assert_eq!(reviewed_link_pin(&off_pin, false, pass, None), None);
+        let adopted = read_catalog_provenance(
+            "widget",
+            &off_pin,
+            PluginCatalogLinkMode::IncludeComputed,
+            pass,
+            &claims,
+        )
+        .expect("the pinned link is adopted on read");
+        assert_eq!(adopted.pin, "");
+        assert_eq!(
+            recorded_catalog_name("widget", &off_pin, pass, &claims),
+            Some("widget".to_owned())
+        );
+        assert!(held_with_ref(&off_pin, pass, &claims));
+
+        let at_pin = install_record(&source, PIN_ONE, true);
+        let named_at_pin = catalog_block_for_install(entry, at_pin.revision.as_str(), None)
+            .expect("named install block");
+        assert_eq!(named_at_pin.pin, PIN_ONE);
+        assert_eq!(
+            reviewed_link_pin(&at_pin, false, pass, None),
+            Some(PIN_ONE.to_owned())
+        );
+        let adopted = read_catalog_provenance(
+            "widget",
+            &at_pin,
+            PluginCatalogLinkMode::IncludeComputed,
+            pass,
+            &claims,
+        )
+        .expect("the pinned link is adopted on read");
+        assert_eq!(adopted.pin, PIN_ONE);
+        assert_eq!(
+            recorded_catalog_name("widget", &at_pin, pass, &claims),
+            Some("widget".to_owned())
+        );
+        assert!(!held_with_ref(&at_pin, pass, &claims));
     }
 
     // -------------------------------------------------------------------------

@@ -354,8 +354,13 @@ impl BackgroundProcessRegistry {
         }
         let cwd = cwd.unwrap_or_else(|| self.default_cwd.clone());
         // The redaction scopes are initialized before any validation error so
-        // secret-bearing paths never travel back to the caller.
-        let secrets = RedactScopes::new(request_secrets, self.secrets.clone());
+        // secret-bearing paths never travel back to the caller. The request's
+        // explicit environment values are attached here, before any clone of
+        // `secrets` is taken, so a secret passed through `ExecRequest.env` is
+        // redacted from background job output exactly as it is for foreground
+        // execution.
+        let secrets =
+            RedactScopes::new(request_secrets, self.secrets.clone()).with_env_values(&env);
         if cwd_fd.is_none() && !cwd.is_dir() {
             return Err(TerminalErr::InvalidRequest(format!(
                 "background working directory does not exist: {}",
@@ -2647,6 +2652,78 @@ mod tests {
             assert!(!surface.contains("boundary"), "leaked body in {surface:?}");
         }
         assert!(event.output_tail.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn background_redacts_exec_request_env_values_from_job_output() {
+        use std::sync::Arc;
+
+        use hermes_core::SecretScope;
+
+        // A secret passed through `ExecRequest.env` must be redacted from
+        // background job output exactly as it is for foreground execution, so
+        // echoing it from the job can never surface its value.
+        let secret = concat!("sk-", "env-echo-secret-4173");
+        let directory = tempdir().unwrap();
+        let mut backend_scope = SecretScope::in_memory();
+        backend_scope
+            .set("BACKEND_SECRET", "backend-secret-628")
+            .unwrap();
+        let registry = BackgroundProcessRegistry::with_limits(directory.path().to_path_buf(), 24)
+            .with_secrets(Arc::new(backend_scope));
+        let mut receiver = registry.subscribe_for_session("env-redact-session");
+        let id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf '%s' \"$BG_ENV_TOKEN\"".to_owned(),
+                    env: BTreeMap::from([("BG_ENV_TOKEN".to_owned(), secret.to_owned())]),
+                    ..ExecRequest::default()
+                },
+                "env-redact-session",
+            )
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("completion timed out")
+            .expect("channel closed");
+        assert_eq!(event.id, id);
+        assert_eq!(event.session_id, "env-redact-session");
+        for surface in [
+            event.output_tail.as_str(),
+            registry
+                .get_for_session(&id, "env-redact-session")
+                .unwrap()
+                .output_preview
+                .as_str(),
+            registry
+                .poll("env-redact-session", &id)
+                .unwrap()
+                .output
+                .as_str(),
+            registry
+                .log("env-redact-session", &id, 0, 1024)
+                .unwrap()
+                .output
+                .as_str(),
+            registry
+                .wait("env-redact-session", &id, 5_000)
+                .await
+                .unwrap()
+                .output
+                .as_str(),
+        ] {
+            assert!(!surface.contains("sk-env"), "leaked prefix in {surface:?}");
+            assert!(!surface.contains("4173"), "leaked suffix in {surface:?}");
+            assert!(
+                !surface.contains("echo-secret"),
+                "leaked body in {surface:?}"
+            );
+        }
+        assert!(
+            event.output_tail.contains("[REDACTED]"),
+            "tail was {:?}",
+            event.output_tail
+        );
     }
 
     #[test]

@@ -1009,12 +1009,15 @@ async fn bluebubbles_rejects_malformed_and_future_cursor_values() {
         .expect("bluebubbles second poll");
     let result = stop_loop(task, shutdown_tx).await;
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(native_for_assert.cursor(), 1_700_000_000_123);
+    // Valid-timestamp malformed records are never dispatched, yet still advance
+    // the cursor past themselves so they cannot pin polling; far-future
+    // timestamps remain rejected.
+    assert_eq!(native_for_assert.cursor(), 1_700_000_000_323);
     assert_eq!(state.replies.load(Ordering::SeqCst), 1);
     let after_values = state.after_values.lock().expect("bluebubbles after values");
     assert!(after_values.len() >= 2);
     assert_eq!(after_values[0], 1_700_000_000_000);
-    assert_eq!(after_values[1], 1_700_000_000_123);
+    assert_eq!(after_values[1], 1_700_000_000_323);
     assert!(matches!(
         message_rx.try_recv(),
         Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected)

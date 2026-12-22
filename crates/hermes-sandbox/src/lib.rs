@@ -160,6 +160,9 @@ mod tests {
         let directory = tempdir().unwrap();
         let bin = directory.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
+        // Explicit mode so the pinned-binary parent check never depends on
+        // the process umask.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let binary = bin.join("bwrap");
         std::fs::write(&binary, b"#!/bin/sh\ntrue\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -197,6 +197,12 @@ impl SmsConfig {
     pub fn has_webhook_url(&self) -> bool {
         self.webhook_url.is_some()
     }
+
+    /// Register the credential for exact-match redaction without exposing its value.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set("TWILIO_AUTH_TOKEN", self.auth_token.as_str())?;
+        Ok(())
+    }
 }
 
 impl fmt::Debug for SmsConfig {

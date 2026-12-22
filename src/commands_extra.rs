@@ -1,10 +1,12 @@
 //! Extended CLI subcommands wiring `hermes-ecosystem`, `hermes-media`,
 //! `hermes-platforms`, and the React 19 web dashboard.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use hermes_core::{HermesError, HermesResult, SecretScope};
 use hermes_ecosystem::skills_hub::MAX_SKILL_SCAN_FILE_BYTES;
@@ -27,15 +29,25 @@ use hermes_platforms::{
     PlatformRegistry, SignalAdapter, SignalConfig, WhatsAppAdapter, WhatsAppConfig,
 };
 use hermes_security::{PairingGate, SsrfPolicy};
+use hermes_tools::{
+    CONNECTOR_MCP_TIMEOUT_SECS, CONNECTOR_READ_TIMEOUT_SECS, CONNECTOR_SIGN_IN_MESSAGE,
+    ConnectorReadError, ConnectorSettings, HttpHostedConnectorTransport, MCP_CONNECTOR_PREFIX,
+    McpClient, McpTrust, classify_mcp_read_tool, mcp_result_payload, mcp_server_not_found,
+    mcp_tool_is_paid, mcp_tool_offered, mcp_transport_failure, normalize_mcp_trust,
+    profile_run_elsewhere_refusal, read_hosted_connector,
+};
 use serde_json::{Value, json};
 
-use crate::app::{Environment, canonical_workspace, resolve_home, resolve_web_dist_dir};
+use crate::app::{
+    Environment, build_mcp_transport_client_for_read, canonical_workspace, resolve_home,
+    resolve_web_dist_dir,
+};
 use crate::commands::{format_time, serializable_redacted, serve_gateway};
 use crate::output::{Printer, redact_display_text, redact_value};
 use crate::{
-    AuthCommand, Cli, EvalCommand, ImportArguments, KanbanCommand, PluginsCommand,
-    SkillHubSourceArgument, SkillsHubCommand, UpdateCommand, VoiceCommand, WebCommand,
-    WorktreeCommand,
+    AuthCommand, Cli, ConnectorsCommand, EvalCommand, ImportArguments, KanbanCommand,
+    PluginsCommand, SkillHubSourceArgument, SkillsHubCommand, UpdateCommand, VoiceCommand,
+    WebCommand, WorktreeCommand,
 };
 
 /// Maximum permitted size for a local release manifest JSON file (1 MiB).
@@ -68,6 +80,265 @@ const MAX_WEB_ASSET_ENTRIES: usize = 10_000;
 
 /// Well-known OAuth provider names checked when `hermes auth status` is invoked without a provider.
 const DEFAULT_OAUTH_PROVIDERS: [&str; 5] = ["openai", "anthropic", "github", "google", "microsoft"];
+
+/// Default hosted connector portal origin.
+const DEFAULT_CONNECTORS_PORTAL_ORIGIN: &str = "https://portal.nousresearch.com";
+
+/// Secret keys accepted as the owner's portal access token, in precedence order.
+///
+/// Provider inference keys are deliberately excluded: they are not portal
+/// session bearers and must never be sent to the connector origin.
+const CONNECTOR_TOKEN_KEYS: [&str; 2] = ["NOUS_ACCESS_TOKEN", "HERMES_NOUS_ACCESS_TOKEN"];
+
+/// One connector call's stdout document and process exit code.
+struct ConnectorCallOutcome {
+    exit_code: u8,
+    payload: Value,
+}
+
+/// Run `hermes connectors` for the command dispatcher, writing the JSON document
+/// through the shared printer.
+pub(crate) async fn run_connectors(
+    cli: &Cli,
+    command: &ConnectorsCommand,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
+    let outcome = connector_call_outcome(cli, command).await;
+    printer.value(&outcome.payload)?;
+    if outcome.exit_code == 0 {
+        return Ok(());
+    }
+    let code = outcome
+        .payload
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .unwrap_or("READ_FAILED");
+    Err(HermesError::Tool(format!(
+        "connector read failed ({code}); see the JSON output"
+    )))
+}
+
+/// Run `hermes connectors call` with the exact stdout and exit-code contract.
+///
+/// Exactly one JSON document reaches stdout. The main entry point uses this
+/// path so a required sign-in can return exit `3` without the generic error
+/// renderer writing a second document to stderr.
+pub(crate) async fn run_connectors_cli(
+    cli: &Cli,
+    command: &ConnectorsCommand,
+    output: &mut dyn Write,
+) -> u8 {
+    let outcome = connector_call_outcome(cli, command).await;
+    if serde_json::to_writer(&mut *output, &outcome.payload).is_err()
+        || output.write_all(b"\n").is_err()
+    {
+        return 1;
+    }
+    outcome.exit_code
+}
+
+async fn connector_call_outcome(cli: &Cli, command: &ConnectorsCommand) -> ConnectorCallOutcome {
+    let ConnectorsCommand::Call(arguments) = command;
+    let fallback_scope = SecretScope::in_memory();
+    let Ok(home) = resolve_home(cli) else {
+        return read_failed_outcome(&fallback_scope);
+    };
+    if let Some(refusal) = profile_run_elsewhere_refusal(&home) {
+        return connector_error_outcome(
+            ConnectorReadError::new("PROFILE_RUNS_ELSEWHERE", refusal),
+            &fallback_scope,
+        );
+    }
+    let Ok(environment) = Environment::load(cli) else {
+        return read_failed_outcome(&fallback_scope);
+    };
+    let secrets = Arc::clone(&environment.secrets);
+    let expired = Arc::new(AtomicBool::new(false));
+    let work_expired = Arc::clone(&expired);
+    let connector = arguments.connector.clone();
+    let tool = arguments.tool.clone();
+    let call_args = arguments.call_args.clone();
+    let work = async {
+        if let Some(server_name) = connector.strip_prefix(MCP_CONNECTOR_PREFIX) {
+            read_mcp_connector(&environment, server_name, &tool, call_args, &work_expired).await
+        } else {
+            read_hosted_for_cli(&environment, &connector, &tool, call_args, &work_expired).await
+        }
+    };
+    let result = tokio::select! {
+        result = work => result,
+        () = tokio::time::sleep(Duration::from_secs(CONNECTOR_READ_TIMEOUT_SECS)) => {
+            expired.store(true, Ordering::SeqCst);
+            Err(ConnectorReadError::new(
+                "TIMEOUT",
+                format!(
+                    "{connector} did not answer within {CONNECTOR_READ_TIMEOUT_SECS} seconds."
+                ),
+            ))
+        }
+    };
+    match result {
+        Ok(payload) => ConnectorCallOutcome {
+            exit_code: 0,
+            payload,
+        },
+        Err(error) => connector_error_outcome(error, &secrets),
+    }
+}
+
+fn read_failed_outcome(secrets: &SecretScope) -> ConnectorCallOutcome {
+    connector_error_outcome(
+        ConnectorReadError::new("READ_FAILED", "The connector read failed."),
+        secrets,
+    )
+}
+
+fn connector_error_outcome(
+    error: ConnectorReadError,
+    secrets: &SecretScope,
+) -> ConnectorCallOutcome {
+    let error = error.redacted(secrets);
+    ConnectorCallOutcome {
+        exit_code: error.exit_code(),
+        payload: error.payload(),
+    }
+}
+
+async fn read_hosted_for_cli(
+    environment: &Environment,
+    connector: &str,
+    tool: &str,
+    arguments: Value,
+    expired: &Arc<AtomicBool>,
+) -> Result<Value, ConnectorReadError> {
+    let settings = ConnectorSettings::from_config(&environment.config);
+    settings.check_connector(connector)?;
+    let Some(token) = hosted_access_token(&environment.secrets) else {
+        return Err(ConnectorReadError::sign_in(
+            "SIGN_IN_REQUIRED",
+            CONNECTOR_SIGN_IN_MESSAGE,
+        ));
+    };
+    let origin = hosted_portal_origin();
+    let transport = HttpHostedConnectorTransport::new(&origin, token.as_str())?;
+    read_hosted_connector(
+        connector,
+        tool,
+        arguments,
+        &settings,
+        &transport,
+        expired,
+        &environment.secrets,
+    )
+    .await
+}
+
+fn hosted_access_token(secrets: &SecretScope) -> Option<zeroize::Zeroizing<String>> {
+    for key in CONNECTOR_TOKEN_KEYS {
+        if let Some(token) = secrets.get(key)
+            && !token.trim().is_empty()
+        {
+            return Some(token);
+        }
+    }
+    None
+}
+
+fn hosted_portal_origin() -> String {
+    for key in ["HERMES_PORTAL_BASE_URL", "NOUS_PORTAL_BASE_URL"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim().trim_end_matches('/');
+            if !value.is_empty() {
+                return value.to_owned();
+            }
+        }
+    }
+    DEFAULT_CONNECTORS_PORTAL_ORIGIN.to_owned()
+}
+
+async fn read_mcp_connector(
+    environment: &Environment,
+    server_name: &str,
+    tool_name: &str,
+    arguments: Value,
+    expired: &Arc<AtomicBool>,
+) -> Result<Value, ConnectorReadError> {
+    if let Some(refusal) = profile_run_elsewhere_refusal(&environment.home) {
+        return Err(ConnectorReadError::new("PROFILE_RUNS_ELSEWHERE", refusal));
+    }
+    let Some(server) = environment
+        .config
+        .mcp_servers
+        .get(server_name)
+        .filter(|server| server.enabled)
+        .cloned()
+    else {
+        return Err(mcp_server_not_found(server_name));
+    };
+    let trust = normalize_mcp_trust(server.trust.as_deref());
+    if trust != McpTrust::Full {
+        return Err(ConnectorReadError::new(
+            "NOT_READ_ONLY",
+            format!(
+                "{tool_name} was not run: MCP server {server_name} is configured as untrusted, \
+                 so its read-only labels do not count."
+            ),
+        ));
+    }
+    if mcp_tool_is_paid(&server, tool_name)? {
+        return Err(ConnectorReadError::new(
+            "PAID_TOOL",
+            format!("{tool_name} was not run: it has a cost that needs approval."),
+        ));
+    }
+    if !mcp_tool_offered(&server, tool_name) {
+        return Err(ConnectorReadError::new(
+            "TOOL_NOT_FOUND",
+            format!("MCP server {server_name} offers no tool called {tool_name}."),
+        ));
+    }
+    let secrets = Arc::clone(&environment.secrets);
+    let expired = Arc::clone(expired);
+    let owned_server = server_name.to_owned();
+    let owned_tool = tool_name.to_owned();
+    let call = async move {
+        let client: Arc<dyn McpClient> =
+            build_mcp_transport_client_for_read(&owned_server, &server, &secrets)
+                .map_err(|error| mcp_transport_failure(&owned_server, &error, &secrets))?;
+        let listing = client
+            .list_tools()
+            .await
+            .map_err(|error| mcp_transport_failure(&owned_server, &error, &secrets))?;
+        // The listing is evaluated after discovery finished, never from a cache.
+        let session_open = client.is_session_open().await;
+        classify_mcp_read_tool(
+            &owned_server,
+            &owned_tool,
+            trust,
+            Some(&listing),
+            session_open,
+            expired.load(Ordering::SeqCst),
+        )?;
+        if expired.load(Ordering::SeqCst) {
+            return Err(ConnectorReadError::new(
+                "TIMEOUT",
+                format!("MCP server {owned_server} did not answer in time."),
+            ));
+        }
+        let result = client
+            .call_tool(&owned_tool, arguments)
+            .await
+            .map_err(|error| mcp_transport_failure(&owned_server, &error, &secrets))?;
+        mcp_result_payload(&owned_server, &owned_tool, result, &secrets)
+    };
+    match tokio::time::timeout(Duration::from_secs(CONNECTOR_MCP_TIMEOUT_SECS), call).await {
+        Ok(result) => result,
+        Err(_) => Err(ConnectorReadError::new(
+            "TIMEOUT",
+            format!("MCP server {server_name} did not answer in time."),
+        )),
+    }
+}
 
 /// Dispatch `hermes auth` subcommands.
 pub(crate) fn run_auth(
@@ -2123,9 +2394,9 @@ mod tests {
     use super::{
         Cli, EvalCommand, HermesError, Printer, SecretScope, SkillHubEntry, UpdateCommand,
         audit_one_line, format_gateway_url, import_fragment, inspect_msgraph, inspect_whatsapp,
-        run_eval, run_gateway_platforms, run_update, skills_hub_client, skills_hub_entry_line,
-        skills_hub_search_value, update_signature_policy, validate_manifest_download_url,
-        validate_worktree_ref,
+        run_connectors_cli, run_eval, run_gateway_platforms, run_update, skills_hub_client,
+        skills_hub_entry_line, skills_hub_search_value, update_signature_policy,
+        validate_manifest_download_url, validate_worktree_ref,
     };
     #[cfg(unix)]
     use super::{count_assets, web_bundle_available};
@@ -2749,5 +3020,124 @@ mod tests {
         assert!(!line.contains("sh-query-token-9931"), "{line}");
         assert!(!line.contains("sh-scope-sentinel-value-4417"), "{line}");
         assert!(line.contains("[REDACTED]"), "{line}");
+    }
+
+    fn connector_cli(home: &std::path::Path, connector: &str, tool: &str) -> Cli {
+        let home = home.to_string_lossy();
+        Cli::try_parse_from([
+            "hermes",
+            "--home",
+            home.as_ref(),
+            "connectors",
+            "call",
+            connector,
+            tool,
+        ])
+        .unwrap()
+    }
+
+    async fn run_connector(cli: &Cli) -> (u8, Value, String) {
+        let Some(Command::Connectors(command)) = &cli.command else {
+            panic!("connectors call must parse");
+        };
+        let mut output = Vec::new();
+        let code = run_connectors_cli(cli, command, &mut output).await;
+        let text = String::from_utf8(output).unwrap();
+        let value = serde_json::from_str(&text).unwrap();
+        (code, value, text)
+    }
+
+    #[tokio::test]
+    async fn connector_profile_refusal_prints_structured_json_and_exits_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let markers = directory.path().join("profiles_run_elsewhere");
+        std::fs::create_dir_all(&markers).unwrap();
+        std::fs::write(markers.join("default.json"), "{}").unwrap();
+        for (connector, tool) in [("mcp:docs", "read_note"), ("gmail", "GMAIL_FETCH_EMAILS")] {
+            let cli = connector_cli(directory.path(), connector, tool);
+            let (code, value, text) = run_connector(&cli).await;
+            assert_eq!(code, 1, "{connector}");
+            assert_eq!(value["error"]["code"], "PROFILE_RUNS_ELSEWHERE");
+            assert_eq!(text.lines().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_signed_out_uses_the_sign_in_exit_code() {
+        let directory = tempfile::tempdir().unwrap();
+        let cli = connector_cli(directory.path(), "gmail", "GMAIL_FETCH_EMAILS");
+        let (code, value, text) = run_connector(&cli).await;
+        assert_eq!(code, 3);
+        assert_eq!(value["error"]["code"], "SIGN_IN_REQUIRED");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("hermes auth upgrade"))
+        );
+        assert_eq!(text.lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn connector_enablement_gates_run_before_sign_in() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("config.yaml"),
+            "tools:\n  connectors:\n    enabled: false\n",
+        )
+        .unwrap();
+        let cli = connector_cli(directory.path(), "gmail", "GMAIL_FETCH_EMAILS");
+        let (code, value, _) = run_connector(&cli).await;
+        assert_eq!(
+            (code, value["error"]["code"].as_str()),
+            (1, Some("CONNECTORS_OFF"))
+        );
+
+        std::fs::write(
+            directory.path().join("config.yaml"),
+            "tools:\n  connectors:\n    disabled_connectors: [gmail]\n",
+        )
+        .unwrap();
+        let (code, value, _) = run_connector(&cli).await;
+        assert_eq!(
+            (code, value["error"]["code"].as_str()),
+            (1, Some("CONNECTOR_OFF_FOR_AGENT"))
+        );
+    }
+
+    #[tokio::test]
+    async fn connector_mcp_trust_and_cost_are_refused_before_connecting() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("config.yaml"),
+            "mcp_servers:\n  docs:\n    command: /bin/sh\n    args: [\"-c\", \"exit 0\"]\n    trust: untrusted\n",
+        )
+        .unwrap();
+        let cli = connector_cli(directory.path(), "mcp:docs", "echo");
+        let (code, value, _) = run_connector(&cli).await;
+        assert_eq!(
+            (code, value["error"]["code"].as_str()),
+            (1, Some("NOT_READ_ONLY"))
+        );
+
+        std::fs::write(
+            directory.path().join("config.yaml"),
+            "mcp_servers:\n  docs:\n    command: /bin/sh\n    args: [\"-c\", \"exit 0\"]\n    trust: full\n    tool_costs:\n      echo: 1\n",
+        )
+        .unwrap();
+        let (code, value, _) = run_connector(&cli).await;
+        assert_eq!(
+            (code, value["error"]["code"].as_str()),
+            (1, Some("PAID_TOOL"))
+        );
+    }
+
+    #[tokio::test]
+    async fn connector_missing_mcp_server_is_structured_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let cli = connector_cli(directory.path(), "mcp:missing", "echo");
+        let (code, value, text) = run_connector(&cli).await;
+        assert_eq!(code, 1);
+        assert_eq!(value["error"]["code"], "SERVER_NOT_FOUND");
+        assert_eq!(text.lines().count(), 1);
     }
 }

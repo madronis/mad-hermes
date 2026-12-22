@@ -776,6 +776,9 @@ pub const BLUEBUBBLES_MAX_INBOUND_MESSAGES: usize = 64;
 /// Initial record limit requested from one BlueBubbles poll.
 const BLUEBUBBLES_QUERY_LIMIT: usize = 8;
 
+/// Maximum number of offset pages fetched during one poll pass.
+const BLUEBUBBLES_MAX_PAGES_PER_POLL: usize = 8;
+
 /// Maximum number of chat GUIDs in a native BlueBubbles allowlist.
 pub const BLUEBUBBLES_MAX_ALLOWED_CHATS: usize = 128;
 
@@ -906,12 +909,23 @@ impl BlueBubblesNativeConfig {
 struct BlueBubblesPollEvent {
     message: InboundMessage,
     event_id: String,
+    cursor: i64,
 }
 
 /// One validated poll result.
 struct BlueBubblesPollBatch {
     events: Vec<BlueBubblesPollEvent>,
     max_cursor: i64,
+    record_count: usize,
+    trailing_cursor_count: usize,
+    next_offset: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct BlueBubblesPollPosition {
+    visible_cursor: i64,
+    query_cursor: i64,
+    offset: usize,
 }
 
 /// BlueBubbles REST poll loop with bounded intake, strict admission, replay
@@ -923,6 +937,7 @@ pub struct BlueBubblesNativeLoop {
     config: BlueBubblesNativeConfig,
     cursor: std::sync::Arc<RwLock<Option<i64>>>,
     seen: std::sync::Arc<Mutex<VecDeque<String>>>,
+    pagination: std::sync::Arc<Mutex<Option<BlueBubblesPollPosition>>>,
 }
 
 impl BlueBubblesNativeLoop {
@@ -933,6 +948,7 @@ impl BlueBubblesNativeLoop {
             config,
             cursor: std::sync::Arc::new(RwLock::new(None)),
             seen: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+            pagination: std::sync::Arc::new(Mutex::new(None)),
         }
     }
 
@@ -959,14 +975,20 @@ impl BlueBubblesNativeLoop {
                 "bluebubbles poll cursor must not be negative".to_owned(),
             ));
         }
+        let mut pagination = match self.pagination.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *pagination = None;
+        drop(pagination);
         self.store_cursor(cursor_millis);
         Ok(())
     }
 
     /// Run the poll/dispatch/reply loop until shutdown is signalled.
     ///
-    /// Cursors advance only from structurally valid records within the future
-    /// clock-skew ceiling and only after every admitted event has completed.
+    /// Cursors advance only from records with bounded timestamps and only
+    /// after every admitted event has completed.
     /// Handler and outbound-send futures are cancelled promptly on shutdown.
     /// A loop with no restored cursor starts at local wall-clock time, while
     /// an explicit `set_cursor(0)` still enables replay.
@@ -999,7 +1021,7 @@ impl BlueBubblesNativeLoop {
             if *shutdown.borrow() {
                 return Ok(());
             }
-            let batch = tokio::select! {
+            let mut batch = tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         return Ok(());
@@ -1008,41 +1030,52 @@ impl BlueBubblesNativeLoop {
                 }
                 batch = self.fetch_messages(&client, &base, self.cursor()) => batch?,
             };
-            let mut dispatched_all = true;
+            batch.events.sort_by_key(|event| event.cursor);
             for event in batch.events {
                 if self.seen_contains(&event.event_id) {
                     continue;
                 }
                 let message = event.message;
-                let reply = tokio::select! {
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
-                            return Ok(());
-                        }
-                        dispatched_all = false;
-                        break;
-                    }
-                    reply = handler(message.clone()) => reply?,
-                };
-                if let Some(reply) = reply
-                    && !reply.trim().is_empty()
-                {
+                let handling = handler(message.clone());
+                tokio::pin!(handling);
+                let reply = loop {
                     tokio::select! {
                         changed = shutdown.changed() => {
                             if changed.is_err() || *shutdown.borrow() {
                                 return Ok(());
                             }
-                            dispatched_all = false;
-                            break;
                         }
-                        sent = self.adapter.send_text(&message.channel_id, &reply) => sent?,
+                        reply = &mut handling => break reply?,
+                    }
+                };
+                self.mark_seen(&event.event_id);
+                if event.cursor > self.cursor() {
+                    self.store_cursor(event.cursor);
+                }
+                if let Some(reply) = reply
+                    && !reply.trim().is_empty()
+                {
+                    let sending = self.adapter.send_text(&message.channel_id, &reply);
+                    tokio::pin!(sending);
+                    loop {
+                        tokio::select! {
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    return Ok(());
+                                }
+                            }
+                            sent = &mut sending => {
+                                sent?;
+                                break;
+                            }
+                        }
                     }
                 }
-                self.mark_seen(&event.event_id);
             }
-            if dispatched_all && batch.max_cursor > self.cursor() {
+            if batch.max_cursor > self.cursor() {
                 self.store_cursor(batch.max_cursor);
             }
+            self.complete_pagination(self.cursor(), batch.next_offset);
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -1054,50 +1087,105 @@ impl BlueBubblesNativeLoop {
         }
     }
 
-    /// Fetch and normalize one BlueBubbles message-index response.
+    /// Fetch and normalize one bounded sequence of message-index responses.
     async fn fetch_messages(
         &self,
         client: &reqwest::Client,
         base: &str,
         after: i64,
     ) -> HermesResult<BlueBubblesPollBatch> {
+        let position = self.prepare_pagination(after);
+        let after = position.query_cursor;
+        let mut batch = BlueBubblesPollBatch {
+            events: Vec::new(),
+            max_cursor: 0,
+            record_count: 0,
+            trailing_cursor_count: 0,
+            next_offset: None,
+        };
         let mut limit = BLUEBUBBLES_QUERY_LIMIT;
+        let mut offset = position.offset;
+        let mut pages = 0_usize;
         loop {
-            let result = self.fetch_messages_page(client, base, after, limit).await;
-            match result {
+            let result = self
+                .fetch_messages_page(client, base, after, limit, offset, false)
+                .await;
+            let mut page = match result {
                 Err(error) if bluebubbles_body_capacity_error(&error) && limit > 1 => {
                     limit = (limit / 2).max(1);
                     tracing::warn!(
                         "bluebubbles poll response exceeded its intake cap; retrying with a smaller query limit"
                     );
+                    continue;
                 }
                 Err(error) if bluebubbles_body_capacity_error(&error) => {
                     tracing::warn!(
-                        "bluebubbles poll response exceeded its intake cap at the minimum query limit"
+                        "bluebubbles poll response exceeded its intake cap at the minimum query limit; retrying without message associations"
                     );
-                    return Err(error);
+                    match self
+                        .fetch_messages_page(client, base, after, limit, offset, true)
+                        .await
+                    {
+                        Ok(page) => page,
+                        Err(error) if bluebubbles_body_capacity_error(&error) => {
+                            tracing::warn!(
+                                "bluebubbles metadata-only poll response still exceeded its intake cap; skipping the record by offset"
+                            );
+                            BlueBubblesPollBatch {
+                                events: Vec::new(),
+                                max_cursor: after,
+                                record_count: 1,
+                                trailing_cursor_count: 1,
+                                next_offset: None,
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                result => return result,
+                Err(error) => return Err(error),
+                Ok(page) => page,
+            };
+            let full_timestamp_burst = page.record_count == limit
+                && (page.trailing_cursor_count >= 2
+                    || (limit == 1 && page.trailing_cursor_count == 1));
+            batch.events.append(&mut page.events);
+            batch.max_cursor = batch.max_cursor.max(page.max_cursor);
+            batch.record_count = page.record_count;
+            batch.trailing_cursor_count = page.trailing_cursor_count;
+            pages = pages.saturating_add(1);
+            if !full_timestamp_burst || pages >= BLUEBUBBLES_MAX_PAGES_PER_POLL {
+                if full_timestamp_burst {
+                    batch.next_offset = Some(offset.saturating_add(page.record_count));
+                }
+                return Ok(batch);
             }
+            offset = offset.saturating_add(page.record_count);
         }
     }
 
-    /// Fetch and normalize one BlueBubbles response at a fixed query limit.
+    /// Fetch and normalize one BlueBubbles response at a fixed query limit and offset.
     async fn fetch_messages_page(
         &self,
         client: &reqwest::Client,
         base: &str,
         after: i64,
         limit: usize,
+        offset: usize,
+        metadata_only: bool,
     ) -> HermesResult<BlueBubblesPollBatch> {
         let endpoint =
             build_message_query_url(base, self.adapter.config().server_password.as_str())?;
+        let with: Vec<&str> = if metadata_only {
+            Vec::new()
+        } else {
+            vec!["chat", "handle"]
+        };
         let query = serde_json::json!({
             "limit": limit,
-            "offset": 0,
+            "offset": offset,
             "sort": "ASC",
             "after": after,
-            "with": ["chat", "handle"]
+            "with": with
         });
         let response = client
             .post(endpoint)
@@ -1130,12 +1218,7 @@ impl BlueBubblesNativeLoop {
             Err(poisoned) => poisoned.into_inner(),
         };
         if guard.is_none() {
-            *guard = Some(
-                OffsetDateTime::now_utc()
-                    .unix_timestamp()
-                    .saturating_mul(1_000)
-                    .max(0),
-            );
+            *guard = Some(bluebubbles_now_millis(OffsetDateTime::now_utc()));
         }
     }
 
@@ -1146,6 +1229,49 @@ impl BlueBubblesNativeLoop {
             Err(poisoned) => poisoned.into_inner(),
         };
         *guard = Some(cursor);
+        drop(guard);
+        let mut pagination = match self.pagination.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(position) = pagination.as_mut() {
+            position.visible_cursor = cursor;
+        }
+    }
+
+    fn prepare_pagination(&self, visible_cursor: i64) -> BlueBubblesPollPosition {
+        let mut guard = match self.pagination.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(position) = *guard
+            && position.visible_cursor == visible_cursor
+        {
+            return position;
+        }
+        let position = BlueBubblesPollPosition {
+            visible_cursor,
+            query_cursor: visible_cursor,
+            offset: 0,
+        };
+        *guard = Some(position);
+        position
+    }
+
+    fn complete_pagination(&self, visible_cursor: i64, next_offset: Option<usize>) {
+        let mut guard = match self.pagination.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match next_offset {
+            Some(offset) => {
+                if let Some(position) = guard.as_mut() {
+                    position.visible_cursor = visible_cursor;
+                    position.offset = offset;
+                }
+            }
+            None => *guard = None,
+        }
     }
 
     fn seen_contains(&self, event_id: &str) -> bool {
@@ -1277,19 +1403,27 @@ fn parse_poll_payload(
     }
     let mut events = Vec::new();
     let mut max_cursor = 0_i64;
-    let now_millis = now.unix_timestamp().saturating_mul(1_000).max(0);
+    let mut trailing_cursor = None;
+    let mut trailing_cursor_count = 0_usize;
     for record in records {
         let Some(cursor) = bluebubbles_cursor_millis(record, now) else {
+            trailing_cursor = None;
+            trailing_cursor_count = 0;
             continue;
         };
-        if cursor <= after {
+        if trailing_cursor == Some(cursor) {
+            trailing_cursor_count = trailing_cursor_count.saturating_add(1);
+        } else {
+            trailing_cursor = Some(cursor);
+            trailing_cursor_count = 1;
+        }
+        if cursor < after {
             continue;
         }
-        if !bluebubbles_poll_record_is_structurally_valid(record) {
-            continue;
-        }
-        max_cursor = max_cursor.max(cursor.min(now_millis));
-        if bluebubbles_has_attachments(record) {
+        max_cursor = max_cursor.max(cursor);
+        if !bluebubbles_poll_record_is_structurally_valid(record)
+            || bluebubbles_has_attachments(record)
+        {
             continue;
         }
         let Some(event) = parse_gateway_message(record) else {
@@ -1331,12 +1465,22 @@ fn parse_poll_payload(
         if message.text.len() > BLUEBUBBLES_MAX_INBOUND_TEXT_BYTES {
             continue;
         }
-        events.push(BlueBubblesPollEvent { message, event_id });
+        events.push(BlueBubblesPollEvent {
+            message,
+            event_id,
+            cursor,
+        });
     }
-    Ok(BlueBubblesPollBatch { events, max_cursor })
+    Ok(BlueBubblesPollBatch {
+        events,
+        max_cursor,
+        record_count: records.len(),
+        trailing_cursor_count,
+        next_offset: None,
+    })
 }
 
-/// Validate enough of a poll record to let its timestamp move the cursor.
+/// Validate enough of a poll record to consider it for dispatch.
 fn bluebubbles_poll_record_is_structurally_valid(record: &Value) -> bool {
     if !record.is_object() {
         return false;
@@ -1400,13 +1544,7 @@ fn bluebubbles_poll_record_is_structurally_valid(record: &Value) -> bool {
     let Some(sender) = sender.filter(|value| !value.is_empty()) else {
         return false;
     };
-    if validate_identity_field("bluebubbles sender", sender, MAX_SENDER_CHARS).is_err() {
-        return false;
-    }
-    // Text, sender admission, self/reaction status, and attachment presence
-    // determine dispatchability, not structural validity. Such records still
-    // move the cursor so a full page of skipped messages cannot pin polling.
-    true
+    validate_identity_field("bluebubbles sender", sender, MAX_SENDER_CHARS).is_ok()
 }
 
 fn bluebubbles_has_attachments(record: &Value) -> bool {
@@ -1415,6 +1553,12 @@ fn bluebubbles_has_attachments(record: &Value) -> bool {
         Value::Null => false,
         _ => true,
     })
+}
+
+fn bluebubbles_now_millis(now: OffsetDateTime) -> i64 {
+    i64::try_from(now.unix_timestamp_nanos() / 1_000_000)
+        .unwrap_or(i64::MAX)
+        .max(0)
 }
 
 fn bluebubbles_cursor_millis(record: &Value, now: OffsetDateTime) -> Option<i64> {
@@ -1439,10 +1583,14 @@ fn bluebubbles_cursor_millis(record: &Value, now: OffsetDateTime) -> Option<i64>
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::Router;
+    use axum::body::Body;
     use axum::http::{StatusCode, Uri};
+    use axum::response::{IntoResponse, Response};
     use axum::routing::post;
+    use axum::{Json, Router};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -1887,7 +2035,7 @@ mod tests {
     }
 
     #[test]
-    fn skipped_valid_poll_records_advance_only_to_local_now() {
+    fn skipped_valid_poll_records_advance_to_the_latest_timestamp() {
         let config = BlueBubblesNativeConfig::new(
             vec!["iMessage;-;+15557654321".to_owned()],
             vec!["+15557654321".to_owned()],
@@ -1922,7 +2070,7 @@ mod tests {
         });
         let parsed = parse_poll_payload(&payload, &config, now, 0).unwrap();
         assert_eq!(parsed.events.len(), 0);
-        assert_eq!(parsed.max_cursor, now_millis);
+        assert_eq!(parsed.max_cursor, now_millis.saturating_add(1));
     }
 
     #[test]
@@ -1978,6 +2126,215 @@ mod tests {
         replay.set_cursor(0).unwrap();
         replay.initialize_cursor();
         assert_eq!(replay.cursor(), 0);
+    }
+
+    fn native_config() -> BlueBubblesNativeConfig {
+        BlueBubblesNativeConfig::new(
+            vec!["iMessage;-;+15557654321".to_owned()],
+            vec!["+15557654321".to_owned()],
+        )
+        .unwrap()
+    }
+
+    fn native_loop_at(address: SocketAddr) -> BlueBubblesNativeLoop {
+        let config = BlueBubblesConfig::new_with_private_access(
+            format!("http://{address}"),
+            test_secret("password"),
+            true,
+        )
+        .unwrap();
+        let adapter = BlueBubblesAdapter::new(config, test_secret("pairing")).unwrap();
+        BlueBubblesNativeLoop::new(adapter, native_config())
+    }
+
+    fn poll_record(index: usize, timestamp: i64) -> Value {
+        serde_json::json!({
+            "guid": format!("message-{index}"),
+            "text": format!("body-{index}"),
+            "handle": { "address": "+15557654321" },
+            "chats": [{ "guid": "iMessage;-;+15557654321" }],
+            "dateCreated": timestamp
+        })
+    }
+
+    #[test]
+    fn invalid_records_from_other_chats_still_advance_the_cursor() {
+        let now = OffsetDateTime::now_utc();
+        let timestamp = bluebubbles_now_millis(now).saturating_sub(1_000);
+        let records: Vec<Value> = (0..8)
+            .map(|index| {
+                let mut record = poll_record(index, timestamp);
+                record["type"] = Value::String("group-rename".to_owned());
+                record["chats"] = serde_json::json!([{ "guid": "iMessage;+;other" }]);
+                record
+            })
+            .collect();
+        let parsed = parse_poll_payload(
+            &serde_json::json!({ "data": records }),
+            &native_config(),
+            now,
+            0,
+        )
+        .unwrap();
+        assert!(parsed.events.is_empty());
+        assert_eq!(parsed.max_cursor, timestamp);
+    }
+
+    #[test]
+    fn millisecond_precision_and_future_skew_do_not_pin_the_cursor() {
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000)
+            .unwrap()
+            .replace_nanosecond(123_000_000)
+            .unwrap();
+        let now_millis = bluebubbles_now_millis(now);
+        assert_eq!(now_millis, 1_700_000_000_123);
+        let timestamp = now_millis.saturating_add(2_000);
+        let parsed = parse_poll_payload(
+            &serde_json::json!({ "data": [poll_record(1, timestamp)] }),
+            &native_config(),
+            now,
+            0,
+        )
+        .unwrap();
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(parsed.max_cursor, timestamp);
+    }
+
+    #[tokio::test]
+    async fn same_millisecond_burst_walks_bounded_offset_pages() {
+        let timestamp = bluebubbles_now_millis(OffsetDateTime::now_utc()).saturating_sub(1_000);
+        let records: Arc<Vec<Value>> =
+            Arc::new((0..10).map(|index| poll_record(index, timestamp)).collect());
+        let offsets = Arc::new(Mutex::new(Vec::new()));
+        let peer_records = Arc::clone(&records);
+        let peer_offsets = Arc::clone(&offsets);
+        let app = Router::new().route(
+            "/api/v1/message/query",
+            post(move |Json(query): Json<Value>| {
+                let records = Arc::clone(&peer_records);
+                let offsets = Arc::clone(&peer_offsets);
+                async move {
+                    let offset = usize::try_from(query["offset"].as_u64().unwrap_or(0)).unwrap();
+                    let limit = usize::try_from(query["limit"].as_u64().unwrap_or(8)).unwrap();
+                    offsets.lock().unwrap().push(offset);
+                    let page: Vec<Value> =
+                        records.iter().skip(offset).take(limit).cloned().collect();
+                    Json(serde_json::json!({ "data": page }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let native = native_loop_at(address);
+        let batch = native
+            .fetch_messages(
+                &reqwest::Client::new(),
+                &format!("http://{address}"),
+                timestamp,
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch.events.len(), 10);
+        assert_eq!(batch.max_cursor, timestamp);
+        assert_eq!(*offsets.lock().unwrap(), [0, 8]);
+    }
+
+    #[tokio::test]
+    async fn oversized_single_record_uses_metadata_to_advance_the_cursor() {
+        let timestamp = bluebubbles_now_millis(OffsetDateTime::now_utc());
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let peer_queries = Arc::clone(&queries);
+        let app = Router::new().route(
+            "/api/v1/message/query",
+            post(move |Json(query): Json<Value>| {
+                let queries = Arc::clone(&peer_queries);
+                async move {
+                    queries.lock().unwrap().push(query.clone());
+                    let response: Response = if query["offset"].as_u64() == Some(1) {
+                        Json(serde_json::json!({ "data": [] })).into_response()
+                    } else if query["with"].as_array().is_some_and(Vec::is_empty) {
+                        Json(serde_json::json!({ "data": [{ "dateCreated": timestamp }] }))
+                            .into_response()
+                    } else {
+                        Body::from("x".repeat(BLUEBUBBLES_MAX_INBOUND_BODY_BYTES + 1))
+                            .into_response()
+                    };
+                    response
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let native = native_loop_at(address);
+        let batch = native
+            .fetch_messages(&reqwest::Client::new(), &format!("http://{address}"), 0)
+            .await
+            .unwrap();
+        assert_eq!(batch.max_cursor, timestamp);
+        assert!(batch.events.is_empty());
+        assert!(queries.lock().unwrap().iter().any(|query| {
+            query["limit"] == 1
+                && query["offset"] == 0
+                && query["with"].as_array().is_some_and(Vec::is_empty)
+        }));
+    }
+
+    #[tokio::test]
+    async fn false_watch_notification_does_not_abort_the_batch() {
+        let timestamp = bluebubbles_now_millis(OffsetDateTime::now_utc()).saturating_sub(1_000);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let peer_requests = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/api/v1/message/query",
+            post(move || {
+                let requests = Arc::clone(&peer_requests);
+                async move {
+                    let response: Response = if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Json(serde_json::json!({
+                            "data": [poll_record(1, timestamp)]
+                        }))
+                        .into_response()
+                    } else {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "stop").into_response()
+                    };
+                    response
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let config = native_config()
+            .with_poll_interval(Duration::from_millis(1))
+            .unwrap();
+        let adapter = native_loop_at(address).adapter;
+        let native = BlueBubblesNativeLoop::new(adapter, config);
+        native.set_cursor(0).unwrap();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&handled);
+        let (notification, shutdown) = watch::channel(false);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            native.run(shutdown, move |_message| {
+                handler_calls.fetch_add(1, Ordering::SeqCst);
+                notification.send(false).unwrap();
+                async { Ok(None) }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+        assert_eq!(native.cursor(), timestamp);
+        assert_eq!(native.seen.lock().unwrap().len(), 1);
     }
 
     #[test]

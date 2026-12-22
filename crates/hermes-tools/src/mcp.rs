@@ -262,6 +262,9 @@ pub struct McpToolDescriptor {
     /// Remote tool input JSON schema.
     #[serde(rename = "inputSchema", default = "default_input_schema")]
     pub input_schema: Value,
+    /// Optional MCP tool annotations; absent annotations never imply read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
 }
 
 fn default_input_schema() -> Value {
@@ -280,7 +283,23 @@ impl McpToolDescriptor {
             name: name.into(),
             description: description.into(),
             input_schema,
+            annotations: None,
         }
+    }
+
+    /// Return `true` only when annotations carry an exact boolean `readOnlyHint: true`.
+    ///
+    /// Missing, non-boolean, or unknown hints all read as write-capable. Both
+    /// the camelCase wire spelling and the snake_case SDK alias are accepted.
+    #[must_use]
+    pub fn read_only_hint(&self) -> bool {
+        let Some(Value::Object(annotations)) = self.annotations.as_ref() else {
+            return false;
+        };
+        annotations
+            .get("readOnlyHint")
+            .or_else(|| annotations.get("read_only_hint"))
+            .is_some_and(|value| value == &Value::Bool(true))
     }
 
     /// SHA-256 fingerprint of `(name, description, input_schema)`.
@@ -693,6 +712,15 @@ pub trait McpClient: Send + Sync {
 
     /// Invoke a remote tool with a JSON arguments object.
     async fn call_tool(&self, name: &str, arguments: Value) -> HermesResult<Value>;
+
+    /// Whether this client still holds a live initialized session.
+    ///
+    /// Stateless adapters default to `true`; transports with a concrete session
+    /// override this so a caller can decline after a disconnect instead of
+    /// silently reconnecting.
+    async fn is_session_open(&self) -> bool {
+        true
+    }
 
     /// Pin store associated with this client session.
     fn pin_store(&self) -> &Arc<ToolPinStore>;
@@ -1274,6 +1302,10 @@ impl McpHttpClient {
 
 #[async_trait]
 impl McpClient for McpHttpClient {
+    async fn is_session_open(&self) -> bool {
+        self.session.lock().await.initialized
+    }
+
     async fn list_tools(&self) -> HermesResult<Vec<McpToolDescriptor>> {
         let session_id = self.ensure_initialized().await?;
         let mut pager = ToolsPager::new();
@@ -1776,6 +1808,10 @@ async fn stdio_round_trip(
 
 #[async_trait]
 impl McpClient for McpStdioClient {
+    async fn is_session_open(&self) -> bool {
+        self.session.lock().await.is_some()
+    }
+
     async fn list_tools(&self) -> HermesResult<Vec<McpToolDescriptor>> {
         self.ensure_initialized().await?;
         let mut pager = ToolsPager::new();
@@ -2557,6 +2593,7 @@ mod tests {
                 name: ok_tool,
                 description: "fits".to_owned(),
                 input_schema: json!({"type": "object"}),
+                annotations: None,
             },
         )
         .unwrap();
@@ -2571,6 +2608,7 @@ mod tests {
                     name: too_long_tool,
                     description: "too long".to_owned(),
                     input_schema: json!({"type": "object"}),
+                    annotations: None,
                 },
             )
             .is_err()
