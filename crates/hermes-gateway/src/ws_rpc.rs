@@ -316,6 +316,27 @@ pub(crate) fn stored_session(
         .ok_or_else(|| (NOT_FOUND, "Session not found".to_owned()))
 }
 
+/// The logical owner of a local session segment ref, or the id unchanged.
+///
+/// A stored-read selector (transcript/history/info/usage/context breakdown)
+/// handed a physical segment id resolves the conversation's logical owner
+/// first — the mapping `session.resume` applies — so the read lands on the
+/// owner's rows instead of restoring the segment. The copied-owner-id refusal
+/// is surfaced as a named `NOT_FOUND` error, never an internal one.
+pub(crate) fn resolved_session_owner(
+    state: &RuntimeState,
+    session_id: &SessionId,
+) -> Result<SessionId, (i64, String)> {
+    match state.store.local_segment_owner(session_id) {
+        Ok(owner) => Ok(owner),
+        Err(HermesError::NotFound(_)) => Err((NOT_FOUND, SEGMENT_REFUSED.to_owned())),
+        Err(error) => Err(internal_error(&error)),
+    }
+}
+
+/// Named refusal for a segment whose claimed owner id no lineage owns.
+const SEGMENT_REFUSED: &str = "Session not found";
+
 fn active_profile(state: &RuntimeState) -> String {
     state.agent.hermes_home().map_or_else(
         || DEFAULT_PROFILE.to_owned(),
@@ -1429,6 +1450,24 @@ async fn resume_session(
     connection: &mut WsConnectionState,
     session_id: SessionId,
 ) -> RpcResult {
+    // A hosted-room member or a cron job runs on a local session whose row
+    // keeps that label; the row's local owner chat id decides, so a resume by
+    // a compression/reset segment opens the logical owner (same
+    // conversation, same owner checks) instead of the physical segment.
+    let session_id = {
+        let store = Arc::clone(&state.store);
+        let lookup = session_id.clone();
+        let owner = run_blocking_storage(&state.storage_permits, move || {
+            store.local_segment_owner(&lookup)
+        })
+        .await;
+        match owner {
+            Ok(owner) => owner,
+            // A copied local owner id no lineage owns is a named refusal.
+            Err(HermesError::NotFound(_)) => return Err((NOT_FOUND, SEGMENT_REFUSED.to_owned())),
+            Err(error) => return Err(internal_error(&error)),
+        }
+    };
     let store = Arc::clone(&state.store);
     let lookup = session_id.clone();
     let metadata = run_blocking_storage(&state.storage_permits, move || store.get_session(&lookup))
@@ -1707,12 +1746,33 @@ fn dispatch_ws_rpc_read_sessions(
                 Ok(roster)
             }
         }
-        "session.usage" => session_usage(state, &required_session(object)?),
-        "session.context_breakdown" => session_context_breakdown(state, &required_session(object)?),
+        "session.usage" => {
+            let requested = required_session(object)?;
+            let (session_id, _) =
+                crate::server::ws_read_resolved_session(state, conn_id, &requested)?;
+            session_usage(state, &session_id)
+        }
+        "session.context_breakdown" => {
+            let requested = required_session(object)?;
+            let (session_id, _) =
+                crate::server::ws_read_resolved_session(state, conn_id, &requested)?;
+            session_context_breakdown(state, &session_id)
+        }
+        // A live viewer holds the session's live id; a physical segment id is
+        // a stored-read selector (transcript/history/info/usage/context
+        // breakdown), never a connection. No local owner mapping here: the
+        // replay state is keyed by the id the caller holds.
         "session.events.since" => session_events_since(state, &required_session(object)?, object),
-        "session.events.stats" => session_events_stats(state, &required_session(object)?),
+        "session.events.stats" => {
+            let requested = required_session(object)?;
+            let (session_id, _) =
+                crate::server::ws_read_resolved_session(state, conn_id, &requested)?;
+            session_events_stats(state, &session_id)
+        }
         "session.control.read" => {
-            let session_id = required_session(object)?;
+            let requested = required_session(object)?;
+            let (session_id, _) =
+                crate::server::ws_read_resolved_session(state, conn_id, &requested)?;
             stored_session(state, &session_id)?;
             let (active, cancellation_requested, shutting_down) =
                 state.controls.ws_control_status(&session_id);

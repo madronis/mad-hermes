@@ -41,9 +41,9 @@ jobs:
   fuzz:
     name: Fuzz parser targets
     runs-on: ubuntu-24.04
-    # Four targets at the full 600 s duration already spend 40 minutes
+    # Six targets at the full 600 s duration already spend 60 minutes
     # fuzzing; leave room for a cold sanitizer build on top of that.
-    timeout-minutes: 75
+    timeout-minutes: 100
     steps:
       # Same actions/checkout pin as rust-workspace.yml (the v7.0.1 tag commit).
       - name: Check out repository
@@ -107,7 +107,15 @@ jobs:
           echo "Running each fuzz target for ${duration}s"
           # A crash in one target does not keep the others from running.
           failed=0
-          for target in config_parse skill_frontmatter gateway_frame platform_webhook; do
+          targets=(
+            config_parse
+            skill_frontmatter
+            gateway_frame
+            platform_webhook
+            mcp_message_parse
+            cli_arg_parse
+          )
+          for target in "${targets[@]}"; do
             if ! cargo "+${FUZZ_TOOLCHAIN}" fuzz run "$target" -- -max_total_time="$duration"; then
               echo "::error::fuzz target ${target} failed"
               failed=1

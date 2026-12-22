@@ -516,7 +516,6 @@ display.cli_refresh_interval
 display.compact
 display.credits_notices
 display.ephemeral_system_ttl
-display.file_mutation_verifier
 display.final_response_markdown
 display.focus_saved_tool_progress
 display.focus_view

@@ -2293,7 +2293,13 @@ fn repository_filter_neutralizers(root: &Path) -> (Vec<String>, bool) {
 /// Build an argv-only `git` [`Command`] with a cleared, allowlisted environment and
 /// unconditional `-c` neutralisers for protocols, hooks, fsmonitor, SSH, pager, editor,
 /// GPG, alternate-ref commands, Git proxies, credential helpers, external diffs,
-/// symlink checkout, submodule recursion, and the origin promisor flag.
+/// symlink checkout, submodule recursion, the origin promisor flag, and
+/// auto-maintenance.
+///
+/// Auto-maintenance is off because `git maintenance run --auto --detach`
+/// daemonizes out of the killable process group and, on Git builds whose
+/// default strategy includes `worktree-prune`, deletes `.git/worktrees`
+/// entries concurrently with the descriptor-pinned metadata install.
 ///
 /// Attribute-driven execution is neutralised by pinning `attr.tree` to the
 /// repository's empty tree and `core.attributesFile` to the platform null device, so
@@ -2357,6 +2363,10 @@ pub(crate) fn build_git_command(cwd: &Path, args: &[&str]) -> Command {
         "core.gitProxy=",
         "-c",
         "credential.helper=",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "gc.auto=0",
         "-c",
         attr_tree_arg.as_str(),
         "-c",
@@ -4977,8 +4987,31 @@ mod ownership_tests {
         std::fs::canonicalize(path).unwrap()
     }
 
+    /// Sorted entry names of `<repo>/.git/worktrees`, for failure messages.
+    #[cfg(unix)]
+    fn worktree_metadata_entries(repo: &Path) -> Vec<String> {
+        std::fs::read_dir(repo.join(".git/worktrees")).map_or_else(
+            |error| vec![format!("<unreadable: {error}>")],
+            |entries| {
+                let mut names: Vec<String> = entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            },
+        )
+    }
+
+    /// Run a fixture `git` command.
+    ///
+    /// Auto-maintenance is pinned off: a fixture `commit` would otherwise
+    /// leave a detached `git maintenance run --auto` behind whose
+    /// `worktree-prune` task races hand-made `.git/worktrees` entries and
+    /// writes into the temporary directory after the test returns.
     fn git(cwd: &Path, args: &[&str]) {
         let output = Command::new("git")
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(args)
             .current_dir(cwd)
             .env("GIT_CONFIG_GLOBAL", super::GIT_CONFIG_GLOBAL_NULL)
@@ -5587,6 +5620,8 @@ mod ownership_tests {
             "core.alternateRefsCommand=",
             "core.gitProxy=",
             "credential.helper=",
+            "maintenance.auto=false",
+            "gc.auto=0",
         ] {
             assert!(
                 args.windows(2).any(|w| w == ["-c", flag]),
@@ -6598,8 +6633,12 @@ mod ownership_tests {
     }
 
     /// A colliding metadata directory name must be suffixed, not overwrite:
-    /// the pinned name selection picks `agent-task-1` when `agent-task` is
-    /// already taken, and the installed worktree is fully native afterwards.
+    /// the pinned name selection picks `agent-task-1` when a live linked
+    /// worktree already owns `agent-task`, and the installed worktree is fully
+    /// native afterwards.
+    ///
+    /// The occupant is a real, locked worktree: an empty hand-made entry has
+    /// no `gitdir` file, so Git treats it as immediately prunable.
     #[cfg(unix)]
     #[tokio::test]
     async fn install_worktree_suffices_colliding_metadata_names() {
@@ -6607,13 +6646,59 @@ mod ownership_tests {
         let repo = temp.path().join("repo");
         let base = temp.path().join("worktrees");
         init_repo(temp.path(), &repo, None);
-        std::fs::create_dir_all(repo.join(".git/worktrees/agent-task")).unwrap();
+        std::fs::create_dir_all(temp.path().join("elsewhere")).unwrap();
+        let occupant = temp.path().join("elsewhere/agent-task");
+        let occupant_arg = occupant.to_str().unwrap();
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "occupant",
+                "--",
+                occupant_arg,
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                "collision fixture",
+                occupant_arg,
+            ],
+        );
+        let colliding = repo.join(".git/worktrees/agent-task");
+        let occupant_backref = std::fs::read_to_string(colliding.join("gitdir"))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "fixture worktree does not own `agent-task` ({error}); .git/worktrees holds {:?}",
+                    worktree_metadata_entries(&repo)
+                )
+            });
 
         let mgr = super::WorktreeManager::new(&repo, &base).unwrap();
         mgr.create("agent-task", "agent-task", None).await.unwrap();
         let target = base.join("agent-task");
         let installed = repo.join(".git/worktrees/agent-task-1");
-        assert!(installed.is_dir(), "collision suffix was not applied");
+        assert!(
+            installed.is_dir(),
+            "collision suffix was not applied; .git/worktrees holds {:?}",
+            worktree_metadata_entries(&repo)
+        );
+        assert_eq!(
+            std::fs::read_to_string(colliding.join("gitdir")).unwrap(),
+            occupant_backref,
+            "the colliding worktree metadata was overwritten"
+        );
+        assert!(
+            colliding.join("locked").is_file(),
+            "the colliding worktree lost its lock; .git/worktrees holds {:?}",
+            worktree_metadata_entries(&repo)
+        );
         assert_eq!(
             std::fs::read_to_string(target.join(".git")).unwrap(),
             format!("gitdir: {}\n", canonical(&installed).display()),

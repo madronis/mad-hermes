@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -232,6 +232,119 @@ struct CheckpointMeta {
 struct CheckpointEntry {
     refname: String,
     info: CheckpointInfo,
+}
+
+/// One recorded agent write: the content digest of a file the agent wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AgentWriteRecord {
+    sha256: String,
+    recorded_at_epoch_secs: i64,
+}
+
+/// Load the per-workspace agent-write ledger, or an empty map when absent.
+///
+/// A ledger that cannot be parsed is treated as absent: the ledger is
+/// best-effort bookkeeping, and a corrupt file never fails a turn.
+async fn load_agent_write_ledger(
+    ledger_path: &Path,
+) -> HermesResult<std::collections::BTreeMap<String, AgentWriteRecord>> {
+    let ledger_path = ledger_path.to_owned();
+    let loaded = tokio::task::spawn_blocking(move || match fs::read_to_string(&ledger_path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    })
+    .await
+    .map_err(|error| HermesError::Tool(format!("agent-write ledger task failed: {error}")))?
+    .map_err(|error| HermesError::Tool(format!("agent-write ledger read failed: {error}")))?;
+    match loaded {
+        Some(contents) => Ok(serde_json::from_str(&contents).unwrap_or_default()),
+        None => Ok(std::collections::BTreeMap::new()),
+    }
+}
+
+/// Persist the per-workspace agent-write ledger atomically.
+async fn save_agent_write_ledger(
+    ledger_path: &Path,
+    ledger: &std::collections::BTreeMap<String, AgentWriteRecord>,
+) -> HermesResult<()> {
+    let serialized = serde_json::to_string(ledger)?;
+    let ledger_path = ledger_path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        write_agent_write_ledger_atomic(&ledger_path, serialized.as_bytes())
+    })
+    .await
+    .map_err(|error| HermesError::Tool(format!("agent-write ledger task failed: {error}")))?
+    .map_err(|error| HermesError::Tool(format!("agent-write ledger write failed: {error}")))
+}
+
+struct TemporaryLedger {
+    path: PathBuf,
+    renamed: bool,
+}
+
+impl Drop for TemporaryLedger {
+    fn drop(&mut self) {
+        if !self.renamed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_agent_write_ledger_atomic(ledger_path: &Path, serialized: &[u8]) -> std::io::Result<()> {
+    let parent = ledger_path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "agent-write ledger path has no parent",
+        )
+    })?;
+    let file_name = ledger_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "agent-write ledger path has no file name",
+            )
+        })?;
+    let temporary_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+
+    let mut temporary = TemporaryLedger {
+        path: temporary_path,
+        renamed: false,
+    };
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary.path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(serialized)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary.path, ledger_path)?;
+    temporary.renamed = true;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// The SHA-256 digest of a file the agent just wrote, or `None` when it cannot
+/// be read (missing, unreadable, or not a regular file).
+fn hash_file_for_ledger(path: &Path) -> Option<String> {
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return None;
+    }
+    fs::read(path)
+        .ok()
+        .map(|contents| Redactor::sha256_hex(&contents))
 }
 
 /// Parameters describing one isolated `git` subprocess invocation.
@@ -674,6 +787,68 @@ impl CheckpointManager {
         )
         .await?;
         Ok(entries.into_iter().map(|entry| entry.info).collect())
+    }
+
+    /// Record the content digest of a file the agent just successfully wrote.
+    ///
+    /// Feeds the agent-write ledger used by safe-mode restores: at restore
+    /// time, a file whose current content no longer matches the recorded
+    /// digest was hand-edited by the user after the agent last touched it, and
+    /// is skipped instead of clobbered. A target that cannot be read records
+    /// nothing; the ledger is best-effort bookkeeping and never fails a turn
+    /// through anything but a storage fault. Hosted callers never reach this
+    /// method: their write targets live in the agent's sandbox, not this host.
+    pub async fn record_agent_write(&self, workspace: &Path, path: &Path) -> HermesResult<()> {
+        let _guard = self.lock.lock().await;
+        let workspace_canon = validate_workspace(workspace)?;
+        let Some(digest) = hash_file_for_ledger(path) else {
+            return Ok(());
+        };
+        let ledger_path = self.agent_write_ledger_path(&workspace_canon)?;
+        let mut ledger = load_agent_write_ledger(&ledger_path).await?;
+        let key = path.to_string_lossy().into_owned();
+        let record = AgentWriteRecord {
+            sha256: digest,
+            recorded_at_epoch_secs: OffsetDateTime::now_utc().unix_timestamp(),
+        };
+        if ledger
+            .get(&key)
+            .is_none_or(|existing| existing.sha256 != record.sha256)
+        {
+            ledger.insert(key, record);
+            save_agent_write_ledger(&ledger_path, &ledger).await?;
+        }
+        Ok(())
+    }
+
+    /// The recorded digest of the agent's last write to `path`, if any.
+    ///
+    /// `None` when no ledger entry exists for the path (the agent never wrote
+    /// it, or the write predated the ledger).
+    pub async fn agent_write_digest(
+        &self,
+        workspace: &Path,
+        path: &Path,
+    ) -> HermesResult<Option<String>> {
+        let _guard = self.lock.lock().await;
+        let workspace_canon = validate_workspace(workspace)?;
+        let ledger_path = self.agent_write_ledger_path(&workspace_canon)?;
+        let ledger = load_agent_write_ledger(&ledger_path).await?;
+        Ok(ledger
+            .get(&path.to_string_lossy().into_owned())
+            .map(|record| record.sha256.clone()))
+    }
+
+    /// Path of the per-workspace agent-write ledger, creating its directories.
+    fn agent_write_ledger_path(&self, workspace_canon: &Path) -> HermesResult<PathBuf> {
+        let checkpoints_root = self.checkpoints_root();
+        let store_root = self.store_root();
+        ensure_private_dir(&checkpoints_root)?;
+        ensure_private_dir(&store_root)?;
+        Ok(store_root.join(format!(
+            "{}.agent-writes.json",
+            workspace_repo_hash(workspace_canon)
+        )))
     }
 
     /// Render the diff from one session-owned checkpoint to the working tree.
@@ -3693,5 +3868,109 @@ mod tests {
             .is_err(),
             "an over-budget .gitignore must fail closed so files inside build/ stay bounded"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_write_ledger_records_updates_and_skips_missing_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let manager = CheckpointManager::new(home, DEFAULT_MAX_CHECKPOINTS).unwrap();
+
+        // A target that cannot be read records nothing and never fails.
+        let missing = workspace.join("missing.txt");
+        manager
+            .record_agent_write(&workspace, &missing)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .agent_write_digest(&workspace, &missing)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // A landed write records its content digest.
+        let target = workspace.join("notes.txt");
+        fs::write(&target, "first").unwrap();
+        manager
+            .record_agent_write(&workspace, &target)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .agent_write_digest(&workspace, &target)
+                .await
+                .unwrap(),
+            Some(Redactor::sha256_hex(b"first"))
+        );
+
+        // A later write with new content replaces the digest; a re-record of
+        // unchanged content keeps one entry.
+        fs::write(&target, "second").unwrap();
+        manager
+            .record_agent_write(&workspace, &target)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .agent_write_digest(&workspace, &target)
+                .await
+                .unwrap(),
+            Some(Redactor::sha256_hex(b"second"))
+        );
+        manager
+            .record_agent_write(&workspace, &target)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .agent_write_digest(&workspace, &target)
+                .await
+                .unwrap(),
+            Some(Redactor::sha256_hex(b"second"))
+        );
+
+        // A path the agent never wrote has no entry.
+        let untouched = workspace.join("untouched.txt");
+        fs::write(&untouched, "user content").unwrap();
+        assert_eq!(
+            manager
+                .agent_write_digest(&workspace, &untouched)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // A different workspace keeps its own ledger.
+        let other_workspace = temp.path().join("other-workspace");
+        fs::create_dir_all(&other_workspace).unwrap();
+        assert_eq!(
+            manager
+                .agent_write_digest(&other_workspace, &target)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let ledger_path = manager.agent_write_ledger_path(&workspace_canon).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            assert_eq!(
+                fs::metadata(&ledger_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let temporary_files = fs::read_dir(ledger_path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(temporary_files, 0);
     }
 }

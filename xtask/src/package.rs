@@ -1424,6 +1424,19 @@ serde 1.0.230
         install: &Path,
         version: &str,
     ) -> Result<std::process::Output, String> {
+        run_install_script_with_args(script, release, install, version, &[])
+    }
+
+    /// Runs `scripts/install.sh` like [`run_install_script`], appending
+    /// `extra_args` (for example `--force`) to the command line.
+    #[cfg(unix)]
+    fn run_install_script_with_args(
+        script: &Path,
+        release: &Path,
+        install: &Path,
+        version: &str,
+        extra_args: &[&str],
+    ) -> Result<std::process::Output, String> {
         std::process::Command::new("sh")
             .arg(script)
             .arg("--version")
@@ -1433,6 +1446,7 @@ serde 1.0.230
             .arg("--dest")
             .arg(install)
             .arg("--unsafe-skip-signature-verify")
+            .args(extra_args)
             .output()
             .map_err(|error| format!("cannot run {}: {error}", script.display()))
     }
@@ -1461,7 +1475,8 @@ serde 1.0.230
         let original: &[u8] = b"#!/bin/sh\necho 'Hermes Rust 0.1.0'\n";
 
         // A symlinked share/hermes destination fails closed before the
-        // existing binary is replaced or deleted.
+        // existing binary is replaced or deleted, even with --force (which
+        // also gets the run past the existing-binary overwrite guard).
         let symlink_install = scratch.path("install-symlink");
         fs::create_dir_all(symlink_install.join("share")).map_err(|error| {
             format!("cannot create the symlink fixture share directory: {error}")
@@ -1477,10 +1492,21 @@ serde 1.0.230
         std::os::unix::fs::symlink(&symlink_target, symlink_install.join("share/hermes"))
             .map_err(|error| format!("cannot create the share/hermes symlink: {error}"))?;
 
-        let output = run_install_script(&script, &release, &symlink_install, version)?;
+        let output = run_install_script_with_args(
+            &script,
+            &release,
+            &symlink_install,
+            version,
+            &["--force"],
+        )?;
         assert!(
             !output.status.success(),
             "install.sh must fail closed on a symlinked share/hermes: {}",
+            install_script_output(&output)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("/share/hermes'"),
+            "install.sh must reject the share/hermes symlink itself: {}",
             install_script_output(&output)
         );
         assert_eq!(
@@ -1503,8 +1529,6 @@ serde 1.0.230
             "the symlink target must not be modified"
         );
 
-        // Replacing an existing installation with bundled assets updates
-        // both the binary and the share/hermes tree.
         let upgrade_install = scratch.path("install-upgrade");
         fs::create_dir_all(upgrade_install.join("share/hermes"))
             .map_err(|error| format!("cannot create the upgrade fixture assets: {error}"))?;
@@ -1514,10 +1538,49 @@ serde 1.0.230
         fs::write(upgrade_install.join("share/hermes/old.txt"), b"old\n")
             .map_err(|error| format!("cannot write the stale asset: {error}"))?;
 
+        // Without --force, an existing binary is never overwritten and
+        // neither install slot is touched.
         let output = run_install_script(&script, &release, &upgrade_install, version)?;
         assert!(
+            !output.status.success(),
+            "install.sh must refuse to overwrite an existing binary without --force: {}",
+            install_script_output(&output)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("refusing to overwrite the existing 'hermes'"),
+            "install.sh must name the overwrite refusal: {}",
+            install_script_output(&output)
+        );
+        assert_eq!(
+            fs::read(upgrade_install.join("hermes"))
+                .map_err(|error| format!("cannot read the preserved binary: {error}"))?,
+            original.to_vec(),
+            "a refused install must leave the existing binary untouched"
+        );
+        assert_eq!(
+            fs::read(upgrade_install.join("share/hermes/old.txt"))
+                .map_err(|error| format!("cannot read the preserved asset: {error}"))?,
+            b"old\n".to_vec(),
+            "a refused install must leave the existing asset tree untouched"
+        );
+        assert!(
+            !upgrade_install.join("share/hermes/skills").exists(),
+            "a refused install must not stage the bundled asset tree"
+        );
+
+        // With --force, replacing an existing installation with bundled
+        // assets updates both the binary and the share/hermes tree.
+        let output = run_install_script_with_args(
+            &script,
+            &release,
+            &upgrade_install,
+            version,
+            &["--force"],
+        )?;
+        assert!(
             output.status.success(),
-            "install.sh must replace both slots cleanly: {}",
+            "install.sh --force must replace both slots cleanly: {}",
             install_script_output(&output)
         );
         assert_eq!(

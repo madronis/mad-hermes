@@ -450,6 +450,7 @@ jobs:
           gate scripts/gen-parity-pages.sh --check
           gate scripts/check-containerfile.sh
           gate scripts/check-oci-smoke.sh --self-test
+          gate bash scripts/check-reproducible-build.sh --self-test
           gate env -u GH_TOKEN -u GITHUB_TOKEN cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom --self-test
           gate benchmarks/bench_hermes.sh --self-test
           gate scripts/test_install.sh

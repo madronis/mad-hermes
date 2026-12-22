@@ -25,6 +25,8 @@ use crate::sbom::{Node, quoted_value, sha256_hex, workspace_package_field};
 
 /// The failure modes of the CI helper subcommands.
 pub(crate) enum CiError {
+    /// Help was requested at a position where an option token is valid.
+    Help,
     /// Command-line misuse: prints the failure and usage guidance.
     Usage(String),
     /// Fail-closed error: the workflow step must abort.
@@ -36,14 +38,6 @@ pub(crate) enum CiError {
 
 /// Executes a CI helper subcommand with its raw option tokens.
 pub(crate) fn run(subcommand: &str, tokens: &[String]) -> Result<(), CiError> {
-    // The reference parser exits successfully wherever --help appears.
-    if tokens
-        .iter()
-        .any(|token| token == "--help" || token == "-h")
-    {
-        print!("{}", crate::USAGE);
-        std::process::exit(0);
-    }
     match subcommand {
         "workspace-version" => run_workspace_version(&parse_workspace_version_args(tokens)?),
         "release-manifest" => run_release_manifest(&parse_release_manifest_args(tokens)?),
@@ -76,8 +70,33 @@ fn take_value(
     Ok(value.clone())
 }
 
+/// Consumes one value for a flag that may be supplied only once.
+fn take_unique_value(
+    seen: &mut HashSet<String>,
+    flag: &str,
+    inline_value: Option<&str>,
+    tokens: &[String],
+    index: &mut usize,
+) -> Result<String, CiError> {
+    if !seen.insert(flag.to_owned()) {
+        return Err(CiError::Usage(format!(
+            "option `{flag}` may only be specified once"
+        )));
+    }
+    take_value(flag, inline_value, tokens, index)
+}
+
 /// Parses a valueless flag, rejecting `--flag=value` forms.
-fn take_flag(flag: &str, inline_value: Option<&str>) -> Result<bool, CiError> {
+fn take_unique_flag(
+    seen: &mut HashSet<String>,
+    flag: &str,
+    inline_value: Option<&str>,
+) -> Result<bool, CiError> {
+    if !seen.insert(flag.to_owned()) {
+        return Err(CiError::Usage(format!(
+            "option `{flag}` may only be specified once"
+        )));
+    }
     if inline_value.is_some() {
         return Err(CiError::Usage(format!(
             "option `{flag}` does not take a value"
@@ -125,6 +144,7 @@ struct WorkspaceVersionCommand {
 fn parse_workspace_version_args(tokens: &[String]) -> Result<WorkspaceVersionCommand, CiError> {
     let mut manifest = PathBuf::from("Cargo.toml");
     let mut field = String::from("version");
+    let mut seen = HashSet::new();
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index].as_str();
@@ -133,11 +153,22 @@ fn parse_workspace_version_args(tokens: &[String]) -> Result<WorkspaceVersionCom
             Some((flag, value)) => (flag, Some(value)),
             None => (token, None),
         };
+        if matches!(flag, "--help" | "-h") && inline_value.is_none() {
+            return Err(CiError::Help);
+        }
         match flag {
             "--manifest" => {
-                manifest = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                manifest = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
-            "--field" => field = take_value(flag, inline_value, tokens, &mut index)?,
+            "--field" => {
+                field = take_unique_value(&mut seen, flag, inline_value, tokens, &mut index)?;
+            }
             _ => return Err(CiError::Usage(format!("unrecognized argument `{token}`"))),
         }
     }
@@ -192,6 +223,7 @@ fn parse_release_manifest_args(tokens: &[String]) -> Result<ReleaseManifestComma
     let mut output: Option<PathBuf> = None;
     let mut source_date_epoch: Option<u64> = None;
     let mut dry_run = false;
+    let mut seen = HashSet::new();
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index].as_str();
@@ -200,19 +232,40 @@ fn parse_release_manifest_args(tokens: &[String]) -> Result<ReleaseManifestComma
             Some((flag, value)) => (flag, Some(value)),
             None => (token, None),
         };
+        if matches!(flag, "--help" | "-h") && inline_value.is_none() {
+            return Err(CiError::Help);
+        }
         match flag {
             "--dist" => {
-                dist = Some(PathBuf::from(take_value(
+                dist = Some(PathBuf::from(take_unique_value(
+                    &mut seen,
                     flag,
                     inline_value,
                     tokens,
                     &mut index,
                 )?));
             }
-            "--tag" => tag = Some(take_value(flag, inline_value, tokens, &mut index)?),
-            "--commit" => commit = Some(take_value(flag, inline_value, tokens, &mut index)?),
+            "--tag" => {
+                tag = Some(take_unique_value(
+                    &mut seen,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
+            }
+            "--commit" => {
+                commit = Some(take_unique_value(
+                    &mut seen,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
+            }
             "--output" => {
-                output = Some(PathBuf::from(take_value(
+                output = Some(PathBuf::from(take_unique_value(
+                    &mut seen,
                     flag,
                     inline_value,
                     tokens,
@@ -220,14 +273,14 @@ fn parse_release_manifest_args(tokens: &[String]) -> Result<ReleaseManifestComma
                 )?));
             }
             "--source-date-epoch" => {
-                let raw = take_value(flag, inline_value, tokens, &mut index)?;
+                let raw = take_unique_value(&mut seen, flag, inline_value, tokens, &mut index)?;
                 source_date_epoch = Some(raw.parse().map_err(|_| {
                     CiError::Usage(format!(
                         "option `--source-date-epoch` requires a Unix timestamp, got '{raw}'"
                     ))
                 })?);
             }
-            "--dry-run" => dry_run = take_flag(flag, inline_value)?,
+            "--dry-run" => dry_run = take_unique_flag(&mut seen, flag, inline_value)?,
             _ => return Err(CiError::Usage(format!("unrecognized argument `{token}`"))),
         }
     }
@@ -409,6 +462,7 @@ struct ReleaseIdCommand {
 fn parse_release_id_args(tokens: &[String]) -> Result<ReleaseIdCommand, CiError> {
     let mut input: Option<String> = None;
     let mut tag: Option<String> = None;
+    let mut seen = HashSet::new();
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index].as_str();
@@ -417,9 +471,28 @@ fn parse_release_id_args(tokens: &[String]) -> Result<ReleaseIdCommand, CiError>
             Some((flag, value)) => (flag, Some(value)),
             None => (token, None),
         };
+        if matches!(flag, "--help" | "-h") && inline_value.is_none() {
+            return Err(CiError::Help);
+        }
         match flag {
-            "--input" => input = Some(take_value(flag, inline_value, tokens, &mut index)?),
-            "--tag" => tag = Some(take_value(flag, inline_value, tokens, &mut index)?),
+            "--input" => {
+                input = Some(take_unique_value(
+                    &mut seen,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
+            }
+            "--tag" => {
+                tag = Some(take_unique_value(
+                    &mut seen,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
+            }
             _ => return Err(CiError::Usage(format!("unrecognized argument `{token}`"))),
         }
     }
@@ -505,6 +578,7 @@ fn parse_verify_draft_assets_args(tokens: &[String]) -> Result<VerifyDraftAssets
     let mut tag: Option<String> = None;
     let mut commit: Option<String> = None;
     let mut release_id: Option<u64> = None;
+    let mut seen = HashSet::new();
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index].as_str();
@@ -513,22 +587,48 @@ fn parse_verify_draft_assets_args(tokens: &[String]) -> Result<VerifyDraftAssets
             Some((flag, value)) => (flag, Some(value)),
             None => (token, None),
         };
+        if matches!(flag, "--help" | "-h") && inline_value.is_none() {
+            return Err(CiError::Help);
+        }
         match flag {
             "--assets-json" => {
-                assets_json = Some(take_value(flag, inline_value, tokens, &mut index)?);
+                assets_json = Some(take_unique_value(
+                    &mut seen,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             "--dist" => {
-                dist = Some(PathBuf::from(take_value(
+                dist = Some(PathBuf::from(take_unique_value(
+                    &mut seen,
                     flag,
                     inline_value,
                     tokens,
                     &mut index,
                 )?));
             }
-            "--tag" => tag = Some(take_value(flag, inline_value, tokens, &mut index)?),
-            "--commit" => commit = Some(take_value(flag, inline_value, tokens, &mut index)?),
+            "--tag" => {
+                tag = Some(take_unique_value(
+                    &mut seen,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
+            }
+            "--commit" => {
+                commit = Some(take_unique_value(
+                    &mut seen,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
+            }
             "--release-id" => {
-                let raw = take_value(flag, inline_value, tokens, &mut index)?;
+                let raw = take_unique_value(&mut seen, flag, inline_value, tokens, &mut index)?;
                 release_id = Some(raw.parse().map_err(|_| {
                     CiError::Usage(format!(
                         "option `--release-id` requires a numeric release id, got '{raw}'"
@@ -813,6 +913,7 @@ struct ParseSyncStateCommand {
 /// Parses the `parse-sync-state` subcommand options.
 fn parse_sync_state_args(tokens: &[String]) -> Result<ParseSyncStateCommand, CiError> {
     let mut file: Option<PathBuf> = None;
+    let mut seen = HashSet::new();
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index].as_str();
@@ -821,9 +922,13 @@ fn parse_sync_state_args(tokens: &[String]) -> Result<ParseSyncStateCommand, CiE
             Some((flag, value)) => (flag, Some(value)),
             None => (token, None),
         };
+        if matches!(flag, "--help" | "-h") && inline_value.is_none() {
+            return Err(CiError::Help);
+        }
         match flag {
             "--file" => {
-                file = Some(PathBuf::from(take_value(
+                file = Some(PathBuf::from(take_unique_value(
+                    &mut seen,
                     flag,
                     inline_value,
                     tokens,
@@ -1093,6 +1198,7 @@ struct DocsCheckCommand {
 /// Parses the `docs-check` subcommand options.
 fn parse_docs_check_args(tokens: &[String]) -> Result<DocsCheckCommand, CiError> {
     let mut site = PathBuf::from("docs/site");
+    let mut seen = HashSet::new();
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index].as_str();
@@ -1101,9 +1207,18 @@ fn parse_docs_check_args(tokens: &[String]) -> Result<DocsCheckCommand, CiError>
             Some((flag, value)) => (flag, Some(value)),
             None => (token, None),
         };
+        if matches!(flag, "--help" | "-h") && inline_value.is_none() {
+            return Err(CiError::Help);
+        }
         match flag {
             "--site" => {
-                site = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                site = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             _ => return Err(CiError::Usage(format!("unrecognized argument `{token}`"))),
         }
@@ -1770,7 +1885,7 @@ mod tests {
     fn usage_of(result: Result<(), CiError>) -> String {
         match result {
             Err(CiError::Usage(message)) => message,
-            Ok(()) | Err(CiError::Fatal(_) | CiError::Retryable(_)) => {
+            Ok(()) | Err(CiError::Help | CiError::Fatal(_) | CiError::Retryable(_)) => {
                 panic!("expected a usage error")
             }
         }
@@ -1780,7 +1895,7 @@ mod tests {
     fn fatal_of(result: Result<(), CiError>) -> String {
         match result {
             Err(CiError::Fatal(message)) => message,
-            Ok(()) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+            Ok(()) | Err(CiError::Help | CiError::Usage(_) | CiError::Retryable(_)) => {
                 panic!("expected a fatal error")
             }
         }
@@ -2061,7 +2176,7 @@ serde = "1.0"
                     DRY_RUN_ASSET_COUNT - 1
                 )
             ),
-            Ok(_) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+            Ok(_) | Err(CiError::Help | CiError::Usage(_) | CiError::Retryable(_)) => {
                 panic!("expected a count failure")
             }
         }
@@ -2073,7 +2188,7 @@ serde = "1.0"
                     "expected {RELEASE_ASSET_COUNT} release assets, found {DRY_RUN_ASSET_COUNT}"
                 )
             ),
-            Ok(_) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+            Ok(_) | Err(CiError::Help | CiError::Usage(_) | CiError::Retryable(_)) => {
                 panic!("expected a count failure")
             }
         }
@@ -2128,7 +2243,7 @@ serde = "1.0"
                     RELEASE_ASSET_COUNT - 1
                 )
             ),
-            Ok(_) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+            Ok(_) | Err(CiError::Help | CiError::Usage(_) | CiError::Retryable(_)) => {
                 panic!("expected a missing signature bundle to fail the asset count")
             }
         }
@@ -2154,7 +2269,7 @@ serde = "1.0"
             Err(CiError::Fatal(message)) => {
                 assert!(message.starts_with("cannot list "), "{message}");
             }
-            Ok(_) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+            Ok(_) | Err(CiError::Help | CiError::Usage(_) | CiError::Retryable(_)) => {
                 panic!("expected a missing-dist failure")
             }
         }
@@ -2324,7 +2439,7 @@ serde = "1.0"
                     message,
                     "release asset names or count do not yet match the manifest"
                 ),
-                Ok(_) | Err(CiError::Usage(_) | CiError::Fatal(_)) => {
+                Ok(_) | Err(CiError::Help | CiError::Usage(_) | CiError::Fatal(_)) => {
                     panic!("expected a retryable asset-set failure")
                 }
             }
@@ -2348,7 +2463,7 @@ serde = "1.0"
                 message,
                 "release asset digests are not yet available: archive.tar.gz"
             ),
-            Ok(_) | Err(CiError::Usage(_) | CiError::Fatal(_)) => {
+            Ok(_) | Err(CiError::Help | CiError::Usage(_) | CiError::Fatal(_)) => {
                 panic!("expected a retryable digest failure")
             }
         }
@@ -2390,7 +2505,7 @@ serde = "1.0"
         ] {
             match verify_draft_assets(&manifest, &release, &coordinates()) {
                 Err(CiError::Fatal(message)) => assert_eq!(message, expected),
-                Ok(_) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+                Ok(_) | Err(CiError::Help | CiError::Usage(_) | CiError::Retryable(_)) => {
                     panic!("expected the failure `{expected}`")
                 }
             }
@@ -2404,7 +2519,7 @@ serde = "1.0"
                 message,
                 "manifest release coordinates do not match this run"
             ),
-            Ok(_) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+            Ok(_) | Err(CiError::Help | CiError::Usage(_) | CiError::Retryable(_)) => {
                 panic!("expected a coordinate failure")
             }
         }
@@ -2424,7 +2539,7 @@ serde = "1.0"
         ] {
             match verify_draft_assets(manifest, &release, &coordinates()) {
                 Err(CiError::Fatal(_)) => {}
-                Ok(_) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+                Ok(_) | Err(CiError::Help | CiError::Usage(_) | CiError::Retryable(_)) => {
                     panic!("expected `{manifest}` to fail closed")
                 }
             }
@@ -2439,7 +2554,7 @@ serde = "1.0"
             Err(CiError::Fatal(message)) => {
                 assert_eq!(message, "release read-back has an asset without a name");
             }
-            Ok(_) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+            Ok(_) | Err(CiError::Help | CiError::Usage(_) | CiError::Retryable(_)) => {
                 panic!("expected a nameless-asset failure")
             }
         }
@@ -2500,7 +2615,7 @@ serde = "1.0"
             Err(CiError::Fatal(message)) => {
                 assert!(message.starts_with("size mismatch for "), "{message}");
             }
-            Ok(_) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+            Ok(_) | Err(CiError::Help | CiError::Usage(_) | CiError::Retryable(_)) => {
                 panic!("expected a corrupted size to fail")
             }
         }
@@ -2575,7 +2690,7 @@ serde = "1.0"
         };
         match run_verify_draft_assets(&command) {
             Err(CiError::Retryable(_)) => {}
-            Ok(()) | Err(CiError::Usage(_) | CiError::Fatal(_)) => {
+            Ok(()) | Err(CiError::Help | CiError::Usage(_) | CiError::Fatal(_)) => {
                 panic!("expected the empty asset list to be retryable")
             }
         }
@@ -2587,7 +2702,7 @@ serde = "1.0"
             Err(CiError::Fatal(message)) => {
                 assert!(message.starts_with("cannot read"), "{message}");
             }
-            Ok(()) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+            Ok(()) | Err(CiError::Help | CiError::Usage(_) | CiError::Retryable(_)) => {
                 panic!("expected a missing-manifest failure")
             }
         }
@@ -2805,7 +2920,7 @@ serde = "1.0"
         let scratch = Scratch::new("docs-happy")?;
         let site = write_site(&scratch)?;
         let outcome = docs_check(&site)?;
-        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.errors.len(), 0, "{:?}", outcome.errors);
         assert_eq!(outcome.chapters_listed, 3);
         assert_eq!(outcome.markdown_files, 4);
         let result = run(

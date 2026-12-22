@@ -494,6 +494,7 @@ dependencies = [
  "hermes-ecosystem",
  "hermes-gateway",
  "hermes-platforms",
+ "hermes-tools",
  "libfuzzer-sys",
  "serde_json",
 ]

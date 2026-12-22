@@ -256,6 +256,10 @@ pub struct TurnOutcome {
     pub compressed: bool,
     /// Snapshot captured before the first approved mutating tool, when configured.
     pub checkpoint: Option<CheckpointInfo>,
+    /// Resolved workspace paths landed `write_file` / `patch_file` calls
+    /// changed this turn (the landed-write ledger; failed edits record
+    /// nothing).
+    pub landed_writes: Vec<PathBuf>,
 }
 
 /// Per-turn checkpoint state threaded through approval and tool execution.
@@ -263,6 +267,11 @@ struct TurnCheckpointState<'a> {
     turn: u64,
     attempted: &'a mut bool,
     checkpoint: &'a mut Option<CheckpointInfo>,
+    /// Workspace paths landed `write_file` / `patch_file` calls changed so far
+    /// this turn. Reset at each turn's start; hosted turns keep it empty
+    /// because their write targets live in the agent's sandbox, never this
+    /// host, so they are never resolved or stat'd here.
+    landed_writes: &'a mut Vec<PathBuf>,
 }
 
 struct ConnectorExecutionApproval {
@@ -821,6 +830,13 @@ pub struct AIAgent {
     checkpoints: Option<Arc<CheckpointManager>>,
     /// Optional read-only plan-mode gate enforced ahead of custom interceptors.
     plan_mode: Option<PlanModeGate>,
+    /// Whether this agent's tool calls run inside a hosted sandbox scope.
+    ///
+    /// A hosted deployment serves many tenants' agents from one process, and
+    /// every agent's files live in its own sandbox rather than on this host:
+    /// host-path bookkeeping (stat'ing or resolving write targets) is disabled
+    /// for the whole turn, not just narrowed.
+    hosted: bool,
 }
 
 impl Deref for AIAgent {
@@ -889,6 +905,7 @@ impl AIAgent {
         let model = config.config.model.clone();
         let approval_approvers = config.config.approval.approvers.clone();
         let (events, _receiver) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let hosted = terminal.kind() != TerminalBackendKind::Local;
         store.set_memory_policy(
             config.config.memory.enabled,
             config.config.memory.max_entries,
@@ -941,6 +958,7 @@ impl AIAgent {
             compression_provider: None,
             checkpoints: None,
             plan_mode: None,
+            hosted,
         })
     }
 
@@ -1086,6 +1104,23 @@ impl AIAgent {
     #[must_use]
     pub fn checkpoints(&self) -> Option<&Arc<CheckpointManager>> {
         self.checkpoints.as_ref()
+    }
+
+    /// Mark this agent's tool calls as running inside a hosted sandbox scope.
+    ///
+    /// Every agent's files live in its own sandbox rather than on this host,
+    /// so per-turn file-mutation bookkeeping never resolves or stats host
+    /// paths: the write targets stay names the sandbox owns.
+    #[must_use]
+    pub fn with_hosted_scope(mut self) -> Self {
+        self.hosted = true;
+        self
+    }
+
+    /// Whether this agent runs its tool calls inside a hosted sandbox scope.
+    #[must_use]
+    pub fn hosted_scope(&self) -> bool {
+        self.hosted
     }
 
     /// Attach or replace the agent's read-only [`PlanMode`] gate.
@@ -2562,6 +2597,7 @@ impl AIAgent {
         let mut next_reply_segment = 2_u64;
         let mut turn_checkpoint: Option<CheckpointInfo> = None;
         let mut checkpoint_attempted = false;
+        let mut turn_landed_writes: Vec<PathBuf> = Vec::new();
         let turn_fast_retry = (delegation_depth == 0
             && is_attended_platform(&session.platform))
         .then(|| Arc::new(TurnFastRetryState::new()));
@@ -2753,6 +2789,7 @@ impl AIAgent {
                     turn: u64::try_from(turn_number).unwrap_or(u64::MAX),
                     attempted: &mut checkpoint_attempted,
                     checkpoint: &mut turn_checkpoint,
+                    landed_writes: &mut turn_landed_writes,
                 };
                 // `execute_tool_call` races every internal await against its
                 // own cancel receiver and always pairs the emitted
@@ -2896,6 +2933,7 @@ impl AIAgent {
             usage,
             compressed,
             checkpoint: turn_checkpoint,
+            landed_writes: turn_landed_writes,
         })
         }
         .await;
@@ -4036,6 +4074,9 @@ impl AIAgent {
             Err(error) => tool_result_from_error(&error),
         };
         let ok = !result.is_error;
+        // Landed-write bookkeeping: never a hosted turn's host paths.
+        self.record_file_mutation_result(&call.name, &call.arguments, &result, checkpoint_state)
+            .await;
         // Structured delegation JSON stays machine-readable JSON, but it is
         // never exempt from redaction: parse it, redact sensitive keys and
         // secret values, and re-serialize. Non-JSON payloads (and payloads
@@ -4863,6 +4904,48 @@ impl AIAgent {
             max_delegation_depth,
             subagent_runner,
         })
+    }
+
+    /// Record the workspace paths a landed `write_file` / `patch_file` call
+    /// changed this turn.
+    ///
+    /// Feeds the turn's landed-write ledger and the checkpoint agent-write
+    /// ledger, so a later rollback can tell Hermes-authored content from later
+    /// user hand-edits. Failed edits record nothing: the agent already sees
+    /// the failure in the tool result. Hosted/sandboxed turns never touch
+    /// host paths here — the write happened in the agent's sandbox, and its
+    /// target is never resolved or stat'd on this host.
+    async fn record_file_mutation_result(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result: &ToolResult,
+        state: &mut TurnCheckpointState<'_>,
+    ) {
+        if self.hosted {
+            return; // hosted: the target is in the agent's sandbox, never this host
+        }
+        let Some(paths) = hermes_tools::landed_file_mutation_paths(tool_name, args, result) else {
+            return;
+        };
+        for path in paths {
+            state.landed_writes.push(path.clone());
+            if let Some(manager) = self.checkpoints.as_ref()
+                && self.terminal.kind() == TerminalBackendKind::Local
+            {
+                // Container-backed sessions carry no host ledger entry: their
+                // file paths belong to the container, not this host.
+                if let Err(error) = manager
+                    .record_agent_write(&self.config.workspace_root, &path)
+                    .await
+                {
+                    tracing::debug!(
+                        error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
+                        "failed to record the agent write in the checkpoint ledger"
+                    );
+                }
+            }
+        }
     }
 
     /// Capture at most one best-effort checkpoint before an approved mutation.
@@ -6512,11 +6595,13 @@ mod tests {
                 arguments: serde_json::json!({}),
             };
             let mut attempted = false;
+            let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
             let mut checkpoint = None;
             let mut checkpoint_state = super::TurnCheckpointState {
                 turn: 1,
                 attempted: &mut attempted,
                 checkpoint: &mut checkpoint,
+                landed_writes: &mut landed_writes,
             };
             running_agent
                 .run_registered_tool(
@@ -6575,11 +6660,13 @@ mod tests {
             arguments: serde_json::json!({"path": "a.txt"}),
         };
         let mut attempted = false;
+        let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
         let mut checkpoint = None;
         let mut checkpoint_state = super::TurnCheckpointState {
             turn: 1,
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
+            landed_writes: &mut landed_writes,
         };
 
         // The operator stops the turn while the prompt is on screen; even a
@@ -6650,11 +6737,13 @@ mod tests {
         let session_id = session.id.clone();
         let task = tokio::spawn(async move {
             let mut attempted = false;
+            let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
             let mut checkpoint = None;
             let mut checkpoint_state = super::TurnCheckpointState {
                 turn: 1,
                 attempted: &mut attempted,
                 checkpoint: &mut checkpoint,
+                landed_writes: &mut landed_writes,
             };
             task_agent
                 .execute_tool_call(
@@ -6756,11 +6845,13 @@ mod tests {
         let session_id = session.id.clone();
         let task = tokio::spawn(async move {
             let mut attempted = false;
+            let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
             let mut checkpoint = None;
             let mut checkpoint_state = super::TurnCheckpointState {
                 turn: 1,
                 attempted: &mut attempted,
                 checkpoint: &mut checkpoint,
+                landed_writes: &mut landed_writes,
             };
             task_agent
                 .execute_tool_call(
@@ -8448,11 +8539,13 @@ mod tests {
         mut cancel: watch::Receiver<bool>,
     ) -> HermesResult<ToolResult> {
         let mut attempted = false;
+        let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
         let mut checkpoint = None;
         let mut state = super::TurnCheckpointState {
             turn: 1,
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
+            landed_writes: &mut landed_writes,
         };
         agent
             .execute_with_approval(session_id, call, 0, 2, &mut cancel, &mut state)
@@ -9000,11 +9093,13 @@ mod tests {
         };
         let (_cancel_tx, cancel) = watch::channel(false);
         let mut attempted = false;
+        let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
         let mut checkpoint = None;
         let mut state = super::TurnCheckpointState {
             turn: 1,
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
+            landed_writes: &mut landed_writes,
         };
         agent
             .run_registered_tool(session_id, &call, 0, 2, &cancel, None, &mut state)
@@ -10080,11 +10175,13 @@ mod tests {
         assert!(!command_preview.contains(marker));
 
         let mut attempted = false;
+        let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
         let mut checkpoint = None;
         let mut checkpoint_state = super::TurnCheckpointState {
             turn: 1,
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
+            landed_writes: &mut landed_writes,
         };
         let (_, ok) = agent
             .execute_tool_call(
@@ -10235,11 +10332,13 @@ mod tests {
         // duplicate grant issuance fails closed instead of running unverified.
         let (_cancel_tx, mut cancel) = watch::channel(false);
         let mut attempted = false;
+        let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
         let mut checkpoint = None;
         let mut state = super::TurnCheckpointState {
             turn: 1,
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
+            landed_writes: &mut landed_writes,
         };
         let error = agent
             .execute_with_approval(&session, &call, 0, 2, &mut cancel, &mut state)
@@ -10300,11 +10399,13 @@ mod tests {
         let call_for_task = call.clone();
         let task = tokio::spawn(async move {
             let mut attempted = false;
+            let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
             let mut checkpoint = None;
             let mut state = super::TurnCheckpointState {
                 turn: 1,
                 attempted: &mut attempted,
                 checkpoint: &mut checkpoint,
+                landed_writes: &mut landed_writes,
             };
             running_agent
                 .run_registered_tool(
@@ -12691,11 +12792,13 @@ mod tests {
         };
         let (_cancel_tx, cancel) = watch::channel(false);
         let mut attempted = false;
+        let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
         let mut checkpoint = None;
         let mut checkpoint_state = super::TurnCheckpointState {
             turn: 1,
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
+            landed_writes: &mut landed_writes,
         };
 
         let (message, ok) = agent
@@ -12953,6 +13056,7 @@ mod tests {
         // failure must not permanently disable the capture for the turn.
         let (_cancel_tx, cancel) = watch::channel(false);
         let mut attempted = false;
+        let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
         let mut checkpoint: Option<super::CheckpointInfo> = None;
         for call_id in ["checkpoint-retry-1", "checkpoint-retry-2"] {
             if call_id == "checkpoint-retry-2" {
@@ -12970,6 +13074,7 @@ mod tests {
                 turn: 1,
                 attempted: &mut attempted,
                 checkpoint: &mut checkpoint,
+                landed_writes: &mut landed_writes,
             };
             let result = agent
                 .run_registered_tool(&session.id, &call, 0, 2, &cancel, None, &mut state)
@@ -13028,5 +13133,232 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("[REDACTED]")
         );
+    }
+
+    /// A terminal backend whose commands and files live in a container
+    /// sandbox: its file paths belong to the container, not this host.
+    struct SandboxTerminal;
+
+    #[async_trait::async_trait]
+    impl TerminalBackend for SandboxTerminal {
+        fn kind(&self) -> hermes_core::TerminalBackendKind {
+            hermes_core::TerminalBackendKind::Docker
+        }
+
+        async fn execute(
+            &self,
+            _request: &hermes_terminal::ExecRequest,
+        ) -> HermesResult<hermes_terminal::ExecOutput> {
+            Ok(hermes_terminal::ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+                timed_out: false,
+                duration_ms: 0,
+            })
+        }
+    }
+
+    fn file_bookkeeping_agent(
+        hosted: bool,
+        terminal: Arc<dyn TerminalBackend>,
+    ) -> (AIAgent, Arc<super::CheckpointManager>, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let home_root = dir.path().join("home");
+        let home = HermesHome::new(home_root.clone(), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(hermes_tools::fs_tools::WriteFileTool::new()));
+        registry.register(Arc::new(hermes_tools::fs_tools::PatchFileTool::new()));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let checkpoints = Arc::new(super::CheckpointManager::new(home_root, 10).unwrap());
+        let agent = AIAgent::new(
+            AgentConfig {
+                config,
+                context_window: 32_768,
+                workspace_root: workspace.clone(),
+                home,
+            },
+            Arc::new(MockProvider::new(vec![stop_response()])),
+            Arc::new(registry),
+            Arc::new(StateStore::open_in_memory().unwrap()),
+            Arc::new(super::SkillManager::new(
+                &HermesHome::new(dir.path().join("home"), "default").unwrap(),
+                Vec::new(),
+            )),
+            Arc::new(super::SecretScope::in_memory()),
+            Arc::new(AllowAllApprovalHandler),
+            terminal,
+            Arc::new(super::BackgroundProcessRegistry::new(&workspace)),
+            Vec::new(),
+        )
+        .unwrap()
+        .with_checkpoints(Arc::clone(&checkpoints));
+        let agent = if hosted {
+            agent.with_hosted_scope()
+        } else {
+            agent
+        };
+        (agent, checkpoints, dir)
+    }
+
+    /// Run one file-mutation tool call directly, returning whether it landed
+    /// and the per-turn landed-write ledger it produced.
+    async fn run_file_tool(
+        agent: &AIAgent,
+        session_id: &SessionId,
+        name: &str,
+        args: serde_json::Value,
+    ) -> (bool, Vec<std::path::PathBuf>) {
+        let call = ToolCall {
+            id: "bookkeeping-call".to_owned(),
+            name: name.to_owned(),
+            arguments: args,
+        };
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let mut attempted = false;
+        let mut checkpoint = None;
+        let mut landed_writes = Vec::new();
+        let mut state = super::TurnCheckpointState {
+            turn: 1,
+            attempted: &mut attempted,
+            checkpoint: &mut checkpoint,
+            landed_writes: &mut landed_writes,
+        };
+        let (_message, ok) = agent
+            .execute_tool_call(session_id, &call, 0, 2, cancel, &mut state)
+            .await
+            .unwrap();
+        (ok, landed_writes)
+    }
+
+    fn agent_write_ledger_files(home_root: &std::path::Path) -> usize {
+        std::fs::read_dir(home_root.join("checkpoints").join("store")).map_or(0, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains("agent-writes"))
+                .count()
+        })
+    }
+
+    #[tokio::test]
+    async fn landed_write_bookkeeping_records_landed_writes_and_feeds_the_checkpoint_ledger() {
+        let (agent, checkpoints, dir) = file_bookkeeping_agent(false, Arc::new(NullTerminal));
+        let workspace = dir.path().join("workspace");
+        let session = agent.new_session("bookkeeping-local", "cli").unwrap();
+        // The policy's resolved root is the spelling the file tools report.
+        let expected = hermes_security::PathPolicy::new(&workspace)
+            .unwrap()
+            .root()
+            .join("notes.txt");
+
+        // A landed write: recorded in the turn's ledger and fed to the
+        // checkpoint agent-write ledger.
+        let (ok, landed) = run_file_tool(
+            &agent,
+            &session.id,
+            "write_file",
+            serde_json::json!({"path": "notes.txt", "content": "landed"}),
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0], expected);
+        let digest = checkpoints
+            .agent_write_digest(&workspace, &expected)
+            .await
+            .unwrap();
+        assert_eq!(
+            digest.as_deref(),
+            Some(hermes_security::Redactor::sha256_hex(b"landed").as_str())
+        );
+
+        // A failed edit records nothing: the agent already sees the failure in
+        // the tool result, and no footer is appended to any reply.
+        let (ok, failed_landed) = run_file_tool(
+            &agent,
+            &session.id,
+            "patch_file",
+            serde_json::json!({
+                "path": "notes.txt",
+                "old_text": "not present",
+                "new_text": "replacement"
+            }),
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(failed_landed.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn hosted_write_bookkeeping_does_not_touch_host() {
+        // The hosted variant runs the identical LANDED write: the test fails if
+        // the hosted isolation guard is dropped and passes with it, rather
+        // than resting on a vacuous failed write.
+        let (agent, checkpoints, dir) = file_bookkeeping_agent(true, Arc::new(NullTerminal));
+        let workspace = dir.path().join("workspace");
+        let session = agent.new_session("bookkeeping-hosted", "cli").unwrap();
+        assert!(agent.hosted_scope());
+        let expected = hermes_security::PathPolicy::new(&workspace)
+            .unwrap()
+            .root()
+            .join("notes.txt");
+
+        let (ok, landed) = run_file_tool(
+            &agent,
+            &session.id,
+            "write_file",
+            serde_json::json!({"path": "notes.txt", "content": "host-landed"}),
+        )
+        .await;
+        assert!(ok, "the landed write itself must succeed");
+        // Hosted: the target lives in the agent's sandbox, so the bookkeeping
+        // never resolved or stat'd the host path — the turn's landed-write
+        // ledger stays empty and no host ledger file was written.
+        assert_eq!(landed.len(), 0);
+        assert_eq!(
+            checkpoints
+                .agent_write_digest(&workspace, &expected)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(agent_write_ledger_files(&dir.path().join("home")), 0);
+    }
+
+    #[tokio::test]
+    async fn container_backed_sessions_carry_no_host_ledger_entry() {
+        let (agent, checkpoints, dir) = file_bookkeeping_agent(false, Arc::new(SandboxTerminal));
+        let workspace = dir.path().join("workspace");
+        let session = agent.new_session("bookkeeping-container", "cli").unwrap();
+        assert!(agent.hosted_scope());
+        let expected = hermes_security::PathPolicy::new(&workspace)
+            .unwrap()
+            .root()
+            .join("notes.txt");
+
+        let (ok, landed) = run_file_tool(
+            &agent,
+            &session.id,
+            "write_file",
+            serde_json::json!({"path": "notes.txt", "content": "container"}),
+        )
+        .await;
+        assert!(ok);
+        // Container file paths belong to the container, not this host: neither
+        // the host path list nor its ledger receives an entry.
+        assert_eq!(landed.len(), 0);
+        assert_eq!(
+            checkpoints
+                .agent_write_digest(&workspace, &expected)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(agent_write_ledger_files(&dir.path().join("home")), 0);
     }
 }

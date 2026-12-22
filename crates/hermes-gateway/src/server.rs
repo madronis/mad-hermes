@@ -2205,17 +2205,22 @@ pub(crate) fn ensure_ws_session_access(
     conn_id: u64,
     session_id: &str,
 ) -> Result<(), (i64, String)> {
+    ws_session_owned_by_connection(state, conn_id, session_id).map(|_| ())
+}
+
+fn ws_session_owned_by_connection(
+    state: &RuntimeState,
+    conn_id: u64,
+    session_id: &str,
+) -> Result<bool, (i64, String)> {
     let owners = match state.active_ws_session_owners.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if owners
-        .get(session_id)
-        .is_some_and(|owner| *owner != conn_id)
-    {
-        Err((-32001, WS_SESSION_OWNERSHIP_ERROR.to_owned()))
-    } else {
-        Ok(())
+    match owners.get(session_id).copied() {
+        Some(owner) if owner != conn_id => Err((-32001, WS_SESSION_OWNERSHIP_ERROR.to_owned())),
+        Some(_) => Ok(true),
+        None => Ok(false),
     }
 }
 
@@ -6061,6 +6066,28 @@ fn dispatch_ws_read(
     true
 }
 
+/// Check and resolve a stored-read selector to its logical owner.
+///
+/// Access to the requested id is checked before storage resolution. A physical
+/// local segment id then names the conversation's logical owner (the mapping
+/// `session.resume` applies), whose access is checked separately when it
+/// differs. The returned ownership bit is captured under the same lock as the
+/// applicable access check.
+pub(crate) fn ws_read_resolved_session(
+    state: &RuntimeState,
+    conn_id: u64,
+    requested: &SessionId,
+) -> Result<(SessionId, bool), (i64, String)> {
+    let requested_owned = ws_session_owned_by_connection(state, conn_id, requested.as_str())?;
+    let owner = crate::ws_rpc::resolved_session_owner(state, requested)?;
+    let owned_by_connection = if owner.as_str() == requested.as_str() {
+        requested_owned
+    } else {
+        ws_session_owned_by_connection(state, conn_id, owner.as_str())?
+    };
+    Ok((owner, owned_by_connection))
+}
+
 fn handle_ws_read_request(value: &Value, state: &Arc<RuntimeState>, conn_id: u64) -> Option<Value> {
     if !is_concurrent_ws_read(value) {
         return None;
@@ -6117,39 +6144,44 @@ fn handle_ws_read_request(value: &Value, state: &Arc<RuntimeState>, conn_id: u64
             }
         }
         "session.history" => match required_ws_session(&params) {
-            Ok(session_id) => match ensure_ws_session_access(state, conn_id, session_id.as_str()) {
-                Err(error) => Err(error),
-                Ok(()) => match parse_ws_offset(&params) {
-                    Ok(offset) => {
-                        let limit = params.get("limit").and_then(Value::as_u64).map_or(
-                            SESSION_HISTORY_DEFAULT_LIMIT,
-                            |value| {
-                                usize::try_from(value)
-                                    .unwrap_or(SESSION_HISTORY_MAX_LIMIT)
-                                    .min(SESSION_HISTORY_MAX_LIMIT)
-                            },
-                        );
-                        let after_seq = params.get("after_seq").and_then(Value::as_i64);
-                        let paginated = params.get("paginated").and_then(Value::as_bool)
-                            == Some(true)
-                            || params.get("limit").is_some()
-                            || params.get("after_seq").is_some()
-                            || params.get("offset").is_some();
-                        match state.store.load_messages_page_bounded(
-                            &session_id,
-                            after_seq,
-                            offset,
-                            limit,
-                            SESSION_HISTORY_MAX_BYTES,
-                        ) {
-                            Ok(page) if paginated => to_value(&page),
-                            Ok(page) => to_value(&page.messages),
-                            Err(error) => Err((-32603, sanitize_hermes_error_message(&error))),
-                        }
-                    }
+            Ok(requested) => {
+                // A physical local segment id is a stored-read selector: the
+                // read resolves the conversation's logical owner first, the
+                // mapping `session.resume` applies.
+                match ws_read_resolved_session(state, conn_id, &requested) {
                     Err(error) => Err(error),
-                },
-            },
+                    Ok((session_id, _)) => match parse_ws_offset(&params) {
+                        Ok(offset) => {
+                            let limit = params.get("limit").and_then(Value::as_u64).map_or(
+                                SESSION_HISTORY_DEFAULT_LIMIT,
+                                |value| {
+                                    usize::try_from(value)
+                                        .unwrap_or(SESSION_HISTORY_MAX_LIMIT)
+                                        .min(SESSION_HISTORY_MAX_LIMIT)
+                                },
+                            );
+                            let after_seq = params.get("after_seq").and_then(Value::as_i64);
+                            let paginated = params.get("paginated").and_then(Value::as_bool)
+                                == Some(true)
+                                || params.get("limit").is_some()
+                                || params.get("after_seq").is_some()
+                                || params.get("offset").is_some();
+                            match state.store.load_messages_page_bounded(
+                                &session_id,
+                                after_seq,
+                                offset,
+                                limit,
+                                SESSION_HISTORY_MAX_BYTES,
+                            ) {
+                                Ok(page) if paginated => to_value(&page),
+                                Ok(page) => to_value(&page.messages),
+                                Err(error) => Err((-32603, sanitize_hermes_error_message(&error))),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    },
+                }
+            }
             Err(error) => Err(error),
         },
         "cron.list" => match state.cron.list_jobs() {
@@ -6172,37 +6204,32 @@ fn handle_ws_session_read_request(
 ) -> Option<Result<Value, (i64, String)>> {
     let result = match method {
         "session.status" => match required_ws_session(params) {
-            Ok(session_id) => {
-                let owned_by_connection = {
-                    let owners = match state.active_ws_session_owners.lock() {
-                        Ok(guard) => guard,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    match owners.get(session_id.as_str()).copied() {
-                        Some(owner) if owner != conn_id => {
-                            return Some(Err((-32001, WS_SESSION_OWNERSHIP_ERROR.to_owned())));
+            Ok(requested) => {
+                // A physical local segment id is a stored-read selector: the
+                // status read resolves the conversation's logical owner
+                // first, the mapping `session.resume` applies.
+                match ws_read_resolved_session(state, conn_id, &requested) {
+                    Err(error) => Err(error),
+                    Ok((session_id, owned_by_connection)) => {
+                        match state.store.get_session(&session_id) {
+                            Ok(metadata) => {
+                                let active = state.controls.has_active_turn(&session_id);
+                                let active_turn_id =
+                                    state.session_turns.active_turn_id(session_id.as_str());
+                                let last_turn = state.session_turns.completed(session_id.as_str());
+                                Ok(json!({
+                                    "session_id": session_id,
+                                    "exists": metadata.is_some(),
+                                    "active": active,
+                                    "active_turn_id": active_turn_id,
+                                    "last_turn": last_turn,
+                                    "owned_by_connection": owned_by_connection,
+                                    "metadata": metadata,
+                                }))
+                            }
+                            Err(error) => Err((-32603, sanitize_hermes_error_message(&error))),
                         }
-                        Some(_) => true,
-                        None => false,
                     }
-                };
-                match state.store.get_session(&session_id) {
-                    Ok(metadata) => {
-                        let active = state.controls.has_active_turn(&session_id);
-                        let active_turn_id =
-                            state.session_turns.active_turn_id(session_id.as_str());
-                        let last_turn = state.session_turns.completed(session_id.as_str());
-                        Ok(json!({
-                            "session_id": session_id,
-                            "exists": metadata.is_some(),
-                            "active": active,
-                            "active_turn_id": active_turn_id,
-                            "last_turn": last_turn,
-                            "owned_by_connection": owned_by_connection,
-                            "metadata": metadata,
-                        }))
-                    }
-                    Err(error) => Err((-32603, sanitize_hermes_error_message(&error))),
                 }
             }
             Err(error) => Err(error),
@@ -17365,6 +17392,282 @@ mod security_hardening_tests {
                 .is_none()
         );
         assert!(store.get_session(&session).unwrap().is_none());
+    }
+
+    /// A local conversation of a hosted room (bot_room) or a cron job, rotated
+    /// once by a reset: the creation receipt stays on the logical owner while
+    /// the session list moves to the fresh segment.
+    fn seed_local_segment_conversation(store: &StateStore, owner: &str, label: &str) {
+        let stamp = OffsetDateTime::from_unix_timestamp(0).unwrap();
+        let owner_id = SessionId(owner.to_owned());
+        let mut rows = Vec::new();
+        rows.push(SessionMetadata {
+            id: owner_id.clone(),
+            title: format!("Fixture {owner}"),
+            platform: label.to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: stamp,
+            updated_at: stamp,
+        });
+        // The reset segment, then a compression tip chained onto it.
+        rows.push(SessionMetadata {
+            id: SessionId("gw-reset-segment".to_owned()),
+            title: "Fixture gw-reset-segment".to_owned(),
+            platform: label.to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: Some(owner_id.clone()),
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: stamp,
+            updated_at: stamp,
+        });
+        rows.push(SessionMetadata {
+            id: SessionId("gw-tip-segment".to_owned()),
+            title: "Fixture gw-tip-segment".to_owned(),
+            platform: label.to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: Some(SessionId("gw-reset-segment".to_owned())),
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: stamp,
+            updated_at: stamp,
+        });
+        for row in rows {
+            let id = row.id.clone();
+            store.create_session(&row).unwrap();
+            store
+                .set_session_origin(
+                    &id,
+                    &hermes_storage::SessionOrigin {
+                        user_id: Some("owner".to_owned()),
+                        chat_id: Some(owner.to_owned()),
+                        chat_type: Some("dm".to_owned()),
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .append_message(&owner_id, &Message::user("owner-history-marker"))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_by_a_room_or_cron_segment_opens_the_logical_owner() {
+        for label in ["bot_room", "cron"] {
+            let runtime = build_runtime_for_test_with_options(
+                Arc::new(NoopAgent),
+                test_pairing(),
+                TestRouterOptions::default(),
+            )
+            .unwrap();
+            seed_local_segment_conversation(&runtime.store, "local-gw-owner", label);
+            let mut connection = WsConnectionState::new(&runtime);
+            for segment in ["gw-reset-segment", "gw-tip-segment"] {
+                let resumed = ws_direct_write(
+                    &runtime,
+                    &mut connection,
+                    1,
+                    "session.resume",
+                    json!({"session_id": segment}),
+                )
+                .await;
+                assert_eq!(
+                    resumed["result"]["session_id"], "local-gw-owner",
+                    "label {label}, segment {segment}: {resumed}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_reads_by_a_room_segment_read_the_owner() {
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        seed_local_segment_conversation(&runtime.store, "local-gw-owner", "bot_room");
+        let conn_id = WsConnectionState::new(&runtime).conn_id;
+        for (id, method) in [
+            (1_i64, "session.status"),
+            (2_i64, "session.history"),
+            (3_i64, "session.usage"),
+            (4_i64, "session.context_breakdown"),
+        ] {
+            let reply = ws_direct_read(
+                &runtime,
+                conn_id,
+                id,
+                method,
+                &json!({"session_id": "gw-reset-segment"}),
+            );
+            assert!(reply["error"].is_null(), "{method}: {reply}");
+            assert!(!reply["result"].is_null(), "{method}: {reply}");
+        }
+        // The history read lands on the owner's rows, not the segment's.
+        let history = ws_direct_read(
+            &runtime,
+            conn_id,
+            5,
+            "session.history",
+            &json!({"session_id": "gw-reset-segment"}),
+        );
+        assert!(
+            history["result"]
+                .to_string()
+                .contains("owner-history-marker"),
+            "{history}"
+        );
+        // events.since deliberately keeps the id the caller holds: the replay
+        // state is keyed by the live id, never the owner mapping.
+        let events = ws_direct_read(
+            &runtime,
+            conn_id,
+            6,
+            "session.events.since",
+            &json!({"session_id": "gw-reset-segment"}),
+        );
+        assert!(events["error"].is_null(), "{events}");
+        assert!(
+            !events["result"]["events"]
+                .to_string()
+                .contains("owner-history-marker"),
+            "{events}"
+        );
+        // A read that already names the owner stays on its own target.
+        let owner_read = ws_direct_read(
+            &runtime,
+            conn_id,
+            7,
+            "session.context_breakdown",
+            &json!({"session_id": "local-gw-owner"}),
+        );
+        assert!(owner_read["error"].is_null(), "{owner_read}");
+    }
+
+    #[tokio::test]
+    async fn resolved_segment_reads_reject_a_foreign_owner_or_segment_claim() {
+        for claim in ["resume-owner", "resume-segment", "claim-segment"] {
+            let runtime = build_runtime_for_test_with_options(
+                Arc::new(NoopAgent),
+                test_pairing(),
+                TestRouterOptions::default(),
+            )
+            .unwrap();
+            seed_local_segment_conversation(&runtime.store, "local-gw-owner", "bot_room");
+            let mut owner_connection = WsConnectionState::new(&runtime);
+            if claim == "claim-segment" {
+                let claimed = owner_connection
+                    .claim(&SessionId("gw-reset-segment".to_owned()))
+                    .unwrap();
+                assert!(claimed);
+            } else {
+                let resume_id = if claim == "resume-owner" {
+                    "local-gw-owner"
+                } else {
+                    "gw-reset-segment"
+                };
+                let resumed = ws_direct_write(
+                    &runtime,
+                    &mut owner_connection,
+                    1,
+                    "session.resume",
+                    json!({"session_id": resume_id}),
+                )
+                .await;
+                assert_eq!(
+                    resumed["result"]["session_id"], "local-gw-owner",
+                    "{claim}: {resumed}"
+                );
+            }
+
+            let intruder = WsConnectionState::new(&runtime);
+            for (id, method) in [
+                (2_i64, "session.usage"),
+                (3_i64, "session.context_breakdown"),
+                (4_i64, "session.events.stats"),
+                (5_i64, "session.control.read"),
+            ] {
+                let refused = ws_direct_read(
+                    &runtime,
+                    intruder.conn_id,
+                    id,
+                    method,
+                    &json!({"session_id": "gw-reset-segment"}),
+                );
+                assert_eq!(
+                    refused["error"]["code"],
+                    serde_json::json!(-32001),
+                    "{claim}, {method}: {refused}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fork_that_copied_the_owner_chat_id_is_refused_by_name_over_ws() {
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        seed_local_segment_conversation(&runtime.store, "local-gw-owner", "local");
+        // A stray fork carries the owner's chat id without the lineage that
+        // owns it: refused by name, never as an internal error.
+        let stamp = OffsetDateTime::from_unix_timestamp(0).unwrap();
+        runtime
+            .store
+            .create_session(&SessionMetadata {
+                id: SessionId("gw-stray-fork".to_owned()),
+                title: "Fixture gw-stray-fork".to_owned(),
+                platform: "local".to_owned(),
+                provider: "fixture".to_owned(),
+                model: "fixture".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: None,
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: stamp,
+                updated_at: stamp,
+            })
+            .unwrap();
+        runtime
+            .store
+            .set_session_origin(
+                &SessionId("gw-stray-fork".to_owned()),
+                &hermes_storage::SessionOrigin {
+                    user_id: Some("owner".to_owned()),
+                    chat_id: Some("local-gw-owner".to_owned()),
+                    chat_type: Some("dm".to_owned()),
+                },
+            )
+            .unwrap();
+        let mut connection = WsConnectionState::new(&runtime);
+        let refused = ws_direct_write(
+            &runtime,
+            &mut connection,
+            1,
+            "session.resume",
+            json!({"session_id": "gw-stray-fork"}),
+        )
+        .await;
+        assert_eq!(
+            refused["error"]["code"],
+            serde_json::json!(crate::ws_rpc::NOT_FOUND),
+            "{refused}"
+        );
+        assert_eq!(refused["error"]["message"], "Session not found");
     }
 }
 

@@ -143,6 +143,7 @@ run_script scripts/gen-architecture.sh --check
 run_script scripts/gen-parity-pages.sh --check
 run_script scripts/check-containerfile.sh
 run_script scripts/check-oci-smoke.sh --self-test
+run_script scripts/check-reproducible-build.sh --self-test
 step "cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom --self-test"
 cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom --self-test
 run_script benchmarks/bench_hermes.sh --self-test

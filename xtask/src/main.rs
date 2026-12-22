@@ -9,6 +9,7 @@
 //! artifacts; the CI helper subcommands back the GitHub workflows so
 //! they run no Python. See their modules for the exact guarantees.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -181,6 +182,8 @@ fn run(arguments: &[String]) -> Result<(), Failure> {
 
 /// How a failed invocation reports itself.
 enum Failure {
+    /// Help was requested at a position where an option token is valid.
+    Help,
     /// Command-line misuse: prints the failure and usage guidance.
     Usage(String),
     /// Fail-closed generation error: prints the failure only.
@@ -194,6 +197,7 @@ impl Failure {
     /// Wraps a CI helper failure.
     fn from_ci(error: CiError) -> Failure {
         match error {
+            CiError::Help => Failure::Help,
             CiError::Usage(message) => Failure::Usage(message),
             CiError::Fatal(message) => Failure::Fatal(message),
             CiError::Retryable(message) => Failure::Retryable(message),
@@ -201,45 +205,100 @@ impl Failure {
     }
 
     /// Human-readable failure text.
+    #[cfg(test)]
     fn message(&self) -> &str {
         match self {
+            Failure::Help => "help requested",
             Failure::Usage(text) | Failure::Fatal(text) | Failure::Retryable(text) => text,
         }
     }
 
     /// Prints the failure and returns the process exit status.
     fn report(&self) -> ExitCode {
-        let (status, with_usage) = match self {
-            Failure::Usage(_) => (USAGE_EXIT, true),
-            Failure::Fatal(_) => (FATAL_EXIT, false),
-            Failure::Retryable(_) => (RETRY_EXIT, false),
-        };
-        eprintln!("hermes-xtask: {}", self.message());
-        if with_usage {
-            eprintln!();
-            eprint!("{USAGE}");
-        }
-        ExitCode::from(status)
+        let (status, output) = self.report_output();
+        eprint!("{output}");
+        status
     }
+
+    /// Renders terminal-safe failure output and its process exit status.
+    fn report_output(&self) -> (ExitCode, String) {
+        match self {
+            Failure::Help => (ExitCode::SUCCESS, USAGE.to_owned()),
+            Failure::Usage(message) => (
+                ExitCode::from(USAGE_EXIT),
+                format!(
+                    "hermes-xtask: {}\n\n{USAGE}",
+                    sanitize_terminal_text(message)
+                ),
+            ),
+            Failure::Fatal(message) => (
+                ExitCode::from(FATAL_EXIT),
+                format!("hermes-xtask: {}\n", sanitize_terminal_text(message)),
+            ),
+            Failure::Retryable(message) => (
+                ExitCode::from(RETRY_EXIT),
+                format!("hermes-xtask: {}\n", sanitize_terminal_text(message)),
+            ),
+        }
+    }
+}
+
+/// Escapes control characters before untrusted text reaches a terminal.
+fn sanitize_terminal_text(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut sanitized = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\n' => sanitized.push_str("\\n"),
+            '\r' => sanitized.push_str("\\r"),
+            '\t' => sanitized.push_str("\\t"),
+            control if control <= '\u{1f}' || control == '\u{7f}' => {
+                let value = control as usize;
+                sanitized.push_str("\\x");
+                sanitized.push(char::from(HEX[value >> 4]));
+                sanitized.push(char::from(HEX[value & 0x0f]));
+            }
+            control if ('\u{80}'..='\u{9f}').contains(&control) => {
+                let value = control as usize;
+                sanitized.push_str("\\u{00");
+                sanitized.push(char::from(HEX[(value >> 4) & 0x0f]));
+                sanitized.push(char::from(HEX[value & 0x0f]));
+                sanitized.push('}');
+            }
+            safe => sanitized.push(safe),
+        }
+    }
+    sanitized
+}
+
+/// Consumes one value for a flag that may be supplied only once.
+fn take_unique_value(
+    seen: &mut HashSet<String>,
+    canonical_flag: &str,
+    flag: &str,
+    inline_value: Option<&str>,
+    tokens: &[String],
+    index: &mut usize,
+) -> Result<String, Failure> {
+    if !seen.insert(canonical_flag.to_owned()) {
+        return Err(Failure::Usage(format!(
+            "option `{canonical_flag}` may only be specified once"
+        )));
+    }
+    take_value(flag, inline_value, tokens, index)
 }
 
 /// Parses the `sbom` subcommand options, mirroring the reference
 /// generator's flags and defaults.
 fn parse_sbom_args(tokens: &[String]) -> Result<SbomCommand, Failure> {
-    // The reference parser exits successfully wherever --help appears.
-    if tokens
-        .iter()
-        .any(|token| token == "--help" || token == "-h")
-    {
-        print!("{USAGE}");
-        std::process::exit(0);
-    }
     let mut target: Option<String> = None;
     let mut metadata: Option<PathBuf> = None;
     let mut lockfile = PathBuf::from("Cargo.lock");
     let mut manifest = PathBuf::from("Cargo.toml");
     let mut toolchain = PathBuf::from("rust-toolchain.toml");
     let mut output = String::from("-");
+    let mut seen = HashSet::new();
 
     let mut index = 0;
     while index < tokens.len() {
@@ -249,10 +308,24 @@ fn parse_sbom_args(tokens: &[String]) -> Result<SbomCommand, Failure> {
             Some((flag, value)) => (flag, Some(value)),
             None => (token, None),
         };
+        if matches!(flag, "--help" | "-h") && inline_value.is_none() {
+            return Err(Failure::Help);
+        }
         match flag {
-            "--target" => target = Some(take_value(flag, inline_value, tokens, &mut index)?),
+            "--target" => {
+                target = Some(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
+            }
             "--metadata" => {
-                metadata = Some(PathBuf::from(take_value(
+                metadata = Some(PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
                     flag,
                     inline_value,
                     tokens,
@@ -260,15 +333,39 @@ fn parse_sbom_args(tokens: &[String]) -> Result<SbomCommand, Failure> {
                 )?));
             }
             "--lockfile" => {
-                lockfile = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                lockfile = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             "--manifest" => {
-                manifest = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                manifest = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             "--toolchain-file" | "--toolchain" => {
-                toolchain = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                toolchain = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    "--toolchain-file",
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
-            "--output" => output = take_value(flag, inline_value, tokens, &mut index)?,
+            "--output" => {
+                output =
+                    take_unique_value(&mut seen, flag, flag, inline_value, tokens, &mut index)?;
+            }
             _ => return Err(Failure::Usage(format!("unrecognized argument `{token}`"))),
         }
     }
@@ -295,17 +392,10 @@ fn parse_sbom_args(tokens: &[String]) -> Result<SbomCommand, Failure> {
 /// Parses the `third-party-licenses` subcommand options, mirroring the
 /// `sbom` subcommand's flags and defaults.
 fn parse_licenses_args(tokens: &[String]) -> Result<LicensesCommand, Failure> {
-    // The reference parser exits successfully wherever --help appears.
-    if tokens
-        .iter()
-        .any(|token| token == "--help" || token == "-h")
-    {
-        print!("{USAGE}");
-        std::process::exit(0);
-    }
     let mut target: Option<String> = None;
     let mut metadata: Option<PathBuf> = None;
     let mut output = String::from("-");
+    let mut seen = HashSet::new();
 
     let mut index = 0;
     while index < tokens.len() {
@@ -315,17 +405,34 @@ fn parse_licenses_args(tokens: &[String]) -> Result<LicensesCommand, Failure> {
             Some((flag, value)) => (flag, Some(value)),
             None => (token, None),
         };
+        if matches!(flag, "--help" | "-h") && inline_value.is_none() {
+            return Err(Failure::Help);
+        }
         match flag {
-            "--target" => target = Some(take_value(flag, inline_value, tokens, &mut index)?),
+            "--target" => {
+                target = Some(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
+            }
             "--metadata" => {
-                metadata = Some(PathBuf::from(take_value(
+                metadata = Some(PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
                     flag,
                     inline_value,
                     tokens,
                     &mut index,
                 )?));
             }
-            "--output" => output = take_value(flag, inline_value, tokens, &mut index)?,
+            "--output" => {
+                output =
+                    take_unique_value(&mut seen, flag, flag, inline_value, tokens, &mut index)?;
+            }
             _ => return Err(Failure::Usage(format!("unrecognized argument `{token}`"))),
         }
     }
@@ -349,19 +456,19 @@ fn parse_licenses_args(tokens: &[String]) -> Result<LicensesCommand, Failure> {
 /// Parses the `verify-sbom` subcommand arguments: one SBOM path or
 /// `--self-test`.
 fn parse_verify_sbom_args(tokens: &[String]) -> Result<VerifySbomCommand, Failure> {
-    // The reference parser exits successfully wherever --help appears.
-    if tokens
-        .iter()
-        .any(|token| token == "--help" || token == "-h")
-    {
-        print!("{USAGE}");
-        std::process::exit(0);
-    }
     let mut path: Option<PathBuf> = None;
     let mut self_test = false;
     for token in tokens {
         let token = token.as_str();
-        if token == "--self-test" && !self_test && path.is_none() {
+        if matches!(token, "--help" | "-h") {
+            return Err(Failure::Help);
+        }
+        if token == "--self-test" && path.is_none() {
+            if self_test {
+                return Err(Failure::Usage(
+                    "option `--self-test` may only be specified once".to_owned(),
+                ));
+            }
             self_test = true;
             continue;
         }
@@ -383,15 +490,8 @@ fn parse_verify_sbom_args(tokens: &[String]) -> Result<VerifySbomCommand, Failur
 
 /// Parses the `package` subcommand options, mirroring the reference
 /// packager's flags and defaults.
+#[allow(clippy::too_many_lines)]
 fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
-    // The reference parser exits successfully wherever --help appears.
-    if tokens
-        .iter()
-        .any(|token| token == "--help" || token == "-h")
-    {
-        print!("{USAGE}");
-        std::process::exit(0);
-    }
     let mut binary: Option<PathBuf> = None;
     let mut sbom: Option<PathBuf> = None;
     let mut licenses: Option<PathBuf> = None;
@@ -406,6 +506,7 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
     let mut optional_skills_root = PathBuf::from("optional-skills");
     let mut locales_root = PathBuf::from("locales");
     let mut web_dist_root = PathBuf::from("web/dist");
+    let mut seen = HashSet::new();
 
     let mut index = 0;
     while index < tokens.len() {
@@ -415,9 +516,14 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
             Some((flag, value)) => (flag, Some(value)),
             None => (token, None),
         };
+        if matches!(flag, "--help" | "-h") && inline_value.is_none() {
+            return Err(Failure::Help);
+        }
         match flag {
             "--binary" => {
-                binary = Some(PathBuf::from(take_value(
+                binary = Some(PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
                     flag,
                     inline_value,
                     tokens,
@@ -425,7 +531,9 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
                 )?));
             }
             "--sbom" => {
-                sbom = Some(PathBuf::from(take_value(
+                sbom = Some(PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
                     flag,
                     inline_value,
                     tokens,
@@ -433,43 +541,124 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
                 )?));
             }
             "--licenses" => {
-                licenses = Some(PathBuf::from(take_value(
+                licenses = Some(PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
                     flag,
                     inline_value,
                     tokens,
                     &mut index,
                 )?));
             }
-            "--target" => target = Some(take_value(flag, inline_value, tokens, &mut index)?),
-            "--version" => version = Some(take_value(flag, inline_value, tokens, &mut index)?),
+            "--target" => {
+                target = Some(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
+            }
+            "--version" => {
+                version = Some(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
+            }
             "--dist" => {
-                dist = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                dist = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             "--license" => {
-                license = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                license = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             "--notice" => {
-                notice = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                notice = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             "--readme" => {
-                readme = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                readme = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             "--upstream-attribution" => {
-                upstream_attribution =
-                    PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                upstream_attribution = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             "--skills-root" => {
-                skills_root = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                skills_root = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             "--optional-skills-root" => {
-                optional_skills_root =
-                    PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                optional_skills_root = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             "--locales-root" => {
-                locales_root = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                locales_root = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             "--web-dist-root" => {
-                web_dist_root = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+                web_dist_root = PathBuf::from(take_unique_value(
+                    &mut seen,
+                    flag,
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?);
             }
             _ => return Err(Failure::Usage(format!("unrecognized argument `{token}`"))),
         }
@@ -556,7 +745,7 @@ mod tests {
     fn usage_error(list: &[&str]) -> String {
         match parse_sbom_args(&tokens(list)) {
             Err(Failure::Usage(message)) => message,
-            Ok(_) | Err(Failure::Fatal(_) | Failure::Retryable(_)) => {
+            Ok(_) | Err(Failure::Help | Failure::Fatal(_) | Failure::Retryable(_)) => {
                 panic!("expected a usage error")
             }
         }
@@ -572,7 +761,7 @@ mod tests {
     fn package_usage_error(list: &[&str]) -> String {
         match parse_package_args(&tokens(list)) {
             Err(Failure::Usage(message)) => message,
-            Ok(_) | Err(Failure::Fatal(_) | Failure::Retryable(_)) => {
+            Ok(_) | Err(Failure::Help | Failure::Fatal(_) | Failure::Retryable(_)) => {
                 panic!("expected a usage error")
             }
         }
@@ -588,7 +777,16 @@ mod tests {
     fn licenses_usage_error(list: &[&str]) -> String {
         match parse_licenses_args(&tokens(list)) {
             Err(Failure::Usage(message)) => message,
-            Ok(_) | Err(Failure::Fatal(_) | Failure::Retryable(_)) => {
+            Ok(_) | Err(Failure::Help | Failure::Fatal(_) | Failure::Retryable(_)) => {
+                panic!("expected a usage error")
+            }
+        }
+    }
+
+    fn run_usage_error(list: &[&str]) -> String {
+        match run(&tokens(list)) {
+            Err(Failure::Usage(message)) => message,
+            Ok(()) | Err(Failure::Help | Failure::Fatal(_) | Failure::Retryable(_)) => {
                 panic!("expected a usage error")
             }
         }
@@ -719,6 +917,146 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_flags_across_subcommand_parsers() {
+        assert_eq!(
+            usage_error(&["--target", "first", "--target", "second"]),
+            "option `--target` may only be specified once"
+        );
+        assert_eq!(
+            usage_error(&[
+                "--target",
+                "target",
+                "--metadata",
+                "metadata.json",
+                "--output=-",
+                "--output",
+                "sbom.json"
+            ]),
+            "option `--output` may only be specified once"
+        );
+        assert_eq!(
+            usage_error(&[
+                "--target",
+                "target",
+                "--metadata",
+                "metadata.json",
+                "--toolchain",
+                "one.toml",
+                "--toolchain-file",
+                "two.toml"
+            ]),
+            "option `--toolchain-file` may only be specified once"
+        );
+        assert_eq!(
+            licenses_usage_error(&["--metadata", "one.json", "--metadata=two.json"]),
+            "option `--metadata` may only be specified once"
+        );
+        assert_eq!(
+            package_usage_error(&["--version", "1.0.0", "--version=2.0.0"]),
+            "option `--version` may only be specified once"
+        );
+        match parse_verify_sbom_args(&tokens(&["--self-test", "--self-test"])) {
+            Err(Failure::Usage(message)) => {
+                assert_eq!(message, "option `--self-test` may only be specified once");
+            }
+            Ok(_) | Err(Failure::Help | Failure::Fatal(_) | Failure::Retryable(_)) => {
+                panic!("expected a duplicate option error");
+            }
+        }
+
+        let cases = [
+            (
+                &["workspace-version", "--field", "one", "--field=two"][..],
+                "--field",
+            ),
+            (
+                &["release-manifest", "--tag", "one", "--tag=two"][..],
+                "--tag",
+            ),
+            (
+                &["release-id", "--input", "one", "--input=two"][..],
+                "--input",
+            ),
+            (
+                &["verify-draft-assets", "--release-id", "1", "--release-id=2"][..],
+                "--release-id",
+            ),
+            (
+                &["parse-sync-state", "--file", "one", "--file=two"][..],
+                "--file",
+            ),
+            (&["docs-check", "--site", "one", "--site=two"][..], "--site"),
+        ];
+        for (arguments, flag) in cases {
+            assert_eq!(
+                run_usage_error(arguments),
+                format!("option `{flag}` may only be specified once")
+            );
+        }
+    }
+
+    #[test]
+    fn treats_help_as_an_option_only_outside_flag_values() {
+        assert_eq!(
+            usage_error(&[
+                "--target",
+                "target",
+                "--metadata",
+                "metadata.json",
+                "--output",
+                "-h"
+            ]),
+            "option `--output` requires a value"
+        );
+        assert_eq!(
+            run_usage_error(&["release-id", "--tag", "--help"]),
+            "option `--tag` requires a value"
+        );
+        assert_eq!(
+            parsed(&[
+                "--target",
+                "target",
+                "--metadata",
+                "metadata.json",
+                "--output=-h"
+            ])
+            .output,
+            "-h"
+        );
+        assert!(matches!(
+            parse_sbom_args(&tokens(&["--help"])),
+            Err(Failure::Help)
+        ));
+        assert!(matches!(
+            parse_package_args(&tokens(&["-h"])),
+            Err(Failure::Help)
+        ));
+        assert!(matches!(
+            run(&tokens(&["release-id", "--help"])),
+            Err(Failure::Help)
+        ));
+    }
+
+    #[test]
+    fn sanitizes_control_sequences_in_reported_cli_errors() {
+        let raw = "--bad\u{1b}[31m\r\n\u{009b}\u{0007}";
+        let failure = match parse_sbom_args(&tokens(&[raw])) {
+            Err(failure @ Failure::Usage(_)) => failure,
+            Ok(_) | Err(Failure::Help | Failure::Fatal(_) | Failure::Retryable(_)) => {
+                panic!("expected an unknown option error");
+            }
+        };
+        let (_, output) = failure.report_output();
+        assert_eq!(
+            output,
+            format!(
+                "hermes-xtask: unrecognized argument \
+                 `--bad\\x1b[31m\\r\\n\\u{{009b}}\\x07`\n\n{USAGE}"
+            )
+        );
+    }
+
+    #[test]
     fn dispatches_subcommands() {
         assert!(run(&tokens(&["sbom", "--target"])).is_err());
         assert!(run(&tokens(&["verify-sbom"])).is_err());
@@ -752,7 +1090,7 @@ mod tests {
         for bad in cases {
             match parse_verify_sbom_args(&tokens(bad)) {
                 Err(Failure::Usage(_)) => {}
-                Ok(_) | Err(Failure::Fatal(_) | Failure::Retryable(_)) => {
+                Ok(_) | Err(Failure::Help | Failure::Fatal(_) | Failure::Retryable(_)) => {
                     panic!("expected a usage error for {bad:?}");
                 }
             }

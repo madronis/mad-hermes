@@ -160,6 +160,38 @@ impl ToolResult {
     }
 }
 
+/// The workspace paths one LANDED `write_file` / `patch_file` call changed, or
+/// `None` when the call is not a landed file mutation.
+///
+/// A landed call is one whose result is not an error: a denied, mismatched, or
+/// otherwise failed edit records nothing. The path is the resolved target the
+/// tool reports in its result metadata, falling back to the path the model
+/// requested. Pure parsing — the filesystem is never touched here, so a hosted
+/// caller can inspect the outcome before deciding whether host bookkeeping may
+/// resolve anything.
+#[must_use]
+pub fn landed_file_mutation_paths(
+    tool_name: &str,
+    args: &serde_json::Value,
+    result: &ToolResult,
+) -> Option<Vec<std::path::PathBuf>> {
+    if result.is_error
+        || !matches!(
+            crate::registry::canonical_tool_name(tool_name),
+            "write_file" | "patch_file"
+        )
+    {
+        return None;
+    }
+    let resolved = result
+        .metadata
+        .get("path")
+        .and_then(serde_json::Value::as_str);
+    let requested = args.get("path").and_then(serde_json::Value::as_str);
+    let path = resolved.or(requested)?;
+    Some(vec![std::path::PathBuf::from(path)])
+}
+
 /// Classification of a tool's output for redaction purposes.
 ///
 /// General output may be scrubbed with the full assignment grammar, while file
@@ -206,4 +238,82 @@ pub trait Tool: Send + Sync {
     /// Validate and execute the tool with `args`.
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext)
     -> HermesResult<ToolResult>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landed_file_mutation_paths_keeps_only_landed_write_tools() {
+        let landed = ToolResult {
+            output: "wrote 5 bytes".to_owned(),
+            is_error: false,
+            metadata: serde_json::json!({"path": "/workspace/notes.txt", "bytes_written": 5}),
+        };
+        assert_eq!(
+            landed_file_mutation_paths(
+                "write_file",
+                &serde_json::json!({"path": "notes.txt", "content": "hello"}),
+                &landed,
+            ),
+            Some(vec![std::path::PathBuf::from("/workspace/notes.txt")])
+        );
+        // Upstream aliases normalize to their canonical tool first.
+        assert_eq!(
+            landed_file_mutation_paths("patch", &serde_json::json!({"path": "notes.txt"}), &landed,),
+            Some(vec![std::path::PathBuf::from("/workspace/notes.txt")])
+        );
+
+        // A failed edit records nothing, whatever the tool named.
+        let failed = ToolResult {
+            output: "Could not find match for old_text".to_owned(),
+            is_error: true,
+            metadata: serde_json::json!({"path": "/workspace/notes.txt"}),
+        };
+        assert_eq!(
+            landed_file_mutation_paths(
+                "write_file",
+                &serde_json::json!({"path": "notes.txt"}),
+                &failed,
+            ),
+            None
+        );
+
+        // A non-mutating tool records nothing even on success.
+        let read = ToolResult::ok("file contents");
+        assert_eq!(
+            landed_file_mutation_paths(
+                "read_file",
+                &serde_json::json!({"path": "notes.txt"}),
+                &read,
+            ),
+            None
+        );
+
+        // Without a resolved target the requested path stands in.
+        let bare = ToolResult {
+            output: "wrote 5 bytes".to_owned(),
+            is_error: false,
+            metadata: serde_json::Value::Null,
+        };
+        assert_eq!(
+            landed_file_mutation_paths(
+                "write_file",
+                &serde_json::json!({"path": "requested.txt"}),
+                &bare,
+            ),
+            Some(vec![std::path::PathBuf::from("requested.txt")])
+        );
+
+        // No path anywhere records nothing.
+        assert_eq!(
+            landed_file_mutation_paths(
+                "write_file",
+                &serde_json::json!({"content": "hello"}),
+                &bare,
+            ),
+            None
+        );
+    }
 }

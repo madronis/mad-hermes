@@ -4682,6 +4682,32 @@ mod tests {
     }
 
     #[test]
+    fn extract_media_markers_ignores_inline_code_and_backticked_paths() {
+        use super::{extract_media_markers, extract_safe_media_markers};
+
+        // Paths inside inline-code spans are never auto-attached: a marker
+        // must start a whitespace-delimited token, so a backtick immediately
+        // before `MEDIA:` disqualifies it.
+        let (cleaned, media) = extract_media_markers(
+            "see `MEDIA:/tmp/secret.png` and `MEDIA:`~/.ssh/id_rsa` in the notes",
+        );
+        assert_eq!(
+            cleaned,
+            "see `MEDIA:/tmp/secret.png` and `MEDIA:`~/.ssh/id_rsa` in the notes"
+        );
+        assert!(media.is_empty(), "{media:?}");
+
+        // The path-safety denylist still applies to markers that do extract:
+        // home credentials and parent-directory components are dropped.
+        let (cleaned, media) = extract_safe_media_markers(
+            "MEDIA:~/.ssh/id_rsa\nMEDIA:/tmp/../etc/passwd\nMEDIA:/tmp/chart.png",
+            None,
+        );
+        assert_eq!(cleaned, "");
+        assert_eq!(media, vec!["/tmp/chart.png".to_owned()]);
+    }
+
+    #[test]
     fn filter_safe_media_markers_refuses_home_credentials_and_keeps_safe_targets() {
         use super::{extract_media_markers, filter_safe_media_markers};
 

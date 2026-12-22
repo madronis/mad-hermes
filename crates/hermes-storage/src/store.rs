@@ -62,6 +62,33 @@ const MAX_WEBHOOK_PLATFORM_BYTES: usize = 64;
 const MAX_WEBHOOK_EVENT_ID_BYTES: usize = 256;
 /// Maximum UTF-8 bytes retained for one durable webhook response.
 pub const MAX_WEBHOOK_REPLY_BYTES: usize = 256 * 1024;
+
+/// The prefix that marks a local session's logical owner id (`local-<hash>`).
+///
+/// A bound local session stores its owner id in the row's origin `chat_id`
+/// column; compression and reset segments inherit that id, so every row of one
+/// local conversation names the same logical owner.
+pub const LOCAL_OWNER_PREFIX: &str = "local-";
+
+/// Creation labels whose session rows are local-surface conversations (the
+/// upstream legacy-local set plus the canonical `local` label).
+///
+/// A hosted-room member (`bot_room`) or a cron job runs on a local session
+/// whose row keeps that label instead of `local`, so the row's local owner
+/// `chat_id` decides owner resolution, never the label alone.
+pub const LOCAL_SESSION_SOURCES: &[&str] = &[
+    "cli", "tui", "gui", "desktop", "oneshot", "tool", "acp", "local",
+];
+
+/// Bound on the parent walk that proves a segment row belongs to the lineage
+/// its claimed owner names. A longer (or cyclic) chain is not lineage evidence.
+const MAX_SEGMENT_LINEAGE_HOPS: usize = 1_024;
+
+/// Named refusal for a row that copied a local owner id no lineage of its owns.
+///
+/// A constant message: the refusal never echoes the row id, the claimed owner,
+/// or any stored path.
+const LOCAL_SEGMENT_REFUSED: &str = "session segment is not available on this storage";
 const MAX_LIKE_SNIPPET_CHARS: usize = 240;
 
 /// Default lease duration (seconds) held while a claimed cron job is in flight.
@@ -1354,6 +1381,72 @@ impl StateStore {
             .query_map(params![parent.as_str()], session_from_row)
             .storage()?;
         rows.collect::<rusqlite::Result<Vec<_>>>().storage()
+    }
+
+    /// The logical owner of a local session segment, or the requested id
+    /// unchanged.
+    ///
+    /// A session list or history picker can hand a client the physical id of a
+    /// compression or reset segment; the creation receipt lives on the logical
+    /// owner (the row's `local-` origin `chat_id`), so a read by the segment id
+    /// resolves the owner first — the mapping `session.resume` applies —
+    /// instead of restoring the segment. Reads only: an unbound legacy row
+    /// that is not a `local-` session stays unchanged and is never adopted.
+    /// A row outside the owner's lineage that copied its `chat_id` is refused
+    /// by name (a [`HermesError::NotFound`] refusal, never a storage fault).
+    pub fn local_segment_owner(&self, session_id: &SessionId) -> HermesResult<SessionId> {
+        let Some(row) = self.get_session(session_id)? else {
+            return Ok(session_id.clone());
+        };
+        let origin = self.get_session_origin(session_id)?;
+        let owner = origin
+            .and_then(|origin| origin.chat_id)
+            .map_or_else(String::new, |chat_id| chat_id.trim().to_owned());
+        // A hosted-room member (bot_room) or a cron job runs on a local session
+        // whose row carries that label instead of `local`, so the row's local
+        // owner chat_id decides, as session authorization already does.
+        let local_row = owner.starts_with(LOCAL_OWNER_PREFIX)
+            || LOCAL_SESSION_SOURCES.contains(&row.platform.trim());
+        if !local_row {
+            return Ok(session_id.clone());
+        }
+        if !owner.is_empty() && session_id.as_str() == owner {
+            // The caller already names the owner: a compression tip outside
+            // its receipt's lineage is still the read's own business, as
+            // before this mapping. Without this early return a pre-adoption
+            // tip would be refused instead of read.
+            return Ok(session_id.clone());
+        }
+        if !owner.starts_with(LOCAL_OWNER_PREFIX) {
+            return Ok(session_id.clone()); // an unbound legacy row: read paths never adopt it
+        }
+        // A copied chat_id is not evidence that this row belongs to the owner's
+        // lineage: the parent walk must reach the owner the id names.
+        if !self.segment_lineage_reaches(session_id, &owner)? {
+            return Err(HermesError::NotFound(LOCAL_SEGMENT_REFUSED.to_owned()));
+        }
+        Ok(SessionId(owner))
+    }
+
+    /// Whether walking `session_id`'s `parent_session_id` chain reaches `owner`.
+    ///
+    /// The chain is bounded by [`MAX_SEGMENT_LINEAGE_HOPS`]; a longer or cyclic
+    /// chain is not lineage evidence, and a missing row ends the walk.
+    fn segment_lineage_reaches(&self, session_id: &SessionId, owner: &str) -> HermesResult<bool> {
+        let mut current = session_id.clone();
+        for _ in 0..MAX_SEGMENT_LINEAGE_HOPS {
+            if current.as_str() == owner {
+                return Ok(true);
+            }
+            match self.get_session(&current)? {
+                Some(row) => match row.parent_session_id {
+                    Some(parent) => current = parent,
+                    None => return Ok(false),
+                },
+                None => return Ok(false),
+            }
+        }
+        Ok(false)
     }
 
     /// Commit a first-write-wins stop marker for one existing parent session.
@@ -9444,6 +9537,163 @@ mod sender_scope_tests {
                 .set_session_origin(&missing, &SessionOrigin::default())
                 .unwrap()
         );
+    }
+
+    /// A local conversation of a hosted room or a cron job, rotated once by a
+    /// reset: the creation receipt stays on the owner while the route and the
+    /// session list move to the fresh segment.
+    fn seeded_local_conversation(store: &StateStore, owner: &str, label: &str) {
+        let owner_id = SessionId(owner.to_owned());
+        let mut owner_row = seeded_session(owner, label);
+        owner_row.parent_session_id = None;
+        store.create_session(&owner_row).unwrap();
+        store
+            .set_session_origin(
+                &owner_id,
+                &SessionOrigin {
+                    user_id: Some("owner".to_owned()),
+                    chat_id: Some(owner.to_owned()),
+                    chat_type: Some("dm".to_owned()),
+                },
+            )
+            .unwrap();
+        let mut segment = seeded_session("reset-segment", label);
+        segment.parent_session_id = Some(owner_id.clone());
+        store.create_session(&segment).unwrap();
+        store
+            .set_session_origin(
+                &SessionId("reset-segment".to_owned()),
+                &SessionOrigin {
+                    user_id: Some("owner".to_owned()),
+                    chat_id: Some(owner.to_owned()),
+                    chat_type: Some("dm".to_owned()),
+                },
+            )
+            .unwrap();
+        // A compression chain continues the lineage: the newest segment is a
+        // child of the reset segment.
+        let mut child = seeded_session("compression-tip", label);
+        child.parent_session_id = Some(SessionId("reset-segment".to_owned()));
+        store.create_session(&child).unwrap();
+        store
+            .set_session_origin(
+                &SessionId("compression-tip".to_owned()),
+                &SessionOrigin {
+                    user_id: Some("owner".to_owned()),
+                    chat_id: Some(owner.to_owned()),
+                    chat_type: Some("dm".to_owned()),
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn local_segment_owner_maps_room_and_cron_segments_to_their_owner() -> HermesResult<()> {
+        for label in ["local", "bot_room", "cron"] {
+            let store = StateStore::open_in_memory()?;
+            let owner = "local-4f9a2c";
+            seeded_local_conversation(&store, owner, label);
+            // A hosted-room member (bot_room) or a cron job runs on a local
+            // session whose row carries that label instead of `local`, so the
+            // row's local owner chat id decides, as authorization already does.
+            for segment in ["reset-segment", "compression-tip"] {
+                assert_eq!(
+                    store.local_segment_owner(&SessionId(segment.to_owned()))?,
+                    SessionId(owner.to_owned()),
+                    "label {label}, segment {segment}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_by_the_owner_id_keeps_an_unadopted_tip_as_the_reads_own_business() -> HermesResult<()>
+    {
+        let store = StateStore::open_in_memory()?;
+        let owner = "local-9c1d77";
+        seeded_local_conversation(&store, owner, "local");
+        // The caller already names the owner: a compression tip outside the
+        // receipt's lineage is still the read's own business. Without the
+        // early return the owner-named read would be refused during
+        // pre-adoption instead of reading its own target.
+        assert_eq!(
+            store.local_segment_owner(&SessionId(owner.to_owned()))?,
+            SessionId(owner.to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_fork_that_copied_the_owner_chat_id_is_no_alias() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let owner = "local-5ab301";
+        seeded_local_conversation(&store, owner, "local");
+        // A fork keeps the copied chat id but has no parent in the owner's
+        // lineage: it is refused by name, never an internal error.
+        let mut fork = seeded_session("stray-fork", "local");
+        fork.parent_session_id = None;
+        store.create_session(&fork)?;
+        store.set_session_origin(
+            &SessionId("stray-fork".to_owned()),
+            &SessionOrigin {
+                user_id: Some("owner".to_owned()),
+                chat_id: Some(owner.to_owned()),
+                chat_type: Some("dm".to_owned()),
+            },
+        )?;
+        match store.local_segment_owner(&SessionId("stray-fork".to_owned())) {
+            Err(HermesError::NotFound(reason)) => {
+                assert!(
+                    !reason.contains(owner),
+                    "refusal must not echo the owner id"
+                );
+                assert!(!reason.contains("stray-fork"));
+            }
+            other => panic!("expected a named storage refusal, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_segment_owner_keeps_unrelated_and_unbound_rows_unchanged() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        // A messaging row is not a local session: its platform chat id never
+        // maps, whatever it stores.
+        store.create_session(&seeded_session("telegram-chat", "telegram"))?;
+        store.set_session_origin(
+            &SessionId("telegram-chat".to_owned()),
+            &SessionOrigin {
+                user_id: Some("111".to_owned()),
+                chat_id: Some("-100".to_owned()),
+                chat_type: Some("group".to_owned()),
+            },
+        )?;
+        assert_eq!(
+            store.local_segment_owner(&SessionId("telegram-chat".to_owned()))?,
+            SessionId("telegram-chat".to_owned())
+        );
+        // An unbound legacy local row (no local- owner id) is never adopted by
+        // a read path.
+        store.create_session(&seeded_session("legacy-cli", "cli"))?;
+        store.set_session_origin(
+            &SessionId("legacy-cli".to_owned()),
+            &SessionOrigin {
+                user_id: Some("owner".to_owned()),
+                chat_id: Some("room-42".to_owned()),
+                chat_type: Some("dm".to_owned()),
+            },
+        )?;
+        assert_eq!(
+            store.local_segment_owner(&SessionId("legacy-cli".to_owned()))?,
+            SessionId("legacy-cli".to_owned())
+        );
+        // A row that does not exist stays unchanged as well.
+        assert_eq!(
+            store.local_segment_owner(&SessionId("missing".to_owned()))?,
+            SessionId("missing".to_owned())
+        );
+        Ok(())
     }
 
     #[test]

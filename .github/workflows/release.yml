@@ -175,7 +175,9 @@ jobs:
     name: build (${{ matrix.target }})
     needs: dashboard
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # Linux targets build the release binary three times: once to ship and
+    # twice for the reproducibility check.
+    timeout-minutes: 150
     permissions:
       contents: read
     strategy:
@@ -363,6 +365,13 @@ jobs:
       # workspace so every published binary is reproducible from pinned inputs.
       - name: Build release binary
         run: cargo build --release --locked --bin hermes --target "$TARGET"
+
+      # Two more clean builds of this checkout, each in an empty target
+      # directory, must produce byte-identical binaries and archives; any
+      # difference fails this target before it is packaged or signed.
+      - name: Verify reproducible build (fail-closed)
+        if: runner.os == 'Linux'
+        run: bash scripts/check-reproducible-build.sh --target "$TARGET" --work-dir "$RUNNER_TEMP"
 
       - name: Verify the macOS binary (fail-closed)
         # Apple silicon refuses to start unsigned code. The linker signs arm64
