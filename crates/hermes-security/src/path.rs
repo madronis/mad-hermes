@@ -31,6 +31,8 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::sync::Arc;
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -426,16 +428,35 @@ impl PathPolicy {
     /// (absolute paths) or the current directory (relative paths) with
     /// `openat(..., O_DIRECTORY | O_NOFOLLOW)`, creating missing components with
     /// `mkdirat(..., 0o700)` and re-opening on an `EEXIST` race. The final leaf is
-    /// opened or created with mode `0o700`, tightened with `fchmod(0o700)`, and
-    /// verified to carry no group or other permission bits.
+    /// opened or created with mode `0o700`, verified to be owned by the current
+    /// effective UID, tightened with `fchmod(0o700)`, and verified to carry no
+    /// group or other permission bits.
     ///
     /// # Errors
     ///
-    /// Returns an error if `path` is empty, names `/`, has a non-normal leaf or a
-    /// `..` parent component, traverses a symbolic link, is not a directory, or
-    /// any filesystem operation fails.
+    /// Returns [`HermesError::Security`] when the leaf is owned by another UID,
+    /// retains group or other permission bits, or traverses/names a symbolic
+    /// link, [`HermesError::Validation`] when `path` is empty, names `/`, has a
+    /// non-normal leaf or a `..` parent component, or is not a directory, and
+    /// [`HermesError::Io`] for every other filesystem failure.
     #[cfg(unix)]
-    pub fn open_or_create_private_dir(path: &Path) -> std::io::Result<OwnedFd> {
+    pub fn open_or_create_private_dir(path: &Path) -> HermesResult<OwnedFd> {
+        match Self::open_or_create_private_dir_io(path) {
+            Ok(dir_fd) => Ok(dir_fd),
+            Err(error) => match error.kind() {
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidData => {
+                    Err(HermesError::Security(error.to_string()))
+                }
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotADirectory => {
+                    Err(HermesError::Validation(error.to_string()))
+                }
+                _ => Err(HermesError::Io(error)),
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    fn open_or_create_private_dir_io(path: &Path) -> std::io::Result<OwnedFd> {
         let bytes = path.as_os_str().as_bytes();
         let mut trimmed_len = bytes.len();
         while trimmed_len > 1 && bytes[trimmed_len - 1] == b'/' {
@@ -534,6 +555,20 @@ impl PathPolicy {
                 std::io::ErrorKind::NotADirectory,
                 format!(
                     "private directory leaf '{}' is not a directory",
+                    path.display()
+                ),
+            ));
+        }
+        let dir_file = File::from(dir_fd);
+        let metadata = dir_file.metadata()?;
+        let actual_uid = metadata.uid();
+        let dir_fd = OwnedFd::from(dir_file);
+        let current_uid = rustix::process::geteuid().as_raw();
+        if !private_dir_owner_matches(actual_uid, current_uid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "private directory leaf '{}' is owned by uid {actual_uid}, not the current effective uid {current_uid}",
                     path.display()
                 ),
             ));
@@ -2212,6 +2247,11 @@ fn private_dir_component_error(
 }
 
 #[cfg(unix)]
+fn private_dir_owner_matches(actual_uid: u32, expected_uid: u32) -> bool {
+    actual_uid == expected_uid
+}
+
+#[cfg(unix)]
 fn open_regular_file_at(
     parent_fd: BorrowedFd<'_>,
     name: &OsStr,
@@ -2524,10 +2564,9 @@ mod tests {
                         invalid.display()
                     )
                 });
-            assert_eq!(
-                error.kind(),
-                std::io::ErrorKind::InvalidInput,
-                "unexpected error kind for {}: {error}",
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "unexpected error for {}: {error:?}",
                 invalid.display()
             );
         }
@@ -2592,13 +2631,62 @@ mod tests {
         let error = PathPolicy::open_or_create_private_dir(&linked_leaf)
             .err()
             .unwrap_or_else(|| panic!("accepted a symlinked private directory leaf"));
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "unexpected error for symlinked leaf: {error:?}"
+        );
         let outside_mode = std::fs::metadata(&outside)
             .unwrap_or_else(|error| panic!("stat outside directory: {error}"))
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(outside_mode, 0o755, "symlink leaf target was modified");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_or_create_private_dir_rejects_a_foreign_owned_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let target = directory.path().join("foreign-owned");
+        std::fs::create_dir(&target)
+            .unwrap_or_else(|error| panic!("create foreign-owned directory: {error}"));
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|error| panic!("set foreign-owned directory mode: {error}"));
+
+        let current_uid = rustix::process::geteuid().as_raw();
+        let foreign_uid = current_uid.wrapping_add(1);
+        assert!(private_dir_owner_matches(current_uid, current_uid));
+        assert!(!private_dir_owner_matches(foreign_uid, current_uid));
+        if current_uid != 0 {
+            // An unprivileged test process cannot create a foreign-owned
+            // directory, so the owner comparison above is the portable check.
+            return;
+        }
+
+        // A rootless user namespace can report euid 0 without permitting a
+        // mapping for the next UID; the portable comparison above still ran.
+        let Ok(()) = std::os::unix::fs::chown(&target, Some(foreign_uid), None) else {
+            return;
+        };
+        let error = PathPolicy::open_or_create_private_dir(&target)
+            .err()
+            .unwrap_or_else(|| panic!("accepted a directory owned by another uid"));
+        let message = match error {
+            HermesError::Security(message) => message,
+            other => panic!("expected a security refusal, got {other:?}"),
+        };
+        assert!(
+            message.contains("owned by uid"),
+            "security refusal must explain the owner mismatch: {message}"
+        );
+
+        // Restore ownership so temporary-directory cleanup can remove the tree
+        // even when the test itself is running as root.
+        std::os::unix::fs::chown(&target, Some(current_uid), None)
+            .unwrap_or_else(|error| panic!("restore directory ownership: {error}"));
     }
 
     #[cfg(unix)]
@@ -2619,7 +2707,10 @@ mod tests {
         let error = PathPolicy::open_or_create_private_dir(&target)
             .err()
             .unwrap_or_else(|| panic!("accepted a symlinked parent ancestor"));
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "unexpected error for symlinked parent: {error:?}"
+        );
         assert!(
             !real_parent.join("private").exists(),
             "private directory was created through the symlinked ancestor"

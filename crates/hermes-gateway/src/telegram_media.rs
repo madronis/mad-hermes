@@ -503,18 +503,19 @@ impl TelegramMediaCache {
         #[cfg(unix)]
         let (root_fd, pinned_root) = {
             let root_fd = PathPolicy::open_or_create_private_dir(root).map_err(|error| {
-                match error.kind() {
-                    ErrorKind::InvalidData => TelegramMediaCacheError::Security(format!(
-                        "Telegram media cache root '{}' failed its descriptor safety check: {error}",
+                match error {
+                    HermesError::Security(message) => TelegramMediaCacheError::Security(format!(
+                        "Telegram media cache root '{}' failed its descriptor safety check: {message}",
                         root.display()
                     )),
-                    ErrorKind::InvalidInput | ErrorKind::NotADirectory => {
+                    HermesError::Validation(message) => {
                         TelegramMediaCacheError::InvalidRoot(format!(
-                            "Telegram media cache root '{}' must be a directory: {error}",
+                            "Telegram media cache root '{}' must be a directory: {message}",
                             root.display()
                         ))
                     }
-                    _ => TelegramMediaCacheError::Io(error),
+                    HermesError::Io(error) => TelegramMediaCacheError::Io(error),
+                    other => TelegramMediaCacheError::Io(std::io::Error::other(other.to_string())),
                 }
             })?;
             let root_file = File::from(root_fd);

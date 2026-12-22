@@ -31,6 +31,20 @@ const HERMES_CONTAINER_HOME: &str = "/root/.hermes";
 const NO_FALLBACK_NOTE: &str = "Not reachable; it will not run elsewhere.";
 
 const HOST_CWD_FALLBACK_MOUNTS: [&str; 3] = ["/host-cwd", "/host-cwd-2", "/host-cwd-3"];
+
+fn is_boundary_control_or_bidi(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
 const CACHE_SUBPATHS: [&str; 13] = [
     "cache/documents",
     "cache/images",
@@ -235,14 +249,14 @@ impl Default for ExtraArgs {
     }
 }
 
-enum ParsedMount<'a> {
-    Target { target: &'a str, read_only: bool },
+enum ParsedMount {
+    Target { target: String, read_only: bool },
     Skip,
     Unreadable,
 }
 
-struct VolumeSpec<'a> {
-    target: &'a str,
+struct VolumeSpec {
+    target: String,
     read_only: bool,
 }
 
@@ -632,7 +646,7 @@ fn network_policy_for_mode(mode: &str) -> Option<NetworkPolicy> {
     }
 }
 
-fn parse_mount_target<'a>(flag: &str, value: Option<&'a str>) -> ParsedMount<'a> {
+fn parse_mount_target(flag: &str, value: Option<&str>) -> ParsedMount {
     let Some(value) = value.filter(|value| !value.is_empty()) else {
         return ParsedMount::Unreadable;
     };
@@ -648,7 +662,7 @@ fn parse_mount_target<'a>(flag: &str, value: Option<&'a str>) -> ParsedMount<'a>
 
     if value
         .chars()
-        .any(|character| matches!(character, '"' | '\\' | '\r' | '\n'))
+        .any(|character| matches!(character, '"' | '\\') || is_boundary_control_or_bidi(character))
     {
         return ParsedMount::Unreadable;
     }
@@ -707,7 +721,11 @@ fn parse_mount_target<'a>(flag: &str, value: Option<&'a str>) -> ParsedMount<'a>
     let Some(target) = target else {
         return ParsedMount::Unreadable;
     };
-    if !target.starts_with('/') || target.chars().any(char::is_control) {
+    if !target.starts_with('/') || target.chars().any(is_boundary_control_or_bidi) {
+        return ParsedMount::Unreadable;
+    }
+    let target = normalize_mount_target(target);
+    if target == "/" {
         return ParsedMount::Unreadable;
     }
     ParsedMount::Target {
@@ -724,8 +742,8 @@ fn parse_mount_read_only(value: &str) -> Option<bool> {
     }
 }
 
-fn parse_volume_spec(spec: &str) -> Option<VolumeSpec<'_>> {
-    if spec.chars().any(char::is_control) {
+fn parse_volume_spec(spec: &str) -> Option<VolumeSpec> {
+    if spec.chars().any(is_boundary_control_or_bidi) {
         return None;
     }
     let spec = spec.trim();
@@ -752,7 +770,11 @@ fn parse_volume_spec(spec: &str) -> Option<VolumeSpec<'_>> {
         (index, last)
     };
     let target = *parts.get(target_index)?;
-    if target.len() <= 1 || !target.starts_with('/') || target.chars().any(char::is_control) {
+    if !target.starts_with('/') || target.chars().any(is_boundary_control_or_bidi) {
+        return None;
+    }
+    let target = normalize_mount_target(target);
+    if target == "/" {
         return None;
     }
     let host = parts.get(..target_index)?.join(":");
@@ -785,9 +807,31 @@ fn parse_volume_mode(mode: &str) -> Option<bool> {
     }
 }
 
-fn normalize_mount_target(target: &str) -> &str {
-    let trimmed = target.trim_end_matches('/');
-    if trimmed.is_empty() { "/" } else { trimmed }
+fn normalize_mount_target(target: &str) -> String {
+    // Docker canonicalizes bind mount targets with Go's `filepath.Clean`, so a
+    // lexical POSIX clean must happen before any root-target check. Collapse
+    // repeated separators, drop `.` segments, and pop a parent on `..`, clamped
+    // at the root.
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in target.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    let mut normalized = String::with_capacity(target.len());
+    for segment in segments {
+        normalized.push('/');
+        normalized.push_str(segment);
+    }
+    if normalized.is_empty() {
+        "/".to_owned()
+    } else {
+        normalized
+    }
 }
 
 fn container_mount_taken(specs: &[String], extra: &ExtraArgs, mount: &str) -> bool {
@@ -795,19 +839,29 @@ fn container_mount_taken(specs: &[String], extra: &ExtraArgs, mount: &str) -> bo
     specs
         .iter()
         .filter_map(|spec| parse_volume_spec(spec.as_str()))
-        .any(|parsed| normalize_mount_target(parsed.target) == wanted)
+        .any(|parsed| normalize_mount_target(&parsed.target) == wanted)
         || extra
             .mounts
             .iter()
             .any(|parsed| normalize_mount_target(&parsed.target) == wanted)
 }
 
-fn free_host_cwd_mount(specs: &[String], extra: &ExtraArgs) -> &'static str {
-    HOST_CWD_FALLBACK_MOUNTS
+fn free_host_cwd_mount(specs: &[String], extra: &ExtraArgs) -> String {
+    if let Some(candidate) = HOST_CWD_FALLBACK_MOUNTS
         .iter()
         .copied()
         .find(|candidate| !container_mount_taken(specs, extra, candidate))
-        .unwrap_or(HOST_CWD_FALLBACK_MOUNTS[2])
+    {
+        return candidate.to_owned();
+    }
+    let mut index = 4_u64;
+    loop {
+        let candidate = format!("/host-cwd-{index}");
+        if !container_mount_taken(specs, extra, &candidate) {
+            return candidate;
+        }
+        index = index.saturating_add(1);
+    }
 }
 
 fn docker_mounts(config: &DockerBoundaryConfig, extra: &ExtraArgs) -> Option<Vec<MountInfo>> {
@@ -816,7 +870,7 @@ fn docker_mounts(config: &DockerBoundaryConfig, extra: &ExtraArgs) -> Option<Vec
         let target = if container_mount_taken(&config.docker_volumes, extra, "/workspace") {
             free_host_cwd_mount(&config.docker_volumes, extra)
         } else {
-            "/workspace"
+            "/workspace".to_owned()
         };
         mounts.push(MountInfo::new(target, false, false));
     }
@@ -899,7 +953,7 @@ pub fn format_boundary_summary(facts: &BoundaryFacts) -> String {
         lines.push(format!("Note: {note}"));
     }
     for line in &mut lines {
-        line.retain(|character| !character.is_control());
+        line.retain(|character| !is_boundary_control_or_bidi(character));
     }
     lines.join("\n")
 }
@@ -1879,7 +1933,10 @@ mod tests {
 
     #[test]
     fn control_chars_in_mounts_fail_closed_and_summaries_strip_them() {
-        for control in ['\n', '\r', '\0', '\x1b', '\t'] {
+        for control in [
+            '\n', '\r', '\0', '\x1b', '\t', '\u{2028}', '\u{2029}', '\u{202A}', '\u{202E}',
+            '\u{2066}', '\u{2069}', '\u{200E}', '\u{200F}', '\u{061C}',
+        ] {
             let volume = format!("/host/source:/host/target{control}");
             let mount = format!("type=bind,source=/host/source,target=/host/target{control}");
             for args in [
@@ -1900,20 +1957,93 @@ mod tests {
         let config = config_with_args(&[], false);
         let mut facts = derive_boundary_facts("docker", Some(&config), false, None);
         facts.mounts = vec![MountInfo::new(
-            "/host/safe\nNetwork: unrestricted\r\x1b[31m",
+            "/host/safe\nNetwork: unrestricted\r\x1b[31m\u{2028}\u{202E}spoofed\u{2069}",
             false,
             false,
         )];
-        facts.notes.push("safe\nNote: spoofed\0".to_owned());
+        facts
+            .notes
+            .push("safe\nNote: spoofed\0\u{2029}\u{061C}".to_owned());
         let summary = format_boundary_summary(&facts);
         assert_eq!(summary.lines().count(), 5);
         assert!(
             summary
                 .chars()
-                .all(|character| character == '\n' || !character.is_control())
+                .all(|character| character == '\n' || !is_boundary_control_or_bidi(character))
         );
         assert!(!summary.contains("\nNetwork: unrestricted"));
         assert!(!summary.contains("\nNote: spoofed"));
+    }
+
+    #[test]
+    fn root_mount_targets_fail_closed() {
+        for args in [
+            vec!["--volume".to_owned(), "/host/source:/".to_owned()],
+            vec![
+                "--mount".to_owned(),
+                "type=bind,source=/host/source,target=/".to_owned(),
+            ],
+            vec![
+                "--mount".to_owned(),
+                "type=bind,src=/x,target=/.".to_owned(),
+            ],
+            vec![
+                "--mount".to_owned(),
+                "type=bind,src=/x,target=//".to_owned(),
+            ],
+            vec![
+                "--mount".to_owned(),
+                "type=bind,src=/x,target=/tmp/..".to_owned(),
+            ],
+            vec!["--volume".to_owned(), "/x:/.".to_owned()],
+            vec!["--volume".to_owned(), "/x:/tmp/..".to_owned()],
+        ] {
+            let config = DockerBoundaryConfig {
+                docker_extra_args: args,
+                container_persistent: false,
+                ..DockerBoundaryConfig::default()
+            };
+            let facts = derive_boundary_facts("docker", Some(&config), false, None);
+            assert_eq!(facts.mounts.len(), 0);
+            assert!(facts.notes.join(" ").contains("cannot be listed"));
+        }
+
+        assert_eq!(
+            normalize_mount_target("/workspace/sub/../work"),
+            "/workspace/work"
+        );
+        let parsed = parse_volume_spec("/x:/workspace/sub/../work").unwrap();
+        assert_eq!(parsed.target, "/workspace/work");
+    }
+
+    #[test]
+    fn host_cwd_fallback_keeps_counting_when_static_names_are_claimed() {
+        let config = DockerBoundaryConfig {
+            docker_volumes: vec![
+                "/srv:/workspace".to_owned(),
+                "/srv:/host-cwd".to_owned(),
+                "/srv:/host-cwd-2".to_owned(),
+                "/srv:/host-cwd-3".to_owned(),
+            ],
+            container_persistent: false,
+            cwd: "/host/project".to_owned(),
+            ..DockerBoundaryConfig::default()
+        };
+        let facts = derive_boundary_facts("docker", Some(&config), false, None);
+        assert_eq!(targets(&facts)[0], "/host-cwd-4");
+
+        let with_numbered = DockerBoundaryConfig {
+            docker_volumes: vec![
+                "/srv:/workspace".to_owned(),
+                "/srv:/host-cwd".to_owned(),
+                "/srv:/host-cwd-2".to_owned(),
+                "/srv:/host-cwd-3".to_owned(),
+                "/srv:/host-cwd-4".to_owned(),
+            ],
+            ..config
+        };
+        let facts = derive_boundary_facts("docker", Some(&with_numbered), false, None);
+        assert_eq!(targets(&facts)[0], "/host-cwd-5");
     }
 
     #[test]
