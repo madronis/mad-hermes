@@ -20,10 +20,17 @@ pub enum ApprovalMode {
     #[default]
     Ask,
     /// Allow read-only operations automatically; refuse or ask for mutations.
+    ///
+    /// Upstream configs spell this mode `manual`.
+    #[serde(alias = "manual")]
     Safe,
     /// Auto-allow low-risk dev commands; prompt on destructive/network/privilege patterns.
     Smart,
     /// Auto-approve all non-forbidden tool calls (non-interactive automation).
+    ///
+    /// Upstream configs spell this mode `off`; explicit `deny` rules and the
+    /// hard forbidden floor still apply.
+    #[serde(alias = "off")]
     Yolo,
 }
 
@@ -840,13 +847,16 @@ impl Default for DisplayConfig {
 
 /// Approval gate configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ApprovalConfig {
     /// Active approval mode.
     pub mode: ApprovalMode,
     /// Additional regex patterns always allowed without prompt.
     pub allow_patterns: Vec<String>,
     /// Additional regex patterns always denied (fail-closed).
+    ///
+    /// Upstream configs spell this list `deny`.
+    #[serde(alias = "deny")]
     pub deny_patterns: Vec<String>,
     /// Keep the permanent `Always` option on shared-chat approvals.
     ///
@@ -865,6 +875,40 @@ pub struct ApprovalConfig {
         deserialize_with = "deserialize_approval_approvers"
     )]
     pub approvers: Vec<String>,
+    /// Retain the upstream `approvers_only` hint that only `approvers` may
+    /// answer a shared-chat approval.
+    ///
+    /// The `approvers` list is authoritative at evaluation time; the hint is
+    /// preserved so an upstream document round-trips without dropping it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approvers_only: bool,
+    /// Upstream `approvals.cron_mode` policy retained verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron_mode: Option<String>,
+    /// Upstream `approvals.denial_breaker_threshold` retained verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial_breaker_threshold: Option<u32>,
+    /// Upstream `approvals.destructive_slash_confirm` retained verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_slash_confirm: Option<bool>,
+    /// Upstream `approvals.discord_prompt_timeout` in seconds, retained verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_prompt_timeout: Option<u64>,
+    /// Upstream `approvals.mcp_reload_confirm` retained verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_reload_confirm: Option<bool>,
+    /// Upstream `approvals.single_query_mode` policy retained verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_query_mode: Option<String>,
+    /// Upstream `approvals.smart_policy` name retained verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_policy: Option<String>,
+    /// Upstream `approvals.timeout` in seconds, retained verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    /// Upstream `approvals.unattended_mode` policy retained verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended_mode: Option<String>,
     /// Ordered per-tool policy keyed by exact tool name or fnmatch glob.
     ///
     /// Declaration order is preserved so overlapping globs resolve
@@ -1065,6 +1109,16 @@ impl Default for ApprovalConfig {
             deny_patterns: Vec::new(),
             shared_chat_always: true,
             approvers: default_approval_approvers(),
+            approvers_only: false,
+            cron_mode: None,
+            denial_breaker_threshold: None,
+            destructive_slash_confirm: None,
+            discord_prompt_timeout: None,
+            mcp_reload_confirm: None,
+            single_query_mode: None,
+            smart_policy: None,
+            timeout: None,
+            unattended_mode: None,
             tools: Vec::new(),
         }
     }
@@ -3334,6 +3388,66 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(duplicate.contains("duplicate"), "{duplicate}");
+    }
+
+    #[test]
+    fn upstream_approval_modes_and_deny_alias_load() -> HermesResult<()> {
+        let config: HermesConfig = serde_yaml_ng::from_str(concat!(
+            "approvals:\n",
+            "  mode: off\n",
+            "  deny:\n",
+            "    - '^rm -rf /$'\n",
+        ))?;
+        assert_eq!(config.approval.mode, ApprovalMode::Yolo);
+        assert_eq!(config.approval.deny_patterns, vec!["^rm -rf /$".to_owned()]);
+
+        let manual: ApprovalConfig = serde_yaml_ng::from_str("mode: manual\n")?;
+        assert_eq!(manual.mode, ApprovalMode::Safe);
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_approval_section_keys_round_trip() -> HermesResult<()> {
+        let config: ApprovalConfig = serde_yaml_ng::from_str(concat!(
+            "approvers_only: true\n",
+            "cron_mode: deny\n",
+            "denial_breaker_threshold: 3\n",
+            "destructive_slash_confirm: true\n",
+            "discord_prompt_timeout: 300\n",
+            "mcp_reload_confirm: true\n",
+            "single_query_mode: deny\n",
+            "smart_policy: ''\n",
+            "timeout: 300\n",
+            "unattended_mode: deny\n",
+        ))?;
+        assert!(config.approvers_only);
+        assert_eq!(config.cron_mode.as_deref(), Some("deny"));
+        assert_eq!(config.denial_breaker_threshold, Some(3));
+        assert_eq!(config.destructive_slash_confirm, Some(true));
+        assert_eq!(config.discord_prompt_timeout, Some(300));
+        assert_eq!(config.mcp_reload_confirm, Some(true));
+        assert_eq!(config.single_query_mode.as_deref(), Some("deny"));
+        assert_eq!(config.smart_policy.as_deref(), Some(""));
+        assert_eq!(config.timeout, Some(300));
+        assert_eq!(config.unattended_mode.as_deref(), Some("deny"));
+
+        let encoded = serde_yaml_ng::to_string(&config)?;
+        let reparsed: ApprovalConfig = serde_yaml_ng::from_str(&encoded)?;
+        assert_eq!(reparsed, config);
+        Ok(())
+    }
+
+    #[test]
+    fn approval_section_rejects_unknown_keys() {
+        let error = serde_yaml_ng::from_str::<ApprovalConfig>("mode: off\nbogus: true\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown field"), "{error}");
+        let error =
+            serde_yaml_ng::from_str::<HermesConfig>("approvals:\n  mode: off\n  bogus: true\n")
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("unknown field"), "{error}");
     }
 
     #[test]
