@@ -194,6 +194,81 @@ pub fn user_home_dir() -> HermesResult<PathBuf> {
     ))
 }
 
+/// Base directory, relative to the executable's own directory, holding
+/// the runtime assets bundled in a release archive.
+const INSTALLED_SHARE_DIR: &str = "share/hermes";
+
+/// Resolve a runtime asset directory bundled under `share/hermes/` and
+/// installed next to the release binary, e.g. `skills`, `optional-skills`,
+/// or `locales`.
+///
+/// Release archives package the runtime assets under `share/hermes/` and
+/// the installer unpacks them next to the `hermes` binary, so an
+/// installed binary finds them without `HERMES_*` environment overrides.
+/// Both install layouts are probed in order:
+///
+/// 1. `<exe_dir>/share/hermes/<asset>` — assets beside the binary, the
+///    `../share/hermes` sibling of the executable itself;
+/// 2. `<exe_dir>/../share/hermes/<asset>` — a `<prefix>/bin` executable
+///    with a sibling `<prefix>/share/hermes` tree.
+///
+/// `asset` must be a single relative path component. Only an existing
+/// directory reached without traversing a symlink resolves; every other
+/// outcome returns `None` so callers fall back to their configured paths.
+pub fn installed_share_asset_dir(asset: &str) -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    installed_share_asset_dir_from(&executable, asset)
+}
+
+/// Pure variant of [`installed_share_asset_dir`] resolving around
+/// `executable` instead of the current process executable.
+fn installed_share_asset_dir_from(executable: &Path, asset: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let asset_path = Path::new(asset);
+    let mut components = asset_path.components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return None;
+    }
+    let executable_dir = executable.parent()?;
+    let adjacent = executable_dir.join(INSTALLED_SHARE_DIR).join(asset_path);
+    let sibling = executable_dir
+        .parent()
+        .map(|prefix| prefix.join(INSTALLED_SHARE_DIR).join(asset_path));
+    [Some(adjacent), sibling]
+        .into_iter()
+        .flatten()
+        .find(|candidate| is_real_directory(candidate))
+}
+
+/// Whether `path` names an existing directory reachable without
+/// traversing a symlink: every component below the trusted OS prefix
+/// anchor must be a plain directory.
+fn is_real_directory(path: &Path) -> bool {
+    use std::path::Component;
+
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    let (anchor, tail) = split_trusted_os_prefix(path);
+    let mut current = anchor;
+    let mut saw_component = false;
+    for component in tail.components() {
+        match component {
+            Component::Normal(part) => {
+                saw_component = true;
+                current.push(part);
+                if !std::fs::symlink_metadata(&current).is_ok_and(|metadata| metadata.is_dir()) {
+                    return false;
+                }
+            }
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => return false,
+        }
+    }
+    saw_component
+}
+
 /// Split `path` into a canonicalized trusted OS-level prefix anchor and the
 /// remaining relative tail whose components must all be validated with
 /// `O_NOFOLLOW` / `symlink_metadata`.
@@ -935,6 +1010,77 @@ mod tests {
         assert_eq!((nofollow, nonblock), (0o0_400_000, 0o04000));
 
         assert_eq!(super::unix_nofollow_nonblock_flags(), nofollow | nonblock);
+    }
+
+    #[test]
+    fn installed_share_asset_dir_resolves_both_layouts_and_rejects_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        // Layout 1: assets beside the binary inside the executable directory.
+        let adjacent = root.path().join("bin");
+        std::fs::create_dir_all(adjacent.join("share/hermes/skills")).unwrap();
+        let exe_adjacent = adjacent.join("hermes");
+        std::fs::write(&exe_adjacent, b"binary").unwrap();
+        assert_eq!(
+            super::installed_share_asset_dir_from(&exe_adjacent, "skills"),
+            Some(adjacent.join("share/hermes/skills"))
+        );
+        // A missing asset resolves to None.
+        assert_eq!(
+            super::installed_share_asset_dir_from(&exe_adjacent, "locales"),
+            None
+        );
+
+        // Layout 2: a sibling share/hermes tree next to the bin directory.
+        let prefix = root.path().join("fhs");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("share/hermes/locales")).unwrap();
+        let exe_fhs = prefix.join("bin").join("hermes");
+        std::fs::write(&exe_fhs, b"binary").unwrap();
+        assert_eq!(
+            super::installed_share_asset_dir_from(&exe_fhs, "locales"),
+            Some(prefix.join("share/hermes/locales"))
+        );
+        // The adjacent layout wins over the sibling layout.
+        std::fs::create_dir_all(prefix.join("bin/share/hermes/locales")).unwrap();
+        assert_eq!(
+            super::installed_share_asset_dir_from(&exe_fhs, "locales"),
+            Some(prefix.join("bin/share/hermes/locales"))
+        );
+
+        // A symlinked asset directory is rejected.
+        let linked = prefix.join("bin/share/hermes/linked");
+        std::os::unix::fs::symlink(prefix.join("share/hermes/locales"), &linked).unwrap();
+        assert_eq!(
+            super::installed_share_asset_dir_from(&exe_fhs, "linked"),
+            None
+        );
+
+        // A symlinked intermediate component is rejected too.
+        let swapped = root.path().join("swapped");
+        std::fs::create_dir_all(swapped.join("bin")).unwrap();
+        std::fs::create_dir_all(root.path().join("real-share/hermes/skills")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("real-share"), swapped.join("bin/share"))
+            .unwrap();
+        let exe_swapped = swapped.join("bin/hermes");
+        std::fs::write(&exe_swapped, b"binary").unwrap();
+        assert_eq!(
+            super::installed_share_asset_dir_from(&exe_swapped, "skills"),
+            None
+        );
+    }
+
+    #[test]
+    fn installed_share_asset_dir_rejects_unsafe_asset_names() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("hermes");
+        std::fs::write(&exe, b"binary").unwrap();
+        for asset in ["", ".", "..", "a/b", "/abs", "a/../b"] {
+            assert_eq!(
+                super::installed_share_asset_dir_from(&exe, asset),
+                None,
+                "asset {asset:?} must not resolve"
+            );
+        }
     }
 
     #[test]

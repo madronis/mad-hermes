@@ -1,6 +1,9 @@
 //! Self-update manifest checking, strict SemVer downgrade protection, and SHA-256 verified staging.
 
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -28,8 +31,41 @@ const ED25519_PUBLIC_KEY_BYTES: usize = 32;
 /// Exact length of an Ed25519 signature in bytes.
 const ED25519_SIGNATURE_BYTES: usize = 64;
 
-/// Strict `major.minor.patch` semantic version with total ordering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// One dot-separated SemVer 2.0 pre-release identifier.
+///
+/// Purely numeric identifiers compare numerically and sort before any
+/// alphanumeric identifier; identifiers containing letters or hyphens
+/// compare lexically.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PrereleaseIdentifier {
+    /// Identifier consisting only of digits, without leading zeros.
+    Numeric(u64),
+    /// Identifier containing at least one letter or hyphen.
+    Alphanumeric(String),
+}
+
+impl PrereleaseIdentifier {
+    /// Renders the identifier exactly as it appeared in the version.
+    fn render(&self) -> String {
+        match self {
+            Self::Numeric(value) => value.to_string(),
+            Self::Alphanumeric(raw) => raw.clone(),
+        }
+    }
+}
+
+/// Full SemVer 2.0 version: `major.minor.patch[-prerelease][+build]`.
+///
+/// Pre-release identifiers follow SemVer 2.0: one or more dot-separated
+/// identifiers (`1.2.3-alpha`, `1.2.3-rc1`, `1.2.3-rc.1`), each
+/// non-empty `[0-9A-Za-z-]`, with purely numeric identifiers carrying
+/// no leading zeros. Empty identifiers (`1.2.3-`, `1.2.3-rc..1`),
+/// leading-zero numeric identifiers (`1.2.3-01`, `1.2.3-rc.01`), and
+/// invalid characters are rejected. Build metadata is parsed and
+/// displayed but ignored for ordering and equality, per SemVer 2.0. A
+/// version without a pre-release outranks every pre-release of the same
+/// `major.minor.patch`, so `0.1.0` never "upgrades" to `0.1.0-rc.1`.
+#[derive(Debug, Clone, Eq)]
 pub struct SemVer {
     /// Major version component (breaking changes).
     pub major: u64,
@@ -37,46 +73,130 @@ pub struct SemVer {
     pub minor: u64,
     /// Patch version component (backward-compatible fixes).
     pub patch: u64,
+    /// Dot-separated pre-release identifiers; empty for a final release.
+    pub pre_release: Vec<PrereleaseIdentifier>,
+    /// Dot-separated build metadata identifiers; ignored for precedence.
+    pub build: Option<String>,
 }
 
 impl SemVer {
-    /// Construct a [`SemVer`] from explicit numeric components.
+    /// Construct a [`SemVer`] from explicit numeric components: a final
+    /// release without pre-release identifiers or build metadata.
     pub const fn new(major: u64, minor: u64, patch: u64) -> Self {
         Self {
             major,
             minor,
             patch,
+            pre_release: Vec::new(),
+            build: None,
         }
     }
 
-    /// Strictly parse a `major.minor.patch` version string.
+    /// Strictly parse a full SemVer 2.0 version string:
+    /// `major.minor.patch[-prerelease][+build]`.
     ///
-    /// Rejects leading zeros on multi-digit components (e.g. `01.0.0`), missing or extra
-    /// segments, whitespace, signs, and pre-release/build suffixes.
+    /// Rejects leading zeros on multi-digit numeric components (both in
+    /// the version triple and in numeric pre-release identifiers),
+    /// missing or extra segments, whitespace, signs, empty pre-release
+    /// or build identifiers (`1.2.3-`, `1.2.3-rc..1`), and invalid
+    /// pre-release characters. Both single-identifier (`1.2.3-rc1`) and
+    /// dotted (`1.2.3-rc.1`) pre-releases are valid SemVer 2.0.
     pub fn parse(raw: &str) -> HermesResult<Self> {
-        let mut parts = raw.split('.');
-        let major_str = parts.next().ok_or_else(|| invalid_semver(raw))?;
-        let minor_str = parts.next().ok_or_else(|| invalid_semver(raw))?;
-        let patch_str = parts.next().ok_or_else(|| invalid_semver(raw))?;
-        if parts.next().is_some() {
-            return Err(invalid_semver(raw));
-        }
-
-        let major = parse_semver_component(major_str, raw)?;
-        let minor = parse_semver_component(minor_str, raw)?;
-        let patch = parse_semver_component(patch_str, raw)?;
+        let (core, build) = match raw.split_once('+') {
+            Some((core, build)) => (core, Some(validate_build(build, raw)?)),
+            None => (raw, None),
+        };
+        let (triple, pre_release) = match core.split_once('-') {
+            Some((triple, pre_release)) => (triple, parse_prerelease(pre_release, raw)?),
+            None => (core, Vec::new()),
+        };
+        let (major, minor, patch) = parse_triple(triple, raw)?;
         Ok(Self {
             major,
             minor,
             patch,
+            pre_release,
+            build,
         })
     }
 
-    /// Parse a release tag that may optionally carry a single leading `v` prefix (e.g. `v1.2.3`).
+    /// Parse a release tag that may optionally carry a single leading `v` prefix (e.g. `v1.2.3`, `v0.1.0-rc.1`).
     pub fn parse_tag(raw: &str) -> HermesResult<Self> {
         let stripped = raw.strip_prefix('v').unwrap_or(raw);
         Self::parse(stripped)
     }
+}
+
+/// Parses the `major.minor.patch` triple: exactly three all-digit
+/// components without leading zeros.
+fn parse_triple(triple: &str, full: &str) -> HermesResult<(u64, u64, u64)> {
+    let mut parts = triple.split('.');
+    let major = parts.next().unwrap_or_default();
+    let minor = parts.next().unwrap_or_default();
+    let patch = parts.next().unwrap_or_default();
+    if parts.next().is_some() {
+        return Err(invalid_semver(full));
+    }
+    Ok((
+        parse_semver_component(major, full)?,
+        parse_semver_component(minor, full)?,
+        parse_semver_component(patch, full)?,
+    ))
+}
+
+/// Parses one dot-separated pre-release identifier list. SemVer 2.0
+/// requires one or more identifiers, so a single identifier (`rc1`) is
+/// valid while an empty list (from a bare trailing `-`) is rejected;
+/// each identifier is validated separately.
+fn parse_prerelease(pre_release: &str, full: &str) -> HermesResult<Vec<PrereleaseIdentifier>> {
+    let identifiers: Vec<&str> = pre_release.split('.').collect();
+    if identifiers.is_empty() {
+        return Err(invalid_semver(full));
+    }
+    identifiers
+        .iter()
+        .map(|identifier| parse_prerelease_identifier(identifier, full))
+        .collect()
+}
+
+/// Parses one pre-release identifier into its numeric or alphanumeric
+/// form: non-empty `[0-9A-Za-z-]`, with purely numeric identifiers
+/// carrying no leading zeros.
+fn parse_prerelease_identifier(identifier: &str, full: &str) -> HermesResult<PrereleaseIdentifier> {
+    if identifier.is_empty()
+        || !identifier
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err(invalid_semver(full));
+    }
+    if identifier.bytes().all(|byte| byte.is_ascii_digit()) {
+        if identifier.len() > 1 && identifier.starts_with('0') {
+            return Err(invalid_semver(full));
+        }
+        return identifier
+            .parse::<u64>()
+            .map(PrereleaseIdentifier::Numeric)
+            .map_err(|_| invalid_semver(full));
+    }
+    Ok(PrereleaseIdentifier::Alphanumeric(identifier.to_owned()))
+}
+
+/// Validates a dot-separated build metadata segment: at least one
+/// non-empty `[0-9A-Za-z-]` identifier. Leading zeros are allowed per
+/// SemVer 2.0 and build metadata is ignored for precedence.
+fn validate_build(build: &str, full: &str) -> HermesResult<String> {
+    if build.is_empty()
+        || !build.split('.').all(|identifier| {
+            !identifier.is_empty()
+                && identifier
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err(invalid_semver(full));
+    }
+    Ok(build.to_owned())
 }
 
 fn parse_semver_component(segment: &str, full: &str) -> HermesResult<u64> {
@@ -91,13 +211,101 @@ fn parse_semver_component(segment: &str, full: &str) -> HermesResult<u64> {
 
 fn invalid_semver(raw: &str) -> HermesError {
     HermesError::Validation(format!(
-        "invalid semantic version '{raw}': expected strict major.minor.patch"
+        "invalid semantic version '{raw}': expected major.minor.patch with an optional pre-release"
     ))
+}
+
+/// SemVer 2.0 precedence for pre-release identifier lists: a missing
+/// pre-release outranks any pre-release; identifiers compare left to
+/// right, numerically when both are numeric (numeric sorts before
+/// alphanumeric), lexically otherwise; a longer identifier list wins
+/// when every shared position is equal. Build metadata is ignored.
+fn compare_pre_release(left: &[PrereleaseIdentifier], right: &[PrereleaseIdentifier]) -> Ordering {
+    match (left.is_empty(), right.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (left_identifier, right_identifier) in left.iter().zip(right.iter()) {
+                let ordering = match (left_identifier, right_identifier) {
+                    (
+                        PrereleaseIdentifier::Numeric(left_value),
+                        PrereleaseIdentifier::Numeric(right_value),
+                    ) => left_value.cmp(right_value),
+                    (PrereleaseIdentifier::Numeric(_), PrereleaseIdentifier::Alphanumeric(_)) => {
+                        Ordering::Less
+                    }
+                    (PrereleaseIdentifier::Alphanumeric(_), PrereleaseIdentifier::Numeric(_)) => {
+                        Ordering::Greater
+                    }
+                    (
+                        PrereleaseIdentifier::Alphanumeric(left_raw),
+                        PrereleaseIdentifier::Alphanumeric(right_raw),
+                    ) => left_raw.cmp(right_raw),
+                };
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            left.len().cmp(&right.len())
+        }
+    }
+}
+
+/// Equality ignores build metadata, matching SemVer 2.0 precedence.
+impl PartialEq for SemVer {
+    fn eq(&self, other: &Self) -> bool {
+        self.major == other.major
+            && self.minor == other.minor
+            && self.patch == other.patch
+            && self.pre_release == other.pre_release
+    }
+}
+
+/// Ordering implements SemVer 2.0 precedence and ignores build metadata.
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.major
+            .cmp(&other.major)
+            .then_with(|| self.minor.cmp(&other.minor))
+            .then_with(|| self.patch.cmp(&other.patch))
+            .then_with(|| compare_pre_release(&self.pre_release, &other.pre_release))
+    }
+}
+
+/// Hashing ignores build metadata so it stays consistent with
+/// [`PartialEq`].
+impl Hash for SemVer {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.major.hash(state);
+        self.minor.hash(state);
+        self.patch.hash(state);
+        self.pre_release.hash(state);
+    }
 }
 
 impl fmt::Display for SemVer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        if !self.pre_release.is_empty() {
+            write!(f, "-")?;
+            for (position, identifier) in self.pre_release.iter().enumerate() {
+                if position > 0 {
+                    write!(f, ".")?;
+                }
+                write!(f, "{}", identifier.render())?;
+            }
+        }
+        if let Some(build) = &self.build {
+            write!(f, "+{build}")?;
+        }
+        Ok(())
     }
 }
 
@@ -144,6 +352,255 @@ pub struct ReleaseManifest {
     /// [`canonical_signing_payload`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_ed25519: Option<String>,
+}
+
+/// Maximum number of lines accepted in a `SHA256SUMS` release manifest.
+///
+/// Release events carry a few dozen assets; a larger document is
+/// treated as malformed instead of being parsed unboundedly.
+const MAX_SHA256SUMS_LINES: usize = 1024;
+
+/// Maximum byte length of one `SHA256SUMS` line.
+const MAX_SHA256SUMS_LINE_BYTES: usize = 4096;
+
+impl ReleaseManifest {
+    /// Build a [`ReleaseManifest`] from a `SHA256SUMS` document for one
+    /// release tag and target, exactly as published by the release
+    /// workflow.
+    ///
+    /// The archive entry for `target` must be listed with a valid SHA-256
+    /// digest, and the download URL is `<releases_base>/<tag>/<archive>`,
+    /// matching the GitHub Releases layout. Fails closed on malformed
+    /// manifests, missing target entries, and invalid digests.
+    pub fn from_sha256_sums(
+        raw_sums: &str,
+        tag: &str,
+        target: &str,
+        releases_base: &str,
+    ) -> HermesResult<Self> {
+        let sums = parse_sha256_sums(raw_sums)?;
+        let version = SemVer::parse_tag(tag)?;
+        let archive = release_archive_name(&version, target)?;
+        Self::from_release_assets(&version, tag, &archive, &sums, releases_base)
+    }
+
+    /// Shared fail-closed construction from resolved archive metadata:
+    /// the archive must be listed, its digest must normalize, and the
+    /// constructed download URL must be HTTPS.
+    fn from_release_assets(
+        version: &SemVer,
+        tag: &str,
+        archive: &str,
+        sums: &BTreeMap<String, String>,
+        releases_base: &str,
+    ) -> HermesResult<Self> {
+        let sha256 = sums.get(archive).ok_or_else(|| {
+            HermesError::Security(format!("release manifest does not list '{archive}'"))
+        })?;
+        let sha256 = normalize_sha256_hex(sha256)?;
+        let base = releases_base.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(HermesError::Validation(
+                "the releases base URL must not be empty".to_owned(),
+            ));
+        }
+        let download_url = format!("{base}/{tag}/{archive}");
+        enforce_https_download(&download_url, true)?;
+        Ok(Self {
+            version: version.clone(),
+            sha256,
+            download_url,
+            notes: String::new(),
+            signature_ed25519: None,
+        })
+    }
+}
+
+/// Parse a `SHA256SUMS` release manifest — the exact format the release
+/// workflow publishes: one `<64-hex>  <file>` line per asset, with an
+/// optional `*` binary-mode marker before the file name (as written by
+/// `shasum`).
+///
+/// Fails closed on malformed manifests: lines without exactly two
+/// whitespace-separated fields, digests that are not 64 hexadecimal
+/// characters, duplicate file names, unsafe file names (`/`, `\`, `.`,
+/// `..`), blank-only documents, and oversized lines or documents are
+/// all rejected. Blank lines are tolerated. Digests are returned
+/// normalized to lowercase, keyed by file name.
+pub fn parse_sha256_sums(raw: &str) -> HermesResult<BTreeMap<String, String>> {
+    let mut entries = BTreeMap::new();
+    for (index, line) in raw.lines().enumerate() {
+        let line_number = index.saturating_add(1);
+        if line.len() > MAX_SHA256SUMS_LINE_BYTES {
+            return Err(HermesError::Security(format!(
+                "SHA256SUMS line {line_number} exceeds {MAX_SHA256SUMS_LINE_BYTES} bytes"
+            )));
+        }
+        if line_number > MAX_SHA256SUMS_LINES {
+            return Err(HermesError::Security(format!(
+                "SHA256SUMS manifest exceeds {MAX_SHA256SUMS_LINES} lines"
+            )));
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let (Some(digest), Some(name), None) = (fields.next(), fields.next(), fields.next()) else {
+            return Err(HermesError::Security(format!(
+                "malformed SHA256SUMS line {line_number}"
+            )));
+        };
+        let name = name.strip_prefix('*').unwrap_or(name);
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+        {
+            return Err(HermesError::Security(format!(
+                "SHA256SUMS entry '{name}' has an unsafe file name"
+            )));
+        }
+        let digest = normalize_sha256_hex(digest)?;
+        if entries.insert(name.to_owned(), digest).is_some() {
+            return Err(HermesError::Security(format!(
+                "SHA256SUMS lists '{name}' more than once"
+            )));
+        }
+    }
+    if entries.is_empty() {
+        return Err(HermesError::Security(
+            "SHA256SUMS manifest lists no assets".to_owned(),
+        ));
+    }
+    Ok(entries)
+}
+
+/// One asset record of the `RELEASE-MANIFEST.json` document written by
+/// the release pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseAssetRecord {
+    /// File name of the asset inside the release.
+    pub name: String,
+    /// Lowercase SHA-256 digest of the asset bytes.
+    pub sha256: String,
+    /// Size of the asset in bytes.
+    pub bytes: u64,
+}
+
+/// Parsed `RELEASE-MANIFEST.json` document emitted by the release
+/// pipeline: the release tag, commit, reproducible timestamp, and the
+/// hashed asset set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseManifestDocument {
+    /// Release tag (`vX.Y.Z`).
+    pub tag: String,
+    /// Commit the release was built from.
+    pub commit_sha: String,
+    /// Reproducible build timestamp (unix seconds).
+    pub source_date_epoch: u64,
+    /// Hashed release assets.
+    pub assets: Vec<ReleaseAssetRecord>,
+}
+
+impl ReleaseManifestDocument {
+    /// Parse a `RELEASE-MANIFEST.json` document, failing closed on
+    /// malformed JSON, unknown fields, an empty tag or commit, an empty
+    /// asset set, invalid SHA-256 digests, and unsafe or duplicate asset
+    /// names.
+    pub fn parse(raw: &[u8]) -> HermesResult<Self> {
+        let document: Self = serde_json::from_slice(raw).map_err(|error| {
+            HermesError::Security(format!("malformed release manifest document: {error}"))
+        })?;
+        if document.tag.trim().is_empty() || document.commit_sha.trim().is_empty() {
+            return Err(HermesError::Security(
+                "release manifest document has an empty tag or commit".to_owned(),
+            ));
+        }
+        if document.assets.is_empty() {
+            return Err(HermesError::Security(
+                "release manifest document lists no assets".to_owned(),
+            ));
+        }
+        let mut names = BTreeSet::new();
+        for asset in &document.assets {
+            if asset.name.is_empty()
+                || asset.name == "."
+                || asset.name == ".."
+                || asset.name.contains('/')
+                || asset.name.contains('\\')
+            {
+                return Err(HermesError::Security(format!(
+                    "release manifest document asset '{}' has an unsafe file name",
+                    asset.name
+                )));
+            }
+            normalize_sha256_hex(&asset.sha256)?;
+            if !names.insert(asset.name.as_str()) {
+                return Err(HermesError::Security(format!(
+                    "release manifest document lists '{}' more than once",
+                    asset.name
+                )));
+            }
+        }
+        Ok(document)
+    }
+
+    /// Build a [`ReleaseManifest`] for one target from this document,
+    /// failing closed when the target's archive entry is missing or
+    /// carries an invalid digest.
+    pub fn release_manifest(
+        &self,
+        target: &str,
+        releases_base: &str,
+    ) -> HermesResult<ReleaseManifest> {
+        let version = SemVer::parse_tag(&self.tag)?;
+        let archive = release_archive_name(&version, target)?;
+        let sums: BTreeMap<String, String> = self
+            .assets
+            .iter()
+            .map(|asset| (asset.name.clone(), asset.sha256.clone()))
+            .collect();
+        ReleaseManifest::from_release_assets(&version, &self.tag, &archive, &sums, releases_base)
+    }
+}
+
+/// Validates a Rust target triple for embedding in a release asset
+/// name: non-empty, ASCII alphanumeric plus `-`/`_`/`.` only, and no
+/// `..`, so a target can never traverse out of the asset name.
+fn validate_release_target(target: &str) -> HermesResult<()> {
+    if target.is_empty()
+        || !target.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+        })
+        || target.contains("..")
+    {
+        return Err(HermesError::Validation(format!(
+            "invalid release target '{target}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `target` selects the Windows zip archive format.
+fn is_windows_target(target: &str) -> bool {
+    target.ends_with("-msvc") || target.contains("-windows-")
+}
+
+/// Asset name of the release archive for `version` on `target`, matching
+/// the names the release packager emits:
+/// `hermes-<version>-<target>.tar.gz` on Unix targets and
+/// `hermes-<version>-<target>.zip` on Windows targets.
+pub fn release_archive_name(version: &SemVer, target: &str) -> HermesResult<String> {
+    validate_release_target(target)?;
+    let extension = if is_windows_target(target) {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    Ok(format!("hermes-{version}-{target}.{extension}"))
 }
 
 /// Trust outcome for a release manifest evaluated by [`UpdateChecker::verify_manifest`].
@@ -374,8 +831,8 @@ impl UpdateChecker {
     }
 
     /// Return the currently installed semantic version.
-    pub const fn current_version(&self) -> SemVer {
-        self.current_version
+    pub fn current_version(&self) -> SemVer {
+        self.current_version.clone()
     }
 
     /// Return whether downgrades are currently permitted.
@@ -426,18 +883,18 @@ impl UpdateChecker {
     pub fn evaluate_manifest(&self, manifest: &ReleaseManifest) -> UpdateDecision {
         if manifest.version == self.current_version {
             UpdateDecision::UpToDate {
-                current: self.current_version,
-                latest: manifest.version,
+                current: self.current_version.clone(),
+                latest: manifest.version.clone(),
             }
         } else if manifest.version > self.current_version || self.allow_downgrade {
             UpdateDecision::Available {
-                current: self.current_version,
+                current: self.current_version.clone(),
                 release: manifest.clone(),
             }
         } else {
             UpdateDecision::BlockedDowngrade {
-                current: self.current_version,
-                candidate: manifest.version,
+                current: self.current_version.clone(),
+                candidate: manifest.version.clone(),
             }
         }
     }
@@ -523,7 +980,7 @@ impl UpdateChecker {
         atomic_write_private(&staged_path, &artifact_bytes)?;
 
         Ok(StageOutcome::Staged(StagedUpdate {
-            version: manifest.version,
+            version: manifest.version.clone(),
             sha256: actual_sha,
             staged_path,
             bytes_written: artifact_bytes.len(),
@@ -1093,5 +1550,379 @@ mod tests {
         };
         assert_eq!(std::fs::read(&staged.staged_path).unwrap(), artifact_bytes);
         assert_eq!(downloads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn tampered_digest_stages_nothing_and_downloads_once() {
+        let artifact_bytes = b"hermes-release-binary-9.9.9".to_vec();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let base = serve_counting_artifact(Arc::clone(&downloads), artifact_bytes).await;
+        // The manifest claims a digest computed over different bytes.
+        let manifest = ReleaseManifest {
+            version: SemVer::new(9, 9, 9),
+            sha256: Redactor::sha256_hex(b"tampered-bytes"),
+            download_url: format!("{base}/artifact.bin"),
+            notes: "Tampered digest".to_owned(),
+            signature_ed25519: None,
+        };
+        let checker = UpdateChecker::new(
+            SemVer::new(1, 0, 0),
+            "https://releases.example.invalid/release.json",
+        )
+        .with_allow_private(true)
+        .with_require_signature(false);
+        let dir = tempdir().unwrap();
+        let outcome = checker
+            .stage_update(&manifest, &dir.path().join("stage"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                StageOutcome::Decision(UpdateDecision::DigestMismatch { .. })
+            ),
+            "expected a digest mismatch decision, got {outcome:?}"
+        );
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        assert!(!dir.path().join("stage").exists());
+    }
+
+    #[test]
+    fn semver_parses_full_prerelease_and_build_grammar() {
+        for raw in [
+            "0.1.0",
+            "1.2.3",
+            "1.2.3-alpha",
+            "1.2.3-rc1",
+            "0.1.0-rc.1",
+            "0.1.0-rc.10",
+            "0.1.0-alpha.1",
+            "0.1.0-alpha.beta",
+            "0.1.0-rc.1+build.5",
+            "0.1.0+exp.sha.256",
+        ] {
+            let parsed = SemVer::parse(raw)
+                .unwrap_or_else(|error| panic!("expected '{raw}' to parse: {error:?}"));
+            assert_eq!(
+                parsed.to_string(),
+                raw,
+                "display must round-trip the parsed version"
+            );
+        }
+        assert_eq!(
+            SemVer::parse_tag("v0.1.0-rc.1").unwrap().to_string(),
+            "0.1.0-rc.1"
+        );
+        assert_eq!(
+            SemVer::parse_tag("v0.1.0-beta").unwrap().to_string(),
+            "0.1.0-beta"
+        );
+        assert_eq!(
+            SemVer::parse_tag("v1.2.3").unwrap(),
+            SemVer::parse("1.2.3").unwrap()
+        );
+
+        for invalid in [
+            "",
+            "1.2",
+            "1.2.3.4",
+            "01.0.0",
+            "1.02.0",
+            "1.2.3-rc.",
+            "1.2.3-rc..1",
+            "1.2.3-rc.01",
+            "1.2.3-01",
+            "1.2.3-",
+            "1.2.3+",
+            "1.2.3+a..b",
+            "1.2.3-rc.1+",
+            " 1.2.3",
+            "1.2.3 ",
+            "v1.2.3",
+            "18446744073709551616.0.0",
+            "1.2.3-rc.18446744073709551616",
+            "1.2.3-rc.1+bu ild",
+        ] {
+            assert!(
+                SemVer::parse(invalid).is_err(),
+                "expected '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn semver_orders_prereleases_per_semver_2_0() {
+        let rc1 = SemVer::parse("0.1.0-rc.1").unwrap();
+        let rc2 = SemVer::parse("0.1.0-rc.2").unwrap();
+        let rc10 = SemVer::parse("0.1.0-rc.10").unwrap();
+        let release = SemVer::parse("0.1.0").unwrap();
+        assert!(rc1 < rc2);
+        // Numeric identifiers compare numerically: 2 < 10.
+        assert!(rc2 < rc10);
+        // A pre-release always sorts below its final release.
+        assert!(rc10 < release);
+        // A longer identifier list wins when every shared position is equal.
+        assert!(rc1 < SemVer::parse("0.1.0-rc.1.1").unwrap());
+        // Alphanumeric identifiers compare lexically.
+        assert!(SemVer::parse("0.1.0-alpha.1").unwrap() < SemVer::parse("0.1.0-beta.1").unwrap());
+        // Numeric identifiers sort before alphanumeric ones.
+        assert!(SemVer::parse("0.1.0-2.0").unwrap() < SemVer::parse("0.1.0-alpha.0").unwrap());
+        // Pre-release ordering never crosses release boundaries.
+        assert!(SemVer::parse("0.1.9-rc.1").unwrap() < SemVer::parse("0.2.0-rc.1").unwrap());
+
+        // Single-identifier pre-releases follow the same SemVer 2.0
+        // precedence as dotted ones.
+        let alpha = SemVer::parse("1.2.3-alpha").unwrap();
+        let alpha_one = SemVer::parse("1.2.3-alpha.1").unwrap();
+        let beta = SemVer::parse("1.2.3-beta").unwrap();
+        let rc_dotted = SemVer::parse("1.2.3-rc.1").unwrap();
+        let rc_joined = SemVer::parse("1.2.3-rc1").unwrap();
+        let final_release = SemVer::parse("1.2.3").unwrap();
+        assert!(alpha < alpha_one);
+        assert!(alpha_one < beta);
+        assert!(beta < rc_dotted);
+        assert!(rc_dotted < rc_joined);
+        assert!(rc_joined < final_release);
+
+        // Build metadata is ignored for both ordering and equality.
+        let with_build = SemVer::parse("0.1.0-rc.1+build.7").unwrap();
+        assert_eq!(with_build.cmp(&rc1), std::cmp::Ordering::Equal);
+        assert_eq!(with_build, rc1);
+    }
+
+    #[test]
+    fn updater_never_downgrades_a_final_release_to_its_prerelease() {
+        let checker = UpdateChecker::new(
+            SemVer::parse("0.1.0").unwrap(),
+            "https://releases.example.invalid/release.json",
+        )
+        .with_require_signature(false);
+        let mut candidate = sample_manifest("https://releases.example.invalid/hermes-0.1.0-rc.1");
+        candidate.version = SemVer::parse("0.1.0-rc.1").unwrap();
+        match checker.evaluate_manifest(&candidate) {
+            UpdateDecision::BlockedDowngrade { current, candidate } => {
+                assert_eq!(current.to_string(), "0.1.0");
+                assert_eq!(candidate.to_string(), "0.1.0-rc.1");
+            }
+            other => panic!("expected a blocked downgrade, got {other:?}"),
+        }
+
+        let rc_checker = UpdateChecker::new(
+            SemVer::parse("0.1.0-rc.1").unwrap(),
+            "https://releases.example.invalid/release.json",
+        )
+        .with_require_signature(false);
+        let mut final_release = sample_manifest("https://releases.example.invalid/hermes-0.1.0");
+        final_release.version = SemVer::parse("0.1.0").unwrap();
+        assert!(matches!(
+            rc_checker.evaluate_manifest(&final_release),
+            UpdateDecision::Available { .. }
+        ));
+        let mut same_rc = sample_manifest("https://releases.example.invalid/hermes-0.1.0-rc.1");
+        same_rc.version = SemVer::parse("0.1.0-rc.1").unwrap();
+        assert!(matches!(
+            rc_checker.evaluate_manifest(&same_rc),
+            UpdateDecision::UpToDate { .. }
+        ));
+    }
+
+    #[test]
+    fn sha256_sums_parser_matches_the_release_format() {
+        let archive_digest = "a".repeat(64);
+        let sbom_digest = "0".repeat(64);
+        let archive = "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz";
+        let raw = format!(
+            "{archive_digest}  {archive}\n{sbom_digest}  sbom-x86_64-unknown-linux-gnu.cdx.json\n"
+        );
+        let parsed = parse_sha256_sums(&raw).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.get(archive), Some(&archive_digest));
+
+        // Uppercase digests normalize to lowercase, the `*` binary-mode
+        // marker is accepted, and blank lines are tolerated.
+        let starred = format!("{} *{archive}\n\n", archive_digest.to_ascii_uppercase());
+        let parsed = parse_sha256_sums(&starred).unwrap();
+        assert_eq!(parsed.get(archive), Some(&archive_digest));
+    }
+
+    #[test]
+    fn sha256_sums_parser_fails_closed() {
+        let digest = "a".repeat(64);
+        let archive = "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz";
+        for raw in [
+            String::new(),
+            "\n\n".to_owned(),
+            digest.clone(),
+            format!("{digest}  {archive}  extra"),
+            format!("{}  {archive}", digest[..63].to_owned()),
+            format!("{}  {archive}", "z".repeat(64)),
+            format!("{digest}  {archive}\n{digest}  {archive}"),
+            format!("{digest}  ../evil"),
+            format!("{digest}  a/b"),
+            format!("{digest}  a\\b"),
+            format!("{digest}  ."),
+            format!("{digest}  .."),
+            format!("{}\n", "x".repeat(5000)),
+        ] {
+            let error = parse_sha256_sums(&raw).unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+                "{raw:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_archive_names_match_the_packager() {
+        let version = SemVer::new(0, 1, 0);
+        assert_eq!(
+            release_archive_name(&version, "x86_64-unknown-linux-gnu").unwrap(),
+            "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            release_archive_name(&version, "aarch64-apple-darwin").unwrap(),
+            "hermes-0.1.0-aarch64-apple-darwin.tar.gz"
+        );
+        assert_eq!(
+            release_archive_name(&version, "x86_64-pc-windows-msvc").unwrap(),
+            "hermes-0.1.0-x86_64-pc-windows-msvc.zip"
+        );
+        assert_eq!(
+            release_archive_name(&version, "x86_64-pc-windows-gnu").unwrap(),
+            "hermes-0.1.0-x86_64-pc-windows-gnu.zip"
+        );
+        assert_eq!(
+            release_archive_name(
+                &SemVer::parse("0.1.0-rc.1").unwrap(),
+                "x86_64-unknown-linux-gnu"
+            )
+            .unwrap(),
+            "hermes-0.1.0-rc.1-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        for target in ["", "../evil", "a/b", "a\\b", "target with spaces", "a..b"] {
+            assert!(
+                release_archive_name(&version, target).is_err(),
+                "expected target '{target}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn release_manifest_from_sha256_sums_resolves_and_fails_closed() {
+        let archive_digest = "a".repeat(64);
+        let sbom_digest = "0".repeat(64);
+        let archive = "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz";
+        let sums = format!(
+            "{archive_digest}  {archive}\n{sbom_digest}  sbom-x86_64-unknown-linux-gnu.cdx.json\n"
+        );
+        let manifest = ReleaseManifest::from_sha256_sums(
+            &sums,
+            "v0.1.0",
+            "x86_64-unknown-linux-gnu",
+            "https://github.com/madronis/mad-hermes/releases/download",
+        )
+        .unwrap();
+        assert_eq!(manifest.version, SemVer::new(0, 1, 0));
+        assert_eq!(manifest.sha256, archive_digest);
+        assert_eq!(
+            manifest.download_url,
+            "https://github.com/madronis/mad-hermes/releases/download/v0.1.0/hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+
+        // A missing target entry fails closed.
+        let missing = ReleaseManifest::from_sha256_sums(
+            &sums,
+            "v0.1.0",
+            "aarch64-apple-darwin",
+            "https://releases.example.invalid",
+        );
+        assert!(matches!(missing.unwrap_err(), HermesError::Security(_)));
+
+        // A non-HTTPS releases base fails closed.
+        let insecure = ReleaseManifest::from_sha256_sums(
+            &sums,
+            "v0.1.0",
+            "x86_64-unknown-linux-gnu",
+            "http://releases.example.invalid",
+        );
+        assert!(matches!(insecure.unwrap_err(), HermesError::Security(_)));
+
+        // An invalid digest fails closed at parse time.
+        let invalid_digest = format!("{}  {archive}\n", "z".repeat(64));
+        let invalid = ReleaseManifest::from_sha256_sums(
+            &invalid_digest,
+            "v0.1.0",
+            "x86_64-unknown-linux-gnu",
+            "https://releases.example.invalid",
+        );
+        assert!(invalid.is_err());
+
+        // An invalid release tag fails closed.
+        let bad_tag = ReleaseManifest::from_sha256_sums(
+            &sums,
+            "v0.1.0-01",
+            "x86_64-unknown-linux-gnu",
+            "https://releases.example.invalid",
+        );
+        assert!(bad_tag.is_err());
+    }
+
+    #[test]
+    fn release_manifest_document_parses_and_fails_closed() {
+        let archive = "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz";
+        let digest = "a".repeat(64);
+        let document = format!(
+            "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"abc123\",\"source_date_epoch\":42,\"assets\":[{{\"name\":\"{archive}\",\"sha256\":\"{digest}\",\"bytes\":123}}]}}\n"
+        );
+        let parsed = ReleaseManifestDocument::parse(document.as_bytes()).unwrap();
+        assert_eq!(parsed.tag, "v0.1.0");
+        assert_eq!(parsed.assets.len(), 1);
+        let manifest = parsed
+            .release_manifest(
+                "x86_64-unknown-linux-gnu",
+                "https://github.com/madronis/mad-hermes/releases/download",
+            )
+            .unwrap();
+        assert_eq!(manifest.sha256, digest);
+        assert_eq!(manifest.version, SemVer::new(0, 1, 0));
+
+        // A target the document does not list fails closed.
+        let missing =
+            parsed.release_manifest("aarch64-apple-darwin", "https://releases.example.invalid");
+        assert!(matches!(missing.unwrap_err(), HermesError::Security(_)));
+
+        let asset = format!("{{\"name\":\"{archive}\",\"sha256\":\"{digest}\",\"bytes\":1}}");
+        for raw in [
+            String::new(),
+            "not json".to_owned(),
+            // Unknown fields are rejected.
+            format!(
+                "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"a\",\"source_date_epoch\":0,\"assets\":[{asset}],\"extra\":1}}"
+            ),
+            // Empty tag, commit, and asset set are rejected.
+            format!(
+                "{{\"tag\":\"\",\"commit_sha\":\"a\",\"source_date_epoch\":0,\"assets\":[{asset}]}}"
+            ),
+            format!(
+                "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"\",\"source_date_epoch\":0,\"assets\":[{asset}]}}"
+            ),
+            "{\"tag\":\"v0.1.0\",\"commit_sha\":\"a\",\"source_date_epoch\":0,\"assets\":[]}"
+                .to_owned(),
+            // Invalid digests, unsafe names, and duplicates are rejected.
+            "{\"tag\":\"v0.1.0\",\"commit_sha\":\"a\",\"source_date_epoch\":0,\"assets\":[{\"name\":\"x\",\"sha256\":\"zz\",\"bytes\":1}]}"
+                .to_owned(),
+            format!(
+                "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"a\",\"source_date_epoch\":0,\"assets\":[{{\"name\":\"a/b\",\"sha256\":\"{digest}\",\"bytes\":1}}]}}"
+            ),
+            format!(
+                "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"a\",\"source_date_epoch\":0,\"assets\":[{asset},{asset}]}}"
+            ),
+        ] {
+            let error = ReleaseManifestDocument::parse(raw.as_bytes()).unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+                "{raw}: {error:?}"
+            );
+        }
     }
 }

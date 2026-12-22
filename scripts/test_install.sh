@@ -13,6 +13,10 @@
 #   - a missing cosign binary fails closed by default;
 #   - a missing target checksum bundle or <archive>.bundle fails closed;
 #   - a pre-existing destination symlink is refused without changing its target;
+#   - a symlinked share/hermes asset destination is refused without
+#     replacing an existing binary or touching the symlink target;
+#   - replacing an existing installation that carries bundled assets
+#     updates both the binary and the share/hermes tree cleanly;
 #   - a clean offline install succeeds when
 #     --unsafe-skip-signature-verify is supplied with a valid checksum.
 #
@@ -120,17 +124,25 @@ expect_output() {
 # --- Fixtures -----------------------------------------------------------------
 
 make_fixture() {
-    # make_fixture <dir> <with-bundles: yes|no>
-    # Mirrors xtask package: a flat archive holding hermes, LICENSE,
-    # and README.md, plus archive and SBOM rows in SHA256SUMS-${TARGET}.
-    local dir="$1" with_bundles="$2"
+    # make_fixture <dir> <with-bundles: yes|no> [with-assets: yes|no]
+    # Mirrors xtask package: an archive holding hermes, LICENSE,
+    # README.md, and optionally the bundled share/hermes tree, plus
+    # archive and SBOM rows in SHA256SUMS-${TARGET}.
+    local dir="$1" with_bundles="$2" with_assets="${3:-no}"
     local stage="${dir}/.stage"
     mkdir -p "$stage"
     printf '#!/bin/sh\necho %s\n' "$FIXTURE_MARKER" > "${stage}/hermes"
     chmod 0755 "${stage}/hermes"
     printf 'fixture license\n' > "${stage}/LICENSE"
     printf 'fixture readme\n' > "${stage}/README.md"
-    tar -czf "${dir}/${ARCHIVE}" -C "$stage" hermes LICENSE README.md
+    if [ "$with_assets" = 'yes' ]; then
+        mkdir -p "${stage}/share/hermes/skills"
+        printf '# bundled skills\n' > "${stage}/share/hermes/skills/AGENTS.md"
+        tar -czf "${dir}/${ARCHIVE}" -C "$stage" \
+            hermes LICENSE README.md share/hermes/skills/AGENTS.md
+    else
+        tar -czf "${dir}/${ARCHIVE}" -C "$stage" hermes LICENSE README.md
+    fi
     rm -rf "$stage"
     printf '%s\n' '{"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"components":[]}' > "${dir}/${SBOM}"
     {
@@ -163,10 +175,23 @@ expect_output '  usage documents --offline-dir' '--offline-dir'
 expect_output '  usage documents --unsafe-skip-signature-verify' '--unsafe-skip-signature-verify'
 
 log "== invalid --version values =="
-for bad_version in '../evil' ';id' '1.2.3' 'v1.2.3..' 'v1.2.3-rc.' 'v1.2.3-rc-' 'v1.2.3-rc..1'; do
+for bad_version in '../evil' ';id' '1.2.3' 'v1.2.3..' 'v1.2.3-' 'v1.2.3-01' 'v1.2.3-rc.' 'v1.2.3-.rc' 'v1.2.3-rc..1' 'v1.2.3-rc.01'; do
     rm -f "${FAIL_DEST}/hermes"
     run_install --version "$bad_version" --offline-dir "${WORK}/absent" --dest "$FAIL_DEST"
     expect_fail "--version '${bad_version}' rejected" 'invalid'
+    nothing_installed
+done
+
+log "== valid SemVer pre-release versions =="
+for good_version in 'v1.2.3-alpha' 'v1.2.3-rc1' 'v1.2.3-rc.1'; do
+    rm -f "${FAIL_DEST}/hermes"
+    run_install --version "$good_version" --offline-dir "${WORK}/absent" --dest "$FAIL_DEST"
+    if [ "$STATUS" -ne 0 ] && ! printf '%s' "$OUTPUT" | grep -Fq 'invalid'; then
+        ok "--version '${good_version}' accepted by version validation"
+    else
+        bad "--version '${good_version}' was rejected as invalid (exit ${STATUS})"
+        printf '%s\n' "$OUTPUT" | sed 's/^/      /'
+    fi
     nothing_installed
 done
 
@@ -184,11 +209,13 @@ if TARGET="$(detect_target)"; then
     NO_SUMS_BUNDLE_DIR="${WORK}/rel-no-sums-bundle"
     NO_ARCHIVE_BUNDLE_DIR="${WORK}/rel-no-archive-bundle"
     TAMPER_DIR="${WORK}/rel-tampered"
-    for dir in "$FULL_DIR" "$NO_BUNDLES_DIR" "$NO_SUMS_DIR" "$LEGACY_SUMS_DIR" "$NO_SUMS_BUNDLE_DIR" "$NO_ARCHIVE_BUNDLE_DIR" "$TAMPER_DIR"; do
+    ASSETS_DIR="${WORK}/rel-assets"
+    for dir in "$FULL_DIR" "$NO_BUNDLES_DIR" "$NO_SUMS_DIR" "$LEGACY_SUMS_DIR" "$NO_SUMS_BUNDLE_DIR" "$NO_ARCHIVE_BUNDLE_DIR" "$TAMPER_DIR" "$ASSETS_DIR"; do
         mkdir -p "$dir"
     done
     make_fixture "$FULL_DIR" yes
     make_fixture "$NO_BUNDLES_DIR" no
+    make_fixture "$ASSETS_DIR" no yes
     make_fixture "$NO_SUMS_DIR" yes
     rm -f "${NO_SUMS_DIR}/${SUMS_FILE}"
     make_fixture "$LEGACY_SUMS_DIR" yes
@@ -206,7 +233,7 @@ if TARGET="$(detect_target)"; then
     # even on hosts that have cosign installed.
     STUB_BIN="${WORK}/stubbin"
     mkdir -p "$STUB_BIN"
-    for tool in uname mktemp awk sha256sum shasum cp chmod mkdir install mv tar rm sed head cat; do
+    for tool in uname mktemp awk grep sha256sum shasum cp chmod mkdir install mv tar rm sed head cat; do
         tool_path="$(command -v "$tool" 2>/dev/null || true)"
         [ -n "$tool_path" ] && ln -s "$tool_path" "${STUB_BIN}/${tool}"
     done
@@ -255,6 +282,50 @@ if TARGET="$(detect_target)"; then
         ok '  destination symlink and its target remain unchanged'
     else
         bad '  destination symlink was replaced or its target was modified'
+    fi
+
+    log "== symlink asset destination refusal =="
+    ASSET_SYMLINK_DEST="${WORK}/dest-asset-symlink"
+    ASSET_SYMLINK_TARGET="${WORK}/asset-symlink-target"
+    mkdir -p "${ASSET_SYMLINK_DEST}/share" "$ASSET_SYMLINK_TARGET"
+    printf '#!/bin/sh\necho "Hermes Rust 0.1.0"\n' > "${ASSET_SYMLINK_DEST}/hermes"
+    chmod 0755 "${ASSET_SYMLINK_DEST}/hermes"
+    PRE_SYMLINK_HERMES="$(cat "${ASSET_SYMLINK_DEST}/hermes")"
+    printf 'original asset target\n' > "${ASSET_SYMLINK_TARGET}/keep.txt"
+    ln -s "$ASSET_SYMLINK_TARGET" "${ASSET_SYMLINK_DEST}/share/hermes"
+    run_install --version "$FIXTURE_VERSION" --offline-dir "$ASSETS_DIR" --dest "$ASSET_SYMLINK_DEST" --unsafe-skip-signature-verify
+    expect_fail 'symlinked share/hermes asset destination fails closed' 'symlink'
+    if [ ! -L "${ASSET_SYMLINK_DEST}/hermes" ] \
+        && [ "$(cat "${ASSET_SYMLINK_DEST}/hermes")" = "$PRE_SYMLINK_HERMES" ]; then
+        ok '  pre-existing binary is neither replaced nor deleted'
+    else
+        bad '  pre-existing binary was replaced or deleted'
+    fi
+    if [ -L "${ASSET_SYMLINK_DEST}/share/hermes" ] \
+        && [ "$(cat "${ASSET_SYMLINK_TARGET}/keep.txt")" = 'original asset target' ]; then
+        ok '  asset symlink and its target remain unchanged'
+    else
+        bad '  asset symlink was replaced or its target was modified'
+    fi
+
+    log "== replacing an existing installation with bundled assets =="
+    UPGRADE_DEST="${WORK}/dest-upgrade"
+    mkdir -p "${UPGRADE_DEST}/share/hermes"
+    printf '#!/bin/sh\necho "Hermes Rust 0.1.0"\n' > "${UPGRADE_DEST}/hermes"
+    chmod 0755 "${UPGRADE_DEST}/hermes"
+    printf 'old asset\n' > "${UPGRADE_DEST}/share/hermes/old.txt"
+    run_install --version "$FIXTURE_VERSION" --offline-dir "$ASSETS_DIR" --dest "$UPGRADE_DEST" --unsafe-skip-signature-verify
+    expect_ok 'replacing an existing installation with bundled assets succeeds'
+    if [ -x "${UPGRADE_DEST}/hermes" ] && [ "$("${UPGRADE_DEST}/hermes")" = "$FIXTURE_MARKER" ]; then
+        ok '  upgrade replaced the binary with the new release'
+    else
+        bad '  upgrade did not replace the binary'
+    fi
+    if [ -f "${UPGRADE_DEST}/share/hermes/skills/AGENTS.md" ] \
+        && [ ! -e "${UPGRADE_DEST}/share/hermes/old.txt" ]; then
+        ok '  upgrade replaced the asset tree without leaving stale files'
+    else
+        bad '  upgrade did not replace the asset tree cleanly'
     fi
 
     log "== clean offline install with --unsafe-skip-signature-verify =="

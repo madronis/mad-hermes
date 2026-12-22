@@ -3,11 +3,17 @@
 //! The packager builds the per-target release archive (`.tar.gz` on
 //! Unix targets, `.zip` on Windows targets), stages the CycloneDX SBOM
 //! under its target-suffixed name, and writes the
-//! `SHA256SUMS-<target>` checksum file. Archive members carry fixed
-//! metadata — zero mtimes, zero ownership, explicit modes, and the
-//! earliest representable DOS timestamp — so identical inputs produce
-//! byte-identical archives on every run. Every input fails closed: it
-//! must exist as a regular file and must not be a symlink.
+//! `SHA256SUMS-<target>` checksum file. Release archives also bundle
+//! the runtime assets under `share/hermes/` — the `skills/`,
+//! `optional-skills/`, and `locales/` trees plus the `web/dist/`
+//! dashboard bundle when it is present — so an installed binary finds
+//! its bundled skills and locales next to the executable. Archive
+//! members carry fixed metadata — zero mtimes, zero ownership, explicit
+//! modes, and the earliest representable DOS timestamp — so identical
+//! inputs produce byte-identical archives on every run. Every input
+//! fails closed: it must exist as a regular file and must not be a
+//! symlink, and asset trees must be real directories without
+//! symlinks or non-UTF-8 file names.
 
 use std::fs;
 use std::io::{Cursor, Write};
@@ -23,8 +29,14 @@ use crate::sbom::is_valid_target_triple;
 const BINARY_MODE: u32 = 0o755;
 /// Mode of the documentation members.
 const DOC_MODE: u32 = 0o644;
+/// Mode of a bundled asset file whose source carries an execute bit
+/// (Unix packaging hosts only).
+#[cfg(unix)]
+const ASSET_EXEC_MODE: u32 = 0o755;
 /// Fixed tar member mtime.
 const FIXED_MTIME: u64 = 0;
+/// Archive prefix every bundled runtime asset is packaged under.
+const ASSET_PREFIX: &str = "share/hermes";
 
 /// Fully parsed `hermes-xtask package` invocation.
 pub(crate) struct PackageCommand {
@@ -42,6 +54,14 @@ pub(crate) struct PackageCommand {
     pub(crate) license: PathBuf,
     /// Path of the readme file.
     pub(crate) readme: PathBuf,
+    /// Skills tree bundled as `share/hermes/skills/`.
+    pub(crate) skills_root: PathBuf,
+    /// Optional-skills tree bundled as `share/hermes/optional-skills/`.
+    pub(crate) optional_skills_root: PathBuf,
+    /// Locales tree bundled as `share/hermes/locales/`.
+    pub(crate) locales_root: PathBuf,
+    /// Web dashboard bundle bundled as `share/hermes/web/dist/` when present.
+    pub(crate) web_dist_root: PathBuf,
 }
 
 /// One archive member: its name inside the archive, its permission
@@ -68,6 +88,142 @@ impl Member {
     }
 }
 
+/// One bundled runtime asset tree: its directory inside the archive and
+/// its source root on disk.
+struct AssetTree {
+    /// Directory under `share/hermes/` in the archive (e.g. `skills`).
+    name: &'static str,
+    /// Source directory walked for members.
+    root: PathBuf,
+    /// Whether packaging fails when the source root is missing.
+    required: bool,
+}
+
+impl AssetTree {
+    /// Collects the tree's members, failing closed unless the root is a
+    /// real directory (never a symlink) whose files all have UTF-8
+    /// names. A missing optional root bundles nothing.
+    fn members(&self) -> Result<Vec<Member>, String> {
+        let Ok(metadata) = fs::symlink_metadata(&self.root) else {
+            if self.required {
+                return Err(format!(
+                    "missing {} asset root: {}",
+                    self.name,
+                    self.root.display()
+                ));
+            }
+            return Ok(Vec::new());
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "symlink-escape {} asset root: {}",
+                self.name,
+                self.root.display()
+            ));
+        }
+        if !metadata.is_dir() {
+            return Err(format!(
+                "not a directory {} asset root: {}",
+                self.name,
+                self.root.display()
+            ));
+        }
+        let mut members = Vec::new();
+        self.walk(&self.root, "", &mut members)?;
+        Ok(members)
+    }
+
+    /// Walks one directory of the tree, recording regular files as
+    /// members and descending into subdirectories. Symlinks and any
+    /// other non-regular, non-directory entries fail closed because
+    /// they could escape the packaging root.
+    fn walk(&self, dir: &Path, relative: &str, members: &mut Vec<Member>) -> Result<(), String> {
+        let entries = fs::read_dir(dir).map_err(|error| {
+            format!(
+                "cannot list the {} asset directory {}: {error}",
+                self.name,
+                dir.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "cannot list the {} asset directory {}: {error}",
+                    self.name,
+                    dir.display()
+                )
+            })?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(format!(
+                    "{} asset name is not valid UTF-8: {}",
+                    self.name,
+                    entry.path().display()
+                ));
+            };
+            let relative_name = if relative.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{relative}/{name}")
+            };
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                format!(
+                    "cannot inspect the {} asset {}: {error}",
+                    self.name,
+                    path.display()
+                )
+            })?;
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                return Err(format!(
+                    "symlink-escape {} asset: {}",
+                    self.name,
+                    path.display()
+                ));
+            }
+            if file_type.is_dir() {
+                self.walk(&path, &relative_name, members)?;
+            } else if file_type.is_file() {
+                let mode = normalized_asset_mode(&metadata);
+                members.push(Member::new(
+                    &format!("{ASSET_PREFIX}/{}/{relative_name}", self.name),
+                    mode,
+                    &path,
+                )?);
+            } else {
+                return Err(format!(
+                    "not a file {} asset: {}",
+                    self.name,
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fixed permission policy for bundled asset members: a source file
+/// that carries any execute bit is packaged `0755` and every other
+/// file `0644`, so packaged skills keep runnable scripts while the
+/// archive never depends on the packaging machine's umask.
+#[cfg(unix)]
+fn normalized_asset_mode(metadata: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    if metadata.permissions().mode() & 0o111 != 0 {
+        ASSET_EXEC_MODE
+    } else {
+        DOC_MODE
+    }
+}
+
+/// Non-Unix fallback for [`normalized_asset_mode`]: executable bits are
+/// not portable off the packaging host, so every asset is `0644`.
+#[cfg(not(unix))]
+fn normalized_asset_mode(_metadata: &fs::Metadata) -> u32 {
+    DOC_MODE
+}
+
 /// Executes the `package` subcommand: validates the invocation and
 /// inputs, builds the deterministic archive, stages the SBOM, writes
 /// the checksum file, and prints the completion summary.
@@ -89,11 +245,42 @@ pub(crate) fn run(command: &PackageCommand) -> Result<(), String> {
 
     let windows = command.target.ends_with("-msvc") || command.target.contains("-windows-");
     let binary_name = if windows { "hermes.exe" } else { "hermes" };
-    let members = [
+    let trees = [
+        AssetTree {
+            name: "skills",
+            root: command.skills_root.clone(),
+            required: true,
+        },
+        AssetTree {
+            name: "optional-skills",
+            root: command.optional_skills_root.clone(),
+            required: true,
+        },
+        AssetTree {
+            name: "locales",
+            root: command.locales_root.clone(),
+            required: true,
+        },
+        AssetTree {
+            name: "web/dist",
+            root: command.web_dist_root.clone(),
+            required: false,
+        },
+    ];
+    let mut asset_members = Vec::new();
+    for tree in trees {
+        asset_members.extend(tree.members()?);
+    }
+    // Sorted asset members keep the member stream — and therefore the
+    // archive bytes — independent of the directory iteration order.
+    asset_members.sort_by(|left, right| left.name.cmp(&right.name));
+    let bundled_assets = asset_members.len();
+    let mut members = vec![
         Member::new(binary_name, BINARY_MODE, &command.binary)?,
         Member::new("LICENSE", DOC_MODE, &command.license)?,
         Member::new("README.md", DOC_MODE, &command.readme)?,
     ];
+    members.extend(asset_members);
     let sbom_bytes = fs::read(&command.sbom)
         .map_err(|error| format!("cannot read {}: {error}", command.sbom.display()))?;
     fs::create_dir_all(&command.dist)
@@ -128,6 +315,7 @@ pub(crate) fn run(command: &PackageCommand) -> Result<(), String> {
 
     let archive_len = archive_bytes.len();
     println!("packaged {archive_name} ({archive_len} bytes)");
+    println!("bundled {bundled_assets} runtime asset files");
     println!("staged {staged_sbom_name}");
     println!("wrote {checksum_name}");
     Ok(())
@@ -274,6 +462,33 @@ mod tests {
     /// Fixture bytes of the generated SBOM input.
     const SBOM: &[u8] = b"{\"bomFormat\": \"CycloneDX\", \"specVersion\": \"1.5\"}\n";
 
+    /// Fixture bytes of a bundled skills tree readme.
+    const SKILLS_AGENTS: &[u8] = b"# bundled skills\n";
+
+    /// Fixture bytes of a bundled skill definition.
+    const CREATIVE_SKILL: &[u8] = b"---\nname: creative\n---\n";
+
+    /// Fixture bytes of a bundled skill setup script.
+    const SETUP_SCRIPT: &[u8] = b"#!/bin/sh\nexit 0\n";
+
+    /// Fixture bytes of a bundled optional-skills description.
+    const OPTIONAL_DESCRIPTION: &[u8] = b"# optional skills\n";
+
+    /// Fixture bytes of a bundled devops skill definition.
+    const DEVOPS_SKILL: &[u8] = b"---\nname: devops\n---\n";
+
+    /// Fixture bytes of a bundled locale catalog.
+    const LOCALE_EN: &[u8] = b"en: {}\n";
+
+    /// Fixture bytes of a bundled TUI locale overlay.
+    const LOCALE_DE_TUI: &[u8] = b"de: {}\n";
+
+    /// Fixture bytes of the bundled dashboard index.
+    const WEB_INDEX: &[u8] = b"<!doctype html><title>hermes</title>\n";
+
+    /// Fixture bytes of a bundled dashboard asset.
+    const WEB_ASSET: &[u8] = b"console.log('hermes');\n";
+
     /// The Unix target used across the fixtures.
     const TARGET_UNIX: &str = "x86_64-unknown-linux-gnu";
     /// The Windows target that selects the zip format via `-msvc`.
@@ -318,12 +533,71 @@ mod tests {
         }
     }
 
-    /// Writes the four package inputs into the scratch directory.
+    /// Writes a fixture file at `root/relative` inside the scratch directory.
+    fn write_tree_file(
+        scratch: &Scratch,
+        root: &str,
+        relative: &str,
+        contents: &[u8],
+    ) -> Result<(), String> {
+        let path = scratch.path(root).join(relative);
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("invalid fixture path: {relative}"))?;
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create the {root} fixture dirs: {error}"))?;
+        fs::write(&path, contents)
+            .map_err(|error| format!("cannot write {root}/{relative}: {error}"))
+    }
+
+    /// Marks a fixture file executable. The odd `0741` source mode proves
+    /// the packaged mode is normalized to the two-value asset policy
+    /// instead of copied from the source tree.
+    #[cfg(unix)]
+    fn mark_executable(path: &Path) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?
+            .permissions();
+        permissions.set_mode(0o741);
+        fs::set_permissions(path, permissions)
+            .map_err(|error| format!("cannot chmod {}: {error}", path.display()))
+    }
+
+    /// Non-Unix fallback for [`mark_executable`]: executable bits are not
+    /// portable off the packaging host, so the fixture stays `0644`.
+    #[cfg(not(unix))]
+    fn mark_executable(_path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Writes the four package inputs and the bundled asset trees into
+    /// the scratch directory.
     fn prepare_inputs(scratch: &Scratch) -> Result<(), String> {
         scratch.write("binary", &binary_fixture())?;
         scratch.write("sbom.cdx.json", SBOM)?;
         scratch.write("LICENSE", LICENSE)?;
         scratch.write("README.md", README)?;
+        write_tree_file(scratch, "skills", "AGENTS.md", SKILLS_AGENTS)?;
+        write_tree_file(scratch, "skills", "creative/SKILL.md", CREATIVE_SKILL)?;
+        write_tree_file(scratch, "skills", "creative/scripts/setup.sh", SETUP_SCRIPT)?;
+        mark_executable(&scratch.path("skills/creative/scripts/setup.sh"))?;
+        write_tree_file(
+            scratch,
+            "optional-skills",
+            "DESCRIPTION.md",
+            OPTIONAL_DESCRIPTION,
+        )?;
+        write_tree_file(
+            scratch,
+            "optional-skills",
+            "devops/skill/SKILL.md",
+            DEVOPS_SKILL,
+        )?;
+        write_tree_file(scratch, "locales", "en.yaml", LOCALE_EN)?;
+        write_tree_file(scratch, "locales", "de.tui.yaml", LOCALE_DE_TUI)?;
+        write_tree_file(scratch, "web-dist", "index.html", WEB_INDEX)?;
+        write_tree_file(scratch, "web-dist", "assets/app.js", WEB_ASSET)?;
         Ok(())
     }
 
@@ -337,7 +611,68 @@ mod tests {
             dist: scratch.path("dist"),
             license: scratch.path("LICENSE"),
             readme: scratch.path("README.md"),
+            skills_root: scratch.path("skills"),
+            optional_skills_root: scratch.path("optional-skills"),
+            locales_root: scratch.path("locales"),
+            web_dist_root: scratch.path("web-dist"),
         }
+    }
+
+    /// The full expected member stream for a `binary_name` release: binary
+    /// and docs first, then the bundled `share/hermes/` assets in sorted
+    /// name order. The setup script is executable on Unix hosts only.
+    fn expected_members(binary_name: &str) -> Vec<(String, u32, Vec<u8>)> {
+        let exec_mode = if cfg!(unix) { 0o755 } else { 0o644 };
+        vec![
+            (binary_name.to_owned(), 0o755, binary_fixture()),
+            ("LICENSE".to_owned(), 0o644, LICENSE.to_vec()),
+            ("README.md".to_owned(), 0o644, README.to_vec()),
+            (
+                "share/hermes/locales/de.tui.yaml".to_owned(),
+                0o644,
+                LOCALE_DE_TUI.to_vec(),
+            ),
+            (
+                "share/hermes/locales/en.yaml".to_owned(),
+                0o644,
+                LOCALE_EN.to_vec(),
+            ),
+            (
+                "share/hermes/optional-skills/DESCRIPTION.md".to_owned(),
+                0o644,
+                OPTIONAL_DESCRIPTION.to_vec(),
+            ),
+            (
+                "share/hermes/optional-skills/devops/skill/SKILL.md".to_owned(),
+                0o644,
+                DEVOPS_SKILL.to_vec(),
+            ),
+            (
+                "share/hermes/skills/AGENTS.md".to_owned(),
+                0o644,
+                SKILLS_AGENTS.to_vec(),
+            ),
+            (
+                "share/hermes/skills/creative/SKILL.md".to_owned(),
+                0o644,
+                CREATIVE_SKILL.to_vec(),
+            ),
+            (
+                "share/hermes/skills/creative/scripts/setup.sh".to_owned(),
+                exec_mode,
+                SETUP_SCRIPT.to_vec(),
+            ),
+            (
+                "share/hermes/web/dist/assets/app.js".to_owned(),
+                0o644,
+                WEB_ASSET.to_vec(),
+            ),
+            (
+                "share/hermes/web/dist/index.html".to_owned(),
+                0o644,
+                WEB_INDEX.to_vec(),
+            ),
+        ]
     }
 
     /// The failure message of a rejected invocation.
@@ -465,15 +800,10 @@ mod tests {
         run(&command(&scratch, TARGET_UNIX))?;
         let archive = read_artifact(&scratch, "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz")?;
         let rows = tar_rows(&archive)?;
-        let binary = binary_fixture();
-        let expected: [(&str, u32, &[u8]); 3] = [
-            ("hermes", 0o755, binary.as_slice()),
-            ("LICENSE", 0o644, LICENSE),
-            ("README.md", 0o644, README),
-        ];
+        let expected = expected_members("hermes");
         assert_eq!(rows.len(), expected.len());
         for (row, (name, mode, data)) in rows.iter().zip(expected) {
-            assert_eq!(row.path, Path::new(name));
+            assert_eq!(row.path, Path::new(&name), "member order or name mismatch");
             assert!(row.is_regular);
             assert_eq!(row.mode, mode);
             assert_eq!(row.mtime, 0);
@@ -481,6 +811,64 @@ mod tests {
             assert_eq!(row.gid, 0);
             assert_eq!(row.data, data);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tar_gz_bundles_sorted_share_hermes_assets() -> Result<(), String> {
+        let scratch = Scratch::new("asset-members")?;
+        prepare_inputs(&scratch)?;
+        run(&command(&scratch, TARGET_UNIX))?;
+        let archive = read_artifact(&scratch, "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz")?;
+        let rows = tar_rows(&archive)?;
+        let expected = expected_members("hermes");
+        assert_eq!(rows.len(), expected.len());
+        for (row, (name, _mode, _data)) in rows.iter().zip(expected) {
+            assert_eq!(row.path, Path::new(&name), "bundled member order mismatch");
+        }
+        // The asset tail is sorted by member name so the archive bytes
+        // never depend on directory iteration order.
+        let asset_names: Vec<&Path> = rows.iter().skip(3).map(|row| row.path.as_path()).collect();
+        let mut sorted = asset_names.clone();
+        sorted.sort();
+        assert_eq!(asset_names, sorted);
+        Ok(())
+    }
+
+    #[test]
+    fn web_dist_root_is_bundled_only_when_present() -> Result<(), String> {
+        let scratch = Scratch::new("web-dist-optional")?;
+        prepare_inputs(&scratch)?;
+        let mut invocation = command(&scratch, TARGET_UNIX);
+        invocation.web_dist_root = scratch.path("absent-web-dist");
+        run(&invocation)?;
+        let archive = read_artifact(&scratch, "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz")?;
+        let rows = tar_rows(&archive)?;
+        assert!(
+            rows.iter()
+                .all(|row| !row.path.starts_with("share/hermes/web"))
+        );
+        for present in [
+            "share/hermes/skills/AGENTS.md",
+            "share/hermes/optional-skills/DESCRIPTION.md",
+            "share/hermes/locales/en.yaml",
+        ] {
+            assert!(
+                rows.iter().any(|row| row.path == Path::new(present)),
+                "missing bundled member {present}"
+            );
+        }
+
+        // Once the invocation points at the web dashboard bundle root
+        // prepared by `prepare_inputs`, it is packaged under
+        // share/hermes/web/dist/.
+        run(&command(&scratch, TARGET_UNIX))?;
+        let archive = read_artifact(&scratch, "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz")?;
+        let rows = tar_rows(&archive)?;
+        assert!(
+            rows.iter()
+                .any(|row| row.path == Path::new("share/hermes/web/dist/index.html"))
+        );
         Ok(())
     }
 
@@ -500,13 +888,8 @@ mod tests {
         let archive = read_artifact(&scratch, "hermes-0.1.0-x86_64-pc-windows-gnu.zip")?;
         let mut bundle = zip::ZipArchive::new(Cursor::new(archive))
             .map_err(|error| format!("cannot open the zip archive: {error}"))?;
-        assert_eq!(bundle.len(), 3);
-        let binary = binary_fixture();
-        let expected: [(&str, u32, &[u8]); 3] = [
-            ("hermes.exe", 0o755, binary.as_slice()),
-            ("LICENSE", 0o644, LICENSE),
-            ("README.md", 0o644, README),
-        ];
+        let expected = expected_members("hermes.exe");
+        assert_eq!(bundle.len(), expected.len());
         let timestamp = zip_timestamp();
         for (position, (name, mode, data)) in expected.iter().enumerate() {
             let mut member = bundle
@@ -515,7 +898,7 @@ mod tests {
             let member_name = member
                 .name()
                 .map_err(|error| format!("invalid zip member name at {position}: {error}"))?;
-            assert_eq!(member_name.as_ref(), *name);
+            assert_eq!(member_name.as_ref(), name.as_str());
             assert_eq!(member.last_modified(), Some(timestamp));
             assert_eq!(member.unix_mode(), Some(0o100_000 | *mode));
             let mut contents = Vec::new();
@@ -633,6 +1016,102 @@ mod tests {
     }
 
     #[test]
+    fn run_rejects_missing_asset_roots() -> Result<(), String> {
+        let scratch = Scratch::new("missing-asset-roots")?;
+        prepare_inputs(&scratch)?;
+        for name in ["skills", "optional-skills", "locales"] {
+            let mut invocation = command(&scratch, TARGET_UNIX);
+            let missing = scratch.path("absent-asset-root");
+            match name {
+                "skills" => invocation.skills_root = missing.clone(),
+                "optional-skills" => invocation.optional_skills_root = missing.clone(),
+                _ => invocation.locales_root = missing.clone(),
+            }
+            assert_eq!(
+                run_error(&invocation),
+                format!(
+                    "missing {name} asset root: {}",
+                    scratch.path("absent-asset-root").display()
+                )
+            );
+        }
+        assert!(!scratch.path("dist").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn run_rejects_non_directory_asset_roots() -> Result<(), String> {
+        let scratch = Scratch::new("non-directory-asset-roots")?;
+        prepare_inputs(&scratch)?;
+        let mut invocation = command(&scratch, TARGET_UNIX);
+        invocation.locales_root = scratch.path("LICENSE");
+        assert_eq!(
+            run_error(&invocation),
+            format!(
+                "not a directory locales asset root: {}",
+                scratch.path("LICENSE").display()
+            )
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_rejects_symlinked_asset_roots_and_members() -> Result<(), String> {
+        let scratch = Scratch::new("symlinked-assets")?;
+        prepare_inputs(&scratch)?;
+        std::os::unix::fs::symlink(
+            scratch.path("skills/AGENTS.md"),
+            scratch.path("skills/linked.md"),
+        )
+        .map_err(|error| format!("cannot create the symlink: {error}"))?;
+        assert_eq!(
+            run_error(&command(&scratch, TARGET_UNIX)),
+            format!(
+                "symlink-escape skills asset: {}",
+                scratch.path("skills/linked.md").display()
+            )
+        );
+        fs::remove_file(scratch.path("skills/linked.md"))
+            .map_err(|error| format!("cannot remove the symlink: {error}"))?;
+
+        std::os::unix::fs::symlink(scratch.path("locales"), scratch.path("locales-link"))
+            .map_err(|error| format!("cannot create the symlink: {error}"))?;
+        let mut linked = command(&scratch, TARGET_UNIX);
+        linked.locales_root = scratch.path("locales-link");
+        assert_eq!(
+            run_error(&linked),
+            format!(
+                "symlink-escape locales asset root: {}",
+                scratch.path("locales-link").display()
+            )
+        );
+        assert!(!scratch.path("dist").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_rejects_non_utf8_asset_names() -> Result<(), String> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let scratch = Scratch::new("non-utf8-asset")?;
+        prepare_inputs(&scratch)?;
+        let path = scratch
+            .path("skills")
+            .join(OsStr::from_bytes(b"invalid-\xff.md"));
+        fs::write(&path, b"fixture")
+            .map_err(|error| format!("cannot write the fixture: {error}"))?;
+        let error = run_error(&command(&scratch, TARGET_UNIX));
+        assert!(
+            error.starts_with("skills asset name is not valid UTF-8:"),
+            "unexpected failure message: {error}"
+        );
+        assert!(!scratch.path("dist").exists());
+        Ok(())
+    }
+
+    #[test]
     fn validates_versions() {
         assert!(is_valid_version("0.1.0"));
         assert!(is_valid_version("1.0.0-beta.1+exp"));
@@ -646,5 +1125,196 @@ mod tests {
         assert!(!is_valid_version("../evil"));
         assert!(!is_valid_version("a..b"));
         assert!(!is_valid_version("café"));
+    }
+
+    /// Target triple `scripts/install.sh` detects on this host, or
+    /// `None` when the installer does not support it.
+    #[cfg(unix)]
+    fn install_script_target() -> Option<&'static str> {
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
+            ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
+            ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+            _ => None,
+        }
+    }
+
+    /// Builds the `.tar.gz` fixture `scripts/install.sh` installs: one
+    /// `hermes` binary, the documentation members, and optionally a
+    /// bundled `share/hermes/skills/AGENTS.md` asset tree member.
+    #[cfg(unix)]
+    fn install_script_archive(binary: &[u8], with_assets: bool) -> Result<Vec<u8>, String> {
+        let mut members = vec![
+            Member {
+                name: "hermes".to_owned(),
+                mode: 0o755,
+                data: binary.to_vec(),
+            },
+            Member {
+                name: "LICENSE".to_owned(),
+                mode: 0o644,
+                data: LICENSE.to_vec(),
+            },
+            Member {
+                name: "README.md".to_owned(),
+                mode: 0o644,
+                data: README.to_vec(),
+            },
+        ];
+        if with_assets {
+            members.push(Member {
+                name: "share/hermes/skills/AGENTS.md".to_owned(),
+                mode: 0o644,
+                data: SKILLS_AGENTS.to_vec(),
+            });
+        }
+        write_tar_gz(&members)
+    }
+
+    /// Writes an offline release directory holding the fixture archive
+    /// and its `SHA256SUMS-<target>` row.
+    #[cfg(unix)]
+    fn write_install_release(
+        scratch: &Scratch,
+        target: &str,
+        version: &str,
+        binary: &[u8],
+        with_assets: bool,
+    ) -> Result<PathBuf, String> {
+        let release = scratch.path("install-release");
+        fs::create_dir_all(&release)
+            .map_err(|error| format!("cannot create {}: {error}", release.display()))?;
+        let archive_name = format!("hermes-{}-{target}.tar.gz", version.trim_start_matches('v'));
+        let archive = install_script_archive(binary, with_assets)?;
+        fs::write(release.join(&archive_name), &archive)
+            .map_err(|error| format!("cannot write the install fixture archive: {error}"))?;
+        let sums = format!("{}  {}\n", sha256_hex(&archive), archive_name);
+        fs::write(release.join(format!("SHA256SUMS-{target}")), sums)
+            .map_err(|error| format!("cannot write the install fixture sums: {error}"))?;
+        Ok(release)
+    }
+
+    /// Runs `scripts/install.sh` in offline mode against a fixture
+    /// release directory and an install destination.
+    #[cfg(unix)]
+    fn run_install_script(
+        script: &Path,
+        release: &Path,
+        install: &Path,
+        version: &str,
+    ) -> Result<std::process::Output, String> {
+        std::process::Command::new("sh")
+            .arg(script)
+            .arg("--version")
+            .arg(version)
+            .arg("--offline-dir")
+            .arg(release)
+            .arg("--dest")
+            .arg(install)
+            .arg("--unsafe-skip-signature-verify")
+            .output()
+            .map_err(|error| format!("cannot run {}: {error}", script.display()))
+    }
+
+    /// Renders the installer output for a failed assertion message.
+    #[cfg(unix)]
+    fn install_script_output(output: &std::process::Output) -> String {
+        format!(
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_script_validates_assets_before_replacing_an_installation() -> Result<(), String> {
+        let Some(target) = install_script_target() else {
+            return Ok(());
+        };
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install.sh");
+        let scratch = Scratch::new("install-script-assets")?;
+        let version = "v1.2.3-alpha";
+        let new_binary: &[u8] = b"#!/bin/sh\necho 'new-install-fixture'\n";
+        let release = write_install_release(&scratch, target, version, new_binary, true)?;
+        let original: &[u8] = b"#!/bin/sh\necho 'Hermes Rust 0.1.0'\n";
+
+        // A symlinked share/hermes destination fails closed before the
+        // existing binary is replaced or deleted.
+        let symlink_install = scratch.path("install-symlink");
+        fs::create_dir_all(symlink_install.join("share")).map_err(|error| {
+            format!("cannot create the symlink fixture share directory: {error}")
+        })?;
+        fs::write(symlink_install.join("hermes"), original)
+            .map_err(|error| format!("cannot write the symlink fixture binary: {error}"))?;
+        mark_executable(&symlink_install.join("hermes"))?;
+        let symlink_target = scratch.path("asset-target");
+        fs::create_dir_all(&symlink_target)
+            .map_err(|error| format!("cannot create the asset target: {error}"))?;
+        fs::write(symlink_target.join("keep.txt"), b"keep\n")
+            .map_err(|error| format!("cannot write the asset target marker: {error}"))?;
+        std::os::unix::fs::symlink(&symlink_target, symlink_install.join("share/hermes"))
+            .map_err(|error| format!("cannot create the share/hermes symlink: {error}"))?;
+
+        let output = run_install_script(&script, &release, &symlink_install, version)?;
+        assert!(
+            !output.status.success(),
+            "install.sh must fail closed on a symlinked share/hermes: {}",
+            install_script_output(&output)
+        );
+        assert_eq!(
+            fs::read(symlink_install.join("hermes"))
+                .map_err(|error| format!("cannot read the preserved binary: {error}"))?,
+            original.to_vec(),
+            "the pre-existing binary must be neither replaced nor deleted"
+        );
+        assert!(
+            fs::symlink_metadata(symlink_install.join("share/hermes"))
+                .map_err(|error| format!("cannot inspect the share/hermes symlink: {error}"))?
+                .file_type()
+                .is_symlink(),
+            "the share/hermes symlink must be left in place"
+        );
+        assert_eq!(
+            fs::read(symlink_target.join("keep.txt"))
+                .map_err(|error| format!("cannot read the asset target marker: {error}"))?,
+            b"keep\n".to_vec(),
+            "the symlink target must not be modified"
+        );
+
+        // Replacing an existing installation with bundled assets updates
+        // both the binary and the share/hermes tree.
+        let upgrade_install = scratch.path("install-upgrade");
+        fs::create_dir_all(upgrade_install.join("share/hermes"))
+            .map_err(|error| format!("cannot create the upgrade fixture assets: {error}"))?;
+        fs::write(upgrade_install.join("hermes"), original)
+            .map_err(|error| format!("cannot write the upgrade fixture binary: {error}"))?;
+        mark_executable(&upgrade_install.join("hermes"))?;
+        fs::write(upgrade_install.join("share/hermes/old.txt"), b"old\n")
+            .map_err(|error| format!("cannot write the stale asset: {error}"))?;
+
+        let output = run_install_script(&script, &release, &upgrade_install, version)?;
+        assert!(
+            output.status.success(),
+            "install.sh must replace both slots cleanly: {}",
+            install_script_output(&output)
+        );
+        assert_eq!(
+            fs::read(upgrade_install.join("hermes"))
+                .map_err(|error| format!("cannot read the upgraded binary: {error}"))?,
+            new_binary.to_vec(),
+            "the binary must be replaced with the new release"
+        );
+        assert_eq!(
+            fs::read(upgrade_install.join("share/hermes/skills/AGENTS.md"))
+                .map_err(|error| { format!("cannot read the installed asset: {error}") })?,
+            SKILLS_AGENTS.to_vec(),
+            "the bundled asset tree must be replaced"
+        );
+        assert!(
+            !upgrade_install.join("share/hermes/old.txt").exists(),
+            "the previous asset tree must not leave stale files behind"
+        );
+        Ok(())
     }
 }

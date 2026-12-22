@@ -72,14 +72,24 @@ Options (verify-sbom):
   --help                    print this help
 
 Options (package):
-  --binary <PATH>           release binary built for the target (required)
-  --sbom <PATH>             generated sbom.cdx.json (required)
-  --target <TRIPLE>         Rust target triple (required)
-  --version <VERSION>       workspace release version (required)
-  --dist <PATH>             output directory [default: dist]
-  --license <PATH>          license file [default: LICENSE]
-  --readme <PATH>           readme file [default: README.md]
-  --help                    print this help
+  --binary <PATH>            release binary built for the target (required)
+  --sbom <PATH>              generated sbom.cdx.json (required)
+  --target <TRIPLE>          Rust target triple (required)
+  --version <VERSION>        workspace release version (required)
+  --dist <PATH>              output directory [default: dist]
+  --license <PATH>           license file [default: LICENSE]
+  --readme <PATH>            readme file [default: README.md]
+  --skills-root <PATH>       skills tree bundled as share/hermes/skills/
+                             [default: skills]
+  --optional-skills-root <PATH>
+                             optional-skills tree bundled as
+                             share/hermes/optional-skills/
+                             [default: optional-skills]
+  --locales-root <PATH>      locales tree bundled as share/hermes/locales/
+                             [default: locales]
+  --web-dist-root <PATH>     dashboard bundle bundled as share/hermes/web/dist/
+                             when present [default: web/dist]
+  --help                     print this help
 
 Options (workspace-version):
   --manifest <PATH>         workspace manifest [default: Cargo.toml]
@@ -314,6 +324,10 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
     let mut dist = PathBuf::from("dist");
     let mut license = PathBuf::from("LICENSE");
     let mut readme = PathBuf::from("README.md");
+    let mut skills_root = PathBuf::from("skills");
+    let mut optional_skills_root = PathBuf::from("optional-skills");
+    let mut locales_root = PathBuf::from("locales");
+    let mut web_dist_root = PathBuf::from("web/dist");
 
     let mut index = 0;
     while index < tokens.len() {
@@ -351,6 +365,19 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
             "--readme" => {
                 readme = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
             }
+            "--skills-root" => {
+                skills_root = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+            }
+            "--optional-skills-root" => {
+                optional_skills_root =
+                    PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+            }
+            "--locales-root" => {
+                locales_root = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+            }
+            "--web-dist-root" => {
+                web_dist_root = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+            }
             _ => return Err(Failure::Usage(format!("unrecognized argument `{token}`"))),
         }
     }
@@ -382,6 +409,10 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
         dist,
         license,
         readme,
+        skills_root,
+        optional_skills_root,
+        locales_root,
+        web_dist_root,
     })
 }
 
@@ -626,6 +657,14 @@ mod tests {
             "COPYING",
             "--readme",
             "INTRO.md",
+            "--skills-root",
+            "packaged-skills",
+            "--optional-skills-root",
+            "packaged-optional-skills",
+            "--locales-root",
+            "packaged-locales",
+            "--web-dist-root",
+            "packaged-web-dist",
         ]);
         assert_eq!(command.binary, PathBuf::from("target/release/hermes"));
         assert_eq!(command.sbom, PathBuf::from("sbom.cdx.json"));
@@ -634,6 +673,13 @@ mod tests {
         assert_eq!(command.dist, PathBuf::from("release"));
         assert_eq!(command.license, PathBuf::from("COPYING"));
         assert_eq!(command.readme, PathBuf::from("INTRO.md"));
+        assert_eq!(command.skills_root, PathBuf::from("packaged-skills"));
+        assert_eq!(
+            command.optional_skills_root,
+            PathBuf::from("packaged-optional-skills")
+        );
+        assert_eq!(command.locales_root, PathBuf::from("packaged-locales"));
+        assert_eq!(command.web_dist_root, PathBuf::from("packaged-web-dist"));
     }
 
     #[test]
@@ -651,6 +697,13 @@ mod tests {
         assert_eq!(command.dist, PathBuf::from("dist"));
         assert_eq!(command.license, PathBuf::from("LICENSE"));
         assert_eq!(command.readme, PathBuf::from("README.md"));
+        assert_eq!(command.skills_root, PathBuf::from("skills"));
+        assert_eq!(
+            command.optional_skills_root,
+            PathBuf::from("optional-skills")
+        );
+        assert_eq!(command.locales_root, PathBuf::from("locales"));
+        assert_eq!(command.web_dist_root, PathBuf::from("web/dist"));
     }
 
     #[test]

@@ -1473,13 +1473,25 @@ mod tests {
             "1.02.0",
             "1.2",
             "1.2.3.4",
-            "1.2.3-rc1",
+            "1.2.3-",
+            "1.2.3-01",
+            "1.2.3-rc..1",
             "v1.2.3",
             "",
         ] {
             assert!(
                 SemVer::parse(invalid).is_err(),
                 "expected err for '{invalid}'"
+            );
+        }
+
+        let release = SemVer::parse("1.2.3").unwrap();
+        for prerelease in ["1.2.3-rc1", "1.2.3-rc.1"] {
+            let parsed = SemVer::parse(prerelease)
+                .unwrap_or_else(|error| panic!("expected '{prerelease}' to parse: {error:?}"));
+            assert!(
+                parsed < release,
+                "'{prerelease}' must sort below the final release"
             );
         }
     }

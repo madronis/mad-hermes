@@ -2,7 +2,7 @@
 //! `hermes-platforms`, and the React 19 web dashboard.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -39,6 +39,25 @@ use crate::{
 
 /// Maximum permitted size for a local release manifest JSON file (1 MiB).
 const MAX_UPDATE_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// Environment variable naming the packaged optional-skills directory,
+/// mirroring the private `hermes_ecosystem` constant.
+const OPTIONAL_SKILLS_ENV: &str = "HERMES_OPTIONAL_SKILLS";
+
+/// Resolve the official skills-hub optional-skills directory:
+/// `HERMES_OPTIONAL_SKILLS` keeps precedence, then the `share/hermes`
+/// tree installed next to the release binary is used when the variable
+/// is unset or blank.
+fn resolve_optional_skills_dir() -> Option<PathBuf> {
+    match std::env::var_os(OPTIONAL_SKILLS_ENV) {
+        Some(value)
+            if !value.is_empty() && value.to_str().is_some_and(|raw| !raw.trim().is_empty()) =>
+        {
+            Some(PathBuf::from(value))
+        }
+        _ => hermes_core::paths::installed_share_asset_dir("optional-skills"),
+    }
+}
 
 /// Maximum permitted size for a single local skill file, matching directory scans (16 MiB).
 const MAX_AUDIT_SKILL_FILE_BYTES: u64 = MAX_SKILL_SCAN_FILE_BYTES as u64;
@@ -939,7 +958,7 @@ pub(crate) async fn run_update(
             }
             let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
             let url = manifest_url.clone().unwrap_or_default();
-            let mut checker = UpdateChecker::new(current, url)
+            let mut checker = UpdateChecker::new(current.clone(), url)
                 .with_allow_downgrade(*allow_downgrade)
                 .with_require_https_downloads(require_https)
                 .with_require_signature(require_sig);
@@ -1062,7 +1081,9 @@ fn audit_one_line(text: &str) -> String {
 /// Build a configured Skills Hub client with optional explicit source index URL.
 ///
 /// An explicit `--index-url` without `--source` is rejected instead of being
-/// silently dropped.
+/// silently dropped. The official source resolves packaged optional skills
+/// from `HERMES_OPTIONAL_SKILLS` or, failing that, the `share/hermes` tree
+/// installed next to the release binary.
 fn skills_hub_client(
     require_https: bool,
     source: Option<SkillHubSourceArgument>,
@@ -1076,9 +1097,11 @@ fn skills_hub_client(
         ));
     }
     let mut client = SkillsHubClient::new()
-        .with_optional_skills_dir_from_env()
         .with_require_https_downloads(require_https)
         .with_force_replace(force);
+    if let Some(dir) = resolve_optional_skills_dir() {
+        client = client.with_optional_skills_dir(dir);
+    }
     if let Some(dir) = index_cache_dir {
         client = client.with_index_cache_dir(dir);
     }

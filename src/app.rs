@@ -110,14 +110,50 @@ fn bundled_skills_roots_from(value: Option<OsString>) -> Vec<(SkillSource, PathB
     configured_directory(value).map_or_default(|path| vec![(SkillSource::Bundled, path)])
 }
 
-/// Return the configured additional bundled-skills roots from the environment.
+/// Return the configured additional bundled-skills roots from the
+/// environment, falling back to the `share/hermes` tree installed next
+/// to the release binary.
 fn bundled_skills_roots() -> Vec<(SkillSource, PathBuf)> {
-    bundled_skills_roots_from(std::env::var_os(BUNDLED_SKILLS_ENV))
+    bundled_skills_roots_with(
+        std::env::var_os(BUNDLED_SKILLS_ENV),
+        hermes_core::paths::installed_share_asset_dir("skills"),
+    )
 }
 
-/// Return the configured bundled-locales directory from the environment.
+/// Resolve the additional bundled-skills roots from an environment
+/// override or the installed `share/hermes` tree: the override keeps
+/// precedence and the installed tree backs releases whose archive
+/// bundled the assets next to the binary.
+fn bundled_skills_roots_with(
+    env_value: Option<OsString>,
+    installed: Option<PathBuf>,
+) -> Vec<(SkillSource, PathBuf)> {
+    let mut roots = bundled_skills_roots_from(env_value);
+    if roots.is_empty()
+        && let Some(dir) = installed
+    {
+        roots.push((SkillSource::Bundled, dir));
+    }
+    roots
+}
+
+/// Return the configured bundled-locales directory from the environment,
+/// falling back to the `share/hermes` tree installed next to the release
+/// binary.
 fn bundled_locales_dir() -> Option<PathBuf> {
-    configured_directory(std::env::var_os(BUNDLED_LOCALES_ENV))
+    bundled_locales_dir_with(
+        std::env::var_os(BUNDLED_LOCALES_ENV),
+        hermes_core::paths::installed_share_asset_dir("locales"),
+    )
+}
+
+/// Resolve the bundled-locales directory from an environment override
+/// or the installed `share/hermes` tree; the override keeps precedence.
+fn bundled_locales_dir_with(
+    env_value: Option<OsString>,
+    installed: Option<PathBuf>,
+) -> Option<PathBuf> {
+    configured_directory(env_value).or(installed)
 }
 
 /// Loaded, profile-scoped inputs shared by CLI commands.
@@ -193,7 +229,8 @@ impl Environment {
     ///
     /// When `HERMES_BUNDLED_SKILLS` names an existing directory (for example
     /// `/usr/share/hermes/skills` inside the Containerfile), it is mounted as
-    /// an additional bundled skills root.
+    /// an additional bundled skills root. Otherwise the `share/hermes/skills`
+    /// tree installed next to the release binary is used when present.
     pub(crate) fn skills(&self) -> Arc<SkillManager> {
         let extra_roots = bundled_skills_roots();
         Arc::new(SkillManager::new(&self.home, extra_roots))
@@ -738,7 +775,11 @@ pub(crate) fn resolve_web_dist_dir_with(
         return trusted_install.to_path_buf();
     }
     if let Some(dir) = executable_parent {
-        for candidate in [dir.join("web/dist"), dir.join("share/hermes/web")] {
+        for candidate in [
+            dir.join("web/dist"),
+            dir.join("share/hermes/web"),
+            dir.join("share/hermes/web/dist"),
+        ] {
             if is_safe_web_dist_dir(&candidate) {
                 return candidate;
             }
@@ -2395,6 +2436,41 @@ mod tests {
             super::configured_directory(Some(real_directory.as_os_str().to_os_string())),
             Some(real_directory)
         );
+    }
+
+    #[test]
+    fn bundled_roots_and_locales_fall_back_to_the_installed_share_tree() {
+        let env_dir = tempdir().unwrap();
+        let share_dir = tempdir().unwrap();
+        let installed = share_dir.path().to_path_buf();
+        let env_value = Some(env_dir.path().as_os_str().to_os_string());
+
+        // The environment override keeps precedence over the installed tree.
+        assert_eq!(
+            super::bundled_skills_roots_with(env_value.clone(), Some(installed.clone())),
+            vec![(super::SkillSource::Bundled, env_dir.path().to_path_buf())]
+        );
+        assert_eq!(
+            super::bundled_locales_dir_with(env_value, Some(installed.clone())),
+            Some(env_dir.path().to_path_buf())
+        );
+
+        // Without an override the installed share/hermes tree is used.
+        assert_eq!(
+            super::bundled_skills_roots_with(None, Some(installed.clone())),
+            vec![(super::SkillSource::Bundled, installed.clone())]
+        );
+        assert_eq!(
+            super::bundled_locales_dir_with(None, Some(installed.clone())),
+            Some(installed)
+        );
+
+        // Without either, no bundled root is mounted.
+        assert_eq!(
+            super::bundled_skills_roots_with(None, None),
+            Vec::<(super::SkillSource, PathBuf)>::new()
+        );
+        assert_eq!(super::bundled_locales_dir_with(None, None), None);
     }
 
     #[test]
