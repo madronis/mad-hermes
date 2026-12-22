@@ -423,6 +423,7 @@ pub(crate) fn run_kanban(
 /// `--redact-secrets`. Existing targets are preserved unless `--overwrite` is set.
 pub(crate) fn handle_import(
     cli: &Cli,
+    source_dir: &Path,
     arguments: &ImportArguments,
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
@@ -436,7 +437,7 @@ pub(crate) fn handle_import(
     let target_home = environment.home.root();
     let report = HomeImporter::apply_with_secrets(
         arguments.from.as_ecosystem(),
-        &arguments.source_dir,
+        source_dir,
         target_home,
         &options,
         Some(environment.secrets.as_ref()),
@@ -445,6 +446,7 @@ pub(crate) fn handle_import(
 
     if cli.json || arguments.json {
         let value = import_report_value(
+            source_dir,
             arguments,
             target_home,
             &report,
@@ -454,6 +456,7 @@ pub(crate) fn handle_import(
         printer.value(&value)?;
     } else {
         print_import_report(
+            source_dir,
             arguments,
             target_home,
             &report,
@@ -473,6 +476,7 @@ pub(crate) fn handle_import(
 
 /// Render the human-readable import summary.
 fn print_import_report(
+    source_dir: &Path,
     arguments: &ImportArguments,
     target_home: &Path,
     report: &ImportApplyReport,
@@ -484,7 +488,7 @@ fn print_import_report(
     printer.line(&format!("Import {mode}: {}", report.source.as_str()))?;
     printer.line(&format!(
         "Source dir: {}",
-        import_fragment(&arguments.source_dir.display().to_string(), secrets)
+        import_fragment(&source_dir.display().to_string(), secrets)
     ))?;
     printer.line(&format!(
         "Target home: {}",
@@ -534,6 +538,7 @@ fn print_import_report(
 
 /// Build the structured import summary without any source content.
 fn import_report_value(
+    source_dir: &Path,
     arguments: &ImportArguments,
     target_home: &Path,
     report: &ImportApplyReport,
@@ -547,7 +552,7 @@ fn import_report_value(
         .collect::<Vec<_>>();
     json!({
         "source": report.source.as_str(),
-        "source_dir": import_fragment(&arguments.source_dir.display().to_string(), secrets),
+        "source_dir": import_fragment(&source_dir.display().to_string(), secrets),
         "target_home": import_fragment(&target_home.display().to_string(), secrets),
         "dry_run": report.dry_run,
         "applied": !report.dry_run,
@@ -1087,9 +1092,11 @@ fn audit_one_line(text: &str) -> String {
 /// Build a configured Skills Hub client with optional explicit source index URL.
 ///
 /// An explicit `--index-url` without `--source` is rejected instead of being
-/// silently dropped. The official source resolves packaged optional skills
-/// from `HERMES_OPTIONAL_SKILLS` or, failing that, the `share/hermes` tree
-/// installed next to the release binary.
+/// silently dropped. The official source is the bundled, trusted Skills Hub
+/// (packaged optional skills from `HERMES_OPTIONAL_SKILLS` or the
+/// `share/hermes` tree installed next to the release binary), so an explicit
+/// index URL may only register the untrusted remote sources; overriding the
+/// bundled source itself is refused.
 fn skills_hub_client(
     require_https: bool,
     source: Option<SkillHubSourceArgument>,
@@ -1100,6 +1107,13 @@ fn skills_hub_client(
     if index_url.is_some() && source.is_none() {
         return Err(HermesError::Validation(
             "--index-url requires --source to be specified".to_owned(),
+        ));
+    }
+    if source == Some(SkillHubSourceArgument::Official) && index_url.is_some() {
+        return Err(HermesError::Validation(
+            "the official Skills Hub source is bundled and trusted; --index-url may only \
+             register an untrusted remote source (github, clawhub, skillssh)"
+                .to_owned(),
         ));
     }
     let mut client = SkillsHubClient::new()

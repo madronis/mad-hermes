@@ -160,6 +160,16 @@ impl HermesHome {
 }
 
 /// Validate a profile name against traversal and shell metacharacters.
+///
+/// A profile name becomes a directory name below the Hermes home root, so it
+/// must be a single portable path segment: `1..=64` ASCII characters from
+/// `[A-Za-z0-9_-]` only (no dots, separators, whitespace, or control
+/// characters), never a trailing dot or space, and never a Windows reserved
+/// device name (see [`is_windows_reserved_device_name`]: `CON`, `PRN`,
+/// `AUX`, `NUL`, `CONIN$`, `CONOUT$`, and `COM0`..=`COM9` / `LPT0`..=`LPT9`,
+/// in any casing and with or without an extension), so the same name stays
+/// safe on every filesystem the home may live on or be restored to
+/// (including Windows and FAT-family mounts).
 pub fn validate_profile_name(name: &str) -> HermesResult<String> {
     if name.is_empty() || name.len() > 64 {
         return Err(HermesError::Validation(
@@ -174,7 +184,41 @@ pub fn validate_profile_name(name: &str) -> HermesResult<String> {
             "invalid profile name '{name}': only [A-Za-z0-9_-] allowed"
         )));
     }
+    // Unreachable for the charset above (no dots or spaces can survive it);
+    // kept as a defensive guarantee for future callers of the shared helper.
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(HermesError::Validation(format!(
+            "invalid profile name '{name}': trailing dots and spaces are not allowed"
+        )));
+    }
+    if is_windows_reserved_device_name(name) {
+        return Err(HermesError::Validation(format!(
+            "invalid profile name '{name}': Windows reserved device names are not allowed"
+        )));
+    }
     Ok(name.to_owned())
+}
+
+/// Whether `name` matches a Windows reserved device name.
+///
+/// Matching is case-insensitive and applies both to the bare name and to
+/// any extension (`CON`, `con`, `CON.txt`, and `con.foo` all match), after
+/// Win32 trailing-dot/space stripping (`NUL.` and `NUL ` match too). The
+/// serial device ranges cover `COM0`..=`COM9` and `LPT0`..=`LPT9`; wider
+/// spellings such as `COM10` are ordinary names on Windows.
+pub fn is_windows_reserved_device_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let stem = upper
+        .split_once('.')
+        .map_or(upper.as_str(), |(stem, _)| stem);
+    let stem = stem.trim_end_matches(['.', ' ']);
+    if matches!(stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    ["COM", "LPT"].into_iter().any(|prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|digits| digits.len() == 1 && digits.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// Resolve the OS user home directory without panicking.

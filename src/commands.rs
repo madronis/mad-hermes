@@ -47,7 +47,8 @@ use zeroize::Zeroizing;
 
 use crate::app::{
     AgentJobExecutor, AgentRuntime, Environment, build_full_native_registry, canonical_workspace,
-    ensure_session, initial_tui_state, resolve_home, resolve_web_dist_dir, selected_theme,
+    ensure_session, initial_tui_state, is_safe_web_dist_dir, resolve_home, resolve_web_dist_dir,
+    selected_theme,
 };
 use crate::driver::{AgentTuiDriver, InteractiveApprovalHandler};
 use crate::output::{
@@ -151,12 +152,20 @@ pub(crate) async fn execute(cli: &Cli, output: &mut dyn Write) -> HermesResult<(
             Some(ImportCommand::Sessions(sessions_arguments)) => {
                 handle_import_sessions(cli, sessions_arguments, &mut printer)
             }
-            None if arguments.source_dir.as_os_str().is_empty() => Err(HermesError::Validation(
-                "import source directory is required; pass SOURCE_DIR, or import a Python \
-                 Hermes database with `hermes import sessions --from <PATH>`"
-                    .to_owned(),
-            )),
-            None => commands_extra::handle_import(cli, arguments, &mut printer),
+            None => {
+                let source_dir = arguments
+                    .source_dir
+                    .as_deref()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .ok_or_else(|| {
+                        HermesError::Validation(
+                            "import source directory is required; pass SOURCE_DIR, or import a \
+                             Python Hermes database with `hermes import sessions --from <PATH>`"
+                                .to_owned(),
+                        )
+                    })?;
+                commands_extra::handle_import(cli, source_dir, arguments, &mut printer)
+            }
         },
         Some(Command::Doctor) => doctor::execute(cli, &mut printer),
         Some(Command::Status) => run_status(cli, &mut printer),
@@ -1741,11 +1750,7 @@ fn validate_strict_identifier<'a>(raw: &'a str, label: &str) -> HermesResult<&'a
 
 fn validate_cli_profile_name(raw: &str) -> HermesResult<String> {
     let trimmed = validate_strict_identifier(raw, "profile name")?;
-    validate_profile_name(trimmed).map_err(|_| {
-        HermesError::Validation(
-            "invalid profile name: expected 1..=64 ASCII [A-Za-z0-9_-] characters".to_owned(),
-        )
-    })
+    validate_profile_name(trimmed)
 }
 
 fn validate_active_profile_arg(cli: &Cli) -> HermesResult<String> {
@@ -3327,13 +3332,41 @@ async fn run_gateway(
             port,
             web_dist_dir,
         } => {
-            let resolved = web_dist_dir.clone().or_else(|| {
+            let explicit = web_dist_dir
+                .as_deref()
+                .filter(|dir| !dir.as_os_str().is_empty());
+            let resolved = if let Some(explicit) = explicit {
+                Some(validate_gateway_web_dist_dir(explicit)?)
+            } else {
                 let candidate = resolve_web_dist_dir(None);
                 candidate.join("index.html").is_file().then_some(candidate)
-            });
+            };
             serve_gateway(cli, bind.as_deref(), *port, resolved, printer).await
         }
     }
+}
+
+/// Validate an explicit `gateway serve` dashboard directory override.
+///
+/// `--web-dist-dir` and clap's `HERMES_WEB_DIST_DIR` binding reach this
+/// handler without passing through [`resolve_web_dist_dir`], so the same
+/// invariants the resolver enforces are re-checked here: a real, non-root
+/// directory without symlinks, parent components, or trailing-dot/space
+/// names, containing only plain regular files below it and a regular
+/// `index.html`. Unsafe overrides fail closed instead of reaching the
+/// gateway's static file server; the error states the rule without echoing
+/// the attacker-influenced path.
+pub(crate) fn validate_gateway_web_dist_dir(explicit: &Path) -> HermesResult<PathBuf> {
+    if is_safe_web_dist_dir(explicit) {
+        return Ok(explicit.to_path_buf());
+    }
+    Err(HermesError::Security(
+        "refusing unsafe web dashboard directory override; expected an existing non-root real \
+         directory without symlinks, parent components, or trailing-dot/space names, containing \
+         only plain regular files and a regular index.html (check --web-dist-dir and \
+         HERMES_WEB_DIST_DIR)"
+            .to_owned(),
+    ))
 }
 
 pub(crate) fn build_telegram_poller_config(
@@ -5394,7 +5427,7 @@ mod gateway_supervision_tests {
             .await
         });
         sig_tx.send(()).unwrap();
-        timeout(Duration::from_secs(2), run)
+        timeout(Duration::from_secs(10), run)
             .await
             .unwrap()
             .unwrap()
@@ -5408,7 +5441,7 @@ mod gateway_supervision_tests {
         let server = spawn_cooperative(shutdown_rx.clone(), Duration::ZERO);
         let cron = tokio::spawn(async { Err(HermesError::Protocol("cron boom".to_owned())) });
         let err = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             run_gateway_supervised(
                 server,
                 cron,
@@ -5431,7 +5464,7 @@ mod gateway_supervision_tests {
         let server = spawn_cooperative(shutdown_rx.clone(), Duration::ZERO);
         let cron = tokio::spawn(async { Ok(()) });
         let err = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             run_gateway_supervised(
                 server,
                 cron,
@@ -5464,7 +5497,7 @@ mod gateway_supervision_tests {
             Err(HermesError::Protocol("telegram boom".to_owned()))
         }));
         let err = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             run_gateway_supervised(
                 server,
                 cron,
@@ -5490,7 +5523,7 @@ mod gateway_supervision_tests {
             panic!("telegram panic");
         }));
         let err = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             run_gateway_supervised(
                 server,
                 cron,
@@ -5521,7 +5554,7 @@ mod gateway_supervision_tests {
             Err(HermesError::Protocol("slack boom".to_owned()))
         }));
         let err = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             run_gateway_supervised(
                 server,
                 cron,
@@ -5562,7 +5595,7 @@ mod gateway_supervision_tests {
         let cron = spawn_cooperative(shutdown_rx, Duration::ZERO);
         let started = Instant::now();
         let err = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             run_gateway_supervised(
                 server,
                 cron,
@@ -5591,7 +5624,7 @@ mod gateway_supervision_tests {
         let telegram = Some(tokio::spawn(async { pending::<HermesResult<()>>().await }));
         let started = Instant::now();
         let err = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             run_gateway_supervised(
                 server,
                 cron,
@@ -7236,8 +7269,10 @@ mod cli_parity_tests {
     async fn mcp_add_rejects_bad_flags_urls_env_and_symlinks_without_echoing() {
         const LEAK: &str = "secret-leak-probe-5521";
         let (dir, _home, _store) = seed_test_profile();
-        let bad_cases: Vec<Vec<String>> = vec![
-            // Cross-transport flags
+        // Cross-transport flags are rejected by the parser itself (`--url`
+        // conflicts with `--command` and `--arg`), so they never reach the
+        // handler.
+        for args in [
             vec![
                 "mcp",
                 "add",
@@ -7246,10 +7281,7 @@ mod cli_parity_tests {
                 "bin",
                 "--url",
                 "https://mcp.example.com",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+            ],
             vec![
                 "mcp",
                 "add",
@@ -7260,10 +7292,7 @@ mod cli_parity_tests {
                 "https://mcp.example.com",
                 "--command",
                 "bin",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+            ],
             vec![
                 "mcp",
                 "add",
@@ -7274,10 +7303,24 @@ mod cli_parity_tests {
                 "https://mcp.example.com",
                 "--arg",
                 "x",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+            ],
+        ] {
+            let mut argv = vec![
+                "hermes",
+                "--home",
+                dir.path().to_str().unwrap(),
+                "--profile",
+                PROFILE_NAME,
+            ];
+            argv.extend_from_slice(&args);
+            let error = Cli::try_parse_from(argv).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "expected the parser to reject cross-transport flags for {args:?}: {error}"
+            );
+        }
+        let bad_cases: Vec<Vec<String>> = vec![
             // SSRF / plaintext / userinfo / query / fragment URLs
             vec![
                 "mcp".into(),

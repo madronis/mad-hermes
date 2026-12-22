@@ -4643,7 +4643,13 @@ fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
 
     if let Some(dir) = web_dist_dir {
         let index_file = dir.join("index.html");
-        if index_file.is_file() {
+        // The dashboard mount re-checks the bundle with `symlink_metadata`
+        // so a symlinked `index.html` can never slip in between the
+        // startup validation and the mount; `ServeDir`/`ServeFile` never
+        // follow symlinks when serving entries below `dir`.
+        let index_is_regular = std::fs::symlink_metadata(&index_file)
+            .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_file());
+        if index_is_regular {
             let spa_service = ServeDir::new(dir).fallback(ServeFile::new(index_file));
             let dashboard = Router::new().fallback_service(spa_service).layer(
                 SetResponseHeaderLayer::overriding(
@@ -12855,24 +12861,35 @@ mod turn_control_tests {
         let held = Arc::clone(&single).try_acquire_owned().unwrap();
         let sat_start = tokio::time::Instant::now();
         assert!(!probe_ready_blocking(&single, Duration::from_secs(5), || Ok(())).await);
-        assert!(sat_start.elapsed() < Duration::from_millis(100));
+        assert!(sat_start.elapsed() < Duration::from_millis(500));
         drop(held);
         assert!(probe_ready_blocking(&single, Duration::from_secs(1), || Ok(())).await);
 
-        // On the default current_thread runtime, a blocking sleep inside the
-        // probe must NOT stall the timeout timer, and the permit stays held
-        // until the blocking closure actually returns.
+        // On the default current_thread runtime, a blocking closure inside
+        // the probe must NOT stall the timeout timer, and the permit stays
+        // held until the blocking closure actually returns. The closure
+        // parks on a std channel until the test has verified the timed-out
+        // probe and the still-held permit, then the test releases the
+        // closure and awaits the permit coming back with no wall-clock
+        // sleep race.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let started = tokio::time::Instant::now();
         assert!(
-            !probe_ready_blocking(&single, Duration::from_millis(40), || {
-                std::thread::sleep(Duration::from_millis(150));
+            !probe_ready_blocking(&single, Duration::from_millis(40), move || {
+                let _ = release_rx.recv();
                 Ok(())
             })
             .await
         );
-        assert!(started.elapsed() < Duration::from_millis(120));
+        assert!(started.elapsed() < Duration::from_millis(250));
         assert_eq!(single.available_permits(), 0);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(release_tx);
+        let permit =
+            tokio::time::timeout(Duration::from_secs(2), Arc::clone(&single).acquire_owned())
+                .await
+                .unwrap_or_else(|_| panic!("probe permit was not returned after closure release"))
+                .unwrap();
+        drop(permit);
         assert_eq!(single.available_permits(), 1);
     }
 

@@ -43,7 +43,8 @@ pub(crate) struct Cli {
         env = "HERMES_PROFILE",
         default_value = "default",
         global = true,
-        value_name = "NAME"
+        value_name = "NAME",
+        value_parser = parse_profile_name
     )]
     pub(crate) profile: String,
 
@@ -235,10 +236,9 @@ pub(crate) struct ChatArguments {
 /// Every flag defaults to the safe choice: the command plans a dry run, blocks
 /// secret-bearing files, and never replaces existing targets unless asked.
 ///
-/// The agent-home flags carry defaults so the optional
-/// [`ImportCommand::Sessions`] subcommand can be invoked on its own; the flat
-/// `hermes import --from <SOURCE> <SOURCE_DIR>` form behaves exactly as
-/// before.
+/// The optional [`ImportCommand::Sessions`] subcommand can be invoked on its
+/// own; the flat `hermes import --from <SOURCE> <SOURCE_DIR>` form behaves
+/// exactly as before.
 #[derive(Debug, clap::Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ImportArguments {
@@ -246,9 +246,9 @@ pub(crate) struct ImportArguments {
     #[arg(long, value_enum, value_name = "SOURCE", default_value = "hermes")]
     pub(crate) from: ImportSourceArg,
 
-    /// Path to the source agent home directory.
-    #[arg(value_name = "SOURCE_DIR", default_value = "")]
-    pub(crate) source_dir: PathBuf,
+    /// Path to the source agent home directory (required without a subcommand).
+    #[arg(value_name = "SOURCE_DIR")]
+    pub(crate) source_dir: Option<PathBuf>,
 
     /// Write the import; without this flag the command only prints the plan.
     #[arg(long)]
@@ -738,7 +738,12 @@ pub(crate) struct McpAddArguments {
     /// Unique MCP server name.
     pub(crate) name: String,
     /// Transport protocol (`stdio`, `http`, `https`, or `sse`).
-    #[arg(long, default_value = "stdio", value_name = "TRANSPORT")]
+    #[arg(
+        long,
+        default_value = "stdio",
+        value_name = "TRANSPORT",
+        value_parser = parse_mcp_transport
+    )]
     pub(crate) transport: String,
     /// Command binary for `stdio` transport (forbidden for HTTP transports).
     #[arg(long, value_name = "BIN")]
@@ -747,7 +752,7 @@ pub(crate) struct McpAddArguments {
     #[arg(long = "arg", value_name = "ARG", allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
     /// Endpoint URL for `http`, `https`, or `sse` transport (forbidden for `stdio`).
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", conflicts_with_all = ["command", "args"])]
     pub(crate) url: Option<String>,
     /// Environment key whose scoped secret supplies the bearer token or stdio credential.
     #[arg(long, value_name = "ENV_KEY")]
@@ -1081,6 +1086,37 @@ impl MemoryScopeArgument {
 fn parse_theme(raw: &str) -> Result<ThemeName, String> {
     ThemeName::parse(raw)
         .ok_or_else(|| format!("unknown theme '{raw}'; expected dark, light, hc-dark, or hc-light"))
+}
+
+/// Parse a `--profile` / `HERMES_PROFILE` value as one safe path segment.
+///
+/// The profile name is joined below the Hermes home root, so anything that
+/// could escape that root is rejected before parsing completes: NUL and
+/// other control characters, `.` and `..` (and any name starting with `.` or
+/// `-`, which clap could otherwise re-parse as a flag), and every rule the
+/// shared [`hermes_core::paths::validate_profile_name`] enforces — the
+/// exact `1..=64` ASCII `[A-Za-z0-9_-]` allowlist (no dots), no trailing
+/// dots or spaces, and no Windows reserved device names in any casing. The
+/// character allowlist is never duplicated here, so the parser and every
+/// runtime consumer accept exactly the same names.
+fn parse_profile_name(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("profile name must not contain control characters".to_owned());
+    }
+    if raw.starts_with('.') || raw.starts_with('-') {
+        return Err("profile name must not start with '.' or '-'".to_owned());
+    }
+    hermes_core::paths::validate_profile_name(raw).map_err(|error| error.to_string())
+}
+
+/// Parse and canonicalize an MCP transport name without panicking.
+fn parse_mcp_transport(raw: &str) -> Result<String, String> {
+    let lower = raw.to_ascii_lowercase();
+    if matches!(lower.as_str(), "stdio" | "http" | "https" | "sse") {
+        Ok(lower)
+    } else {
+        Err("invalid MCP transport: expected stdio, http, https, or sse".to_owned())
+    }
 }
 
 /// Install stderr logging before executing a parsed command.

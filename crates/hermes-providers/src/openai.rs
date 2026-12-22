@@ -35,6 +35,13 @@ use crate::{
     send_stream_chunk, transport_error, validate_provider_base_url,
 };
 
+/// Hard cap on HTTP sends, including credential rotations and live reloads.
+const MAX_TOTAL_REQUEST_ATTEMPTS: usize = 8;
+/// Hard wall-clock window in which retries are allowed after the first attempt.
+const MAX_RETRY_WALL_CLOCK: Duration = Duration::from_secs(120);
+/// Short cooldown applied to a rejected credential while live reload may heal it.
+const AUTH_REJECTION_COOLDOWN: Duration = Duration::from_secs(30);
+
 /// A provider for OpenAI and APIs implementing OpenAI Chat Completions.
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleProvider {
@@ -71,6 +78,29 @@ impl AttemptFailure {
     }
 }
 
+fn bounded_retry_delay(
+    retry: &RetryConfig,
+    retry_after: Option<Duration>,
+    attempt: usize,
+) -> Duration {
+    let backoff = compute_backoff(retry, attempt).min(LIVE_RETRY_WAIT_CAP);
+    let advertised = retry_after.map_or(Duration::ZERO, |delay| delay.min(LIVE_RETRY_WAIT_CAP));
+    backoff.max(advertised)
+}
+
+fn auth_rejection_cooldown(advertised: Option<Duration>) -> Duration {
+    advertised.map_or(AUTH_REJECTION_COOLDOWN, |delay| {
+        AUTH_REJECTION_COOLDOWN.max(delay)
+    })
+}
+
+fn retry_window_allows(elapsed: Duration, delay: Duration) -> bool {
+    elapsed < MAX_RETRY_WALL_CLOCK
+        && elapsed
+            .checked_add(delay)
+            .is_some_and(|total| total < MAX_RETRY_WALL_CLOCK)
+}
+
 impl OpenAiCompatibleProvider {
     /// Construct a provider after validating `base_url` against the SSRF policy.
     pub fn new(
@@ -105,9 +135,26 @@ impl OpenAiCompatibleProvider {
     ///
     /// The transport endpoint is unchanged; this only names the route whose
     /// official-host and regional gates decide whether `service_tier` is sent.
+    /// The route passes the same SSRF, TLS, credential-isolation, query, and
+    /// fragment validation as the primary endpoint. An invalid value is ignored
+    /// fail-closed rather than weakening the tiers gate.
     #[must_use]
     pub fn with_service_tier_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.service_tier_base_url = Some(base_url.into());
+        let raw = base_url.into();
+        self.service_tier_base_url = None;
+        match validate_provider_base_url(raw.trim(), self.allow_private, !self.pool.is_empty()) {
+            Ok(validated) => {
+                self.service_tier_base_url =
+                    Some(validated.as_str().trim_end_matches('/').to_owned());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    provider = %self.name,
+                    %error,
+                    "ignoring invalid service-tier base URL"
+                );
+            }
+        }
         self
     }
 
@@ -141,18 +188,22 @@ impl OpenAiCompatibleProvider {
     async fn send_once(
         &self,
         model: &str,
-        body: &Value,
+        prepared_request: &reqwest::RequestBuilder,
+        streaming: bool,
         credential: Option<&str>,
         stream_tx: Option<ChunkSender>,
         auth_after_rotation: bool,
     ) -> Result<ChatResponse, AttemptFailure> {
-        let timing = ApiAttemptTiming::new(
-            &self.name,
-            model,
-            body.get("stream").and_then(Value::as_bool) == Some(true),
-        );
+        let timing = ApiAttemptTiming::new(&self.name, model, streaming);
         let result = self
-            .send_once_inner(model, body, credential, stream_tx, &timing)
+            .send_once_inner(
+                model,
+                prepared_request,
+                streaming,
+                credential,
+                stream_tx,
+                &timing,
+            )
             .await;
         match &result {
             Ok(_) => timing.record_refusal_if_present(),
@@ -176,25 +227,18 @@ impl OpenAiCompatibleProvider {
     async fn send_once_inner(
         &self,
         model: &str,
-        body: &Value,
+        prepared_request: &reqwest::RequestBuilder,
+        streaming: bool,
         credential: Option<&str>,
         stream_tx: Option<ChunkSender>,
         timing: &ApiAttemptTiming,
     ) -> Result<ChatResponse, AttemptFailure> {
         let active_credential = credential.filter(|value| !value.is_empty());
-        let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
-        let (validated_url, client) = resolve_and_pin_provider_client(
-            &self.endpoint,
-            self.allow_private,
-            active_credential.is_some(),
-            &self.client,
-            &self.streaming_client,
-            active_credential,
-            streaming,
-        )
-        .await
-        .map_err(AttemptFailure::from_error)?;
-        let mut request = client.post(validated_url).json(body);
+        let mut request = prepared_request.try_clone().ok_or_else(|| {
+            AttemptFailure::from_error(ProviderError::Http(
+                "failed to clone pre-serialized OpenAI request body".to_owned(),
+            ))
+        })?;
         if let Some(credential) = active_credential {
             request = request.bearer_auth(credential);
         }
@@ -271,45 +315,34 @@ impl OpenAiCompatibleProvider {
         }
     }
 
-    async fn rotated_401_credential(
-        &self,
-        status: StatusCode,
-        immediate_401_retry_used: &mut bool,
-        credential: Option<&zeroize::Zeroizing<String>>,
-        cancel: Option<&watch::Receiver<bool>>,
-    ) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
-        if status != StatusCode::UNAUTHORIZED || *immediate_401_retry_used {
-            return Ok(None);
-        }
-        *immediate_401_retry_used = true;
-        let Some(fresh) =
-            reload_rotated_credential(self.credential_reload.as_ref(), credential, cancel).await?
-        else {
-            return Ok(None);
-        };
-        tracing::info!(
-            provider = %self.name,
-            "retrying HTTP 401 immediately with a rotated credential"
-        );
-        Ok(Some(fresh))
-    }
-
     async fn select_credential(
         &self,
         rotated_credential: &mut Option<zeroize::Zeroizing<String>>,
         slept_for_429_cooldown: &mut bool,
         cooldown_threshold: Duration,
+        excluded_keys: &[&str],
         cancel: Option<&watch::Receiver<bool>>,
     ) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
         let mut credential = rotated_credential
             .take()
-            .or_else(|| self.pool.next_key_for_endpoint(&self.endpoint));
+            .filter(|key| !excluded_keys.contains(&key.as_str()))
+            .or_else(|| {
+                self.pool
+                    .next_key_for_endpoint_excluding(&self.endpoint, excluded_keys)
+            });
         if credential.is_none()
             && *slept_for_429_cooldown
-            && let Some(remaining) = self.pool.next_cooldown_remaining(&self.endpoint)
+            && let Some(remaining) = self
+                .pool
+                .next_cooldown_remaining_excluding(&self.endpoint, excluded_keys)
             && remaining <= cooldown_threshold
         {
             sleep_or_cancel(remaining.saturating_add(Duration::from_millis(1)), cancel).await?;
+            credential = self
+                .pool
+                .next_key_for_endpoint_excluding(&self.endpoint, excluded_keys);
+        }
+        if credential.is_none() && !excluded_keys.is_empty() {
             credential = self.pool.next_key_for_endpoint(&self.endpoint);
         }
         *slept_for_429_cooldown = false;
@@ -317,31 +350,6 @@ impl OpenAiCompatibleProvider {
             return Err(exhausted_pool_error(&self.pool, &self.endpoint));
         }
         Ok(credential)
-    }
-
-    fn should_stop_retrying(
-        &self,
-        status: StatusCode,
-        content_type: Option<&str>,
-        body: &str,
-        attempt: usize,
-        credential: Option<&str>,
-    ) -> bool {
-        let cdn_error_page = is_cdn_error_page(status.as_u16(), content_type, body);
-        if (is_retryable_status(status.as_u16()) || cdn_error_page)
-            && attempt < self.retry.max_retries
-        {
-            return false;
-        }
-        if self.credential_reload.is_none()
-            && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            && let Some(key) = credential
-        {
-            let reason = format!("provider rejected credential with HTTP {}", status.as_u16());
-            let relogin_required = status == StatusCode::UNAUTHORIZED;
-            let _ = self.pool.mark_dead_by_key(key, &reason, relogin_required);
-        }
-        true
     }
 
     fn retry_delay(
@@ -352,7 +360,7 @@ impl OpenAiCompatibleProvider {
         body: &str,
         retry_after: Option<Duration>,
         attempt: usize,
-    ) -> Duration {
+    ) -> (Duration, bool) {
         let fast_retry = request
             .watched_turn_fast_retry
             .as_ref()
@@ -372,12 +380,16 @@ impl OpenAiCompatibleProvider {
                 status = status.as_u16(),
                 "fast retrying a CDN error page once this turn"
             );
-            Duration::ZERO
+            (Duration::ZERO, true)
         } else {
-            compute_backoff(&self.retry, attempt)
+            (
+                bounded_retry_delay(&self.retry, retry_after, attempt),
+                false,
+            )
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn chat_inner(
         &self,
         request: &ChatRequest,
@@ -393,20 +405,49 @@ impl OpenAiCompatibleProvider {
                 .as_deref()
                 .unwrap_or(&self.endpoint),
         );
+        let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
+        // Serialize once; retries clone the request's reference-counted body,
+        // never re-encoding the base64 payload or the JSON envelope anew.
+        let serialized = serialize_request_body(&body)?;
+        drop(body);
+        let (validated_url, client) = resolve_and_pin_provider_client(
+            &self.endpoint,
+            self.allow_private,
+            !self.pool.is_empty(),
+            &self.client,
+            &self.streaming_client,
+            None,
+            streaming,
+        )
+        .await?;
+        let prepared_request = client
+            .post(validated_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serialized);
+
+        let retry_started = tokio::time::Instant::now();
         let mut attempt = 0_usize;
+        let mut total_attempts = 0_usize;
         let mut immediate_401_retry_used = false;
         let mut rotated_credential = None;
+        let mut failed_credentials: Vec<zeroize::Zeroizing<String>> = Vec::new();
         let mut slept_for_429_cooldown = false;
         loop {
             ensure_not_cancelled(cancel.as_ref())?;
+            let excluded_keys = failed_credentials
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>();
             let credential = self
                 .select_credential(
                     &mut rotated_credential,
                     &mut slept_for_429_cooldown,
                     Duration::from_millis(5),
+                    &excluded_keys,
                     cancel.as_ref(),
                 )
                 .await?;
+            total_attempts = total_attempts.saturating_add(1);
             let result = if let Some(cancel) = cancel.as_ref() {
                 let mut rx = cancel.clone();
                 tokio::select! {
@@ -418,7 +459,8 @@ impl OpenAiCompatibleProvider {
                     }
                     result = self.send_once(
                         &request.model,
-                        &body,
+                        &prepared_request,
+                        streaming,
                         credential.as_deref().map(String::as_str),
                         stream_tx.clone(),
                         immediate_401_retry_used,
@@ -427,7 +469,8 @@ impl OpenAiCompatibleProvider {
             } else {
                 self.send_once(
                     &request.model,
-                    &body,
+                    &prepared_request,
+                    streaming,
                     credential.as_deref().map(String::as_str),
                     stream_tx.clone(),
                     immediate_401_retry_used,
@@ -442,57 +485,166 @@ impl OpenAiCompatibleProvider {
                 return Err(failure.error);
             };
             let error = failure.error;
-            if let Some(fresh) = self
-                .rotated_401_credential(
-                    status,
-                    &mut immediate_401_retry_used,
-                    credential.as_ref(),
-                    cancel.as_ref(),
-                )
-                .await?
-            {
-                rotated_credential = Some(fresh);
-                continue;
-            }
             let content_type = failure.content_type.as_deref();
-            if self.should_stop_retrying(
-                status,
-                content_type,
-                &failure.body,
-                attempt,
-                credential.as_deref().map(String::as_str),
-            ) {
+            let advertised_retry_after = failure.retry_after;
+
+            if status == StatusCode::UNAUTHORIZED && !immediate_401_retry_used {
+                immediate_401_retry_used = true;
+                if total_attempts < MAX_TOTAL_REQUEST_ATTEMPTS
+                    && retry_window_allows(retry_started.elapsed(), Duration::ZERO)
+                    && let Some(fresh) = reload_rotated_credential(
+                        self.credential_reload.as_ref(),
+                        credential.as_ref(),
+                        cancel.as_ref(),
+                    )
+                    .await?
+                    && !failed_credentials
+                        .iter()
+                        .any(|failed| failed.as_str() == fresh.as_str())
+                {
+                    if let Some(rejected) = credential.as_deref() {
+                        self.pool.mark_rate_limited(
+                            rejected,
+                            auth_rejection_cooldown(advertised_retry_after),
+                        );
+                    }
+                    if let Some(rejected) = credential {
+                        failed_credentials.push(rejected);
+                    }
+                    tracing::info!(
+                        provider = %self.name,
+                        "retrying HTTP 401 immediately with a rotated credential"
+                    );
+                    rotated_credential = Some(fresh);
+                    continue;
+                }
+            }
+
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                if let Some(key) = credential.as_deref() {
+                    let reason =
+                        format!("provider rejected credential with HTTP {}", status.as_u16());
+                    if self.credential_reload.is_some() {
+                        self.pool.mark_rate_limited(
+                            key,
+                            auth_rejection_cooldown(advertised_retry_after),
+                        );
+                    } else {
+                        let relogin_required = status == StatusCode::UNAUTHORIZED;
+                        let _ = self.pool.mark_dead_by_key(key, &reason, relogin_required);
+                    }
+                }
+                if let Some(key) = credential {
+                    failed_credentials.push(key);
+                }
+                let excluded_keys = failed_credentials
+                    .iter()
+                    .map(|key| key.as_str())
+                    .collect::<Vec<_>>();
+                let can_rotate = (attempt < self.retry.max_retries
+                    || (status == StatusCode::FORBIDDEN && attempt == 0)
+                    || (self.credential_reload.is_some() && attempt == 0))
+                    && total_attempts < MAX_TOTAL_REQUEST_ATTEMPTS
+                    && retry_window_allows(retry_started.elapsed(), Duration::ZERO)
+                    && self
+                        .pool
+                        .has_usable_key_for_endpoint_excluding(&self.endpoint, &excluded_keys);
+                if can_rotate {
+                    attempt = attempt.saturating_add(1);
+                    tracing::warn!(
+                        provider = %self.name,
+                        status = status.as_u16(),
+                        attempt,
+                        "rotating to a distinct credential after authentication rejection"
+                    );
+                    continue;
+                }
                 return Err(error);
             }
-            let delay = self.retry_delay(
+
+            let cdn_error_page = is_cdn_error_page(status.as_u16(), content_type, &failure.body);
+            if !is_retryable_status(status.as_u16()) && !cdn_error_page {
+                return Err(error);
+            }
+
+            let advertised_over_cap =
+                advertised_retry_after.is_some_and(|delay| delay > LIVE_RETRY_WAIT_CAP);
+            let has_usable_sibling = credential.as_deref().is_some_and(|failed_key| {
+                let mut excluded_keys = failed_credentials
+                    .iter()
+                    .map(|key| key.as_str())
+                    .collect::<Vec<_>>();
+                excluded_keys.push(failed_key.as_str());
+                self.pool
+                    .has_usable_key_for_endpoint_excluding(&self.endpoint, &excluded_keys)
+            });
+            // A long 429 with no distinct healthy sibling must keep the only
+            // usable key selectable and spend the configured retry budget.
+            let long_429_without_sibling = status == StatusCode::TOO_MANY_REQUESTS
+                && advertised_over_cap
+                && !has_usable_sibling;
+
+            if attempt >= self.retry.max_retries || total_attempts >= MAX_TOTAL_REQUEST_ATTEMPTS {
+                if status == StatusCode::TOO_MANY_REQUESTS
+                    && !long_429_without_sibling
+                    && let Some(key) = credential.as_deref()
+                {
+                    let cooldown = advertised_retry_after
+                        .unwrap_or_else(|| bounded_retry_delay(&self.retry, None, attempt));
+                    self.pool.mark_rate_limited(key, cooldown);
+                }
+                return Err(error);
+            }
+
+            let (mut delay, fast_retry) = self.retry_delay(
                 request,
                 status,
                 content_type,
                 &failure.body,
-                failure.retry_after,
+                advertised_retry_after,
                 attempt,
             );
-            if status == StatusCode::TOO_MANY_REQUESTS
-                && let Some(key) = credential.as_deref()
-            {
-                let long_first_429 = attempt == 0
-                    && error
-                        .retry_after()
-                        .is_some_and(|reset| reset > LIVE_RETRY_WAIT_CAP);
-                if long_first_429 {
-                    if self
-                        .pool
-                        .should_rotate_first_429(key, &self.endpoint, error.retry_after())
-                    {
-                        self.pool
-                            .mark_rate_limited(key, error.retry_after().unwrap_or(delay));
-                    } else {
-                        rotated_credential = credential.clone();
+            let advertised_too_long = !fast_retry && advertised_over_cap;
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                if advertised_too_long && !long_429_without_sibling {
+                    if let Some(key) = credential.as_deref() {
+                        let cooldown = advertised_retry_after.unwrap_or(delay);
+                        self.pool.mark_rate_limited(key, cooldown);
                     }
-                } else {
-                    self.pool.mark_rate_limited(key, delay);
-                    slept_for_429_cooldown = true;
+                    if let Some(key) = credential {
+                        failed_credentials.push(key);
+                    }
+                    if retry_window_allows(retry_started.elapsed(), Duration::ZERO) {
+                        attempt = attempt.saturating_add(1);
+                        tracing::warn!(
+                            provider = %self.name,
+                            status = status.as_u16(),
+                            attempt,
+                            advertised_ms = advertised_retry_after
+                                .map_or(0, |delay| delay.as_millis()),
+                            "rotating to a healthy credential instead of waiting past the retry cap"
+                        );
+                        continue;
+                    }
+                    return Err(error);
                 }
+                if advertised_too_long {
+                    // Do not poison the only usable key with a cooldown it can
+                    // never escape within this call. Retry it after bounded
+                    // backoff instead of sleeping through the advertised reset.
+                    rotated_credential = credential.clone();
+                    delay = bounded_retry_delay(&self.retry, None, attempt);
+                } else if let Some(key) = credential.as_deref() {
+                    self.pool.mark_rate_limited(key, delay);
+                }
+            }
+            if !retry_window_allows(retry_started.elapsed(), delay) {
+                return Err(error);
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                slept_for_429_cooldown = true;
+            } else if let Some(key) = credential {
+                failed_credentials.push(key);
             }
             tracing::warn!(
                 provider = %self.name,
@@ -533,6 +685,19 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .await
             .map_err(Into::into)
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static REQUEST_BODY_SERIALIZATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+fn serialize_request_body(body: &Value) -> Result<Vec<u8>, ProviderError> {
+    #[cfg(test)]
+    REQUEST_BODY_SERIALIZATIONS.with(|count| count.set(count.get().saturating_add(1)));
+    serde_json::to_vec(body)
+        .map_err(|error| ProviderError::Http(format!("failed to serialize OpenAI body: {error}")))
 }
 
 pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError> {
@@ -580,12 +745,29 @@ pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError
     Ok(Value::Object(body))
 }
 
+fn normalized_service_tier(value: &str) -> Option<&'static str> {
+    let tier = value.trim();
+    if !tier.is_ascii() {
+        return None;
+    }
+    if tier.eq_ignore_ascii_case("auto") {
+        Some("auto")
+    } else if tier.eq_ignore_ascii_case("default") {
+        Some("default")
+    } else if tier.eq_ignore_ascii_case("flex") {
+        Some("flex")
+    } else if tier.eq_ignore_ascii_case("priority") {
+        Some("priority")
+    } else {
+        None
+    }
+}
+
 fn apply_service_tier(body: &mut Value, request: &ChatRequest, provider: &str, base_url: &str) {
     let Some(tier) = request
         .service_tier
         .as_deref()
-        .map(str::trim)
-        .filter(|tier| !tier.is_empty())
+        .and_then(normalized_service_tier)
     else {
         return;
     };
@@ -1274,6 +1456,7 @@ mod tests {
     #[derive(Clone)]
     struct MockPool {
         replies: Arc<Mutex<VecDeque<StatusCode>>>,
+        retry_after: Arc<Mutex<VecDeque<Option<String>>>>,
         requests: Arc<AtomicUsize>,
         keys: Arc<Mutex<Vec<String>>>,
         bodies: Arc<Mutex<Vec<String>>>,
@@ -1298,21 +1481,40 @@ mod tests {
             .unwrap()
             .pop_front()
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let retry_after = mock.retry_after.lock().unwrap().pop_front().flatten();
         let response_body = if status == StatusCode::OK {
             CHAT_COMPLETION_BODY
         } else {
             "rejected"
         };
-        (
-            status,
-            [("content-type", "application/json")],
-            response_body,
-        )
+        let mut response_headers = HeaderMap::new();
+        response_headers.insert("content-type", HeaderValue::from_static("application/json"));
+        if let Some(retry_after) = retry_after {
+            response_headers.insert("retry-after", HeaderValue::from_str(&retry_after).unwrap());
+        }
+        (status, response_headers, response_body)
     }
 
     async fn mock_pool(replies: Vec<StatusCode>) -> (MockPool, String) {
+        mock_pool_with_retry_after(
+            replies
+                .into_iter()
+                .map(|status| (status, None))
+                .collect::<Vec<_>>(),
+        )
+        .await
+    }
+
+    async fn mock_pool_with_retry_after(
+        replies: Vec<(StatusCode, Option<&str>)>,
+    ) -> (MockPool, String) {
+        let (replies, retry_after): (Vec<_>, Vec<_>) = replies
+            .into_iter()
+            .map(|(status, retry_after)| (status, retry_after.map(str::to_owned)))
+            .unzip();
         let mock = MockPool {
             replies: Arc::new(Mutex::new(replies.into())),
+            retry_after: Arc::new(Mutex::new(retry_after.into())),
             requests: Arc::new(AtomicUsize::new(0)),
             keys: Arc::new(Mutex::new(Vec::new())),
             bodies: Arc::new(Mutex::new(Vec::new())),
@@ -1382,17 +1584,34 @@ mod tests {
     }
 
     fn pool_provider(base_url: &str, keys: &[&str]) -> OpenAiCompatibleProvider {
+        pool_provider_with_retry(base_url, keys, 0, 1)
+    }
+
+    fn pool_provider_with_retry(
+        base_url: &str,
+        keys: &[&str],
+        max_retries: usize,
+        base_delay_ms: u64,
+    ) -> OpenAiCompatibleProvider {
         let pool = CredentialPool::new(
             keys.iter()
                 .map(|key| Zeroizing::new((*key).to_owned()))
                 .collect(),
         );
         let retry = RetryConfig {
-            max_retries: 0,
-            base_delay_ms: 1,
-            max_delay_ms: 1,
+            max_retries,
+            base_delay_ms,
+            max_delay_ms: base_delay_ms,
         };
         OpenAiCompatibleProvider::new("openai-test", base_url, true, pool, retry).unwrap()
+    }
+
+    fn reset_request_body_serializations() {
+        REQUEST_BODY_SERIALIZATIONS.with(|count| count.set(0));
+    }
+
+    fn request_body_serializations() -> usize {
+        REQUEST_BODY_SERIALIZATIONS.with(std::cell::Cell::get)
     }
 
     async fn chat(provider: &OpenAiCompatibleProvider) -> Result<ChatResponse, ProviderError> {
@@ -1933,6 +2152,231 @@ mod tests {
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn reloadable_pool_rotates_away_from_rejected_key_to_healthy_sibling() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("openai-key");
+        std::fs::write(&path, "key-1").unwrap();
+        let (server, base_url) = mock_pool(vec![StatusCode::UNAUTHORIZED, StatusCode::OK]).await;
+        let provider = pool_provider_with_retry(&base_url, &["key-1", "key-2"], 1, 1)
+            .with_credential_reload(Arc::new(
+                FileCredentialReload::new(&path, "OPENAI_API_KEY").unwrap(),
+            ));
+
+        assert_eq!(chat(&provider).await.unwrap().message.content, "ok");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        let summary = provider.pool.summary();
+        assert_eq!(summary.dead, 0);
+        assert_eq!(summary.exhausted, 1);
+        assert_eq!(summary.active, 1);
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(keys[0], "Bearer key-1");
+        assert_eq!(keys[1], "Bearer key-2");
+    }
+
+    #[tokio::test]
+    async fn reloadable_rejected_key_fails_closed_without_reselecting_itself() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("openai-key");
+        std::fs::write(&path, "key-1").unwrap();
+        let (server, base_url) = mock_pool(vec![StatusCode::UNAUTHORIZED; 8]).await;
+        let provider = pool_provider_with_retry(&base_url, &["key-1"], 5, 1)
+            .with_credential_reload(Arc::new(
+                FileCredentialReload::new(&path, "OPENAI_API_KEY").unwrap(),
+            ));
+
+        let error = chat(&provider).await.unwrap_err();
+        assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        let summary = provider.pool.summary();
+        assert_eq!(summary.dead, 0);
+        assert_eq!(summary.exhausted, 1);
+    }
+
+    #[tokio::test]
+    async fn forbidden_pool_key_rotates_without_poisoning_healthy_sibling() {
+        let (server, base_url) = mock_pool(vec![StatusCode::FORBIDDEN, StatusCode::OK]).await;
+        let provider = pool_provider_with_retry(&base_url, &["bad-key", "healthy-key"], 0, 1);
+
+        assert_eq!(chat(&provider).await.unwrap().message.content, "ok");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        let summary = provider.pool.summary();
+        assert_eq!(summary.dead, 1);
+        assert_eq!(summary.active, 1);
+        assert!(!summary.relogin_required);
+        assert!(
+            !provider
+                .pool
+                .last_auth_error_of(0)
+                .unwrap()
+                .relogin_required
+        );
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(keys[0], "Bearer bad-key");
+        assert_eq!(keys[1], "Bearer healthy-key");
+    }
+
+    #[tokio::test]
+    async fn authentication_rotation_attempts_are_hard_capped() {
+        let keys = (0..12)
+            .map(|index| Zeroizing::new(format!("key-{index}")))
+            .collect::<Vec<_>>();
+        let (server, base_url) = mock_pool(vec![StatusCode::UNAUTHORIZED; 12]).await;
+        let provider = OpenAiCompatibleProvider::new(
+            "openai-test",
+            &base_url,
+            true,
+            CredentialPool::new(keys),
+            RetryConfig {
+                max_retries: usize::MAX,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+            },
+        )
+        .unwrap();
+
+        let error = chat(&provider).await.unwrap_err();
+        assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
+        assert_eq!(
+            server.requests.load(Ordering::SeqCst),
+            MAX_TOTAL_REQUEST_ATTEMPTS
+        );
+        assert_eq!(provider.pool.dead_count(), MAX_TOTAL_REQUEST_ATTEMPTS);
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(
+            keys.iter().collect::<std::collections::HashSet<_>>().len(),
+            MAX_TOTAL_REQUEST_ATTEMPTS
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_attempts_are_hard_capped_for_unbounded_retry_config() {
+        let (server, base_url) = mock_pool(vec![StatusCode::INTERNAL_SERVER_ERROR; 20]).await;
+        let provider = OpenAiCompatibleProvider::new(
+            "openai-test",
+            &base_url,
+            true,
+            CredentialPool::new(Vec::new()),
+            RetryConfig {
+                max_retries: usize::MAX,
+                base_delay_ms: 0,
+                max_delay_ms: 0,
+            },
+        )
+        .unwrap();
+
+        let error = chat(&provider).await.unwrap_err();
+        assert!(matches!(&error, ProviderError::Http(_)), "{error}");
+        assert_eq!(
+            server.requests.load(Ordering::SeqCst),
+            MAX_TOTAL_REQUEST_ATTEMPTS
+        );
+    }
+
+    #[test]
+    fn retry_after_wait_and_retry_window_are_strictly_bounded() {
+        let retry = RetryConfig {
+            max_retries: 8,
+            base_delay_ms: 1,
+            max_delay_ms: 1,
+        };
+        assert_eq!(
+            bounded_retry_delay(&retry, Some(Duration::from_secs(7)), 0),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            bounded_retry_delay(&retry, Some(Duration::from_hours(24)), 0),
+            LIVE_RETRY_WAIT_CAP
+        );
+        assert!(!retry_window_allows(
+            MAX_RETRY_WALL_CLOCK.saturating_sub(Duration::from_millis(1)),
+            Duration::from_millis(1)
+        ));
+        assert!(retry_window_allows(
+            MAX_RETRY_WALL_CLOCK.saturating_sub(Duration::from_millis(2)),
+            Duration::from_millis(1)
+        ));
+        assert!(!retry_window_allows(MAX_RETRY_WALL_CLOCK, Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_respected_for_rate_limits_and_service_unavailable() {
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let (server, base_url) =
+                mock_pool_with_retry_after(vec![(status, Some("0.2")), (StatusCode::OK, None)])
+                    .await;
+            let provider = pool_provider_with_retry(&base_url, &[], 1, 1);
+            let started = Instant::now();
+            assert_eq!(chat(&provider).await.unwrap().message.content, "ok");
+            assert!(
+                started.elapsed() >= Duration::from_millis(180),
+                "Retry-After was not respected: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn long_retry_after_rotates_immediately_instead_of_sleeping_past_cap() {
+        let (server, base_url) = mock_pool_with_retry_after(vec![
+            (StatusCode::TOO_MANY_REQUESTS, Some("120")),
+            (StatusCode::OK, None),
+        ])
+        .await;
+        let provider = pool_provider_with_retry(&base_url, &["key-1", "key-2"], 1, 10_000);
+
+        let response = tokio::time::timeout(Duration::from_millis(500), chat(&provider))
+            .await
+            .expect("long Retry-After must not be slept through")
+            .expect("the sibling credential must complete the request");
+        assert_eq!(response.message.content, "ok");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            provider.pool.state_of(0, Instant::now()),
+            Some(crate::pool::CredentialState::Exhausted)
+        );
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(keys[0], "Bearer key-1");
+        assert_eq!(keys[1], "Bearer key-2");
+    }
+
+    #[tokio::test]
+    async fn long_retry_after_without_a_sibling_keeps_the_key_retryable_within_budget() {
+        let (server, base_url) = mock_pool_with_retry_after(vec![
+            (StatusCode::TOO_MANY_REQUESTS, Some("120")),
+            (StatusCode::TOO_MANY_REQUESTS, Some("120")),
+        ])
+        .await;
+        let provider = pool_provider_with_retry(&base_url, &["key-1"], 1, 1);
+
+        let error = tokio::time::timeout(Duration::from_millis(500), chat(&provider))
+            .await
+            .expect("long Retry-After must not be slept through")
+            .expect_err("the configured retry budget must still be finite");
+        assert!(
+            matches!(
+                &error,
+                ProviderError::RateLimited {
+                    retry_after: Some(delay),
+                    ..
+                } if *delay == Duration::from_secs(120)
+            ),
+            "{error}"
+        );
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            provider.pool.state_of(0, Instant::now()),
+            Some(crate::pool::CredentialState::Active)
+        );
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(keys[0], "Bearer key-1");
+        assert_eq!(keys[1], "Bearer key-1");
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn llm_http_response_event_strips_secret_headers_and_bounds_the_safe_subset() {
@@ -2315,6 +2759,112 @@ mod tests {
         assert!(
             proxied.get("service_tier").is_none(),
             "a third-party proxy must not receive a service tier"
+        );
+    }
+
+    #[test]
+    fn service_tier_is_allowlisted_normalized_and_injection_safe() {
+        let mut req = request(false);
+        req.model = "gpt-6.1-sol".to_owned();
+        for (supplied, expected) in [
+            (" priority ", Some("priority")),
+            ("PRIORITY", Some("priority")),
+            ("flex", Some("flex")),
+            ("auto", Some("auto")),
+            ("default", Some("default")),
+            ("bogus", None),
+            ("priority\n", Some("priority")),
+            ("pri ority", None),
+            ("ｐriority", None),
+            ("priority;drop", None),
+            ("", None),
+            ("   ", None),
+        ] {
+            req.service_tier = Some(supplied.to_owned());
+            let mut body = request_body(&req).unwrap();
+            apply_service_tier(&mut body, &req, "openai", "https://api.openai.com/v1");
+            assert_eq!(
+                body.get("service_tier").and_then(Value::as_str),
+                expected,
+                "{supplied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_tier_base_url_uses_primary_ssrf_tls_and_url_validation() {
+        let provider = OpenAiCompatibleProvider::new(
+            "openai",
+            "http://127.0.0.1:9/v1",
+            true,
+            CredentialPool::new(vec![Zeroizing::new("test-key".to_owned())]),
+            RetryConfig {
+                max_retries: 0,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+            },
+        )
+        .unwrap();
+
+        for invalid in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://example.com/v1",
+            "https://api.openai.com/v1?api_key=leak",
+            "https://api.openai.com/v1#fragment",
+            "https://user:pass@api.openai.com/v1",
+            "ftp://api.openai.com/v1",
+            "not a valid url",
+        ] {
+            let configured = provider.clone().with_service_tier_base_url(invalid);
+            assert!(
+                configured.service_tier_base_url.is_none(),
+                "invalid alternate route was retained: {invalid}"
+            );
+        }
+
+        let configured = provider
+            .clone()
+            .with_service_tier_base_url(" https://api.openai.com/v1/ ");
+        assert_eq!(
+            configured.service_tier_base_url.as_deref(),
+            Some("https://api.openai.com/v1")
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_reuse_one_pre_serialized_multimodal_request_body() {
+        let (server, base_url) =
+            mock_pool(vec![StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK]).await;
+        let provider = pool_provider_with_retry(&base_url, &[], 1, 0);
+        let mut image_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        image_bytes.resize(64 * 1024, 0xAB);
+        let image =
+            hermes_core::ImageInput::from_bytes("image/png", &image_bytes, Some("high".to_owned()))
+                .unwrap();
+        let mut req = request(false);
+        req.messages = vec![Message::with_images("describe", vec![image])];
+
+        reset_request_body_serializations();
+        assert_eq!(
+            provider
+                .chat_inner(&req, None, None)
+                .await
+                .unwrap()
+                .message
+                .content,
+            "ok"
+        );
+        assert_eq!(request_body_serializations(), 1);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        let bodies = server.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1]);
+        let body = serde_json::from_str::<Value>(&bodies[0]).unwrap();
+        assert!(
+            body.pointer("/messages/0/content/1/image_url/url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| url.starts_with("data:image/png;base64,")),
+            "multimodal payload missing from retried request"
         );
     }
 

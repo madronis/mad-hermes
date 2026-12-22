@@ -35,9 +35,15 @@
 //! [`KernelLimits::allow_network`] is disabled, dropped capabilities,
 //! read-only system mounts, a writable `/work` session mount, a
 //! size-bounded `/tmp` tmpfs, and `--die-with-parent` orphan termination.
-//! Automatic `bwrap` discovery always searches the ambient system `PATH`,
-//! never the injected interpreter search list, so restricting interpreter
-//! lookup to a custom bin directory never silently disables isolation. When
+//! Automatic `bwrap` discovery never trusts an arbitrary `PATH` entry: only
+//! the standard system binary directories (`/usr/bin`, `/bin`, `/usr/sbin`,
+//! `/sbin`, `/usr/local/bin`) that appear on the ambient system `PATH` —
+//! never the injected interpreter search list, and never user-writable
+//! entries such as `/tmp` or `$HOME/.local/bin` — are searched, and a
+//! candidate is accepted only when every ancestor directory up to `/` and
+//! the binary itself are root-owned, non-symlinked, and not group- or
+//! world-writable. Restricting interpreter lookup to a custom bin directory
+//! therefore never silently disables isolation. When
 //! an injected interpreter search list is in use, both the directory holding
 //! the resolved interpreter and the canonical directory of the executable
 //! itself are bind-mounted read-only inside the sandbox, so interpreters
@@ -49,7 +55,7 @@
 //! [`KernelLimits::require_os_isolation`] fails closed with a security
 //! error before the interpreter spawns when no supported sandbox binary is
 //! available. An unavailable explicitly pinned binary also fails closed
-//! instead of falling back to `PATH`. When automatic discovery finds no
+//! instead of falling back to discovery. When automatic discovery finds no
 //! `bwrap` (and with `require_os_isolation` disabled), local execution
 //! provides process-group cleanup and scratch-directory
 //! confinement only — no PID, mount, or network namespaces — and actual
@@ -385,12 +391,12 @@ impl CodeExecutionKernel {
     }
 
     /// Pin the OS-level sandbox binary (Linux `bwrap`) instead of automatic
-    /// discovery on the ambient system `PATH`.
+    /// discovery through the trusted system binary directories.
     ///
     /// The pinned binary is used only when it resolves to an executable
     /// regular file. Otherwise execution fails closed with a security error,
     /// regardless of [`KernelLimits::require_os_isolation`], and never falls
-    /// back to automatic `PATH` discovery.
+    /// back to automatic discovery.
     #[must_use]
     pub fn with_sandbox_binary(mut self, binary: Option<PathBuf>) -> Self {
         self.sandbox_binary = binary;
@@ -410,11 +416,13 @@ impl CodeExecutionKernel {
     /// Inspect OS-level isolation with this kernel's configured binary,
     /// without spawning a process.
     ///
-    /// Automatic `bwrap` discovery searches the ambient system `PATH` —
-    /// exactly the list [`CodeExecutionKernel::execute_with_secrets`]
-    /// resolves against — never the injected interpreter search list, so
-    /// the reported status always matches the isolation execution would
-    /// actually apply.
+    /// Automatic `bwrap` discovery searches only the ambient system `PATH`
+    /// entries that name trusted standard system binary directories — exactly
+    /// the list [`CodeExecutionKernel::execute_with_secrets`] resolves
+    /// against, never the injected interpreter search list — and accepts a
+    /// candidate only when its full ancestor chain is root-owned,
+    /// non-symlinked, and not group- or world-writable, so the reported
+    /// status always matches the isolation execution would actually apply.
     #[must_use]
     pub fn os_isolation_status(&self) -> crate::OsIsolationStatus {
         let path = std::env::var_os("PATH");
@@ -471,11 +479,14 @@ impl CodeExecutionKernel {
         let language = request.language;
         self.ensure_interpreter_available(language)?;
         let (timeout_secs, max_output_bytes) = self.resolve_limits(&request)?;
-        // Automatic `bwrap` discovery always searches the ambient system
-        // `PATH`, never the injected interpreter search list, so
-        // restricting interpreter lookup to a custom bin directory cannot
-        // silently disable OS-level isolation. An explicitly pinned binary
-        // ignores the search list entirely and fails closed when invalid.
+        // Automatic `bwrap` discovery searches only ambient `PATH` entries
+        // that name trusted standard system binary directories, never the
+        // injected interpreter search list, so restricting interpreter
+        // lookup to a custom bin directory cannot silently disable OS-level
+        // isolation. An attacker-writable entry such as `/tmp` or
+        // `$HOME/.local/bin` can never supply the wrapper. An explicitly
+        // pinned binary ignores the search list entirely and fails closed
+        // when invalid.
         let ambient_path = std::env::var_os("PATH");
         let sandbox = resolve_os_sandbox_binary(
             self.limits.require_os_isolation,
@@ -1147,9 +1158,103 @@ fn normalized_child_path_entry(directory: &Path) -> PathBuf {
         .unwrap_or_else(|| directory.to_path_buf())
 }
 
-/// Name of the OS-level sandbox executable searched on the ambient `PATH`.
+/// Name of the OS-level sandbox executable discovered in trusted system
+/// binary directories.
 #[cfg(target_os = "linux")]
 const SANDBOX_BINARY_NAME: &str = "bwrap";
+
+/// Filesystem uid that must own every component of a trusted `bwrap`
+/// resolution chain, from `/` down to the binary itself.
+#[cfg(target_os = "linux")]
+const TRUSTED_SYSTEM_OWNER_UID: u32 = 0;
+
+/// Standard system binary directories eligible for automatic `bwrap`
+/// discovery, matched component-wise against ambient `PATH` entries.
+///
+/// No other `PATH` entry is ever searched, so an attacker-writable entry
+/// such as `/tmp` or `$HOME/.local/bin` can never supply the sandbox
+/// wrapper. Each candidate directory is additionally verified through
+/// [`is_trusted_system_file_for_uid`], which requires the full ancestor
+/// chain up to `/` — and the binary itself — to be non-symlinked,
+/// root-owned, and not group- or world-writable.
+#[cfg(target_os = "linux")]
+const TRUSTED_SYSTEM_BIN_DIRS: &[&str] =
+    &["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin"];
+
+/// Resolve `program` by automatic discovery on `path_value`, trusting no
+/// `PATH` entry further than the verified standard system binary
+/// directories.
+///
+/// Empty and relative entries (which resolve against the process cwd) are
+/// discarded, an entry must component-wise equal one of
+/// [`TRUSTED_SYSTEM_BIN_DIRS`], and the resulting candidate must pass the
+/// full [`is_trusted_system_file_for_uid`] chain verification. `None` (no
+/// `PATH` to search) fails closed. The lookup never mutates the process
+/// environment; callers pass the effective `PATH` explicitly.
+#[cfg(target_os = "linux")]
+fn resolve_trusted_system_binary(program: &str, path_value: Option<&OsStr>) -> Option<PathBuf> {
+    let path_value = path_value?;
+    std::env::split_paths(path_value)
+        .filter(|entry| !entry.as_os_str().is_empty() && entry.is_absolute())
+        .filter(|entry| {
+            TRUSTED_SYSTEM_BIN_DIRS
+                .iter()
+                .any(|trusted| entry == Path::new(trusted))
+        })
+        .map(|entry| entry.join(program))
+        .find(|binary| is_trusted_system_file(binary))
+}
+
+/// Whether `path` is an executable regular file trusted for sandbox use:
+/// every entry from the filesystem root down to `path` itself — including
+/// `/` and the binary — is a real, non-symlinked entry owned by
+/// [`TRUSTED_SYSTEM_OWNER_UID`] with no group or world write permission,
+/// every ancestor is a directory, and `path` is an executable regular file.
+#[cfg(target_os = "linux")]
+fn is_trusted_system_file(path: &Path) -> bool {
+    is_trusted_system_file_for_uid(Path::new("/"), path, TRUSTED_SYSTEM_OWNER_UID)
+}
+
+/// Chain-verification core of [`is_trusted_system_file`], parameterized on
+/// the chain root and required owner uid so tests can verify the walk on
+/// unprivileged fixtures.
+///
+/// Every entry from `chain_root` (inclusive) down to `path` is inspected
+/// with `symlink_metadata` — never following a symlink — and must be owned
+/// by `owner_uid` with mode `& 0o022 == 0`. Intermediate entries must be
+/// directories; `path` itself must be an executable regular file. `path`
+/// must lie component-wise below `chain_root`, and any missing entry fails
+/// closed.
+#[cfg(target_os = "linux")]
+fn is_trusted_system_file_for_uid(chain_root: &Path, path: &Path, owner_uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if !path.is_absolute() || !path.starts_with(chain_root) {
+        return false;
+    }
+    for ancestor in path.ancestors() {
+        let Ok(metadata) = std::fs::symlink_metadata(ancestor) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink()
+            || metadata.uid() != owner_uid
+            || metadata.permissions().mode() & 0o022 != 0
+        {
+            return false;
+        }
+        if ancestor == path {
+            if !metadata.is_file() || !is_executable(&metadata) {
+                return false;
+            }
+        } else if !metadata.is_dir() {
+            return false;
+        }
+        if ancestor == chain_root {
+            return true;
+        }
+    }
+    false
+}
 
 /// Size bound in bytes for the sandbox `/tmp` tmpfs (64 MiB), so a snippet
 /// filling `/tmp` cannot exhaust host memory backed by the tmpfs.
@@ -1432,17 +1537,19 @@ struct SandboxSpec {
 ///
 /// Only Linux `bwrap` is supported: an explicitly configured binary is
 /// honored only when it resolves to an executable regular file. Automatic
-/// discovery searches the supplied search list only when no binary was
-/// configured; callers pass the ambient system `PATH`.
+/// discovery searches only the ambient `PATH` entries that name trusted
+/// standard system binary directories and pass full ancestor-chain
+/// verification ([`resolve_trusted_system_binary`]); callers pass the
+/// ambient system `PATH`.
 #[cfg(target_os = "linux")]
 fn resolve_supported_sandbox_binary(
     configured: Option<&Path>,
     path_value: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    configured.map_or_else(
-        || resolve_executable_on(SANDBOX_BINARY_NAME, path_value),
-        |path| is_executable_file(path).then(|| path.to_path_buf()),
-    )
+    match configured {
+        Some(path) => is_executable_file(path).then(|| path.to_path_buf()),
+        None => resolve_trusted_system_binary(SANDBOX_BINARY_NAME, path_value),
+    }
 }
 
 /// Non-Linux platforms have no supported OS-level sandbox binary, so strict
@@ -1464,10 +1571,14 @@ pub(crate) fn os_isolation_status_on(
     let binary = resolve_supported_sandbox_binary(configured, path_value);
     let reason = match (&binary, configured, path_value) {
         (Some(_), Some(_), _) => "configured bwrap binary is an executable regular file",
-        (Some(_), None, _) => "bwrap resolved as an executable regular file on PATH",
+        (Some(_), None, _) => {
+            "bwrap resolved as a root-owned executable in a trusted system binary directory on PATH"
+        }
         (None, Some(_), _) => "configured bwrap binary is not an executable regular file",
         (None, None, None) => "PATH is unset, so bwrap cannot be resolved",
-        (None, None, Some(_)) => "bwrap was not found as an executable regular file on PATH",
+        (None, None, Some(_)) => {
+            "bwrap was not found as a verified executable in a trusted system binary directory on PATH"
+        }
     };
     crate::OsIsolationStatus {
         available: binary.is_some(),
@@ -3220,10 +3331,38 @@ wait"#;
         write_interpreter_stub(&binary, 0o755);
         let path_value = std::env::join_paths([bin.as_os_str().to_owned()]).unwrap();
 
-        let discovered = os_isolation_status_on(None, Some(path_value.as_os_str()));
-        assert!(discovered.available);
-        assert_eq!(discovered.binary, Some(binary.clone()));
-        assert!(discovered.reason.contains("on PATH"));
+        // A fake executable `bwrap` in a writable tempdir is rejected
+        // fail-closed: the tempdir is not a trusted system binary directory.
+        let rejected = os_isolation_status_on(None, Some(path_value.as_os_str()));
+        assert!(!rejected.available, "{}", rejected.reason);
+        assert_eq!(rejected.binary, None);
+        assert!(rejected.reason.contains("trusted system binary directory"));
+
+        // Even mixed with a genuine trusted directory, the tempdir fake is
+        // never selected: whatever resolves comes from the trusted entry.
+        let mixed =
+            std::env::join_paths([bin.as_os_str().to_owned(), OsString::from("/usr/bin")]).unwrap();
+        let discovered = os_isolation_status_on(None, Some(mixed.as_os_str()));
+        assert_ne!(
+            discovered.binary,
+            Some(binary.clone()),
+            "{}",
+            discovered.reason
+        );
+        if let Some(found) = discovered.binary.clone() {
+            assert!(
+                TRUSTED_SYSTEM_BIN_DIRS
+                    .iter()
+                    .any(|trusted| found == Path::new(trusted).join("bwrap")),
+                "resolved binary {found:?} must come from a trusted system binary directory"
+            );
+            assert!(is_trusted_system_file(&found));
+        }
+
+        let missing_path = os_isolation_status_on(None, None);
+        assert!(!missing_path.available);
+        assert_eq!(missing_path.binary, None);
+        assert!(missing_path.reason.contains("PATH is unset"));
 
         let kernel = kernel(&directory)
             .with_interpreter_path(Some(path_value))
@@ -3233,16 +3372,168 @@ wait"#;
         assert_eq!(pinned.binary, Some(binary));
         assert!(pinned.reason.contains("configured"));
 
-        let missing_path = os_isolation_status_on(None, None);
-        assert!(!missing_path.available);
-        assert_eq!(missing_path.binary, None);
-        assert!(missing_path.reason.contains("PATH is unset"));
-
         let missing = directory.path().join("missing-bwrap");
         let invalid = os_isolation_status_on(Some(&missing), None);
         assert!(!invalid.available);
         assert_eq!(invalid.binary, None);
         assert!(invalid.reason.contains("configured"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trusted_system_file_verification_rejects_untrusted_chains() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let directory = tempdir().unwrap();
+        // Explicit modes so the fixtures never depend on the process umask.
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mid = directory.path().join("mid");
+        std::fs::create_dir(&mid).unwrap();
+        std::fs::set_permissions(&mid, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let binary = mid.join("bwrap");
+        write_interpreter_stub(&binary, 0o755);
+        let owner_uid = std::fs::symlink_metadata(&binary).unwrap().uid();
+
+        // A clean chain (relative to the tempdir anchor) with the real
+        // owner uid verifies.
+        assert!(is_trusted_system_file_for_uid(
+            directory.path(),
+            &binary,
+            owner_uid
+        ));
+
+        // A chain entry owned by any other uid is rejected.
+        assert!(!is_trusted_system_file_for_uid(
+            directory.path(),
+            &binary,
+            owner_uid.wrapping_add(1)
+        ));
+
+        // Group- or world-writable entries anywhere in the chain are
+        // rejected, as is the binary itself.
+        for target in [directory.path().to_path_buf(), mid.clone(), binary.clone()] {
+            for loose in [0o775, 0o777, 0o666] {
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(loose)).unwrap();
+                assert!(
+                    !is_trusted_system_file_for_uid(directory.path(), &binary, owner_uid),
+                    "mode {loose:o} on {} must be rejected",
+                    target.display()
+                );
+            }
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // A symlink at any chain position — including the binary itself —
+        // is rejected even when its target is perfectly trustworthy.
+        let link = directory.path().join("link");
+        symlink(&mid, &link).unwrap();
+        assert!(!is_trusted_system_file_for_uid(
+            directory.path(),
+            &link.join("bwrap"),
+            owner_uid
+        ));
+        let mid_link = mid.join("bwrap-link");
+        symlink(&binary, &mid_link).unwrap();
+        assert!(!is_trusted_system_file_for_uid(
+            directory.path(),
+            &mid_link,
+            owner_uid
+        ));
+
+        // Non-executable or non-file finals are rejected, as are missing
+        // entries and paths outside the chain root.
+        let plain = mid.join("plain");
+        std::fs::write(&plain, b"not executable\n").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_trusted_system_file_for_uid(
+            directory.path(),
+            &plain,
+            owner_uid
+        ));
+        let nested_dir = mid.join("nested");
+        std::fs::create_dir(&nested_dir).unwrap();
+        std::fs::set_permissions(&nested_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_trusted_system_file_for_uid(
+            directory.path(),
+            &nested_dir,
+            owner_uid
+        ));
+        let missing = mid.join("missing");
+        assert!(!is_trusted_system_file_for_uid(
+            directory.path(),
+            &missing,
+            owner_uid
+        ));
+        let sibling = directory.path().join("sibling-bwrap");
+        write_interpreter_stub(&sibling, 0o755);
+        assert!(!is_trusted_system_file_for_uid(&mid, &sibling, owner_uid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trusted_system_discovery_matches_only_verified_trusted_directories() {
+        let directory = tempdir().unwrap();
+        let bin = directory.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let binary = bin.join("bwrap");
+        write_interpreter_stub(&binary, 0o755);
+
+        // No `PATH` at all fails closed.
+        assert_eq!(resolve_trusted_system_binary("bwrap", None), None);
+
+        // Attacker-writable spellings — a tempdir, a `$HOME`-style local
+        // bin, an empty entry, and relative entries — never resolve, even
+        // when they hold an executable `bwrap`.
+        for path_value in [
+            std::env::join_paths([bin.as_os_str().to_owned()]).unwrap(),
+            std::env::join_paths([
+                directory.path().join(".local/bin").into_os_string(),
+                bin.as_os_str().to_owned(),
+            ])
+            .unwrap(),
+            std::env::join_paths([OsString::new(), bin.as_os_str().to_owned()]).unwrap(),
+            std::env::join_paths([OsString::from("."), OsString::from("bin")]).unwrap(),
+        ] {
+            let resolved = resolve_trusted_system_binary("bwrap", Some(path_value.as_os_str()));
+            assert_ne!(
+                resolved,
+                Some(binary.clone()),
+                "the fake tempdir bwrap must never be selected via {path_value:?}"
+            );
+            if let Some(found) = resolved {
+                assert!(
+                    TRUSTED_SYSTEM_BIN_DIRS
+                        .iter()
+                        .any(|trusted| found == Path::new(trusted).join("bwrap")),
+                    "resolved binary {found:?} must come from a trusted system binary directory"
+                );
+            }
+        }
+
+        // A `PATH` entry that merely starts like a trusted directory — or
+        // escapes it with `..` — never matches the trusted set.
+        for lookalike in [
+            "/usr/binx",
+            "/usr/bin/../bin",
+            "/usr/local/binaries",
+            "/sbin2",
+        ] {
+            let path_value = std::env::join_paths([OsString::from(lookalike)]).unwrap();
+            assert_ne!(
+                resolve_trusted_system_binary("bwrap", Some(path_value.as_os_str())),
+                Some(Path::new(lookalike).join("bwrap")),
+                "lookalike directory {lookalike} must never match the trusted set"
+            );
+        }
+
+        // A trusted directory on the `PATH` resolves only when its full
+        // chain verification holds, which is host state; assert the
+        // invariant instead of the outcome.
+        let path_value = std::env::join_paths([OsString::from("/usr/bin")]).unwrap();
+        if let Some(found) = resolve_trusted_system_binary("bwrap", Some(path_value.as_os_str())) {
+            assert_eq!(found, Path::new("/usr/bin/bwrap"));
+            assert!(is_trusted_system_file(&found));
+        }
     }
 
     #[cfg(unix)]

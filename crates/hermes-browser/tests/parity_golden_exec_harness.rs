@@ -284,7 +284,7 @@ fn evaluate_ownership(case: &ContractCase) -> Result<Value, Box<dyn Error>> {
         ownership.record_created(target_id)?;
     }
     if let Some(current) = input.current {
-        ownership.set_current(current);
+        ownership.set_current(current)?;
     }
     match case.kind.as_str() {
         "ownership_drain" => Ok(json!({

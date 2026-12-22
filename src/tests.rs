@@ -12,8 +12,8 @@ mod cli_tests {
     use time::OffsetDateTime;
 
     use crate::{
-        Cli, Command, CronCommand, ImportSourceArg, SkillsCommand, SkillsHubCommand, UpdateCommand,
-        commands,
+        Cli, Command, CronCommand, ImportSourceArg, McpCommand, SkillsCommand, SkillsHubCommand,
+        UpdateCommand, app, commands,
     };
 
     async fn invoke_result(home: &TempDir, args: &[&str]) -> hermes_core::HermesResult<String> {
@@ -117,6 +117,256 @@ mod cli_tests {
                 cli.command,
                 Some(Command::Chat(ref arguments)) if arguments.query.as_deref() == Some("x")
             ));
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_profile_names_at_parse_time() {
+        // The profile is joined below the Hermes home root, so every value
+        // that could escape it (traversal, separators, absolute spellings,
+        // dash-prefixed values, control characters, dotted names) must fail
+        // closed here, together with every Windows reserved device name —
+        // case-insensitively, bare or with an extension — so a profile
+        // directory stays creatable on any filesystem.
+        let too_long = "x".repeat(65);
+        for raw in [
+            "",
+            " ",
+            "\t",
+            "  spaced  ",
+            "../escape",
+            "..",
+            ".",
+            "./inside",
+            "foo/bar",
+            "foo\\bar",
+            "/abs",
+            "-ops",
+            ".hidden",
+            "a b",
+            "a\u{0}b",
+            "a\u{1b}b",
+            "a\nb",
+            "pröfile",
+            // Dots are outside the shared [A-Za-z0-9_-] allowlist.
+            "team.dev",
+            "team.",
+            "team ",
+            // Windows reserved device names, bare and with extensions.
+            "CON",
+            "nul",
+            "Con",
+            "pRn",
+            "aux",
+            "COM1",
+            "com1",
+            "LPT9",
+            "COM0",
+            "LPT0",
+            "con.txt",
+            "con.foo",
+            "NUL.txt",
+            "lpt9.log",
+            "CONIN$",
+            "CONOUT$",
+            too_long.as_str(),
+        ] {
+            assert!(
+                Cli::try_parse_from(["hermes", format!("--profile={raw}").as_str(), "version"])
+                    .is_err(),
+                "profile {raw:?} must be rejected at parse time"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_safe_profile_names_at_parse_time() {
+        let longest = "x".repeat(64);
+        for raw in [
+            "default",
+            "work",
+            "work_1",
+            "ops-2",
+            "a",
+            // Near misses of reserved device names stay usable.
+            "console",
+            "com10",
+            "nulx",
+            "auxiliary",
+            longest.as_str(),
+        ] {
+            let cli =
+                Cli::try_parse_from(["hermes", format!("--profile={raw}").as_str(), "version"])
+                    .unwrap_or_else(|error| panic!("profile {raw:?} must parse: {error}"));
+            assert_eq!(cli.profile, raw);
+        }
+        // The implicit default stays valid.
+        let cli = Cli::try_parse_from(["hermes", "version"]).unwrap();
+        assert_eq!(cli.profile, "default");
+    }
+
+    #[test]
+    fn mcp_add_transport_is_validated_at_parse_time() {
+        for raw in [
+            "",
+            "ssh",
+            "STDIO ",
+            " stdio",
+            "std/io",
+            "std io",
+            "stdio\n",
+            "websocket",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "hermes",
+                    "mcp",
+                    "add",
+                    "srv",
+                    format!("--transport={raw}").as_str(),
+                    "--command",
+                    "bin"
+                ])
+                .is_err(),
+                "transport {raw:?} must be rejected at parse time"
+            );
+        }
+        for (raw, canonical) in [
+            ("stdio", "stdio"),
+            ("http", "http"),
+            ("https", "https"),
+            ("sse", "sse"),
+            ("STDIO", "stdio"),
+            ("Http", "http"),
+        ] {
+            let cli = Cli::try_parse_from([
+                "hermes",
+                "mcp",
+                "add",
+                "srv",
+                format!("--transport={raw}").as_str(),
+                "--command",
+                "bin",
+            ])
+            .unwrap_or_else(|error| panic!("transport {raw:?} must parse: {error}"));
+            let Some(Command::Mcp(McpCommand::Add(arguments))) = cli.command else {
+                panic!("expected the mcp add subcommand for {raw:?}");
+            };
+            assert_eq!(arguments.transport, canonical);
+        }
+    }
+
+    #[test]
+    fn mcp_add_rejects_stdio_command_and_http_url_combinations_at_parse_time() {
+        for args in [
+            vec![
+                "hermes",
+                "mcp",
+                "add",
+                "srv",
+                "--command",
+                "bin",
+                "--url",
+                "https://mcp.example.invalid/sse",
+            ],
+            vec![
+                "hermes",
+                "mcp",
+                "add",
+                "srv",
+                "--transport",
+                "http",
+                "--command",
+                "bin",
+                "--url",
+                "https://mcp.example.invalid/mcp",
+            ],
+            vec![
+                "hermes",
+                "mcp",
+                "add",
+                "srv",
+                "--transport",
+                "sse",
+                "--arg",
+                "-v",
+                "--url",
+                "https://mcp.example.invalid/sse",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.clone()).is_err(),
+                "stdio command flags and an HTTP endpoint URL are mutually exclusive: {args:?}"
+            );
+        }
+
+        let stdio = Cli::try_parse_from([
+            "hermes",
+            "mcp",
+            "add",
+            "srv",
+            "--command",
+            "bin",
+            "--arg",
+            "-v",
+        ])
+        .unwrap();
+        assert!(matches!(
+            stdio.command,
+            Some(Command::Mcp(McpCommand::Add(_)))
+        ));
+
+        let http = Cli::try_parse_from([
+            "hermes",
+            "mcp",
+            "add",
+            "srv",
+            "--transport",
+            "http",
+            "--url",
+            "https://mcp.example.invalid/mcp",
+        ])
+        .unwrap();
+        assert!(matches!(
+            http.command,
+            Some(Command::Mcp(McpCommand::Add(_)))
+        ));
+    }
+
+    #[test]
+    fn profile_name_parser_enforces_single_safe_segment() {
+        use crate::parse_profile_name;
+
+        let too_long = "x".repeat(65);
+        for raw in [
+            "",
+            " ",
+            "..",
+            ".",
+            "../escape",
+            "foo/bar",
+            "foo\\bar",
+            "-ops",
+            ".hidden",
+            "a b",
+            "a\u{0}b",
+            "a\u{7f}b",
+            "pröfile",
+            "team.dev",
+            "CON",
+            "nul",
+            "COM1",
+            "LPT9",
+            "con.txt",
+            too_long.as_str(),
+        ] {
+            assert!(
+                parse_profile_name(raw).is_err(),
+                "profile {raw:?} must be rejected by the value parser"
+            );
+        }
+        for raw in ["default", "work", "work_1", "ops-2", "console", "com10"] {
+            assert_eq!(parse_profile_name(raw).as_deref(), Ok(raw));
         }
     }
 
@@ -1192,6 +1442,187 @@ mod cli_tests {
         assert_eq!(ready["asset_count"], 1);
     }
 
+    #[test]
+    fn gateway_serve_validates_web_dist_dir_overrides_fail_closed() {
+        // A missing explicit override errors instead of silently serving
+        // without the requested dashboard.
+        let home = tempdir().unwrap();
+        let missing = home.path().join("missing-dist");
+        let error = commands::validate_gateway_web_dist_dir(&missing).unwrap_err();
+        assert!(
+            matches!(&error, hermes_core::HermesError::Security(message) if message
+                .contains("refusing unsafe web dashboard directory override")),
+            "{error}"
+        );
+
+        // A parent-component override can never walk outside its anchor.
+        let traversal =
+            commands::validate_gateway_web_dist_dir(Path::new("/tmp/../../etc")).unwrap_err();
+        assert!(
+            matches!(&traversal, hermes_core::HermesError::Security(_)),
+            "{traversal}"
+        );
+
+        #[cfg(unix)]
+        {
+            // A symlinked override can never redirect the static file server.
+            let outside = tempdir().unwrap();
+            let real = outside.path().join("real-dist");
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::write(real.join("index.html"), "<html></html>").unwrap();
+            let linked = home.path().join("linked-dist");
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+            let error = commands::validate_gateway_web_dist_dir(&linked).unwrap_err();
+            assert!(
+                matches!(&error, hermes_core::HermesError::Security(message) if message
+                    .contains("refusing unsafe web dashboard directory override")),
+                "{error}"
+            );
+        }
+
+        // A real, non-symlinked bundle directory with a regular index.html
+        // passes through unchanged.
+        let dist = tempdir().unwrap();
+        std::fs::create_dir_all(dist.path().join("assets")).unwrap();
+        std::fs::write(dist.path().join("index.html"), "<html></html>").unwrap();
+        let validated = commands::validate_gateway_web_dist_dir(dist.path()).unwrap();
+        assert_eq!(validated, dist.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_dist_dir_validation_rejects_descendant_symlinks_and_special_entries() {
+        use std::os::unix::fs::symlink;
+
+        // A clean, nested bundle with plain regular files is accepted.
+        let clean = tempdir().unwrap();
+        std::fs::create_dir_all(clean.path().join("assets/nested")).unwrap();
+        std::fs::write(clean.path().join("index.html"), "<html></html>").unwrap();
+        std::fs::write(clean.path().join("assets/main.js"), "console.log(1);").unwrap();
+        std::fs::write(clean.path().join("assets/nested/app.js"), "console.log(2);").unwrap();
+        assert!(app::is_safe_web_dist_dir(clean.path()));
+
+        // A secret outside the bundle that a planted symlink would leak.
+        let secret_store = tempdir().unwrap();
+        let secret = secret_store.path().join("secret.txt");
+        std::fs::write(&secret, "top-secret-dashboard-leak").unwrap();
+
+        // (entry name inside a fresh bundle, symlink target)
+        let leaks: [(&str, std::path::PathBuf); 3] = [
+            // The audit's exact shape: a symlink under assets/ pointing at
+            // a file outside the bundle root.
+            ("assets/leak.txt", secret.clone()),
+            // A symlink at the bundle root.
+            ("leak.js", secret.clone()),
+            // A whole symlinked subdirectory.
+            ("linked-assets", secret_store.path().to_path_buf()),
+        ];
+        for (leak_name, target) in leaks {
+            let dist = tempdir().unwrap();
+            std::fs::create_dir_all(dist.path().join("assets")).unwrap();
+            std::fs::write(dist.path().join("index.html"), "<html></html>").unwrap();
+            std::fs::write(dist.path().join("assets/main.js"), "console.log(1);").unwrap();
+            let symlink_entry = dist.path().join(leak_name);
+            symlink(&target, &symlink_entry).unwrap();
+            assert!(
+                !app::is_safe_web_dist_dir(dist.path()),
+                "symlinked entry {} must fail closed",
+                symlink_entry.display()
+            );
+            assert!(
+                commands::validate_gateway_web_dist_dir(dist.path()).is_err(),
+                "the gateway override must reject the symlinked bundle {}",
+                symlink_entry.display()
+            );
+        }
+
+        // A socket (any non-regular, non-directory entry) below the root is
+        // rejected just like a FIFO or device would be.
+        let socket_dist = tempdir().unwrap();
+        std::fs::create_dir_all(socket_dist.path().join("assets")).unwrap();
+        std::fs::write(socket_dist.path().join("index.html"), "<html></html>").unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(socket_dist.path().join("assets/daemon.sock"))
+                .unwrap();
+        assert!(
+            !app::is_safe_web_dist_dir(socket_dist.path()),
+            "a socket below the bundle root must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_dist_dir_validation_rejects_trailing_dot_and_space_components() {
+        // Win32 strips trailing dots and spaces, so `evil.js.` and `evil.js`
+        // would name the same served file; every component spelling is
+        // checked, both in the override path itself and below the root.
+        for suffix in ["dotted.", "spaced "] {
+            let dist = tempdir().unwrap();
+            std::fs::create_dir_all(dist.path().join("assets")).unwrap();
+            std::fs::write(dist.path().join("index.html"), "<html></html>").unwrap();
+            std::fs::write(dist.path().join("assets").join(suffix), b"payload").unwrap();
+            assert!(
+                !app::is_safe_web_dist_dir(dist.path()),
+                "asset named {suffix:?} must fail closed"
+            );
+
+            let dotted_dir = tempdir().unwrap();
+            std::fs::create_dir_all(dotted_dir.path().join(format!("assets{suffix}"))).unwrap();
+            std::fs::write(dotted_dir.path().join("index.html"), "<html></html>").unwrap();
+            assert!(
+                !app::is_safe_web_dist_dir(dotted_dir.path()),
+                "directory named {suffix:?} must fail closed"
+            );
+
+            let dotted_path = tempdir().unwrap();
+            let leaf = dotted_path.path().join(format!("bundle{suffix}"));
+            std::fs::create_dir_all(&leaf).unwrap();
+            std::fs::write(leaf.join("index.html"), "<html></html>").unwrap();
+            assert!(
+                !app::is_safe_web_dist_dir(&leaf),
+                "override path ending in {suffix:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn web_dist_dir_validation_bounds_recursive_scans() {
+        // A tree nested exactly at the scan-depth bound is still accepted.
+        let shallow = tempdir().unwrap();
+        std::fs::write(shallow.path().join("index.html"), "<html></html>").unwrap();
+        let mut shallow_cursor = shallow.path().to_path_buf();
+        for _ in 0..app::WEB_DIST_MAX_SCAN_DEPTH {
+            shallow_cursor = shallow_cursor.join("d");
+            std::fs::create_dir(&shallow_cursor).unwrap();
+            std::fs::write(shallow_cursor.join("leaf.js"), b"// ok").unwrap();
+        }
+        assert!(app::is_safe_web_dist_dir(shallow.path()));
+
+        // One directory deeper than the bound fails closed instead of
+        // recursing without limit.
+        let deep = tempdir().unwrap();
+        std::fs::write(deep.path().join("index.html"), "<html></html>").unwrap();
+        let mut deep_cursor = deep.path().to_path_buf();
+        for _ in 0..=app::WEB_DIST_MAX_SCAN_DEPTH {
+            deep_cursor = deep_cursor.join("d");
+            std::fs::create_dir(&deep_cursor).unwrap();
+        }
+        assert!(!app::is_safe_web_dist_dir(deep.path()));
+
+        // A tree with more entries than the scan bound fails closed.
+        let wide = tempdir().unwrap();
+        std::fs::create_dir_all(wide.path().join("assets")).unwrap();
+        std::fs::write(wide.path().join("index.html"), "<html></html>").unwrap();
+        for index in 0..=app::WEB_DIST_MAX_SCAN_ENTRIES {
+            std::fs::write(
+                wide.path().join("assets").join(format!("chunk-{index}.js")),
+                b"// ok",
+            )
+            .unwrap();
+        }
+        assert!(!app::is_safe_web_dist_dir(wide.path()));
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn gateway_platforms_reports_every_mounted_platform_pairing_and_delivery_ledger() {
@@ -1564,7 +1995,9 @@ mod cli_tests {
             "{missing}"
         );
 
-        let configured = invoke_result(
+        // The official source is the bundled, trusted Skills Hub; an explicit
+        // index URL must never replace it with an arbitrary remote index.
+        let bundled = invoke_result(
             &home,
             &[
                 "skills",
@@ -1581,11 +2014,65 @@ mod cli_tests {
         .unwrap_err();
         assert!(
             matches!(
-                &configured,
+                &bundled,
+                hermes_core::HermesError::Validation(message)
+                    if message.contains("official Skills Hub source is bundled")
+            ),
+            "{bundled}"
+        );
+
+        // Untrusted remote sources keep accepting an explicit index URL and
+        // still fail closed in the fetch layer (here: the HTTPS requirement).
+        let remote = invoke_result(
+            &home,
+            &[
+                "skills",
+                "hub",
+                "search",
+                "rust",
+                "--source",
+                "github",
+                "--index-url",
+                "http://192.0.2.10/index.json",
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &remote,
                 hermes_core::HermesError::Security(message)
                     if message.contains("non-https")
             ),
-            "{configured}"
+            "{remote}"
+        );
+    }
+
+    #[tokio::test]
+    async fn skills_hub_install_refuses_index_url_override_for_official_source() {
+        let home = tempdir().unwrap();
+        let error = invoke_result(
+            &home,
+            &[
+                "skills",
+                "hub",
+                "install",
+                "rust-tools",
+                "--source",
+                "official",
+                "--index-url",
+                "https://192.0.2.10/index.json",
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                hermes_core::HermesError::Validation(message)
+                    if message.contains("official Skills Hub source is bundled")
+            ),
+            "{error}"
         );
     }
 
@@ -2019,8 +2506,8 @@ mod cli_tests {
             };
             assert_eq!(arguments.from.as_ecosystem(), expected);
             assert_eq!(
-                arguments.source_dir,
-                std::path::PathBuf::from("/tmp/source-home")
+                arguments.source_dir.as_deref(),
+                Some(std::path::Path::new("/tmp/source-home"))
             );
             assert!(!arguments.apply, "{raw} must default to a dry run");
             assert!(
@@ -2062,8 +2549,43 @@ mod cli_tests {
         assert!(arguments.redact_secrets);
         assert!(arguments.overwrite);
         assert_eq!(
-            arguments.source_dir,
-            std::path::PathBuf::from("/tmp/codex-home")
+            arguments.source_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/codex-home"))
+        );
+    }
+
+    #[tokio::test]
+    async fn import_requires_a_non_empty_source_directory() {
+        let home = tempdir().unwrap();
+        for args in [vec!["import"], vec!["import", "--from", "claude-code"]] {
+            let error = invoke_result(&home, &args).await.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    hermes_core::HermesError::Validation(message)
+                        if message.contains("import source directory is required")
+                ),
+                "expected a clean validation error for {args:?}: {error}"
+            );
+        }
+
+        // An explicitly empty SOURCE_DIR never reaches the handler: the parser
+        // rejects it (clap's `PathBufValueParser` refuses empty values).
+        let error = Cli::try_parse_from([
+            "hermes",
+            "--home",
+            home.path().to_str().unwrap(),
+            "--json",
+            "import",
+            "--from",
+            "claude-code",
+            "",
+        ])
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::InvalidValue,
+            "expected the parser to reject an empty SOURCE_DIR: {error}"
         );
     }
 

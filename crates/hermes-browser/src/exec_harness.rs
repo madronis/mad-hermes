@@ -62,6 +62,14 @@ const MAX_EXEC_ARGUMENT_BYTES: usize = 64 * 1024;
 const MAX_EXEC_ENVIRONMENT_ENTRIES: usize = 64;
 const MAX_CLOSED_TOMBSTONES: usize = 4096;
 const MAX_ENV_PREVIEW_BYTES: usize = 4096;
+/// How long a closed call identity keeps blocking re-issue after its grant is
+/// consumed or revoked. It always exceeds [`DEFAULT_GRANT_TTL`] by more than a
+/// full day so an expired grant can never replay its `call_id` inside that
+/// window, and expired tombstones are pruned by every store operation so the
+/// closed set can never wedge issuance permanently.
+const CLOSED_TOMBSTONE_RETENTION: Duration = DEFAULT_GRANT_TTL
+    .saturating_add(Duration::from_hours(24))
+    .saturating_add(Duration::from_secs(1));
 
 /// Derive the single stable sidecar name used for launch and teardown.
 ///
@@ -177,11 +185,25 @@ pub fn resolve_and_read_script(
 }
 
 /// Anonymous executable copy of the exact byte buffer approved by the operator.
+///
+/// The sealed descriptor keeps `FD_CLOEXEC` for its entire lifetime; no
+/// descriptor flag is ever mutated with a post-open `fcntl`. Direct-exec
+/// formats spawn through the sealed descriptor's `/proc/self/fd` path (the
+/// kernel resolves it during `execve` before closing close-on-exec
+/// descriptors), and `#!` interpreter scripts spawn through a per-invocation
+/// read-only descriptor opened without `O_CLOEXEC` atomically at open time
+/// (see `spawn_program` on Linux).
 #[derive(Clone, Debug)]
 pub struct MaterializedApprovedScript {
     path: PathBuf,
     #[cfg(target_os = "linux")]
+    #[cfg_attr(not(test), allow(dead_code))]
     descriptor: Arc<OwnedFd>,
+    /// Whether the approved bytes start with `#!`, requiring the spawn
+    /// descriptor to survive the child's `execve` for the interpreter to
+    /// reopen the script.
+    #[cfg(target_os = "linux")]
+    interpreter_script: bool,
 }
 
 impl MaterializedApprovedScript {
@@ -191,16 +213,35 @@ impl MaterializedApprovedScript {
         &self.path
     }
 
+    /// Open the per-spawn program descriptor with atomic open flags.
+    ///
+    /// Returns `Ok(None)` when the sealed, always close-on-exec descriptor is
+    /// itself the spawn program: the kernel resolves `/proc/self/fd/<fd>`
+    /// during `execve` before closing close-on-exec descriptors, so the child
+    /// inherits no descriptor at all. `#!` interpreter scripts are the
+    /// exception, because the interpreter reopens the script path inside the
+    /// child after `execve`; for those this opens a fresh read-only
+    /// descriptor without `O_CLOEXEC` atomically at open time, returns its
+    /// `/proc/self/fd` path as the child program, and the caller drops the
+    /// descriptor as soon as the spawn completes, so the inheritable
+    /// descriptor exists only for the single spawn that needs it.
     #[cfg(target_os = "linux")]
-    fn clear_cloexec_for_spawn(&self) -> std::io::Result<()> {
-        rustix::io::fcntl_setfd(self.descriptor.as_ref(), rustix::io::FdFlags::empty())
-            .map_err(std::io::Error::from)
-    }
+    fn spawn_program(&self) -> HermesResult<Option<(PathBuf, OwnedFd)>> {
+        use std::os::fd::AsRawFd as _;
 
-    #[cfg(target_os = "linux")]
-    fn restore_cloexec_after_spawn(&self) -> std::io::Result<()> {
-        rustix::io::fcntl_setfd(self.descriptor.as_ref(), rustix::io::FdFlags::CLOEXEC)
-            .map_err(std::io::Error::from)
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+
+        if !self.interpreter_script {
+            return Ok(None);
+        }
+        let descriptor =
+            openat(CWD, self.path.as_path(), OFlags::RDONLY, Mode::empty()).map_err(|error| {
+                HermesError::Tool(format!(
+                    "failed to prepare approved script descriptor: {error}"
+                ))
+            })?;
+        let path = PathBuf::from(format!("/proc/self/fd/{}", descriptor.as_raw_fd()));
+        Ok(Some((path, descriptor)))
     }
 }
 
@@ -258,7 +299,11 @@ pub fn materialize_approved_script(
     file.write_all(script.bytes())?;
     let descriptor = seal_and_verify_memfd(file, script.bytes(), script.sha256())?;
     let path = PathBuf::from(format!("/proc/self/fd/{}", descriptor.as_raw_fd()));
-    Ok(MaterializedApprovedScript { path, descriptor })
+    Ok(MaterializedApprovedScript {
+        path,
+        descriptor,
+        interpreter_script: script.bytes().starts_with(b"#!"),
+    })
 }
 
 /// Refuse platforms without descriptor-pinned Linux execution guarantees.
@@ -376,6 +421,24 @@ impl TabOwnershipRegistry {
         owners.remove(target_id);
         Ok(true)
     }
+
+    /// Refuse when `target_id` is currently claimed by a different owner, so
+    /// a current-target pointer can never be hijacked onto another owner's
+    /// tab. Fails closed when the registry itself is unavailable.
+    fn ensure_not_foreign(&self, scope_id: u64, target_id: &str) -> HermesResult<()> {
+        let owners = self.owners.lock().map_err(|_| {
+            HermesError::Security("tab ownership registry is unavailable".to_owned())
+        })?;
+        if owners
+            .get(target_id)
+            .is_some_and(|existing| *existing != scope_id)
+        {
+            return Err(HermesError::Conflict(
+                "browser target already belongs to another owner".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 static NEXT_TAB_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
@@ -455,13 +518,18 @@ impl ExecTabOwnership {
     /// Change the current target without changing ownership.
     ///
     /// Blank or whitespace-only target IDs are ignored so a caller can never
-    /// record an unusable current target.
-    pub fn set_current(&mut self, target_id: impl Into<String>) {
+    /// record an unusable current target. A target currently claimed by a
+    /// different owner is refused, so the current-target pointer can never be
+    /// hijacked onto another owner's tab.
+    pub fn set_current(&mut self, target_id: impl Into<String>) -> HermesResult<()> {
         let target_id = target_id.into();
         if target_id.trim().is_empty() {
-            return;
+            return Ok(());
         }
+        self.registry
+            .ensure_not_foreign(self.scope_id, &target_id)?;
         self.current = Some(target_id);
+        Ok(())
     }
 
     /// Clear and return the current target without changing ownership.
@@ -717,7 +785,7 @@ impl ExecGrantStore {
         let entry = inner.grants.get(request).cloned().ok_or_else(|| {
             HermesError::Security("no unconsumed approval grant matches this invocation".to_owned())
         })?;
-        record_closed(&mut inner, request, now)?;
+        record_closed(&mut inner, request, now);
         Ok(ExecApprovalGrant {
             request: request.clone(),
             script: entry.script,
@@ -729,22 +797,12 @@ impl ExecGrantStore {
 
     /// Consume the unique script grant bound to authoritative call identifiers.
     ///
-    /// The consumed invocation is recorded as closed so a closed grant cannot
+    /// The grant is consumed only when its bound `invocation_sha256` matches
+    /// the digest of the invocation actually being executed, so a caller can
+    /// never burn a grant belonging to a different approved argument set, and
+    /// the consumed invocation is recorded as closed so a closed grant cannot
     /// be re-issued and reused after its single consumption.
     pub fn consume_script(
-        &self,
-        session_id: &str,
-        canonical_workspace_root: &Path,
-        call_id: &str,
-    ) -> HermesResult<ExecApprovalGrant> {
-        self.consume_script_inner(session_id, canonical_workspace_root, call_id, None)
-    }
-
-    /// Consume a script grant only when its invocation digest matches.
-    ///
-    /// A mismatched invocation is rejected without removing or closing the
-    /// outstanding grant, so a caller cannot silently burn an unrelated grant.
-    fn consume_script_matching(
         &self,
         session_id: &str,
         canonical_workspace_root: &Path,
@@ -755,7 +813,7 @@ impl ExecGrantStore {
             session_id,
             canonical_workspace_root,
             call_id,
-            Some(invocation_sha256),
+            invocation_sha256,
         )
     }
 
@@ -764,16 +822,14 @@ impl ExecGrantStore {
         session_id: &str,
         canonical_workspace_root: &Path,
         call_id: &str,
-        invocation_sha256: Option<&str>,
+        invocation_sha256: &str,
     ) -> HermesResult<ExecApprovalGrant> {
         validate_script_identifiers(session_id, canonical_workspace_root, call_id)?;
         let mut inner = self.lock()?;
         let now = Instant::now();
         prune_grants(&mut inner, now);
         let request = find_script_request(&inner, session_id, canonical_workspace_root, call_id)?;
-        if let Some(expected) = invocation_sha256
-            && request.invocation_sha256 != expected
-        {
+        if request.invocation_sha256 != invocation_sha256 {
             return Err(HermesError::Security(
                 "browser_exec invocation does not match its approved argument digest".to_owned(),
             ));
@@ -781,7 +837,7 @@ impl ExecGrantStore {
         let entry = inner.grants.get(&request).cloned().ok_or_else(|| {
             HermesError::Security("approved script grant disappeared before use".to_owned())
         })?;
-        record_closed(&mut inner, &request, now)?;
+        record_closed(&mut inner, &request, now);
         if entry.script.is_none() {
             return Err(HermesError::Security(
                 "approval grant has no approved script snapshot".to_owned(),
@@ -813,7 +869,7 @@ impl ExecGrantStore {
         if let Ok(mut inner) = self.inner.lock() {
             let now = Instant::now();
             prune_grants(&mut inner, now);
-            let _ = record_closed(&mut inner, request, now);
+            record_closed(&mut inner, request, now);
         }
     }
 
@@ -876,10 +932,16 @@ fn find_script_request(
 /// the pinned policy root is canonicalized again here: on Windows the policy
 /// stores the plain drive form (`C:\...`) while grant identities and every
 /// external caller use the raw canonical spelling (`\\?\C:\...`), and both must
-/// be byte-identical for a grant to be found again.
-fn canonical_workspace_root(ctx: &ToolContext) -> PathBuf {
+/// be byte-identical for a grant to be found again. Canonicalization failure is
+/// fail-closed: the uncanonicalized policy root is never used as a grant
+/// identity, because it could alias a path an attacker rebound after approval.
+fn canonical_workspace_root(ctx: &ToolContext) -> HermesResult<PathBuf> {
     let root = ctx.path_policy.root();
-    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    std::fs::canonicalize(root).map_err(|error| {
+        HermesError::Security(format!(
+            "browser exec workspace root cannot be canonicalized: {error}"
+        ))
+    })
 }
 
 fn prune_grants(inner: &mut GrantStoreInner, now: Instant) {
@@ -887,45 +949,49 @@ fn prune_grants(inner: &mut GrantStoreInner, now: Instant) {
     inner
         .grants
         .retain(|_, entry| now.saturating_duration_since(entry.issued_at) < ttl);
-}
-
-fn ensure_closed_capacity(
-    inner: &GrantStoreInner,
-    request: &ExecApprovalRequest,
-) -> HermesResult<()> {
-    if inner.closed.contains_key(&call_identity_key(request))
-        || inner.closed.len() < MAX_CLOSED_TOMBSTONES
-    {
-        return Ok(());
-    }
-    Err(HermesError::Conflict(format!(
-        "closed execution approval tombstone limit of {MAX_CLOSED_TOMBSTONES} has been reached"
-    )))
+    // Closed identities block re-issue only inside their bounded replay
+    // window; beyond it they are pruned so the tombstone set cannot grow
+    // without bound and permanently deny new issuance.
+    inner.closed.retain(|_, closed_at| {
+        now.saturating_duration_since(*closed_at) < CLOSED_TOMBSTONE_RETENTION
+    });
 }
 
 /// Record `request` as closed by call identity so a revoked or consumed
 /// invocation can never be re-issued with a different invocation digest.
 ///
-/// An active grant reserved its closing tombstone at issue time (issuance
-/// fails closed once `closed + grants` reaches [`MAX_CLOSED_TOMBSTONES`]), so
-/// closing it merely moves that reservation from the grant set to the closed
-/// set and the tombstone is recorded unconditionally: a grant is never
-/// removed without its closed identity being recorded. A request without an
-/// active grant - expired before revocation, or never issued - is tombstoned
-/// only while the closed set has spare capacity: a saturated set skips the
-/// close instead of evicting an older tombstone and reopening a replay
-/// window, leaving that identity's re-issuable-after-TTL semantics unchanged.
-fn record_closed(
-    inner: &mut GrantStoreInner,
-    request: &ExecApprovalRequest,
-    now: Instant,
-) -> HermesResult<()> {
-    let reserved = inner.grants.remove(request).is_some();
-    if !reserved {
-        ensure_closed_capacity(inner, request)?;
+/// Every close is recorded unconditionally: a grant is never removed without
+/// its closed identity being recorded. A closed set already at
+/// [`MAX_CLOSED_TOMBSTONES`] evicts its oldest tombstone — never the identity
+/// just recorded — so a fresh close always lands and memory stays bounded.
+/// An active grant additionally reserved its tombstone slot at issue time
+/// (issuance fails closed once `closed + grants` reaches the tombstone bound),
+/// and because eviction always removes the oldest entry, a later close can
+/// never steal that reservation.
+fn record_closed(inner: &mut GrantStoreInner, request: &ExecApprovalRequest, now: Instant) {
+    let identity = call_identity_key(request);
+    inner.grants.remove(request);
+    inner.closed.insert(identity.clone(), now);
+    evict_closed_overflow(inner, &identity);
+}
+
+/// Evict the oldest closed tombstones until the closed set is back at its
+/// bound, never the identity that was just recorded.
+fn evict_closed_overflow(inner: &mut GrantStoreInner, keep: &CallIdentityKey) {
+    while inner.closed.len() > MAX_CLOSED_TOMBSTONES {
+        let oldest = inner
+            .closed
+            .iter()
+            .filter(|(key, _)| *key != keep)
+            .min_by_key(|(_, closed_at)| **closed_at)
+            .map(|(key, _)| (*key).clone());
+        match oldest {
+            Some(key) => {
+                inner.closed.remove(&key);
+            }
+            None => break,
+        }
     }
-    inner.closed.insert(call_identity_key(request), now);
-    Ok(())
 }
 
 /// Fail-closed approval gate shared by approval producers and script execution.
@@ -976,24 +1042,18 @@ impl ExecApprovalGate {
     }
 
     /// Consume a script grant using authoritative invocation identifiers.
+    ///
+    /// The bound `invocation_sha256` is verified inside
+    /// [`ExecGrantStore::consume_script`]; a mismatched invocation is rejected
+    /// without removing or closing the outstanding grant.
     pub fn consume_script(
-        &self,
-        session_id: &str,
-        canonical_workspace_root: &Path,
-        call_id: &str,
-    ) -> HermesResult<ExecApprovalGrant> {
-        self.store
-            .consume_script(session_id, canonical_workspace_root, call_id)
-    }
-
-    fn consume_script_matching(
         &self,
         session_id: &str,
         canonical_workspace_root: &Path,
         call_id: &str,
         invocation_sha256: &str,
     ) -> HermesResult<ExecApprovalGrant> {
-        self.store.consume_script_matching(
+        self.store.consume_script(
             session_id,
             canonical_workspace_root,
             call_id,
@@ -1314,14 +1374,6 @@ pub trait ScriptRunner: Send + Sync {
     async fn run(&self, invocation: ScriptInvocation) -> HermesResult<ScriptOutput>;
 }
 
-/// Keep `CLOEXEC` set throughout materialization, sealing, and verification.
-/// Clear it only under this lock immediately before spawning to minimize the
-/// inheritance window. Unrelated `Command::spawn` calls outside this harness
-/// are not serialized here, but can only inherit an already-sealed,
-/// kernel-immutable descriptor, never an unsealed one.
-#[cfg(target_os = "linux")]
-static SCRIPT_SPAWN_LOCK: Mutex<()> = Mutex::new(());
-
 /// Linux process-group runner with concurrent bounded pipe drains.
 ///
 /// The child starts in a dedicated process group. Normal exit, timeout,
@@ -1338,6 +1390,25 @@ impl TokioScriptRunner {
     }
 }
 
+/// Replace an approved script's argv program with its per-spawn descriptor
+/// path when the script needs an interpreter-openable descriptor, returning
+/// the transient descriptor that must be dropped as soon as the spawn
+/// completes.
+#[cfg(target_os = "linux")]
+fn prepare_approved_spawn(invocation: &mut ScriptInvocation) -> HermesResult<Option<OwnedFd>> {
+    let spawned = match invocation.approved_script.as_ref() {
+        Some(approved) => approved.spawn_program()?,
+        None => None,
+    };
+    match spawned {
+        Some((path, descriptor)) => {
+            invocation.argv[0] = path.into_os_string();
+            Ok(Some(descriptor))
+        }
+        None => Ok(None),
+    }
+}
+
 #[async_trait]
 impl ScriptRunner for TokioScriptRunner {
     async fn run(&self, mut invocation: ScriptInvocation) -> HermesResult<ScriptOutput> {
@@ -1347,6 +1418,8 @@ impl ScriptRunner for TokioScriptRunner {
             ));
         }
         validate_invocation(&invocation)?;
+        #[cfg(target_os = "linux")]
+        let spawn_descriptor = prepare_approved_spawn(&mut invocation)?;
         let (program, arguments) = invocation.argv.split_first().ok_or_else(|| {
             HermesError::Validation("script invocation argv must not be empty".to_owned())
         })?;
@@ -1367,46 +1440,19 @@ impl ScriptRunner for TokioScriptRunner {
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        #[cfg(target_os = "linux")]
-        let spawn_guard = SCRIPT_SPAWN_LOCK.lock().map_err(|_| {
-            HermesError::Security("approved script spawn boundary is unavailable".to_owned())
-        })?;
-        #[cfg(target_os = "linux")]
-        if let Some(approved) = invocation.approved_script.as_ref() {
-            approved.clear_cloexec_for_spawn().map_err(|error| {
-                HermesError::Tool(format!(
-                    "failed to prepare approved script descriptor: {error}"
-                ))
-            })?;
-        }
         let spawned = command.spawn();
-        #[cfg(target_os = "linux")]
-        let restored_cloexec = invocation.approved_script.as_ref().map_or(
-            Ok(()),
-            MaterializedApprovedScript::restore_cloexec_after_spawn,
-        );
+        // The transient interpreter descriptor exists only for the spawn
+        // window; the child holds its own copy once the spawn returns, and
+        // the sealed parent descriptor is closed immediately after use.
         #[cfg(target_os = "linux")]
         {
+            drop(spawn_descriptor);
             drop(invocation.approved_script.take());
-            drop(spawn_guard);
         }
         let mut child = spawned.map_err(|error| {
             HermesError::Tool(format!("failed to start approved script: {error}"))
         })?;
-        // The guard is constructed before the CLOEXEC-restoration check so a
-        // restoration failure tears down the entire process group, not only
-        // the direct child, before the leader is reaped, and the guard is
-        // already disarmed by then.
         let mut process_group = ProcessGroupGuard::new(child.id());
-        #[cfg(target_os = "linux")]
-        if let Err(error) = restored_cloexec {
-            process_group.kill_group();
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(HermesError::Tool(format!(
-                "failed to restore approved script descriptor: {error}"
-            )));
-        }
         let stdout = child.stdout.take().ok_or_else(|| {
             HermesError::Tool("approved script standard output pipe was unavailable".to_owned())
         })?;
@@ -2045,7 +2091,7 @@ impl Tool for BrowserExecTool {
         let env_preview = redacted_env_preview(&prepared_invocation.environment, &ctx.secrets);
         let request = ExecApprovalRequest::new(
             ctx.session_id.as_str(),
-            canonical_workspace_root(ctx),
+            canonical_workspace_root(ctx)?,
             script.sha256(),
             &prepared_invocation.invocation_sha256,
             call_id,
@@ -2090,7 +2136,7 @@ impl Tool for BrowserExecTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         validate_exec_args(&args)?;
         let call_id = authoritative_call_id(ctx)?;
-        let workspace_root = canonical_workspace_root(ctx);
+        let workspace_root = canonical_workspace_root(ctx)?;
         let approved_request = self.approvals.peek_script_request(
             ctx.session_id.as_str(),
             &workspace_root,
@@ -2098,7 +2144,7 @@ impl Tool for BrowserExecTool {
         )?;
         let prepared_invocation =
             prepare_exec_invocation(&args, ctx, &approved_request.script_sha256)?;
-        let grant = self.approvals.consume_script_matching(
+        let grant = self.approvals.consume_script(
             ctx.session_id.as_str(),
             &workspace_root,
             call_id,
@@ -2344,7 +2390,7 @@ fn exec_environment(args: &Value) -> HermesResult<Vec<(OsString, OsString)>> {
         })?;
         environment.insert(OsString::from(key), OsString::from(value));
     }
-    let mut probe = ScriptInvocation::new(vec![OsString::from("probe")], PathBuf::from("/"));
+    let mut probe = ScriptInvocation::new(vec![OsString::from("probe")], std::env::temp_dir());
     probe.env_allowlist = environment.into_iter().collect();
     validate_invocation(&probe)?;
     Ok(probe.env_allowlist)
@@ -2547,20 +2593,108 @@ mod tests {
             .issue_with_script(request.clone(), Arc::clone(&script))
             .unwrap();
         let root = directory.path().canonicalize().unwrap();
-        let consumed = store
-            .consume_script("session", &root, "call-script-closed")
-            .unwrap();
-        assert!(consumed.script().is_some());
+
+        // A mismatched invocation digest never consumes the outstanding grant.
+        let error = store
+            .consume_script("session", &root, "call-script-closed", &"44".repeat(32))
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message)
+                if message.contains("approved argument digest")),
+            "{error}"
+        );
+        assert!(
+            store
+                .consume_script(
+                    "session",
+                    &root,
+                    "call-script-closed",
+                    &request.invocation_sha256
+                )
+                .is_ok(),
+            "the digest mismatch must not have closed the outstanding grant"
+        );
 
         let error = store.issue(request.clone()).unwrap_err();
         assert!(matches!(error, HermesError::Conflict(_)), "{error}");
         assert!(
             store
-                .consume_script("session", &root, "call-script-closed")
+                .consume_script("session", &root, "call-script-closed", &"33".repeat(32))
                 .is_err()
         );
         drop(issued);
+    }
+
+    #[test]
+    fn closed_tombstones_are_pruned_only_after_their_replay_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        let initial_request = request(directory.path(), "tombstone-prune");
+        let issued = store.issue(initial_request.clone()).unwrap();
+        let consumed = store.consume(&initial_request).unwrap();
+
+        // Inside the replay window the closed identity still blocks re-issue.
+        {
+            let mut inner = store.inner.lock().unwrap();
+            let closed_at = inner
+                .closed
+                .get_mut(&call_identity_key(&initial_request))
+                .unwrap();
+            *closed_at = Instant::now()
+                .checked_sub(DEFAULT_GRANT_TTL.saturating_add(Duration::from_hours(1)))
+                .unwrap();
+        }
+        let error = store.issue(initial_request.clone()).unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+
+        // Beyond the retention window the tombstone is pruned instead of
+        // wedging issuance forever.
+        {
+            let mut inner = store.inner.lock().unwrap();
+            let closed_at = inner
+                .closed
+                .get_mut(&call_identity_key(&initial_request))
+                .unwrap();
+            *closed_at = Instant::now()
+                .checked_sub(CLOSED_TOMBSTONE_RETENTION.saturating_add(Duration::from_secs(1)))
+                .unwrap();
+        }
+        store
+            .issue(request(directory.path(), "post-prune"))
+            .unwrap();
+        store.issue(initial_request).unwrap();
+        drop(issued);
         drop(consumed);
+    }
+
+    #[test]
+    fn closed_tombstone_saturation_is_bounded_and_records_the_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        {
+            let mut inner = store.inner.lock().unwrap();
+            for index in 0..MAX_CLOSED_TOMBSTONES {
+                inner.closed.insert(
+                    call_identity_key(&request(directory.path(), &format!("noise-{index}"))),
+                    Instant::now(),
+                );
+            }
+        }
+        // Closing an identity without a live grant records the tombstone and
+        // evicts the oldest entry instead of skipping the close, keeping the
+        // set bounded.
+        let saturated = request(directory.path(), "saturated-close");
+        store.revoke(&saturated);
+        {
+            let inner = store.inner.lock().unwrap();
+            assert!(inner.closed.contains_key(&call_identity_key(&saturated)));
+            assert_eq!(inner.closed.len(), MAX_CLOSED_TOMBSTONES);
+        }
+        // A saturated, fully fresh set still fails new issuance closed.
+        let error = store
+            .issue(request(directory.path(), "post-saturation"))
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
     }
 
     #[test]
@@ -2698,15 +2832,15 @@ mod tests {
         let registry = Arc::new(TabOwnershipRegistry::default());
         let mut ownership = ExecTabOwnership::with_registry("owner", registry).unwrap();
 
-        ownership.set_current("   ");
+        ownership.set_current("   ").unwrap();
         assert_eq!(ownership.current(), None);
 
-        ownership.set_current("target-1");
+        ownership.set_current("target-1").unwrap();
         ownership.record_created("target-1").unwrap();
         assert!(ownership.remove_created("target-1"));
         assert_eq!(ownership.current(), None);
 
-        ownership.set_current("target-2");
+        ownership.set_current("target-2").unwrap();
         ownership.record_created("target-2").unwrap();
         assert_eq!(
             ownership.drain_owned_for_teardown(),
@@ -2714,7 +2848,7 @@ mod tests {
         );
         assert_eq!(ownership.current(), None);
 
-        ownership.set_current("sibling");
+        ownership.set_current("sibling").unwrap();
         ownership.record_created("owned").unwrap();
         assert_eq!(
             ownership.drain_owned_for_teardown(),
@@ -2724,11 +2858,34 @@ mod tests {
     }
 
     #[test]
+    fn set_current_refuses_targets_claimed_by_another_owner() {
+        let registry = Arc::new(TabOwnershipRegistry::default());
+        let mut first = ExecTabOwnership::with_registry("owner-a", Arc::clone(&registry)).unwrap();
+        let mut second = ExecTabOwnership::with_registry("owner-b", registry).unwrap();
+        first.record_created("foreign-target").unwrap();
+
+        // The current pointer can never be hijacked onto another owner's tab.
+        let error = second.set_current("foreign-target").unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+        assert_eq!(second.current(), None);
+
+        // Releasing the claim makes the target settable again.
+        assert!(first.remove_created("foreign-target"));
+        second.set_current("foreign-target").unwrap();
+        assert_eq!(second.current(), Some("foreign-target"));
+
+        // An owner may still point at its own target.
+        first.record_created("own-target").unwrap();
+        first.set_current("own-target").unwrap();
+        assert_eq!(first.current(), Some("own-target"));
+    }
+
+    #[test]
     fn exec_tab_ownership_serializes_without_the_live_registry() {
         let registry = Arc::new(TabOwnershipRegistry::default());
         let mut ownership = ExecTabOwnership::with_registry("owner-x", registry).unwrap();
         ownership.record_created("target-1").unwrap();
-        ownership.set_current("target-1");
+        ownership.set_current("target-1").unwrap();
         let value = serde_json::to_value(&ownership).unwrap();
         let rendered = value.to_string();
         assert!(rendered.contains("owner-x"), "{rendered}");
@@ -2867,30 +3024,51 @@ mod memfd_tests {
     use super::*;
 
     #[test]
-    fn materialized_memfd_keeps_cloexec_until_spawn() {
+    fn materialized_memfd_keeps_cloexec_and_spawn_descriptors_are_per_spawn() {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+
         let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("run.sh"), b"approved").unwrap();
+        std::fs::write(directory.path().join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
         let policy = PathPolicy::new(directory.path()).unwrap();
         let script = resolve_and_read_script(&policy, Path::new("run.sh")).unwrap();
         let materialized = materialize_approved_script(&script).unwrap();
         assert!(
             rustix::io::fcntl_getfd(materialized.descriptor.as_ref())
                 .unwrap()
-                .contains(rustix::io::FdFlags::CLOEXEC)
+                .contains(rustix::io::FdFlags::CLOEXEC),
+            "the sealed descriptor must keep close-on-exec for its lifetime"
         );
 
-        materialized.clear_cloexec_for_spawn().unwrap();
+        // A `#!` script spawns through a transient descriptor opened without
+        // close-on-exec atomically at open time; the sealed descriptor is
+        // never mutated and keeps its flags after the transient one drops.
+        let (path, descriptor) = materialized.spawn_program().unwrap().unwrap();
+        assert!(path.starts_with("/proc/self/fd/"));
+        assert_eq!(
+            path.to_str().unwrap(),
+            format!("/proc/self/fd/{}", descriptor.as_raw_fd())
+        );
         assert!(
-            !rustix::io::fcntl_getfd(materialized.descriptor.as_ref())
+            !rustix::io::fcntl_getfd(descriptor.as_fd())
                 .unwrap()
                 .contains(rustix::io::FdFlags::CLOEXEC)
         );
-
-        materialized.restore_cloexec_after_spawn().unwrap();
+        drop(descriptor);
         assert!(
             rustix::io::fcntl_getfd(materialized.descriptor.as_ref())
                 .unwrap()
-                .contains(rustix::io::FdFlags::CLOEXEC)
+                .contains(rustix::io::FdFlags::CLOEXEC),
+            "dropping the transient spawn descriptor must not touch the sealed one"
+        );
+        assert_eq!(std::fs::read(materialized.path()).unwrap(), script.bytes());
+
+        // Direct-exec bytes need no inheritable descriptor at all.
+        std::fs::write(directory.path().join("run.bin"), b"\x7fELF-payload").unwrap();
+        let direct = resolve_and_read_script(&policy, Path::new("run.bin")).unwrap();
+        let materialized_direct = materialize_approved_script(&direct).unwrap();
+        assert!(
+            materialized_direct.spawn_program().unwrap().is_none(),
+            "non-interpreter scripts spawn through the sealed descriptor itself"
         );
     }
 

@@ -1192,6 +1192,37 @@ async fn browser_level_fetch_intercepts_sessionless_and_redirect_requests() {
         .await
         .unwrap();
 
+    // The six paused-request handlers run concurrently and reply over the
+    // loopback WebSocket independently of the navigate/evaluate responses,
+    // so deterministically poll until every expected reply has landed on a
+    // busy runner before snapshotting and asserting.
+    let expected_request_ids = [
+        "sw-req-meta",
+        "sw-req-redir-stage",
+        "sw-req-redir-header",
+        "sw-req-redir-rel-denied",
+        "sw-req-ok",
+        "sw-req-redir-rel-ok",
+    ];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let commands = server.commands().await;
+            let all_replied = expected_request_ids.iter().all(|request_id| {
+                commands.iter().any(|command| {
+                    (command.method == "Fetch.failRequest"
+                        || command.method == "Fetch.continueRequest")
+                        && command.params["requestId"].as_str() == Some(*request_id)
+                })
+            });
+            if all_replied {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for all six sessionless Fetch replies");
+
     let commands = server.commands().await;
     for blocked in [
         "sw-req-meta",

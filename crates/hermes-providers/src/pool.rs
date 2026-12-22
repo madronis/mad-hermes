@@ -447,17 +447,52 @@ impl CredentialPool {
     /// credentials are never returned. Returns `None` when the pool is empty, every
     /// key is cooling down, or every key is dead.
     pub fn next_key(&self) -> Option<Zeroizing<String>> {
-        self.next_key_inner(None)
+        self.next_key_inner(None, &[])
     }
 
     /// Returns the next usable credential that serves `session_endpoint`.
     ///
     /// Dead credentials are never returned.
     pub fn next_key_for_endpoint(&self, session_endpoint: &str) -> Option<Zeroizing<String>> {
-        self.next_key_inner(Some(session_endpoint))
+        self.next_key_inner(Some(session_endpoint), &[])
     }
 
-    fn next_key_inner(&self, session_endpoint: Option<&str>) -> Option<Zeroizing<String>> {
+    /// Returns the next usable credential serving `session_endpoint` while
+    /// skipping every exact key in `excluded_keys`.
+    ///
+    /// Used by provider retry loops to avoid immediately reselecting a
+    /// credential that failed earlier in the same call while a healthy sibling
+    /// remains available. Excluded keys never advance the cursor unless a
+    /// different usable key is selected.
+    pub(crate) fn next_key_for_endpoint_excluding(
+        &self,
+        session_endpoint: &str,
+        excluded_keys: &[&str],
+    ) -> Option<Zeroizing<String>> {
+        self.next_key_inner(Some(session_endpoint), excluded_keys)
+    }
+
+    /// Whether a usable credential serves `session_endpoint` and is not in
+    /// `excluded_keys`, without advancing the cursor or mutating state.
+    pub(crate) fn has_usable_key_for_endpoint_excluding(
+        &self,
+        session_endpoint: &str,
+        excluded_keys: &[&str],
+    ) -> bool {
+        let state = self.lock_state();
+        let now = OffsetDateTime::now_utc();
+        state.entries.iter().any(|entry| {
+            entry.usable_at(now)
+                && entry.serves_endpoint(session_endpoint)
+                && !excluded_keys.contains(&entry.key.as_str())
+        })
+    }
+
+    fn next_key_inner(
+        &self,
+        session_endpoint: Option<&str>,
+        excluded_keys: &[&str],
+    ) -> Option<Zeroizing<String>> {
         let mut state = self.lock_state();
         let now = OffsetDateTime::now_utc();
         let key_count = state.entries.len();
@@ -469,7 +504,13 @@ impl CredentialPool {
                 Some(endpoint) => !entry.serves_endpoint(endpoint),
                 None => entry.base_url.is_some(),
             };
-            if entry.dead || entry.opted_out || entry.key.trim().is_empty() || endpoint_mismatch {
+            let excluded = excluded_keys.contains(&entry.key.as_str());
+            if entry.dead
+                || entry.opted_out
+                || entry.key.trim().is_empty()
+                || endpoint_mismatch
+                || excluded
+            {
                 continue;
             }
 
@@ -541,6 +582,16 @@ impl CredentialPool {
     /// Returns the shortest remaining cooldown among eligible, non-dead credentials
     /// serving `session_endpoint`.
     pub(crate) fn next_cooldown_remaining(&self, session_endpoint: &str) -> Option<Duration> {
+        self.next_cooldown_remaining_excluding(session_endpoint, &[])
+    }
+
+    /// Returns the shortest remaining cooldown among eligible, non-dead
+    /// credentials serving `session_endpoint` while skipping `excluded_keys`.
+    pub(crate) fn next_cooldown_remaining_excluding(
+        &self,
+        session_endpoint: &str,
+        excluded_keys: &[&str],
+    ) -> Option<Duration> {
         let state = self.lock_state();
         let now = OffsetDateTime::now_utc();
         state
@@ -551,6 +602,7 @@ impl CredentialPool {
                     && !entry.opted_out
                     && !entry.key.trim().is_empty()
                     && entry.serves_endpoint(session_endpoint)
+                    && !excluded_keys.contains(&entry.key.as_str())
             })
             .filter_map(|entry| entry.cooldown_until.as_ref())
             .filter(|until| *until > &now)
@@ -1195,6 +1247,30 @@ mod tests {
         assert_eq!(
             mixed.next_key().as_deref().map(String::as_str),
             Some("unconstrained-a")
+        );
+    }
+
+    #[test]
+    fn excluded_keys_skip_duplicates_and_keep_healthy_cursor_progress() {
+        let pool = CredentialPool::from_credentials(vec![
+            PooledCredential::new(key("failed-a")),
+            PooledCredential::new(key("failed-a")),
+            PooledCredential::new(key("healthy-b")),
+        ]);
+
+        assert_eq!(
+            pool.next_key_for_endpoint_excluding(SESSION, &["failed-a"])
+                .as_deref()
+                .map(String::as_str),
+            Some("healthy-b")
+        );
+        assert!(pool.has_usable_key_for_endpoint_excluding(SESSION, &["healthy-b"]));
+        assert!(!pool.has_usable_key_for_endpoint_excluding(SESSION, &["failed-a", "healthy-b"]));
+        assert_eq!(
+            pool.next_key_for_endpoint_excluding(SESSION, &["healthy-b"])
+                .as_deref()
+                .map(String::as_str),
+            Some("failed-a")
         );
     }
 

@@ -1,6 +1,6 @@
 //! Asynchronous Chrome DevTools Protocol transport and page operations.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -60,18 +60,64 @@ const FALLBACK_SCREENSHOT_CLIP_HEIGHT: f64 = 720.0;
 const MAX_SCREENSHOT_BASE64_BYTES: usize = DEFAULT_MAX_PAYLOAD_BYTES;
 /// PNG file signature at the start of every decoded screenshot.
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-/// Overall budget for best-effort browser security setup on connect.
+/// Overall budget for required browser security setup on connect.
 const CDP_SECURITY_SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Privileged CDP methods that are available only to transport-internal setup
-/// and must never be reachable through the public `CdpTransport::command` API.
+/// CDP method domains whose every method is restricted to transport-internal
+/// setup and policy enforcement and must never be reachable through the public
+/// `CdpTransport::command` API. These domains expose browser-level control,
+/// sandbox escape, credential or file access, interception override,
+/// dangerous environment overrides, extension loading, browser storage
+/// inspection, JavaScript debugging or profiling control, page overlays, or
+/// device and media emulation.
+const PRIVILEGED_CDP_DOMAINS: &[&str] = &[
+    "ApplicationCache",
+    "Audits",
+    "Autofill",
+    "BackgroundService",
+    "BluetoothEmulation",
+    "Browser",
+    "CacheStorage",
+    "Database",
+    "Debugger",
+    "DeviceAccess",
+    "DeviceOrientation",
+    "DOMStorage",
+    "Emulation",
+    "Extensions",
+    "FedCm",
+    "Fetch",
+    "FileSystem",
+    "HeapProfiler",
+    "HeadlessExperimental",
+    "IndexedDB",
+    "Inspector",
+    "IO",
+    "Media",
+    "Memory",
+    "Overlay",
+    "PWA",
+    "Preload",
+    "Profiler",
+    "Schema",
+    "Security",
+    "ServiceWorker",
+    "Storage",
+    "SystemInfo",
+    "Target",
+    "Tethering",
+    "Tracing",
+    "WebAudio",
+    "WebAuthn",
+];
+
+/// Individual privileged methods inside otherwise-public domains that can
+/// navigate, read or write files, inject scripts, bypass content security
+/// policy, access credentials, mutate browser-wide network state, or resume
+/// an interception-paused target before the transport arms its guards.
 const PRIVILEGED_CDP_METHODS: &[&str] = &[
-    "Fetch.disable",
-    "Fetch.enable",
-    "Fetch.getResponseBody",
     "Page.setDownloadBehavior",
-    "Browser.setDownloadBehavior",
-    "DOM.setFileInputFiles",
+    "Page.setBypassCSP",
     "Page.setInterceptFileChooserDialog",
     "Page.setDocumentContent",
     "Page.addScriptToEvaluateOnNewDocument",
@@ -80,25 +126,18 @@ const PRIVILEGED_CDP_METHODS: &[&str] = &[
     "Page.navigate",
     "Page.navigateToHistoryEntry",
     "Network.getResponseBody",
-    "Network.setRequestInterception",
     "Network.getAllCookies",
     "Network.getCookies",
     "Network.setCookie",
     "Network.setCookies",
     "Network.deleteCookies",
     "Network.clearBrowserCookies",
-    "Storage.getCookies",
-    "Storage.setCookies",
-    "Storage.clearCookies",
-    "Target.createTarget",
-    "Target.createBrowserContext",
-    "Target.attachToTarget",
-    "Target.attachToBrowserTarget",
-    "Target.setAutoAttach",
-    "Target.sendMessageToTarget",
-    "Security.setIgnoreCertificateErrors",
-    "Browser.crash",
-    "Browser.close",
+    "Network.clearBrowserCache",
+    "Network.setCacheDisabled",
+    "Network.setRequestInterception",
+    "Network.setExtraHTTPHeaders",
+    "Runtime.runIfWaitingForDebugger",
+    "DOM.setFileInputFiles",
 ];
 
 /// Browser executable suggested when Hermes launches or discovers a browser.
@@ -128,18 +167,23 @@ impl BrowserBinary {
 
 /// Configuration for CDP HTTP discovery and WebSocket commands.
 ///
-/// # Security limitation (DNS rebinding on `Fetch.continueRequest`)
+/// # DNS rebinding mitigation on `Fetch.continueRequest`
 ///
 /// Managed connections ([`CdpClient::connect`] and [`BrowserTool`](crate::BrowserTool))
-/// enable both browser-level (`sessionId` omitted) and per-target `Fetch` interception
-/// and re-validate every paused request URL (and any 3xx `Location` redirect target)
-/// via [`BrowserUrlPolicy::resolve_and_validate_url`] immediately before calling
-/// `Fetch.continueRequest`. However, CDP's `Fetch.continueRequest` cannot pin the
-/// resolved TCP IP address inside Chromium: a DNS-rebinding server can still return a
-/// public address during validation and a private/loopback address when Chromium opens
-/// the socket. Full DNS-rebinding immunity requires launching Chromium with
-/// `--host-resolver-rules` or routing browser egress through a DNS-pinning proxy or
-/// isolated network namespace.
+/// enable both browser-level (`sessionId` omitted) and per-target `Fetch`
+/// interception and re-validate every paused request URL (and any 3xx
+/// `Location` redirect target) via [`BrowserUrlPolicy::resolve_and_validate_url`]
+/// immediately before calling `Fetch.continueRequest`, and pin the first
+/// validated resolution of every host for the connection's lifetime: a host
+/// that later resolves to a different address set — the signature of a DNS
+/// rebinding attack — is refused fail-closed instead of continued, and hosts
+/// beyond the per-connection pin cap are never resolved unpinned. CDP's
+/// `Fetch.continueRequest` still cannot inject the pinned TCP address into
+/// Chromium, so a rebinding server that flips its answer between the very
+/// first validation and Chromium's own lookup on that first request remains
+/// possible; immunity against that residual first-use window requires
+/// launching Chromium with `--host-resolver-rules` or routing browser egress
+/// through a DNS-pinning proxy or isolated network namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CdpConfig {
     /// HTTP(S) browser discovery endpoint, normally `http://127.0.0.1:9222`.
@@ -249,13 +293,17 @@ pub struct CdpTarget {
     pub url: String,
     /// Target-level WebSocket debugger URL.
     ///
-    /// Retained raw on ingress so internal discovery can validate the exact
-    /// endpoint origin, but stripped of credentials/query/fragment and redacted
-    /// on every serialized or debug representation.
+    /// Redacted on ingress, serialization, and every debug representation:
+    /// credentials, query strings, and fragments are stripped and credential
+    /// shapes are replaced before the value is ever retained. Browser-level
+    /// connection endpoints come from [`CdpVersion::web_socket_debugger_url`],
+    /// which stays raw for origin validation and is never deserialized into a
+    /// [`CdpTarget`].
     #[serde(
         rename = "webSocketDebuggerUrl",
         default,
-        serialize_with = "serialize_redacted_optional_target_field"
+        serialize_with = "serialize_redacted_optional_target_field",
+        deserialize_with = "deserialize_redacted_optional_target_field"
     )]
     pub web_socket_debugger_url: Option<String>,
 }
@@ -304,19 +352,24 @@ where
     }
 }
 
-/// Strip WebSocket/HTTP URL credentials, query, and fragment, then redact
-/// credential shapes from the remaining display text.
+/// Redact a WebSocket debugger URL for display.
+///
+/// Only a well-formed `ws`/`wss` URL keeps a sanitized `scheme://host[:port]`
+/// origin with userinfo, path, query, and fragment stripped; every other
+/// scheme and every malformed string is replaced wholesale with a redaction
+/// placeholder so a foreign or unparsable value is never retained verbatim.
+/// Credential shapes are redacted from whatever remains.
 fn redact_web_socket_debugger_url(raw: &str) -> String {
     let trimmed = raw.trim();
     let sanitized = if let Ok(mut parsed) = Url::parse(trimmed) {
-        if matches!(parsed.scheme(), "ws" | "wss" | "http" | "https") {
+        if matches!(parsed.scheme(), "ws" | "wss") {
             let _ = parsed.set_username("");
             let _ = parsed.set_password(None);
             parsed.set_query(None);
             parsed.set_fragment(None);
             parsed.as_str().to_owned()
         } else {
-            trimmed.to_owned()
+            "[REDACTED]".to_owned()
         }
     } else {
         strip_malformed_web_socket_url(trimmed)
@@ -324,19 +377,17 @@ fn redact_web_socket_debugger_url(raw: &str) -> String {
     crate::url_policy::redact_display_text(&sanitized)
 }
 
-/// Fail-closed sanitation for a `ws`/`wss`/`http`/`https` URL that does not
-/// parse, removing userinfo and truncating at the first query or fragment.
+/// Fail-closed sanitation for a `ws`/`wss` URL that does not parse.
+///
+/// Only a recognizable `ws`/`wss` scheme keeps a sanitized origin with
+/// userinfo removed and truncation at the first query or fragment; strings
+/// without a recognized WebSocket scheme are redacted wholesale.
 fn strip_malformed_web_socket_url(raw: &str) -> String {
     let Some((scheme, rest)) = raw.split_once("://") else {
-        let cut = raw.find(['?', '#']).unwrap_or(raw.len());
-        return raw.get(..cut).unwrap_or(raw).to_owned();
+        return "[REDACTED]".to_owned();
     };
-    if !scheme.eq_ignore_ascii_case("ws")
-        && !scheme.eq_ignore_ascii_case("wss")
-        && !scheme.eq_ignore_ascii_case("http")
-        && !scheme.eq_ignore_ascii_case("https")
-    {
-        return raw.to_owned();
+    if !scheme.eq_ignore_ascii_case("ws") && !scheme.eq_ignore_ascii_case("wss") {
+        return "[REDACTED]".to_owned();
     }
     let cut = rest.find(['?', '#']).unwrap_or(rest.len());
     let before_query = rest.get(..cut).unwrap_or(rest);
@@ -357,6 +408,16 @@ where
     Ok(crate::url_policy::redact_display_text(&value))
 }
 
+fn deserialize_redacted_optional_target_field<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.map(|raw| redact_web_socket_debugger_url(&raw)))
+}
+
 type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type CdpSocketSink = futures_util::stream::SplitSink<CdpSocket, Message>;
 type CdpSocketStream = futures_util::stream::SplitStream<CdpSocket>;
@@ -368,6 +429,10 @@ const MAX_ATTACHED_PARENTS: usize = 128;
 const MAX_AUTO_DISMISSED_TARGETS: usize = 128;
 const MAX_CONCURRENT_EVENT_TASKS: usize = 64;
 const MAX_FETCH_FAIL_FALLBACK_TASKS: usize = 64;
+/// Maximum distinct hosts whose resolved addresses stay pinned per
+/// connection; a host beyond the cap is refused fail-closed rather than
+/// allowed to resolve unpinned.
+const MAX_DNS_PINNED_HOSTS: usize = 1024;
 
 #[derive(Debug)]
 struct OwnedTarget {
@@ -397,6 +462,7 @@ struct CdpShared {
     next_dialog_id: AtomicU64,
     event_task_permits: Arc<tokio::sync::Semaphore>,
     fetch_fail_fallback_permits: Arc<tokio::sync::Semaphore>,
+    dns_pins: StdMutex<BTreeMap<String, BTreeSet<IpAddr>>>,
 }
 
 /// A concurrent CDP client with one locked write half and one background reader.
@@ -536,9 +602,9 @@ impl CdpClient {
     /// cleanly unless the build supplies a TLS transport.
     ///
     /// The connection always carries a strict [`BrowserUrlPolicy::default`]
-    /// URL policy and requires browser-level `Fetch` interception before
-    /// returning. Target auto-attach and `Browser.setDownloadBehavior` denial
-    /// are installed best-effort.
+    /// URL policy and requires browser-level `Fetch` interception, target
+    /// auto-attach, and `Browser.setDownloadBehavior` denial before returning;
+    /// any setup failure or timeout refuses the connection fail-closed.
     pub async fn connect_websocket(config: CdpConfig, socket_url: &str) -> HermesResult<Self> {
         Self::connect_websocket_inner(config, socket_url, Some(BrowserUrlPolicy::default())).await
     }
@@ -546,9 +612,9 @@ impl CdpClient {
     /// Open a validated raw WebSocket with an explicit navigation URL policy.
     ///
     /// The policy is enforced for both `navigate` pre-validation and browser
-    /// `Fetch.requestPaused` events. Browser-level `Fetch` interception is
-    /// required before returning; target auto-attach and download denial remain
-    /// best-effort, like [`CdpClient::connect_websocket`].
+    /// `Fetch.requestPaused` events. Browser-level `Fetch` interception,
+    /// target auto-attach, and download denial are all required before
+    /// returning, like [`CdpClient::connect_websocket`].
     pub async fn connect_websocket_with_policy(
         config: CdpConfig,
         socket_url: &str,
@@ -648,6 +714,7 @@ impl CdpClient {
             fetch_fail_fallback_permits: Arc::new(tokio::sync::Semaphore::new(
                 MAX_FETCH_FAIL_FALLBACK_TASKS,
             )),
+            dns_pins: StdMutex::new(BTreeMap::new()),
         });
         drop(tokio::spawn(read_socket(reader, Arc::downgrade(&shared))));
         let client = Self {
@@ -833,8 +900,9 @@ impl CdpClient {
     }
 
     /// Browser-level enforcement installed before a raw WebSocket is handed to
-    /// callers. Fetch interception is required; target auto-attach and download
-    /// denial remain best-effort.
+    /// callers. Browser-level `Fetch` interception, target auto-attach, and
+    /// download denial are all required fail-closed: any setup error or
+    /// timeout refuses the connection.
     async fn initialize_websocket_security(&self) -> HermesResult<()> {
         let setup_budget = self
             .shared
@@ -894,18 +962,31 @@ impl CdpClient {
             {
                 tracing::warn!(
                     %error,
-                    "failed to enable browser-level CDP target auto-attach"
+                    "failed to enable required browser-level CDP target auto-attach"
                 );
+                let detail = sanitize_cdp_error_text(&error.to_string());
+                return Err(HermesError::Security(format!(
+                    "CDP WebSocket requires browser-level target auto-attach: {detail}"
+                )));
             }
-            deny_downloads_best_effort_with_budget(&self.shared, command_budget, None).await;
+            deny_downloads_with_budget(&self.shared, command_budget, None).await
         };
-        if timeout_at(setup_deadline, setup).await.is_err() {
-            tracing::warn!(
-                timeout_ms = setup_budget.as_millis(),
-                "timed out during best-effort CDP browser security setup"
-            );
+        match timeout_at(setup_deadline, setup).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "CDP browser security setup failed");
+                Err(error)
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = setup_budget.as_millis(),
+                    "timed out during required CDP browser security setup"
+                );
+                Err(HermesError::Security(
+                    "CDP WebSocket timed out during required browser security setup".to_owned(),
+                ))
+            }
         }
-        Ok(())
     }
 
     /// Enable browser-level `Fetch` interception (`sessionId` omitted) at most
@@ -974,9 +1055,68 @@ impl CdpShared {
         };
         policy.validate_url(url)?;
         let budget = self.config.timeout.min(FETCH_POLICY_TIMEOUT);
-        timeout(budget, policy.resolve_and_validate_url(url))
+        let validated = timeout(budget, policy.resolve_and_validate_url(url))
             .await
-            .map_err(|_| HermesError::Timeout("CDP navigation URL validation".to_owned()))?
+            .map_err(|_| HermesError::Timeout("CDP navigation URL validation".to_owned()))??;
+        if !self.enforce_dns_pin(validated.url(), validated.addresses()) {
+            return Err(HermesError::Security(format!(
+                "CDP destination host '{}' resolved differently from its pinned resolution",
+                sanitize_cdp_error_text(validated.url().host_str().unwrap_or_default())
+            )));
+        }
+        Ok(validated)
+    }
+
+    /// Re-validate a freshly resolved URL against this connection's pinned
+    /// resolutions so DNS rebinding cannot bypass the URL policy.
+    ///
+    /// The first validated resolution of each host pins its resolved address
+    /// set for the lifetime of the connection; every later navigation and
+    /// paused-request continuation must resolve to exactly the pinned set or
+    /// the request is refused fail-closed. Address-set equality ignores
+    /// resolver ordering, and hosts past [`MAX_DNS_PINNED_HOSTS`] are refused
+    /// rather than allowed to resolve unpinned. `about:blank` and other
+    /// non-network destinations carry no addresses and always pass.
+    ///
+    /// This eliminates post-pin rebinding and redirect rebinding within
+    /// CDP's protocol surface: `Fetch.continueRequest` takes only a
+    /// `requestId`, never a resolved address, so every continued request
+    /// re-validates against the pin table first. It cannot close the
+    /// first-use window, because a host that flips its DNS answer between
+    /// the very first validated resolution and Chromium's own lookup for
+    /// that first request is indistinguishable at the protocol level;
+    /// defense against first-use resolution relies on Chromium,
+    /// proxy, or network-layer DNS pinning (for example
+    /// `--host-resolver-rules` or a DNS-pinning egress proxy).
+    fn enforce_dns_pin(&self, url: &Url, addresses: &[SocketAddr]) -> bool {
+        if addresses.is_empty() {
+            return true;
+        }
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        let resolved = addresses
+            .iter()
+            .map(SocketAddr::ip)
+            .collect::<BTreeSet<_>>();
+        let mut pins = match self.dns_pins.lock() {
+            Ok(pins) => pins,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(pinned) = pins.get(&key) {
+            *pinned == resolved
+        } else {
+            if pins.len() >= MAX_DNS_PINNED_HOSTS {
+                tracing::warn!(
+                    host = %sanitize_cdp_error_text(&key),
+                    "CDP DNS pin table is full; refusing to resolve an unpinned host"
+                );
+                return false;
+            }
+            pins.insert(key, resolved);
+            true
+        }
     }
 
     fn remove_pending(&self, id: u64) {
@@ -1476,7 +1616,18 @@ async fn configure_attached_target(
             return;
         }
     }
-    deny_downloads_best_effort(&shared, browser_context_id.as_deref()).await;
+    // Download denial is required on the child context as well: a failure
+    // fails closed by leaving the child paused (its
+    // `Runtime.runIfWaitingForDebugger` resume is never issued) instead of
+    // resuming a target whose downloads are not denied.
+    if let Err(error) = deny_downloads(&shared, browser_context_id.as_deref()).await {
+        tracing::warn!(
+            %error,
+            child_session_id,
+            "failed to deny downloads for an auto-attached CDP session; leaving it paused"
+        );
+        return;
+    }
     // Sent only after Fetch interception is armed on the child session: any
     // earlier failure must leave the child target paused (fail closed) rather
     // than letting it run without URL-policy request interception.
@@ -1500,27 +1651,30 @@ fn auto_attach_params() -> Value {
     })
 }
 
-async fn deny_downloads_best_effort(shared: &CdpShared, browser_context_id: Option<&str>) {
-    deny_downloads_best_effort_with_budget(shared, shared.config.timeout, browser_context_id).await;
+async fn deny_downloads(shared: &CdpShared, browser_context_id: Option<&str>) -> HermesResult<()> {
+    deny_downloads_with_budget(shared, shared.config.timeout, browser_context_id).await
 }
 
-async fn deny_downloads_best_effort_with_budget(
+async fn deny_downloads_with_budget(
     shared: &CdpShared,
     budget: Duration,
     browser_context_id: Option<&str>,
-) {
+) -> HermesResult<()> {
     let params = match browser_context_id {
         Some(browser_context_id) => {
             json!({"behavior": "deny", "browserContextId": browser_context_id})
         }
         None => json!({"behavior": "deny"}),
     };
-    let result = shared
+    shared
         .command_internal_with_budget(None, "Browser.setDownloadBehavior", params, budget)
-        .await;
-    if let Err(error) = result {
-        tracing::warn!(%error, "failed to deny CDP browser downloads");
-    }
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to deny CDP browser downloads");
+            let detail = sanitize_cdp_error_text(&error.to_string());
+            HermesError::Security(format!("CDP browser download denial is required: {detail}"))
+        })
 }
 
 fn queue_target_attached_event(
@@ -1605,10 +1759,10 @@ async fn validate_fetch_url(shared: &CdpShared, policy: &BrowserUrlPolicy, url: 
         return false;
     }
     let budget = shared.config.timeout.min(FETCH_POLICY_TIMEOUT);
-    matches!(
-        timeout(budget, policy.resolve_and_validate_url(url)).await,
-        Ok(Ok(_))
-    )
+    match timeout(budget, policy.resolve_and_validate_url(url)).await {
+        Ok(Ok(validated)) => shared.enforce_dns_pin(validated.url(), validated.addresses()),
+        _ => false,
+    }
 }
 
 async fn handle_fetch_event(shared: Arc<CdpShared>, paused: FetchPausedEvent) {
@@ -1843,6 +1997,10 @@ pub trait CdpTransport: Send + Sync {
 
     /// Evaluate JavaScript and return the complete `Runtime.evaluate` result
     /// with secret patterns redacted recursively from JSON string values.
+    ///
+    /// The command explicitly pins `allowUnsafeEvalBlockedByCSP` to `false`
+    /// because CDP defaults the flag to `true`, which would let the
+    /// evaluation bypass a page's content security policy.
     async fn evaluate_js(&self, expression: &str) -> HermesResult<Value> {
         let mut response = self
             .command(
@@ -1851,7 +2009,8 @@ pub trait CdpTransport: Send + Sync {
                     "expression": expression,
                     "awaitPromise": true,
                     "returnByValue": true,
-                    "userGesture": false
+                    "userGesture": false,
+                    "allowUnsafeEvalBlockedByCSP": false
                 }),
             )
             .await?;
@@ -1996,6 +2155,7 @@ pub trait CdpTransport: Send + Sync {
 impl CdpTransport for CdpClient {
     async fn command(&self, method: &str, params: Value) -> HermesResult<Value> {
         reject_privileged_cdp_method(method)?;
+        let params = secure_public_cdp_params(method, params)?;
         self.command_with_session(self.default_session_id.as_deref(), method, params)
             .await
     }
@@ -2101,18 +2261,15 @@ fn fetch_enable_params() -> Value {
 
 fn is_privileged_cdp_method(method: &str) -> bool {
     let method = method.trim();
-    if method
-        .get(.."SystemInfo.".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SystemInfo."))
-        || method
-            .get(.."IO.".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("IO."))
-    {
-        return true;
-    }
-    PRIVILEGED_CDP_METHODS
+    let Some((domain, _)) = method.split_once('.') else {
+        return false;
+    };
+    PRIVILEGED_CDP_DOMAINS
         .iter()
-        .any(|blocked| method.eq_ignore_ascii_case(blocked))
+        .any(|blocked| domain.eq_ignore_ascii_case(blocked))
+        || PRIVILEGED_CDP_METHODS
+            .iter()
+            .any(|blocked| method.eq_ignore_ascii_case(blocked))
 }
 
 fn reject_privileged_cdp_method(method: &str) -> HermesResult<()> {
@@ -2123,6 +2280,40 @@ fn reject_privileged_cdp_method(method: &str) -> HermesResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Enforce CSP-respecting parameters on public `Runtime.evaluate` commands.
+///
+/// CDP defaults `allowUnsafeEvalBlockedByCSP` to `true`, which lets an
+/// evaluation run even when the page's content security policy blocks unsafe
+/// evaluation. The public command dispatch fails closed instead: an explicit
+/// `true` or malformed non-boolean flag is refused, and an absent flag is
+/// pinned to `false`. Every other method passes through unchanged.
+fn secure_public_cdp_params(method: &str, params: Value) -> HermesResult<Value> {
+    if !method.trim().eq_ignore_ascii_case("Runtime.evaluate") {
+        return Ok(params);
+    }
+    let mut fields = match params {
+        Value::Object(fields) => fields,
+        Value::Null => serde_json::Map::new(),
+        _ => {
+            return Err(HermesError::Security(
+                "CDP Runtime.evaluate parameters must be a JSON object".to_owned(),
+            ));
+        }
+    };
+    let pinned = Value::Bool(false);
+    match fields.get("allowUnsafeEvalBlockedByCSP").cloned() {
+        Some(flag) if flag == pinned => Ok(Value::Object(fields)),
+        Some(_) => Err(HermesError::Security(
+            "CDP Runtime.evaluate cannot enable evaluation blocked by page content security policy"
+                .to_owned(),
+        )),
+        None => {
+            fields.insert("allowUnsafeEvalBlockedByCSP".to_owned(), pinned);
+            Ok(Value::Object(fields))
+        }
+    }
 }
 
 fn dom_snapshot_slice_expression(char_limit: usize) -> String {
@@ -2337,7 +2528,10 @@ async fn create_and_attach_target(
             return Err(error);
         }
     }
-    deny_downloads_best_effort(&client.shared, Some(browser_context_id)).await;
+    if let Err(error) = deny_downloads(&client.shared, Some(browser_context_id)).await {
+        close_target_best_effort(client, &target_id, close_deadline()).await;
+        return Err(error);
+    }
     Ok((target_id, session_id))
 }
 
@@ -2701,6 +2895,7 @@ struct CdpTargetTransport {
 impl CdpTransport for CdpTargetTransport {
     async fn command(&self, method: &str, params: Value) -> HermesResult<Value> {
         reject_privileged_cdp_method(method)?;
+        let params = secure_public_cdp_params(method, params)?;
         if self.is_closed() {
             return Err(HermesError::Cancelled(
                 "CDP target session is already closed".to_owned(),
@@ -3605,14 +3800,37 @@ mod tests {
     fn privileged_cdp_methods_cover_transport_bypasses() {
         for method in [
             "Target.sendMessageToTarget",
+            "Target.exposeDevToolsProtocol",
+            "Target.detachFromTarget",
+            "Target.disposeBrowserContext",
             "Security.setIgnoreCertificateErrors",
             "Network.setRequestInterception",
+            "Network.setExtraHTTPHeaders",
             "Page.setDocumentContent",
             "Page.addScriptToEvaluateOnNewDocument",
+            "Page.setBypassCSP",
             "Network.getResponseBody",
             "Fetch.getResponseBody",
+            "Fetch.enable",
+            "Fetch.fulfillRequest",
+            "Fetch.continueRequest",
             "Page.getResourceContent",
             "Page.printToPDF",
+            "Runtime.runIfWaitingForDebugger",
+            "Browser.getVersion",
+            "Browser.setWindowBounds",
+            "Browser.crash",
+            "Storage.getCookies",
+            "Storage.getUsage",
+            "SystemInfo.getInfo",
+            "Emulation.setDeviceMetricsOverride",
+            "Emulation.setScriptExecutionDisabled",
+            "Tracing.start",
+            "Audits.getEncodedResponse",
+            "IO.read",
+            "FileSystem.disable",
+            "Tethering.bind",
+            "WebAuthn.getCredentials",
         ] {
             let error = reject_privileged_cdp_method(method).unwrap_err();
             assert!(
@@ -3620,6 +3838,230 @@ mod tests {
                 "{method}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn legitimate_public_cdp_methods_stay_reachable() {
+        for method in [
+            "Page.captureScreenshot",
+            "Page.getLayoutMetrics",
+            "Page.stopLoading",
+            "Page.handleJavaScriptDialog",
+            "Page.reload",
+            "Runtime.evaluate",
+            "Input.insertText",
+            "Input.dispatchMouseEvent",
+            "Input.dispatchKeyEvent",
+            "DOM.getDocument",
+            "Network.responseReceived",
+            "Hermes.ping",
+            "browser-variant.Method",
+        ] {
+            assert!(
+                reject_privileged_cdp_method(method).is_ok(),
+                "{method} must stay reachable through the public command API"
+            );
+        }
+    }
+
+    #[test]
+    fn privileged_domain_matching_requires_the_domain_boundary() {
+        assert!(is_privileged_cdp_method("IO.read"));
+        assert!(is_privileged_cdp_method("io.Read"));
+        assert!(!is_privileged_cdp_method("IOX.read"));
+        assert!(!is_privileged_cdp_method("Browser"));
+        assert!(!is_privileged_cdp_method(""));
+        assert!(is_privileged_cdp_method("Page.navigate"));
+        assert!(!is_privileged_cdp_method("Page.navigateCustom"));
+    }
+
+    #[test]
+    fn privileged_cdp_domains_cover_extension_storage_debugger_and_profiler_bypasses() {
+        for method in [
+            "Extensions.loadUnpacked",
+            "CacheStorage.requestCachedResponse",
+            "IndexedDB.requestDatabase",
+            "DOMStorage.enable",
+            "Database.executeSQL",
+            "ServiceWorker.startWorker",
+            "BackgroundService.startObserving",
+            "Autofill.enable",
+            "DeviceAccess.enable",
+            "DeviceOrientation.setDeviceOrientationOverride",
+            "FedCm.enable",
+            "Media.enable",
+            "Memory.getBrowserSamplingInterval",
+            "Overlay.setShowDebugLogs",
+            "PWA.getInstallation",
+            "Preload.enable",
+            "Profiler.start",
+            "HeapProfiler.startTracking",
+            "Debugger.enable",
+            "Inspector.reload",
+            "Schema.getDomains",
+            "WebAudio.getRealtimeData",
+            "BluetoothEmulation.enable",
+        ] {
+            let error = reject_privileged_cdp_method(method).unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{method}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_cdp_params_pin_runtime_evaluate_to_csp_respecting_defaults() {
+        // An absent flag is pinned to false because CDP defaults it to true.
+        let pinned = secure_public_cdp_params(
+            "Runtime.evaluate",
+            json!({"expression": "1", "awaitPromise": true}),
+        )
+        .unwrap();
+        assert_eq!(pinned["allowUnsafeEvalBlockedByCSP"], false);
+        assert_eq!(pinned["expression"], "1");
+        assert_eq!(pinned["awaitPromise"], true);
+
+        // An explicit false passes through, and other methods are untouched.
+        assert_eq!(
+            secure_public_cdp_params(
+                "Runtime.evaluate",
+                json!({"allowUnsafeEvalBlockedByCSP": false})
+            )
+            .unwrap()["allowUnsafeEvalBlockedByCSP"],
+            false
+        );
+        assert_eq!(
+            secure_public_cdp_params("Page.reload", json!({"ignored": true})).unwrap(),
+            json!({"ignored": true})
+        );
+        assert_eq!(
+            secure_public_cdp_params("runtime.EVALUATE", Value::Null).unwrap()["allowUnsafeEvalBlockedByCSP"],
+            false
+        );
+
+        // Explicit, malformed, and non-object attempts fail closed.
+        for params in [
+            json!({"allowUnsafeEvalBlockedByCSP": true}),
+            json!({"allowUnsafeEvalBlockedByCSP": "false"}),
+            json!({"allowUnsafeEvalBlockedByCSP": 0}),
+            json!("expression"),
+        ] {
+            let error = secure_public_cdp_params("Runtime.evaluate", params).unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn public_runtime_evaluate_rejects_csp_override_and_pins_the_wire_flag() {
+        let server = RecoveryServer::start(CreateTargetFailure::Timeout).await;
+        let socket_url = server.state.socket_url.clone();
+        let client = CdpClient::connect_websocket(server.config(), &socket_url)
+            .await
+            .unwrap();
+        let baseline = server.commands().await.len();
+
+        // An explicit or malformed CSP override flag is refused before
+        // anything reaches the CDP peer.
+        for params in [
+            json!({"expression": "1", "allowUnsafeEvalBlockedByCSP": true}),
+            json!({"expression": "1", "allowUnsafeEvalBlockedByCSP": "false"}),
+            json!({"expression": "1", "allowUnsafeEvalBlockedByCSP": 1}),
+        ] {
+            let error = client
+                .command("Runtime.evaluate", params)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{error}");
+        }
+        assert_eq!(
+            server.commands().await.len(),
+            baseline,
+            "rejected evaluations must never reach the CDP peer"
+        );
+
+        // An absent flag is pinned to false on the wire and an explicit
+        // false passes through unchanged.
+        client
+            .command("Runtime.evaluate", json!({"expression": "1"}))
+            .await
+            .unwrap();
+        client
+            .command(
+                "Runtime.evaluate",
+                json!({"expression": "2", "allowUnsafeEvalBlockedByCSP": false}),
+            )
+            .await
+            .unwrap();
+        let issued = server.commands().await;
+        let evaluations: Vec<&Value> = issued[baseline..]
+            .iter()
+            .filter(|command| command["method"] == "Runtime.evaluate")
+            .collect();
+        assert_eq!(evaluations.len(), 2, "{issued:?}");
+        assert_eq!(
+            evaluations[0]["params"]["allowUnsafeEvalBlockedByCSP"],
+            false
+        );
+        assert_eq!(evaluations[0]["params"]["expression"], "1");
+        assert_eq!(
+            evaluations[1]["params"]["allowUnsafeEvalBlockedByCSP"],
+            false
+        );
+        assert_eq!(evaluations[1]["params"]["expression"], "2");
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn evaluate_js_pins_csp_respecting_flag() {
+        let transport = RecordingTransport::new(|method, params| {
+            assert_eq!(method, "Runtime.evaluate");
+            assert_eq!(params["allowUnsafeEvalBlockedByCSP"], false, "{params}");
+            Ok(json!({"result": {"type": "number", "value": 42}}))
+        });
+        let value = transport.evaluate_js("40 + 2").await.unwrap();
+        assert_eq!(value["result"]["value"], 42);
+    }
+
+    #[test]
+    fn dns_pins_refuse_rebinding_and_enforce_a_bounded_table() {
+        let shared = shared_for_dialog_routing();
+        let url = Url::parse("https://example.test/path").unwrap();
+        let first: [SocketAddr; 1] = ["93.184.216.34:443".parse().unwrap()];
+        let rebound: [SocketAddr; 1] = ["127.0.0.1:443".parse().unwrap()];
+        let rotated: [SocketAddr; 2] = [
+            "93.184.216.34:443".parse().unwrap(),
+            "8.8.8.8:443".parse().unwrap(),
+        ];
+        assert!(shared.enforce_dns_pin(&url, &first));
+        assert!(
+            !shared.enforce_dns_pin(&url, &rebound),
+            "a rebound resolution must be refused"
+        );
+        assert!(
+            shared.enforce_dns_pin(&url, &first),
+            "the pinned resolution stays allowed"
+        );
+        assert!(
+            !shared.enforce_dns_pin(&url, &rotated),
+            "any changed resolution is refused, including supersets"
+        );
+        let other = Url::parse("https://other.example.test/").unwrap();
+        assert!(shared.enforce_dns_pin(&other, &rebound));
+
+        let saturated = shared_for_dialog_routing();
+        for index in 0..MAX_DNS_PINNED_HOSTS {
+            let url = Url::parse(&format!("https://host{index}.example.test/")).unwrap();
+            assert!(saturated.enforce_dns_pin(&url, &first));
+        }
+        let overflow = Url::parse("https://overflow.example.test/").unwrap();
+        assert!(
+            !saturated.enforce_dns_pin(&overflow, &first),
+            "hosts beyond the pin cap must be refused, not resolved unpinned"
+        );
+
+        let blank = Url::parse("about:blank").unwrap();
+        assert!(shared.enforce_dns_pin(&blank, &[]));
     }
 
     #[test]
@@ -3970,6 +4412,7 @@ mod tests {
             fetch_fail_fallback_permits: Arc::new(tokio::sync::Semaphore::new(
                 MAX_FETCH_FAIL_FALLBACK_TASKS,
             )),
+            dns_pins: StdMutex::new(BTreeMap::new()),
         }
     }
 
@@ -5166,7 +5609,12 @@ mod tests {
             "webSocketDebuggerUrl": raw
         }))
         .unwrap();
-        assert_eq!(target.web_socket_debugger_url.as_deref(), Some(raw));
+        // Ingress deserialization already redacts: the retained value never
+        // carries credentials, query strings, fragments, or secret shapes.
+        assert_eq!(
+            target.web_socket_debugger_url.as_deref(),
+            Some("ws://example.test:9222/devtools/[REDACTED]")
+        );
 
         let rendered = serde_json::to_string(&target).unwrap();
         let debug = format!("{target:?}");
@@ -5200,6 +5648,51 @@ mod tests {
             rendered.contains("\"webSocketDebuggerUrl\":null"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn web_socket_debugger_url_redaction_fails_closed_on_foreign_and_malformed_schemes() {
+        // Any non-ws/wss scheme and any string without a recognized
+        // WebSocket scheme is redacted wholesale.
+        for raw in [
+            "ftp://alice:hunter2secret@host/path?x=1",
+            "http://alice:hunter2secret@127.0.0.1:9222/devtools/page/1",
+            "https://host/devtools/page/1",
+            "file:///etc/passwd",
+            "gopher://host:7070/x",
+            "not a debugger url",
+            "://missing-scheme/path",
+            "ws-missing-authority",
+            "ftp://host/path",
+        ] {
+            let rendered = redact_web_socket_debugger_url(raw);
+            assert_eq!(rendered, "[REDACTED]", "{raw}: {rendered}");
+        }
+
+        // Valid ws/wss URLs keep only a sanitized origin with userinfo,
+        // query, and fragment stripped.
+        for (raw, expected) in [
+            (
+                "ws://alice:top_secret_pw@example.test:9222/devtools/page/1?token=tok_leak_99#f",
+                "ws://example.test:9222/devtools/page/1",
+            ),
+            (
+                "wss://example.test/devtools/browser/abc",
+                "wss://example.test/devtools/browser/abc",
+            ),
+        ] {
+            let rendered = redact_web_socket_debugger_url(raw);
+            assert_eq!(rendered, expected, "{raw}: {rendered}");
+        }
+
+        // A ws/wss URL too malformed to parse still loses its userinfo,
+        // query, and fragment.
+        let rendered = redact_web_socket_debugger_url("ws://alice:top_secret_pw@ho st/p?q=1#f");
+        assert!(rendered.starts_with("ws://"), "{rendered}");
+        assert!(!rendered.contains("alice"), "{rendered}");
+        assert!(!rendered.contains("top_secret_pw"), "{rendered}");
+        assert!(!rendered.contains('?'), "{rendered}");
+        assert!(!rendered.contains('#'), "{rendered}");
     }
 
     #[tokio::test]
@@ -5387,6 +5880,69 @@ mod tests {
         drop(held);
         client.close().await.unwrap();
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_security_setup_failures_fail_closed() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        type Methods = Arc<Mutex<Vec<String>>>;
+
+        async fn upgrade(
+            State((failing, methods)): State<(String, Methods)>,
+            ws: WebSocketUpgrade,
+        ) -> impl IntoResponse {
+            ws.on_upgrade(move |socket| serve(socket, failing, methods))
+        }
+
+        async fn serve(mut socket: WebSocket, failing: String, methods: Methods) {
+            while let Some(Ok(WsMessage::Text(text))) = socket.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let id = request["id"].as_u64().unwrap();
+                let method = request["method"].as_str().unwrap().to_owned();
+                methods.lock().await.push(method.clone());
+                let response = if method == failing {
+                    json!({"id": id, "error": {"code": -32601, "message": "denied"}})
+                } else {
+                    json!({"id": id, "result": {}})
+                };
+                if socket
+                    .send(WsMessage::Text(response.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+
+        for failing in ["Target.setAutoAttach", "Browser.setDownloadBehavior"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let methods: Methods = Arc::default();
+            let app = Router::new()
+                .route("/ws", get(upgrade))
+                .with_state((failing.to_owned(), Arc::clone(&methods)));
+            let server_task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let mut config = CdpConfig::new(format!("http://{address}"));
+            config.timeout = Duration::from_millis(200);
+            let error = CdpClient::connect_websocket(config, &format!("ws://{address}/ws"))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{failing}: {error}"
+            );
+            let recorded = methods.lock().await.clone();
+            assert!(recorded.contains(&failing.to_owned()), "{recorded:?}");
+            server_task.abort();
+        }
     }
 
     #[tokio::test]

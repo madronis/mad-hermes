@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -801,7 +801,9 @@ fn validated_web_dist_override<'a>(
         Some(_) => {
             tracing::error!(
                 override_source = source,
-                "rejecting unsafe web dashboard override (path redacted); expected a non-root real directory without symlinks or parent components and a regular index.html"
+                "rejecting unsafe web dashboard override (path redacted); expected a non-root real \
+                 directory without symlinks, parent components, or trailing-dot/space names, \
+                 with only plain regular files below it and a regular index.html"
             );
             None
         }
@@ -809,8 +811,27 @@ fn validated_web_dist_override<'a>(
     }
 }
 
+/// Maximum directory depth scanned below a dashboard bundle root, bounding
+/// recursive validation against deeply nested trees.
+pub(crate) const WEB_DIST_MAX_SCAN_DEPTH: usize = 16;
+
+/// Maximum total entries scanned below a dashboard bundle root, bounding
+/// recursive validation against pathologically large trees.
+pub(crate) const WEB_DIST_MAX_SCAN_ENTRIES: usize = 4096;
+
 /// Validate that `path` is a real dashboard directory containing a real
-/// regular `index.html`, without symlinks or `..` components anywhere.
+/// regular `index.html`, without symlinks or `..` components anywhere —
+/// including every descendant entry below the root.
+///
+/// The path itself must traverse only real, non-symlinked directories, with
+/// no component ending in `.` or `' '` (Win32 path normalization strips
+/// those, which would let one spelling of a name resolve as another). The
+/// tree below the root is then walked recursively with
+/// [`WEB_DIST_MAX_SCAN_DEPTH`]/[`WEB_DIST_MAX_SCAN_ENTRIES`] bounds: any
+/// symlink or other non-regular entry anywhere inside the bundle — for
+/// example `assets/leak.txt` pointing at a file outside the root — fails
+/// closed, and every regular file must canonicalize back inside the
+/// canonicalized bundle root.
 pub(crate) fn is_safe_web_dist_dir(path: &Path) -> bool {
     if path.as_os_str().is_empty() {
         return false;
@@ -821,6 +842,9 @@ pub(crate) fn is_safe_web_dist_dir(path: &Path) -> bool {
     for component in tail.components() {
         match component {
             std::path::Component::Normal(part) => {
+                if component_ends_with_dot_or_space(part) {
+                    return false;
+                }
                 saw_component = true;
                 current.push(part);
                 let Ok(metadata) = std::fs::symlink_metadata(&current) else {
@@ -840,8 +864,103 @@ pub(crate) fn is_safe_web_dist_dir(path: &Path) -> bool {
         return false;
     }
     let index = current.join("index.html");
-    std::fs::symlink_metadata(&index)
+    if !std::fs::symlink_metadata(&index)
         .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
+    {
+        return false;
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(&current) else {
+        return false;
+    };
+    let mut remaining_entries = WEB_DIST_MAX_SCAN_ENTRIES;
+    web_dist_tree_is_safe(
+        &current,
+        &canonical_root,
+        WEB_DIST_MAX_SCAN_DEPTH,
+        &mut remaining_entries,
+    )
+}
+
+/// Walk every entry below a validated dashboard bundle root, rejecting the
+/// whole tree unless every entry is a plain directory or regular file.
+///
+/// Fails closed on any symlink (checked with `symlink_metadata` /
+/// `file_type().is_symlink()` on every platform, which covers Windows
+/// symlinks and reparse points), any component ending in `.` or `' '`, any
+/// other file type (FIFOs, sockets, devices), unreadable directories, a
+/// regular file whose canonicalized path escapes `canonical_root`, and the
+/// depth and total-entry bounds.
+fn web_dist_tree_is_safe(
+    directory: &Path,
+    canonical_root: &Path,
+    remaining_depth: usize,
+    remaining_entries: &mut usize,
+) -> bool {
+    let Ok(reader) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in reader {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if *remaining_entries == 0 {
+            return false;
+        }
+        *remaining_entries -= 1;
+        if component_ends_with_dot_or_space(&entry.file_name()) {
+            return false;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() {
+            return false;
+        }
+        if metadata.is_dir() {
+            if remaining_depth == 0 {
+                return false;
+            }
+            if !web_dist_tree_is_safe(
+                &path,
+                canonical_root,
+                remaining_depth - 1,
+                remaining_entries,
+            ) {
+                return false;
+            }
+        } else if metadata.is_file() {
+            let Ok(canonical) = std::fs::canonicalize(&path) else {
+                return false;
+            };
+            if !canonical.starts_with(canonical_root) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a path component ends in `.` or `' '`, which Win32 path
+/// normalization silently strips — letting `assets/evil.js.` and
+/// `assets/evil.js` name the same file, or a crafted trailing-space name
+/// collide with another entry once served.
+#[cfg(unix)]
+fn component_ends_with_dot_or_space(part: &OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    part.as_bytes()
+        .last()
+        .is_some_and(|byte| *byte == b'.' || *byte == b' ')
+}
+
+/// Whether a path component ends in `.` or `' '` (see the Unix variant).
+#[cfg(not(unix))]
+fn component_ends_with_dot_or_space(part: &OsStr) -> bool {
+    part.to_str()
+        .is_some_and(|name| name.ends_with('.') || name.ends_with(' '))
 }
 
 /// Parse `HERMES_MCP_REQUIRE_PINS`, aligning with `telegram_bool_setting` and failing closed on invalid values.

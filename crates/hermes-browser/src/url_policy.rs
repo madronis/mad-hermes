@@ -47,8 +47,92 @@ where
         })?
 }
 
+/// Minimum character length for a standalone username or query value scrubbed
+/// from a diagnostic; shorter fragments match no credential convention and
+/// would corrupt ordinary diagnostic prose. Explicit passwords and values of
+/// sensitive query parameters are scrubbed at any non-empty length.
+const MIN_SCRUBBED_URL_VALUE_CHARS: usize = 3;
+
+/// Whether a URL scheme is safe to retain as a diagnostic origin. Every other
+/// scheme, including `file`, `ftp`, and all non-HTTP/WS schemes, is fully
+/// redacted.
+fn is_diagnostic_origin_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "ws" | "wss")
+}
+
+/// Query-parameter names whose values are unconditionally scrubbed from a
+/// diagnostic, however short the value is.
+fn is_sensitive_query_parameter(name: &str) -> bool {
+    const SENSITIVE_QUERY_PARAMETERS: &[&str] = &[
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "session",
+        "sessionid",
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "key",
+        "pin",
+        "otp",
+        "code",
+        "auth",
+        "authorization",
+        "signature",
+        "credential",
+        "client_secret",
+    ];
+    SENSITIVE_QUERY_PARAMETERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode `value` for diagnostic scrubbing, returning `None` when the
+/// input contains no valid percent escape sequence or does not decode to
+/// UTF-8 text.
+fn percent_decode_for_scrub(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    if !bytes.contains(&b'%') {
+        return None;
+    }
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = bytes.get(index + 1).copied().and_then(hex_digit);
+            let low = bytes.get(index + 2).copied().and_then(hex_digit);
+            if let (Some(high), Some(low)) = (high, low) {
+                decoded.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// Scrub a raw URL (credentials, path, query, and fragment) from a diagnostic
 /// string and pass the result through [`Redactor`].
+///
+/// Only `http`/`https`/`ws`/`wss` origins survive; every other scheme is
+/// replaced wholesale. Embedded userinfo, query parameter values, and
+/// fragments are each scrubbed individually — including their
+/// percent-decoded forms — so a credential repeated outside the exact URL
+/// string cannot survive either. Query-parameter names count as sensitive
+/// in raw and percent-decoded form, so `?to%6ben=` scrubs like `?token=`.
 pub(crate) fn sanitize_url_message(message: &str, raw_url: &str) -> String {
     let mut sanitized = message.to_owned();
     if !raw_url.is_empty() {
@@ -57,7 +141,7 @@ pub(crate) fn sanitize_url_message(message: &str, raw_url: &str) -> String {
         let replacement = parsed.as_ref().map_or_else(
             || "[REDACTED_URL]".to_owned(),
             |url| {
-                if url.cannot_be_a_base() {
+                if url.cannot_be_a_base() || !is_diagnostic_origin_scheme(url.scheme()) {
                     return "[REDACTED_URL]".to_owned();
                 }
                 match url.host_str() {
@@ -78,12 +162,32 @@ pub(crate) fn sanitize_url_message(message: &str, raw_url: &str) -> String {
             if let Some(query) = url.query().filter(|value| !value.is_empty()) {
                 sanitized = sanitized.replace(&format!("?{query}"), "");
                 sanitized = sanitized.replace(query, "[REDACTED]");
+                for parameter in query.split('&') {
+                    let Some((name, value)) = parameter.split_once('=') else {
+                        continue;
+                    };
+                    // Sensitive names are matched in raw and percent-decoded
+                    // form so `?to%6ben=` cannot disguise a `token` parameter.
+                    let sensitive = !value.is_empty()
+                        && (is_sensitive_query_parameter(name)
+                            || percent_decode_for_scrub(name)
+                                .is_some_and(|decoded| is_sensitive_query_parameter(&decoded)));
+                    if sensitive || value.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS {
+                        sanitized = sanitized.replace(value, "[REDACTED]");
+                    }
+                    if let Some(decoded) = percent_decode_for_scrub(value)
+                        && !decoded.is_empty()
+                        && (sensitive || decoded.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS)
+                    {
+                        sanitized = sanitized.replace(&decoded, "[REDACTED]");
+                    }
+                }
             }
             if let Some(fragment) = url.fragment().filter(|value| !value.is_empty()) {
                 sanitized = sanitized.replace(&format!("#{fragment}"), "");
                 sanitized = sanitized.replace(fragment, "[REDACTED]");
             }
-            if !url.username().is_empty() {
+            if !url.username().is_empty() || url.password().is_some() {
                 let authority = match url.password() {
                     Some(password) => format!("{}:{password}@", url.username()),
                     None => format!("{}@", url.username()),
@@ -91,6 +195,17 @@ pub(crate) fn sanitize_url_message(message: &str, raw_url: &str) -> String {
                 sanitized = sanitized.replace(&authority, "");
                 if let Some(password) = url.password().filter(|value| !value.is_empty()) {
                     sanitized = sanitized.replace(password, "[REDACTED]");
+                    if let Some(decoded) = percent_decode_for_scrub(password) {
+                        sanitized = sanitized.replace(&decoded, "[REDACTED]");
+                    }
+                }
+                if url.username().chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS {
+                    sanitized = sanitized.replace(url.username(), "[REDACTED]");
+                }
+                if let Some(decoded) = percent_decode_for_scrub(url.username())
+                    && decoded.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS
+                {
+                    sanitized = sanitized.replace(&decoded, "[REDACTED]");
                 }
             }
         }
@@ -116,8 +231,26 @@ pub(crate) fn sanitize_url_error(error: HermesError, raw_url: &str) -> HermesErr
         HermesError::Config(message) => {
             HermesError::Config(sanitize_url_message(&message, raw_url))
         }
+        HermesError::Serialization(message) => {
+            HermesError::Serialization(sanitize_url_message(&message, raw_url))
+        }
+        HermesError::Storage(message) => {
+            HermesError::Storage(sanitize_url_message(&message, raw_url))
+        }
         HermesError::Tool(message) => HermesError::Tool(sanitize_url_message(&message, raw_url)),
-        other => other,
+        HermesError::NotFound(message) => {
+            HermesError::NotFound(sanitize_url_message(&message, raw_url))
+        }
+        HermesError::Conflict(message) => {
+            HermesError::Conflict(sanitize_url_message(&message, raw_url))
+        }
+        HermesError::Cancelled(message) => {
+            HermesError::Cancelled(sanitize_url_message(&message, raw_url))
+        }
+        HermesError::Timeout(message) => {
+            HermesError::Timeout(sanitize_url_message(&message, raw_url))
+        }
+        other @ HermesError::Io(_) => other,
     }
 }
 
@@ -420,14 +553,56 @@ impl VaultPreviewRedactor {
     }
 
     /// Redact with both the configured scope and an invocation-specific scope.
+    ///
+    /// All secret values from both scopes are substituted in one single-pass
+    /// overlap-safe redaction: every match span of every value is collected,
+    /// overlapping and adjacent spans are merged into maximal covered
+    /// intervals, and each merged interval is replaced with one
+    /// `[REDACTED]` placeholder before the generic pattern [`Redactor`]
+    /// runs. Sequential per-value `replace` passes would let partially
+    /// overlapping secrets — one value covering the tail of another — leak
+    /// the uncovered remainder, which the single-pass merger makes
+    /// impossible.
+    ///
+    /// The collected spans cover exactly the secret surface
+    /// [`SecretScope::redact`] substitutes for the merged scope: stored
+    /// values from both scopes, their percent-encoded and base64-encoded
+    /// variants, and — when the merged scope permits the process-environment
+    /// fallback — the current values of the well-known environment secret
+    /// keys with their variants, so overlapping fallback secrets and encoded
+    /// variants are also covered completely in the one merged pass.
     #[must_use]
     pub fn redact_with_scope(&self, input: &str, scope: &SecretScope) -> String {
-        if let Some(configured) = self.secrets.as_deref() {
-            let first = configured.redact(input);
-            Redactor::redact_text(&first, Some(scope))
+        self.redact_with_scope_and_env(input, scope, |key| std::env::var(key).ok())
+    }
+
+    /// Overlap-safe scope redaction with an injectable process-environment
+    /// lookup, so the fallback-key path stays deterministically testable.
+    fn redact_with_scope_and_env<F>(&self, input: &str, scope: &SecretScope, env: F) -> String
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let Some(configured) = self.secrets.as_deref() else {
+            let values = collect_scope_secret_values(scope, &env);
+            let merged_spans = redact_overlapping_secret_values(input, &values);
+            return Redactor::redact_text(&merged_spans, Some(scope));
+        };
+        // The base is whichever scope keeps the process-environment fallback
+        // active (fallback keys consult the same process environment for both
+        // scopes); the other scope's stored values are merged into it.
+        let (mut merged, other) = if scope.allows_process_env_fallback() {
+            (scope.clone(), configured)
         } else {
-            Redactor::redact_text(input, Some(scope))
+            (configured.clone(), scope)
+        };
+        for key in other.keys() {
+            if let Some(value) = other.get(&key) {
+                retain_merged_secret(&mut merged, &key, value.as_str());
+            }
         }
+        let values = collect_scope_secret_values(&merged, &env);
+        let merged_spans = redact_overlapping_secret_values(input, &values);
+        Redactor::redact_text(&merged_spans, Some(&merged))
     }
 
     /// Recursively redact every string in a JSON value.
@@ -488,20 +663,298 @@ where
     }
 }
 
+/// Retain one non-base scope secret in the merged substitution scope.
+///
+/// A key whose base-scope value differs keeps that base value and stores the
+/// other scope's value under a synthetic key, so both are redacted.
+/// Insertion cannot fail: keys come from `SecretScope::keys` and values from
+/// `SecretScope::get`, which already satisfy `SecretScope::set` validation.
+fn retain_merged_secret(merged: &mut SecretScope, key: &str, value: &str) {
+    if merged.get(key).is_none() {
+        merged.set(key, value).ok();
+        return;
+    }
+    let mut index = 0_usize;
+    loop {
+        let synthetic = format!("__hermes_merged_secret_{index}");
+        match merged.get(&synthetic) {
+            None => {
+                merged.set(&synthetic, value).ok();
+                return;
+            }
+            Some(existing) if existing.as_str() == value => return,
+            Some(_) => index = index.saturating_add(1),
+        }
+    }
+}
+
+/// Redaction placeholder shared by the overlap-safe value substitution.
+const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Minimum byte length a scope value must reach to be span-redacted, matching
+/// the threshold `SecretScope` applies to its own substitutions.
+const MIN_SPAN_REDACTED_SECRET_BYTES: usize = 6;
+
+/// Process-environment keys whose values [`SecretScope::redact`] treats as
+/// secrets whenever the process-environment fallback is active.
+///
+/// This list must mirror `hermes-core`'s private `KNOWN_ENV_SECRET_KEYS`
+/// exactly (same keys, same filter: non-empty values of at least
+/// [`MIN_SPAN_REDACTED_SECRET_BYTES`] bytes, each with its encoded variants)
+/// so the overlap-safe single-pass merger covers exactly the fallback values
+/// `SecretScope::redact` would substitute. The regression tests cross-check
+/// every entry against [`hermes_core::is_known_env_secret_key`].
+const PROCESS_ENV_FALLBACK_SECRET_KEYS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENROUTER_API_KEY",
+    "NOUS_API_KEY",
+    "LOCAL_API_KEY",
+    "COMPATIBLE_API_KEY",
+    "HINDSIGHT_LLM_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
+    "GROQ_API_KEY",
+    "FIREWORKS_API_KEY",
+    "DEEPINFRA_API_KEY",
+    "TOGETHER_API_KEY",
+    "HF_TOKEN",
+    "DASHSCOPE_API_KEY",
+    "MINIMAX_API_KEY",
+    "ZAI_API_KEY",
+    "OLLAMA_API_KEY",
+    "LMSTUDIO_API_KEY",
+    "HERMES_API_KEY",
+    "HERMES_GATEWAY_BEARER_TOKEN",
+    "HERMES_WEBHOOK_SECRET",
+    "HERMES_GATEWAY_WEBHOOK_SECRET",
+    "HERMES_PAIRING_SECRET",
+    "TAVILY_API_KEY",
+    "BRAVE_API_KEY",
+    "ELEVENLABS_API_KEY",
+    "FAL_KEY",
+    "MODAL_TOKEN_ID",
+    "MODAL_TOKEN_SECRET",
+    "MODAL_BEARER_TOKEN",
+    "DAYTONA_API_KEY",
+    "VERCEL_TOKEN",
+    "WHATSAPP_ACCESS_TOKEN",
+    "WHATSAPP_APP_SECRET",
+    "WHATSAPP_VERIFY_TOKEN",
+    "MSGRAPH_ACCESS_TOKEN",
+    "MSGRAPH_CLIENT_STATE",
+    "MATRIX_WEBHOOK_TOKEN",
+    "MATTERMOST_WEBHOOK_TOKEN",
+    "SIGNAL_WEBHOOK_TOKEN",
+    "GOOGLE_CHAT_WEBHOOK_TOKEN",
+    "LINE_CHANNEL_SECRET",
+    "BLUEBUBBLES_WEBHOOK_TOKEN",
+    "NTFY_WEBHOOK_TOKEN",
+    "DINGTALK_WEBHOOK_TOKEN",
+    "FEISHU_WEBHOOK_TOKEN",
+    "WECOM_WEBHOOK_TOKEN",
+    "WEIXIN_WEBHOOK_TOKEN",
+    "QQ_WEBHOOK_TOKEN",
+    "SMS_WEBHOOK_TOKEN",
+    "EMAIL_WEBHOOK_TOKEN",
+    "IRC_WEBHOOK_TOKEN",
+    "SIMPLEX_WEBHOOK_TOKEN",
+    "HOME_ASSISTANT_WEBHOOK_TOKEN",
+    "TELEGRAM_BOT_TOKEN",
+    "DISCORD_BOT_TOKEN",
+    "SLACK_BOT_TOKEN",
+    "SLACK_APP_TOKEN",
+    "HERMES_MCP_TOKEN",
+    "TELEGRAM_ALLOWED_USERS",
+    "TELEGRAM_ALLOWED_CHATS",
+];
+
+/// Return a secret value together with the encoded variants
+/// [`SecretScope::redact`] substitutes for it: percent-encoded forms with
+/// uppercase and lowercase hex escapes and the padded and unpadded standard
+/// and URL-safe base64 encodings.
+///
+/// This mirrors `hermes-core`'s private `secret_redaction_variants` so the
+/// overlap-safe span collection covers encoded variants exactly as the
+/// scope's own sequential substitution does.
+fn secret_redaction_variants(secret: &str) -> Vec<String> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+
+    if secret.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = Vec::with_capacity(7);
+    variants.push(secret.to_owned());
+    variants.push(percent_encode_secret(secret, true));
+    variants.push(percent_encode_secret(secret, false));
+    variants.extend([
+        STANDARD.encode(secret),
+        STANDARD_NO_PAD.encode(secret),
+        URL_SAFE.encode(secret),
+        URL_SAFE_NO_PAD.encode(secret),
+    ]);
+    variants
+}
+
+/// Percent-encode `value` for secret-variant matching, keeping unreserved
+/// characters (`ALPHA`/`DIGIT`/`-`/`_`/`.`/`~`) as-is and escaping every
+/// other byte as `%XX` with uppercase or lowercase hex digits.
+fn percent_encode_secret(value: &str, uppercase: bool) -> String {
+    const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
+    let hex = if uppercase { UPPER_HEX } else { LOWER_HEX };
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(hex[usize::from(byte >> 4)]));
+            encoded.push(char::from(hex[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
+}
+
+/// Collect every distinct secret value that [`SecretScope::redact`] would
+/// substitute for `scope`, so the overlap-safe single-pass merger covers the
+/// exact same secret surface.
+///
+/// Stored values and their percent-encoded and base64-encoded variants are
+/// always included. When the scope permits the process-environment fallback,
+/// the current values of [`PROCESS_ENV_FALLBACK_SECRET_KEYS`] (consulted
+/// through `env`) are included with their variants as well, so an
+/// invocation secret overlapping a process-env fallback secret — or
+/// overlapping encoded variants — is covered completely by one merged
+/// interval pass with zero leaked remainder.
+fn collect_scope_secret_values<F>(scope: &SecretScope, env: F) -> Vec<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut values: Vec<String> = Vec::new();
+    let mut push_value = |value: &str| {
+        if value.len() < MIN_SPAN_REDACTED_SECRET_BYTES {
+            return;
+        }
+        for variant in secret_redaction_variants(value) {
+            if !values.iter().any(|existing| existing == &variant) {
+                values.push(variant);
+            }
+        }
+    };
+    for key in scope.keys() {
+        if let Some(value) = scope.get(&key) {
+            push_value(value.as_str());
+        }
+    }
+    if scope.allows_process_env_fallback() {
+        for key in PROCESS_ENV_FALLBACK_SECRET_KEYS {
+            if let Some(value) = env(key) {
+                push_value(value.as_str());
+            }
+        }
+    }
+    values
+}
+
+/// Replace the union of all occurrences of `values` in `input` with one
+/// placeholder per maximally covered interval.
+///
+/// Every match span of every value is collected first, then overlapping and
+/// adjacent spans are merged left to right, so secrets that partially
+/// overlap — where sequential per-value `replace` passes would replace one
+/// value first and leak the uncovered remainder of another — are covered
+/// completely with zero leaked fragments.
+fn redact_overlapping_secret_values(input: &str, values: &[String]) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for value in values {
+        let mut cursor = 0_usize;
+        while let Some(found) = input
+            .get(cursor..)
+            .and_then(|rest| rest.find(value.as_str()))
+        {
+            let start = cursor + found;
+            let Some(end) = start.checked_add(value.len()) else {
+                break;
+            };
+            spans.push((start, end));
+            cursor = end;
+        }
+    }
+    if spans.is_empty() {
+        return input.to_owned();
+    }
+    spans.sort_unstable();
+    let mut rendered = String::with_capacity(input.len());
+    let mut cursor = 0_usize;
+    let mut pending: Option<(usize, usize)> = None;
+    for &(start, end) in &spans {
+        match pending {
+            Some((pending_start, pending_end)) if start <= pending_end => {
+                pending = Some((pending_start, pending_end.max(end)));
+            }
+            _ => {
+                if let Some((pending_start, pending_end)) = pending.take() {
+                    if let Some(kept) = input.get(cursor..pending_start) {
+                        rendered.push_str(kept);
+                    }
+                    rendered.push_str(REDACTED_PLACEHOLDER);
+                    cursor = pending_end;
+                }
+                pending = Some((start, end));
+            }
+        }
+    }
+    if let Some((pending_start, pending_end)) = pending.take() {
+        if let Some(kept) = input.get(cursor..pending_start) {
+            rendered.push_str(kept);
+        }
+        rendered.push_str(REDACTED_PLACEHOLDER);
+        cursor = pending_end;
+    }
+    if let Some(tail) = input.get(cursor..) {
+        rendered.push_str(tail);
+    }
+    rendered
+}
+
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const PNG_IHDR_LENGTH_AND_TYPE: &[u8; 8] = b"\x00\x00\x00\x0dIHDR";
+/// PNG chunk types permitted in an exempted screenshot payload.
+///
+/// Only critical rendering chunks (`IHDR`, `PLTE`, `IDAT`, `IEND`) and safe,
+/// non-text ancillary rendering chunks are accepted. Text and metadata
+/// ancillary chunks (`tEXt`, `zTXt`, `iTXt`, `eXIf`, and every other type)
+/// are rejected so secrets cannot be stuffed into a forged PNG.
+const PNG_ALLOWED_CHUNK_TYPES: [&[u8; 4]; 11] = [
+    b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"pHYs", b"bKGD",
+    b"sBIT",
+];
+/// PNG chunk types permitted at most once per image. `IDAT` is deliberately
+/// absent: image data is legitimately split across multiple `IDAT` chunks.
+const PNG_SINGLETON_CHUNK_TYPES: [&[u8; 4]; 9] = [
+    b"IHDR", b"PLTE", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"pHYs", b"bKGD", b"sBIT",
+];
+/// Maximum base64 length accepted for an exempted `image_base64` value.
+const MAX_EXEMPT_IMAGE_BASE64_BYTES: usize = 4 * 1024 * 1024;
 
 fn is_screenshot_field(key: &str) -> bool {
     key == "image_base64"
 }
 
-/// Return `true` when `value` is strictly valid standard base64 starting with
-/// the 8-byte PNG signature (`\x89PNG\r\n\x1a\n`), and for payloads beyond the
-/// 12-byte signature-only sentinel (`"iVBORw0KGgo="`), a standard 13-byte
-/// `IHDR` chunk header at decoded bytes `8..16`.
+/// Return `true` only when the entire value is strictly valid standard base64
+/// that decodes to pure PNG image bytes: either exactly the 8-byte PNG
+/// signature (`"iVBORw0KGgo="`) or one complete, well-formed PNG ending at its
+/// `IEND` chunk with no trailing bytes. Prefix matches never qualify, so
+/// appended text, secrets, or any other non-image payload is rejected and the
+/// value falls back to normal redaction.
 fn is_valid_base64_png(value: &str) -> bool {
     let bytes = value.as_bytes();
-    if bytes.len() < 12 || !bytes.len().is_multiple_of(4) || !bytes.starts_with(b"iVBORw0KGgo") {
+    if bytes.len() < 12
+        || bytes.len() > MAX_EXEMPT_IMAGE_BASE64_BYTES
+        || !bytes.len().is_multiple_of(4)
+        || !bytes.starts_with(b"iVBORw0KGgo")
+    {
         return false;
     }
     let body_end = if bytes.ends_with(b"==") {
@@ -511,29 +964,145 @@ fn is_valid_base64_png(value: &str) -> bool {
     } else {
         bytes.len()
     };
-    if !bytes[..body_end]
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+    if body_end == 0
+        || !bytes[..body_end]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
     {
         return false;
     }
     if bytes == b"iVBORw0KGgo=" {
         return true;
     }
-    if bytes.len() <= 16 {
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(bytes) else {
+        return false;
+    };
+    is_complete_png(&decoded)
+}
+
+/// Standard IEEE CRC-32 (reflected `0xEDB8_8320` polynomial) over the
+/// concatenation of `prefix` and `suffix`, as stored in PNG chunk trailers.
+fn png_crc32(prefix: &[u8], suffix: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in prefix.iter().chain(suffix) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Enforce the exact PNG-specification payload bound for one permitted chunk
+/// type. `IDAT` is unbounded (up to the overall file limits) and every other
+/// permitted type is held to its specification size, so an oversized
+/// ancillary chunk cannot smuggle arbitrary payload (secrets) past the
+/// image exemption.
+fn png_chunk_length_is_valid(chunk_type: &[u8], chunk_length: usize) -> bool {
+    match chunk_type {
+        b"IHDR" => chunk_length == 13,
+        b"gAMA" => chunk_length == 4,
+        b"sRGB" => chunk_length == 1,
+        b"cHRM" => chunk_length == 32,
+        b"pHYs" => chunk_length == 9,
+        b"tRNS" => (1..=256).contains(&chunk_length),
+        b"bKGD" => matches!(chunk_length, 1 | 2 | 6),
+        b"sBIT" => (1..=4).contains(&chunk_length),
+        b"PLTE" => (3..=768).contains(&chunk_length) && chunk_length.is_multiple_of(3),
+        b"IEND" => chunk_length == 0,
+        b"IDAT" => true,
+        _ => false,
+    }
+}
+
+/// Structural validation of a complete PNG image: the 8-byte signature, an
+/// initial 13-byte `IHDR` chunk, only rendering-critical or safe non-text
+/// ancillary chunk types, each permitted chunk at its exact PNG-specification
+/// payload bound, each singleton chunk type at most once, at least one
+/// `IDAT` chunk, a correct trailing CRC-32 over `chunk_type || chunk_data`
+/// for every chunk, and an exact end at a zero-length `IEND` with no
+/// trailing bytes.
+fn is_complete_png(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || !bytes.starts_with(PNG_SIGNATURE) {
         return false;
     }
-    // 24 base64 characters decode to 16..=18 bytes, covering both the 8-byte
-    // PNG signature (0..8) and the 13-byte IHDR length + chunk type (8..16).
-    let Some(header_b64) = bytes.get(..24) else {
-        return false;
-    };
-    let Ok(header) = base64::engine::general_purpose::STANDARD.decode(header_b64) else {
-        return false;
-    };
-    header.len() >= 16
-        && &header[..8] == PNG_SIGNATURE
-        && &header[8..16] == PNG_IHDR_LENGTH_AND_TYPE
+    let mut offset = 8_usize;
+    let mut seen_ihdr = false;
+    let mut seen_idat = false;
+    let mut seen_iend = false;
+    let mut seen_singletons = BTreeSet::new();
+    while offset < bytes.len() {
+        if seen_iend {
+            return false;
+        }
+        let Some(header) = bytes.get(offset..offset.saturating_add(8)) else {
+            return false;
+        };
+        let chunk_length =
+            u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let chunk_type = &header[4..8];
+        if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+            return false;
+        }
+        if !seen_ihdr && (chunk_type != &PNG_IHDR_LENGTH_AND_TYPE[4..8] || chunk_length != 13) {
+            return false;
+        }
+        seen_ihdr = true;
+        if !PNG_ALLOWED_CHUNK_TYPES
+            .iter()
+            .any(|allowed| allowed.as_slice() == chunk_type)
+        {
+            return false;
+        }
+        let chunk_type_array: [u8; 4] = [header[4], header[5], header[6], header[7]];
+        if PNG_SINGLETON_CHUNK_TYPES
+            .iter()
+            .any(|singleton| singleton.as_slice() == chunk_type)
+            && !seen_singletons.insert(chunk_type_array)
+        {
+            return false;
+        }
+        if !png_chunk_length_is_valid(chunk_type, chunk_length) {
+            return false;
+        }
+        let Some(data_end) = offset
+            .checked_add(8)
+            .and_then(|start| start.checked_add(chunk_length))
+        else {
+            return false;
+        };
+        let Some(chunk_end) = data_end.checked_add(4) else {
+            return false;
+        };
+        if chunk_end > bytes.len() {
+            return false;
+        }
+        let stored_crc: [u8; 4] = match bytes.get(data_end..chunk_end) {
+            Some(crc) => match <[u8; 4]>::try_from(crc) {
+                Ok(crc) => crc,
+                Err(_) => return false,
+            },
+            None => return false,
+        };
+        let Some(chunk_data) = bytes.get(offset + 8..data_end) else {
+            return false;
+        };
+        if png_crc32(chunk_type, chunk_data) != u32::from_be_bytes(stored_crc) {
+            return false;
+        }
+        if chunk_type == b"IDAT" {
+            seen_idat = true;
+        }
+        if chunk_type == b"IEND" {
+            if chunk_length != 0 || chunk_end != bytes.len() || !seen_idat {
+                return false;
+            }
+            seen_iend = true;
+        }
+        offset = chunk_end;
+    }
+    seen_ihdr && seen_idat && seen_iend
 }
 
 fn normalize_domain_rules<I, S>(domains: I) -> HermesResult<BTreeSet<String>>
@@ -848,5 +1417,522 @@ mod tests {
         assert!(!rendered.contains("tok_leak_99"), "{rendered}");
         assert!(!rendered.contains("frag"), "{rendered}");
         assert!(!rendered.contains("private/path"), "{rendered}");
+    }
+
+    #[test]
+    fn sanitize_url_message_scrubs_usernames_query_values_and_foreign_schemes() {
+        let raw = "https://service-account:top_secret_pw@10.0.0.1:8443/private?token=tok_leak_99&x=1#frag";
+        let message = format!("refused service-account at {raw} with token tok_leak_99 attached");
+        let rendered = sanitize_url_message(&message, raw);
+        assert!(rendered.contains("https://10.0.0.1:8443"), "{rendered}");
+        assert!(!rendered.contains("service-account"), "{rendered}");
+        assert!(!rendered.contains("top_secret_pw"), "{rendered}");
+        assert!(!rendered.contains("tok_leak_99"), "{rendered}");
+        assert!(!rendered.contains("private"), "{rendered}");
+
+        for raw in [
+            "ftp://service-account:top_secret_pw@files.example.test:21/export",
+            "file:///etc/passwd",
+            "gopher://internal.example.test:7070/x",
+        ] {
+            let message = format!("refused {raw} and again {raw}");
+            let rendered = sanitize_url_message(&message, raw);
+            assert!(rendered.contains("[REDACTED_URL]"), "{raw}: {rendered}");
+            assert!(!rendered.contains("example.test"), "{raw}: {rendered}");
+            assert!(!rendered.contains("service-account"), "{raw}: {rendered}");
+            assert!(!rendered.contains("top_secret_pw"), "{raw}: {rendered}");
+            assert!(!rendered.contains("passwd"), "{raw}: {rendered}");
+        }
+
+        // Bearer tokens and credential shapes are scrubbed by the redactor pass.
+        let rendered = sanitize_url_message(
+            "failed for Bearer abcdefghijklmnop and https://public.example.test/",
+            "https://public.example.test/",
+        );
+        assert!(!rendered.contains("abcdefghijklmnop"), "{rendered}");
+        assert!(
+            rendered.contains("https://public.example.test"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn sanitize_url_message_scrubs_short_and_percent_decoded_values() {
+        // Standalone usernames and query values shorter than the previous
+        // threshold are scrubbed, including sensitive short values.
+        let raw = "https://alice@example.test/?pin=1234";
+        let message = "refused alice at https://alice@example.test/?pin=1234; dial 1234";
+        let rendered = sanitize_url_message(message, raw);
+        assert!(!rendered.contains("alice"), "{rendered}");
+        assert!(!rendered.contains("1234"), "{rendered}");
+        assert!(rendered.contains("https://example.test"), "{rendered}");
+
+        // Percent-encoded userinfo and query values are also scrubbed in
+        // their percent-decoded form.
+        let raw = "https://al%69ce:pw%40123@example.test/?token=tok%5Fleak_99";
+        let message = "refused al%69ce with pw@123 and tok_leak_99 before quoting the URL";
+        let rendered = sanitize_url_message(&format!("{message} {raw}"), raw);
+        assert!(!rendered.contains("al%69ce"), "{rendered}");
+        assert!(!rendered.contains("alice"), "{rendered}");
+        assert!(!rendered.contains("pw@123"), "{rendered}");
+        assert!(!rendered.contains("pw%40123"), "{rendered}");
+        assert!(!rendered.contains("tok_leak_99"), "{rendered}");
+        assert!(!rendered.contains("tok%5Fleak_99"), "{rendered}");
+        assert!(rendered.contains("https://example.test"), "{rendered}");
+
+        // Non-sensitive one- and two-character query values stay intact so
+        // ordinary diagnostic prose is not corrupted.
+        let raw = "https://public.example.test/?x=1&mode=go";
+        let rendered = sanitize_url_message("kept {x=1} and {mode=go}", raw);
+        assert!(rendered.contains("x=1"), "{rendered}");
+        assert!(rendered.contains("mode=go"), "{rendered}");
+    }
+
+    #[test]
+    fn sanitize_url_message_percent_decodes_sensitive_query_parameter_names() {
+        // `?to%6ben=ab` names the sensitive `token` parameter once
+        // percent-decoded, so even a value below the standalone scrub
+        // threshold is removed everywhere in the message.
+        let raw = "https://public.example.test/?to%6ben=ab";
+        let message = "leak ab at https://public.example.test/?to%6ben=ab again";
+        let rendered = sanitize_url_message(message, raw);
+        assert!(!rendered.contains("ab"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+
+        // The same disguise with a longer value is scrubbed as well.
+        let raw = "https://public.example.test/?to%6ben=abcd";
+        let message = "leak abcd at https://public.example.test/?to%6ben=abcd again";
+        let rendered = sanitize_url_message(message, raw);
+        assert!(!rendered.contains("abcd"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+
+        // An ordinary percent-encoded name that decodes to a non-sensitive
+        // parameter keeps its short value intact.
+        let raw = "https://public.example.test/?mo%64e=go";
+        let rendered = sanitize_url_message("kept {mode=go}", raw);
+        assert!(rendered.contains("mode=go"), "{rendered}");
+    }
+
+    #[test]
+    fn vault_redactor_redact_with_scope_is_overlap_safe() {
+        let input = "leak hunter2secret99 here";
+        for (configured_value, invocation_value) in [
+            ("hunter2", "hunter2secret99"),
+            ("hunter2secret99", "hunter2"),
+        ] {
+            let mut configured = SecretScope::in_memory();
+            configured.set("CONFIGURED", configured_value).unwrap();
+            let mut invocation = SecretScope::in_memory();
+            invocation.set("INVOCATION", invocation_value).unwrap();
+            let redactor = VaultPreviewRedactor::with_secrets(Arc::new(configured));
+            let rendered = redactor.redact_with_scope(input, &invocation);
+            assert!(!rendered.contains("hunter2"), "{rendered}");
+            assert!(!rendered.contains("secret99"), "{rendered}");
+        }
+
+        // Both values of a colliding key stay redacted in the merged pass.
+        let mut configured = SecretScope::in_memory();
+        configured.set("SHARED", "configured-secret-value").unwrap();
+        let mut invocation = SecretScope::in_memory();
+        invocation.set("SHARED", "invocation-secret-value").unwrap();
+        let redactor = VaultPreviewRedactor::with_secrets(Arc::new(configured));
+        let rendered = redactor.redact_with_scope(
+            "a configured-secret-value b invocation-secret-value",
+            &invocation,
+        );
+        assert!(!rendered.contains("configured-secret-value"), "{rendered}");
+        assert!(!rendered.contains("invocation-secret-value"), "{rendered}");
+
+        // Partially overlapping secrets cover their union completely: the
+        // sequential per-value replacement would leak the uncovered tail.
+        for (configured_value, invocation_value) in [
+            ("aaaaaabbbbbb", "bbbbbbcccccc"),
+            ("bbbbbbcccccc", "aaaaaabbbbbb"),
+        ] {
+            let mut configured = SecretScope::in_memory();
+            configured.set("FIRST", configured_value).unwrap();
+            let mut invocation = SecretScope::in_memory();
+            invocation.set("SECOND", invocation_value).unwrap();
+            let redactor = VaultPreviewRedactor::with_secrets(Arc::new(configured));
+            let rendered = redactor.redact_with_scope("aaaaaabbbbbbcccccc", &invocation);
+            assert_eq!(rendered, "[REDACTED]", "{rendered}");
+        }
+
+        // The same union coverage holds for a single scope with no configured
+        // redactor secrets.
+        let mut invocation = SecretScope::in_memory();
+        invocation.set("FIRST", "aaaaaabbbbbb").unwrap();
+        invocation.set("SECOND", "bbbbbbcccccc").unwrap();
+        let rendered =
+            VaultPreviewRedactor::new().redact_with_scope("aaaaaabbbbbbcccccc", &invocation);
+        assert_eq!(rendered, "[REDACTED]", "{rendered}");
+    }
+
+    #[test]
+    fn redact_with_scope_covers_env_fallback_secrets_and_encoded_variants() {
+        // A scope loaded with the process-environment fallback active on a
+        // nonexistent `.env` resolves well-known fallback keys from the
+        // launching process environment.
+        let directory = tempfile::tempdir().unwrap();
+        let mut invocation = SecretScope::load(&directory.path().join(".env"), true).unwrap();
+        assert!(invocation.allows_process_env_fallback());
+        invocation.set("FIRST", "aaaaaabbbbbb").unwrap();
+        invocation.set("SECOND", "ccccccdddddd").unwrap();
+        let env = |key: &str| (key == "OPENAI_API_KEY").then(|| "bbbbbbcccccc".to_owned());
+
+        // An invocation secret overlapping a process-env fallback secret is
+        // completely redacted in the one merged interval pass, with zero
+        // leaked prefix or suffix fragments, in both overlap directions.
+        let redactor = VaultPreviewRedactor::new();
+        for input in ["aaaaaabbbbbbcccccc", "bbbbbbccccccdddddd"] {
+            let rendered = redactor.redact_with_scope_and_env(input, &invocation, env);
+            assert_eq!(rendered, "[REDACTED]", "{rendered}");
+        }
+
+        // A configured secret overlapping a process-env fallback secret is
+        // covered identically through the merged-scope branch, because the
+        // merged scope keeps the fallback active.
+        let mut configured = SecretScope::in_memory();
+        configured.set("CONFIGURED", "aaaaaabbbbbb").unwrap();
+        let redactor = VaultPreviewRedactor::with_secrets(Arc::new(configured));
+        let rendered = redactor.redact_with_scope_and_env("aaaaaabbbbbbcccccc", &invocation, env);
+        assert_eq!(rendered, "[REDACTED]", "{rendered}");
+
+        // A stored secret overlapping the base64 variant of a fallback secret
+        // is likewise covered by the same merged single pass.
+        invocation.set("VARIANT", "Y2NjY2Nj").unwrap();
+        let rendered = redactor.redact_with_scope_and_env("YmJiYmJiY2NjY2Nj", &invocation, env);
+        assert_eq!(rendered, "[REDACTED]", "{rendered}");
+
+        // Without the fallback active the environment is not consulted, so
+        // the fallback value never enters the span collection.
+        let mut isolated = SecretScope::in_memory();
+        isolated.set("FIRST", "aaaaaabbbbbb").unwrap();
+        let values = collect_scope_secret_values(&isolated, env);
+        assert!(!values.iter().any(|value| value == "bbbbbbcccccc"));
+
+        // The collected span values include the percent-encoded and base64
+        // variants of a fallback secret exactly like `SecretScope::redact`
+        // substitutes them (verified against the scope as the oracle).
+        let special = "sec+ret/val";
+        let special_env = |key: &str| (key == "TAVILY_API_KEY").then(|| special.to_owned());
+        let values = collect_scope_secret_values(&invocation, special_env);
+        let mut oracle = SecretScope::in_memory();
+        oracle.set("SPECIAL", special).unwrap();
+        for variant in [
+            "sec+ret/val",
+            "sec%2Bret%2Fval",
+            "sec%2bret%2fval",
+            "c2VjK3JldC92YWw=",
+            "c2VjK3JldC92YWw",
+        ] {
+            assert!(values.iter().any(|value| value == variant), "{variant}");
+            assert_eq!(oracle.redact(variant), "[REDACTED]", "{variant}");
+        }
+
+        // Every mirrored fallback key is recognized by hermes-core's own
+        // known process-env secret key set.
+        for key in PROCESS_ENV_FALLBACK_SECRET_KEYS {
+            assert!(
+                hermes_core::is_known_env_secret_key(key),
+                "unknown key {key}"
+            );
+        }
+    }
+
+    /// Append one PNG chunk with a valid CRC-32 trailer to `png`.
+    fn push_png_chunk(png: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+        png.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+        png.extend_from_slice(&chunk_type);
+        png.extend_from_slice(data);
+        png.extend_from_slice(&png_crc32(&chunk_type, data).to_be_bytes());
+    }
+
+    /// Minimal padding-free PNG carrying valid chunk CRCs and one `IDAT`.
+    fn synthetic_png_with_idat() -> Vec<u8> {
+        let mut png = PNG_SIGNATURE.to_vec();
+        push_png_chunk(&mut png, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut png, *b"IDAT", b"abc");
+        push_png_chunk(&mut png, *b"IEND", &[]);
+        png
+    }
+
+    /// Prove a forged PNG never keeps the image exemption: the value falls
+    /// back to scope redaction.
+    fn assert_forged_png_falls_back_to_redaction(forged: &[u8]) {
+        use base64::Engine as _;
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(forged);
+        assert!(
+            !is_valid_base64_png(&encoded),
+            "forged PNG must not qualify for the image exemption: {encoded}"
+        );
+        let marker = encoded.get(24..40).unwrap_or_default().to_owned();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("MARKER", marker.as_str()).unwrap();
+        let redactor = VaultPreviewRedactor::new();
+        let leaked = serde_json::json!({"image_base64": encoded});
+        let redacted = redactor.redact_json_with_scope_exempt_image(&leaked, &secrets);
+        let rendered = redacted.to_string();
+        assert!(!rendered.contains(&marker), "{rendered}");
+        assert!(
+            redacted["image_base64"]
+                .as_str()
+                .is_some_and(|value| value.contains("[REDACTED]")),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn image_base64_exemption_requires_a_complete_png() {
+        use base64::Engine as _;
+
+        let valid_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        assert!(is_valid_base64_png("iVBORw0KGgo="));
+        assert!(is_valid_base64_png(valid_png));
+        assert!(!is_valid_base64_png(&valid_png[..64]));
+        assert!(!is_valid_base64_png("iVBORw0KGgoAAAAA"));
+        assert!(!is_valid_base64_png("iVBORw0KGgoAAAAAAAAA"));
+
+        // Appended base64 text after a complete PNG is never a pure image.
+        let appended = format!("{valid_png}c2VjcmV0c2VjcmV0c2VjcmV0");
+        assert!(!is_valid_base64_png(&appended));
+
+        // Padding-free PNGs with trailing bytes exercise the structural check.
+        let synthetic = synthetic_png_with_idat();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&synthetic);
+        assert!(
+            !encoded.contains('='),
+            "fixture must be padding free: {encoded}"
+        );
+        assert!(is_valid_base64_png(&encoded));
+        let mut trailing = synthetic.clone();
+        trailing.extend_from_slice(b"xyz");
+        let trailing_encoded = base64::engine::general_purpose::STANDARD.encode(&trailing);
+        assert!(!is_valid_base64_png(&trailing_encoded));
+
+        // Non-image payloads behind the prefix never keep the exemption.
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("APPENDED", "c2VjcmV0c2VjcmV0c2VjcmV0").unwrap();
+        let redactor = VaultPreviewRedactor::new();
+        let leaked = serde_json::json!({
+            "image_base64": format!("{valid_png}c2VjcmV0c2VjcmV0c2VjcmV0"),
+            "screenshot": format!("{valid_png}c2VjcmV0c2VjcmV0c2VjcmV0"),
+        });
+        let redacted = redactor.redact_json_with_scope_exempt_image(&leaked, &secrets);
+        let rendered = redacted.to_string();
+        assert!(!rendered.contains("c2VjcmV0"), "{rendered}");
+        assert!(
+            redacted["image_base64"]
+                .as_str()
+                .is_some_and(|value| value.contains("[REDACTED]")),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn image_base64_exemption_rejects_text_chunks_bad_crc_and_missing_idat() {
+        // Known-answer vector anchors the chunk CRC verification.
+        assert_eq!(png_crc32(b"123456789", &[]), 0xCBF4_3926);
+        let synthetic = synthetic_png_with_idat();
+        assert!(is_complete_png(&synthetic));
+
+        // A `tEXt` chunk carrying a secret is rejected and falls back to
+        // redaction.
+        let mut stuffed = PNG_SIGNATURE.to_vec();
+        push_png_chunk(&mut stuffed, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut stuffed, *b"tEXt", b"Comment\0sk-stuffed-secret-value");
+        push_png_chunk(&mut stuffed, *b"IDAT", b"abc");
+        push_png_chunk(&mut stuffed, *b"IEND", &[]);
+        assert!(!is_complete_png(&stuffed));
+        assert_forged_png_falls_back_to_redaction(&stuffed);
+
+        // Text and metadata ancillary chunks and unknown ancillary chunks are
+        // all rejected even with valid CRCs.
+        for rejected_type in [b"zTXt", b"iTXt", b"eXIf", b"tIME", b"cUsT"] {
+            let mut forged = PNG_SIGNATURE.to_vec();
+            push_png_chunk(&mut forged, *b"IHDR", &[0_u8; 13]);
+            push_png_chunk(&mut forged, *rejected_type, b"payload");
+            push_png_chunk(&mut forged, *b"IDAT", b"abc");
+            push_png_chunk(&mut forged, *b"IEND", &[]);
+            assert!(
+                !is_complete_png(&forged),
+                "{} must be rejected",
+                String::from_utf8_lossy(rejected_type)
+            );
+        }
+
+        // A corrupted chunk CRC is rejected and falls back to redaction.
+        let mut bad_crc = synthetic.clone();
+        if let Some(last) = bad_crc.last_mut() {
+            *last ^= 0xFF;
+        }
+        assert!(!is_complete_png(&bad_crc));
+        assert_forged_png_falls_back_to_redaction(&bad_crc);
+
+        // A PNG without any `IDAT` chunk is rejected and falls back to
+        // redaction.
+        let mut no_idat = PNG_SIGNATURE.to_vec();
+        push_png_chunk(&mut no_idat, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut no_idat, *b"PLTE", &[0_u8; 3]);
+        push_png_chunk(&mut no_idat, *b"IEND", &[]);
+        assert!(!is_complete_png(&no_idat));
+        assert_forged_png_falls_back_to_redaction(&no_idat);
+    }
+
+    #[test]
+    fn image_base64_exemption_enforces_ancillary_chunk_length_bounds() {
+        use base64::Engine as _;
+
+        // An oversized `gAMA` (64 bytes) carrying a smuggled secret payload
+        // is rejected by `is_valid_base64_png` and therefore falls back to
+        // normal redaction of the smuggled-payload region.
+        let gama_secret = "sk-gama-stuffed-secret";
+        let mut gama_payload = gama_secret.as_bytes().to_vec();
+        gama_payload.resize(64, b'X');
+        let mut oversized_gama = PNG_SIGNATURE.to_vec();
+        push_png_chunk(&mut oversized_gama, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut oversized_gama, *b"gAMA", &gama_payload);
+        push_png_chunk(&mut oversized_gama, *b"IDAT", b"abc");
+        push_png_chunk(&mut oversized_gama, *b"IEND", &[]);
+        assert!(!is_complete_png(&oversized_gama));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&oversized_gama);
+        assert!(!is_valid_base64_png(&encoded));
+        // Base64 chars 56..72 encode bytes 42..53, which lie inside the
+        // oversized `gAMA` payload, so that smuggled region must be redacted
+        // once the image exemption is refused.
+        let marker = encoded.get(56..72).unwrap().to_owned();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("GAMA_MARKER", marker.as_str()).unwrap();
+        let redactor = VaultPreviewRedactor::new();
+        let leaked = serde_json::json!({ "image_base64": encoded });
+        let redacted = redactor.redact_json_with_scope_exempt_image(&leaked, &secrets);
+        let rendered = redacted.to_string();
+        assert!(!rendered.contains(&marker), "{rendered}");
+        assert!(
+            redacted["image_base64"]
+                .as_str()
+                .is_some_and(|value| value.contains("[REDACTED]")),
+            "{rendered}"
+        );
+
+        // An oversized `sRGB` (32 bytes) is likewise rejected and falls back
+        // to normal redaction.
+        let mut oversized_srgb = PNG_SIGNATURE.to_vec();
+        push_png_chunk(&mut oversized_srgb, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut oversized_srgb, *b"sRGB", &[0_u8; 32]);
+        push_png_chunk(&mut oversized_srgb, *b"IDAT", b"abc");
+        push_png_chunk(&mut oversized_srgb, *b"IEND", &[]);
+        assert!(!is_complete_png(&oversized_srgb));
+        assert_forged_png_falls_back_to_redaction(&oversized_srgb);
+
+        // A `PLTE` whose length is not a multiple of 3 is rejected and
+        // falls back to normal redaction.
+        let mut bad_plte = PNG_SIGNATURE.to_vec();
+        push_png_chunk(&mut bad_plte, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut bad_plte, *b"PLTE", &[0_u8; 4]);
+        push_png_chunk(&mut bad_plte, *b"IDAT", b"abc");
+        push_png_chunk(&mut bad_plte, *b"IEND", &[]);
+        assert!(!is_complete_png(&bad_plte));
+        assert_forged_png_falls_back_to_redaction(&bad_plte);
+
+        // Every permitted ancillary type is rejected outside its exact
+        // PNG-specification length bound.
+        for (chunk_type, data) in [
+            (b"gAMA", 3_usize),
+            (b"gAMA", 5),
+            (b"sRGB", 0),
+            (b"sRGB", 2),
+            (b"cHRM", 31),
+            (b"cHRM", 33),
+            (b"pHYs", 8),
+            (b"pHYs", 10),
+            (b"tRNS", 0),
+            (b"tRNS", 257),
+            (b"bKGD", 3),
+            (b"bKGD", 7),
+            (b"sBIT", 0),
+            (b"sBIT", 5),
+            (b"PLTE", 2),
+            (b"PLTE", 771),
+        ] {
+            let mut forged = PNG_SIGNATURE.to_vec();
+            push_png_chunk(&mut forged, *b"IHDR", &[0_u8; 13]);
+            push_png_chunk(&mut forged, *chunk_type, &vec![0_u8; data]);
+            push_png_chunk(&mut forged, *b"IDAT", b"abc");
+            push_png_chunk(&mut forged, *b"IEND", &[]);
+            assert!(
+                !is_complete_png(&forged),
+                "{} of {data} bytes must be rejected",
+                String::from_utf8_lossy(chunk_type)
+            );
+        }
+    }
+
+    #[test]
+    fn image_base64_exemption_accepts_in_spec_ancillary_chunks_and_repeated_idat() {
+        use base64::Engine as _;
+
+        // Ancillary chunks at their exact specification bounds — including
+        // the maximal `PLTE` (768) and `tRNS` (256) — and repeated `IDAT`
+        // chunks still keep the image exemption for real screenshots.
+        let mut valid = PNG_SIGNATURE.to_vec();
+        push_png_chunk(&mut valid, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut valid, *b"gAMA", &[0_u8; 4]);
+        push_png_chunk(&mut valid, *b"sRGB", &[0_u8; 1]);
+        push_png_chunk(&mut valid, *b"cHRM", &[0_u8; 32]);
+        push_png_chunk(&mut valid, *b"pHYs", &[0_u8; 9]);
+        push_png_chunk(&mut valid, *b"bKGD", &[0_u8; 6]);
+        push_png_chunk(&mut valid, *b"sBIT", &[0_u8; 4]);
+        push_png_chunk(&mut valid, *b"PLTE", &[0_u8; 768]);
+        push_png_chunk(&mut valid, *b"tRNS", &[0_u8; 256]);
+        push_png_chunk(&mut valid, *b"IDAT", b"abc");
+        push_png_chunk(&mut valid, *b"IDAT", b"def");
+        push_png_chunk(&mut valid, *b"IEND", &[]);
+        assert!(is_complete_png(&valid));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&valid);
+        assert!(is_valid_base64_png(&encoded));
+    }
+
+    #[test]
+    fn image_base64_exemption_rejects_duplicate_singleton_chunks() {
+        // Two `gAMA` chunks, each individually within its specification
+        // bound, are rejected so an attacker cannot chain many tiny
+        // permitted chunks to smuggle arbitrary text.
+        let mut duplicate_gama = PNG_SIGNATURE.to_vec();
+        push_png_chunk(&mut duplicate_gama, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut duplicate_gama, *b"gAMA", &[0_u8; 4]);
+        push_png_chunk(&mut duplicate_gama, *b"gAMA", &[0_u8; 4]);
+        push_png_chunk(&mut duplicate_gama, *b"IDAT", b"abc");
+        push_png_chunk(&mut duplicate_gama, *b"IEND", &[]);
+        assert!(!is_complete_png(&duplicate_gama));
+        assert_forged_png_falls_back_to_redaction(&duplicate_gama);
+
+        // Every singleton chunk type is rejected when it appears twice,
+        // including a duplicate `IHDR` after the mandatory first one.
+        for (chunk_type, length) in [
+            (b"IHDR", 13_usize),
+            (b"PLTE", 3),
+            (b"tRNS", 1),
+            (b"gAMA", 4),
+            (b"cHRM", 32),
+            (b"sRGB", 1),
+            (b"pHYs", 9),
+            (b"bKGD", 2),
+            (b"sBIT", 1),
+        ] {
+            let data = vec![0_u8; length];
+            let mut duplicate = PNG_SIGNATURE.to_vec();
+            push_png_chunk(&mut duplicate, *b"IHDR", &[0_u8; 13]);
+            push_png_chunk(&mut duplicate, *chunk_type, &data);
+            push_png_chunk(&mut duplicate, *chunk_type, &data);
+            push_png_chunk(&mut duplicate, *b"IDAT", b"abc");
+            push_png_chunk(&mut duplicate, *b"IEND", &[]);
+            assert!(
+                !is_complete_png(&duplicate),
+                "duplicate {} must be rejected",
+                String::from_utf8_lossy(chunk_type)
+            );
+        }
     }
 }

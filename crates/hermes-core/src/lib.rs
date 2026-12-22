@@ -119,7 +119,101 @@ mod tests {
         assert!(validate_profile_name("../escape").is_err());
         assert!(validate_profile_name("a/b").is_err());
         assert!(validate_profile_name("").is_err());
+        assert!(validate_profile_name(".").is_err());
+        assert!(validate_profile_name("..").is_err());
         assert_eq!(validate_profile_name("ops-2").unwrap(), "ops-2");
+    }
+
+    #[test]
+    fn profile_name_rejects_windows_reserved_device_names() {
+        for raw in [
+            "CON", "con", "Con", "cON", "PRN", "prn", "AUX", "aux", "NUL", "nul", "COM0", "com0",
+            "COM1", "com1", "COM9", "LPT0", "lpt0", "LPT1", "LPT9", "lpt9", "CONIN$", "conin$",
+            "CONOUT$", "conout$", "NUL.txt", "con.txt", "con.foo", "COM1.md", "lpt9.log",
+        ] {
+            assert!(
+                validate_profile_name(raw).is_err(),
+                "profile {raw:?} must be rejected as a Windows reserved device name"
+            );
+        }
+        // Near misses stay valid: wider serial numbers and reserved-name
+        // prefixes that continue into an ordinary word.
+        for raw in [
+            "console",
+            "com10",
+            "lpt10",
+            "nulx",
+            "auxiliary",
+            "prnewline",
+        ] {
+            assert!(
+                validate_profile_name(raw).is_ok(),
+                "profile {raw:?} must not be treated as reserved"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_reserved_device_name_matching_strips_extensions_and_trailing_dots() {
+        use paths::is_windows_reserved_device_name;
+        for raw in [
+            "CON",
+            "con",
+            "Con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "CONIN$",
+            "CONOUT$",
+            "COM0",
+            "COM1",
+            "COM9",
+            "LPT0",
+            "LPT1",
+            "LPT9",
+            "com5",
+            "lpt5",
+            "CON.txt",
+            "con.foo",
+            "NUL.tar.gz",
+            "aux.",
+            "aux ",
+            "nul.",
+            "com1.",
+            "lpt9  ",
+            "CONIN$.txt",
+        ] {
+            assert!(
+                is_windows_reserved_device_name(raw),
+                "{raw:?} must match a Windows reserved device name"
+            );
+        }
+        for raw in [
+            "",
+            "config",
+            "console",
+            "connect",
+            "contact",
+            "com",
+            "com-1",
+            "com10",
+            "COM99",
+            "lpt",
+            "lptx",
+            "nulet",
+            "prnewline",
+            "auxiliary",
+            "con-in",
+            "con_x",
+            "CONIN",
+            "CONOUT",
+            "null.txt.bak2",
+        ] {
+            assert!(
+                !is_windows_reserved_device_name(raw),
+                "{raw:?} must not match a Windows reserved device name"
+            );
+        }
     }
 
     #[test]
