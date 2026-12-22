@@ -35,12 +35,10 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::sync::Arc;
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-use rustix::fs::linkat;
 #[cfg(unix)]
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType as RustixFileType, Mode, OFlags, fchmod, fstat, fsync, mkdirat,
-    openat, renameat, statat, unlinkat,
+    AtFlags, CWD, Dir, FileType as RustixFileType, Mode, OFlags, fchmod, fstat, fsync, linkat,
+    mkdirat, openat, renameat, statat, unlinkat,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::fs::{RenameFlags, renameat_with};
@@ -85,6 +83,89 @@ pub struct WriteOutcome {
     pub path: PathBuf,
     /// `true` when the target file did not exist prior to the atomic rename.
     pub created: bool,
+}
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit: entries carrying it (symlinks
+/// and mount points among them) are refused for file identity.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x0000_0400;
+
+/// Stable operating-system identity of an open file, used to detect a
+/// concurrent replacement of the entry the caller already opened.
+///
+/// Unix derives the identity from the device and inode numbers of the open
+/// descriptor's own metadata. Windows derives it from the volume serial
+/// number and file index reported for the open handle. Comparing the
+/// identities of two open handles proves they name the same file even after
+/// a concurrent rename or hard-link swap, without relying on spoofable size
+/// and timestamp pairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    /// Device holding the file (`st_dev`).
+    #[cfg(unix)]
+    device: u64,
+    /// Inode number of the file (`st_ino`).
+    #[cfg(unix)]
+    index: u64,
+    /// Serial number of the volume holding the file.
+    #[cfg(windows)]
+    volume_serial_number: u64,
+    /// Volume-unique file index of the file.
+    #[cfg(windows)]
+    file_index: u64,
+}
+
+/// Capture the operating-system identity of an already open file.
+///
+/// Windows additionally requires the handle to name a plain disk file and
+/// refuses reparse points. Platforms without a stable identity for open
+/// files return an error, so callers fail closed instead of falling back to
+/// comparable-but-spoofable metadata.
+pub fn file_identity(file: &File) -> std::io::Result<FileIdentity> {
+    #[cfg(unix)]
+    {
+        let meta = file.metadata()?;
+        Ok(FileIdentity {
+            device: meta.dev(),
+            index: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let information = winapi_util::file::information(file)?;
+        if !winapi_util::file::typ(file)?.is_disk() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "file identity requires a disk file",
+            ));
+        }
+        if information.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "file identity refuses reparse points",
+            ));
+        }
+        let volume_serial_number = information.volume_serial_number();
+        let file_index = information.file_index();
+        if volume_serial_number == 0 && file_index == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "file identity unavailable: no volume serial number or file index",
+            ));
+        }
+        Ok(FileIdentity {
+            volume_serial_number,
+            file_index,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "platform lacks stable file identity verification",
+        ))
+    }
 }
 
 /// Metadata for one directory entry inspected without following symbolic links.
@@ -157,10 +238,11 @@ enum WalkStep {
     Parent,
 }
 
-/// Optional target-file identity checked immediately prior to `renameat`.
+/// Identity of an existing write target compared immediately before the
+/// descriptor-anchored `renameat` on Unix.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
+struct StatIdentity {
     dev: u64,
     ino: u64,
     size: i64,
@@ -1120,7 +1202,7 @@ impl PathPolicy {
                 &resolved,
                 bytes,
                 preserve_mode,
-                None,
+                PublishIntent::CreateOrReplace,
             )?;
             Ok(WriteOutcome {
                 path: resolved,
@@ -1156,6 +1238,162 @@ impl PathPolicy {
             Ok(WriteOutcome {
                 path: resolved,
                 created: !existed,
+            })
+        }
+    }
+
+    /// Atomically write `bytes` after verifying the pinned resolved target.
+    ///
+    /// The `verify` callback runs after the target's parent directory and any
+    /// existing target have been pinned, so it can re-validate the exact path
+    /// that will be replaced; the target's identity is re-checked immediately
+    /// before the temporary file is renamed into place. Passing
+    /// `previous_max_bytes` asks for the existing regular file's contents to be
+    /// read from the same pinned parent and handed to `verify`; a larger
+    /// existing file fails closed. When the target does not exist yet, `verify`
+    /// receives `None`.
+    ///
+    /// On Unix, an existing target is opened exactly once with `O_NOFOLLOW`:
+    /// the contents handed to `verify`, the preserved mode, and the identity
+    /// compared before `renameat` all come from that one descriptor, which is
+    /// held open until the rename finished so its inode cannot be recycled
+    /// while the entry is unlinked concurrently. POSIX `renameat` has no
+    /// compare-and-swap primitive, so a target swapped inside the final
+    /// check-to-rename window is detected by the immediately preceding
+    /// identity comparison rather than refused by the rename itself; the
+    /// pinned parent descriptors and `O_NOFOLLOW` opening still confine every
+    /// step to the workspace root, so no swap can redirect the write outside
+    /// it. When the target does not exist yet, the temporary file is instead
+    /// published with `linkat`, which atomically fails with `EEXIST` when a
+    /// concurrent writer created the entry in the race window.
+    ///
+    /// Other platforms have no descriptor-anchored rename: Windows in practice
+    /// must resolve names with `std::fs::rename` at the moment of the call.
+    /// There the existing target is opened once and held open across
+    /// `verify`, every existing path component below the root is re-checked
+    /// for symbolic links and reparse points before the contents are read,
+    /// and the parent chain plus the target's operating-system file identity
+    /// are re-verified immediately before the temporary file is created and
+    /// again immediately before the replacing rename. Missing parent
+    /// directories are created one component at a time, each verified as a
+    /// non-symlink directory inside the root before the next one is created,
+    /// and after the rename the parent chain and the replaced entry are
+    /// verified once more. Those re-checks narrow, but cannot close, the
+    /// window between the final check and the rename itself: a namespace
+    /// change committed inside that window is detected only afterwards.
+    pub fn write_atomic_with_verified_target<F>(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        create_parents: bool,
+        previous_max_bytes: Option<u64>,
+        verify: F,
+    ) -> HermesResult<WriteOutcome>
+    where
+        F: FnOnce(&Path, Option<&[u8]>) -> HermesResult<()>,
+    {
+        #[cfg(unix)]
+        {
+            let (stack, file_name, resolved) =
+                self.open_write_parent(path, create_parents, "write target")?;
+            let parent_fd = stack
+                .last()
+                .map_or_else(|| self.root_dir.as_fd(), |(_, fd)| fd.as_fd());
+            // Open the existing target once with `O_NOFOLLOW`: the contents
+            // handed to `verify`, the preserved mode, and the identity compared
+            // before the rename all come from this pinned descriptor, which is
+            // held open until the rename finished so its inode cannot be
+            // recycled while the entry is unlinked concurrently.
+            let existing =
+                open_existing_regular_file_at(parent_fd, &file_name, &resolved, "write target")?;
+            let (previous, preserve_mode, intent) = match existing.as_ref() {
+                Some(file) => {
+                    let stat = fstat(file.as_fd()).map_err(std::io::Error::from)?;
+                    let mode =
+                        Mode::from_raw_mode(stat.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO);
+                    let previous = match previous_max_bytes {
+                        Some(max_bytes) => Some(read_update_contents(file, &resolved, max_bytes)?),
+                        None => None,
+                    };
+                    (
+                        previous,
+                        Some(mode),
+                        PublishIntent::Replace(stat_identity(&stat)),
+                    )
+                }
+                None => (None, None, PublishIntent::CreateExclusive),
+            };
+            verify(&resolved, previous.as_deref())?;
+            let created = write_temp_and_rename_at(
+                parent_fd,
+                &file_name,
+                &resolved,
+                bytes,
+                preserve_mode,
+                intent,
+            )?;
+            drop(existing);
+            Ok(WriteOutcome {
+                path: resolved,
+                created,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            validate_raw_path(path, true, "write target")?;
+            let resolved = self.check_write(path)?;
+            // Refuse symbolic links and reparse points on every existing
+            // component below the root before the target is opened.
+            self.reject_symlinked_components_under_root(&resolved)?;
+            let previous_handle = match std::fs::symlink_metadata(&resolved) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(SecurityViolation::PathEscape(format!(
+                            "write target '{}' is a symlink",
+                            resolved.display()
+                        ))
+                        .into());
+                    }
+                    if !meta.is_file() {
+                        return Err(SecurityViolation::PathEscape(format!(
+                            "write target '{}' is not a regular file",
+                            resolved.display()
+                        ))
+                        .into());
+                    }
+                    Some(File::open(&resolved)?)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
+            };
+            // The opened handle is kept until the rename finished, and its
+            // operating-system identity is re-compared immediately before
+            // the rename replaces the entry.
+            let expected = match previous_handle.as_ref() {
+                Some(file) => Some(file_identity(file)?),
+                None => None,
+            };
+            // Re-verify the parent chain before `verify` runs; the write path
+            // below re-checks it around the temporary file and the rename.
+            if resolved
+                .parent()
+                .is_some_and(|parent| std::fs::symlink_metadata(parent).is_ok())
+            {
+                self.verify_confined_parent(&resolved)?;
+            }
+            let previous = match (previous_handle.as_ref(), previous_max_bytes) {
+                (Some(file), Some(max_bytes)) => {
+                    Some(read_update_contents(file, &resolved, max_bytes)?)
+                }
+                _ => None,
+            };
+            verify(&resolved, previous.as_deref())?;
+            let created =
+                self.atomic_write_verified_fallback(&resolved, bytes, create_parents, expected)?;
+            drop(previous_handle);
+            Ok(WriteOutcome {
+                path: resolved,
+                created,
             })
         }
     }
@@ -1210,10 +1448,10 @@ impl PathPolicy {
     /// parent directory.
     ///
     /// On Unix, both the read and the atomic replacement share the same verified
-    /// parent descriptor and the target's seven-field `FileIdentity` (`dev`, `ino`,
-    /// `size`, `mtime`, `mtime_nsec`, `ctime`, `ctime_nsec`) is checked before
-    /// `renameat`, returning a conflict error if the file was replaced, modified,
-    /// or removed concurrently. Returns `(resolved_path, bytes_written)`.
+    /// parent descriptor and the target's seven-field `StatIdentity` (`dev`,
+    /// `ino`, `size`, `mtime`, `mtime_nsec`, `ctime`, `ctime_nsec`) is checked
+    /// before `renameat`, returning a conflict error if the file was replaced,
+    /// modified, or removed concurrently. Returns `(resolved_path, bytes_written)`.
     pub fn update_file_atomic<F>(&self, path: &Path, transform: F) -> HermesResult<(PathBuf, usize)>
     where
         F: FnOnce(&Path, &[u8]) -> HermesResult<Vec<u8>>,
@@ -1241,7 +1479,7 @@ impl PathPolicy {
                 .map_or_else(|| self.root_dir.as_fd(), |(_, fd)| fd.as_fd());
             let file = open_regular_file_at(parent_fd, &file_name, &resolved, "write target")?;
             let stat = fstat(file.as_fd()).map_err(std::io::Error::from)?;
-            let expected = file_identity(&stat);
+            let expected = stat_identity(&stat);
             let mode = Mode::from_raw_mode(stat.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO);
             let original = read_update_contents(&file, &resolved, max_bytes)?;
 
@@ -1261,7 +1499,7 @@ impl PathPolicy {
                 &resolved,
                 &updated,
                 Some(mode),
-                Some(expected),
+                PublishIntent::Replace(expected),
             )?;
             drop(file);
             Ok((resolved, bytes_written))
@@ -1580,6 +1818,259 @@ impl PathPolicy {
             root.display()
         ))
         .into())
+    }
+
+    /// Refuse `resolved` when any existing component below the canonical root
+    /// is a symbolic link or reparse point.
+    ///
+    /// Components that do not exist yet are skipped: the missing tail was
+    /// already validated by [`PathPolicy::check_write`], and components that
+    /// come into existence later are re-checked by
+    /// [`PathPolicy::verify_confined_parent`] around the write.
+    #[cfg(any(not(unix), test))]
+    fn reject_symlinked_components_under_root(&self, resolved: &Path) -> HermesResult<()> {
+        let tail = resolved.strip_prefix(&self.root).map_err(|_| {
+            SecurityViolation::PathEscape(format!(
+                "write target '{}' escapes workspace root '{}'",
+                resolved.display(),
+                self.root.display()
+            ))
+        })?;
+        let mut probe = self.root.clone();
+        for component in tail.components() {
+            let Component::Normal(name) = component else {
+                continue;
+            };
+            probe.push(name);
+            match std::fs::symlink_metadata(&probe) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(SecurityViolation::PathEscape(format!(
+                        "write path '{}' traverses a symlink",
+                        probe.display()
+                    ))
+                    .into());
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-verify the parent directory of `resolved`: a real directory rather
+    /// than a symbolic link or reparse point, whose canonical location is
+    /// still confined to the canonical workspace root.
+    #[cfg(any(not(unix), test))]
+    fn verify_confined_parent(&self, resolved: &Path) -> HermesResult<()> {
+        let Some(parent) = resolved.parent() else {
+            return Err(SecurityViolation::PathEscape(format!(
+                "write target '{}' has no parent",
+                resolved.display()
+            ))
+            .into());
+        };
+        let meta = std::fs::symlink_metadata(parent)?;
+        if meta.file_type().is_symlink() {
+            return Err(SecurityViolation::PathEscape(format!(
+                "write target parent '{}' is a symbolic link or reparse point",
+                parent.display()
+            ))
+            .into());
+        }
+        if !meta.is_dir() {
+            return Err(SecurityViolation::PathEscape(format!(
+                "write target parent '{}' is not a directory",
+                parent.display()
+            ))
+            .into());
+        }
+        let canonical = std::fs::canonicalize(parent)?;
+        self.ensure_inside_root(&canonical)?;
+        Ok(())
+    }
+
+    /// Ensure the parent directory of `resolved` is a real directory inside
+    /// the workspace root, creating missing components one at a time on
+    /// platforms without descriptor-anchored directory operations.
+    ///
+    /// Every component below the canonical root is inspected with
+    /// `symlink_metadata` and verified as a non-symlink, non-reparse-point
+    /// directory whose canonical location stays inside the root before the
+    /// next single directory is created with `std::fs::create_dir`. A
+    /// concurrent creator winning an `AlreadyExists` race is tolerated, and
+    /// whatever then exists is immediately re-verified the same way, so a
+    /// component swapped for a symlink is refused instead of followed.
+    /// Without `create_parents` the parent chain must already exist and is
+    /// still verified as a confined directory.
+    #[cfg(any(not(unix), test))]
+    fn ensure_confined_parent(&self, resolved: &Path, create_parents: bool) -> HermesResult<()> {
+        if create_parents {
+            let parent = resolved.parent().ok_or_else(|| {
+                SecurityViolation::PathEscape(format!(
+                    "write target '{}' has no parent",
+                    resolved.display()
+                ))
+            })?;
+            let tail = parent.strip_prefix(&self.root).map_err(|_| {
+                SecurityViolation::PathEscape(format!(
+                    "write target parent '{}' escapes workspace root '{}'",
+                    parent.display(),
+                    self.root.display()
+                ))
+            })?;
+            let mut probe = self.root.clone();
+            for component in tail.components() {
+                let Component::Normal(name) = component else {
+                    continue;
+                };
+                probe.push(name);
+                match std::fs::symlink_metadata(&probe) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&probe) {
+                            Ok(()) => {}
+                            // A concurrent creator may have won the race;
+                            // whatever now exists is still verified below.
+                            Err(create_err)
+                                if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(create_err) => return Err(create_err.into()),
+                        }
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+                self.verify_confined_component(&probe)?;
+            }
+        }
+        self.verify_confined_parent(resolved)
+    }
+
+    /// Verify one existing path component below the root is a real
+    /// directory rather than a symbolic link or reparse point, canonically
+    /// confined to the workspace root.
+    #[cfg(any(not(unix), test))]
+    fn verify_confined_component(&self, probe: &Path) -> HermesResult<()> {
+        let meta = std::fs::symlink_metadata(probe)?;
+        if meta.file_type().is_symlink() {
+            return Err(SecurityViolation::PathEscape(format!(
+                "write path '{}' traverses a symlink",
+                probe.display()
+            ))
+            .into());
+        }
+        if !meta.is_dir() {
+            return Err(SecurityViolation::PathEscape(format!(
+                "write path '{}' traverses a non-directory",
+                probe.display()
+            ))
+            .into());
+        }
+        let canonical = strip_windows_verbatim_drive(&std::fs::canonicalize(probe)?);
+        self.ensure_inside_root(&canonical).map(|_| ())
+    }
+
+    /// Verify a completed rename on platforms without descriptor-anchored
+    /// rename: every existing component below the root is still free of
+    /// symbolic links and reparse points, and the replaced entry is a
+    /// regular non-symlink file canonically inside the root.
+    ///
+    /// This runs after the rename, so a namespace change committed inside
+    /// the check-to-rename window is detected after the fact rather than
+    /// prevented.
+    #[cfg(any(not(unix), test))]
+    fn verify_renamed_target(&self, resolved: &Path) -> HermesResult<()> {
+        self.reject_symlinked_components_under_root(resolved)?;
+        let meta = std::fs::symlink_metadata(resolved)?;
+        if meta.file_type().is_symlink() {
+            return Err(SecurityViolation::PathEscape(format!(
+                "write target '{}' is a symlink",
+                resolved.display()
+            ))
+            .into());
+        }
+        if !meta.is_file() {
+            return Err(SecurityViolation::PathEscape(format!(
+                "write target '{}' is not a regular file",
+                resolved.display()
+            ))
+            .into());
+        }
+        let canonical = strip_windows_verbatim_drive(&std::fs::canonicalize(resolved)?);
+        self.ensure_inside_root(&canonical).map(|_| ())
+    }
+
+    /// Replace `resolved` through an exclusive sibling temporary file on
+    /// platforms without descriptor-anchored rename.
+    ///
+    /// Missing parent directories are created one component at a time with
+    /// each component verified as a non-symlink directory inside the root
+    /// before the next one is created. The parent chain is re-verified
+    /// immediately before the temporary file is created and again
+    /// immediately before the rename, the target's operating-system
+    /// identity is re-checked immediately before the rename, and the parent
+    /// chain plus the replaced entry are verified once more after the
+    /// rename. `expected` carries the identity of the existing target the
+    /// caller opened, which stays open until this returns. The final
+    /// re-check and the rename remain separate operations: a namespace
+    /// change committed between them is detected only after the fact, which
+    /// is the platform boundary the Unix implementation closes with
+    /// `renameat` on pinned parent descriptors.
+    #[cfg(not(unix))]
+    fn atomic_write_verified_fallback(
+        &self,
+        resolved: &Path,
+        contents: &[u8],
+        create_parents: bool,
+        expected: Option<FileIdentity>,
+    ) -> HermesResult<bool> {
+        use std::fs::OpenOptions;
+
+        let parent = resolved.parent().ok_or_else(|| {
+            SecurityViolation::PathEscape(format!(
+                "write target '{}' has no parent",
+                resolved.display()
+            ))
+        })?;
+        self.ensure_confined_parent(resolved, create_parents)?;
+        let mut temp_path = None;
+        let mut temp_file = None;
+        for _ in 0..TEMP_FILE_MAX_ATTEMPTS {
+            let candidate = parent.join(next_temp_file_name());
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    temp_path = Some(candidate);
+                    temp_file = Some(file);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let (Some(temporary), Some(mut file)) = (temp_path, temp_file) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temporary file",
+            )
+            .into());
+        };
+        let result = (|| -> HermesResult<bool> {
+            file.write_all(contents)?;
+            file.sync_all()?;
+            drop(file);
+            self.verify_confined_parent(resolved)?;
+            let created = verify_rename_target_fallback(resolved, expected)?;
+            std::fs::rename(&temporary, resolved)?;
+            self.verify_renamed_target(resolved)?;
+            Ok(created)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
     }
 
     /// Parse `path` into validated root-relative traversal steps without
@@ -2292,12 +2783,48 @@ fn open_regular_file_at(
     Ok(file)
 }
 
+/// Open an existing regular file beneath `parent_fd`, returning `Ok(None)`
+/// when the entry is absent.
+///
+/// The non-blocking, close-on-exec open cannot stall on a FIFO, and the
+/// opened descriptor's own metadata must report a regular file, so symbolic
+/// links (refused by `O_NOFOLLOW`) and other non-regular entries never reach
+/// the caller.
+#[cfg(unix)]
+fn open_existing_regular_file_at(
+    parent_fd: BorrowedFd<'_>,
+    name: &OsStr,
+    resolved: &Path,
+    label: &str,
+) -> HermesResult<Option<File>> {
+    let fd = match openat(
+        parent_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(err) => return Err(classify_open_error(parent_fd, name, resolved, label, err)),
+    };
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(SecurityViolation::PathEscape(format!(
+            "{label} '{}' is not a regular file",
+            resolved.display()
+        ))
+        .into());
+    }
+    Ok(Some(file))
+}
+
 #[cfg(unix)]
 fn inspect_write_target_at(
     parent_fd: BorrowedFd<'_>,
     name: &OsStr,
     resolved: &Path,
-) -> HermesResult<Option<(FileIdentity, Mode)>> {
+) -> HermesResult<Option<(StatIdentity, Mode)>> {
     match statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => {
             let file_type = RustixFileType::from_raw_mode(stat.st_mode);
@@ -2317,7 +2844,7 @@ fn inspect_write_target_at(
                 .into());
             }
             let mode = Mode::from_raw_mode(stat.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO);
-            Ok(Some((file_identity(&stat), mode)))
+            Ok(Some((stat_identity(&stat), mode)))
         }
         Err(Errno::NOENT) => Ok(None),
         Err(err) => Err(std::io::Error::from(err).into()),
@@ -2335,6 +2862,137 @@ fn io_error_from_hermes(error: HermesError) -> std::io::Error {
     }
 }
 
+/// How a written temporary file may be published over its target entry.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum PublishIntent {
+    /// Replace the entry only while it still carries the pinned identity.
+    Replace(StatIdentity),
+    /// Create the entry, refusing to clobber anything that exists.
+    CreateExclusive,
+    /// Create or replace whatever entry currently occupies the name.
+    CreateOrReplace,
+}
+
+/// Build the write conflict reported when a concurrent writer created the
+/// target entry inside the race window of an exclusive creation.
+#[cfg(unix)]
+fn concurrent_creation_conflict(resolved: &Path) -> HermesError {
+    HermesError::Conflict(format!(
+        "write target '{}' was created concurrently during update",
+        resolved.display()
+    ))
+}
+
+/// Build the write conflict reported when a pinned write target vanished
+/// before its replacing rename.
+///
+/// Shared by the Unix descriptor-anchored rename and the fallback
+/// re-check, which must report the identical message.
+fn removed_target_conflict(resolved: &Path) -> HermesError {
+    HermesError::Conflict(format!(
+        "write target '{}' was removed concurrently during update",
+        resolved.display()
+    ))
+}
+
+/// Build the fail-closed error reported when the filesystem supports
+/// neither atomic no-replace publication mechanism.
+#[cfg(unix)]
+fn unsupported_publication(resolved: &Path) -> HermesError {
+    HermesError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "filesystem does not support atomic exclusive publication for '{}'",
+            resolved.display()
+        ),
+    ))
+}
+
+/// Publish a written temporary file as a brand-new target entry without
+/// clobbering a concurrent creation.
+///
+/// Publication is atomic and complete-file: Linux and macOS rename with
+/// `RENAME_NOREPLACE` in one operation, while other Unix targets (and
+/// filesystems that refuse the flag) take the name with `linkat` and drop
+/// the surplus temporary link with `unlinkat`. A concurrent writer that
+/// took the name in the race window always surfaces as a conflict rather
+/// than being replaced. A filesystem supporting neither mechanism cannot
+/// publish atomically, so the write fails closed with
+/// [`std::io::ErrorKind::Unsupported`] and the caller's temporary-file
+/// cleanup removes the abandoned temporary.
+#[cfg(unix)]
+fn publish_exclusive_at(
+    parent_fd: BorrowedFd<'_>,
+    temp_name: &OsStr,
+    file_name: &OsStr,
+    resolved: &Path,
+) -> HermesResult<()> {
+    match noreplace_publish_at(parent_fd, temp_name, file_name) {
+        NoReplaceOutcome::Published => Ok(()),
+        NoReplaceOutcome::Occupied => Err(concurrent_creation_conflict(resolved)),
+        NoReplaceOutcome::Unsupported => Err(unsupported_publication(resolved)),
+        NoReplaceOutcome::Failed(err) => Err(std::io::Error::from(err).into()),
+    }
+}
+
+/// Outcome of one attempt to publish a written temporary file under its
+/// target name without replacing an existing entry.
+#[cfg(unix)]
+enum NoReplaceOutcome {
+    /// The target name now names the published contents.
+    Published,
+    /// A concurrent creation already occupied the target name.
+    Occupied,
+    /// The filesystem refused both atomic no-replace publication mechanisms.
+    Unsupported,
+    /// Publication failed before the target name was taken.
+    Failed(Errno),
+}
+
+/// Attempt an atomic no-replace publication of `temp_name` as `file_name`
+/// beneath `parent_fd`.
+///
+/// Linux and macOS rename with `RENAME_NOREPLACE` as one operation; when
+/// the filesystem refuses the flag, and on other Unix targets, the
+/// temporary file is hard-linked under the target name instead:
+/// `linkat` refuses an occupied name atomically with `EEXIST`, and the
+/// surplus temporary link is removed once the name was taken.
+#[cfg(unix)]
+fn noreplace_publish_at(
+    parent_fd: BorrowedFd<'_>,
+    temp_name: &OsStr,
+    file_name: &OsStr,
+) -> NoReplaceOutcome {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        match renameat_with(
+            parent_fd,
+            temp_name,
+            parent_fd,
+            file_name,
+            RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => return NoReplaceOutcome::Published,
+            Err(Errno::EXIST) => return NoReplaceOutcome::Occupied,
+            Err(Errno::OPNOTSUPP | Errno::XDEV | Errno::NOSYS) => {}
+            Err(err) => return NoReplaceOutcome::Failed(err),
+        }
+    }
+    match linkat(parent_fd, temp_name, parent_fd, file_name, AtFlags::empty()) {
+        Ok(()) => {}
+        Err(Errno::EXIST) => return NoReplaceOutcome::Occupied,
+        Err(Errno::OPNOTSUPP | Errno::XDEV | Errno::NOSYS) => return NoReplaceOutcome::Unsupported,
+        Err(err) => return NoReplaceOutcome::Failed(err),
+    }
+    match unlinkat(parent_fd, temp_name, AtFlags::empty()) {
+        // The target is published and only the surplus temporary link
+        // remains, so a cleanup failure must not reopen publication.
+        Ok(()) => NoReplaceOutcome::Published,
+        Err(err) => NoReplaceOutcome::Failed(err),
+    }
+}
+
 #[cfg(unix)]
 fn write_temp_and_rename_at(
     parent_fd: BorrowedFd<'_>,
@@ -2342,7 +3000,7 @@ fn write_temp_and_rename_at(
     resolved: &Path,
     bytes: &[u8],
     preserve_mode: Option<Mode>,
-    expected: Option<FileIdentity>,
+    intent: PublishIntent,
 ) -> HermesResult<bool> {
     let create_mode = if preserve_mode.is_some() {
         Mode::from_raw_mode(0o600)
@@ -2359,26 +3017,35 @@ fn write_temp_and_rename_at(
         file.sync_all()?;
         drop(file);
 
-        let current = inspect_write_target_at(parent_fd, file_name, resolved)?;
-        if let Some(expected) = expected {
-            match current {
-                Some((identity, _)) if identity == expected => {}
-                Some(_) => {
-                    return Err(HermesError::Conflict(format!(
-                        "write target '{}' changed concurrently during update",
-                        resolved.display()
-                    )));
+        match intent {
+            PublishIntent::Replace(expected) => {
+                let current = inspect_write_target_at(parent_fd, file_name, resolved)?;
+                match current {
+                    Some((identity, _)) if identity == expected => {}
+                    Some(_) => {
+                        return Err(HermesError::Conflict(format!(
+                            "write target '{}' changed concurrently during update",
+                            resolved.display()
+                        )));
+                    }
+                    None => return Err(removed_target_conflict(resolved)),
                 }
-                None => {
-                    return Err(HermesError::Conflict(format!(
-                        "write target '{}' was removed concurrently during update",
-                        resolved.display()
-                    )));
-                }
+                renameat(parent_fd, &temp_name, parent_fd, file_name)
+                    .map_err(std::io::Error::from)?;
+                Ok(false)
+            }
+            PublishIntent::CreateOrReplace => {
+                let created = inspect_write_target_at(parent_fd, file_name, resolved)?.is_none();
+                renameat(parent_fd, &temp_name, parent_fd, file_name)
+                    .map_err(std::io::Error::from)?;
+                Ok(created)
+            }
+            PublishIntent::CreateExclusive => {
+                // The write must create the entry rather than clobber one.
+                publish_exclusive_at(parent_fd, &temp_name, file_name, resolved)?;
+                Ok(true)
             }
         }
-        renameat(parent_fd, &temp_name, parent_fd, file_name).map_err(std::io::Error::from)?;
-        Ok(current.is_none())
     })();
 
     if result.is_err() {
@@ -2436,8 +3103,8 @@ fn is_symlink_at(parent_fd: BorrowedFd<'_>, name: &OsStr) -> bool {
     clippy::cast_sign_loss,
     clippy::unnecessary_cast
 )]
-fn file_identity(stat: &rustix::fs::Stat) -> FileIdentity {
-    FileIdentity {
+fn stat_identity(stat: &rustix::fs::Stat) -> StatIdentity {
+    StatIdentity {
         dev: stat.st_dev as u64,
         ino: stat.st_ino as u64,
         size: stat.st_size as i64,
@@ -2455,6 +3122,60 @@ fn next_temp_file_name() -> String {
         .as_nanos();
     let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!(".hermes-write-{}-{nanos}-{seq}.tmp", std::process::id())
+}
+
+/// Re-check a replace target immediately before the replacing rename on
+/// platforms without descriptor-anchored rename.
+///
+/// Refuses symbolic links and non-regular entries, and requires the
+/// operating-system identity of a freshly opened handle for the target to
+/// match the pinned existing file when one was opened. Returns whether the
+/// target is absent, meaning the rename creates it; a pinned target that
+/// vanished in the window is refused with the same conflict the Unix
+/// implementation reports for a concurrently removed target.
+#[cfg(any(not(unix), test))]
+fn verify_rename_target_fallback(
+    resolved: &Path,
+    expected: Option<FileIdentity>,
+) -> HermesResult<bool> {
+    match std::fs::symlink_metadata(resolved) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SecurityViolation::PathEscape(format!(
+                    "write target '{}' is a symlink",
+                    resolved.display()
+                ))
+                .into());
+            }
+            if !meta.is_file() {
+                return Err(SecurityViolation::PathEscape(format!(
+                    "write target '{}' is not a regular file",
+                    resolved.display()
+                ))
+                .into());
+            }
+            if let Some(expected) = expected {
+                let file = File::open(resolved)?;
+                if file_identity(&file)? != expected {
+                    return Err(HermesError::Conflict(format!(
+                        "write target '{}' changed concurrently during update",
+                        resolved.display()
+                    )));
+                }
+            }
+            Ok(false)
+        }
+        // A pinned target that vanished is a conflict rather than a
+        // creation: only an unpinned write may report that the rename
+        // creates its target.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if expected.is_none() {
+                return Ok(true);
+            }
+            Err(removed_target_conflict(resolved))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(not(unix))]
@@ -2506,7 +3227,6 @@ fn atomic_write_fallback(path: &Path, contents: &[u8], create_parents: bool) -> 
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]
@@ -3050,5 +3770,542 @@ mod tests {
             "unexpected error: {error:?}"
         );
         assert_eq!(total, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_with_verified_target_reads_previous_from_the_pinned_descriptor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let policy = PathPolicy::new(directory.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+        let target = policy.root().join("guarded.txt");
+        std::fs::write(&target, b"original\n")
+            .unwrap_or_else(|error| panic!("write guarded file: {error}"));
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o604))
+            .unwrap_or_else(|error| panic!("set guarded mode: {error}"));
+
+        let outcome = policy
+            .write_atomic_with_verified_target(
+                Path::new("guarded.txt"),
+                b"replacement\n",
+                false,
+                Some(UPDATE_FILE_DEFAULT_MAX_BYTES),
+                |resolved, previous| {
+                    assert!(resolved.ends_with("guarded.txt"));
+                    assert_eq!(previous, Some(&b"original\n"[..]));
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|error| panic!("verified write: {error}"));
+        assert!(!outcome.created);
+        assert_eq!(outcome.path, target);
+        assert_eq!(
+            std::fs::read(&target).unwrap_or_else(|error| panic!("read guarded file: {error}")),
+            b"replacement\n".to_vec()
+        );
+        let mode = std::fs::metadata(&target)
+            .unwrap_or_else(|error| panic!("stat guarded file: {error}"))
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o604);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_with_verified_target_reports_new_files() {
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let policy = PathPolicy::new(directory.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+
+        let outcome = policy
+            .write_atomic_with_verified_target(
+                Path::new("nested/fresh.txt"),
+                b"fresh\n",
+                true,
+                Some(UPDATE_FILE_DEFAULT_MAX_BYTES),
+                |resolved, previous| {
+                    assert!(resolved.ends_with("fresh.txt"));
+                    assert_eq!(previous, None);
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|error| panic!("verified write to a new file: {error}"));
+        assert!(outcome.created);
+        assert_eq!(
+            std::fs::read(policy.root().join("nested/fresh.txt"))
+                .unwrap_or_else(|error| panic!("read fresh file: {error}")),
+            b"fresh\n".to_vec()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_with_verified_target_refuses_a_swapped_target() {
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let policy = PathPolicy::new(directory.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+        let target = policy.root().join("guarded.txt");
+        std::fs::write(&target, b"original\n")
+            .unwrap_or_else(|error| panic!("write guarded file: {error}"));
+
+        let error = policy
+            .write_atomic_with_verified_target(
+                Path::new("guarded.txt"),
+                b"replacement\n",
+                false,
+                Some(UPDATE_FILE_DEFAULT_MAX_BYTES),
+                |resolved, previous| {
+                    assert_eq!(previous, Some(&b"original\n"[..]));
+                    // Replace the target after the pinned read, like a
+                    // concurrent writer swapping the entry between the read
+                    // and the rename.
+                    std::fs::remove_file(resolved)
+                        .unwrap_or_else(|error| panic!("remove guarded file: {error}"));
+                    std::fs::write(resolved, b"swapped\n")
+                        .unwrap_or_else(|error| panic!("write swapped file: {error}"));
+                    Ok(())
+                },
+            )
+            .err()
+            .unwrap_or_else(|| panic!("verified write accepted a swapped target"));
+        assert!(
+            matches!(error, HermesError::Conflict(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap_or_else(|error| panic!("read guarded file: {error}")),
+            b"swapped\n".to_vec()
+        );
+        let leftovers = std::fs::read_dir(policy.root())
+            .unwrap_or_else(|error| panic!("read workspace directory: {error}"))
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".hermes-write-")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "abandoned temporary files must be removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_with_verified_target_creates_new_files_without_temp_leftovers() {
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let policy = PathPolicy::new(directory.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+
+        let outcome = policy
+            .write_atomic_with_verified_target(
+                Path::new("fresh.txt"),
+                b"fresh\n",
+                false,
+                None,
+                |resolved, previous| {
+                    assert!(resolved.ends_with("fresh.txt"));
+                    assert_eq!(previous, None);
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|error| panic!("verified write to a new file: {error}"));
+        assert!(outcome.created);
+        assert_eq!(
+            std::fs::read(policy.root().join("fresh.txt"))
+                .unwrap_or_else(|error| panic!("read fresh file: {error}")),
+            b"fresh\n".to_vec()
+        );
+        let leftovers = std::fs::read_dir(policy.root())
+            .unwrap_or_else(|error| panic!("read workspace directory: {error}"))
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".hermes-write-")
+            })
+            .count();
+        assert_eq!(
+            leftovers, 0,
+            "publishing a new file must not leave temporary files behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_with_verified_target_refuses_a_concurrently_created_target() {
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let policy = PathPolicy::new(directory.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+        let target = policy.root().join("raced.txt");
+
+        let error = policy
+            .write_atomic_with_verified_target(
+                Path::new("raced.txt"),
+                b"replacement\n",
+                false,
+                None,
+                |_resolved, previous| {
+                    assert_eq!(previous, None);
+                    // Create the target after the pinned check, like a
+                    // concurrent writer winning the race window.
+                    std::fs::write(&target, b"winner\n")
+                        .unwrap_or_else(|error| panic!("write raced file: {error}"));
+                    Ok(())
+                },
+            )
+            .err()
+            .unwrap_or_else(|| panic!("verified write clobbered a concurrently created target"));
+        assert!(
+            matches!(error, HermesError::Conflict(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap_or_else(|error| panic!("read raced file: {error}")),
+            b"winner\n".to_vec()
+        );
+        let leftovers = std::fs::read_dir(policy.root())
+            .unwrap_or_else(|error| panic!("read workspace directory: {error}"))
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".hermes-write-")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "abandoned temporary files must be removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_exclusive_at_refuses_an_occupied_name_without_clobbering_it() {
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let parent_fd = openat(
+            CWD,
+            directory.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap_or_else(|error| panic!("open temporary directory: {error}"));
+        let occupied = directory.path().join("occupied.txt");
+        std::fs::write(&occupied, b"winner\n")
+            .unwrap_or_else(|error| panic!("write occupied file: {error}"));
+
+        let (temp_name, file) =
+            create_unique_temp_at(parent_fd.as_fd(), Mode::from_raw_mode(0o644))
+                .unwrap_or_else(|error| panic!("create temporary file: {error}"));
+        drop(file);
+        std::fs::write(directory.path().join(&temp_name), b"loser\n")
+            .unwrap_or_else(|error| panic!("write temporary file: {error}"));
+
+        let error = publish_exclusive_at(
+            parent_fd.as_fd(),
+            &temp_name,
+            OsStr::new("occupied.txt"),
+            &occupied,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("exclusive publication clobbered an occupied name"));
+        assert!(
+            matches!(error, HermesError::Conflict(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&occupied).unwrap_or_else(|error| panic!("read occupied file: {error}")),
+            b"winner\n".to_vec()
+        );
+
+        let fresh = directory.path().join("fresh.txt");
+        publish_exclusive_at(
+            parent_fd.as_fd(),
+            &temp_name,
+            OsStr::new("fresh.txt"),
+            &fresh,
+        )
+        .unwrap_or_else(|error| panic!("publish under an absent name: {error}"));
+        assert_eq!(
+            std::fs::read(&fresh).unwrap_or_else(|error| panic!("read published file: {error}")),
+            b"loser\n".to_vec()
+        );
+        assert!(
+            statat(parent_fd.as_fd(), &temp_name, AtFlags::SYMLINK_NOFOLLOW).is_err(),
+            "the published temporary link must be removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_publication_fails_closed_with_error_kind_unsupported() {
+        let error = unsupported_publication(Path::new("target.txt"));
+        let HermesError::Io(io) = &error else {
+            panic!("publication must fail closed with an I/O error, got: {error:?}");
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            io.to_string(),
+            "filesystem does not support atomic exclusive publication for 'target.txt'"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_write_fallback_rejects_symlinked_components_under_root() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let policy = PathPolicy::new(directory.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+        let root = policy.root().to_path_buf();
+        std::fs::create_dir_all(root.join("real/sub"))
+            .unwrap_or_else(|error| panic!("create nested directories: {error}"));
+        let outside =
+            tempfile::tempdir().unwrap_or_else(|error| panic!("create outside directory: {error}"));
+        symlink(outside.path(), root.join("linked"))
+            .unwrap_or_else(|error| panic!("create linked directory: {error}"));
+
+        policy
+            .reject_symlinked_components_under_root(&root.join("real/sub/file.txt"))
+            .unwrap_or_else(|error| panic!("clean components rejected: {error}"));
+        policy
+            .reject_symlinked_components_under_root(&root.join("missing/file.txt"))
+            .unwrap_or_else(|error| panic!("missing components rejected: {error}"));
+        let error = policy
+            .reject_symlinked_components_under_root(&root.join("linked/file.txt"))
+            .err()
+            .unwrap_or_else(|| panic!("symlinked component accepted"));
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_write_fallback_rechecks_confined_parents() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let policy = PathPolicy::new(directory.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+        let root = policy.root().to_path_buf();
+        std::fs::create_dir_all(root.join("real"))
+            .unwrap_or_else(|error| panic!("create real directory: {error}"));
+        symlink(root.join("real"), root.join("linked"))
+            .unwrap_or_else(|error| panic!("create linked directory: {error}"));
+
+        policy
+            .verify_confined_parent(&root.join("real/file.txt"))
+            .unwrap_or_else(|error| panic!("real parent rejected: {error}"));
+        let error = policy
+            .verify_confined_parent(&root.join("linked/file.txt"))
+            .err()
+            .unwrap_or_else(|| panic!("symlinked parent accepted"));
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "unexpected error: {error:?}"
+        );
+
+        let outside =
+            tempfile::tempdir().unwrap_or_else(|error| panic!("create outside directory: {error}"));
+        let error = policy
+            .verify_confined_parent(&outside.path().join("file.txt"))
+            .err()
+            .unwrap_or_else(|| panic!("parent outside the root accepted"));
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_write_fallback_creates_confined_parents_one_component_at_a_time() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let policy = PathPolicy::new(directory.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+        let root = policy.root().to_path_buf();
+
+        let target = root.join("made/step/by/step/file.txt");
+        policy
+            .ensure_confined_parent(&target, true)
+            .unwrap_or_else(|error| panic!("create confined parents: {error}"));
+        assert!(root.join("made/step/by/step").is_dir());
+
+        // An existing symlinked component is refused instead of traversed,
+        // and nothing is created through it.
+        let outside =
+            tempfile::tempdir().unwrap_or_else(|error| panic!("create outside directory: {error}"));
+        symlink(outside.path(), root.join("escape"))
+            .unwrap_or_else(|error| panic!("create linked directory: {error}"));
+        let error = policy
+            .ensure_confined_parent(&root.join("escape/deeper/file.txt"), true)
+            .err()
+            .unwrap_or_else(|| panic!("symlinked component traversed"));
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            !outside.path().join("deeper").exists(),
+            "parent creation escaped through the symlink"
+        );
+
+        // Without creation the parent chain must already exist.
+        let error = policy
+            .ensure_confined_parent(&root.join("absent/chain/file.txt"), false)
+            .err()
+            .unwrap_or_else(|| panic!("missing parents accepted without creation"));
+        assert!(
+            matches!(error, HermesError::Io(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_write_fallback_rechecks_the_renamed_target() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let policy = PathPolicy::new(directory.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+        let root = policy.root().to_path_buf();
+        std::fs::create_dir_all(root.join("nested"))
+            .unwrap_or_else(|error| panic!("create nested directory: {error}"));
+
+        let landed = root.join("nested/landed.txt");
+        std::fs::write(&landed, b"landed\n")
+            .unwrap_or_else(|error| panic!("write landed file: {error}"));
+        policy
+            .verify_renamed_target(&landed)
+            .unwrap_or_else(|error| panic!("confined renamed target rejected: {error}"));
+
+        let outside =
+            tempfile::tempdir().unwrap_or_else(|error| panic!("create outside directory: {error}"));
+        let kept = outside.path().join("kept.txt");
+        std::fs::write(&kept, b"kept\n").unwrap_or_else(|error| panic!("write kept file: {error}"));
+        symlink(&kept, root.join("linked.txt"))
+            .unwrap_or_else(|error| panic!("create linked target: {error}"));
+        let error = policy
+            .verify_renamed_target(&root.join("linked.txt"))
+            .err()
+            .unwrap_or_else(|| panic!("symlinked renamed target accepted"));
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "unexpected error: {error:?}"
+        );
+
+        let error = policy
+            .verify_renamed_target(&kept)
+            .err()
+            .unwrap_or_else(|| panic!("renamed target outside the root accepted"));
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_write_fallback_rechecks_target_identity_before_rename() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let target = directory.path().join("guarded.txt");
+        std::fs::write(&target, b"original\n")
+            .unwrap_or_else(|error| panic!("write guarded file: {error}"));
+        let handle =
+            File::open(&target).unwrap_or_else(|error| panic!("open guarded file: {error}"));
+        let identity =
+            file_identity(&handle).unwrap_or_else(|error| panic!("identify guarded file: {error}"));
+        drop(handle);
+        let rechecked =
+            File::open(&target).unwrap_or_else(|error| panic!("reopen guarded file: {error}"));
+        assert_eq!(
+            file_identity(&rechecked)
+                .unwrap_or_else(|error| panic!("re-identify guarded file: {error}")),
+            identity,
+            "an unchanged file must match its captured identity"
+        );
+
+        let created = verify_rename_target_fallback(&target, Some(identity))
+            .unwrap_or_else(|error| panic!("unchanged target refused: {error}"));
+        assert!(!created);
+        let created = verify_rename_target_fallback(&target, None)
+            .unwrap_or_else(|error| panic!("target without identity refused: {error}"));
+        assert!(!created);
+        let created = verify_rename_target_fallback(&directory.path().join("absent.txt"), None)
+            .unwrap_or_else(|error| panic!("absent target refused: {error}"));
+        assert!(created);
+
+        // Replacing the entry with a different inode is a conflict even
+        // though the name still names a regular file: the replacement
+        // coexisted with the pinned file, so its inode is distinct.
+        let replacement = directory.path().join("replacement.txt");
+        std::fs::write(&replacement, b"replacement\n")
+            .unwrap_or_else(|error| panic!("write replacement file: {error}"));
+        std::fs::remove_file(&target)
+            .unwrap_or_else(|error| panic!("remove guarded file: {error}"));
+        std::fs::rename(&replacement, &target)
+            .unwrap_or_else(|error| panic!("move replacement into place: {error}"));
+        let error = verify_rename_target_fallback(&target, Some(identity))
+            .err()
+            .unwrap_or_else(|| panic!("changed target accepted"));
+        assert!(
+            matches!(error, HermesError::Conflict(_)),
+            "unexpected error: {error:?}"
+        );
+
+        let linked = directory.path().join("linked.txt");
+        symlink(&target, &linked).unwrap_or_else(|error| panic!("create linked target: {error}"));
+        let error = verify_rename_target_fallback(&linked, None)
+            .err()
+            .unwrap_or_else(|| panic!("symlinked target accepted"));
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn verify_rename_target_fallback_reports_a_missing_pinned_target_as_conflict() {
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let pinned = directory.path().join("pinned.txt");
+        std::fs::write(&pinned, b"pinned\n")
+            .unwrap_or_else(|error| panic!("write pinned file: {error}"));
+        let handle =
+            File::open(&pinned).unwrap_or_else(|error| panic!("open pinned file: {error}"));
+        let identity =
+            file_identity(&handle).unwrap_or_else(|error| panic!("identify pinned file: {error}"));
+        drop(handle);
+
+        let missing = directory.path().join("missing.txt");
+        let error = verify_rename_target_fallback(&missing, Some(identity))
+            .err()
+            .unwrap_or_else(|| panic!("a vanished pinned target must be refused"));
+        assert_eq!(
+            error.to_string(),
+            removed_target_conflict(&missing).to_string()
+        );
+        let created = verify_rename_target_fallback(&missing, None)
+            .unwrap_or_else(|error| panic!("missing unpinned target refused: {error}"));
+        assert!(created, "an unpinned write may create its target");
     }
 }

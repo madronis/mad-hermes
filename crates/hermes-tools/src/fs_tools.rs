@@ -9,13 +9,18 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
+#[cfg(any(windows, test))]
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 
 use hermes_core::{HermesError, HermesHome, HermesResult};
+#[cfg(not(unix))]
+use hermes_security::file_identity;
 use hermes_security::{
     OutboundPathDenial, OutboundSafetyPolicy, PathPolicy, check_raw_path,
     strip_windows_verbatim_drive,
@@ -73,6 +78,9 @@ const SEARCH_MAX_SCANNED_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum size of one file replaced by `patch_file`.
 const PATCH_FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Maximum complete-content size accepted by `write_file`.
+const WRITE_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Maximum direct sibling profiles discovered beneath one Hermes root.
 const MAX_DISCOVERED_HERMES_PROFILES: usize = 256;
 
@@ -93,10 +101,10 @@ pub(crate) fn file_safety_policy_for(
     workspace_root: &Path,
     hermes_home: &HermesHome,
 ) -> Result<OutboundSafetyPolicy, OutboundPathDenial> {
-    let normalized_root = strip_windows_verbatim_drive(workspace_root);
+    let normalized_root = normalized_workspace_root(workspace_root);
     let workspace_root = normalized_root.as_path();
     let hermes_root = strip_windows_verbatim_drive(hermes_home.root());
-    let home = environment_path("HOME").map(|path| strip_windows_verbatim_drive(&path));
+    let home = home_environment_path();
     let configured_hermes_home =
         environment_path("HERMES_HOME").map(|path| strip_windows_verbatim_drive(&path));
     let default_hermes_home = home.as_ref().map(|path| path.join(".hermes"));
@@ -110,7 +118,7 @@ pub(crate) fn file_safety_policy_for(
     push_unique_hermes_root(&mut hermes_roots, &workspace_root.join(".hermes"));
     let workspace_is_hermes_home = workspace_root
         .file_name()
-        .is_some_and(|name| name == OsStr::new(".hermes"))
+        .is_some_and(|name| component_matches_name(name, ".hermes"))
         || workspace_root_is_hermes_profile(workspace_root)
         || configured_hermes_home
             .as_ref()
@@ -145,10 +153,109 @@ pub(crate) fn file_safety_policy_for(
     Ok(OutboundSafetyPolicy::new(homes, hermes_roots))
 }
 
+/// Reduce a workspace root to the plain drive form every path guard compares.
+fn normalized_workspace_root(root: &Path) -> PathBuf {
+    strip_windows_verbatim_drive(root)
+}
+
 fn environment_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+/// Resolve the operator home directory, including Windows fallbacks.
+///
+/// `HOME` wins when set. On Windows, `USERPROFILE` is used next, then
+/// `HOMEDRIVE` joined with `HOMEPATH`, so the default Hermes store and its
+/// sibling profiles stay protected even when the POSIX-style variable is
+/// absent. Verbatim prefixes are removed before the value becomes a policy
+/// root.
+fn home_environment_path() -> Option<PathBuf> {
+    if let Some(home) = environment_path("HOME") {
+        return Some(strip_windows_verbatim_drive(&home));
+    }
+    #[cfg(windows)]
+    {
+        let user_profile = environment_path("USERPROFILE");
+        let home_drive = environment_path("HOMEDRIVE");
+        let home_path = environment_path("HOMEPATH");
+        windows_profile_home(
+            user_profile.as_deref(),
+            home_drive.as_deref(),
+            home_path.as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Apply the Windows profile-home fallback order to explicit components.
+///
+/// `HOMEDRIVE` and `HOMEPATH` are joined into a root-anchored path
+/// (`D:` + `\Users\runner` -> `D:\Users\runner`): pushing the profile path's
+/// normal components onto the bare drive produced the drive-relative
+/// `D:Users\runner`, which resolves against whatever directory the process
+/// holds on that drive instead of the profile root. Both `D:` and `D:\`
+/// drive spellings and profile paths with or without a leading separator are
+/// accepted; `..` segments are refused outright rather than silently dropped.
+/// The segments are processed as Windows-style text regardless of the host
+/// platform, so the joined spelling is identical everywhere.
+#[cfg(any(windows, test))]
+fn windows_profile_home(
+    user_profile: Option<&Path>,
+    home_drive: Option<&Path>,
+    home_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(profile) = user_profile {
+        return Some(strip_windows_verbatim_drive(profile));
+    }
+    let (Some(drive), Some(path)) = (home_drive, home_path) else {
+        return None;
+    };
+    let drive = strip_windows_verbatim_drive(drive);
+    let drive = drive.to_str()?;
+    let path = path.to_str()?;
+    let drive = drive.trim_end_matches(['\\', '/']);
+    let drive_bytes = drive.as_bytes();
+    if drive_bytes.len() != 2 || !drive_bytes[0].is_ascii_alphabetic() || drive_bytes[1] != b':' {
+        return None;
+    }
+    let mut combined = OsString::from(drive);
+    combined.push("\\");
+    let mut wrote_segment = false;
+    for segment in path.split(['\\', '/']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        if wrote_segment {
+            combined.push("\\");
+        }
+        combined.push(segment);
+        wrote_segment = true;
+    }
+    if !wrote_segment {
+        return None;
+    }
+    Some(PathBuf::from(combined))
+}
+
+/// Compare one path component against a fixed name using platform semantics.
+fn component_matches_name(name: &OsStr, expected: &str) -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        name.to_str()
+            .is_some_and(|text| text.eq_ignore_ascii_case(expected))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        name == OsStr::new(expected)
+    }
 }
 
 fn push_unique_hermes_root(roots: &mut Vec<PathBuf>, candidate: &Path) {
@@ -167,8 +274,8 @@ fn workspace_root_is_hermes_profile(workspace_root: &Path) -> bool {
         })
         .collect::<Vec<_>>();
     components.windows(3).any(|window| {
-        window[0] == OsStr::new(".hermes")
-            && window[1] == OsStr::new("profiles")
+        component_matches_name(window[0], ".hermes")
+            && component_matches_name(window[1], "profiles")
             && !window[2].is_empty()
     })
 }
@@ -177,7 +284,10 @@ fn workspace_root_is_hermes_profile(workspace_root: &Path) -> bool {
 /// `<base>/profiles/<name>`.
 fn parent_hermes_base_root(path: &Path) -> Option<PathBuf> {
     let profiles_dir = path.parent()?;
-    if profiles_dir.file_name() == Some(OsStr::new("profiles")) {
+    if profiles_dir
+        .file_name()
+        .is_some_and(|name| component_matches_name(name, "profiles"))
+    {
         profiles_dir.parent().map(Path::to_path_buf)
     } else {
         None
@@ -230,7 +340,7 @@ fn anchor_requested_path(
     if requested.is_absolute() {
         return Ok(requested.to_path_buf());
     }
-    Ok(strip_windows_verbatim_drive(workspace_root).join(requested))
+    Ok(normalized_workspace_root(workspace_root).join(requested))
 }
 
 fn file_safety_error(denial: OutboundPathDenial) -> HermesError {
@@ -327,23 +437,26 @@ impl Tool for ReadFileTool {
             .into());
         }
 
-        let anchored_path = anchor_requested_path(&ctx.workspace_root, Path::new(&requested_path))
-            .map_err(file_safety_error)?;
-        let (file, resolved) = {
-            let safety_policy = file_safety_policy_for(&ctx.workspace_root, &ctx.hermes_home)
+        let workspace_root = ctx.workspace_root.clone();
+        let path_policy = ctx.path_policy.clone();
+        let hermes_home = ctx.hermes_home.clone();
+        let (page, resolved) = tokio::task::spawn_blocking(move || -> HermesResult<_> {
+            let anchored_path = anchor_requested_path(&workspace_root, Path::new(&requested_path))
                 .map_err(file_safety_error)?;
+            let safety_policy =
+                file_safety_policy_for(&workspace_root, &hermes_home).map_err(file_safety_error)?;
             safety_policy
                 .check_read_path(&anchored_path)
                 .map_err(file_safety_error)?;
-            let (file, resolved) = ctx
-                .path_policy
-                .open_read_resolved(Path::new(&requested_path))?;
+            let (file, resolved) = path_policy.open_read_resolved(Path::new(&requested_path))?;
             safety_policy
-                .check_read_path(&resolved)
+                .check_read_path(&strip_windows_verbatim_drive(&resolved))
                 .map_err(file_safety_error)?;
-            (file, resolved)
-        };
-        let page = read_file_page(file, offset, limit)?;
+            let page = read_file_page(file, &resolved, offset, limit)?;
+            Ok((page, resolved))
+        })
+        .await
+        .map_err(|error| HermesError::Tool(format!("read_file worker task failed: {error}")))??;
 
         let metadata = json!({
             "path": resolved.display().to_string(),
@@ -367,6 +480,7 @@ impl Tool for ReadFileTool {
 }
 
 /// One completed page of line-addressed output plus scan statistics.
+#[derive(Debug)]
 struct ReadFilePage {
     output: String,
     lines_returned: usize,
@@ -393,7 +507,18 @@ struct LineRead {
 }
 
 /// Stream a confined file line-by-line under scan, line, and output bounds.
-fn read_file_page(file: File, offset: usize, limit: usize) -> HermesResult<ReadFilePage> {
+fn read_file_page(
+    file: File,
+    resolved: &Path,
+    offset: usize,
+    limit: usize,
+) -> HermesResult<ReadFilePage> {
+    if !file.metadata()?.is_file() {
+        return Err(HermesError::Validation(format!(
+            "read target '{}' is not a regular file",
+            resolved.display()
+        )));
+    }
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut output = String::new();
@@ -606,37 +731,50 @@ impl Tool for WriteFileTool {
         let content = required_string(&args, "content")?;
         let anchored_path = anchor_requested_path(&ctx.workspace_root, Path::new(&requested_path))
             .map_err(file_safety_error)?;
-        let safety_policy = file_safety_policy_for(&ctx.workspace_root, &ctx.hermes_home)
-            .map_err(file_safety_error)?;
-        safety_policy
-            .check_write_path(&anchored_path)
-            .map_err(file_safety_error)?;
-        let resolved_target = ctx.path_policy.check_write(Path::new(&requested_path))?;
-        safety_policy
-            .check_write_path(&resolved_target)
-            .map_err(file_safety_error)?;
-        if count_redacted_placeholders(content.as_bytes()) > 0 {
-            let previous = match ctx.path_policy.open_read(Path::new(&requested_path)) {
-                Ok(file) => {
-                    let mut buf = Vec::new();
-                    std::io::Read::take(file, 16 * 1024 * 1024).read_to_end(&mut buf)?;
-                    buf
-                }
-                Err(HermesError::Io(ref error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                    Vec::new()
-                }
-                Err(HermesError::NotFound(_)) => Vec::new(),
-                Err(error) => return Err(error),
-            };
-            refuse_new_redacted_placeholder(&resolved_target, &previous, content.as_bytes())?;
+        let content_len = u64::try_from(content.len()).unwrap_or(u64::MAX);
+        if content_len > WRITE_FILE_MAX_BYTES {
+            return Err(HermesError::Validation(format!(
+                "write target '{}' exceeds the {WRITE_FILE_MAX_BYTES}-byte write limit",
+                anchored_path.display()
+            )));
         }
-        let outcome = ctx.path_policy.write_atomic_with_status(
-            Path::new(&requested_path),
-            content.as_bytes(),
-            true,
-        )?;
 
+        let workspace_root = ctx.workspace_root.clone();
+        let path_policy = ctx.path_policy.clone();
+        let hermes_home = ctx.hermes_home.clone();
         let bytes_written = content.len();
+        let needs_previous = count_redacted_placeholders(content.as_bytes()) > 0;
+        let outcome = tokio::task::spawn_blocking(move || -> HermesResult<_> {
+            let safety_policy =
+                file_safety_policy_for(&workspace_root, &hermes_home).map_err(file_safety_error)?;
+            safety_policy
+                .check_write_path(&anchored_path)
+                .map_err(file_safety_error)?;
+            let outcome = path_policy.write_atomic_with_verified_target(
+                Path::new(&requested_path),
+                content.as_bytes(),
+                true,
+                needs_previous.then_some(WRITE_FILE_MAX_BYTES),
+                |resolved, previous| {
+                    let resolved = strip_windows_verbatim_drive(resolved);
+                    safety_policy
+                        .check_write_path(&resolved)
+                        .map_err(file_safety_error)?;
+                    if needs_previous {
+                        refuse_new_redacted_placeholder(
+                            &resolved,
+                            previous.unwrap_or_default(),
+                            content.as_bytes(),
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(outcome)
+        })
+        .await
+        .map_err(|error| HermesError::Tool(format!("write_file worker task failed: {error}")))??;
+
         Ok(ToolResult {
             output: format!("wrote {bytes_written} bytes to {}", outcome.path.display()),
             is_error: false,
@@ -714,41 +852,63 @@ impl Tool for PatchFileTool {
         let anchored_path = anchor_requested_path(&ctx.workspace_root, Path::new(&requested_path))
             .map_err(file_safety_error)?;
 
-        let safety_policy = file_safety_policy_for(&ctx.workspace_root, &ctx.hermes_home)
-            .map_err(file_safety_error)?;
-        safety_policy
-            .check_read_path(&anchored_path)
-            .map_err(file_safety_error)?;
-        safety_policy
-            .check_write_path(&anchored_path)
-            .map_err(file_safety_error)?;
-        let resolved_target = ctx.path_policy.check_read(Path::new(&requested_path))?;
-        safety_policy
-            .check_read_path(&resolved_target)
-            .map_err(file_safety_error)?;
-        safety_policy
-            .check_write_path(&resolved_target)
-            .map_err(file_safety_error)?;
+        let workspace_root = ctx.workspace_root.clone();
+        let path_policy = ctx.path_policy.clone();
+        let hermes_home = ctx.hermes_home.clone();
+        let (resolved, bytes_written, replacements, fuzzy) =
+            tokio::task::spawn_blocking(move || -> HermesResult<_> {
+                let safety_policy = file_safety_policy_for(&workspace_root, &hermes_home)
+                    .map_err(file_safety_error)?;
+                safety_policy
+                    .check_read_path(&anchored_path)
+                    .map_err(file_safety_error)?;
+                safety_policy
+                    .check_write_path(&anchored_path)
+                    .map_err(file_safety_error)?;
+                refuse_new_redacted_placeholder(
+                    &anchored_path,
+                    old_text.as_bytes(),
+                    new_text.as_bytes(),
+                )?;
+                let resolved_target = path_policy.check_read(Path::new(&requested_path))?;
+                safety_policy
+                    .check_read_path(&strip_windows_verbatim_drive(&resolved_target))
+                    .map_err(file_safety_error)?;
+                safety_policy
+                    .check_write_path(&strip_windows_verbatim_drive(&resolved_target))
+                    .map_err(file_safety_error)?;
 
-        let mut summary = None;
-        let (resolved, bytes_written) = ctx.path_policy.update_file_atomic_bounded(
-            Path::new(&requested_path),
-            PATCH_FILE_MAX_BYTES,
-            |resolved, raw_bytes| {
-                safety_policy
-                    .check_read_path(resolved)
-                    .map_err(file_safety_error)?;
-                safety_policy
-                    .check_write_path(resolved)
-                    .map_err(file_safety_error)?;
-                let (updated, replacements, fuzzy) =
-                    patch_contents(resolved, raw_bytes, &old_text, &new_text, replace_all)?;
-                refuse_new_redacted_placeholder(resolved, raw_bytes, &updated)?;
-                summary = Some((replacements, fuzzy));
-                Ok(updated)
-            },
-        )?;
-        let (replacements, fuzzy) = summary.unwrap_or((0, false));
+                let mut summary = None;
+                let (resolved, bytes_written) = path_policy.update_file_atomic_bounded(
+                    Path::new(&requested_path),
+                    PATCH_FILE_MAX_BYTES,
+                    |resolved, raw_bytes| {
+                        let resolved = strip_windows_verbatim_drive(resolved);
+                        safety_policy
+                            .check_read_path(&resolved)
+                            .map_err(file_safety_error)?;
+                        safety_policy
+                            .check_write_path(&resolved)
+                            .map_err(file_safety_error)?;
+                        let (updated, replacements, fuzzy) = patch_contents(
+                            &resolved,
+                            raw_bytes,
+                            &old_text,
+                            &new_text,
+                            replace_all,
+                        )?;
+                        refuse_new_redacted_placeholder(&resolved, raw_bytes, &updated)?;
+                        summary = Some((replacements, fuzzy));
+                        Ok(updated)
+                    },
+                )?;
+                let (replacements, fuzzy) = summary.unwrap_or((0, false));
+                Ok((resolved, bytes_written, replacements, fuzzy))
+            })
+            .await
+            .map_err(|error| {
+                HermesError::Tool(format!("patch_file worker task failed: {error}"))
+            })??;
 
         Ok(ToolResult {
             output: format!(
@@ -1200,11 +1360,12 @@ impl GlobPattern {
                 "glob pattern exceeds the {GLOB_MAX_PATTERN_BYTES}-byte limit"
             )));
         }
-        let matcher = Regex::new(&glob_to_regex(source)).map_err(|error| {
+        let normalized = source.replace('\\', "/");
+        let matcher = Regex::new(&glob_to_regex(&normalized)).map_err(|error| {
             ToolError::InvalidArguments(format!("invalid glob pattern '{source}': {error}"))
         })?;
         Ok(Self {
-            source: source.to_owned(),
+            source: normalized,
             matcher,
         })
     }
@@ -1316,6 +1477,90 @@ impl SearchResults {
     }
 }
 
+/// Resolve one visited file's canonical location and confirm it still names
+/// the descriptor the walker opened while staying inside the canonical
+/// workspace root.
+///
+/// The file-safety guard denies sensitive locations but does not confine
+/// reads to the workspace, so confinement is asserted separately: the
+/// canonical location must start with `canonical_root`, which the caller
+/// computed from the pinned workspace root once, reduced to its plain drive
+/// form. The opened descriptor is then compared against the canonical path
+/// through the strongest file identity the platform exposes, so a
+/// concurrent rename or hard-link swap cannot make the checks approve one
+/// file while the already-open descriptor reads another.
+fn resolve_confined_visited_file(
+    file: &File,
+    candidate: &Path,
+    canonical_root: &Path,
+) -> Option<PathBuf> {
+    let resolved = match std::fs::canonicalize(candidate) {
+        Ok(resolved) => strip_windows_verbatim_drive(&resolved),
+        Err(error) => {
+            tracing::warn!(
+                path = %candidate.display(),
+                %error,
+                "skipping search file whose resolved target cannot be checked"
+            );
+            return None;
+        }
+    };
+    if !resolved.starts_with(canonical_root) {
+        tracing::warn!(
+            path = %candidate.display(),
+            "skipping search file outside the workspace root"
+        );
+        return None;
+    }
+    if !visited_file_identity_matches(file, &resolved) {
+        tracing::warn!(
+            path = %candidate.display(),
+            "skipping search file replaced while walking"
+        );
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Compare the walker's opened descriptor against the canonical path's
+/// freshly opened handle, using the strongest file identity the platform
+/// exposes.
+///
+/// Unix compares device and inode numbers from metadata without reopening
+/// the path, so an entry swapped for a FIFO cannot stall the search. Windows
+/// compares the operating-system identity of the open descriptor and a
+/// freshly opened handle for the canonical path. Any failure to open or
+/// identify either side reports a mismatch so the caller skips the file.
+fn visited_file_identity_matches(file: &File, resolved: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(open_meta) = file.metadata() else {
+            return false;
+        };
+        let Ok(path_meta) = std::fs::metadata(resolved) else {
+            return false;
+        };
+        open_meta.is_file()
+            && path_meta.is_file()
+            && open_meta.dev() == path_meta.dev()
+            && open_meta.ino() == path_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(open_identity) = file_identity(file) else {
+            return false;
+        };
+        let Ok(path_handle) = File::open(resolved) else {
+            return false;
+        };
+        let Ok(path_identity) = file_identity(&path_handle) else {
+            return false;
+        };
+        open_identity == path_identity
+    }
+}
+
 /// Search files synchronously while enforcing visit, read, and output bounds.
 fn search_files_blocking(
     path_policy: &PathPolicy,
@@ -1326,9 +1571,39 @@ fn search_files_blocking(
     let mut results = SearchResults::default();
     let mut files_scanned: usize = 0;
     let mut bytes_scanned: u64 = 0;
-    let workspace_root = path_policy.root().to_path_buf();
+    let workspace_root = normalized_workspace_root(path_policy.root());
     let safety_policy =
         file_safety_policy_for(&workspace_root, hermes_home).map_err(file_safety_error)?;
+    // The file-safety guard denies sensitive locations; it does not confine
+    // reads to the workspace. Every visited file is additionally checked
+    // against this canonical workspace root, resolved once before walking.
+    let canonical_workspace_root =
+        strip_windows_verbatim_drive(&std::fs::canonicalize(path_policy.root())?);
+    let anchored_start = anchor_requested_path(&workspace_root, Path::new(requested_path))
+        .map_err(file_safety_error)?;
+    if let Err(denial) =
+        safety_policy.check_read_path(&strip_windows_verbatim_drive(&anchored_start))
+    {
+        // The pinned workspace root is the confinement anchor every visited
+        // file is checked against. When that root is also a Hermes home, the
+        // store guard reports the root itself, and when it overlaps a
+        // configured home or Hermes root the guard reports a broad root;
+        // every file beneath it is still checked individually, so the
+        // workspace root tolerates both denials. A broad root with no normal
+        // component (`/`, `C:\`) is a filesystem root and stays refused, as
+        // does any narrower start the guard refuses.
+        let root_is_workspace = anchored_start.components().eq(workspace_root.components());
+        let root_denial_tolerated = match denial {
+            OutboundPathDenial::HermesCredentialStore => true,
+            OutboundPathDenial::BroadRoot => anchored_start
+                .components()
+                .any(|component| matches!(component, Component::Normal(_))),
+            _ => false,
+        };
+        if !root_is_workspace || !root_denial_tolerated {
+            return Err(file_safety_error(denial));
+        }
+    }
     let root = path_policy.walk_files_read(
         Path::new(requested_path),
         is_skipped_directory_name,
@@ -1339,10 +1614,23 @@ fn search_files_blocking(
                 results.truncated = true;
                 return Ok(ControlFlow::Break(()));
             }
-            if safety_policy.check_read_path(&candidate).is_err() {
+            let plain_candidate = strip_windows_verbatim_drive(&candidate);
+            if safety_policy.check_read_path(&plain_candidate).is_err() {
                 tracing::warn!(
                     path = %display_path.display(),
                     "skipping search file refused by file-safety guard"
+                );
+                return Ok(ControlFlow::Continue(()));
+            }
+            let Some(resolved) =
+                resolve_confined_visited_file(&file, &plain_candidate, &canonical_workspace_root)
+            else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            if safety_policy.check_read_path(&resolved).is_err() {
+                tracing::warn!(
+                    path = %display_path.display(),
+                    "skipping search file whose resolved target is refused by file-safety guard"
                 );
                 return Ok(ControlFlow::Continue(()));
             }
@@ -1404,6 +1692,10 @@ fn search_files_only(
 }
 
 /// Search one file's lines and append hits plus optional context lines.
+///
+/// Context is streamed one line at a time: at most `context_lines` unemitted
+/// preceding lines are retained, and following context is drained by a counter,
+/// so memory is independent of the file's line count.
 fn search_content_file(
     display_path: &Path,
     file: File,
@@ -1423,6 +1715,13 @@ fn search_content_file(
             return ControlFlow::Continue(());
         }
     };
+    if !metadata.is_file() {
+        tracing::warn!(
+            path = %display_path.display(),
+            "skipping search target that is not a regular file"
+        );
+        return ControlFlow::Continue(());
+    }
     if metadata.len() > SEARCH_MAX_FILE_BYTES {
         tracing::warn!(
             path = %display_path.display(),
@@ -1460,38 +1759,106 @@ fn search_content_file(
         return ControlFlow::Break(());
     }
     let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
+    let mut before_context: VecDeque<(usize, &str)> = VecDeque::with_capacity(spec.context_lines);
+    let mut after_remaining = 0_usize;
     let mut emitted_through: Option<usize> = None;
-    for (index, line) in lines.iter().enumerate() {
-        if !regex.is_match(line) {
-            continue;
-        }
-        let hit_limit = results.record_match();
-        let start = index.saturating_sub(spec.context_lines);
-        let end = index
-            .saturating_add(spec.context_lines)
-            .min(lines.len().saturating_sub(1));
-        let from = match emitted_through {
-            Some(last) if last >= start => last.saturating_add(1),
-            _ => start,
-        };
-        for line_index in from..=end {
-            let Some(context) = lines.get(line_index) else {
-                continue;
-            };
-            if results
-                .push_entry(display_path, line_index.saturating_add(1), context)
-                .is_break()
+    let mut hit_limit_reached = false;
+    for (index, line) in text.lines().enumerate() {
+        if hit_limit_reached {
+            if after_remaining == 0 {
+                break;
+            }
+            if emit_search_line(results, display_path, index, line, &mut emitted_through).is_break()
             {
                 return ControlFlow::Break(());
             }
+            after_remaining = after_remaining.saturating_sub(1);
+            continue;
         }
-        emitted_through = Some(end);
-        if hit_limit {
+        if regex.is_match(line) {
+            let hit_limit = results.record_match();
+            if emit_search_match(
+                results,
+                display_path,
+                index,
+                line,
+                &before_context,
+                &mut emitted_through,
+            )
+            .is_break()
+            {
+                return ControlFlow::Break(());
+            }
+            after_remaining = spec.context_lines;
+            if hit_limit {
+                if after_remaining == 0 {
+                    return ControlFlow::Break(());
+                }
+                hit_limit_reached = true;
+                continue;
+            }
+        } else if after_remaining > 0 {
+            if emit_search_line(results, display_path, index, line, &mut emitted_through).is_break()
+            {
+                return ControlFlow::Break(());
+            }
+            after_remaining = after_remaining.saturating_sub(1);
+        }
+        if spec.context_lines > 0 {
+            if before_context.len() >= spec.context_lines {
+                before_context.pop_front();
+            }
+            before_context.push_back((index, line));
+        }
+    }
+    if hit_limit_reached {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    }
+}
+
+/// Append one hit plus any buffered preceding context, skipping duplicates.
+fn emit_search_match(
+    results: &mut SearchResults,
+    display_path: &Path,
+    line_index: usize,
+    line: &str,
+    before_context: &VecDeque<(usize, &str)>,
+    emitted_through: &mut Option<usize>,
+) -> ControlFlow<()> {
+    for (context_index, context) in before_context {
+        if emit_search_line(
+            results,
+            display_path,
+            *context_index,
+            context,
+            emitted_through,
+        )
+        .is_break()
+        {
             return ControlFlow::Break(());
         }
     }
-    ControlFlow::Continue(())
+    emit_search_line(results, display_path, line_index, line, emitted_through)
+}
+
+/// Append one search line unless it was already emitted as earlier context.
+fn emit_search_line(
+    results: &mut SearchResults,
+    display_path: &Path,
+    line_index: usize,
+    line: &str,
+    emitted_through: &mut Option<usize>,
+) -> ControlFlow<()> {
+    if emitted_through.is_some_and(|last| line_index <= last) {
+        return ControlFlow::Continue(());
+    }
+    let flow = results.push_entry(display_path, line_index.saturating_add(1), line);
+    if flow.is_continue() {
+        *emitted_through = Some(line_index);
+    }
+    flow
 }
 
 /// Extract the required string field `key`.
@@ -1566,8 +1933,9 @@ fn patch_or_query_string(args: &Value, key: &str, alias: &str) -> Result<String,
 
 /// Return `true` for directory names excluded from recursive searches.
 fn is_skipped_directory_name(name: &OsStr) -> bool {
-    name.to_str()
-        .is_some_and(|text| matches!(text, ".git" | "target" | "node_modules"))
+    [".git", "target", "node_modules"]
+        .iter()
+        .any(|expected| component_matches_name(name, expected))
 }
 
 /// Clip `value` to at most `max_len` bytes without splitting a UTF-8 code point.
@@ -2691,5 +3059,455 @@ mod tests {
         } else {
             std::fs::set_permissions(&profiles, original_permissions).unwrap();
         }
+    }
+
+    #[test]
+    fn workspace_roots_are_reduced_to_plain_drive_form_for_search_matching() {
+        let verbatim = Path::new(r"\\?\C:\Users\runner\workspace");
+        assert_eq!(
+            normalized_workspace_root(verbatim),
+            PathBuf::from(r"C:\Users\runner\workspace")
+        );
+        #[cfg(windows)]
+        {
+            let hermes = HermesHome::new(Path::new(r"C:\Users\runner\.hermes"), "default").unwrap();
+            let policy = file_safety_policy_for(verbatim, &hermes).unwrap();
+            assert_eq!(
+                policy.check_write_path(Path::new(r"C:\Users\runner\workspace")),
+                Err(OutboundPathDenial::BroadRoot)
+            );
+        }
+    }
+
+    #[test]
+    fn windows_profile_home_fallbacks_strip_verbatim_prefixes() {
+        assert_eq!(
+            windows_profile_home(Some(Path::new(r"\\?\C:\Users\runner")), None, None),
+            Some(PathBuf::from(r"C:\Users\runner"))
+        );
+        let combined = windows_profile_home(
+            None,
+            Some(Path::new("D:")),
+            Some(Path::new(r"\Users\runner")),
+        )
+        .unwrap();
+        assert_eq!(&*combined.to_string_lossy(), r"D:\Users\runner");
+        assert_eq!(windows_profile_home(None, None, Some(Path::new("x"))), None);
+    }
+
+    #[test]
+    fn windows_profile_home_joins_drive_and_path_root_anchored() {
+        // A bare drive joined with a leading-separator profile path must stay
+        // root anchored, never drive relative (`D:Users\runner`).
+        let combined = windows_profile_home(
+            None,
+            Some(Path::new("D:")),
+            Some(Path::new(r"\Users\runner")),
+        )
+        .unwrap();
+        assert_eq!(&*combined.to_string_lossy(), r"D:\Users\runner");
+
+        for (drive, path) in [
+            (r"D:\", r"\Users\runner"),
+            ("D:", r"Users\runner"),
+            (r"D:\", r"Users\runner"),
+        ] {
+            let combined =
+                windows_profile_home(None, Some(Path::new(drive)), Some(Path::new(path)))
+                    .unwrap_or_else(|| panic!("combine drive {drive} with path {path}"));
+            assert_eq!(&*combined.to_string_lossy(), r"D:\Users\runner");
+        }
+
+        assert_eq!(
+            windows_profile_home(
+                None,
+                Some(Path::new("D:")),
+                Some(Path::new(r"\Users\runner\..\admin"))
+            ),
+            None,
+            "parent traversal must be refused"
+        );
+        assert_eq!(
+            windows_profile_home(None, Some(Path::new("D:")), Some(Path::new(r"\"))),
+            None,
+            "empty profile path must be refused"
+        );
+        assert_eq!(
+            windows_profile_home(
+                None,
+                Some(Path::new(r"\\server\share")),
+                Some(Path::new(r"\u"))
+            ),
+            None,
+            "non-drive roots must be refused"
+        );
+    }
+
+    #[test]
+    fn visited_files_resolve_only_inside_the_canonical_workspace_root() {
+        let directory = TempDir::new().unwrap();
+        let sibling = TempDir::new().unwrap();
+        let inside_file = directory.path().join("inside.txt");
+        std::fs::write(&inside_file, "needle inside\n").unwrap();
+        let outside_file = sibling.path().join("outside.txt");
+        std::fs::write(&outside_file, "needle outside\n").unwrap();
+        let canonical_root =
+            strip_windows_verbatim_drive(&std::fs::canonicalize(directory.path()).unwrap());
+
+        let handle = File::open(&inside_file).unwrap();
+        let resolved =
+            resolve_confined_visited_file(&handle, &inside_file, &canonical_root).unwrap();
+        assert_eq!(
+            resolved,
+            strip_windows_verbatim_drive(&std::fs::canonicalize(&inside_file).unwrap())
+        );
+
+        // A canonical location outside the workspace root is skipped even
+        // though the file itself is readable.
+        let outside_handle = File::open(&outside_file).unwrap();
+        assert!(
+            resolve_confined_visited_file(&outside_handle, &outside_file, &canonical_root)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn visited_files_must_keep_the_identity_of_the_opened_descriptor() {
+        let directory = TempDir::new().unwrap();
+        let canonical_root =
+            strip_windows_verbatim_drive(&std::fs::canonicalize(directory.path()).unwrap());
+        let swapped = directory.path().join("swapped.txt");
+        std::fs::write(&swapped, "original\n").unwrap();
+        let replacement = directory.path().join("replacement.txt");
+        std::fs::write(&replacement, "replacement\n").unwrap();
+
+        // The walker opened one file while the path now names another: the
+        // rename or hard-link swap must be refused instead of read.
+        let opened = File::open(&replacement).unwrap();
+        assert!(resolve_confined_visited_file(&opened, &swapped, &canonical_root).is_none());
+
+        // A hard link still names the opened inode and keeps resolving.
+        let linked = directory.path().join("linked.txt");
+        std::fs::hard_link(&swapped, &linked).unwrap();
+        let original = File::open(&swapped).unwrap();
+        let resolved = resolve_confined_visited_file(&original, &linked, &canonical_root).unwrap();
+        assert_eq!(
+            resolved,
+            strip_windows_verbatim_drive(&std::fs::canonicalize(&linked).unwrap())
+        );
+    }
+
+    #[test]
+    fn directory_name_matching_uses_platform_case_rules() {
+        assert!(component_matches_name(OsStr::new(".git"), ".git"));
+        assert!(component_matches_name(
+            OsStr::new("node_modules"),
+            "node_modules"
+        ));
+        assert!(is_skipped_directory_name(OsStr::new("target")));
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(component_matches_name(OsStr::new(".GIT"), ".git"));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        assert!(!component_matches_name(OsStr::new(".GIT"), ".git"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_files_never_follows_workspace_symlinks_into_protected_files() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        std::fs::create_dir_all(directory.path().join(".ssh")).unwrap();
+        std::fs::create_dir_all(directory.path().join("docs")).unwrap();
+        std::fs::write(directory.path().join(".env"), "needle ENV_SECRET_MARKER\n").unwrap();
+        std::fs::write(
+            directory.path().join(".ssh/id_rsa"),
+            "needle KEY_SECRET_MARKER\n",
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("notes.txt"), "needle safe note\n").unwrap();
+        symlink("../.env", directory.path().join("docs/notes.txt")).unwrap();
+        symlink("../.ssh/id_rsa", directory.path().join("docs/id_rsa")).unwrap();
+
+        let result = SearchFilesTool::new()
+            .execute(json!({ "pattern": "needle" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["hits"], 1);
+        assert!(result.output.contains("notes.txt:1:"));
+        for forbidden in [
+            "ENV_SECRET_MARKER",
+            "KEY_SECRET_MARKER",
+            "docs/notes.txt",
+            "docs/id_rsa",
+        ] {
+            assert!(!result.output.contains(forbidden), "{}", result.output);
+        }
+
+        let error = SearchFilesTool::new()
+            .execute(json!({ "pattern": "needle", "path": ".ssh" }), &ctx)
+            .await
+            .unwrap_err();
+        assert_file_safety_error(&error);
+    }
+
+    #[tokio::test]
+    async fn search_files_streams_overlapping_context_lines_in_order() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        std::fs::write(
+            directory.path().join("ctx.txt"),
+            "l1\nl2\nneedle one\nl4\nl5\nneedle two\nl7\nl8\nl9\nneedle three\nl11\n",
+        )
+        .unwrap();
+
+        let result = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "needle", "path": "ctx.txt", "context_lines": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["hits"], 3);
+        assert_eq!(
+            result.output,
+            "ctx.txt:2:l2\nctx.txt:3:needle one\nctx.txt:4:l4\nctx.txt:5:l5\nctx.txt:6:needle two\nctx.txt:7:l7\nctx.txt:9:l9\nctx.txt:10:needle three\nctx.txt:11:l11"
+        );
+
+        std::fs::write(
+            directory.path().join("adjacent.txt"),
+            "a\nneedle\nneedle\nb\n",
+        )
+        .unwrap();
+        let adjacent = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "needle", "path": "adjacent.txt", "context_lines": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            adjacent.output,
+            "adjacent.txt:1:a\nadjacent.txt:2:needle\nadjacent.txt:3:needle\nadjacent.txt:4:b"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_files_accepts_windows_style_backslash_globs() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        std::fs::create_dir(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("src/foo.rs"), "needle\n").unwrap();
+        std::fs::write(directory.path().join("src/foo.txt"), "needle\n").unwrap();
+
+        let result = SearchFilesTool::new()
+            .execute(
+                json!({
+                    "pattern": "*",
+                    "target": "files",
+                    "file_glob": r"src\*.rs"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["hits"], 1);
+        assert!(
+            result.output.lines().any(|line| line == "src/foo.rs"),
+            "{}",
+            result.output
+        );
+        assert!(!result.output.contains("foo.txt"), "{}", result.output);
+    }
+
+    #[tokio::test]
+    async fn write_file_atomically_verifies_the_resolved_target_before_rename() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let target = directory.path().join("guarded.txt");
+        std::fs::write(&target, "original\n").unwrap();
+
+        let refusal = ctx
+            .path_policy
+            .write_atomic_with_verified_target(
+                Path::new("guarded.txt"),
+                b"replacement\n",
+                true,
+                Some(WRITE_FILE_MAX_BYTES),
+                |resolved, previous| {
+                    assert!(resolved.ends_with("guarded.txt"));
+                    assert_eq!(previous, Some(&b"original\n"[..]));
+                    Err(HermesError::Security("verified target refused".to_owned()))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(refusal, HermesError::Security(_)), "{refusal}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+
+        let outcome = ctx
+            .path_policy
+            .write_atomic_with_verified_target(
+                Path::new("guarded.txt"),
+                b"accepted\n",
+                true,
+                None,
+                |_, previous| {
+                    assert!(previous.is_none());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(outcome.path.ends_with("guarded.txt"));
+        assert!(!outcome.created);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "accepted\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_refuses_symlinked_targets_without_touching_the_destination() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        std::fs::write(directory.path().join("secret.txt"), "original secret\n").unwrap();
+        symlink("secret.txt", directory.path().join("alias.txt")).unwrap();
+
+        let error = WriteFileTool::new()
+            .execute(
+                json!({ "path": "alias.txt", "content": "replacement\n" }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("secret.txt")).unwrap(),
+            "original secret\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_file_rejects_placeholders_that_replace_real_values() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let target = directory.path().join("secrets.txt");
+        let original = "api_key=real-secret\nmarker=[REDACTED]\n";
+        std::fs::write(&target, original).unwrap();
+
+        let error = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "secrets.txt",
+                    "old_text": "real-secret",
+                    "new_text": "[REDACTED]"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Validation(message) if message.contains("[REDACTED]")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn write_file_bounds_content_and_redaction_scan_sizes() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+
+        let oversized = "x".repeat(usize::try_from(WRITE_FILE_MAX_BYTES).unwrap() + 1);
+        let error = WriteFileTool::new()
+            .execute(
+                json!({ "path": "oversized.txt", "content": oversized }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(!directory.path().join("oversized.txt").exists());
+
+        let existing = directory.path().join("large.txt");
+        let file = std::fs::File::create(&existing).unwrap();
+        file.set_len(WRITE_FILE_MAX_BYTES + 1).unwrap();
+        drop(file);
+        let error = WriteFileTool::new()
+            .execute(
+                json!({ "path": "large.txt", "content": "api_key=[REDACTED]\n" }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().len(),
+            WRITE_FILE_MAX_BYTES + 1
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_file_rejects_non_regular_targets() {
+        let directory = TempDir::new().unwrap();
+        let target = directory.path().join("folder");
+        std::fs::create_dir(&target).unwrap();
+        let file = std::fs::File::open(&target).unwrap();
+        let error = read_file_page(file, &target, 1, 10).unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn read_file_stops_cleanly_at_the_scan_bound() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let bounded = directory.path().join("bounded.txt");
+        let sparse = std::fs::File::create(&bounded).unwrap();
+        sparse
+            .set_len(u64::try_from(MAX_READ_SCAN_BYTES).unwrap() + 1)
+            .unwrap();
+        drop(sparse);
+
+        let result = ReadFileTool::new()
+            .execute(json!({ "path": "bounded.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["scan_truncated"], true);
+        assert_eq!(result.metadata["file_truncated"], true);
+        assert_eq!(result.metadata["total_lines"], 0);
+        assert_eq!(result.metadata["truncated"], true);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_file_rejects_fifos_without_blocking() {
+        use std::process::Command;
+
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let fifo = directory.path().join("pipe");
+        let status = Command::new("mkfifo").arg(&fifo).status();
+        if !status.is_ok_and(|status| status.success()) {
+            eprintln!("mkfifo unavailable; skipping fifo regression check");
+            return;
+        }
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ReadFileTool::new().execute(json!({ "path": "pipe" }), &ctx),
+        )
+        .await;
+        let Ok(result) = result else {
+            panic!("reading a fifo must not block");
+        };
+        let error = result.unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+
+        let error = WriteFileTool::new()
+            .execute(json!({ "path": "pipe", "content": "payload" }), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
     }
 }
