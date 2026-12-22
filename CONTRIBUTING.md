@@ -26,14 +26,23 @@ three-stage container build is described in `README.md`.
 ## Verification before you open a pull request
 
 `make check` runs formatting, linting, and the full test suite. The CI
-workflow (`.github/workflows/rust-workspace.yml`) enforces exactly these
-gates; running them locally first keeps review cycles short.
+workflow (`.github/workflows/rust-workspace.yml`) enforces these gates on
+Linux and the test suite on macOS and Windows as well; running them locally
+first keeps review cycles short.
 
 ```bash
 make fmt          # cargo fmt --all
 make fmt-check    # cargo fmt --all --check
 make clippy       # cargo clippy --workspace --all-targets -- -D warnings
 make test         # cargo test --workspace --locked
+```
+
+CI also rejects rustdoc warnings such as broken links, and runs the
+repository hygiene scripts:
+
+```bash
+make doc                                     # cargo doc with warnings denied
+./scripts/ci-local.sh --skip-supply-chain    # every Rust and hygiene gate
 ```
 
 Targeted suites while iterating:

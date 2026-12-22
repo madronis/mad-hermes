@@ -7,13 +7,13 @@
 //! - the API base defaults to `https://chat.googleapis.com`, is validated with
 //!   [`SsrfPolicy::validate_url`], resolved, and address-pinned for each send
 //!   batch;
-//! - the bearer credential and optional webhook token live in [`Zeroizing`]
+//! - the bearer credential and optional webhook token live in [`zeroize::Zeroizing`]
 //!   buffers and never appear in [`Debug`] output;
 //! - space and thread resource names are validated segment-by-segment, so
 //!   traversal, separators, percent-encoding, and control characters cannot
 //!   alter the request path;
 //! - `MESSAGE` events become [`InboundMessage`] values only after the sender
-//!   passes a [`PairingGate`], and long replies are chunked at 4000 characters
+//!   passes a [`hermes_security::PairingGate`], and long replies are chunked at 4000 characters
 //!   with an optional `thread.name` on every outbound body.
 
 use std::fmt;

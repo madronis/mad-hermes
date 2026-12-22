@@ -299,7 +299,25 @@ fn open_directory_readonly(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-#[cfg(not(unix))]
+/// Open a Windows directory handle without following a final reparse point.
+///
+/// Windows only opens a directory when `FILE_FLAG_BACKUP_SEMANTICS` is set.
+/// `FILE_FLAG_OPEN_REPARSE_POINT` keeps the final component itself as the handle target, so
+/// the link check on the opened handle sees a link instead of the directory behind it.
+#[cfg(windows)]
+fn open_directory_readonly(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_directory_readonly(path: &Path) -> std::io::Result<File> {
     std::fs::File::open(path)
 }

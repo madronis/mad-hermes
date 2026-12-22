@@ -8,7 +8,7 @@
 //! - encrypted callbacks verify a `msg_signature` over the sorted token,
 //!   timestamp, nonce, and `<Encrypt>` payload; plain XML callbacks must be
 //!   enabled explicitly with [`WeixinConfig::with_plaintext_webhook`];
-//! - timestamps are bounded to [`WEIXIN_MAX_CLOCK_SKEW_SECS`] seconds, verified
+//! - timestamps are bounded to `WEIXIN_MAX_CLOCK_SKEW_SECS` seconds, verified
 //!   callbacks are deduplicated through a bounded replay cache, and callback
 //!   XML is scanned by a strict depth-1 parser that skips comments and CDATA
 //!   without smuggling, rejects nested child elements and `DOCTYPE`/`ENTITY`
@@ -16,9 +16,9 @@
 //! - `openid` values use a strict bounded ASCII grammar, and envelopes are
 //!   bound to the configured account `ToUserName` when set;
 //! - the bridge/API base is SSRF-validated, resolved, and address-pinned with
-//!   redirects disabled; the app secret and access token are [`Zeroizing`],
+//!   redirects disabled; the app secret and access token are [`zeroize::Zeroizing`],
 //!   and fetched tokens are cached with a single-flight refresh;
-//! - inbound senders are admitted only through a [`PairingGate`].
+//! - inbound senders are admitted only through a [`hermes_security::PairingGate`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -1158,7 +1158,7 @@ impl WeixinAdapter {
     ///
     /// This parser performs no signature verification and assumes the payload
     /// arrives from an authenticated upstream relay. Arrays are capped at
-    /// [`MAX_INBOUND_EVENTS`] entries and text at [`MAX_INBOUND_TEXT_BYTES`].
+    /// `MAX_INBOUND_EVENTS` entries and text at `MAX_INBOUND_TEXT_BYTES`.
     ///
     /// # Errors
     /// Returns a validation refusal when a relay array exceeds the cap.

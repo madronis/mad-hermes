@@ -2,19 +2,21 @@
 #
 # ci-local.sh — one-command local reproduction of the CI gate.
 #
-# Runs every check the required CI workflow enforces
-# (.github/workflows/rust-workspace.yml), so a green run here means a green
-# "All required checks pass (v2)" run there:
+# Runs the Rust and repository checks that the required CI workflow
+# (.github/workflows/rust-workspace.yml) enforces on Linux:
 #
-#   1. cargo fmt --all -- --check
-#   2. cargo clippy --workspace --all-targets --locked -- -D warnings
-#   3. cargo test --workspace --locked
-#   4. supply-chain gates: cargo audit, cargo deny check, and
+#   1. cargo fmt --check for the workspace, xtask, and fuzz
+#   2. clippy with warnings denied for the workspace and xtask
+#   3. cargo doc --workspace --no-deps --locked with warnings denied
+#   4. the xtask and workspace test suites
+#   5. supply-chain gates: cargo audit, cargo deny check, and
 #      cargo vet --locked — each runs when its tool is installed and is
 #      skipped with a notice otherwise; skip all three with
 #      --skip-supply-chain
-#   5. scripts/check-no-python.sh and scripts/gen-stats.sh --check when
-#      those scripts are executable (CI runs them the same way)
+#   6. the repository hygiene scripts that are executable in this checkout
+#
+# CI also scans for secrets, builds the release binary, checks web/ (run
+# `make check-all` for that), and tests on macOS and Windows.
 #
 # Usage:
 #   scripts/ci-local.sh [--skip-supply-chain]
@@ -30,10 +32,10 @@ usage() {
     cat <<USAGE
 usage: ${PROGRAM} [--skip-supply-chain]
 
-  Run the full CI gate locally: format check, clippy with --locked and
-  -D warnings, the workspace test suite, the supply-chain gates
-  (cargo audit / cargo deny check / cargo vet --locked, each only when
-  its tool is installed), and the repository hygiene scripts when
+  Run the CI gate locally: format check, clippy and rustdoc with --locked
+  and -D warnings, the xtask and workspace test suites, the supply-chain
+  gates (cargo audit / cargo deny check / cargo vet --locked, each only
+  when its tool is installed), and the repository hygiene scripts when
   present.
 
   --skip-supply-chain  do not run cargo audit / cargo deny / cargo vet
@@ -82,16 +84,34 @@ run_cargo_tool() {
     cargo "$subcommand" "$@"
 }
 
+run_script() {
+    # run_script <script> [args...] — runs a repository script, or records it
+    # as skipped when it is not executable in this checkout.
+    if [ ! -x "$1" ]; then
+        skip "$* (not executable in this checkout)"
+        return 0
+    fi
+    step "$*"
+    "$@"
+}
+
 cd "$REPO_ROOT"
 
-step "cargo fmt --all -- --check"
-cargo fmt --all -- --check
+step "cargo fmt --check (workspace, xtask, fuzz)"
+cargo fmt --all --check
+cargo fmt --manifest-path xtask/Cargo.toml --check
+cargo fmt --manifest-path fuzz/Cargo.toml --check
 
-step "cargo clippy --workspace --all-targets --locked -- -D warnings"
+step "cargo clippy --all-targets --locked -- -D warnings (xtask, workspace)"
+cargo clippy --manifest-path xtask/Cargo.toml --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
-step "cargo test --workspace --locked"
-cargo test --workspace --locked
+step "cargo doc --workspace --no-deps --locked (RUSTDOCFLAGS=-D warnings)"
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+step "cargo test --locked --no-fail-fast (xtask, workspace)"
+cargo test --manifest-path xtask/Cargo.toml --locked --no-fail-fast
+cargo test --workspace --locked --no-fail-fast
 
 if [ "$SKIP_SUPPLY_CHAIN" = "true" ]; then
     skip "cargo audit / cargo deny check / cargo vet --locked (--skip-supply-chain)"
@@ -100,23 +120,29 @@ else
     # reviewed advisory that cargo-audit reports as an allowed warning
     # without failing; vulnerabilities and yanked crates still fail.
     run_cargo_tool audit
+    run_cargo_tool audit --file xtask/Cargo.lock
+    run_cargo_tool audit --file fuzz/Cargo.lock
     run_cargo_tool deny check
+    run_cargo_tool deny --config deny.toml --manifest-path xtask/Cargo.toml check
     run_cargo_tool vet --locked
+    run_script scripts/check-vet-ratchet.sh
 fi
 
-if [ -x scripts/check-no-python.sh ]; then
-    step "scripts/check-no-python.sh"
-    scripts/check-no-python.sh
-else
-    skip "scripts/check-no-python.sh (not executable in this checkout)"
-fi
-
-if [ -x scripts/gen-stats.sh ]; then
-    step "scripts/gen-stats.sh --check"
-    scripts/gen-stats.sh --check
-else
-    skip "scripts/gen-stats.sh --check (not executable in this checkout)"
-fi
+# The hygiene gates of the supply-chain job, in the same order.
+step "git diff --check"
+git diff --check
+run_script scripts/check-shell-syntax.sh
+run_script scripts/check-no-python.sh
+run_script scripts/check-fixture-anonymization.sh
+run_script scripts/gen-stats.sh --check
+run_script scripts/gen-architecture.sh --check
+run_script scripts/gen-parity-pages.sh --check
+run_script scripts/check-containerfile.sh
+run_script scripts/check-oci-smoke.sh --self-test
+step "cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom --self-test"
+cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom --self-test
+run_script benchmarks/bench_hermes.sh --self-test
+run_script scripts/test_install.sh
 
 step "summary"
 printf 'all CI gate checks passed' >&2

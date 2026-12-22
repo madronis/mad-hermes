@@ -11,10 +11,10 @@
 //! - multi-line replies become separate `PRIVMSG` lines, each with at most 400
 //!   bytes of UTF-8 payload and no embedded line terminators;
 //! - server and SASL passwords and the webhook secret are held in
-//!   [`Zeroizing`] buffers, omitted from [`Debug`] output, and scrubbed from
+//!   [`zeroize::Zeroizing`] buffers, omitted from [`Debug`] output, and scrubbed from
 //!   bounded provider error previews;
 //! - webhook secrets are compared with [`Redactor::constant_time_eq`], and
-//!   inbound senders are admitted only through a [`PairingGate`].
+//!   inbound senders are admitted only through a [`hermes_security::PairingGate`].
 
 use std::fmt;
 

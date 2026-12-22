@@ -357,7 +357,8 @@ fn scan_error_outcome(rule: &str) -> &'static str {
 }
 
 fn platform_expected(case: &ContractCase, expected: Expected) -> Expected {
-    #[cfg(not(unix))]
+    // Targets that cannot verify the identity of an opened file refuse every scan.
+    #[cfg(not(any(unix, windows)))]
     {
         if matches!(case.kind, CaseKind::ScanFile)
             && matches!(

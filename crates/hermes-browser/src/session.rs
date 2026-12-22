@@ -1713,8 +1713,9 @@ mod tests {
     #[tokio::test]
     async fn expired_tabs_are_swept_before_capacity_enforcement() {
         let first = Arc::new(CountingTransport::default());
+        // The second tab must stay live until the limit is checked again.
         let sessions = BrowserSessionManager::with_config(SessionConfig {
-            idle_ttl: Duration::from_millis(1),
+            idle_ttl: Duration::from_millis(500),
             max_sessions: 1,
             ..SessionConfig::default()
         });
@@ -1722,7 +1723,7 @@ mod tests {
             .open_session("one", "main", first.clone())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
 
         // The idle tab must not consume the single capacity slot.
         let second = Arc::new(CountingTransport::default());
@@ -2049,7 +2050,9 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_expired_bounds_hung_and_failing_closes_concurrently() {
-        let sessions = BrowserSessionManager::new(Duration::from_millis(1));
+        // Every open sweeps expired tabs, so all six must be opened within one
+        // idle lifetime for the cleanup below to find them together.
+        let sessions = BrowserSessionManager::new(Duration::from_millis(500));
         for idx in 0..4 {
             sessions
                 .open_session(&format!("hung-{idx}"), "main", Arc::new(HungTransport))
@@ -2065,7 +2068,7 @@ mod tests {
             .open_session("ok", "main", healthy.clone())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
 
         let started = Instant::now();
         let cleaned = sessions.cleanup_expired().await.unwrap();

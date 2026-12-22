@@ -4,48 +4,87 @@ on:
   push:
     branches: [main, fleet-evolve]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: Hosted runner image for the macOS job
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-15
+          - macos-26
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.ref }}
-  cancel-in-progress: true
+  # Every run on main, release, or a version tag gets a group of its own, so a
+  # newer push never cancels it, not even while it waits for a runner: in a
+  # shared group GitHub drops the waiting run even without cancel-in-progress.
+  # Everywhere else only the newest run matters.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || startsWith(github.ref, 'refs/tags/v')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/release' && !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
 
 jobs:
   rust:
     name: Rust
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
-      # One actions/checkout pin for every workflow in this repository: the
-      # commit the v7.0.1 tag points at (the same SHA release.yml pins; this
-      # workflow previously pinned a different, post-v7.0.1 main-branch
-      # commit under the same v7.0.1 comment).
+      # Every workflow in this repository uses this one actions/checkout pin,
+      # the commit the v7.0.1 tag points at.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the pinned Rust toolchain
+        # The channel and components come from rust-toolchain.toml.
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          rustc --version
 
       - name: Restore cargo cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-
-      - name: Check xtask
-        run: cargo clippy --manifest-path xtask/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path xtask/Cargo.toml --locked
+            xtask/target
+          # A changed lockfile starts from the previous cache. A new toolchain
+          # starts empty, because it cannot reuse another compiler's output.
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'xtask/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Check formatting
-        run: cargo fmt --all --check
+        # xtask and fuzz are workspaces of their own, so --all skips them.
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path xtask/Cargo.toml --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --check
+
+      - name: Check xtask
+        run: |
+          cargo clippy --manifest-path xtask/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path xtask/Cargo.toml --locked --no-fail-fast
 
       - name: Run Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build API documentation (deny warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
 
       - name: Set up Node.js for dashboard bundle check
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -61,31 +100,43 @@ jobs:
           npx vite build
 
       - name: Run workspace test suite
-        run: cargo test --workspace --locked
+        # Without --no-fail-fast cargo stops at the first failing test binary
+        # and the crates after it are never tested.
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build release binary
         run: cargo build --release --locked --bin hermes
 
   rust-macos:
     name: Rust (macOS)
-    runs-on: macos-15
-    timeout-minutes: 45
+    # An Intel image by default: GitHub's arm64 pools run short of capacity, and
+    # a job that gets no runner is cancelled. To use another image, pick one
+    # when starting this workflow by hand, or set the MACOS_RUNNER repository
+    # variable to change it for every run.
+    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-15-intel' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          rustc --version
 
       - name: Restore cargo cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          # The architecture keeps the Intel and arm64 images apart.
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Set up Node.js for dashboard test fixture
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -101,12 +152,12 @@ jobs:
           npx vite build
 
       - name: Run workspace test suite
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   rust-windows:
     name: Rust (Windows)
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -115,17 +166,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          rustc --version
 
       - name: Restore cargo cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Set up Node.js for dashboard test fixture
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -141,7 +197,7 @@ jobs:
           npx vite build
 
       - name: Run workspace test suite
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   web:
     name: Web
@@ -151,7 +207,6 @@ jobs:
       run:
         working-directory: web
     steps:
-      # Same single actions/checkout pin as the rust job (the v7.0.1 tag commit).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -181,7 +236,7 @@ jobs:
   supply-chain:
     name: Supply chain
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # Digest-pinned prebuilt tool archives (x86_64-linux). Every archive is
       # verified against its SHA-256 on every run, whether it came from the
@@ -200,15 +255,16 @@ jobs:
       GITLEAKS_URL: 'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz'
       GITLEAKS_SHA256: '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb'
     steps:
-      # Same single actions/checkout pin as the rust job (the v7.0.1 tag commit).
       # Full history is fetched so gitleaks can scan the exact PR/push commit range.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          rustc --version
 
       - name: Restore cargo cache
         # scripts/gen-stats.sh --check and scripts/gen-architecture.sh drive
@@ -217,12 +273,15 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             target
-          key: cargo-hygiene-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+            xtask/target
+          key: cargo-hygiene-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'xtask/Cargo.lock') }}
           restore-keys: |
-            cargo-${{ runner.os }}-
+            cargo-hygiene-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Fetch pinned workspace dependencies
         # Populate the registry cache for both the release workspace and the
@@ -340,19 +399,46 @@ jobs:
       - name: Enforce local repository hygiene gates
         # These mirror scripts/ci-local.sh so CI enforces the exact local
         # gates. Every script is tracked in this repository, so a missing
-        # or non-executable gate is a failure instead of a silent skip.
+        # or non-executable gate is a failure instead of a silent skip. A
+        # failing gate does not stop the others, so one run reports them all.
+        env:
+          # docs/generated/stats.json records how many tests main has. The
+          # fleet-evolve branch carries tests that main does not have yet, so
+          # there, and only there, gen-stats.sh keeps the recorded test counts
+          # instead of counting; it still checks every other statistic. A pull
+          # request runs under refs/pull/, never under this ref, so main and
+          # every pull request are always checked against the live count.
+          STATS_OFFLINE: ${{ github.ref == 'refs/heads/fleet-evolve' && '1' || '0' }}
         run: |
           set -euo pipefail
-          git diff --check
-          scripts/check-no-python.sh
-          scripts/gen-stats.sh --check
-          scripts/gen-architecture.sh --check
-          scripts/gen-parity-pages.sh --check
-          scripts/check-containerfile.sh
-          scripts/check-oci-smoke.sh --self-test
-          env -u GH_TOKEN -u GITHUB_TOKEN cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom --self-test
-          benchmarks/bench_hermes.sh --self-test
-          scripts/test_install.sh
+          failed=0
+          gate() {
+              echo "::group::$*"
+              local status=0
+              "$@" || status=$?
+              echo "::endgroup::"
+              if [ "${status}" -ne 0 ]; then
+                  echo "::error::hygiene gate failed (exit ${status}): $*"
+                  failed=1
+              fi
+          }
+          if [ "${STATS_OFFLINE}" = "1" ]; then
+              echo "::notice::fleet-evolve: the test counts in docs/generated/stats.json are not compared with the live ones; pull requests and main always compare them."
+          fi
+
+          gate git diff --check
+          gate scripts/check-shell-syntax.sh
+          gate scripts/check-no-python.sh
+          gate scripts/check-fixture-anonymization.sh
+          gate env HERMES_STATS_OFFLINE="${STATS_OFFLINE}" scripts/gen-stats.sh --check
+          gate scripts/gen-architecture.sh --check
+          gate scripts/gen-parity-pages.sh --check
+          gate scripts/check-containerfile.sh
+          gate scripts/check-oci-smoke.sh --self-test
+          gate env -u GH_TOKEN -u GITHUB_TOKEN cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom --self-test
+          gate benchmarks/bench_hermes.sh --self-test
+          gate scripts/test_install.sh
+          exit "${failed}"
 
   all-required-checks:
     name: All required checks pass (v2)
@@ -360,16 +446,56 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions: {}
     steps:
-      - name: Verify Rust, cross-platform Rust, Web, and supply-chain jobs succeeded
+      - name: Report every required job and fail unless all succeeded
         env:
           RUST_RESULT: ${{ needs.rust.result }}
           RUST_MACOS_RESULT: ${{ needs.rust-macos.result }}
           RUST_WINDOWS_RESULT: ${{ needs.rust-windows.result }}
           WEB_RESULT: ${{ needs.web.result }}
           SUPPLY_CHAIN_RESULT: ${{ needs.supply-chain.result }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          if [ "$RUST_RESULT" != "success" ] || [ "$RUST_MACOS_RESULT" != "success" ] || [ "$RUST_WINDOWS_RESULT" != "success" ] || [ "$WEB_RESULT" != "success" ] || [ "$SUPPLY_CHAIN_RESULT" != "success" ]; then
-            echo "Required checks did not all succeed (rust=$RUST_RESULT, rust-macos=$RUST_MACOS_RESULT, rust-windows=$RUST_WINDOWS_RESULT, web=$WEB_RESULT, supply-chain=$SUPPLY_CHAIN_RESULT)" >&2
-            exit 1
-          fi
+          set -euo pipefail
+          failed=0
+          rows=""
+
+          # report <job> <result> <what to do when it failed>
+          report() {
+              local job="$1" result="${2:-missing}" advice="$3" status="pass"
+              if [ "${result}" != "success" ]; then
+                  failed=1
+                  status="**FAIL** (${result})"
+                  case "${result}" in
+                      failure) ;;
+                      cancelled) advice="It was stopped, timed out, or never got a runner. Re-run it." ;;
+                      *) advice="It did not run. A required job that does not run counts as failed." ;;
+                  esac
+                  if [ "${job}" = "Rust (macOS)" ] && [ "${result}" = "cancelled" ]; then
+                      advice="${advice} If no runner picked it up, set the \`MACOS_RUNNER\` repository variable to another image first, or start this workflow by hand with another \`macos_runner\`."
+                  fi
+                  echo "::error::${job}: ${result}"
+              else
+                  advice=""
+              fi
+              rows="${rows}| ${job} | ${status} | ${advice} |"$'\n'
+          }
+
+          report "Rust (Linux)" "${RUST_RESULT}" "Reproduce with \`scripts/ci-local.sh --skip-supply-chain\`."
+          report "Rust (macOS)" "${RUST_MACOS_RESULT}" "The test step ends with a list of every failing test target."
+          report "Rust (Windows)" "${RUST_WINDOWS_RESULT}" "The test step ends with a list of every failing test target."
+          report "Web" "${WEB_RESULT}" "Reproduce with \`make web-install web-lint web-test web-build\`."
+          report "Supply chain" "${SUPPLY_CHAIN_RESULT}" "Every failing gate is annotated. Reproduce with \`scripts/ci-local.sh\`."
+
+          {
+              if [ "${failed}" -eq 0 ]; then
+                  printf '## All required checks passed\n\n'
+              else
+                  printf '## Required checks failed\n\n'
+              fi
+              printf '| Job | Result | Next step |\n|---|---|---|\n%s\n' "${rows}"
+              printf -- '- Commit: `%s`\n' "${COMMIT_SHA}"
+              printf -- '- Ref: `%s` (`%s`)\n' "${GITHUB_REF}" "${GITHUB_EVENT_NAME}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${failed}"

@@ -1673,14 +1673,13 @@ pub fn validate_media_payload(bytes: &[u8], max_bytes: usize) -> HermesResult<()
 
 /// Read and validate a bounded outbound media file under an explicit policy.
 ///
-/// `path` is opened through `open_verified_outbound_regular_file`, which first
-/// validates it with
-/// [`hermes_security::OutboundSafetyPolicy::check_outbound_upload`], pins its
-/// canonical parent directory with [`hermes_security::PathPolicy`], opens the
-/// file without following symlinks, verifies the opened descriptor is a
-/// regular file, re-validates the original caller path after opening, and
-/// requires the path metadata to match the opened descriptor's Unix `(dev,
-/// ino)` identity. Non-Unix targets fail closed.
+/// `path` is read through [`OutboundUploadScanner::scan_and_read_file`], which
+/// first validates it with
+/// [`hermes_security::OutboundSafetyPolicy::check_outbound_upload`], opens the
+/// file without following symlinks, verifies the opened descriptor is a regular
+/// file, and requires the path to match the descriptor's identity before and
+/// after the read: `(dev, ino)` on Unix, volume serial number and file index on
+/// Windows. Every other target fails closed.
 ///
 /// `max_bytes` must be greater than zero. Empty files and files larger than
 /// `max_bytes` are refused, reads are bounded to at most `max_bytes + 1` bytes,
@@ -2050,6 +2049,11 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Canonical `path` in the plain form that the outbound policy reports on every platform.
+    fn canonical(path: &Path) -> PathBuf {
+        hermes_security::strip_windows_verbatim_drive(&std::fs::canonicalize(path).unwrap())
     }
 
     #[test]
@@ -3417,18 +3421,12 @@ mod tests {
         write_outbound_file(&document_path, PDF_DOCUMENT);
 
         let png = read_safe_outbound_media_file(&image_path, &fixture.policy, 1024).unwrap();
-        assert_eq!(
-            png.canonical_path,
-            std::fs::canonicalize(&image_path).unwrap()
-        );
+        assert_eq!(png.canonical_path, canonical(&image_path));
         assert_eq!(png.kind, MediaKind::Png);
         assert_eq!(png.bytes, PNG_PAYLOAD);
 
         let pdf = read_safe_outbound_media_file(&document_path, &fixture.policy, 1024).unwrap();
-        assert_eq!(
-            pdf.canonical_path,
-            std::fs::canonicalize(&document_path).unwrap()
-        );
+        assert_eq!(pdf.canonical_path, canonical(&document_path));
         assert_eq!(pdf.kind, MediaKind::Pdf);
         assert_eq!(pdf.bytes, PDF_DOCUMENT);
 
@@ -3717,6 +3715,11 @@ mod tests {
         candidates.push(profile_doc.clone());
 
         let mut opened = open_safe_profile_export_files(candidates, &fixture.policy);
+        if cfg!(not(unix)) {
+            // Descriptor-pinned opens need Unix, so other targets refuse every candidate.
+            assert!(opened.is_empty(), "{opened:?}");
+            return;
+        }
         let paths = opened
             .iter()
             .map(|entry| entry.canonical_path.clone())

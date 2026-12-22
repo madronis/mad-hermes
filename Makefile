@@ -2,7 +2,7 @@ CARGO ?= cargo
 CARGO_TARGET_DIR ?= target
 NPM ?= npm
 
-.PHONY: all fmt fmt-check clippy test check build release clean doctor \
+.PHONY: all fmt fmt-check clippy doc test check build release clean doctor \
         web-install web-lint web-test web-build check-all
 
 all: check
@@ -15,6 +15,9 @@ fmt-check:
 
 clippy:
 	CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) $(CARGO) clippy --workspace --all-targets --locked -- -D warnings
+
+doc:
+	CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) RUSTDOCFLAGS="-D warnings" $(CARGO) doc --workspace --no-deps --locked
 
 test:
 	CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) $(CARGO) test --workspace --locked

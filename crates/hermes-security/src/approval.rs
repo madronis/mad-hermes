@@ -3358,7 +3358,7 @@ fn dangerous_path_is_refused(path: &Path) -> bool {
 ///
 /// UNC/device paths and paths containing NUL or control bytes are refused
 /// before any filesystem access. Symlink components are resolved recursively
-/// (bounded to [`MAX_SYMLINK_RESOLUTION_DEPTH`] hops) so dangling symlinks,
+/// (bounded to `MAX_SYMLINK_RESOLUTION_DEPTH` hops) so dangling symlinks,
 /// parent-directory symlinks, and symlinks into credential locations are
 /// refused; filesystem errors other than `NotFound` fail closed. Non-UTF-8
 /// path components are never decoded and never panic.
@@ -4746,10 +4746,9 @@ fn is_shell_function_name_char(ch: char) -> bool {
 fn chunk_reads_sensitive_path(chunk: &str) -> bool {
     chunk_shell_argv(chunk).iter().skip(1).any(|token| {
         let normalized = normalize_lexical_path(Path::new(token));
-        let normalized = normalized.to_string_lossy();
-        !normalized.is_empty()
+        !normalized.as_os_str().is_empty()
             && (is_proc_environ_path(&normalized)
-                || is_sensitive_home_credential_path(Path::new(&*normalized), None))
+                || is_sensitive_home_credential_path(&normalized, None))
     })
 }
 
@@ -4767,17 +4766,22 @@ fn chunk_shell_argv(chunk: &str) -> Vec<String> {
     argv
 }
 
-fn is_proc_environ_path(path: &str) -> bool {
-    if matches!(path, "/proc/self/environ" | "/proc/thread-self/environ") {
-        return true;
-    }
-    let Some(rest) = path.strip_prefix("/proc/") else {
+/// Whether a normalized path is `/proc/<process>/environ`, for a process id, `self`, or
+/// `thread-self`.
+///
+/// The components are compared rather than the text, because a normalized path is spelled
+/// with the separator of the host.
+fn is_proc_environ_path(path: &Path) -> bool {
+    let components = normal_components(path);
+    let [proc, process, environ] = components.as_slice() else {
         return false;
     };
-    let Some(pid) = rest.strip_suffix("/environ") else {
-        return false;
-    };
-    !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit())
+    path.has_root()
+        && *proc == "proc"
+        && *environ == "environ"
+        && (*process == "self"
+            || *process == "thread-self"
+            || process.as_encoded_bytes().iter().all(u8::is_ascii_digit))
 }
 
 fn chunk_tokens(chunk: &str) -> Vec<&str> {
@@ -6587,8 +6591,13 @@ mod tests {
             use std::ffi::OsString;
             use std::os::unix::ffi::OsStringExt as _;
 
-            let plain = PathBuf::from(OsString::from_vec(b"/tmp/\xffreport.png".to_vec()));
-            assert!(!is_sensitive_home_credential_path(&plain, None));
+            // Linux accepts any byte in a name, so this file is merely absent. A file system
+            // that only accepts UTF-8 may fail the lookup instead, which is refused.
+            #[cfg(target_os = "linux")]
+            {
+                let plain = PathBuf::from(OsString::from_vec(b"/tmp/\xffreport.png".to_vec()));
+                assert!(!is_sensitive_home_credential_path(&plain, None));
+            }
 
             let mut nested_bytes = b"/tmp/".to_vec();
             nested_bytes.push(0xFF);
@@ -7871,10 +7880,17 @@ mod tests {
         for command in [
             "rg pattern src/",
             "rg -F 'literal' src/",
-            "rg --glob '*.rs' pattern",
             "rg -e 'x' -- pattern",
         ] {
             assert_eq!(classify_risk(command), RiskLevel::Low, "{command}");
+        }
+        // Looking up a name that contains `*` is an error on Windows instead of a miss, and
+        // a failed lookup asks for approval. The flag itself never raises the risk.
+        let glob = classify_risk("rg --glob '*.rs' pattern");
+        if cfg!(windows) {
+            assert!(glob < RiskLevel::High, "{glob:?}");
+        } else {
+            assert_eq!(glob, RiskLevel::Low);
         }
     }
 

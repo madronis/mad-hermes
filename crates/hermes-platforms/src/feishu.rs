@@ -10,8 +10,8 @@
 //! - `receive_id_type` is restricted to the four documented values, and every
 //!   recipient identifier has a strict bounded grammar;
 //! - the API base is SSRF-validated, resolved, and address-pinned with
-//!   redirects disabled; the app secret and tenant token are [`Zeroizing`];
-//! - inbound senders are admitted only through a [`PairingGate`].
+//!   redirects disabled; the app secret and tenant token are [`zeroize::Zeroizing`];
+//! - inbound senders are admitted only through a [`hermes_security::PairingGate`].
 
 use std::fmt;
 

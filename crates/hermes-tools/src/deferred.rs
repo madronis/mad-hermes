@@ -47,7 +47,7 @@ pub const MAX_TOOL_SEARCH_LIMIT: usize = 50;
 /// Maximum UTF-8 byte length of a `tool_search` query before trimming.
 pub const MAX_TOOL_SEARCH_QUERY_BYTES: usize = 256;
 /// Maximum serialized byte size of the entire `tool_search` JSON envelope
-/// (including [`TOOL_SEARCH_ENVELOPE_SLACK_BYTES`] reserved inside this cap).
+/// (including `TOOL_SEARCH_ENVELOPE_SLACK_BYTES` reserved inside this cap).
 pub const MAX_TOOL_SEARCH_OUTPUT_BYTES: usize = 64 * 1024;
 /// Maximum UTF-8 byte length of a tool name accepted by `tool_call`.
 pub const MAX_DEFERRED_TOOL_NAME_BYTES: usize = 128;

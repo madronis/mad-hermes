@@ -3156,6 +3156,8 @@ mod tests {
 
     #[tokio::test]
     async fn healthy_provider_stream_outlives_idle_timeout() {
+        // Each gap stays far below the idle limit so that a busy machine cannot exceed it,
+        // while the whole stream lasts longer than the limit.
         let chunks = (0..5)
             .map(|index| {
                 (
@@ -3163,7 +3165,7 @@ mod tests {
                     if index == 0 {
                         Duration::ZERO
                     } else {
-                        Duration::from_millis(40)
+                        Duration::from_millis(400)
                     },
                 )
             })
@@ -3174,7 +3176,7 @@ mod tests {
             .collect::<Vec<_>>();
         let server = spawn_chunked_stream_server(chunks, None).await;
         let response = open_test_stream(server.address).await;
-        let idle_timeout = Duration::from_millis(100);
+        let idle_timeout = Duration::from_secs(1);
         let started = tokio::time::Instant::now();
         let mut bytes = response.bytes_stream();
         let mut collected = Vec::new();

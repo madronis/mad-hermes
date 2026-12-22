@@ -10,6 +10,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{
     CompressionConfig, HermesError, HermesResult, Message, Role, SecretScope, ToolCall,
     truncate_head_tail,
@@ -1281,7 +1282,7 @@ impl ContextCompressor {
     /// Estimate prompt tokens as UTF-8 characters divided by four.
     ///
     /// Tool-call arguments are sized with the bounded iterative estimator
-    /// [`estimate_json_chars`] instead of serializing each argument to a heap
+    /// `estimate_json_chars` instead of serializing each argument to a heap
     /// string on every check.
     pub fn estimated_tokens(&self, messages: &[Message]) -> usize {
         transcript_tokens(messages)
@@ -3648,13 +3649,16 @@ fn verify_archive_dir_metadata(meta: &fs::Metadata) -> HermesResult<()> {
 /// Reject any existing ancestor component of `dir` that is a symlink or not a
 /// directory.
 ///
-/// Ancestor components are walked with `symlink_metadata` (matching the
-/// `hermes-agent::hooks` workspace-root verification) so a symlinked
-/// intermediate component cannot redirect archived tool-result files outside
-/// the intended directory. Missing ancestors are allowed because the archive
-/// directory may still be created.
+/// Only a trusted OS-level prefix, such as macOS `/var` -> `/private/var`, is
+/// resolved. Ancestor components below it are walked with `symlink_metadata`
+/// (matching the `hermes-agent::hooks` workspace-root verification) so a
+/// symlinked intermediate component cannot redirect archived tool-result files
+/// outside the intended directory. Missing ancestors are allowed because the
+/// archive directory may still be created.
 fn verify_archive_dir_ancestors(dir: &Path) -> HermesResult<()> {
-    for ancestor in dir.ancestors().skip(1) {
+    let (anchor, tail) = split_trusted_os_prefix(dir);
+    let resolved = anchor.join(tail);
+    for ancestor in resolved.ancestors().skip(1) {
         match fs::symlink_metadata(ancestor) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {

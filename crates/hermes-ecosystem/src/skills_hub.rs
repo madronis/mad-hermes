@@ -1680,8 +1680,10 @@ impl SkillsHubClient {
         if !root_meta.is_dir() {
             return Err(optional_skills_unconfigured_error());
         }
-        let canonical_root = std::fs::canonicalize(root)?;
-        let policy = PathPolicy::new(&canonical_root)?;
+        // Walk the root in the form the policy reports, so confined paths compare equal to
+        // walked ones on Windows, where a canonical path carries a `\\?\` prefix.
+        let policy = PathPolicy::new(std::fs::canonicalize(root)?)?;
+        let canonical_root = policy.root().to_path_buf();
         let mut records = Vec::new();
         let mut entry_count = 0_usize;
         let mut skill_count = 0_usize;
@@ -3227,6 +3229,11 @@ mod tests {
     const CLEAN_SKILL: &str = "# Clean skill\n";
     const UNUSED_URL: &str = "http://127.0.0.1:9";
 
+    /// Canonical `path` in the plain form that `PathPolicy` reports on every platform.
+    fn canonical(path: &Path) -> PathBuf {
+        hermes_security::strip_windows_verbatim_drive(&std::fs::canonicalize(path).unwrap())
+    }
+
     async fn serve(app: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3305,7 +3312,8 @@ mod tests {
 
             let message = err.to_string();
             assert!(message.contains("--force"), "{message}");
-            assert!(message.contains("\"hub/test-skill\""), "{message}");
+            let quoted = super::quote_single_line_path(&Path::new("hub").join("test-skill"));
+            assert!(message.contains(&quoted), "{message}");
             assert_eq!(message.lines().count(), 1, "{message:?}");
             assert_eq!(
                 std::fs::read(installed_dir.join("SKILL.md")).unwrap(),
@@ -3356,7 +3364,7 @@ mod tests {
             CLEAN_SKILL
         );
         assert!(!installed_dir.join("stale.txt").exists());
-        let resolved = std::fs::canonicalize(&installed_dir).unwrap();
+        let resolved = canonical(&installed_dir);
         assert_eq!(installed.installed_dir, resolved);
         assert_eq!(
             SkillLockFile::load(&lock_path)
@@ -3414,7 +3422,7 @@ mod tests {
             .install(&entry, &skills_dir, &lock_path)
             .await
             .unwrap();
-        let resolved = std::fs::canonicalize(&installed_dir).unwrap();
+        let resolved = canonical(&installed_dir);
         assert_eq!(installed.installed_dir, resolved);
         assert_eq!(
             std::fs::read_to_string(installed_dir.join("SKILL.md")).unwrap(),
@@ -4163,7 +4171,7 @@ mod tests {
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::create_dir_all(&sibling_dir).unwrap();
         std::fs::write(sibling_dir.join("SKILL.md"), "sibling\n").unwrap();
-        let locked_skill_dir = std::fs::canonicalize(&skill_dir).unwrap();
+        let locked_skill_dir = canonical(&skill_dir);
         let lock_path = dir.path().join("skills.lock.json");
         let client = SkillsHubClient::new();
 
@@ -5550,38 +5558,42 @@ mod tests {
     #[test]
     fn local_skill_bundle_enforces_case_insensitive_skill_md_and_extra_paths() {
         let root = tempdir().unwrap();
-        let canonical_root = std::fs::canonicalize(root.path()).unwrap();
-        let policy = hermes_security::PathPolicy::new(&canonical_root).unwrap();
+        let policy = hermes_security::PathPolicy::new(root.path()).unwrap();
 
-        let lowercase_dir = canonical_root.join("lowercase");
+        let lowercase_dir = policy.root().join("lowercase");
         std::fs::create_dir_all(&lowercase_dir).unwrap();
         std::fs::write(lowercase_dir.join("skill.md"), CLEAN_SKILL).unwrap();
         let bundle = super::local_skill_bundle(&policy, &lowercase_dir).unwrap();
         assert_eq!(bundle.skill_markdown, CLEAN_SKILL);
         assert_eq!(bundle.downloaded_extras.len(), 0);
 
-        let collision_dir = canonical_root.join("collision");
-        std::fs::create_dir_all(&collision_dir).unwrap();
-        std::fs::write(collision_dir.join("SKILL.md"), CLEAN_SKILL).unwrap();
-        std::fs::write(collision_dir.join("skill.md"), CLEAN_SKILL).unwrap();
-        let err = super::local_skill_bundle(&policy, &collision_dir)
-            .err()
-            .expect("expected case-insensitive SKILL.md collision error");
-        assert!(matches!(err, HermesError::Security(_)), "{err:?}");
+        // Two names that differ only by case need a case-sensitive filesystem, which the
+        // default macOS and Windows volumes are not.
+        #[cfg(target_os = "linux")]
+        {
+            let collision_dir = policy.root().join("collision");
+            std::fs::create_dir_all(&collision_dir).unwrap();
+            std::fs::write(collision_dir.join("SKILL.md"), CLEAN_SKILL).unwrap();
+            std::fs::write(collision_dir.join("skill.md"), CLEAN_SKILL).unwrap();
+            let err = super::local_skill_bundle(&policy, &collision_dir)
+                .err()
+                .expect("expected case-insensitive SKILL.md collision error");
+            assert!(matches!(err, HermesError::Security(_)), "{err:?}");
 
-        let extra_dir = canonical_root.join("extras");
-        std::fs::create_dir_all(&extra_dir).unwrap();
-        std::fs::write(extra_dir.join("SKILL.md"), CLEAN_SKILL).unwrap();
-        std::fs::write(extra_dir.join("Notes.txt"), "a\n").unwrap();
-        std::fs::write(extra_dir.join("notes.txt"), "b\n").unwrap();
-        let err = super::local_skill_bundle(&policy, &extra_dir)
-            .err()
-            .expect("expected duplicate extra file error");
-        assert!(matches!(err, HermesError::Security(_)), "{err:?}");
-        assert!(
-            err.to_string().contains("duplicate bundled skill file"),
-            "{err}"
-        );
+            let extra_dir = policy.root().join("extras");
+            std::fs::create_dir_all(&extra_dir).unwrap();
+            std::fs::write(extra_dir.join("SKILL.md"), CLEAN_SKILL).unwrap();
+            std::fs::write(extra_dir.join("Notes.txt"), "a\n").unwrap();
+            std::fs::write(extra_dir.join("notes.txt"), "b\n").unwrap();
+            let err = super::local_skill_bundle(&policy, &extra_dir)
+                .err()
+                .expect("expected duplicate extra file error");
+            assert!(matches!(err, HermesError::Security(_)), "{err:?}");
+            assert!(
+                err.to_string().contains("duplicate bundled skill file"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

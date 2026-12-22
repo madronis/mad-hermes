@@ -8,7 +8,7 @@
 //!   the test-only `allow_private` flag) and re-validated on every adapter
 //!   construction and send, so flipping private access back off fails
 //!   closed;
-//! - the optional bearer token lives in a [`Zeroizing`] buffer and never
+//! - the optional bearer token lives in a [`zeroize::Zeroizing`] buffer and never
 //!   appears in [`Debug`] output;
 //! - topics, titles, tags, and priorities are strictly validated, so they can
 //!   never smuggle path traversal or HTTP header injection into the request

@@ -67,7 +67,7 @@ fn localized_labels(state: &AppState) -> TuiLabels {
 /// Translates a rendered label through `state`'s attached catalog, returning
 /// the sanitized `fallback` when no catalog is attached or `key` is missing.
 ///
-/// Panels are composed from [`UiView`], which intentionally carries no catalog,
+/// Panels are composed from `UiView`, which intentionally carries no catalog,
 /// so this helper provides the state-aware lookup for translated labels and
 /// strips terminal control and bidi formatting characters before rendering.
 pub fn render_translated_label(state: &TuiState, key: &str, fallback: &str) -> String {

@@ -8,12 +8,12 @@
 //!   the test-only `allow_private` flag) and re-validated on every adapter
 //!   construction and send, so flipping private access back off fails
 //!   closed;
-//! - the bot token is required, held in a [`Zeroizing`] buffer, validated
+//! - the bot token is required, held in a [`zeroize::Zeroizing`] buffer, validated
 //!   upfront as header-safe `Bearer` material, and never appears in `Debug`
 //!   output or error messages;
 //! - channel ids and optional thread-reply `root_id`s are strictly validated
 //!   against the Mattermost identifier grammar (ASCII lowercase letters and
-//!   digits, at most [`MATTERMOST_MAX_CHANNEL_ID_BYTES`] bytes), so an id can
+//!   digits, at most `MATTERMOST_MAX_CHANNEL_ID_BYTES` bytes), so an id can
 //!   never smuggle path traversal, extra path segments, percent-encoding, or
 //!   header-breaking characters into the request;
 //! - long bodies are chunked at 4096 characters (at most 32 chunks), the

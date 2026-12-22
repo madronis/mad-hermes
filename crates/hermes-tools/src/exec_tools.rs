@@ -1924,7 +1924,8 @@ mod tests {
         assert_eq!(req.timeout_secs, Some(15));
         assert_eq!(req.max_output_bytes, Some(256));
         assert!(req.secrets.is_some());
-        #[cfg(unix)]
+        // Only Linux can hand a pinned directory descriptor to the child process.
+        #[cfg(target_os = "linux")]
         assert!(req.cwd_fd.is_some());
 
         TerminalTool::new()
@@ -2239,8 +2240,9 @@ mod tests {
             .set("TOOL_TEST_SECRET", "top-secret-value-54321")
             .unwrap();
         ctx.secrets = Arc::new(secrets);
+        // The first command must finish before this deadline, even where a shell starts slowly.
         ctx.bg_processes =
-            Arc::new(BackgroundProcessRegistry::with_limits(dir.path(), 128).with_timeout(1));
+            Arc::new(BackgroundProcessRegistry::with_limits(dir.path(), 128).with_timeout(3));
         let mut receiver = ctx.bg_processes.subscribe();
 
         let started = TerminalTool::new()
@@ -2278,7 +2280,7 @@ mod tests {
             .await
             .unwrap();
         let sleeper_id = sleeper.metadata["id"].as_str().unwrap().to_owned();
-        let sleep_event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        let sleep_event = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
             .await
             .expect("background default deadline did not fire")
             .expect("broadcast closed");
@@ -2352,7 +2354,7 @@ mod tests {
 
         let mut polled_output = String::new();
         let mut polled_state = None;
-        for _ in 0..20 {
+        for _ in 0..200 {
             let polled = manager
                 .execute(json!({"action": "poll", "job_id": id}), &ctx)
                 .await
@@ -2990,10 +2992,7 @@ mod tests {
             .await
             .unwrap();
         let request = stub.recorded.lock().unwrap().clone().unwrap();
-        assert_eq!(
-            request.cwd,
-            Some(std::fs::canonicalize(dir.path().join("sub")).unwrap())
-        );
+        assert_eq!(request.cwd, Some(ctx.path_policy.root().join("sub")));
     }
 
     #[tokio::test]

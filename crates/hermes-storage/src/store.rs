@@ -221,7 +221,7 @@ impl StateStore {
     /// Transient SQLite races raised while concurrent openers initialize the
     /// same database (lock contention, schema changes committed mid-statement,
     /// and FTS5 virtual-table constructor races) are retried bounded inside
-    /// [`open_connection_with_schema_race_retry`]; older schema stores are
+    /// `open_connection_with_schema_race_retry`; older schema stores are
     /// migrated by the same idempotent initialization on every attempt.
     pub fn open(path: &Path) -> HermesResult<Self> {
         if let Some(parent) = path

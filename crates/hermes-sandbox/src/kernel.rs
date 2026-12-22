@@ -2554,9 +2554,13 @@ mod tests {
 
         let mut over_limit = request(CodeLanguage::Sh, "true");
         over_limit.stdin = Some("a".repeat(MAX_STDIN_BYTES + 1));
-        let error = kernel.execute(over_limit).await.unwrap_err();
+        let error = kernel.resolve_limits(&over_limit).unwrap_err();
         assert!(matches!(error, HermesError::Validation(_)), "{error}");
         assert!(error.to_string().contains("stdin"), "{error}");
+        // A host without `sh` refuses the run for the missing interpreter first, so only
+        // the kind of error is the same everywhere.
+        let refused = kernel.execute(over_limit).await.unwrap_err();
+        assert!(matches!(refused, HermesError::Validation(_)), "{refused}");
     }
 
     #[cfg(unix)]

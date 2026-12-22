@@ -45,6 +45,8 @@ use rustix::fs::{RenameFlags, renameat_with};
 #[cfg(unix)]
 use rustix::io::Errno;
 
+#[cfg(unix)]
+use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{HermesError, HermesResult};
 
 use crate::SecurityViolation;
@@ -440,7 +442,17 @@ impl PathPolicy {
         #[cfg(not(unix))]
         {
             validate_raw_path(path, true, "read target")?;
-            let resolved = self.check_read(path)?;
+            let resolved = match self.check_read(path) {
+                Ok(resolved) => resolved,
+                Err(refusal) => return Err(self.missing_read_target(path).unwrap_or(refusal)),
+            };
+            let not_regular = || -> HermesError {
+                SecurityViolation::PathEscape(format!(
+                    "read target '{}' is not a regular file",
+                    resolved.display()
+                ))
+                .into()
+            };
             let meta = std::fs::symlink_metadata(&resolved)?;
             if meta.file_type().is_symlink() {
                 return Err(SecurityViolation::PathEscape(format!(
@@ -449,16 +461,29 @@ impl PathPolicy {
                 ))
                 .into());
             }
+            // Refuse a directory by metadata: Windows cannot open one as a file, so the
+            // open below would report a permission error instead.
+            if !meta.is_file() {
+                return Err(not_regular());
+            }
             let file = File::open(&resolved)?;
             if !file.metadata()?.is_file() {
-                return Err(SecurityViolation::PathEscape(format!(
-                    "read target '{}' is not a regular file",
-                    resolved.display()
-                ))
-                .into());
+                return Err(not_regular());
             }
             Ok((file, resolved))
         }
+    }
+
+    /// Report a confined read target that does not exist as `NotFound`.
+    ///
+    /// [`PathPolicy::check_read`] refuses every path it cannot canonicalize. This tells an
+    /// absent file from a refused path, as the descriptor walk does on Unix, and returns
+    /// `None` when the original refusal stands.
+    #[cfg(not(unix))]
+    fn missing_read_target(&self, path: &Path) -> Option<HermesError> {
+        let confined = self.check_write(path).ok()?;
+        let error = std::fs::symlink_metadata(confined).err()?;
+        (error.kind() == std::io::ErrorKind::NotFound).then(|| error.into())
     }
 
     /// Open an existing directory under the pinned workspace root using
@@ -511,12 +536,14 @@ impl PathPolicy {
     }
 
     /// Open or create `path` as a mode-0700 directory without following any
-    /// symbolic link in its parent chain or at its leaf.
+    /// symbolic link below its trusted OS-level prefix or at its leaf.
     ///
     /// Trailing separators are stripped before splitting the parent and leaf so a
     /// symlink cannot hide behind a trailing slash. The filesystem root `/` is
-    /// rejected outright. Parent components are walked one step at a time from `/`
-    /// (absolute paths) or the current directory (relative paths) with
+    /// rejected outright. Parent components are walked one step at a time below
+    /// the anchor chosen by [`split_trusted_os_prefix`]: a standard OS directory
+    /// such as macOS `/var` (a link to `/private/var`), otherwise `/` for absolute
+    /// paths or the current directory for relative ones. Every step uses
     /// `openat(..., O_DIRECTORY | O_NOFOLLOW)`, creating missing components with
     /// `mkdirat(..., 0o700)` and re-opening on an `EEXIST` race. The final leaf is
     /// opened or created with mode `0o700`, verified to be owned by the current
@@ -590,15 +617,11 @@ impl PathPolicy {
         };
 
         let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let anchor = if cleaned.is_absolute() {
-            Path::new("/")
-        } else {
-            Path::new(".")
-        };
+        let (anchor, parent_tail) = split_trusted_os_prefix(parent);
         let mut ancestor_fd =
-            openat(CWD, anchor, dir_flags, Mode::empty()).map_err(std::io::Error::from)?;
+            openat(CWD, &anchor, dir_flags, Mode::empty()).map_err(std::io::Error::from)?;
         let mut parent_components = 0_usize;
-        for component in parent.components() {
+        for component in parent_tail.components() {
             match component {
                 Component::RootDir | Component::CurDir => {}
                 Component::Normal(name) => {
@@ -1525,6 +1548,8 @@ impl PathPolicy {
             }
             let file = File::open(&resolved)?;
             let original = read_update_contents(&file, &resolved, max_bytes)?;
+            // Windows may refuse to replace a file that is still open.
+            drop(file);
             let updated = transform(&resolved, &original)?;
             let bytes_written = updated.len();
             if u64::try_from(bytes_written).unwrap_or(u64::MAX) > max_bytes {

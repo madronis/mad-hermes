@@ -9,13 +9,13 @@
 //! - the account SID must match `AC` plus exactly 32 hexadecimal characters,
 //!   and every phone number must be a strict E.164 value, so neither can
 //!   smuggle path traversal, separators, or controls into a request;
-//! - the auth token is held in a [`Zeroizing`] buffer, never appears in
+//! - the auth token is held in a [`zeroize::Zeroizing`] buffer, never appears in
 //!   [`Debug`] output, and is scrubbed from bounded provider error previews;
 //! - `X-Twilio-Signature` is verified as a Base64 HMAC-SHA1 digest over the
 //!   webhook URL followed by sorted form field names and values, using the
 //!   RFC 3174 helper below because the crate does not depend on a SHA-1 crate;
 //! - inbound form and JSON payloads are parsed without media fetches, and
-//!   accepted senders pass through a [`PairingGate`];
+//!   accepted senders pass through a [`hermes_security::PairingGate`];
 //! - outbound text is split at 1600 characters (at most 32 chunks) and each
 //!   chunk is POST as form-urlencoded `From`, `To`, and `Body` fields.
 

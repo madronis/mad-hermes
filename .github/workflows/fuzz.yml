@@ -3,6 +3,7 @@ name: Fuzz
 on:
   pull_request:
     paths:
+      - .github/workflows/fuzz.yml
       - fuzz/**
       - crates/hermes-core/**
       - crates/hermes-ecosystem/**
@@ -21,9 +22,21 @@ on:
 permissions:
   contents: read
 
+# Same rule as rust-workspace.yml: runs on main, release, and version tags are
+# never cancelled; elsewhere the newest run replaces the older ones.
 concurrency:
-  group: fuzz-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || startsWith(github.ref, 'refs/tags/v')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/release' && !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  # Nightly is only ever installed inside this fuzz job; the sanitizer
+  # instrumentation cargo-fuzz compiles with needs it. Pinned to an explicit
+  # date so CI stays deterministic and reproducible.
+  FUZZ_TOOLCHAIN: nightly-2026-12-01
 
 jobs:
   fuzz:
@@ -31,7 +44,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Four targets at the full 600 s duration already spend 40 minutes
     # fuzzing; leave room for a cold sanitizer build on top of that.
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       # Same actions/checkout pin as rust-workspace.yml (the v7.0.1 tag commit).
       - name: Check out repository
@@ -39,20 +52,31 @@ jobs:
         with:
           persist-credentials: false
 
-      # Nightly is only ever installed inside this fuzz job; the sanitizer
-      # instrumentation cargo-fuzz compiles with needs it. Pinned to an
-      # explicit date so CI stays deterministic and reproducible.
       - name: Install nightly Rust
-        run: rustup toolchain install nightly-2026-12-01 --profile minimal --component rust-src --component llvm-tools-preview
+        run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal --no-self-update --component rust-src --component llvm-tools-preview
 
       - name: Restore cargo cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             fuzz/target
-          key: fuzz-cargo-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.toml', 'fuzz/Cargo.lock', 'Cargo.lock') }}
+          key: fuzz-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.FUZZ_TOOLCHAIN }}-${{ hashFiles('fuzz/Cargo.toml', 'fuzz/Cargo.lock') }}
+          restore-keys: |
+            fuzz-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.FUZZ_TOOLCHAIN }}-
+
+      # Inputs that reached new code in earlier runs. Every run saves its own
+      # copy under a new key, so fuzzing continues where the last run stopped
+      # instead of starting from nothing.
+      - name: Restore fuzz corpus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-
 
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
@@ -83,6 +107,22 @@ jobs:
             exit 1
           fi
           echo "Running each fuzz target for ${duration}s"
+          # A crash in one target does not keep the others from running.
+          failed=0
           for target in config_parse skill_frontmatter gateway_frame platform_webhook; do
-            cargo +nightly-2026-12-01 fuzz run "$target" -- -max_total_time="$duration"
+            if ! cargo "+${FUZZ_TOOLCHAIN}" fuzz run "$target" -- -max_total_time="$duration"; then
+              echo "::error::fuzz target ${target} failed"
+              failed=1
+            fi
           done
+          exit "$failed"
+
+      # The input that caused a crash is needed to reproduce it.
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 14

@@ -203,6 +203,36 @@ fn pinned_media_open_error() -> HermesError {
     HermesError::Security("pinned media attachment could not be opened safely".to_owned())
 }
 
+/// Locate an absolute attachment below the canonical form of `trusted_root`.
+///
+/// `trusted_root` may spell the canonical root differently: through a directory that the
+/// operating system links elsewhere, such as `/var` on macOS, or with a short name on
+/// Windows. Any other symlink on the way to the root is refused.
+fn relative_to_pinned_root<'a>(
+    path: &'a Path,
+    trusted_root: &Path,
+    canonical_root: &Path,
+) -> HermesResult<&'a Path> {
+    if let Ok(relative) = path.strip_prefix(canonical_root) {
+        return Ok(relative);
+    }
+    let relative = path.strip_prefix(trusted_root).map_err(|_| {
+        HermesError::Security("pinned media attachment escaped the trusted root".to_owned())
+    })?;
+    let (mut current, tail) = hermes_core::paths::split_trusted_os_prefix(trusted_root);
+    for component in tail.components() {
+        current.push(component);
+        let metadata =
+            std::fs::symlink_metadata(&current).map_err(|_| pinned_media_open_error())?;
+        if metadata.file_type().is_symlink() {
+            return Err(HermesError::Security(
+                "refusing a symlink in the pinned media root".to_owned(),
+            ));
+        }
+    }
+    Ok(relative)
+}
+
 /// Validate every relative component before the descriptor-relative open.
 fn verify_pinned_components(root: &Path, relative: &Path) -> HermesResult<()> {
     if relative.as_os_str().is_empty() {
@@ -307,9 +337,7 @@ pub fn validate_pinned_media_copy_with_policy(
     let policy = hermes_security::PathPolicy::new(trusted_root)
         .map_err(|_| HermesError::Security("pinned media root could not be resolved".to_owned()))?;
     let relative = if path.is_absolute() {
-        path.strip_prefix(policy.root()).map_err(|_| {
-            HermesError::Security("pinned media attachment escaped the trusted root".to_owned())
-        })?
+        relative_to_pinned_root(path, trusted_root, policy.root())?
     } else {
         path
     };
@@ -702,7 +730,7 @@ impl OutboundMediaGuard {
 /// authoritative profile home, its base root when nested under `profiles/`, and
 /// every direct sibling profile. Discovery fails closed on any unreadable
 /// entry, dangling `profiles` symlink, or more than
-/// [`MAX_DISCOVERED_HERMES_PROFILES`] entries.
+/// `MAX_DISCOVERED_HERMES_PROFILES` entries.
 pub fn outbound_media_guard_for(
     workspace_root: &Path,
     hermes_home: Option<&HermesHome>,
@@ -1747,7 +1775,10 @@ mod tests {
             }
         };
         let pinned = validate_pinned_media_copy(&path, &workspace, 1_024).unwrap();
-        assert_eq!(pinned.path(), path.canonicalize().unwrap());
+        assert_eq!(
+            pinned.path(),
+            hermes_security::strip_windows_verbatim_drive(&path.canonicalize().unwrap())
+        );
         assert_eq!(pinned.size_bytes(), 14);
         assert_eq!(pinned.read_pinned_bytes(), b"workspace-copy");
         assert_eq!(
@@ -1859,7 +1890,14 @@ mod tests {
         std::fs::write(root.join("nested/report.txt"), b"inside").unwrap();
         std::fs::write(outside.join("report.txt"), b"outside").unwrap();
         assert!(validate_pinned_media_copy(Path::new("nested/report.txt"), &root, 1_024).is_ok());
+        assert!(validate_pinned_media_copy(&root.join("nested/report.txt"), &root, 1_024).is_ok());
 
+        let root_link = directory.path().join("staged-link");
+        std::os::unix::fs::symlink(&root, &root_link).unwrap();
+        assert!(
+            validate_pinned_media_copy(&root_link.join("nested/report.txt"), &root_link, 1_024)
+                .is_err()
+        );
         let file_link = root.join("link.txt");
         std::os::unix::fs::symlink(root.join("nested/report.txt"), &file_link).unwrap();
         assert!(validate_pinned_media_copy(&file_link, &root, 1_024).is_err());

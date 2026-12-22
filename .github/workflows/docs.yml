@@ -33,9 +33,17 @@ on:
 permissions:
   contents: read
 
+# Same rule as rust-workspace.yml: runs on main, release, and version tags are
+# never cancelled; elsewhere the newest run replaces the older ones.
 concurrency:
-  group: docs-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || startsWith(github.ref, 'refs/tags/v')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/release' && !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
 
 jobs:
   validate:
@@ -58,17 +66,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Install the pinned Rust toolchain
+        # The channel comes from rust-toolchain.toml.
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          rustc --version
 
       - name: Restore cargo cache
+        # Only xtask is compiled here, and it is a workspace of its own that
+        # builds into xtask/target.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: docs-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'xtask/Cargo.lock', 'rust-toolchain.toml') }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            xtask/target
+          key: xtask-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('xtask/Cargo.lock') }}
+          restore-keys: |
+            xtask-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Validate book.toml, SUMMARY.md, and chapter links
         run: cargo run --manifest-path xtask/Cargo.toml --locked -- docs-check --site docs/site

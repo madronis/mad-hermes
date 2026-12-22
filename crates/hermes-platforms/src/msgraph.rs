@@ -11,7 +11,7 @@
 //!   compares `clientState` values in constant time, and
 //!   [`MsGraphAdapter::parse_notification_messages`] requires a matching
 //!   `clientState` on every notification item before trusting it;
-//! - sender authorization through a [`PairingGate`];
+//! - sender authorization through a [`hermes_security::PairingGate`];
 //! - outbound delivery: [`PlatformAdapter::send`] chunks long text at 4000
 //!   characters and POSTs each chunk as a safe plain-text message
 //!   (`body.contentType = "text"`, never HTML) to the Graph API with a bearer
@@ -242,7 +242,7 @@ pub struct MsGraphAdapter {
 
 impl MsGraphAdapter {
     /// Construct an adapter from a validated configuration and pairing
-    /// material (a [`PairingGate`] or a raw secret).
+    /// material (a [`hermes_security::PairingGate`] or a raw secret).
     pub fn new(config: MsGraphConfig, pairing: impl IntoPairingGate) -> HermesResult<Self> {
         Ok(Self {
             config,

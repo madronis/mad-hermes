@@ -27,7 +27,7 @@
 //! - [`google_chat`]: Google Chat API v1 message creation with strict space
 //!   and thread resource names, constant-time callback-token verification, and
 //!   chunked JSON sends;
-//! - [`line`]: LINE Messaging API v2 push/reply delivery with constant-time
+//! - [`mod@line`]: LINE Messaging API v2 push/reply delivery with constant-time
 //!   `X-Line-Signature` verification, validated user/group/room ids, and
 //!   five-message API batches;
 //! - [`bluebubbles`]: BlueBubbles REST text delivery with validated chat GUIDs,
@@ -66,7 +66,7 @@
 //!   the vetted addresses;
 //! - HTTP clients disable redirects so an approved URL cannot bounce a request
 //!   into a private address;
-//! - bearer tokens and secrets are held in [`Zeroizing`] buffers and never
+//! - bearer tokens and secrets are held in [`zeroize::Zeroizing`] buffers and never
 //!   appear in `Debug` output;
 //! - webhook token and signature comparisons use
 //!   [`Redactor::constant_time_eq`] so they do not leak timing information;

@@ -5,7 +5,7 @@
 //!
 //! - the server base URL is validated with [`SsrfPolicy::validate_url`],
 //!   resolved, and address-pinned; redirects are disabled by the pinned client;
-//! - the server password is held in a [`Zeroizing`] buffer, sent only in the
+//! - the server password is held in a [`zeroize::Zeroizing`] buffer, sent only in the
 //!   documented query parameter, and removed from [`Debug`] output and every
 //!   bounded error preview, including its percent-encoded form;
 //! - webhook credentials are compared with [`Redactor::constant_time_eq`], and
@@ -13,7 +13,7 @@
 //!   server password is never advertised in a callback URL;
 //! - chat GUIDs are validated as exactly `service;kind;identifier` with
 //!   ASCII-only identifiers, rejecting traversal and control characters;
-//! - inbound `new-message` events are admitted only through a [`PairingGate`],
+//! - inbound `new-message` events are admitted only through a [`hermes_security::PairingGate`],
 //!   while outbound text is chunked at 4000 characters with a deterministic
 //!   `tempGuid` per chunk.
 

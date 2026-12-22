@@ -1863,6 +1863,9 @@ mod tests {
         );
     }
 
+    // The mount tests are Unix-only: a mount source must not contain `:`, which the mount
+    // specification reserves, so every Windows drive path is refused.
+    #[cfg(unix)]
     #[test]
     fn docker_workspace_mount_validates_paths_and_emits_mount_flag() {
         assert_eq!(DEFAULT_DOCKER_MOUNT_TARGET, "/workspace");
@@ -2030,6 +2033,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn docker_workspace_mount_blocks_trailing_slash_symlinks_quotes_and_blocklist_variants() {
         let workspace = tempdir().unwrap();
@@ -2206,6 +2210,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn docker_workspace_mount_refuses_codex_home_auth_and_allows_project_files() {
         let workspace = tempdir().unwrap();
@@ -2378,6 +2383,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn docker_boundary_facts_note_image_declared_volumes() {
         // Any valid image name is accepted without inspecting the image's
@@ -2411,6 +2417,7 @@ mod tests {
         assert!(summary.contains("Note: The image's declared volumes"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn docker_boundary_facts_fail_closed_when_mount_source_carries_separators() {
         let workspace = tempdir().unwrap();
@@ -2478,6 +2485,7 @@ mod tests {
         assert!(!summary.contains("/host/proj"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn docker_boundary_facts_report_the_workspace_mount_and_host_access() {
         let workspace = tempdir().unwrap();

@@ -606,8 +606,8 @@ impl SkillManager {
     ///
     /// Discovery runs in two deterministic phases. The first walk of each
     /// existing root is capped by a fair slice that keeps
-    /// [`RESERVED_PER_REMAINING_ROOT`] slots for every later existing root, so
-    /// no untrusted root can exhaust [`MAX_DISCOVERED_SKILLS`] before the
+    /// `RESERVED_PER_REMAINING_ROOT` slots for every later existing root, so
+    /// no untrusted root can exhaust `MAX_DISCOVERED_SKILLS` before the
     /// remaining roots are scanned. If any root was truncated by that slice
     /// while budget is still available, a second bounded walk of those roots
     /// redistributes the unused slots. Empty or missing roots therefore waste
@@ -2807,6 +2807,7 @@ mod tests {
     fn cached_record_from_file_uses_opened_descriptor_without_aba_poisoning() {
         let (_directory, manager, path) = manager_with_one_skill("version-one");
         let root = effective_root(&manager.home_skills_dir);
+        let path = effective_root(&path);
         let policy = PathPolicy::new(&root).unwrap_or_else(|error| panic!("policy: {error}"));
         let v1_raw = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read: {error}"));
         let v1_sha = frontmatter::parse_skill_markdown(&v1_raw)

@@ -388,8 +388,9 @@ What is actually verified, and where — stated precisely:
 
 - **CI on every pull request and push to `main`** enforces: `cargo fmt
   --all --check`; `cargo clippy --workspace --all-targets --locked --
-  -D warnings` (pedantic, `unwrap_used`, `expect_used` denied); the
-  full workspace test suite; a release binary build; and, for the web
+  -D warnings` (pedantic, `unwrap_used`, `expect_used` denied); a
+  `cargo doc` build without warnings; the full workspace test suite on
+  Linux, macOS, and Windows; a release binary build; and, for the web
   dashboard, lint, typecheck, tests, and a production build.
 - **CI supply-chain gates:** `.github/workflows/rust-workspace.yml`
   enforces `cargo audit`, `cargo deny check` (license allowlist and crate

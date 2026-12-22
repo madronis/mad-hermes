@@ -3,15 +3,15 @@
 //! [`DingTalkAdapter`] verifies timestamped HMAC-SHA256 callbacks and delivers
 //! chunked text through a custom robot webhook:
 //!
-//! - timestamps are bounded to [`DINGTALK_MAX_CLOCK_SKEW_SECS`] seconds so a
+//! - timestamps are bounded to `DINGTALK_MAX_CLOCK_SKEW_SECS` seconds so a
 //!   captured signature cannot be replayed indefinitely;
 //! - signatures are compared with [`Redactor::constant_time_eq`], while the
-//!   robot token and signing secret live in [`Zeroizing`] buffers;
+//!   robot token and signing secret live in [`zeroize::Zeroizing`] buffers;
 //! - conversation and staff identifiers are restricted to a strict ASCII
 //!   grammar before they reach a request body;
 //! - the API base is SSRF-validated and every request is resolved, validated,
 //!   and address-pinned with redirects disabled;
-//! - inbound senders are admitted only through a [`PairingGate`].
+//! - inbound senders are admitted only through a [`hermes_security::PairingGate`].
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};

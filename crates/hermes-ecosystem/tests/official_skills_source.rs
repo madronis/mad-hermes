@@ -16,6 +16,11 @@ fn write_skill(root: &Path, relative_dir: &str, contents: &str) {
     std::fs::write(directory.join("SKILL.md"), contents).unwrap();
 }
 
+/// Canonical `path` in the plain form that installs report on every platform.
+fn canonical(path: &Path) -> PathBuf {
+    hermes_security::strip_windows_verbatim_drive(&std::fs::canonicalize(path).unwrap())
+}
+
 fn configured_client(root: &Path) -> SkillsHubClient {
     SkillsHubClient::new()
         .without_optional_skills_dir()
@@ -228,7 +233,7 @@ async fn official_source_installs_skill_with_provenance_upstream_string() {
     assert!(installed.audit_report.is_passed());
     assert_eq!(
         installed.installed_dir,
-        std::fs::canonicalize(skills_dir.join("testing/vendored-skill")).unwrap()
+        canonical(&skills_dir.join("testing/vendored-skill"))
     );
     assert!(installed.installed_dir.join("SKILL.md").is_file());
     assert_eq!(
@@ -552,7 +557,7 @@ async fn packaged_catalog_vendored_skill_with_provenance_upstream_installs_local
     assert!(!installed.lock_entry.extra_files_sha256.is_empty());
     assert_eq!(
         installed.installed_dir,
-        std::fs::canonicalize(skills_dir.join("creative/mono-color")).unwrap()
+        canonical(&skills_dir.join("creative/mono-color"))
     );
 
     let expected_skill =

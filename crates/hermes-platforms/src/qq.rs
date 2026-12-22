@@ -17,8 +17,8 @@
 //! - inbound payloads are bounded in event count and text size;
 //! - the API base is SSRF-validated, resolved, and address-pinned with
 //!   redirects disabled; the app secret, webhook secret, and access token are
-//!   [`Zeroizing`];
-//! - inbound senders are admitted only through a [`PairingGate`].
+//!   [`zeroize::Zeroizing`];
+//! - inbound senders are admitted only through a [`hermes_security::PairingGate`].
 
 use std::fmt;
 use std::sync::{Arc, Mutex};

@@ -1464,7 +1464,11 @@ mod ownership_tests {
         write(&root.join(".git"), "gitdir: ../gone\n");
         let missing = temp.path().join("missing");
         assert_eq!(git_toplevel(&missing), None);
-        assert_eq!(resolve_main_checkout(&missing, &[]), missing);
+        // The existing parent is canonicalized and the missing leaf is kept.
+        assert_eq!(
+            resolve_main_checkout(&missing, &[]),
+            canonical(temp.path()).join("missing")
+        );
     }
 
     #[test]

@@ -5,13 +5,13 @@
 //!
 //! - the API base defaults to `https://api.line.me`, is validated with
 //!   [`SsrfPolicy::validate_url`], resolved, and address-pinned once per batch;
-//! - the channel access token and channel secret live in [`Zeroizing`] buffers,
+//! - the channel access token and channel secret live in [`zeroize::Zeroizing`] buffers,
 //!   never appear in [`Debug`] output, and are scrubbed from bounded provider
 //!   errors;
 //! - `X-Line-Signature` is the Base64 encoding of an HMAC-SHA256 digest over
 //!   the raw body, compared with [`Redactor::constant_time_eq`];
 //! - user, group, and room ids are validated by prefix and character set, and
-//!   inbound text events are admitted only through a [`PairingGate`];
+//!   inbound text events are admitted only through a [`hermes_security::PairingGate`];
 //! - outbound text is split at LINE's 5000-character cap and sent in batches of
 //!   at most five message objects per API call.
 

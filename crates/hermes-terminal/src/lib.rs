@@ -340,11 +340,11 @@ mod tests {
     #[tokio::test]
     async fn local_uses_requested_working_directory() {
         let directory = tempdir().unwrap();
+        std::fs::write(directory.path().join("marker"), "requested-directory").unwrap();
         let terminal = local_terminal(&directory);
-        let output = terminal.execute(&request("pwd")).await.unwrap();
-        let expected = std::fs::canonicalize(directory.path()).unwrap();
-        let actual = std::fs::canonicalize(PathBuf::from(output.stdout.trim())).unwrap();
-        assert_eq!(actual, expected);
+        // `pwd` would print an MSYS path such as `/c/...` in a Windows shell.
+        let output = terminal.execute(&request("cat marker")).await.unwrap();
+        assert_eq!(output.stdout, "requested-directory");
     }
 
     #[tokio::test]
@@ -1111,6 +1111,8 @@ mod tests {
             .unwrap();
         assert!(output.timed_out);
 
+        // One second is too short to rely on where starting a shell is slow.
+        let terminal = LocalTerminal::with_limits(directory.path().to_path_buf(), 30, 24);
         let mut out_req =
             request("printf '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'");
         out_req.max_output_bytes = Some(4096);

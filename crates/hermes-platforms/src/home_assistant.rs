@@ -4,7 +4,7 @@
 //!
 //! - webhook secrets are compared with [`Redactor::constant_time_eq`], and
 //!   timestamped HMAC-SHA256 webhook signatures are additionally bounded to
-//!   [`HOME_ASSISTANT_MAX_CLOCK_SKEW_SECS`] seconds of clock skew and a TTL
+//!   `HOME_ASSISTANT_MAX_CLOCK_SKEW_SECS` seconds of clock skew and a TTL
 //!   replay cache;
 //! - `domain.service`, `entity_id`, and notify targets must match
 //!   `^[a-z0-9_]+\.[a-z0-9_]+$`, rejecting path traversal, URL delimiters,
@@ -17,10 +17,10 @@
 //!   devices never share a session or gain private-chat privileges;
 //! - the Home Assistant base URL is SSRF-validated, resolved, and
 //!   address-pinned with redirects disabled;
-//! - the long-lived access token is held in [`Zeroizing`] and never rendered by
+//! - the long-lived access token is held in [`zeroize::Zeroizing`] and never rendered by
 //!   [`Debug`];
 //! - notification and Assist request text is split on UTF-8 boundaries;
-//! - inbound senders are admitted only through a [`PairingGate`].
+//! - inbound senders are admitted only through a [`hermes_security::PairingGate`].
 
 use std::fmt;
 use std::sync::{Arc, Mutex};

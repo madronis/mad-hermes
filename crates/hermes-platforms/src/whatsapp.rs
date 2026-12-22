@@ -9,7 +9,7 @@
 //! - inbound parsing: [`WhatsAppAdapter::parse_webhook_messages`] extracts
 //!   `entry[].changes[].value.messages[]` text messages, skipping webhooks that
 //!   belong to a different phone number id;
-//! - sender authorization through a [`PairingGate`];
+//! - sender authorization through a [`hermes_security::PairingGate`];
 //! - outbound delivery: [`PlatformAdapter::send`] chunks long text at 4096
 //!   characters and POSTs each chunk to `{api_base}/{phone_number_id}/messages`
 //!   with a bearer token, redirects disabled, and an SSRF-validated,
@@ -257,7 +257,7 @@ pub struct WhatsAppAdapter {
 
 impl WhatsAppAdapter {
     /// Construct an adapter from a validated configuration and pairing
-    /// material (a [`PairingGate`] or a raw secret).
+    /// material (a [`hermes_security::PairingGate`] or a raw secret).
     pub fn new(config: WhatsAppConfig, pairing: impl IntoPairingGate) -> HermesResult<Self> {
         Ok(Self {
             config,

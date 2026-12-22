@@ -6,7 +6,7 @@
 //! - the API base defaults to an HTTPS placeholder, is validated with
 //!   [`SsrfPolicy::validate_url`], and is resolved and address-pinned before
 //!   each batch; loopback HTTP requires the explicit private-target test flag;
-//! - the bearer/API key and webhook secret are held in [`Zeroizing`] buffers,
+//! - the bearer/API key and webhook secret are held in [`zeroize::Zeroizing`] buffers,
 //!   never appear in [`Debug`] output, and are scrubbed from bounded provider
 //!   error previews;
 //! - addresses accept one bare RFC 5322 addr-spec or one `display <addr>`
@@ -16,7 +16,7 @@
 //! - `subject`, `message_id`, and `in_reply_to` values pass the same
 //!   CRLF/control/bidi header checks before they can reach a request body;
 //! - webhook secrets are compared with [`Redactor::constant_time_eq`], inbound
-//!   senders pass through a [`PairingGate`], and attachment-bearing events are
+//!   senders pass through a [`hermes_security::PairingGate`], and attachment-bearing events are
 //!   skipped rather than fetched;
 //! - long bodies are split at 50,000 characters (at most 32 chunks) and POST
 //!   as JSON with optional subject and threading headers.

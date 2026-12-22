@@ -1232,17 +1232,26 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_body_and_content_length_are_rejected() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
         let server = TestServer::new(router(Arc::new(TestBackend::responding("unused")))).await;
-        let response = server
-            .client
-            .post(server.rpc_url())
-            .bearer_auth(TEST_TOKEN)
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(" ".repeat(MAX_A2A_REQUEST_BYTES + 1))
-            .send()
+        // Only the head is sent: the request is refused before its body is read, and closing
+        // a connection that still holds unread data can discard the response.
+        let head = format!(
+            "POST /a2a HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            server.address,
+            MAX_A2A_REQUEST_BYTES + 1
+        );
+        let mut stream = tokio::net::TcpStream::connect(server.address)
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut status = [0_u8; 12];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 413");
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("-1"));

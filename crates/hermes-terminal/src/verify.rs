@@ -2,7 +2,7 @@
 //!
 //! Project commands are argv-only: no recipe accepts a shell string, and every
 //! spawned process receives a filtered child environment built by
-//! [`try_build_clean_env`](crate::bounded::try_build_clean_env). Readiness URLs
+//! [`try_build_clean_env`]. Readiness URLs
 //! are restricted to explicit loopback HTTP(S) targets, and Compose output is
 //! parsed from a size- and service-bounded JSON document.
 

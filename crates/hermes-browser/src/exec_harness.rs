@@ -2430,7 +2430,11 @@ mod tests {
             vec![b'o'; MAX_EXEC_OUTPUT_BYTES],
             vec![b'e'; 128],
         ));
-        let invocation = ScriptInvocation::new(vec![OsString::from("program")], PathBuf::from("/"));
+        let directory = tempfile::tempdir().unwrap();
+        let invocation = ScriptInvocation::new(
+            vec![OsString::from("program")],
+            directory.path().to_path_buf(),
+        );
         let output = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
@@ -2568,10 +2572,16 @@ mod tests {
         let consumed = store.consume(&request).unwrap();
         {
             let mut inner = store.inner.lock().unwrap();
-            let closed_at = inner.closed.get_mut(&call_identity_key(&request)).unwrap();
-            *closed_at = Instant::now()
+            assert!(inner.closed.contains_key(&call_identity_key(&request)));
+            inner.ttl = Duration::ZERO;
+            // Where the monotonic clock starts at boot, a recently started
+            // machine cannot represent a moment this old; the zero TTL above
+            // already puts the closed identity past its lifetime there.
+            if let Some(long_ago) = Instant::now()
                 .checked_sub(DEFAULT_GRANT_TTL.saturating_add(Duration::from_hours(24)))
-                .unwrap();
+            {
+                inner.closed.insert(call_identity_key(&request), long_ago);
+            }
         }
 
         let error = store.issue(request.clone()).unwrap_err();

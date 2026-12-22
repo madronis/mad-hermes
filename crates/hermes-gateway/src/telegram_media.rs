@@ -1734,7 +1734,7 @@ mod tests {
         assert_eq!(cached.byte_len, u64::try_from(payload.len()).unwrap_or(0));
         assert_eq!(
             cached.path,
-            cache_entry_path(directory.path(), &expected_hex)
+            cache_entry_path(cache.policy.root(), &expected_hex)
         );
         assert_eq!(
             cache.load(&expected_hex).unwrap(),

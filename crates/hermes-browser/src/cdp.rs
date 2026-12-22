@@ -4295,7 +4295,8 @@ mod tests {
         });
 
         let mut config = CdpConfig::new(format!("http://{address}"));
-        config.timeout = Duration::from_millis(50);
+        // The connection and the final ping must fit this limit too, even on a busy machine.
+        config.timeout = Duration::from_secs(1);
         let client = CdpClient::connect_websocket(config, &format!("ws://{address}/ws"))
             .await
             .unwrap();

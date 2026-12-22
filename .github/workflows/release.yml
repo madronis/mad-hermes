@@ -5,19 +5,38 @@ on:
     tags:
       - 'v*.*.*'
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: Hosted runner image that builds the macOS artifact
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-15
+          - macos-26
 
 permissions:
   contents: read
 
+# Every release run gets a group of its own so a later dispatch on the same ref
+# never drops a pending tag push while it waits for a runner. Publication runs
+# only on pushed v* tags and fails closed if the tag release already exists.
 concurrency:
-  group: release-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.run_id }}
   cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
 
 jobs:
   ci-gate:
     name: CI gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -27,8 +46,11 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the pinned Rust toolchain
+        # The channel and components come from rust-toolchain.toml.
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          rustc --version
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -49,7 +71,7 @@ jobs:
           npx vite build
 
       - name: Run workspace test suite
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   build:
     name: build (${{ matrix.target }})
@@ -65,8 +87,13 @@ jobs:
             os: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04
+          # Any macOS image can build this target, so the default is an Intel
+          # one: a job on GitHub's short-staffed arm64 pools may get no runner
+          # and be cancelled. A manual run picks another image through
+          # macos_runner; the MACOS_RUNNER repository variable does so for tag
+          # pushes as well.
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-15-intel' }}
           - target: x86_64-pc-windows-msvc
             os: windows-2025
     env:
@@ -90,7 +117,7 @@ jobs:
             exit 1
           fi
           echo "Installing pinned toolchain ${channel}"
-          rustup toolchain install "$channel" --profile minimal
+          rustup toolchain install "$channel" --profile minimal --no-self-update
           rustup target add --toolchain "$channel" "$TARGET"
           rustc --version
 
@@ -209,6 +236,19 @@ jobs:
       # workspace so every published binary is reproducible from pinned inputs.
       - name: Build release binary
         run: cargo build --release --locked --bin hermes --target "$TARGET"
+
+      - name: Verify the macOS binary (fail-closed)
+        # Apple silicon refuses to start unsigned code. The linker signs arm64
+        # output ad hoc even on an Intel image; check that instead of trusting it.
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          binary="target/${TARGET}/release/hermes"
+          archs="$(lipo -archs "$binary")"
+          if [ "$archs" != "arm64" ]; then
+            echo "::error::${binary} is built for '${archs}', expected arm64"
+            exit 1
+          fi
+          codesign --verify --verbose "$binary"
 
       - name: Read workspace version
         run: |
@@ -374,7 +414,7 @@ jobs:
             exit 1
           fi
           echo "Installing pinned toolchain ${channel}"
-          rustup toolchain install "$channel" --profile minimal
+          rustup toolchain install "$channel" --profile minimal --no-self-update
           rustc --version
 
       - name: Validate release tag binding (fail-closed)
@@ -592,7 +632,7 @@ jobs:
             exit 1
           fi
           echo "Installing pinned toolchain ${channel}"
-          rustup toolchain install "$channel" --profile minimal
+          rustup toolchain install "$channel" --profile minimal --no-self-update
           rustc --version
 
       - name: Build release xtask helper

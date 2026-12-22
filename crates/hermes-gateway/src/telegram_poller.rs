@@ -1263,6 +1263,9 @@ impl OffsetWriteLock {
         }
         let dir_access = self.dir_access_path()?;
         let target_path = dir_access.join(&self.file_name);
+        // Check the target before reading it: Windows reports a directory as a permission
+        // error when it is opened as a file.
+        ensure_target_is_not_symlink_or_nonregular(&target_path)?;
         if let Some(on_disk) = self.read_current()?
             && next_offset <= on_disk
         {
@@ -1270,7 +1273,6 @@ impl OffsetWriteLock {
                 "refusing non-monotonic Telegram offset {next_offset} (on-disk offset is {on_disk})"
             )));
         }
-        ensure_target_is_not_symlink_or_nonregular(&target_path)?;
 
         let mut created = None;
         for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
@@ -8360,6 +8362,11 @@ mod tests {
             return;
         }
 
+        // Windows needs these to create sockets and to find the temporary directory.
+        let inherited: Vec<_> = ["SystemRoot", "TEMP", "TMP"]
+            .into_iter()
+            .filter_map(|key| std::env::var_os(key).map(|value| (key, value)))
+            .collect();
         let directory = tempdir().unwrap();
         let valid = directory.path().join("valid-chats");
         let empty = directory.path().join("empty-chats");
@@ -8389,6 +8396,7 @@ mod tests {
                 .arg("--exact")
                 .arg("--nocapture")
                 .env_clear()
+                .envs(inherited.clone())
                 .env(CHILD, mode)
                 .env("HERMES_TEST_HOME", directory.path())
                 .env("TELEGRAM_ALLOWED_CHATS_FILE", path)
@@ -8412,6 +8420,7 @@ mod tests {
                 .arg("--exact")
                 .arg("--nocapture")
                 .env_clear()
+                .envs(inherited.clone())
                 .env(CHILD, mode)
                 .env("HERMES_TEST_HOME", directory.path())
                 .env("TELEGRAM_ALLOWED_CHATS", value)

@@ -623,7 +623,7 @@ impl SkillManager {
                 let bytes = operation.file_content.as_deref().ok_or_else(|| {
                     HermesError::Validation("file_content is required for 'write_file'".to_owned())
                 })?;
-                policy.write_atomic(&target, bytes.as_bytes(), true)?;
+                policy.write_atomic(policy_path(skills_root, &target), bytes.as_bytes(), true)?;
                 Ok((normalized, None))
             }
             SkillBatchAction::RemoveFile => {
@@ -1137,6 +1137,15 @@ fn restore_external_bytes(skills_root: &Path, snapshot: &LinkedFileSnapshot) -> 
     Ok(())
 }
 
+/// Spell `path` relative to the skills root when it lies below that root.
+///
+/// [`PathPolicy`] walks an absolute path only from its canonical root, while a planned
+/// directory is spelled through the configured root, which may itself lead through a
+/// symlink. Below the root the walk still refuses every symlink.
+fn policy_path<'a>(skills_root: &Path, path: &'a Path) -> &'a Path {
+    path.strip_prefix(skills_root).unwrap_or(path)
+}
+
 fn confined(policy: &PathPolicy, path: &Path) -> HermesResult<()> {
     policy.check_write(path)?;
     Ok(())
@@ -1193,7 +1202,7 @@ fn restore_existing(
     let aside = swap.join("previous");
     let staged = swap.join("staged");
     if let Err(error) = copy_tree(skills_root, snapshot, &staged) {
-        let _ = policy.remove_dir_recursive(&holder);
+        let _ = policy.remove_dir_recursive(policy_path(skills_root, &holder));
         return Err(error);
     }
     confined(&policy, &holder)?;
@@ -1254,7 +1263,7 @@ fn restore_existing(
         Ok(true)
     })();
     if published || !aside.exists() {
-        let _ = policy.remove_dir_recursive(&holder);
+        let _ = policy.remove_dir_recursive(policy_path(skills_root, &holder));
     }
     result
 }
@@ -1285,7 +1294,7 @@ fn remove_created(
         return Ok(false);
     }
     if !pre_existed {
-        policy.remove_dir_recursive(directory)?;
+        policy.remove_dir_recursive(policy_path(skills_root, directory))?;
         return Ok(true);
     }
     let mut relatives = Vec::with_capacity(written.len().saturating_add(1));
@@ -2366,6 +2375,14 @@ mod tests {
 
         assert!(!staging.exists());
         assert!(actual.is_dir());
+
+        // A created skill is planned below the configured root, here the alias.
+        let created = alias.join("custom/created");
+        let claim = catalog::claim(&created);
+        write_skill(&created, "created", "Created document");
+        assert!(remove_created(&alias, &created, &claim, false, &[]).unwrap());
+        assert!(!created.exists());
+        assert!(actual.join("custom").is_dir());
     }
 
     #[test]

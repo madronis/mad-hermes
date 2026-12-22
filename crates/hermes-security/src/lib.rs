@@ -1098,7 +1098,7 @@ mod tests {
         let policy = PathPolicy::new(root.path()).unwrap();
 
         let existing = policy.check_write(Path::new("src/main.rs")).unwrap();
-        assert_eq!(existing, root.path().join("src").join("main.rs"));
+        assert_eq!(existing, policy.root().join("src").join("main.rs"));
 
         let fresh = policy.check_write(Path::new("src/new_module.rs")).unwrap();
         assert!(fresh.starts_with(policy.root()));

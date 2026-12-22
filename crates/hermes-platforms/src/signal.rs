@@ -9,10 +9,10 @@
 //! - the registered account, direct recipients, and group targets are
 //!   validated strictly, so malformed numbers, traversal-shaped group ids,
 //!   and control characters never reach a request body;
-//! - an optional bearer or basic credential is held in [`Zeroizing`] buffers
+//! - an optional bearer or basic credential is held in [`zeroize::Zeroizing`] buffers
 //!   and never appears in [`Debug`] output or bounded error previews;
 //! - long bodies are chunked at 8000 characters, bounded to 32 chunks, and
-//!   accepted senders are admitted only through a [`PairingGate`].
+//!   accepted senders are admitted only through a [`hermes_security::PairingGate`].
 
 use std::fmt;
 

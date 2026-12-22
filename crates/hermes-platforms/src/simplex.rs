@@ -7,14 +7,14 @@
 //!   and address-pinned before each batch; HTTPS is required except for
 //!   loopback HTTP under the explicit private-target test flag;
 //! - an optional bridge token and the required webhook secret are held in
-//!   [`Zeroizing`] buffers, omitted from [`Debug`] output, and scrubbed from
+//!   [`zeroize::Zeroizing`] buffers, omitted from [`Debug`] output, and scrubbed from
 //!   bounded provider error previews;
 //! - targets are exactly `@contact` or `#group` with a bounded, separator-free
 //!   ASCII suffix, and message bodies reject CR/NUL/controls plus CLI-shaped
 //!   `/command` lines, so a target or body cannot smuggle a daemon command;
 //! - webhook secrets are compared with [`Redactor::constant_time_eq`], inbound
 //!   `newChatItem`/`rcvMsgContent` events are parsed without attachment
-//!   fetches, and senders are admitted only through a [`PairingGate`];
+//!   fetches, and senders are admitted only through a [`hermes_security::PairingGate`];
 //! - outbound text is split at 8000 characters (at most 32 chunks) and POST as
 //!   JSON to the bridge send endpoint.
 

@@ -813,7 +813,9 @@ async fn websocket_fetch_enable_failure_fails_closed() {
             axum::serve(listener, app).await.unwrap();
         });
         let mut config = CdpConfig::new(format!("http://{address}"));
-        config.timeout = Duration::from_millis(50);
+        // The connection must fit this limit even on a busy machine, so that only the
+        // unanswered `Fetch.enable` runs into it.
+        config.timeout = Duration::from_secs(1);
 
         let error = CdpClient::connect_websocket_with_policy(
             config,

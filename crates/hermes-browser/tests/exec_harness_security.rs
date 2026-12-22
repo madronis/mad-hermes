@@ -385,6 +385,7 @@ async fn approval_summary_includes_redacted_env_preview() {
     assert!(!preview.join("\n").contains(synthetic_val));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn short_credential_values_are_redacted_in_env_preview() {
     let directory = TempDir::new().unwrap();

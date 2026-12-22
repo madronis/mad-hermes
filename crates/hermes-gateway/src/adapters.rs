@@ -4859,8 +4859,7 @@ mod tests {
     }
 
     fn canonical_path_string(path: &std::path::Path) -> String {
-        std::fs::canonicalize(path)
-            .unwrap()
+        hermes_security::strip_windows_verbatim_drive(&std::fs::canonicalize(path).unwrap())
             .to_str()
             .unwrap()
             .to_owned()

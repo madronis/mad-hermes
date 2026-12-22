@@ -8,6 +8,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{HermesError, HermesResult, SecretScope, SessionId, ToolCall};
 use hermes_security::Redactor;
 use hermes_terminal::{
@@ -454,12 +455,13 @@ fn validate_workspace_root(path: &Path) -> HermesResult<()> {
             "shell hook workspace root must not be empty".to_owned(),
         ));
     }
-    // Every component prefix from the filesystem root down is inspected with
+    // Only a trusted OS-level prefix, such as macOS `/var` -> `/private/var`,
+    // is resolved. Every component prefix below it is inspected with
     // `symlink_metadata` so neither the leaf nor any ancestor may traverse a
     // symlink: once each prefix is verified symlink-free, kernel resolution of
     // the full path cannot escape the operator-approved tree.
-    let mut prefix = PathBuf::new();
-    for component in path.components() {
+    let (mut prefix, tail) = split_trusted_os_prefix(path);
+    for component in tail.components() {
         prefix.push(component.as_os_str());
         let meta = std::fs::symlink_metadata(&prefix).map_err(|error| {
             HermesError::Validation(format!(

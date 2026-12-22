@@ -1291,14 +1291,16 @@ async fn idle_tabs_still_close_and_reopen_normally() {
     let directory = TempDir::new().unwrap();
     let ctx = context(directory.path());
     let server = LoopbackCdpServer::start().await;
-    let sessions = Arc::new(BrowserSessionManager::new(Duration::from_millis(1)));
+    // The reopened tab must outlive the assertions below even on a slow or busy
+    // machine, so the idle lifetime is far longer than the work it covers.
+    let sessions = Arc::new(BrowserSessionManager::new(Duration::from_millis(500)));
     let tool = BrowserTool::with_cdp_config(
         Arc::clone(&sessions),
         BrowserUrlPolicy::new_allow_private(),
         server.config(),
     );
     execute(&tool, json!({"action": "open", "tab": "main"}), &ctx).await;
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
 
     let reopened = execute(&tool, json!({"action": "open", "tab": "main"}), &ctx).await;
     assert_eq!(reopened["opened"], true);

@@ -48,12 +48,12 @@ cargo test --test parity_provenance --locked  # parity fixture hygiene
 ### One command for the CI gate
 
 `./scripts/ci-local.sh` reproduces the CI gate in one command: format check,
-clippy with `--locked` and warnings denied, the workspace test suite, and
-the supply-chain gates (`cargo audit`, `cargo deny check`, `cargo vet
---locked`, each run when its add-on is installed; skip all three with
-`--skip-supply-chain`), plus the repository hygiene scripts
-(`scripts/check-no-python.sh` and `scripts/gen-stats.sh --check`) when they
-are executable.
+clippy and rustdoc with `--locked` and warnings denied, the workspace test
+suite, and the supply-chain gates (`cargo audit`, `cargo deny check`, `cargo
+vet --locked`, each run when its add-on is installed; skip all three with
+`--skip-supply-chain`), plus the repository hygiene scripts CI runs (such as
+`scripts/check-no-python.sh` and `scripts/gen-stats.sh --check`) when they are
+executable.
 
 ### Supply-chain checks
 

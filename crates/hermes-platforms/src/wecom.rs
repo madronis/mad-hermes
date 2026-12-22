@@ -6,16 +6,16 @@
 //! - `msg_signature` is a pure-Rust RFC 3174 SHA-1 digest over the sorted
 //!   token, timestamp, nonce, and encrypted message, compared with
 //!   [`Redactor::constant_time_eq`];
-//! - timestamps are bounded to [`WECOM_MAX_CLOCK_SKEW_SECS`] seconds, verified
+//! - timestamps are bounded to `WECOM_MAX_CLOCK_SKEW_SECS` seconds, verified
 //!   callbacks are deduplicated through a bounded replay cache, and callback
 //!   XML is scanned by a strict depth-1 parser that skips comments and CDATA
 //!   without smuggling, rejects nested child elements and `DOCTYPE`/`ENTITY`
 //!   declarations;
 //! - `touser`, `toparty`, and `chatid` values use strict bounded grammars;
 //! - the API base is SSRF-validated, resolved, and address-pinned with
-//!   redirects disabled; the corp secret and access token are [`Zeroizing`],
+//!   redirects disabled; the corp secret and access token are [`zeroize::Zeroizing`],
 //!   and fetched tokens are cached with a single-flight refresh;
-//! - inbound senders are admitted only through a [`PairingGate`].
+//! - inbound senders are admitted only through a [`hermes_security::PairingGate`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -989,7 +989,7 @@ impl WecomAdapter {
     ///
     /// This parser performs no signature verification and assumes the payload
     /// arrives from an authenticated upstream relay. Arrays are capped at
-    /// [`MAX_INBOUND_EVENTS`] entries and text at [`MAX_INBOUND_TEXT_BYTES`].
+    /// `MAX_INBOUND_EVENTS` entries and text at `MAX_INBOUND_TEXT_BYTES`.
     ///
     /// # Errors
     /// Returns a validation refusal when a relay array exceeds the cap.

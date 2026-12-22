@@ -51,6 +51,7 @@ below is checked in the repository or in CI.
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets --locked -- -D warnings` plus the `xtask`
     helper workspace with `--all-targets --locked -- -D warnings`
+  - `cargo doc --workspace --no-deps --locked` with `RUSTDOCFLAGS="-D warnings"`
   - workspace tests (`cargo test --workspace --locked`) and `xtask` tests
     (`cargo test --manifest-path xtask/Cargo.toml --locked`)
   - `cargo audit` on the root workspace and on `xtask/Cargo.lock`
@@ -63,6 +64,8 @@ below is checked in the repository or in CI.
   - `scripts/gen-architecture.sh --check`
   - `scripts/gen-parity-pages.sh --check`
   - `scripts/check-no-python.sh`
+  - `scripts/check-shell-syntax.sh`
+  - `scripts/check-fixture-anonymization.sh`
   - `scripts/check-containerfile.sh`
   - `gitleaks` against `.gitleaks.toml`
   - `git diff --check`

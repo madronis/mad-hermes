@@ -294,14 +294,16 @@ make web-build      # Compile React 19 dashboard into web/dist
 make check-all      # Full Rust + Web (Biome lint, tsc, Vitest, Vite build) verification
 ```
 
-`./scripts/ci-local.sh` runs the core Rust workspace gates (`cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets --locked -- -D warnings`, and the workspace tests)
-plus `cargo audit`, `cargo deny check`, and `cargo vet --locked` when installed, unless
-`--skip-supply-chain` is passed. [`.github/workflows/rust-workspace.yml`](.github/workflows/rust-workspace.yml)
-additionally runs the release binary build, installs the pinned `cargo-audit`, `cargo-deny`,
-and `cargo-vet` archives, and runs the `web/` checks; locally, `make check-all` covers Rust
-and Web. The recorded clean-baseline gate results (formatting, clippy with zero warnings,
-workspace tests, provenance, `cargo audit`, `cargo deny check`, `cargo vet --locked`) are in
+`./scripts/ci-local.sh` runs the core Rust workspace gates (`cargo fmt --all --check`,
+`cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo doc` with warnings
+denied, and the workspace tests) and the repository hygiene scripts, plus `cargo audit`,
+`cargo deny check`, and `cargo vet --locked` when installed, unless `--skip-supply-chain` is
+passed. [`.github/workflows/rust-workspace.yml`](.github/workflows/rust-workspace.yml)
+additionally runs the release binary build and the workspace tests on macOS and Windows,
+installs the pinned `cargo-audit`, `cargo-deny`, and `cargo-vet` archives, and runs the
+`web/` checks; locally, `make check-all` covers Rust and Web. The recorded clean-baseline
+gate results (formatting, clippy with zero warnings, workspace tests, provenance,
+`cargo audit`, `cargo deny check`, `cargo vet --locked`) are in
 [`docs/AUDIT.md`](docs/AUDIT.md).
 
 ### Hardened container

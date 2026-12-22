@@ -135,7 +135,7 @@ async fn resolve_and_validate_url_bounded(
 /// Validate the static shape and literal address of an outbound media endpoint.
 ///
 /// This is the synchronous gate used by constructors and server-supplied URL
-/// parsing; every request additionally passes through [`build_pinned_client`], which
+/// parsing; every request additionally passes through `build_pinned_client`, which
 /// performs DNS resolution on the blocking pool, checks every resolved address, and
 /// pins the result. The check here is strict by default. All non-loopback endpoints
 /// must use `https://`. Passing `allow_loopback` permits only loopback destinations

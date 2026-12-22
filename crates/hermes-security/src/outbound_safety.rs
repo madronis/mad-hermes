@@ -296,7 +296,9 @@ impl OutboundSafetyPolicy {
         if is_network_share_path(&normalized) || is_windows_drive_relative_path(&normalized) {
             return Err(OutboundPathDenial::InvalidPath);
         }
-        if is_blocked_device_path(&normalized) {
+        // Normalizing rewrites `/` to `\` on Windows, where only the supplied spelling still
+        // shows a POSIX device path.
+        if is_blocked_device_path(candidate) || is_blocked_device_path(&normalized) {
             return Err(OutboundPathDenial::BlockedDevicePath);
         }
         if is_broad_root(&normalized, homes, hermes_roots) {
@@ -1971,7 +1973,9 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let temporary_directory = tempdir().unwrap();
-            let base = temporary_directory.path();
+            // The policy reports canonical paths, and the temporary directory may be spelled
+            // through a symlink (macOS) or a short name (Windows).
+            let base = canonical(temporary_directory.path());
             let workspace = base.join("workspace");
             let home = base.join("operator-home");
             let active = base.join("profiles/active");
@@ -2000,6 +2004,11 @@ mod tests {
         fn all_hermes_roots(&self) -> [&Path; 3] {
             [&self.active, &self.root_profile, &self.sibling]
         }
+    }
+
+    /// The canonical form of an existing path as the policy reports it.
+    fn canonical(path: &Path) -> PathBuf {
+        strip_windows_verbatim_drive(&std::fs::canonicalize(path).unwrap())
     }
 
     fn write_file(path: &Path) {
@@ -2324,11 +2333,11 @@ mod tests {
         write_file(&report);
         assert_eq!(
             fixture.policy.check_outbound_upload(&project_auth),
-            Ok(std::fs::canonicalize(&project_auth).unwrap())
+            Ok(canonical(&project_auth))
         );
         assert_eq!(
             fixture.policy.check_outbound_upload(&report),
-            Ok(std::fs::canonicalize(&report).unwrap())
+            Ok(canonical(&report))
         );
         let missing = fixture.workspace.join("project/new-report.json");
         assert!(fixture.policy.check_outbound_path(&missing).is_ok());
@@ -3066,8 +3075,7 @@ mod tests {
         write_file(&clean);
         let scanner = OutboundUploadScanner::new(&fixture.policy, None);
         let expected_size = std::fs::metadata(&clean).unwrap().len();
-        let expected_canonical_path =
-            strip_windows_verbatim_drive(&std::fs::canonicalize(&clean).unwrap());
+        let expected_canonical_path = canonical(&clean);
         let expected_sha256 = Redactor::sha256_hex(b"ordinary test data");
         let expected_identity = test_file_identity(&clean);
         match scanner.scan_file(&clean) {

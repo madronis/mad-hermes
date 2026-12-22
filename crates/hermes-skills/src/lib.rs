@@ -237,7 +237,9 @@ mod tests {
         assert_eq!(records.len(), 2);
         let shared = records.iter().find(|r| r.name == "shared").unwrap();
         assert_eq!(shared.source, SkillSource::UserHome);
-        assert!(shared.path.starts_with(home_dir.path().join("skills")));
+        // Discovered paths start at the canonical root.
+        let home_skills = crate::registry::effective_root(&home_dir.path().join("skills"));
+        assert!(shared.path.starts_with(home_skills));
         assert!(shared.description.contains("User wins."));
         let only = records.iter().find(|r| r.name == "only-bundled").unwrap();
         assert_eq!(only.source, SkillSource::Bundled);

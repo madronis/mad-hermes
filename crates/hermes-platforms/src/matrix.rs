@@ -8,7 +8,7 @@
 //!   the test-only `allow_private` flag) and re-validated on every adapter
 //!   construction and send, so flipping private access back off fails
 //!   closed;
-//! - the access token is required, held in a [`Zeroizing`] buffer, validated
+//! - the access token is required, held in a [`zeroize::Zeroizing`] buffer, validated
 //!   upfront as header-safe `Bearer` material, and never appears in `Debug`
 //!   output or error messages;
 //! - room ids are strictly validated against the Matrix identifier grammar
