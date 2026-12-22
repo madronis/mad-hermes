@@ -59,9 +59,12 @@ const FLOW_DEPTH_ERROR: &str = "YAML flow collection exceeds maximum nesting dep
 /// Maximum number of nodes accepted while parsing JSON/YAML MCP configuration.
 const MAX_MCP_PARSE_NODES: usize = 65_536;
 /// Collision-checked sentinel opener used while protecting `${VAR}`
-/// placeholders. Generated tokens contain spaces after the opener so a token
-/// can never match the contiguous non-whitespace secret assignment value
-/// recognized by [`Redactor`] or [`OutboundUploadScanner`].
+/// placeholders. Generated tokens are emitted unquoted and contain spaces after
+/// the opener so a token can never match the contiguous non-whitespace secret
+/// assignment value recognized by [`Redactor`] or [`OutboundUploadScanner`].
+/// When a placeholder is the complete content of a quoted value,
+/// `protect_env_placeholders` captures its matching single or triple quote
+/// delimiters in `originals` and restores them verbatim after redaction.
 const ENV_PLACEHOLDER_PREFIX: &str = "<";
 /// Prefix for import temporary files.
 const TEMP_PREFIX: &str = ".hermes-import-";
@@ -2280,6 +2283,39 @@ fn scan_safe_text(kind: ImportArtifactKind, text: &str) -> String {
     }
 }
 
+fn quoted_placeholder_delimiters(output: &str, after: &str) -> Option<(u8, usize)> {
+    let output_bytes = output.as_bytes();
+    let quote = *output_bytes.last()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut quote_len = 0_usize;
+    while quote_len < output_bytes.len()
+        && output_bytes[output_bytes.len() - 1 - quote_len] == quote
+    {
+        quote_len += 1;
+    }
+    if quote_len != 1 && quote_len != 3 {
+        return None;
+    }
+    if let Some(index) = output_bytes.len().checked_sub(quote_len + 1)
+        && !matches!(
+            output_bytes[index],
+            b' ' | b'\t' | b'\r' | b'\n' | b':' | b'=' | b'[' | b',' | b'{' | b'('
+        )
+    {
+        return None;
+    }
+    let after_bytes = after.as_bytes();
+    if after_bytes.len() < quote_len
+        || after_bytes[..quote_len].iter().any(|byte| *byte != quote)
+        || after_bytes.get(quote_len) == Some(&quote)
+    {
+        return None;
+    }
+    Some((quote, quote_len))
+}
+
 fn protect_env_placeholders(text: &str) -> (String, u64, Vec<String>) {
     let mut output = String::with_capacity(text.len());
     let mut originals = Vec::new();
@@ -2302,10 +2338,20 @@ fn protect_env_placeholders(text: &str) -> (String, u64, Vec<String>) {
         }
 
         let end_index = start + 2 + end + 1;
+        let quoted_delimiters = quoted_placeholder_delimiters(&output, &rest[end_index..]);
+        if let Some((_, quote_len)) = quoted_delimiters {
+            output.truncate(output.len() - quote_len);
+        }
         let token = placeholder_token(nonce, originals.len());
         output.push_str(&token);
-        originals.push(rest[start..end_index].to_owned());
-        rest = &rest[end_index..];
+        if let Some((quote, quote_len)) = quoted_delimiters {
+            let delimiter = char::from(quote).to_string().repeat(quote_len);
+            originals.push(format!("{delimiter}{}{delimiter}", &rest[start..end_index]));
+            rest = &rest[end_index + quote_len..];
+        } else {
+            originals.push(rest[start..end_index].to_owned());
+            rest = &rest[end_index..];
+        }
     }
     output.push_str(rest);
     (output, nonce, originals)
@@ -4721,6 +4767,49 @@ mod tests {
         assert!(protected.contains("< 1 1 >"));
         let restored = restore_env_placeholders(&protected, nonce, &originals);
         assert_eq!(restored.as_str(), text);
+    }
+
+    #[test]
+    fn quoted_env_placeholders_round_trip_without_bypassing_redaction() {
+        let text = r#"{"SERVICE_TOKEN": "${MY_TOKEN}"}"#;
+        let (protected, nonce, originals) = protect_env_placeholders(text);
+        assert_eq!(originals, vec![r#""${MY_TOKEN}""#.to_owned()]);
+        assert!(!protected.contains("${MY_TOKEN}"));
+
+        let redacted = Redactor::redact_text(&protected, None);
+        assert_eq!(redacted, protected);
+        let restored = restore_env_placeholders(&redacted, nonce, &originals);
+        assert_eq!(restored, text);
+        assert!(!restored.contains("[REDACTED]"));
+
+        for (text, expected_original) in [
+            ("SERVICE_TOKEN = '${MY_TOKEN}'", "'${MY_TOKEN}'"),
+            (
+                "SERVICE_TOKEN = \"\"\"${MY_TOKEN}\"\"\"",
+                "\"\"\"${MY_TOKEN}\"\"\"",
+            ),
+        ] {
+            let (protected, nonce, originals) = protect_env_placeholders(text);
+            assert_eq!(originals, vec![expected_original.to_owned()]);
+            let redacted = Redactor::redact_text(&protected, None);
+            assert_eq!(redacted, protected);
+            assert_eq!(restore_env_placeholders(&redacted, nonce, &originals), text);
+        }
+
+        for forged in [
+            r#"{"SERVICE_TOKEN": "real-secret-${MY_TOKEN}"}"#,
+            r#"{"SERVICE_TOKEN": "${MY_TOKEN}-tail"}"#,
+        ] {
+            let (protected, nonce, originals) = protect_env_placeholders(forged);
+            let redacted = Redactor::redact_text(&protected, None);
+            assert!(redacted.contains("[REDACTED]"), "{redacted}");
+            assert!(!redacted.contains("real-secret-"), "{redacted}");
+            assert!(!redacted.contains("-tail"), "{redacted}");
+            let restored = restore_env_placeholders(&redacted, nonce, &originals);
+            assert!(restored.contains("[REDACTED]"), "{restored}");
+            assert!(!restored.contains("real-secret-"), "{restored}");
+            assert!(!restored.contains("-tail"), "{restored}");
+        }
     }
 
     #[test]

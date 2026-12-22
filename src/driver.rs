@@ -1907,18 +1907,24 @@ mod tests {
         *fixture.driver.active_session.write().await = fixture.session_id.clone();
 
         for index in 1..=5 {
+            let assistant_update = format!(
+                "Earlier we reviewed the deployment plan for change set {index} and confirmed that the staging cluster should remain isolated while the schema migration runs. I traced each rollout step against the readiness checks, noted the expected pause between the database update and the traffic switch, and recorded the rollback command in the runbook. The remaining concern was the cache warm-up window, so I proposed keeping the old replicas available until the new workers report healthy. Please confirm whether the maintenance window still fits the team calendar before we schedule the final rehearsal."
+            );
+            let user_update = format!(
+                "I reviewed the migration checklist for change set {index} with the operations team. We agreed that the first pass should remain limited to the staging namespace, with no customer traffic and no changes to production credentials. The team asked for clearer timing around the cache warm-up and a short note explaining how to verify that background jobs resume cleanly after the switch. I will update the runbook with those details and circulate it before the rehearsal, then wait for approval from the release manager. If anything in the rollback steps looks ambiguous, please flag it."
+            );
             fixture
                 .store
                 .append_message(
                     &fixture.session_id,
-                    &hermes_core::Message::assistant(format!("a-{index}"), None, Vec::new()),
+                    &hermes_core::Message::assistant(assistant_update, None, Vec::new()),
                 )
                 .unwrap();
             fixture
                 .store
                 .append_message(
                     &fixture.session_id,
-                    &hermes_core::Message::user(format!("u-{index}")),
+                    &hermes_core::Message::user(user_update),
                 )
                 .unwrap();
         }

@@ -57,7 +57,7 @@ impl I18nCatalog {
     ///
     /// The merged entry count of the largest checked-in combination (bundled
     /// `en.yaml` plus `<lang>.yaml` plus `<lang>.tui.yaml`) stays well below
-    /// [`MAX_LOCALE_ENTRIES`], leaving ample headroom.
+    /// `MAX_LOCALE_ENTRIES`, leaving ample headroom.
     pub fn load_with_tui_overlay(
         home: &HermesHome,
         bundled_locales_dir: Option<&Path>,

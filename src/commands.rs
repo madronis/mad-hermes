@@ -3678,23 +3678,32 @@ fn load_or_create_gateway_token(
     }
 }
 
-/// Validate the effective gateway bind address.
+/// Validate the effective gateway bind address and its authentication policy.
 ///
-/// Authentication is mandatory for every served gateway: [`serve_gateway_loaded`]
-/// provisions a private `gateway.token` before listening, so a non-loopback bind
-/// no longer needs an unauthenticated escape hatch. The address is still parsed
-/// here before any profile directory is created or database is opened.
-fn validate_gateway_bind_auth(config: &GatewayConfig) -> HermesResult<()> {
-    config
-        .bind
-        .parse::<std::net::IpAddr>()
-        .map(|_| ())
-        .map_err(|error| {
-            HermesError::Config(format!(
-                "invalid gateway bind address '{}': {error}",
-                config.bind
-            ))
-        })
+/// Loopback binds may use the private `gateway.token` that
+/// [`serve_gateway_loaded`] provisions before listening. A non-loopback bind
+/// must have an explicitly configured `HERMES_GATEWAY_BEARER_TOKEN`; there is
+/// no unauthenticated escape hatch. This runs before any profile directory is
+/// created or database is opened.
+fn validate_gateway_bind_auth(config: &GatewayConfig, secrets: &SecretScope) -> HermesResult<()> {
+    let address = config.bind.parse::<std::net::IpAddr>().map_err(|error| {
+        HermesError::Config(format!(
+            "invalid gateway bind address '{}': {error}",
+            config.bind
+        ))
+    })?;
+    if address.is_loopback() {
+        return Ok(());
+    }
+    if secrets
+        .get("HERMES_GATEWAY_BEARER_TOKEN")
+        .is_some_and(|token| !token.trim().is_empty())
+    {
+        return Ok(());
+    }
+    Err(HermesError::Security(format!(
+        "refusing unauthenticated non-loopback gateway bind on {address}; configure HERMES_GATEWAY_BEARER_TOKEN"
+    )))
 }
 
 /// Start the shared HTTP/WebSocket/Webhook gateway and cron scheduler until Ctrl+C.
@@ -3730,7 +3739,7 @@ fn resolve_gateway_listen_config(
         config.port = port;
     }
     config_port_is_valid(config.port)?;
-    validate_gateway_bind_auth(&config)?;
+    validate_gateway_bind_auth(&config, secrets)?;
     Ok(config)
 }
 

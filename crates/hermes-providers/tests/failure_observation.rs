@@ -193,7 +193,7 @@ async fn real_http_errors_use_the_closed_taxonomy_without_body_text() {
     let cases = [
         (429, "slow down", ProviderFailureClass::RateLimit),
         (402, "payment required", ProviderFailureClass::Billing),
-        (401, "bad credential", ProviderFailureClass::Auth),
+        (401, "authentication failed", ProviderFailureClass::Auth),
         (500, "internal failure", ProviderFailureClass::ServerError),
         (503, "busy", ProviderFailureClass::Overloaded),
         (
