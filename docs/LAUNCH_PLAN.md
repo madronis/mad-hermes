@@ -1,10 +1,12 @@
 # OSS Launch Plan (Workstreams 0–7)
 
-- **Date:** `2026-12-21`
-- **Inputs:** `docs/AUDIT.md` (truth audit) and `docs/OWNER_ACTIONS.md` (owner-only approvals).
-- **Positioning:** strictly **an unofficial Rust port of Hermes Agent**; no official Nous Research endorsement is implied anywhere.
+- **Date:** `2026-12-22`
+- **Audited baseline:** `main` at `5a35f5a1001cf5a67b3ba3e58a7cbd5bde787a50` (`2026-12-22T14:53:02Z`), with `4,938` tests listed and `1` ignored (`docs/generated/stats.json:7-9`).
+- **Inputs:** [`docs/AUDIT.md`](AUDIT.md) (truth audit) and [`docs/OWNER_ACTIONS.md`](OWNER_ACTIONS.md) (owner-only approvals).
+- **Positioning:** strictly **an unofficial Rust port of Hermes Agent**; no official upstream endorsement is implied anywhere.
 - **Workstream map:** Workstream 0 truth audit; Workstream 1 governance and community files; Workstream 2 naming, attribution, and legal; Workstream 3 CI and security scanning; Workstream 4 release engineering and distribution; Workstream 5 supply-chain and reproducibility; Workstream 6 documentation and developer experience; Workstream 7 launch operations and continuity.
-- **Conventions:** effort `S`/`M`/`L`; owner values are roles (`owner`, `maintainer`, `release manager`); status is `[x] done`, `[ ] todo`, or `[ ] blocked`. Every `TODO(owner):...` token is enumerated in `docs/OWNER_ACTIONS.md`.
+- **Conventions:** effort `S`/`M`/`L`; owner values are roles (`owner`, `maintainer`, `release manager`); status is `[x] done`, `[ ] todo`, or `[ ] blocked`.
+- **Evidence rule:** every `[x] done` row cites the file and line that proves it in the audited checkout. A row without a citation is not done. `[ ] blocked` rows name the owner decision that gates them; every `TODO(owner):...` token is registered in [`docs/OWNER_ACTIONS.md`](OWNER_ACTIONS.md).
 - **Upstream sync strategy:** [`docs/UPSTREAM_SYNC_STRATEGY.md`](UPSTREAM_SYNC_STRATEGY.md) is the public maintainer guide for read-only upstream tracking and security-first screening, clean-`main` trunk integration, and the Workstreams 0–7 release lifecycle below.
 
 ## 1. Prioritized checklist
@@ -13,33 +15,53 @@
 
 | Task | WS | Owner | Blocked-by | Effort | Status |
 |---|---|---|---|---|---|
-| Land `docs/AUDIT.md`, `docs/LAUNCH_PLAN.md`, `docs/OWNER_ACTIONS.md`; no code/runtime edits | Workstream 0 | maintainer | — | S | [x] landing on `release` |
-| Adopt the project name (`TODO(owner):project-name`) and final slug (`TODO(owner):repo-slug`); rename binary/package metadata (`Cargo.toml:27,103-115`), archive names (`scripts/package_archive.py:94,98`, `release.yml:148-165,295-298`), installer allowlist (`scripts/install.sh:257,272,282,293`), and all hardcoded repo references (`SECURITY.md:397,408,416,417`, `MAINTAINERS.md:3`, `.github/FUNDING.yml:1-2`, `scripts/install.sh:3,29,35,56`) | Workstream 2 | maintainer | Batch A | M | [ ] blocked |
-| Add `NOTICE` and `UPSTREAM_ATTRIBUTION.md`; state **"unofficial Rust port of Hermes Agent"** in `README.md`, `SOUL.md:1`, and `Cargo.toml:27` while preserving the upstream MIT notice and fork notice (`LICENSE:1-32`); resolve external OAuth metadata URLs (`crates/hermes-ecosystem/src/oauth.rs:25-29`, `TODO(owner):oauth-cimd-url`) | Workstream 2 | maintainer | Batch A | M | [ ] blocked |
-| Rewrite `SECURITY.md` for the Rust workspace: `TODO(owner):security-contact`, `TODO(owner):private-vuln-reporting`, accurate trust boundaries; remove Python-only architecture and upstream GHSA/address (`SECURITY.md:9-10,19,40,81,153,181-193,333,347`) | Workstream 1 | maintainer | Batch A | M | [ ] blocked |
-| Add `CODE_OF_CONDUCT.md` (`TODO(owner):coc-contact`), `GOVERNANCE.md`, and `CODEOWNERS` (`TODO(owner):maintainers`); document at least two maintainers to remove single-person continuity dependence (`MAINTAINERS.md:8-22`) | Workstream 1 | maintainer | Batch A | M | [ ] blocked |
-| Deduplicate and verify the `actions/checkout` pin (`rust-workspace.yml:21,57` vs `release.yml:50,220,374`); add zizmor pin checks; run `cargo audit`, `cargo deny check`, and `cargo vet --locked` in CI (document `RUSTSEC-2024-0449` allow); add gitleaks with `.gitleaks.toml`; correct `CONTRIBUTING.md:28-30` or add the missing gates | Workstream 3 | maintainer | — | M | [ ] todo |
-| Keep the hand-rolled `release.yml` (decision in §2); add a fail-closed `TODO(owner):repo-slug` identity guard before build/publish (`release.yml:14-15,26-29,367-368`) | Workstream 4 | maintainer | Batch A | M | [ ] blocked |
-| Add `SOURCE_DATE_EPOCH`, `cargo-auditable`, and `THIRD_PARTY_LICENSES` to the release build and archive (`release.yml:116`, `scripts/package_archive.py:99-103`); extend `scripts/install.sh` (`install.sh:191-194,236-245`) to verify the SBOM signature (the release verify job already covers all 12 primary artifacts at `release.yml:316-336`) | Workstream 5 | maintainer | — | M | [ ] todo |
-| Fix truth drift before announcement: `docs/BENCHMARKS.md`; `UPSTREAM_CHANGELOG.md:9,15` vs `SYNC_STATE:1`; CSP line references (`README.md:7,111,215`); Node/Rust/Python floors (`README.md:141,155`, `CONTRIBUTING.md:12-13`, `web/package.json:7`, `Containerfile:2`, `rust-toolchain.toml:2`); lockfile rule (`CONTRIBUTING.md:96-97` vs tracked `web/package-lock.json`); MCP client-only wording (`README.md:86`) | Workstream 6 | maintainer | — | S | [ ] todo |
-| Apply owner repository controls: branch protection (`TODO(owner):branch-protection`), private vulnerability reporting (`TODO(owner):private-vuln-reporting`), Actions OIDC policy (`TODO(owner):actions-oidc-policy`), secondary maintainer access (`TODO(owner):secondary-maintainer-access`) | Workstream 7 | owner | — | S | [ ] blocked |
-| Approve and push the first public release: green dry-run on the renamed repository, `v0.1.0` tag (`TODO(owner):first-release-tag`), independent artifact verification with cosign, `gh attestation verify`, and checksums | Workstream 4 | owner / release manager | Batch A, Batch C, all P0 | S | [ ] blocked |
+| Refresh the truth audit and launch plan; no code, runtime, `skills/`, `optional-skills/`, or `locales/` edits | Workstream 0 | maintainer | — | S | [x] done (`docs/AUDIT.md:1`; `docs/LAUNCH_PLAN.md:1`; `docs/OWNER_ACTIONS.md:1`) |
+| Adopt the final project name and repository slug (`TODO(owner):project-name`, `TODO(owner):repo-slug`); replace the upstream repository metadata and all release identity strings | Workstream 2 | maintainer | Batch A | M | [ ] blocked (`Cargo.toml:27-30`; `xtask/src/package.rs:246-247,289-298`; `scripts/install.sh:33,40,376-382`; `docs/OWNER_ACTIONS.md:14-15`) |
+| Land upstream attribution: `NOTICE`, `UPSTREAM_ATTRIBUTION.md`, the preserved MIT copyright and fork notice, and the unofficial-port statement in package metadata and the bundled prompt | Workstream 2 | maintainer | — | S | [x] done (`NOTICE:1-6`; `UPSTREAM_ATTRIBUTION.md:3-7`; `LICENSE:1-32`; `Cargo.toml:33`; `SOUL.md:1`) |
+| Align the README opening statement with the exact public wording and replace the two external OAuth Client ID Metadata Document URLs with owner-approved values (`TODO(owner):oauth-cimd-url`) | Workstream 2 | maintainer | Batch A | S | [ ] blocked (`README.md:3-6`; `crates/hermes-ecosystem/src/oauth.rs:24-29`; `docs/OWNER_ACTIONS.md:20`) |
+| Rewrite `SECURITY.md` for the Rust workspace: trust boundaries, scope, deployment hardening, supply chain, and release-artifact verification | Workstream 1 | maintainer | — | M | [x] done (`SECURITY.md:1-8`; `SECURITY.md:36-384`; `SECURITY.md:385-540`) |
+| Fill the private security contact (`TODO(owner):security-contact`), the Code of Conduct reporting contact (`TODO(owner):coc-contact`), and enable private vulnerability reporting (`TODO(owner):private-vuln-reporting`); remove the remaining repository-slug placeholders from the security and release instructions | Workstream 1 | maintainer / owner | Batch A, Batch B | S | [ ] blocked (`SECURITY.md:12-15`; `CODE_OF_CONDUCT.md:62-63`; `SECURITY.md:476-510`; `docs/OWNER_ACTIONS.md:16-17,22`) |
+| Land the community and governance files: Code of Conduct, governance structure, maintainer roles, and CODEOWNERS scaffold | Workstream 1 | maintainer | — | M | [x] done (`CODE_OF_CONDUCT.md:1-6`; `GOVERNANCE.md:1-31`; `MAINTAINERS.md:1-22`; `.github/CODEOWNERS:1-18`) |
+| Record named maintainers (`TODO(owner):maintainers`) and a second maintainer with release and recovery access (`TODO(owner):secondary-maintainer-access`); activate the commented CODEOWNERS rules | Workstream 1 | owner | Batch A, Batch B | S | [ ] blocked (`GOVERNANCE.md:28-31`; `.github/CODEOWNERS:3-18`; `docs/OWNER_ACTIONS.md:19,27`) |
+| Enforce the supply-chain gates in required CI: `cargo audit` for all three lockfiles, `cargo deny check`, `cargo vet --locked` with the exemption ratchet, and gitleaks | Workstream 3 | maintainer | — | M | [x] done (`rust-workspace.yml:236-411`; `deny.toml:1-31`; `supply-chain/config.toml:1-30`; `.gitleaks.toml:1`; `.gitleaksignore:1`) |
+| Pin every action to one `actions/checkout` commit and have zizmor, SARIF-exporting CodeQL, and OpenSSF Scorecard configured in CI (external run/OpenSSF Scorecard state `UNVERIFIED` locally) | Workstream 3 | maintainer | — | M | [x] done (`rust-workspace.yml:42-44`; `release.yml:46`; `zizmor.yml:35-42`; `codeql.yml:29-57`; `scorecard.yml:35-55`) |
+| Guard release identity before build and publish: fail-closed tag/version binding, repository-slug comparison, required-document presence, and owner-placeholder refusal | Workstream 4 | maintainer | — | M | [x] done (`release.yml:155-191`; `release.yml:193-255`; `release.yml:744-772`) |
+| Record `SOURCE_DATE_EPOCH` from the tagged commit and thread it into the deterministic release manifest | Workstream 5 | maintainer | — | S | [x] done (`release.yml:187-189`; `release.yml:524-526`; `release.yml:644-658`) |
+| Add `cargo-auditable`, a `THIRD_PARTY_LICENSES` inventory, a rebuild-and-compare reproducibility gate, and SBOM-signature verification in the installers | Workstream 5 | maintainer | — | M | [ ] todo (`release.yml:269` plain build; `xtask/src/package.rs:278-283`; `scripts/install.sh:318-323,344-364`) |
+| Consolidate benchmark definitions, fairness rules, reproduction commands, and the results template into `docs/BENCHMARKS.md` | Workstream 6 | maintainer | — | S | [x] done (`docs/BENCHMARKS.md:1-30`; `docs/BENCHMARKS.md:38-81`; `docs/BENCHMARKS.md:114-191`; `docs/BENCHMARKS.md:447-482`) |
+| Correct the public README scope statements for MCP client-only operation and the `159` tracked Python skill files (`0` outside the skill trees) | Workstream 6 | maintainer | — | S | [x] done (`README.md:438-454`; `docs/generated/stats.json:22-23`) |
+| Correct the public README toolchain floors: Rust `1.100.1`, Node `>=20.19.0`, and Node 26 in CI and the container | Workstream 6 | maintainer | — | S | [x] done (`README.md:279-282`; `web/package.json:7`; `Containerfile:1-2,16`; `rust-toolchain.toml:2`) |
+| Align `UPSTREAM_CHANGELOG.md` with the `SYNC_STATE` pin | Workstream 6 | maintainer | — | S | [x] done (`UPSTREAM_CHANGELOG.md:9`; `SYNC_STATE:1`; `SYNC_STATE.toml:14`) |
+| Fix the remaining truth drift: README CSP application line, CONTRIBUTING tooling and lockfile wording, and the SECURITY archive member list | Workstream 6 | maintainer | — | S | [ ] todo (`README.md:246,392-393` vs `crates/hermes-gateway/src/server.rs:74,4654-4658`; `CONTRIBUTING.md:12-14,131-132` vs `web/package.json:7` and tracked `web/package-lock.json`; `SECURITY.md:439` vs `xtask/src/package.rs:248-283`) |
+| Apply owner repository controls: branch protection (`TODO(owner):branch-protection`), private vulnerability reporting (`TODO(owner):private-vuln-reporting`), Actions OIDC policy (`TODO(owner):actions-oidc-policy`), and secondary maintainer access (`TODO(owner):secondary-maintainer-access`) | Workstream 7 | owner | Batch B | S | [ ] blocked (`docs/OWNER_ACTIONS.md:21-24,27`) |
+| Approve and push the first public release (`TODO(owner):first-release-tag`): green dry-run on the renamed repository, `v0.1.0` tag, independent cosign and `gh attestation verify` checks, and checksum verification | Workstream 4 | owner / release manager | Batch A, Batch C, all P0 | S | [ ] blocked (`docs/OWNER_ACTIONS.md:29`; `release.yml:5-6,193-255`; no `v0.1.0` tag exists in the audited checkout) |
 
 ### P1 — before or with public launch
 
 | Task | WS | Owner | Blocked-by | Effort | Status |
 |---|---|---|---|---|---|
-| Add issue templates, PR template, `ROADMAP.md`, and `scripts/create-issues.sh`; owner runs live seeding (`TODO(owner):create-issues-run`) | Workstream 1 | maintainer | Batch A | M | [ ] blocked |
-| Add OpenSSF Scorecard workflow, CodeQL for Rust and JS/TS, cargo-fuzz targets for config/MCP/SSRF/CLI parsers, and `.github/workflows/upstream-drift.yml` with owner opt-in `issues: write` (`TODO(owner):upstream-drift-issues`) | Workstream 3 | maintainer | Batch B | L | [ ] blocked |
-| Add `scripts/install.ps1` for Windows; replace `sed` JSON tag parsing (`scripts/install.sh:167`); add `x86_64-apple-darwin` (and musl if demand) so installer platforms match `release.yml:34-41` | Workstream 4 | maintainer | Batch A | M | [ ] blocked |
-| Add a reproducible-build check (rebuild and compare archive digests) and advisory-tracking notes for `RUSTSEC-2024-0449` | Workstream 5 | maintainer | Workstream 5 P0 | M | [ ] blocked |
-| Add mdBook site (`book.toml`), `llms.txt`, machine-readable `SYNC_STATE.toml` (or documented schema for `SYNC_STATE`), and `scripts/gen-stats.sh` to keep counts from drifting | Workstream 6 | maintainer | Batch A (`TODO(owner):public-domain`) | L | [ ] blocked |
-| Refresh `docs/BENCHMARKS.md` with measured `v0.1.0` numbers and environment; add `CHANGELOG.md` or a release-notes template | Workstream 6 | maintainer | Batch C | S | [ ] blocked |
-| Complete OpenSSF Best Practices questionnaire (`TODO(owner):open-ssf-questionnaire`); enable GitHub Pages (`TODO(owner):github-pages`) for `TODO(owner):public-domain` | Workstream 7 | owner | Batch B | S | [ ] blocked |
-| Publish Homebrew tap (`TODO(owner):homebrew-tap`); optional crates.io trusted publisher (`TODO(owner):crates-io-token`) only if `publish = false` (`Cargo.toml:29,110`) is deliberately changed | Workstream 4 | maintainer / owner | Batch A, Batch C | M | [ ] blocked |
-| Publish multi-arch GHCR image from `Containerfile` (`TODO(owner):ghcr-namespace`); optional npm scope (`TODO(owner):npm-scope`) only if `web/` becomes public (`web/package.json:4`) | Workstream 4 | maintainer / owner | Batch B, Batch C | L | [ ] blocked |
-| MCP Registry `server.json` | Workstream 4 | maintainer | — | S | [x] not applicable: client-only (see `docs/AUDIT.md` §2) |
-| Document post-release verification runbook; run a second-maintainer release drill against protected tags | Workstream 7 | owner / maintainer | Batch B | M | [ ] blocked |
+| Land issue forms, pull-request template, label taxonomy, `ROADMAP.md`, and the draft issue seeder | Workstream 1 | maintainer | — | M | [x] done (`.github/ISSUE_TEMPLATE/bug_report.yml:1`; `.github/ISSUE_TEMPLATE/feature_request.yml:1`; `.github/pull_request_template.md:1-6`; `.github/labels.yml:1-6`; `ROADMAP.md:1-6`; `scripts/create-issues.sh:1-31`) |
+| Run the issue seeder live against the public tracker after owner approval (`TODO(owner):create-issues-run`) | Workstream 1 | owner | Batch C | S | [ ] blocked (`docs/OWNER_ACTIONS.md:34`) |
+| Land the cargo-fuzz workspace and its four parser targets for configuration, skill documents, gateway frames, and platform webhooks | Workstream 3 | maintainer | — | L | [x] done (`fuzz/Cargo.toml:30-56`; `fuzz/README.md:10-17`; `fuzz.yml:41-121`) |
+| Extend fuzz coverage to MCP message parsing and command-line parsers if the security requirements call for it | Workstream 3 | maintainer | — | M | [ ] todo (`fuzz/README.md:10-17` lists the current four targets only) |
+| Land the read-only daily upstream drift report, with issue escalation left owner-gated | Workstream 3 | maintainer | — | M | [x] done (`upstream-drift.yml:1-20`; `upstream-drift.yml:32-198`) |
+| Approve or deny `issues: write` for upstream drift escalation (`TODO(owner):upstream-drift-issues`) | Workstream 3 | owner | Batch B | S | [ ] blocked (`docs/OWNER_ACTIONS.md:25`) |
+| Land the fail-closed Windows PowerShell installer with SHA-256 and keyless cosign verification | Workstream 4 | maintainer | — | M | [x] done (`scripts/install.ps1:1-23`; `scripts/install.ps1:88-105`; `scripts/install.ps1:198-225`) |
+| Bring the POSIX installer to release-target parity: remove `sed` JSON tag parsing (Linux x86_64/aarch64 and macOS aarch64 targets are already covered; musl only if demand exists) | Workstream 4 | maintainer | — | M | [ ] todo (`scripts/install.sh:175-190,276,285-292`) |
+| Keep the reviewed `RUSTSEC-2024-0449` allow documented in the supply-chain gate | Workstream 5 | maintainer | — | S | [x] done (`rust-workspace.yml:358-367`) |
+| Add a reproducible-build check that rebuilds the release inputs and compares archive digests | Workstream 5 | maintainer | — | M | [ ] todo (`release.yml:266-269` has no rebuild comparison) |
+| Land the docs site, machine-readable sync state, `llms.txt`, and the statistics generator that keeps counts from drifting | Workstream 6 | maintainer | — | L | [x] done (`docs/site/book.toml:1-12`; `docs/site/src/SUMMARY.md:1-15`; `docs/llms.txt:1-10`; `SYNC_STATE.toml:13-16`; `scripts/gen-stats.sh:1-70`; `docs.yml:52-134`) |
+| Refresh `docs/BENCHMARKS.md` with measured `v0.1.0` numbers and environment | Workstream 6 | maintainer | Batch C | S | [ ] blocked (`docs/BENCHMARKS.md:473-482` records the last measurement at `3d19ced4139`, not a release tag) |
+| Add `CHANGELOG.md` or a reusable release-notes template | Workstream 6 | maintainer | — | S | [ ] todo (no `CHANGELOG.md` is tracked; release notes are built inline at `release.yml:778-785`) |
+| Complete the OpenSSF Best Practices questionnaire (`TODO(owner):open-ssf-questionnaire`) | Workstream 7 | owner | Batch B | S | [ ] blocked (`docs/OWNER_ACTIONS.md:28`) |
+| Enable GitHub Pages for the docs site (`TODO(owner):github-pages`) and bind it to the public domain (`TODO(owner):public-domain`) | Workstream 7 | owner | Batch B | S | [ ] blocked (`docs.yml:14-18` deliberately does not deploy; `docs/OWNER_ACTIONS.md:23`) |
+| Land the Renovate configuration so dependency updates are grouped, digest-pinned, cooled down, and vulnerability-aware | Workstream 3 | maintainer | — | S | [x] done (`.github/renovate.json:1-76`; no `.github/dependabot.yml`) |
+| Install the Renovate App (`TODO(owner):renovate-app`) so dependency pull requests have an owner | Workstream 3 | owner | Batch B | S | [ ] blocked (`docs/OWNER_ACTIONS.md:26`) |
+| Publish a Homebrew tap (`TODO(owner):homebrew-tap`) and, only if registry distribution is approved, a crates.io trusted publisher (`TODO(owner):crates-io-token`) | Workstream 4 | maintainer / owner | Batch A, Batch C | M | [ ] blocked (`Cargo.toml:32,115`; `docs/OWNER_ACTIONS.md:30-31`) |
+| Publish a multi-arch OCI image (`TODO(owner):ghcr-namespace`) and, only if a public JavaScript package is approved, an npm package (`TODO(owner):npm-scope`) | Workstream 4 | maintainer / owner | Batch B, Batch C | L | [ ] blocked (`release.yml:35-882` has no image job; `web/package.json:4` is private; `docs/OWNER_ACTIONS.md:32-33`) |
+| Publish an MCP Registry `server.json` | Workstream 4 | maintainer | — | S | [x] done: not applicable because MCP is client-only (`README.md:438-445`) |
+| Document the release-artifact verification commands (checksums, cosign bundles, attestations, and SBOM policy re-check) | Workstream 7 | maintainer | — | S | [x] done (`SECURITY.md:428-540`) |
+| Run a second-maintainer release drill against protected tags | Workstream 7 | owner | Batch B | M | [ ] blocked (`docs/OWNER_ACTIONS.md:27`) |
 
 ### P2 — post-launch hardening
 
@@ -47,49 +69,60 @@
 |---|---|---|---|---|---|
 | Re-evaluate `cargo-dist` after `1.0.0` or if targets exceed six (criteria in §2) | Workstream 4 | maintainer | `1.0.0` | M | [ ] todo |
 | Extend packaging to `.deb`/`.rpm`, DMG/MSI/AppImage, and Windows arm64/i686 if demand exists | Workstream 4 | maintainer | Workstream 4 P1 | L | [ ] todo |
-| Multi-arch OCI build with Rust builder stages on `--platform=$BUILDPLATFORM` (`Containerfile:2,16`), image SBOM/signing, and `[profile.release]` tuning if benchmarks justify | Workstream 5 | maintainer | Workstream 4 P1 | L | [ ] todo |
-| Recurring dependency-advisory review, fuzz corpus maintenance, and workflow pin refresh cadence | Workstream 3 | maintainer | Workstream 3 P1 | M | [ ] todo |
-| Periodic access and bus-factor review plus roadmap refresh after `1.0.0` | Workstream 7 | owner | Batch B | S | [ ] todo |
+| Add a multi-arch OCI build with Rust builder stages on `--platform=$BUILDPLATFORM`, image SBOM/signing, and `[profile.release]` tuning if benchmarks justify | Workstream 5 | maintainer | Workstream 4 P1 | L | [ ] todo |
+| Maintain a recurring dependency-advisory review, fuzz corpus, and workflow-pin refresh cadence | Workstream 3 | maintainer | Workstream 3 P1 | M | [ ] todo |
+| Review access and bus factor, and refresh the roadmap after `1.0.0` | Workstream 7 | owner | Batch B | S | [ ] todo |
 
 ## 2. Architectural decision: `cargo-dist` vs hand-rolled `release.yml`
 
-**Current asset base:** `.github/workflows/release.yml` (440 lines) plus its dedicated support scripts — `scripts/generate_cyclonedx_sbom.py` (342), `scripts/package_archive.py` (125), `scripts/install.sh` (296), `scripts/test_install.sh` (288), and `benchmarks/verify_sbom_guarantees.sh` (397) — total **1,888 lines** of release tooling.
+**Current asset base:** `.github/workflows/release.yml` is `882` lines; the pure-Rust `xtask` helper is `8,013` lines across `xtask/src/{main,ci,package,sbom}.rs`; the two installers are `800` lines (`scripts/install.sh` `511`, `scripts/install.ps1` `289`); the offline installer test is `359` lines (`.github/workflows/release.yml:1-882`; `xtask/src/main.rs:1-781`; `scripts/install.sh:1-511`; `scripts/install.ps1:1-289`; `scripts/test_install.sh:1-359`). The `SBOM` wrapper adds `69` lines (`benchmarks/verify_sbom_guarantees.sh:1-69`), for **10,123 lines** of in-tree release tooling in total.
 
-**What the hand-rolled pipeline already guarantees:** fail-closed tag/version binding (`release.yml:55-83,124-134`); four-target matrix (`release.yml:34-41`); deterministic CycloneDX 1.5 SBOM (no timestamps, UUIDv5 serial, `scripts/generate_cyclonedx_sbom.py:19-24,302`) gated by the telemetry/Python/Node policy check (`release.yml:136-143`, `benchmarks/verify_sbom_guarantees.sh:6-9`); deterministic archives with fixed mtimes and modes (`scripts/package_archive.py:24-28,44-72`); `SHA256SUMS-<target>` (`scripts/package_archive.py:112-117`); keyless cosign bundles for archive, SBOM, and checksums (`release.yml:168-186`) re-verified in a separate job (`release.yml:316-336`); SLSA provenance attestations covering archive, SBOM, and checksums (`release.yml:188-194,344-360`); and immutable GitHub Release creation (`release.yml:420-440`).
+**What `release.yml` already implements today:**
 
-`cargo-dist` was **not installed or trialled** in this audit (no pinned version), so every `cargo-dist` cell below is a capability expectation to verify before adoption, marked `UNVERIFIED`.
+- Fail-closed tag/version binding and a non-publishing `workflow_dispatch` dry-run (`release.yml:155-191`; repeated in verify and publish at `release.yml:469-496,715-742`).
+- A four-target matrix: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc` (`release.yml:117-129`).
+- `SOURCE_DATE_EPOCH` derived from the tagged commit and threaded into the release manifest (`release.yml:187-189`; `release.yml:524-526`; `release.yml:644-658`).
+- A deterministic CycloneDX 1.5 SBOM generated by pure-Rust `xtask sbom` and enforced by `xtask verify-sbom` (`release.yml:297-303`; `release.yml:586-590`; `xtask/src/sbom.rs:1-14,353-360`).
+- Deterministic archives with fixed ownership, modes, mtimes, a sorted member stream, bundled runtime assets, `LICENSE`, and `README.md` (`xtask/src/package.rs:1-13,248-314,358-412`).
+- Four archives, four SBOMs, four per-target `SHA256SUMS-<target>` files, and one aggregate `SHA256SUMS`, all counted and checked before signing, verifying, and publishing (`release.yml:373-384`; `release.yml:528-568`).
+- Thirteen primary artifacts signed with keyless cosign bundles and re-verified with `cosign verify-blob`; the verify job then writes `RELEASE-MANIFEST.json` and uploads it with the verified set (`release.yml:393-411`; `release.yml:592-615`; `release.yml:644-658`; `release.yml:660-666`).
+- SLSA build-provenance attestations for archives, SBOMs, per-target checksums, and the aggregate checksum file, re-verified with `gh attestation verify` (`release.yml:413-427`; `release.yml:623-642`).
+- Draft-first publication: create a draft, read every asset back by release ID, require non-null digests, then publish the verified draft; an existing release is immutable (`release.yml:774-802`; `release.yml:804-882`).
+- A release preflight that requires the governance and installer files, refuses every owner placeholder in them, compares the Cargo repository URL with the GitHub repository, and blocks release-critical owner tokens before publishing (`release.yml:193-255`; `release.yml:744-772`).
+
+**What is still absent today:** `cargo-auditable` (the build is a plain `cargo build` at `release.yml:269`), a `THIRD_PARTY_LICENSES` inventory in the archive (`xtask/src/package.rs:278-283`), an end-to-end rebuild-and-compare check, SBOM-signature verification in the installers (`scripts/install.sh:318-323,344-364`), `.deb`/`.rpm`/DMG/MSI/AppImage/Homebrew artifacts, a GHCR publish job, and registry publishing (`Cargo.toml:32,115`; `web/package.json:4`).
+
+`cargo-dist` was **not installed or trialled** in this audit, so every `cargo-dist` cell below is a capability expectation to verify before adoption, marked `UNVERIFIED`.
 
 | Requirement | Hand-rolled `release.yml` today | `cargo-dist` (unverified) |
 |---|---|---|
-| `SOURCE_DATE_EPOCH` | Absent at `release.yml:116`; add in Workstream 5 | Needs explicit build env/hook — `UNVERIFIED` |
-| `cargo-auditable` | Absent (`release.yml:116` plain `cargo build`); add in Workstream 5 | Needs custom build hook unless generated workflow supports it — `UNVERIFIED` |
-| `THIRD_PARTY_LICENSES` | Absent: archive members are binary, `LICENSE`, `README.md` only (`scripts/package_archive.py:99-103`) | Needs custom archive hook — `UNVERIFIED` |
-| `cosign` keyless bundles | Present for every archive, SBOM, and checksum (`release.yml:168-186`), re-verified (`release.yml:316-336`) | Needs custom sign/verify hooks — `UNVERIFIED` |
-| `actions/attest-build-provenance` | Present (`release.yml:188-194`), verified with `gh attestation verify` (`release.yml:344-360`) | Needs configuration/pin parity — `UNVERIFIED` |
-| Attested CycloneDX SBOM | Deterministic per-target SBOM (`release.yml:136-143`) covered as an attestation subject (`release.yml:188-194`) and gated by policy | Native SBOM + policy-gate parity — `UNVERIFIED`; likely custom hooks |
-| Multi-arch GHCR | Absent in `release.yml`; `Containerfile` defines a single image but no publish workflow; owner-supplied `TODO(owner):ghcr-namespace` | Not a release-archive concern; would remain a separate image pipeline either way (`UNVERIFIED`) |
-| `TODO(owner)` fail-closed guard | Absent; add explicit repo-slug check before build/publish (Workstream 4) | Generated workflows also need the same guard — `UNVERIFIED` |
-| Installer/package breadth | `install.sh` covers Linux x86_64/aarch64 + macOS aarch64 only (`scripts/install.sh:175-182`); no `.deb`/`.rpm`/DMG/MSI/Homebrew/PowerShell | Generated installers (shell/PowerShell/Homebrew/npm) are the primary reason to consider adoption; exact coverage for a pinned version is `UNVERIFIED` |
-| Maintenance cost | 1,888 lines owned in-tree; full control of fail-closed behavior and verification | Less bespoke code in steady state, but adds a tool dependency and generated-workflow review surface; requires hooks to retain the guarantees above (`UNVERIFIED` parity) |
+| `SOURCE_DATE_EPOCH` | Present and recorded from the tagged commit (`release.yml:187-189,524-526,644-658`); no rebuild comparison proves reproducibility | Needs an explicit build environment or hook — `UNVERIFIED` |
+| `cargo-auditable` | Absent; the build command is a plain `cargo build --release --locked --bin hermes` (`release.yml:269`) | Needs a custom build step or hook — `UNVERIFIED` |
+| `THIRD_PARTY_LICENSES` | Absent; archive members are the binary, `LICENSE`, `README.md`, `skills/`, `optional-skills/`, `locales/`, and `web/dist/` when present (`xtask/src/package.rs:248-283`) | Needs a custom archive hook — `UNVERIFIED` |
+| Deterministic archives | Present: fixed tar and zip metadata, sorted members, explicit modes (`xtask/src/package.rs:358-412`) | Needs a custom archive hook — `UNVERIFIED` |
+| `cosign` keyless bundles | Present for all 13 primary artifacts and re-verified (`release.yml:393-411,592-615`) | Needs custom sign/verify hooks — `UNVERIFIED` |
+| `actions/attest-build-provenance` | Present and re-verified with `gh attestation verify` (`release.yml:413-427,623-642`) | Needs configuration and pin parity — `UNVERIFIED` |
+| CycloneDX SBOM policy gate | Present: deterministic generation plus fail-closed telemetry/Python/Node policy checking (`release.yml:297-303,586-590`) | Native SBOM plus policy-gate parity — `UNVERIFIED`; likely custom hooks |
+| Multi-arch GHCR | Absent; `Containerfile` exists but no image-publishing job (`release.yml:35-882`) | Not a release-archive concern; would remain a separate image pipeline — `UNVERIFIED` |
+| Owner/repository guard | Present: tag binding, required-document check, repository comparison, and owner-token refusal (`release.yml:155-255,744-772`) | Generated workflows need the same guard — `UNVERIFIED` |
+| Installer/package breadth | `install.sh` covers Linux x86_64/aarch64 and macOS aarch64; `install.ps1` covers Windows x86_64; no `.deb`/`.rpm`/DMG/MSI/AppImage/Homebrew (`scripts/install.sh:285-292`; `scripts/install.ps1:63`) | Generated installers (shell, PowerShell, Homebrew, npm) are the main adoption argument; exact coverage for a pinned version is `UNVERIFIED` |
+| Maintenance cost | 10,123 in-tree lines with full control of fail-closed behavior and verification | Less bespoke code in steady state, but adds an external build dependency and a generated-workflow review surface; hooks are required to retain the guarantees above (`UNVERIFIED` parity) |
 
 **Recommendation: keep the hand-rolled `release.yml` for `v0.1.0` and harden it; do not adopt `cargo-dist` in this cycle.**
 
-1. The existing workflow already implements the hard supply-chain properties (tag/version binding, per-target SBOM policy gate, per-artifact cosign bundles, SLSA provenance, verify-before-publish) in-tree with offline tests.
-2. `cargo-dist` parity for SBOM policy gating, per-artifact cosign bundles, and reproducibility hooks is `UNVERIFIED`; replacing a proven pipeline before the first public release adds supply-chain risk without reducing urgent work.
-3. The near-term gaps (`SOURCE_DATE_EPOCH`, `cargo-auditable`, `THIRD_PARTY_LICENSES`, fail-closed owner guard, `install.ps1`, GHCR workflow) are incremental changes to existing files.
+1. The existing workflow already implements the hard supply-chain properties (tag/version binding, per-target SBOM policy gate, per-artifact cosign bundles, SLSA provenance, draft-first verification before publication) in-tree with offline tests.
+2. `cargo-dist` parity for SBOM policy gating, per-artifact cosign bundles, and reproducibility hooks is `UNVERIFIED`; replacing a configured and offline-tested pipeline before the first public release adds supply-chain risk without reducing urgent work.
+3. The near-term gaps (`cargo-auditable`, `THIRD_PARTY_LICENSES`, rebuild comparison, installer SBOM-signature verification, installer target parity) are incremental changes to existing files.
 4. **Revisit triggers after `1.0.0`:** more than six release targets, demand for generated PowerShell/Homebrew/npm formulae, or release-tooling maintenance exceeding one maintainer-day per release.
 
-## 3. Candidate project names and coexistence strategy
+## 3. Naming and coexistence status (owner-blocked)
 
-Registry checks performed `2026-12-21`; re-check immediately before Batch A approval.
+No project name or repository slug has been adopted. The decisions remain `TODO(owner):project-name` and `TODO(owner):repo-slug` (`docs/OWNER_ACTIONS.md:14-15`). Candidate names discussed in earlier planning (for example `hermes-oxide`) are proposals only; no registry availability check from an earlier date is re-verified here, and no candidate is adopted.
 
-| Candidate | crates.io | npm | PyPI | Homebrew | Current GitHub org | Global GitHub repo matches | Assessment |
-|---|---|---|---|---|---|---|---|
-| `hermes-rs` | **COLLISION (HTTP 200)** | — | — | — | — | — | Already published on crates.io; eliminated |
-| **`hermes-oxide`** | 404 | 404 | 404 | 404 | 404 | 0 | **Recommended:** short, aligns with "oxidized", no upstream `hermes` binary shadowing |
-| `oxidized-hermes` | 404 | 404 | 404 | 404 | 404 | 0 | Clear meaning; longer and hyphenated |
-| `caduceus-agent` | 404 | 404 | 404 | 404 | 404 | 0 | Zero Hermes trademark overlap; weaker continuity with repository lineage |
+Current facts that constrain the rename:
 
-**PATH strategy.** The manifest currently builds a binary named `hermes` (`Cargo.toml:103-115`) and the installer defaults to a system binary directory (`scripts/install.sh:37,293`), which would shadow upstream `hermes`. In Workstream 2, rename the binary to the chosen candidate (`hermes-oxide` recommended), update archive member/binary names (`scripts/package_archive.py:94,98`, `release.yml:148-165,295-298`) and the installer allowlist (`scripts/install.sh:257,272,282,293`), and do **not** install an unconditional `hermes` shim; any short alias must be explicit opt-in.
-
-**`~/.hermes` strategy.** The default profile root is `<HOME>/.hermes` (`crates/hermes-core/src/paths.rs:32,46`), overridable by `HERMES_HOME` (`src/main.rs:37`, `paths.rs:41`), and the container sets `HERMES_HOME` explicitly (`Containerfile:39`). Workstream 2 should change the default to a name-scoped directory (for example `~/.hermes-oxide`, pending `TODO(owner):project-name`), keep `HERMES_HOME` as the explicit override, and provide an opt-in migration/doctor check rather than silently sharing upstream's `~/.hermes`; `config.yaml` compatibility is partial (`README.md:223`), so sharing that directory risks schema collisions. Treat both PATH and home-directory changes as Workstream 2 code-plus-tests work, not Workstream 0.
+- The package and binary are still named `hermes` (`Cargo.toml:107-120`), and the package description already states that this is an unofficial Rust port of Hermes Agent (`Cargo.toml:33`).
+- Workspace repository metadata still names the tracked upstream repository and carries an explicit owner placeholder (`Cargo.toml:27-30`).
+- The POSIX installer pins release identity strings in the script (`scripts/install.sh:33,40`); the Windows installer deliberately requires `-Repo <owner/repo>` or `HERMES_REPO` and refuses to guess (`scripts/install.ps1:20-23,88-105`).
+- The default profile root is `<HOME>/.hermes`, with `HERMES_HOME` as the explicit override (`crates/hermes-core/src/paths.rs:31-47`; `src/main.rs:37`); the container sets `HERMES_HOME=/var/lib/hermes` (`Containerfile:39`).
+- A rename must update package and archive names (`Cargo.toml:107-120`; `xtask/src/package.rs:246-247,289-298`), installer identity strings (`scripts/install.sh:33-40`), and any documentation that names the repository. No rename or profile migration is performed by this plan.
