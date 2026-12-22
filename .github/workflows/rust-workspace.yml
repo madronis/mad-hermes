@@ -9,7 +9,7 @@ on:
       macos_runner:
         description: Hosted runner image for the macOS job
         type: choice
-        default: macos-15-intel
+        default: macos-15
         options:
           - macos-15-intel
           - macos-26-intel
@@ -109,11 +109,12 @@ jobs:
 
   rust-macos:
     name: Rust (macOS)
-    # An Intel image by default: GitHub's arm64 pools run short of capacity, and
-    # a job that gets no runner is cancelled. To use another image, pick one
-    # when starting this workflow by hand, or set the MACOS_RUNNER repository
-    # variable to change it for every run.
-    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-15-intel' }}
+    # The default image is arm64, the architecture release.yml ships
+    # (aarch64-apple-darwin), so the tests run on what users download. A
+    # manual run selects another image through the macos_runner input, and a
+    # push or pull request uses the MACOS_RUNNER repository variable when it
+    # is set.
+    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
