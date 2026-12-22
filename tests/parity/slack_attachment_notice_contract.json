@@ -1,0 +1,445 @@
+{
+  "upstream_sha": "9d3cb1c5457a64e1937f6db1ff4f3cdf6dd0c092",
+  "upstream_paths": [
+    "gateway/platforms/helpers.py",
+    "gateway/platforms/base.py",
+    "plugins/platforms/slack/adapter.py"
+  ],
+  "family": "slack_attachment_notice_contract",
+  "description": "Inbound Slack attachment streaming-cap limits, pre-download size gates, fail-closed malformed-size parsing, and skipped or capped attachment notice wording with mention and Slack mrkdwn neutralization.",
+  "derivation": "Derived from upstream inbound media cap, size gate, and attachment notice helpers, plus fail-closed Rust parsing and Slack mrkdwn neutralization contracts.",
+  "cases": [
+    {
+      "operation": "format_bytes",
+      "name": "format_bytes_zero",
+      "size": 0,
+      "expected": "0 B"
+    },
+    {
+      "operation": "format_bytes",
+      "name": "format_bytes_below_one_kib",
+      "size": 512,
+      "expected": "512 B"
+    },
+    {
+      "operation": "format_bytes",
+      "name": "format_bytes_exact_kib",
+      "size": 1024,
+      "expected": "1.0 KB"
+    },
+    {
+      "operation": "format_bytes",
+      "name": "format_bytes_fractional_kib",
+      "size": 1536,
+      "expected": "1.5 KB"
+    },
+    {
+      "operation": "format_bytes",
+      "name": "format_bytes_megabyte",
+      "size": 1234567,
+      "expected": "1.2 MB"
+    },
+    {
+      "operation": "format_bytes",
+      "name": "format_bytes_slack_document_cap",
+      "size": 20971520,
+      "expected": "20.0 MB"
+    },
+    {
+      "operation": "format_bytes",
+      "name": "format_bytes_terabyte",
+      "size": 5497558138880,
+      "expected": "5.0 TB"
+    },
+    {
+      "operation": "skipped_attachment_notice",
+      "name": "skipped_notice_known_size",
+      "platform": "Slack",
+      "label": "big.png",
+      "size": 4096,
+      "limit": 1024,
+      "kind": "image/png",
+      "expected": "Slack attachment big.png (4.0 KB, image/png) was not downloaded: it is over the 1.0 KB attachment limit."
+    },
+    {
+      "operation": "skipped_attachment_notice",
+      "name": "skipped_notice_unknown_size",
+      "platform": "Slack",
+      "label": "doc.pdf",
+      "size": null,
+      "limit": 1024,
+      "kind": "application/pdf",
+      "expected": "Slack attachment doc.pdf (size unknown, application/pdf) was not downloaded: no size was reported, and files over 1.0 KB are skipped."
+    },
+    {
+      "operation": "skipped_attachment_notice",
+      "name": "skipped_notice_zero_size_is_unknown",
+      "platform": "Slack",
+      "label": "doc.pdf",
+      "size": 0,
+      "limit": 1024,
+      "kind": "",
+      "expected": "Slack attachment doc.pdf (size unknown) was not downloaded: no size was reported, and files over 1.0 KB are skipped."
+    },
+    {
+      "operation": "skipped_attachment_notice",
+      "name": "skipped_notice_neutralizes_everyone_mention",
+      "platform": "Slack",
+      "label": "@everyone.png",
+      "size": 4096,
+      "limit": 20971520,
+      "kind": "image/png",
+      "expected": "Slack attachment _everyone.png (4.0 KB, image/png) was not downloaded: it is over the 20.0 MB attachment limit."
+    },
+    {
+      "operation": "skipped_attachment_notice",
+      "name": "skipped_notice_neutralizes_channel_broadcast",
+      "platform": "Slack",
+      "label": "<!channel>.pdf",
+      "size": 4096,
+      "limit": 1024,
+      "kind": "application/pdf",
+      "expected": "Slack attachment [!channel].pdf (4.0 KB, application/pdf) was not downloaded: it is over the 1.0 KB attachment limit."
+    },
+    {
+      "operation": "skipped_attachment_notice",
+      "name": "skipped_notice_neutralizes_everyone_broadcast",
+      "platform": "Slack",
+      "label": "<!everyone>.pdf",
+      "size": 4096,
+      "limit": 1024,
+      "kind": "application/pdf",
+      "expected": "Slack attachment [!everyone].pdf (4.0 KB, application/pdf) was not downloaded: it is over the 1.0 KB attachment limit."
+    },
+    {
+      "operation": "skipped_attachment_notice",
+      "name": "skipped_notice_neutralizes_kind_and_platform_fields",
+      "platform": "Slack<!channel>",
+      "label": "<!here>.pdf",
+      "size": 4096,
+      "limit": 1024,
+      "kind": "image/<@U1>",
+      "expected": "Slack[!channel] attachment [!here].pdf (4.0 KB, image/[_U1]) was not downloaded: it is over the 1.0 KB attachment limit."
+    },
+    {
+      "operation": "skipped_attachment_notice",
+      "name": "skipped_notice_document_over_slack_cap",
+      "platform": "Slack",
+      "label": "doc.pdf",
+      "size": 20971521,
+      "limit": 20971520,
+      "kind": "application/pdf",
+      "expected": "Slack attachment doc.pdf (20.0 MB, application/pdf) was not downloaded: it is over the 20.0 MB attachment limit."
+    },
+    {
+      "operation": "capped_attachment_notice",
+      "name": "capped_notice_plain",
+      "platform": "Slack",
+      "label": "liar.mp4",
+      "limit": 1024,
+      "expected": "Slack attachment liar.mp4 was not downloaded: it is over the 1.0 KB attachment limit."
+    },
+    {
+      "operation": "capped_attachment_notice",
+      "name": "capped_notice_neutralizes_everyone_mention",
+      "platform": "Slack",
+      "label": "@everyone",
+      "limit": 1024,
+      "expected": "Slack attachment _everyone was not downloaded: it is over the 1.0 KB attachment limit."
+    },
+    {
+      "operation": "capped_attachment_notice",
+      "name": "capped_notice_neutralizes_channel_mention",
+      "platform": "Slack",
+      "label": "@channel.mp4",
+      "limit": 1024,
+      "expected": "Slack attachment _channel.mp4 was not downloaded: it is over the 1.0 KB attachment limit."
+    },
+    {
+      "operation": "capped_attachment_notice",
+      "name": "capped_notice_neutralizes_here_broadcast",
+      "platform": "Slack",
+      "label": "<!here>.pdf",
+      "limit": 1024,
+      "expected": "Slack attachment [!here].pdf was not downloaded: it is over the 1.0 KB attachment limit."
+    },
+    {
+      "operation": "capped_attachment_notice",
+      "name": "capped_notice_neutralizes_user_mention",
+      "platform": "Slack",
+      "label": "<@U123>.pdf",
+      "limit": 1024,
+      "expected": "Slack attachment [_U123].pdf was not downloaded: it is over the 1.0 KB attachment limit."
+    },
+    {
+      "operation": "capped_attachment_notice",
+      "name": "capped_notice_neutralizes_subteam_broadcast",
+      "platform": "Slack",
+      "label": "<!subteam^S123>.pdf",
+      "limit": 1024,
+      "expected": "Slack attachment [!subteam^S123].pdf was not downloaded: it is over the 1.0 KB attachment limit."
+    },
+    {
+      "operation": "capped_attachment_notice",
+      "name": "capped_notice_neutralizes_spoofed_link",
+      "platform": "Slack",
+      "label": "<https://evil.invalid|click>.pdf",
+      "limit": 1024,
+      "expected": "Slack attachment [https://evil.invalid|click].pdf was not downloaded: it is over the 1.0 KB attachment limit."
+    },
+    {
+      "operation": "capped_attachment_notice",
+      "name": "capped_notice_document_cap",
+      "platform": "Slack",
+      "label": "doc.pdf",
+      "limit": 20971520,
+      "expected": "Slack attachment doc.pdf was not downloaded: it is over the 20.0 MB attachment limit."
+    },
+    {
+      "operation": "attachment_limit",
+      "name": "limit_image_disabled_cap",
+      "kind": "image",
+      "media_cap": 0,
+      "expected": 0
+    },
+    {
+      "operation": "attachment_limit",
+      "name": "limit_audio_disabled_cap",
+      "kind": "audio",
+      "media_cap": 0,
+      "expected": 0
+    },
+    {
+      "operation": "attachment_limit",
+      "name": "limit_video_configured_cap",
+      "kind": "video",
+      "media_cap": 1024,
+      "expected": 1024
+    },
+    {
+      "operation": "attachment_limit",
+      "name": "limit_video_above_document_cap",
+      "kind": "video",
+      "media_cap": 134217728,
+      "expected": 134217728
+    },
+    {
+      "operation": "attachment_limit",
+      "name": "limit_document_disabled_cap",
+      "kind": "document",
+      "media_cap": 0,
+      "expected": 20971520
+    },
+    {
+      "operation": "attachment_limit",
+      "name": "limit_document_below_slack_cap",
+      "kind": "document",
+      "media_cap": 1024,
+      "expected": 1024
+    },
+    {
+      "operation": "attachment_limit",
+      "name": "limit_document_above_slack_cap",
+      "kind": "document",
+      "media_cap": 20971521,
+      "expected": 20971520
+    },
+    {
+      "operation": "attachment_limit",
+      "name": "limit_document_default_media_cap",
+      "kind": "document",
+      "media_cap": 134217728,
+      "expected": 20971520
+    },
+    {
+      "operation": "size_gate",
+      "name": "gate_image_over_limit_skips",
+      "kind": "image",
+      "size": 4096,
+      "limit": 1024,
+      "expected": "skip"
+    },
+    {
+      "operation": "size_gate",
+      "name": "gate_image_at_exact_limit_downloads",
+      "kind": "image",
+      "size": 1024,
+      "limit": 1024,
+      "expected": "download"
+    },
+    {
+      "operation": "size_gate",
+      "name": "gate_image_under_limit_downloads",
+      "kind": "image",
+      "size": 512,
+      "limit": 1024,
+      "expected": "download"
+    },
+    {
+      "operation": "size_gate",
+      "name": "gate_image_unknown_size_downloads",
+      "kind": "image",
+      "size": null,
+      "limit": 1024,
+      "expected": "download"
+    },
+    {
+      "operation": "size_gate",
+      "name": "gate_document_unknown_size_skips",
+      "kind": "document",
+      "size": null,
+      "limit": 1024,
+      "expected": "skip"
+    },
+    {
+      "operation": "size_gate",
+      "name": "gate_document_zero_size_skips",
+      "kind": "document",
+      "size": 0,
+      "limit": 1024,
+      "expected": "skip"
+    },
+    {
+      "operation": "size_gate",
+      "name": "gate_document_over_limit_skips",
+      "kind": "document",
+      "size": 4096,
+      "limit": 1024,
+      "expected": "skip"
+    },
+    {
+      "operation": "size_gate",
+      "name": "gate_disabled_cap_stays_disabled_for_video",
+      "kind": "video",
+      "size": 4096,
+      "limit": 0,
+      "expected": "download"
+    },
+    {
+      "operation": "size_gate",
+      "name": "gate_disabled_cap_keeps_document_cap",
+      "kind": "document",
+      "size": 20971521,
+      "limit": 20971520,
+      "expected": "skip"
+    },
+    {
+      "operation": "parse_files",
+      "name": "parse_files_only_integer_sizes_count",
+      "files": [
+        {
+          "id": "F1",
+          "name": "big.png",
+          "mimetype": "image/png",
+          "size": 4096,
+          "url_private_download": "https://files.slack.com/files-pri/T1/F1"
+        },
+        {
+          "id": "F2",
+          "name": "memo.mp3",
+          "mimetype": "audio/mpeg",
+          "size": "4096",
+          "url_private_download": "https://files.slack.com/files-pri/T1/F2"
+        },
+        {
+          "id": "F3",
+          "name": "clip.mp4",
+          "mimetype": "video/mp4",
+          "size": true,
+          "url_private_download": "https://files.slack.com/files-pri/T1/F3"
+        },
+        {
+          "id": "F4",
+          "name": "doc.pdf",
+          "mimetype": "application/pdf",
+          "size": -5,
+          "url_private_download": "https://files.slack.com/files-pri/T1/F4"
+        },
+        {
+          "id": "F5",
+          "name": "float.pdf",
+          "mimetype": "application/pdf",
+          "size": 1.5,
+          "url_private_download": "https://files.slack.com/files-pri/T1/F5"
+        },
+        "not-an-object",
+        {
+          "id": "F6",
+          "name": "no-url.pdf",
+          "mimetype": "application/pdf",
+          "size": 64
+        }
+      ],
+      "expected": [
+        {
+          "name": "big.png",
+          "mimetype": "image/png",
+          "size": 4096,
+          "url": "https://files.slack.com/files-pri/T1/F1"
+        },
+        {
+          "name": "memo.mp3",
+          "mimetype": "audio/mpeg",
+          "size": null,
+          "url": "https://files.slack.com/files-pri/T1/F2"
+        },
+        {
+          "name": "clip.mp4",
+          "mimetype": "video/mp4",
+          "size": null,
+          "url": "https://files.slack.com/files-pri/T1/F3"
+        },
+        {
+          "name": "doc.pdf",
+          "mimetype": "application/pdf",
+          "size": null,
+          "url": "https://files.slack.com/files-pri/T1/F4"
+        },
+        {
+          "name": "float.pdf",
+          "mimetype": "application/pdf",
+          "size": null,
+          "url": "https://files.slack.com/files-pri/T1/F5"
+        }
+      ]
+    },
+    {
+      "operation": "parse_files",
+      "name": "parse_files_fall_back_to_url_private",
+      "files": [
+        {
+          "id": "F1",
+          "name": "a.png",
+          "mimetype": "image/png",
+          "size": 10,
+          "url_private": "https://files.slack.com/files-pri/T1/F1"
+        },
+        {
+          "id": "F2",
+          "name": "",
+          "url_private_download": "",
+          "url_private": "https://files.slack.com/files-pri/T1/F2"
+        },
+        {
+          "id": "F3",
+          "name": "b.png",
+          "size": 64
+        }
+      ],
+      "expected": [
+        {
+          "name": "a.png",
+          "mimetype": "image/png",
+          "size": 10,
+          "url": "https://files.slack.com/files-pri/T1/F1"
+        },
+        {
+          "name": "",
+          "mimetype": "unknown",
+          "size": null,
+          "url": "https://files.slack.com/files-pri/T1/F2"
+        }
+      ]
+    }
+  ]
+}

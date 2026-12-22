@@ -2,20 +2,24 @@
 #
 # install.sh — fail-closed installer for madronis/mad-hermes GitHub Releases.
 #
-# Downloads the release archive, SHA256SUMS-<target>, and the Sigstore
-# .bundle signature files into a private temporary directory and installs
-# the hermes binary (plus the bundled share/hermes/ runtime assets) only
-# after BOTH verification layers pass:
+# Downloads the release archive, the staged CycloneDX SBOM,
+# SHA256SUMS-<target>, and the Sigstore .bundle signature files into a
+# private temporary directory and installs the hermes binary (plus the
+# bundled share/hermes/ runtime assets) only after BOTH verification
+# layers pass:
 #
-#   1. the archive's SHA-256 checksum matches SHA256SUMS-<target>;
+#   1. the SHA-256 checksums of BOTH the archive and the SBOM match
+#      their SHA256SUMS-<target> rows;
 #   2. keyless `cosign verify-blob` succeeds for BOTH SHA256SUMS-<target>
 #      and the archive, pinned to this repository's release.yml workflow
-#      identity and OIDC issuer.
+#      identity and OIDC issuer. The signed SHA256SUMS-<target> covers
+#      the SBOM row as well, so the SBOM bytes are verified against a
+#      signed digest.
 #
 # The installer fails closed (non-zero exit) whenever cosign is missing
 # or either check fails. The only escape hatch is the explicit
 # --unsafe-skip-signature-verify flag, which still enforces the SHA-256
-# checksum. An existing foreign `hermes` at the install path (for
+# checksums. An existing foreign `hermes` at the install path (for
 # example a Python shim) is never silently replaced: pass --force or
 # choose another --install-dir.
 #
@@ -79,15 +83,18 @@ Usage:
              [--force] [--offline-dir <dir>]
              [--unsafe-skip-signature-verify]
 
-Downloads the release archive, SHA256SUMS-<target>, and the Sigstore
-.bundle signature files into a private temporary directory and installs
-the hermes binary plus the bundled share/hermes/ runtime assets
-(skills, optional-skills, locales, and the web dashboard when the
-archive carries it) only after BOTH checks pass:
+Downloads the release archive, the staged CycloneDX SBOM,
+SHA256SUMS-<target>, and the Sigstore .bundle signature files into a
+private temporary directory and installs the hermes binary plus the
+bundled share/hermes/ runtime assets (skills, optional-skills, locales,
+and the web dashboard when the archive carries it) only after BOTH
+checks pass:
 
-  1. the archive SHA-256 checksum matches SHA256SUMS-<target>;
+  1. the SHA-256 checksums of the archive and the SBOM match their
+     SHA256SUMS-<target> rows;
   2. keyless cosign verify-blob succeeds for SHA256SUMS-<target> and the
-     archive, pinned to the release.yml workflow identity.
+     archive, pinned to the release.yml workflow identity; the signed
+     checksum file also covers the SBOM row.
 
 Options:
   --version <vX.Y.Z>     release tag (default: latest stable release,
@@ -286,8 +293,11 @@ case "$(uname -s)/$(uname -m)" in
     Linux/x86_64)               TARGET='x86_64-unknown-linux-gnu' ;;
     Linux/aarch64|Linux/arm64)  TARGET='aarch64-unknown-linux-gnu' ;;
     Darwin/aarch64|Darwin/arm64) TARGET='aarch64-apple-darwin' ;;
+    Darwin/*)
+        die "unsupported macOS platform $(uname -m): no Intel macOS (x86_64-apple-darwin) release is published; build from source instead with 'cargo install --locked --git https://github.com/${REPO}.git hermes' (see README.md)"
+        ;;
     *)
-        die "unsupported platform $(uname -s)/$(uname -m); supported targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin"
+        die "unsupported platform $(uname -s)/$(uname -m); supported targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin; build from source instead with 'cargo install --locked --git https://github.com/${REPO}.git hermes'"
         ;;
 esac
 
@@ -295,6 +305,7 @@ esac
 
 ARCHIVE="hermes-${VERSION#v}-${TARGET}.tar.gz"
 SUMS_FILE="SHA256SUMS-${TARGET}"
+SBOM_FILE="sbom-${TARGET}.cdx.json"
 VERSION_ESCAPED="$(printf '%s' "$VERSION" | sed 's/[.]/[.]/g')"
 IDENTITY_REGEXP="${IDENTITY_PREFIX}${VERSION_ESCAPED}\$"
 
@@ -317,25 +328,31 @@ fi
 
 stage_release_file "$ARCHIVE"
 stage_release_file "$SUMS_FILE"
+stage_release_file "$SBOM_FILE"
 if [ "$SKIP_SIGNATURE_VERIFY" != 'true' ]; then
     stage_release_file "${SUMS_FILE}.bundle"
     stage_release_file "${ARCHIVE}.bundle"
 fi
 
-# --- Check 1: SHA-256 checksum against the target's SHA256SUMS --------------
+# --- Check 1: SHA-256 checksums against the target's SHA256SUMS --------------
 
-sum_line="$(awk -v want="$ARCHIVE" 'NF == 2 && $1 ~ /^[0-9a-fA-F]{64}$/ && ($2 == want || $2 == "*" want) { print $1 "  " want; exit }' "${WORK_DIR}/${SUMS_FILE}")"
-[ -n "$sum_line" ] || die "${SUMS_FILE} does not list '${ARCHIVE}' with a canonical SHA-256 checksum"
-printf '%s\n' "$sum_line" > "${WORK_DIR}/SHA256SUMS.archive"
+# The per-target SHA256SUMS file lists exactly the release archive and the
+# staged SBOM; both files are staged above, so both rows are verified.
+: > "${WORK_DIR}/SHA256SUMS.staged"
+for staged_name in "$ARCHIVE" "$SBOM_FILE"; do
+    sum_line="$(awk -v want="$staged_name" 'NF == 2 && $1 ~ /^[0-9a-fA-F]{64}$/ && ($2 == want || $2 == "*" want) { print $1 "  " want; exit }' "${WORK_DIR}/${SUMS_FILE}")"
+    [ -n "$sum_line" ] || die "${SUMS_FILE} does not list '${staged_name}' with a canonical SHA-256 checksum"
+    printf '%s\n' "$sum_line" >> "${WORK_DIR}/SHA256SUMS.staged"
+done
 
-note "verifying the SHA-256 checksum of ${ARCHIVE}"
+note "verifying the SHA-256 checksums of ${ARCHIVE} and ${SBOM_FILE}"
 if command -v sha256sum >/dev/null 2>&1; then
-    if ! (cd "$WORK_DIR" && sha256sum -c SHA256SUMS.archive); then
-        die "SHA-256 checksum mismatch for '${ARCHIVE}'"
+    if ! (cd "$WORK_DIR" && sha256sum -c SHA256SUMS.staged); then
+        die "SHA-256 checksum mismatch for '${ARCHIVE}' or '${SBOM_FILE}'"
     fi
 elif command -v shasum >/dev/null 2>&1; then
-    if ! (cd "$WORK_DIR" && shasum -a 256 -c SHA256SUMS.archive); then
-        die "SHA-256 checksum mismatch for '${ARCHIVE}'"
+    if ! (cd "$WORK_DIR" && shasum -a 256 -c SHA256SUMS.staged); then
+        die "SHA-256 checksum mismatch for '${ARCHIVE}' or '${SBOM_FILE}'"
     fi
 else
     die 'neither sha256sum nor shasum is available'
@@ -373,7 +390,7 @@ while IFS= read -r member; do
         ''|/*|*..*)
             die "archive '${ARCHIVE}' contains an unsafe member path"
             ;;
-        hermes|LICENSE|README.md)
+        hermes|LICENSE|NOTICE|README.md|THIRD_PARTY_LICENSES.txt|UPSTREAM_ATTRIBUTION.md)
             ;;
         share/hermes/*)
             ;;

@@ -3,19 +3,23 @@
 Fail-closed installer for hermes GitHub Releases on Windows.
 
 .DESCRIPTION
-Downloads the release archive, SHA256SUMS-<target>, and the Sigstore
-.bundle signature files into a private temporary directory and installs
-the hermes.exe binary only after BOTH verification layers pass:
+Downloads the release archive, the staged CycloneDX SBOM,
+SHA256SUMS-<target>, and the Sigstore .bundle signature files into a
+private temporary directory and installs the hermes.exe binary only
+after BOTH verification layers pass:
 
-  1. the archive's SHA-256 checksum matches SHA256SUMS-<target>;
+  1. the SHA-256 checksums of BOTH the archive and the SBOM match their
+     SHA256SUMS-<target> rows;
   2. keyless `cosign verify-blob` succeeds for BOTH SHA256SUMS-<target>
      and the archive, pinned to this repository's release.yml workflow
-     identity and OIDC issuer.
+     identity and OIDC issuer. The signed SHA256SUMS-<target> covers the
+     SBOM row as well, so the SBOM bytes are verified against a signed
+     digest.
 
 The installer fails closed (non-zero exit) whenever cosign is missing or
 either check fails. The only escape hatch is the explicit
 -UnsafeSkipSignatureVerify switch, which still enforces the SHA-256
-checksum.
+checksums.
 
 The target repository is intentionally not hardcoded: pass -Repo
 <owner/repo> or set HERMES_REPO in the environment. TODO(owner):repo-slug
@@ -65,8 +69,16 @@ $OidcIssuer = 'https://token.actions.githubusercontent.com'
 $VersionPattern = '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$'
 $RepoPattern = '^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$'
 $BinaryName = 'hermes.exe'
-# Archive members allowed in a release zip; anything else fails closed.
-$AllowedMembers = @('hermes.exe', 'LICENSE', 'README.md')
+# Archive members allowed in a release zip: the binary, the release
+# documents, and the bundled share/hermes tree; anything else fails closed.
+$AllowedMembers = @(
+    'hermes.exe',
+    'LICENSE',
+    'NOTICE',
+    'README.md',
+    'THIRD_PARTY_LICENSES.txt',
+    'UPSTREAM_ATTRIBUTION.md'
+)
 
 # --- Helpers -------------------------------------------------------------------
 
@@ -132,15 +144,18 @@ else {
 # --- Detect the platform -----------------------------------------------------------
 
 # The release pipeline ships a single Windows target: x86_64-pc-windows-msvc.
+# Other architectures (for example Windows ARM64) have no release archive and
+# must build from source.
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
-    throw "install.ps1: unsupported architecture '${env:PROCESSOR_ARCHITECTURE}'; the only Windows release target is ${Target}"
+    throw "install.ps1: unsupported architecture '${env:PROCESSOR_ARCHITECTURE}'; the only Windows release target is ${Target}. Build from source instead with: cargo install --locked --git https://github.com/${Repo}.git hermes"
 }
 
 # --- Stage all release files into a private temporary directory ------------------
 
 $Archive = "hermes-$($Version.TrimStart('v'))-${Target}.zip"
 $SumsFile = "SHA256SUMS-${Target}"
-$RequiredFiles = @($Archive, $SumsFile)
+$SbomFile = "sbom-${Target}.cdx.json"
+$RequiredFiles = @($Archive, $SumsFile, $SbomFile)
 if (-not $UnsafeSkipSignatureVerify) {
     $RequiredFiles += @("${SumsFile}.bundle", "${Archive}.bundle")
 }
@@ -177,22 +192,27 @@ try {
     $archivePath = Join-Path $WorkDir $Archive
     $sumsPath = Join-Path $WorkDir $SumsFile
 
-    # --- Check 1: SHA-256 checksum against the target's SHA256SUMS ----------------
+    # --- Check 1: SHA-256 checksums against the target's SHA256SUMS ----------------
 
-    $expectedHash = $null
-    foreach ($line in @(Get-Content -LiteralPath $sumsPath)) {
-        if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$' -and $Matches[2] -eq $Archive) {
-            $expectedHash = $Matches[1]
-            break
+    # The per-target SHA256SUMS file lists exactly the release archive and
+    # the staged SBOM; both files are staged above, so both rows are verified.
+    foreach ($blob in @($Archive, $SbomFile)) {
+        $expectedHash = $null
+        foreach ($line in @(Get-Content -LiteralPath $sumsPath)) {
+            if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$' -and $Matches[2] -eq $blob) {
+                $expectedHash = $Matches[1]
+                break
+            }
         }
-    }
-    if (-not $expectedHash) {
-        throw "install.ps1: ${SumsFile} does not list '${Archive}' with a canonical SHA-256 checksum"
-    }
-    Note "verifying the SHA-256 checksum of ${Archive}"
-    $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash
-    if ($actualHash -ne $expectedHash) {
-        throw "install.ps1: SHA-256 checksum mismatch for '${Archive}' (expected ${expectedHash}, got ${actualHash})"
+        if (-not $expectedHash) {
+            throw "install.ps1: ${SumsFile} does not list '${blob}' with a canonical SHA-256 checksum"
+        }
+        Note "verifying the SHA-256 checksum of ${blob}"
+        $blobPath = Join-Path $WorkDir $blob
+        $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $blobPath).Hash
+        if ($actualHash -ne $expectedHash) {
+            throw "install.ps1: SHA-256 checksum mismatch for '${blob}' (expected ${expectedHash}, got ${actualHash})"
+        }
     }
 
     # --- Check 2: Sigstore keyless signatures on checksums and the archive ----------
@@ -235,9 +255,33 @@ https://github.com/sigstore/cosign/releases or pass
         $binaryEntries = 0
         foreach ($entry in $zip.Entries) {
             $member = "$($entry.FullName)" -replace '\\', '/'
+            # Every entry's stored Unix mode is inspected before the member
+            # allowlist, so no entry type can survive on its name alone: only
+            # regular files and trailing-slash directory entries are allowed
+            # when mode bits are present, rejecting symlinks (0xA000), FIFOs
+            # (0x1000), character/block devices (0x2000/0x6000), and sockets
+            # (0xC000). A zero mode carries no file type and is left to the
+            # member allowlist below. The Windows reparse-point attribute bit
+            # is rejected outright so Expand-Archive can never materialize a
+            # link, junction, or mount point from the archive.
+            $unixMode = ($entry.ExternalAttributes -shr 16) -band 0xF000
+            $isDirectoryEntry = ($unixMode -eq 0x4000) -and $member.EndsWith('/')
+            if ($unixMode -ne 0 -and $unixMode -ne 0x8000 -and -not $isDirectoryEntry) {
+                $fileType = '{0:X4}' -f $unixMode
+                throw "install.ps1: archive '${Archive}' member '$($entry.FullName)' has a non-regular Unix file type 0x${fileType}; refusing symlink, FIFO, device, and socket entries"
+            }
+            if (($entry.ExternalAttributes -band 0x400) -ne 0) {
+                throw "install.ps1: archive '${Archive}' contains a reparse-point member '$($entry.FullName)'"
+            }
             if ($AllowedMembers -contains $member) {
                 if ($member -eq $BinaryName) {
                     $binaryEntries++
+                }
+                continue
+            }
+            if ($member -like 'share/hermes/*') {
+                if ($member -match '(^|/)\.\.(/|$)') {
+                    throw "install.ps1: archive '${Archive}' contains an unsafe member path '$($entry.FullName)'"
                 }
                 continue
             }
@@ -259,6 +303,15 @@ https://github.com/sigstore/cosign/releases or pass
     }
     if ((Get-Item -LiteralPath $extractedBinary).LinkType) {
         throw "install.ps1: refusing to install the symbolic-link entry 'hermes.exe'"
+    }
+    # The post-extraction link check covers every extracted file and
+    # directory, not just the binary: the archive checks above already
+    # refuse non-regular entry types, and this walk fails closed if any
+    # link, junction, or reparse point still reached the disk.
+    foreach ($extracted in @(Get-ChildItem -LiteralPath $extractDir -Recurse -Force)) {
+        if ((Get-Item -LiteralPath $extracted.FullName -Force).LinkType) {
+            throw "install.ps1: refusing to install the symbolic-link entry '$($extracted.FullName)' extracted from '${Archive}'"
+        }
     }
 
     # --- Install the binary ----------------------------------------------------------

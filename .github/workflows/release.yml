@@ -233,6 +233,46 @@ jobs:
                   failed=1
               fi
           done
+          # Release owner readiness is enforced here in preflight, before
+          # the sign job mints any Rekor transparency-log entries or SLSA
+          # attestations, so a release blocked by unresolved owner
+          # placeholders never leaves public signing records behind. Only
+          # unresolved Batch A, Batch B, and first-release-tag owner
+          # blockers are release-fatal. The optional Batch C registry rows
+          # (crates.io, Homebrew, GHCR, npm) and the issue-seeding approval
+          # may legitimately remain open after a release ships, so they do
+          # not block publishing.
+          release_items='project-name|repo-slug|security-contact|coc-contact|public-domain|maintainers|oauth-cimd-url'
+          release_items="${release_items}|branch-protection|private-vuln-reporting|github-pages|actions-oidc-policy|upstream-drift-issues|secondary-maintainer-access|open-ssf-questionnaire"
+          release_items="${release_items}|first-release-tag"
+          if [ ! -f docs/OWNER_ACTIONS.md ] || [ ! -r docs/OWNER_ACTIONS.md ] || [ -L docs/OWNER_ACTIONS.md ]; then
+            echo "::${severity}::docs/OWNER_ACTIONS.md is missing, unreadable, or not a regular file"
+            failed=1
+          else
+            status=0
+            grep -nE "TODO[(]owner[)]:(${release_items})" docs/OWNER_ACTIONS.md || status=$?
+            if [ "$status" -eq 0 ]; then
+              echo "::${severity}::docs/OWNER_ACTIONS.md still carries release-critical owner placeholders"
+              failed=1
+            elif [ "$status" -gt 1 ]; then
+              echo "::${severity}::grep failed (${status}) while scanning docs/OWNER_ACTIONS.md"
+              failed=1
+            fi
+          fi
+          if [ ! -f .github/workflows/release.yml ] || [ ! -r .github/workflows/release.yml ] || [ -L .github/workflows/release.yml ]; then
+            echo "::${severity}::.github/workflows/release.yml is missing, unreadable, or not a regular file"
+            failed=1
+          else
+            status=0
+            grep -nF "${owner_marker}" .github/workflows/release.yml || status=$?
+            if [ "$status" -eq 0 ]; then
+              echo "::${severity}::.github/workflows/release.yml still carries unresolved owner placeholders"
+              failed=1
+            elif [ "$status" -gt 1 ]; then
+              echo "::${severity}::grep failed (${status}) while scanning .github/workflows/release.yml"
+              failed=1
+            fi
+          fi
           repository="$(cargo run --manifest-path xtask/Cargo.toml --locked -- workspace-version --field repository)"
           repository="${repository%.git}"
           repo_slug="${repository#https://github.com/}"
@@ -299,6 +339,13 @@ jobs:
           cargo metadata --format-version 1 --locked --filter-platform "${TARGET}" > "${METADATA_JSON}"
           cargo run --manifest-path xtask/Cargo.toml --locked -- sbom --target "$TARGET" --metadata "${METADATA_JSON}" --output sbom.cdx.json
 
+      - name: Generate third-party license inventory
+        run: |
+          cargo run --manifest-path xtask/Cargo.toml --locked -- third-party-licenses \
+            --target "$TARGET" \
+            --metadata "${METADATA_JSON}" \
+            --output THIRD_PARTY_LICENSES.txt
+
       - name: Enforce SBOM guarantees (fail-closed)
         run: env -u GH_TOKEN -u GITHUB_TOKEN cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom sbom.cdx.json
 
@@ -333,6 +380,9 @@ jobs:
           cargo run --manifest-path xtask/Cargo.toml --locked -- package \
             --binary "$binary" \
             --sbom sbom.cdx.json \
+            --licenses THIRD_PARTY_LICENSES.txt \
+            --notice NOTICE \
+            --upstream-attribution UPSTREAM_ATTRIBUTION.md \
             --target "$TARGET" \
             --version "$VERSION" \
             --dist dist
@@ -567,7 +617,7 @@ jobs:
             echo "All expected archives, SBOMs, checksums, aggregate SHA256SUMS, and signature bundles are present."
           fi
 
-      - name: Assert every archive carries the dashboard (fail-closed)
+      - name: Assert every archive carries the dashboard and license documents (fail-closed)
         run: |
           set -euo pipefail
           for archive in dist/hermes-*.tar.gz dist/hermes-*.zip; do
@@ -575,7 +625,14 @@ jobs:
               *.zip) listing="$(unzip -Z1 "$archive")" ;;
               *) listing="$(tar -tzf "$archive")" ;;
             esac
-            for member in share/hermes/web/dist/index.html share/hermes/web/dist/theme-init.js; do
+            for member in \
+              share/hermes/web/dist/index.html \
+              share/hermes/web/dist/theme-init.js \
+              LICENSE \
+              NOTICE \
+              README.md \
+              THIRD_PARTY_LICENSES.txt \
+              UPSTREAM_ATTRIBUTION.md; do
               if ! grep -qxF "$member" <<< "$listing"; then
                 echo "::error::${archive} does not contain ${member}"
                 exit 1
@@ -741,35 +798,9 @@ jobs:
           fi
           echo "TAG=$tag" >> "$GITHUB_ENV"
 
-      - name: Enforce release owner readiness (fail-closed)
-        run: |
-          set -euo pipefail
-          owner_marker='TODO'
-          owner_marker="${owner_marker}(owner):"
-          # Only unresolved Batch A, Batch B, and first-release-tag owner
-          # blockers are release-fatal. The optional Batch C registry rows
-          # (crates.io, Homebrew, GHCR, npm) and the issue-seeding approval
-          # may legitimately remain open after a release ships, so they do
-          # not block publishing.
-          release_items='project-name|repo-slug|security-contact|coc-contact|public-domain|maintainers|oauth-cimd-url'
-          release_items="${release_items}|branch-protection|private-vuln-reporting|github-pages|actions-oidc-policy|upstream-drift-issues|secondary-maintainer-access|open-ssf-questionnaire"
-          release_items="${release_items}|first-release-tag"
-          if ! test -r docs/OWNER_ACTIONS.md; then
-            echo "::error::docs/OWNER_ACTIONS.md is missing or unreadable; leaving the release unpublished"
-            exit 1
-          fi
-          docs_grep_status=0
-          grep -nE "TODO[(]owner[)]:(${release_items})" docs/OWNER_ACTIONS.md || docs_grep_status=$?
-          workflow_grep_status=0
-          grep -nF "${owner_marker}" .github/workflows/release.yml || workflow_grep_status=$?
-          if [ "$docs_grep_status" -gt 1 ] || [ "$workflow_grep_status" -gt 1 ]; then
-            echo "::error::failed to inspect release owner readiness files; leaving the release unpublished"
-            exit 1
-          fi
-          if [ "$docs_grep_status" -eq 0 ] || [ "$workflow_grep_status" -eq 0 ]; then
-            echo "::error::release-critical owner placeholders remain; leaving the release unpublished"
-            exit 1
-          fi
+      # Release owner readiness is enforced in the build job's preflight,
+      # before the sign job mints Rekor transparency-log entries; the
+      # publish job re-validates only the tag binding and asset integrity.
 
       - name: Create draft GitHub Release and upload assets
         env:

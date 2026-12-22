@@ -3,17 +3,20 @@
 //! The packager builds the per-target release archive (`.tar.gz` on
 //! Unix targets, `.zip` on Windows targets), stages the CycloneDX SBOM
 //! under its target-suffixed name, and writes the
-//! `SHA256SUMS-<target>` checksum file. Release archives also bundle
-//! the runtime assets under `share/hermes/` — the `skills/`,
-//! `optional-skills/`, and `locales/` trees plus the `web/dist/`
-//! dashboard bundle when it is present — so an installed binary finds
-//! its bundled skills and locales next to the executable. Archive
-//! members carry fixed metadata — zero mtimes, zero ownership, explicit
-//! modes, and the earliest representable DOS timestamp — so identical
-//! inputs produce byte-identical archives on every run. Every input
-//! fails closed: it must exist as a regular file and must not be a
-//! symlink, and asset trees must be real directories without
-//! symlinks or non-UTF-8 file names.
+//! `SHA256SUMS-<target>` checksum file. Release archives bundle the
+//! release documents — `LICENSE`, `NOTICE`, `README.md`, the generated
+//! `THIRD_PARTY_LICENSES.txt` inventory, and
+//! `UPSTREAM_ATTRIBUTION.md` — next to the binary, plus the runtime
+//! assets under `share/hermes/` — the `skills/`, `optional-skills/`,
+//! and `locales/` trees plus the `web/dist/` dashboard bundle when it
+//! is present — so an installed binary finds its bundled skills and
+//! locales next to the executable. Archive members carry fixed
+//! metadata — zero mtimes, zero ownership, explicit modes, and the
+//! earliest representable DOS timestamp — so identical inputs produce
+//! byte-identical archives on every run. Every input fails closed: it
+//! must exist as a regular file and must not be a symlink, and asset
+//! trees must be real directories without symlinks or non-UTF-8 file
+//! names.
 
 use std::fs;
 use std::io::{Cursor, Write};
@@ -44,6 +47,8 @@ pub(crate) struct PackageCommand {
     pub(crate) binary: PathBuf,
     /// Path of the generated `sbom.cdx.json`.
     pub(crate) sbom: PathBuf,
+    /// Path of the generated `THIRD_PARTY_LICENSES.txt` inventory.
+    pub(crate) licenses: PathBuf,
     /// Rust target triple.
     pub(crate) target: String,
     /// Workspace release version.
@@ -52,8 +57,12 @@ pub(crate) struct PackageCommand {
     pub(crate) dist: PathBuf,
     /// Path of the license file.
     pub(crate) license: PathBuf,
+    /// Path of the notice file.
+    pub(crate) notice: PathBuf,
     /// Path of the readme file.
     pub(crate) readme: PathBuf,
+    /// Path of the upstream attribution file.
+    pub(crate) upstream_attribution: PathBuf,
     /// Skills tree bundled as `share/hermes/skills/`.
     pub(crate) skills_root: PathBuf,
     /// Optional-skills tree bundled as `share/hermes/optional-skills/`.
@@ -238,7 +247,10 @@ pub(crate) fn run(command: &PackageCommand) -> Result<(), String> {
         ("binary", &command.binary),
         ("sbom", &command.sbom),
         ("license", &command.license),
+        ("licenses", &command.licenses),
+        ("notice", &command.notice),
         ("readme", &command.readme),
+        ("upstream-attribution", &command.upstream_attribution),
     ] {
         require_regular_file(label, path)?;
     }
@@ -278,7 +290,14 @@ pub(crate) fn run(command: &PackageCommand) -> Result<(), String> {
     let mut members = vec![
         Member::new(binary_name, BINARY_MODE, &command.binary)?,
         Member::new("LICENSE", DOC_MODE, &command.license)?,
+        Member::new("NOTICE", DOC_MODE, &command.notice)?,
         Member::new("README.md", DOC_MODE, &command.readme)?,
+        Member::new("THIRD_PARTY_LICENSES.txt", DOC_MODE, &command.licenses)?,
+        Member::new(
+            "UPSTREAM_ATTRIBUTION.md",
+            DOC_MODE,
+            &command.upstream_attribution,
+        )?,
     ];
     members.extend(asset_members);
     let sbom_bytes = fs::read(&command.sbom)
@@ -439,6 +458,7 @@ fn write_zip(members: &[Member]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::licenses::LicensesCommand;
     use std::io::Read as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -456,8 +476,75 @@ mod tests {
     /// Fixture bytes of the license input.
     const LICENSE: &[u8] = b"MIT License\n\nA fixture license for archive tests.\n";
 
+    /// Fixture bytes of the notice input.
+    const NOTICE: &[u8] = b"A fixture notice for archive tests.\n";
+
     /// Fixture bytes of the readme input.
     const README: &[u8] = b"# hermes\n\nA fixture readme for archive tests.\n";
+
+    /// Fixture bytes of the generated third-party license inventory
+    /// input, in the exact shape the `third-party-licenses` subcommand
+    /// renders.
+    const LICENSES: &[u8] = b"Third-party license inventory for the hermes release binary
+Target: x86_64-unknown-linux-gnu
+
+--------------------------------------------------------------------------------
+serde 1.0.230
+  License: MIT OR Apache-2.0
+  Repository: https://github.com/serde-rs/serde
+  Authors: Erick Tryzelaar; David Tolnay
+  Source: registry+https://github.com/rust-lang/crates.io-index
+";
+
+    /// Fixture bytes of the upstream attribution input.
+    const UPSTREAM_ATTRIBUTION: &[u8] =
+        b"# Upstream Attribution\n\nA fixture attribution for archive tests.\n";
+
+    /// Fixture cargo metadata document the `third-party-licenses`
+    /// subcommand consumes in the archive-member test below.
+    const METADATA_FOR_LICENSES: &str = r#"{
+  "packages": [
+    {
+      "id": "path+file:///repo",
+      "name": "hermes",
+      "version": "0.1.0",
+      "license": "MIT",
+      "targets": [{"kind": ["bin"], "name": "hermes"}]
+    },
+    {
+      "id": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.230",
+      "name": "serde",
+      "version": "1.0.230",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/serde-rs/serde",
+      "authors": ["Erick Tryzelaar", "David Tolnay"],
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "targets": [{"kind": ["lib"], "name": "serde"}]
+    },
+    {
+      "id": "registry+https://github.com/rust-lang/crates.io-index#zzz-lib@0.2.0",
+      "name": "zzz-lib",
+      "version": "0.2.0",
+      "license": "Apache-2.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "targets": [{"kind": ["lib"], "name": "zzz_lib"}]
+    }
+  ],
+  "resolve": {
+    "nodes": [
+      {
+        "id": "path+file:///repo",
+        "deps": [
+          {"pkg": "registry+https://github.com/rust-lang/crates.io-index#zzz-lib@0.2.0", "dep_kinds": [{"kind": null}]},
+          {"pkg": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.230", "dep_kinds": [{"kind": null}]}
+        ]
+      },
+      {"id": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.230", "deps": []},
+      {"id": "registry+https://github.com/rust-lang/crates.io-index#zzz-lib@0.2.0", "deps": []}
+    ]
+  }
+}
+"#;
 
     /// Fixture bytes of the generated SBOM input.
     const SBOM: &[u8] = b"{\"bomFormat\": \"CycloneDX\", \"specVersion\": \"1.5\"}\n";
@@ -571,13 +658,16 @@ mod tests {
         Ok(())
     }
 
-    /// Writes the four package inputs and the bundled asset trees into
-    /// the scratch directory.
+    /// Writes the package inputs and the bundled asset trees into the
+    /// scratch directory.
     fn prepare_inputs(scratch: &Scratch) -> Result<(), String> {
         scratch.write("binary", &binary_fixture())?;
         scratch.write("sbom.cdx.json", SBOM)?;
         scratch.write("LICENSE", LICENSE)?;
+        scratch.write("NOTICE", NOTICE)?;
         scratch.write("README.md", README)?;
+        scratch.write("THIRD_PARTY_LICENSES.txt", LICENSES)?;
+        scratch.write("UPSTREAM_ATTRIBUTION.md", UPSTREAM_ATTRIBUTION)?;
         write_tree_file(scratch, "skills", "AGENTS.md", SKILLS_AGENTS)?;
         write_tree_file(scratch, "skills", "creative/SKILL.md", CREATIVE_SKILL)?;
         write_tree_file(scratch, "skills", "creative/scripts/setup.sh", SETUP_SCRIPT)?;
@@ -606,11 +696,14 @@ mod tests {
         PackageCommand {
             binary: scratch.path("binary"),
             sbom: scratch.path("sbom.cdx.json"),
+            licenses: scratch.path("THIRD_PARTY_LICENSES.txt"),
             target: target.to_owned(),
             version: "0.1.0".to_owned(),
             dist: scratch.path("dist"),
             license: scratch.path("LICENSE"),
+            notice: scratch.path("NOTICE"),
             readme: scratch.path("README.md"),
+            upstream_attribution: scratch.path("UPSTREAM_ATTRIBUTION.md"),
             skills_root: scratch.path("skills"),
             optional_skills_root: scratch.path("optional-skills"),
             locales_root: scratch.path("locales"),
@@ -618,15 +711,27 @@ mod tests {
         }
     }
 
-    /// The full expected member stream for a `binary_name` release: binary
-    /// and docs first, then the bundled `share/hermes/` assets in sorted
-    /// name order. The setup script is executable on Unix hosts only.
+    /// The full expected member stream for a `binary_name` release: the
+    /// binary, the release documents in name order, then the bundled
+    /// `share/hermes/` assets in sorted name order. The setup script is
+    /// executable on Unix hosts only.
     fn expected_members(binary_name: &str) -> Vec<(String, u32, Vec<u8>)> {
         let exec_mode = if cfg!(unix) { 0o755 } else { 0o644 };
         vec![
             (binary_name.to_owned(), 0o755, binary_fixture()),
             ("LICENSE".to_owned(), 0o644, LICENSE.to_vec()),
+            ("NOTICE".to_owned(), 0o644, NOTICE.to_vec()),
             ("README.md".to_owned(), 0o644, README.to_vec()),
+            (
+                "THIRD_PARTY_LICENSES.txt".to_owned(),
+                0o644,
+                LICENSES.to_vec(),
+            ),
+            (
+                "UPSTREAM_ATTRIBUTION.md".to_owned(),
+                0o644,
+                UPSTREAM_ATTRIBUTION.to_vec(),
+            ),
             (
                 "share/hermes/locales/de.tui.yaml".to_owned(),
                 0o644,
@@ -828,7 +933,7 @@ mod tests {
         }
         // The asset tail is sorted by member name so the archive bytes
         // never depend on directory iteration order.
-        let asset_names: Vec<&Path> = rows.iter().skip(3).map(|row| row.path.as_path()).collect();
+        let asset_names: Vec<&Path> = rows.iter().skip(6).map(|row| row.path.as_path()).collect();
         let mut sorted = asset_names.clone();
         sorted.sort();
         assert_eq!(asset_names, sorted);
@@ -868,6 +973,92 @@ mod tests {
         assert!(
             rows.iter()
                 .any(|row| row.path == Path::new("share/hermes/web/dist/index.html"))
+        );
+        Ok(())
+    }
+
+    /// Extracts the package identity lines of a generated
+    /// THIRD_PARTY_LICENSES.txt: each line that directly follows a rule
+    /// line.
+    fn license_entry_headers(text: &str) -> Vec<String> {
+        let mut headers = Vec::new();
+        let mut after_rule = false;
+        for line in text.lines() {
+            if after_rule {
+                headers.push(line.to_owned());
+                after_rule = false;
+            } else if line.len() == 80 && line.bytes().all(|byte| byte == b'-') {
+                after_rule = true;
+            }
+        }
+        headers
+    }
+
+    #[test]
+    fn third_party_licenses_member_is_deterministic_sorted_and_present() -> Result<(), String> {
+        let first = Scratch::new("licenses-member-a")?;
+        let second = Scratch::new("licenses-member-b")?;
+        let zip_scratch = Scratch::new("licenses-member-zip")?;
+        for scratch in [&first, &second, &zip_scratch] {
+            prepare_inputs(scratch)?;
+            fs::write(scratch.path("metadata.json"), METADATA_FOR_LICENSES)
+                .map_err(|error| format!("cannot write metadata.json: {error}"))?;
+            // Regenerate the inventory with the real generator so the
+            // packaged member is the artifact the release pipeline ships
+            // instead of the static fixture bytes.
+            crate::licenses::run(&LicensesCommand {
+                target: TARGET_UNIX.to_owned(),
+                metadata: scratch.path("metadata.json"),
+                output: scratch
+                    .path("THIRD_PARTY_LICENSES.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+            })?;
+        }
+        run(&command(&first, TARGET_UNIX))?;
+        run(&command(&second, TARGET_UNIX))?;
+        let mut members = Vec::new();
+        for scratch in [&first, &second] {
+            let archive = read_artifact(scratch, "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz")?;
+            let rows = tar_rows(&archive)?;
+            let Some(row) = rows
+                .iter()
+                .find(|row| row.path == Path::new("THIRD_PARTY_LICENSES.txt"))
+            else {
+                panic!("expected the tar archive to carry THIRD_PARTY_LICENSES.txt");
+            };
+            members.push(row.data.clone());
+        }
+        assert_eq!(
+            members[0], members[1],
+            "the THIRD_PARTY_LICENSES.txt member differs between identical runs"
+        );
+        assert!(
+            !members[0].is_empty(),
+            "the THIRD_PARTY_LICENSES.txt member is empty"
+        );
+        let text = String::from_utf8(members[0].clone())
+            .map_err(|_| "the licenses member is not valid UTF-8".to_owned())?;
+        let headers = license_entry_headers(&text);
+        let mut sorted = headers.clone();
+        sorted.sort();
+        assert_eq!(
+            headers, sorted,
+            "the licenses member entries are not sorted"
+        );
+        assert_eq!(
+            headers,
+            vec!["serde 1.0.230".to_owned(), "zzz-lib 0.2.0".to_owned()]
+        );
+
+        // The zip archive format carries the same member.
+        run(&command(&zip_scratch, TARGET_MSVC))?;
+        let archive = read_artifact(&zip_scratch, "hermes-0.1.0-x86_64-pc-windows-msvc.zip")?;
+        let mut bundle = zip::ZipArchive::new(Cursor::new(archive))
+            .map_err(|error| format!("cannot open the zip archive: {error}"))?;
+        assert!(
+            bundle.by_name("THIRD_PARTY_LICENSES.txt").is_ok(),
+            "expected the zip archive to carry THIRD_PARTY_LICENSES.txt"
         );
         Ok(())
     }
@@ -940,7 +1131,10 @@ mod tests {
             ("binary", "absent-binary"),
             ("sbom", "absent-sbom.cdx.json"),
             ("license", "absent-LICENSE"),
+            ("licenses", "absent-THIRD_PARTY_LICENSES.txt"),
+            ("notice", "absent-NOTICE"),
             ("readme", "absent-README.md"),
+            ("upstream-attribution", "absent-UPSTREAM_ATTRIBUTION.md"),
         ] {
             let mut invocation = command(&scratch, TARGET_UNIX);
             let missing = scratch.path(name);
@@ -948,7 +1142,10 @@ mod tests {
                 "binary" => invocation.binary = missing,
                 "sbom" => invocation.sbom = missing,
                 "license" => invocation.license = missing,
-                _ => invocation.readme = missing,
+                "licenses" => invocation.licenses = missing,
+                "notice" => invocation.notice = missing,
+                "readme" => invocation.readme = missing,
+                _ => invocation.upstream_attribution = missing,
             }
             assert_eq!(
                 run_error(&invocation),
@@ -1140,7 +1337,7 @@ mod tests {
     }
 
     /// Builds the `.tar.gz` fixture `scripts/install.sh` installs: one
-    /// `hermes` binary, the documentation members, and optionally a
+    /// `hermes` binary, the release document members, and optionally a
     /// bundled `share/hermes/skills/AGENTS.md` asset tree member.
     #[cfg(unix)]
     fn install_script_archive(binary: &[u8], with_assets: bool) -> Result<Vec<u8>, String> {
@@ -1156,9 +1353,24 @@ mod tests {
                 data: LICENSE.to_vec(),
             },
             Member {
+                name: "NOTICE".to_owned(),
+                mode: 0o644,
+                data: NOTICE.to_vec(),
+            },
+            Member {
                 name: "README.md".to_owned(),
                 mode: 0o644,
                 data: README.to_vec(),
+            },
+            Member {
+                name: "THIRD_PARTY_LICENSES.txt".to_owned(),
+                mode: 0o644,
+                data: LICENSES.to_vec(),
+            },
+            Member {
+                name: "UPSTREAM_ATTRIBUTION.md".to_owned(),
+                mode: 0o644,
+                data: UPSTREAM_ATTRIBUTION.to_vec(),
             },
         ];
         if with_assets {
@@ -1171,8 +1383,8 @@ mod tests {
         write_tar_gz(&members)
     }
 
-    /// Writes an offline release directory holding the fixture archive
-    /// and its `SHA256SUMS-<target>` row.
+    /// Writes an offline release directory holding the fixture archive,
+    /// the staged SBOM, and their `SHA256SUMS-<target>` rows.
     #[cfg(unix)]
     fn write_install_release(
         scratch: &Scratch,
@@ -1188,9 +1400,18 @@ mod tests {
         let archive = install_script_archive(binary, with_assets)?;
         fs::write(release.join(&archive_name), &archive)
             .map_err(|error| format!("cannot write the install fixture archive: {error}"))?;
-        let sums = format!("{}  {}\n", sha256_hex(&archive), archive_name);
+        let sbom_name = format!("sbom-{target}.cdx.json");
+        let sums = format!(
+            "{}  {}\n{}  {}\n",
+            sha256_hex(&archive),
+            archive_name,
+            sha256_hex(SBOM),
+            sbom_name
+        );
         fs::write(release.join(format!("SHA256SUMS-{target}")), sums)
             .map_err(|error| format!("cannot write the install fixture sums: {error}"))?;
+        fs::write(release.join(&sbom_name), SBOM)
+            .map_err(|error| format!("cannot write the install fixture SBOM: {error}"))?;
         Ok(release)
     }
 

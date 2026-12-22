@@ -314,10 +314,12 @@
       "disposition": "verified_binary",
       "reason": "Slack Socket Mode runner, native Events API and slash-command turns, and approval action handling are supervised by hermes gateway serve, and the live gateway router accepts Slack events on POST /webhooks/slack.",
       "golden_fixtures": [
+        "slack_attachment_notice_contract.json",
         "slack_socket_contract.json"
       ],
       "test_targets": [
         "crates/hermes-gateway/tests/parity_golden_slack.rs",
+        "crates/hermes-gateway/tests/parity_golden_slack_attachments.rs",
         "crates/hermes-gateway/tests/slack_roundtrip.rs",
         "hermes-gateway::slack_socket::tests",
         "hermes-gateway::tests",
@@ -1175,10 +1177,12 @@
       "disposition": "verified_binary",
       "reason": "Slack Socket Mode envelope handling, native Events API and slash-command turns, clicker allowlists, and approval action dispatch are supervised by the production gateway alongside signed Slack webhooks.",
       "golden_fixtures": [
+        "slack_attachment_notice_contract.json",
         "slack_socket_contract.json"
       ],
       "test_targets": [
         "crates/hermes-gateway/tests/parity_golden_slack.rs",
+        "crates/hermes-gateway/tests/parity_golden_slack_attachments.rs",
         "crates/hermes-gateway/tests/slack_roundtrip.rs",
         "hermes-gateway::slack_socket::tests",
         "hermes::commands::gateway_supervision_tests"

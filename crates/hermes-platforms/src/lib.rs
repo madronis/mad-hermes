@@ -140,11 +140,11 @@ pub use delivery::{
     DEFAULT_LONG_REPLY_PREVIEW_CHARS, DEFAULT_MAX_INLINE_CHUNKS, DeliveryLedger, DeliveryRecord,
     DeliveryStatus, LONG_REPLY_CONTENT_TYPE, LongReplyPlan, MAX_LEDGER_ENTRIES,
     MAX_LONG_REPLY_BYTES, MediaKind, SafeProfileExportFile, ValidatedOutboundMedia,
-    chunk_platform_text, extract_safe_media_markers_with_policy,
-    filter_safe_media_markers_with_policy, open_safe_profile_export_files, plan_long_reply,
-    read_safe_outbound_media_file, read_safe_outbound_media_file_with_secrets,
-    sanitize_attachment_stem, sniff_media_kind, validate_media_payload,
-    write_long_reply_attachment,
+    capped_attachment_notice, chunk_platform_text, extract_safe_media_markers_with_policy,
+    filter_safe_media_markers_with_policy, format_bytes, open_safe_profile_export_files,
+    plan_long_reply, read_safe_outbound_media_file, read_safe_outbound_media_file_with_secrets,
+    sanitize_attachment_field, sanitize_attachment_stem, skipped_attachment_notice,
+    sniff_media_kind, validate_media_payload, write_long_reply_attachment,
 };
 pub use dingtalk::{DingTalkAdapter, DingTalkConfig};
 pub use email::{EmailAdapter, EmailConfig, EmailInbound};

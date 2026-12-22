@@ -47,13 +47,19 @@ pub use media_upload::{
 pub use protocol::*;
 pub use server::*;
 pub use slack_socket::{
-    DEFAULT_MAX_SLACK_SEEN_ENVELOPES, MAX_SLACK_ACK_PAYLOAD_BYTES, MAX_SLACK_ACTIONS,
+    DEFAULT_MAX_INBOUND_MEDIA_BYTES, DEFAULT_MAX_SLACK_SEEN_ENVELOPES, GlobalAttachmentReservation,
+    HARD_MAX_SLACK_INBOUND_FILE_BYTES, MAX_SLACK_ACK_PAYLOAD_BYTES, MAX_SLACK_ACTIONS,
     MAX_SLACK_CONNECTIONS_OPEN_RESPONSE_BYTES, MAX_SLACK_ENVELOPE_BYTES,
-    MAX_SLACK_ENVELOPE_ID_BYTES, SLACK_APPS_CONNECTIONS_OPEN_URL, SlackActionHandler,
-    SlackApprovalActionHandler, SlackClickerAllowlist, SlackEnvelopeKind, SlackInteractiveAction,
+    MAX_SLACK_ENVELOPE_ID_BYTES, MAX_SLACK_GLOBAL_ATTACHMENT_BYTES,
+    MAX_SLACK_TURN_ATTACHMENT_BYTES, SLACK_APPS_CONNECTIONS_OPEN_URL, SLACK_MAX_DOCUMENT_BYTES,
+    SlackActionHandler, SlackApprovalActionHandler, SlackAttachmentSizeGate, SlackClickerAllowlist,
+    SlackDownloadedAttachment, SlackEnvelopeKind, SlackFileDownloadError,
+    SlackGlobalAttachmentBudget, SlackInboundFile, SlackInboundFileKind, SlackInteractiveAction,
     SlackInteractiveEvent, SlackSocketAck, SlackSocketDispatcher, SlackSocketEnvelope,
     SlackSocketRunner, SlackSocketStopReason, build_slack_socket_ack,
-    parse_slack_interactive_event, parse_slack_socket_envelope, validate_slack_socket_url,
+    effective_slack_attachment_limit, gate_slack_inbound_file, parse_slack_inbound_files,
+    parse_slack_interactive_event, parse_slack_socket_envelope, slack_attachment_limit,
+    slack_turn_attachment_budget, validate_slack_socket_url,
 };
 pub use slash_access::{
     AccountUsageView, BROADCAST_DM_PLATFORMS, account_usage_view, is_private_chat,

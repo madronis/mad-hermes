@@ -1275,6 +1275,12 @@ impl Default for A2AConfig {
     }
 }
 
+/// Default maximum bytes buffered for inbound platform media, matching the
+/// Slack inbound media default.
+const fn default_gateway_max_inbound_media_bytes() -> u64 {
+    128 * 1024 * 1024
+}
+
 /// Gateway HTTP/WS control plane and messaging bridge configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1289,6 +1295,13 @@ pub struct GatewayConfig {
     pub allow_from: Vec<String>,
     /// Admin user IDs permitted to execute `/login` and `/config`.
     pub allow_admin_from: Vec<String>,
+    /// Maximum bytes buffered for inbound media held in memory per admission.
+    ///
+    /// Mirrors upstream `gateway.max_inbound_media_bytes`. Zero disables the
+    /// user-configured cap; platform layers still apply their absolute
+    /// engineering backstops. Defaults to 128 MiB.
+    #[serde(default = "default_gateway_max_inbound_media_bytes")]
+    pub max_inbound_media_bytes: u64,
     /// Optional Meta WhatsApp Cloud API `metadata.phone_number_id` required on inbound webhooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whatsapp_phone_number_id: Option<String>,
@@ -1313,6 +1326,7 @@ impl Default for GatewayConfig {
             enable_openai_api: true,
             allow_from: Vec::new(),
             allow_admin_from: Vec::new(),
+            max_inbound_media_bytes: default_gateway_max_inbound_media_bytes(),
             whatsapp_phone_number_id: None,
             msgraph_tenant_id: None,
             email_trust_from_header: false,
@@ -2603,6 +2617,28 @@ mod tests {
         assert!(defaults.get("max_tokens").is_none());
         assert!(defaults.get("reasoning_effort").is_none());
         assert!(defaults.get("thinking_budget").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn gateway_max_inbound_media_bytes_deserializes_default_disabled_and_custom() -> HermesResult<()>
+    {
+        let defaults: GatewayConfig = serde_yaml_ng::from_str("{}")?;
+        assert_eq!(defaults.max_inbound_media_bytes, 128 * 1024 * 1024);
+        assert_eq!(
+            GatewayConfig::default().max_inbound_media_bytes,
+            defaults.max_inbound_media_bytes
+        );
+
+        let disabled: GatewayConfig = serde_yaml_ng::from_str("max_inbound_media_bytes: 0\n")?;
+        assert_eq!(disabled.max_inbound_media_bytes, 0);
+
+        let custom: GatewayConfig = serde_yaml_ng::from_str("max_inbound_media_bytes: 4096\n")?;
+        assert_eq!(custom.max_inbound_media_bytes, 4096);
+
+        let nested: HermesConfig =
+            serde_yaml_ng::from_str("gateway:\n  max_inbound_media_bytes: 0\n")?;
+        assert_eq!(nested.gateway.max_inbound_media_bytes, 0);
         Ok(())
     }
 

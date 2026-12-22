@@ -9,7 +9,7 @@ Each fixture is a UTF-8 JSON object under `tests/parity/` consumed directly by a
 
 `storage_wal_quarantine_contract.json` also carries an integer `version` field, currently `1`.
 
-The 46 checked-in fixture families contain 1937 cases; `gateway_prompt_submit_contract.json` and `gateway_ws_rpc_contract.json` use structured contract fields rather than a `cases` array:
+The 47 checked-in fixture families contain 1979 cases; `gateway_prompt_submit_contract.json` and `gateway_ws_rpc_contract.json` use structured contract fields rather than a `cases` array:
 
 | Fixture | Golden test | Covered contract |
 |---|---|---|
@@ -44,6 +44,7 @@ The 46 checked-in fixture families contain 1937 cases; `gateway_prompt_submit_co
 | `sandbox_config_contract.json` | `crates/hermes-sandbox/tests/parity_golden_sandbox_config.rs` | Fail-closed code-language parsing metadata plus Modal and Daytona endpoint and sandbox identifier validation. |
 | `session_rules_wire_strings.json` | `crates/hermes-core/tests/parity_golden.rs` | Ordered continuation-reason wire identifiers. |
 | `skill_injection_contract.json` | `crates/hermes-skills/tests/parity_golden_skill_injection.rs` | Slash-skill name and argument parsing, whitespace trimming, permitted ASCII name characters, and fail-closed rejection of malformed invocations. |
+| `slack_attachment_notice_contract.json` | `crates/hermes-gateway/tests/parity_golden_slack_attachments.rs` | Inbound Slack attachment streaming-cap limits with disabled-cap and 20 MB document-cap semantics, pre-download size gates, bounded file-list parsing with fail-closed malformed-size handling, and exact skipped or capped attachment notice wording with `@` mention and Slack mrkdwn broadcast/link neutralization. |
 | `slack_socket_contract.json` | `crates/hermes-gateway/tests/parity_golden_slack.rs` | Socket Mode envelope parsing and fail-closed interactive clicker allowlist contracts. |
 | `steer_ticket_contract.json` | `crates/hermes-agent/tests/parity_golden_steer_tickets.rs` | Ticketed steering queue IDs, origins, withdrawal, hold parking, FIFO draining, and limits |
 | `storage_wal_dedupe_contract.json` | `crates/hermes-storage/tests/parity_golden_wal_dedupe.rs` | Insert-once deduplication, presence lookup, timestamp pruning, key validation, and state-store quick-check contracts on an in-memory store. |

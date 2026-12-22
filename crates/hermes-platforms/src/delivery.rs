@@ -1,6 +1,6 @@
 //! Outbound delivery plumbing shared by the platform adapters.
 //!
-//! Five concerns live here:
+//! Six concerns live here:
 //!
 //! - [`chunk_platform_text`]: UTF-8-boundary-safe, whitespace-aware splitting
 //!   of long messages into platform-sized chunks;
@@ -11,6 +11,10 @@
 //! - [`sniff_media_kind`] / [`validate_media_payload`]: magic-byte media type
 //!   detection and executable/HTML polyglot rejection for outbound media
 //!   payloads;
+//! - [`skipped_attachment_notice`] / [`capped_attachment_notice`] /
+//!   [`format_bytes`]: inbound attachment notice wording with `@` mention
+//!   neutralization and byte-limit formatting for size-gated and
+//!   streaming-capped files;
 //! - [`filter_safe_media_markers_with_policy`] / [`read_safe_outbound_media_file`]
 //!   / [`open_safe_profile_export_files`]: outbound path and payload safety
 //!   under [`hermes_security::OutboundSafetyPolicy`].
@@ -1671,6 +1675,100 @@ pub fn validate_media_payload(bytes: &[u8], max_bytes: usize) -> HermesResult<()
     }
 }
 
+/// Format a byte count for platform-facing attachment notices.
+///
+/// Integer bytes below 1024 (`512 B`), then one decimal with a binary unit
+/// (`1.0 KB`, `1.2 MB`, `20.0 MB`, `1.0 GB`, `5.0 TB`). Sizes keep their
+/// precision at any limit, so a 1 KB cap reads `1.0 KB`, never `0 MB`.
+#[allow(clippy::cast_precision_loss)]
+pub fn format_bytes(size: u64) -> String {
+    if size < 1024 {
+        return format!("{size} B");
+    }
+    let mut value = size as f64;
+    for unit in ["KB", "MB", "GB"] {
+        value /= 1024.0;
+        if value < 1024.0 {
+            return format!("{value:.1} {unit}");
+        }
+    }
+    format!("{:.1} TB", value / 1024.0)
+}
+
+/// Neutralize untrusted attachment metadata before it is echoed in a notice.
+///
+/// `@` cannot mention a user or channel, and Slack mrkdwn angle-bracket
+/// directives (`<!channel>`, `<@U123>`, `<https://host|label>`) are defanged by
+/// replacing `<` and `>` with square brackets. Notices join turn text, so a
+/// crafted attachment label, media type, or platform name must never render a
+/// live Slack broadcast or a spoofed link.
+pub fn sanitize_attachment_field(value: &str) -> String {
+    let mut sanitized = String::with_capacity(value.len());
+    for character in value.chars() {
+        sanitized.push(match character {
+            '@' => '_',
+            '<' => '[',
+            '>' => ']',
+            other => other,
+        });
+    }
+    sanitized
+}
+
+/// The notice line for an attachment the pre-download size gate skipped.
+///
+/// `label` is the uploader-controlled filename, so `@` is neutralized to `_`
+/// and Slack mrkdwn angle brackets are defanged by
+/// [`sanitize_attachment_field`]: the notice joins turn text that is read for
+/// mentions and mrkdwn directives, and a crafted name must not mention
+/// `@everyone` / `@channel` or render `<!channel>` live. `size` of `None` or
+/// zero is reported as unknown, `limit` is the byte limit that applied, and
+/// `kind` is the attachment's media type label (its mimetype, or empty); both
+/// `platform` and `kind` receive the same neutralization.
+pub fn skipped_attachment_notice(
+    platform: &str,
+    label: &str,
+    size: Option<u64>,
+    limit: u64,
+    kind: &str,
+) -> String {
+    let platform = sanitize_attachment_field(platform);
+    let label = sanitize_attachment_field(label);
+    let kind = sanitize_attachment_field(kind);
+    let reported = size.filter(|size| *size > 0);
+    let mut detail = match reported {
+        Some(size) => format_bytes(size),
+        None => "size unknown".to_owned(),
+    };
+    if !kind.is_empty() {
+        detail.push_str(", ");
+        detail.push_str(&kind);
+    }
+    let limit = format_bytes(limit);
+    let reason = if reported.is_some() {
+        format!("it is over the {limit} attachment limit")
+    } else {
+        format!("no size was reported, and files over {limit} are skipped")
+    };
+    format!("{platform} attachment {label} ({detail}) was not downloaded: {reason}.")
+}
+
+/// The notice line for a file the streaming cap stopped.
+///
+/// The file's reported size was missing or understated, so the pre-download
+/// size gate let it through and the streaming reader enforced `limit` while
+/// the body was read. The platform and label are neutralized like
+/// [`skipped_attachment_notice`], so `<!everyone>`, `<@U123>`, and
+/// `<https://evil|click>` can never render as live Slack directives.
+pub fn capped_attachment_notice(platform: &str, label: &str, limit: u64) -> String {
+    let platform = sanitize_attachment_field(platform);
+    let label = sanitize_attachment_field(label);
+    let limit = format_bytes(limit);
+    format!(
+        "{platform} attachment {label} was not downloaded: it is over the {limit} attachment limit."
+    )
+}
+
 /// Read and validate a bounded outbound media file under an explicit policy.
 ///
 /// `path` is read through [`OutboundUploadScanner::scan_and_read_file`], which
@@ -2054,6 +2152,124 @@ mod tests {
     /// Canonical `path` in the plain form that the outbound policy reports on every platform.
     fn canonical(path: &Path) -> PathBuf {
         hermes_security::strip_windows_verbatim_drive(&std::fs::canonicalize(path).unwrap())
+    }
+
+    #[test]
+    fn format_bytes_matches_the_upstream_wording() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1), "1 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(4096), "4.0 KB");
+        assert_eq!(format_bytes(1_234_567), "1.2 MB");
+        assert_eq!(format_bytes(20 * 1024 * 1024), "20.0 MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GB");
+        assert_eq!(format_bytes(5 * 1024_u64.pow(4)), "5.0 TB");
+    }
+
+    #[test]
+    fn skipped_attachment_notice_matches_the_upstream_wording() {
+        assert_eq!(
+            skipped_attachment_notice("Slack", "big.png", Some(4096), 1024, "image/png"),
+            "Slack attachment big.png (4.0 KB, image/png) was not downloaded: \
+             it is over the 1.0 KB attachment limit."
+        );
+        assert_eq!(
+            skipped_attachment_notice("Slack", "doc.pdf", None, 1024, "application/pdf"),
+            "Slack attachment doc.pdf (size unknown, application/pdf) was not downloaded: \
+             no size was reported, and files over 1.0 KB are skipped."
+        );
+        assert_eq!(
+            skipped_attachment_notice("Slack", "doc.pdf", Some(0), 1024, ""),
+            "Slack attachment doc.pdf (size unknown) was not downloaded: \
+             no size was reported, and files over 1.0 KB are skipped."
+        );
+        assert_eq!(
+            skipped_attachment_notice(
+                "Slack",
+                "@everyone.png",
+                Some(4096),
+                20 * 1024 * 1024,
+                "image/png"
+            ),
+            "Slack attachment _everyone.png (4.0 KB, image/png) was not downloaded: \
+             it is over the 20.0 MB attachment limit."
+        );
+    }
+
+    #[test]
+    fn capped_attachment_notice_matches_the_upstream_wording() {
+        assert_eq!(
+            capped_attachment_notice("Slack", "liar.mp4", 1024),
+            "Slack attachment liar.mp4 was not downloaded: \
+             it is over the 1.0 KB attachment limit."
+        );
+        assert_eq!(
+            capped_attachment_notice("Slack", "@channel.mp4", 1024),
+            "Slack attachment _channel.mp4 was not downloaded: \
+             it is over the 1.0 KB attachment limit."
+        );
+        assert_eq!(
+            capped_attachment_notice("Slack", "@everyone", 20 * 1024 * 1024),
+            "Slack attachment _everyone was not downloaded: \
+             it is over the 20.0 MB attachment limit."
+        );
+    }
+
+    #[test]
+    fn attachment_notices_defuse_slack_mrkdwn_broadcasts_and_links() {
+        assert_eq!(
+            skipped_attachment_notice(
+                "Slack",
+                "<!channel>.pdf",
+                Some(4096),
+                1024,
+                "application/pdf"
+            ),
+            "Slack attachment [!channel].pdf (4.0 KB, application/pdf) was not downloaded: \
+             it is over the 1.0 KB attachment limit."
+        );
+        assert_eq!(
+            skipped_attachment_notice(
+                "Slack",
+                "<!everyone>.pdf",
+                Some(4096),
+                1024,
+                "application/pdf"
+            ),
+            "Slack attachment [!everyone].pdf (4.0 KB, application/pdf) was not downloaded: \
+             it is over the 1.0 KB attachment limit."
+        );
+        assert_eq!(
+            skipped_attachment_notice("Slack", "<@U123>.pdf", Some(4096), 1024, "application/pdf"),
+            "Slack attachment [_U123].pdf (4.0 KB, application/pdf) was not downloaded: \
+             it is over the 1.0 KB attachment limit."
+        );
+        assert_eq!(
+            capped_attachment_notice("Slack", "<!here>.pdf", 1024),
+            "Slack attachment [!here].pdf was not downloaded: \
+             it is over the 1.0 KB attachment limit."
+        );
+        assert_eq!(
+            capped_attachment_notice("Slack", "<https://evil.invalid|click>.pdf", 1024),
+            "Slack attachment [https://evil.invalid|click].pdf was not downloaded: \
+             it is over the 1.0 KB attachment limit."
+        );
+        // The platform and kind fields are uploader-influenced on relayed
+        // notices too, so the same neutralization applies to every field.
+        assert_eq!(
+            skipped_attachment_notice(
+                "Slack<!channel>",
+                "<!here>.pdf",
+                Some(4096),
+                1024,
+                "image/<@U1>"
+            ),
+            "Slack[!channel] attachment [!here].pdf (4.0 KB, image/[_U1]) was not downloaded: \
+             it is over the 1.0 KB attachment limit."
+        );
     }
 
     #[test]

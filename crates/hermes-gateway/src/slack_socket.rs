@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -29,6 +29,9 @@ use tokio_tungstenite::{Connector, client_async_tls_with_config};
 use zeroize::Zeroizing;
 
 use crate::telegram_media::sanitize_telegram_inline_text;
+use hermes_platforms::{
+    capped_attachment_notice, format_bytes, sanitize_attachment_field, skipped_attachment_notice,
+};
 
 /// Default maximum accepted size of a raw Slack Socket Mode envelope.
 pub const MAX_SLACK_ENVELOPE_BYTES: usize = 256 * 1024;
@@ -69,6 +72,64 @@ const MAX_SLACK_CALLBACK_TYPE_BYTES: usize = 64;
 const MAX_SLACK_ID_BYTES: usize = 256;
 const MAX_SLACK_ACTION_VALUE_BYTES: usize = 4_096;
 const MAX_SLACK_TRIGGER_ID_BYTES: usize = 512;
+/// Slack's bot upload cap applied to inbound documents on top of the media cap.
+pub const SLACK_MAX_DOCUMENT_BYTES: u64 = 20 * 1024 * 1024;
+/// Default inbound media cap for native turns, in bytes.
+///
+/// Zero disables the user-configured cap for non-document kinds; documents
+/// always keep [`SLACK_MAX_DOCUMENT_BYTES`] through [`slack_attachment_limit`],
+/// and downloads still apply [`effective_slack_attachment_limit`].
+pub const DEFAULT_MAX_INBOUND_MEDIA_BYTES: u64 = 128 * 1024 * 1024;
+/// Absolute engineering backstop for one inbound Slack file.
+///
+/// This applies even when [`slack_attachment_limit`] reports `0` because
+/// `max_inbound_media_bytes` disabled the user-configured non-document cap.
+/// Normal large non-documents remain usable, while an uncapped multi-gigabyte
+/// upload can never be buffered in memory.
+pub const HARD_MAX_SLACK_INBOUND_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Minimum aggregate inbound attachment budget for one Slack turn.
+///
+/// A turn never buffers more than [`slack_turn_attachment_budget`] across all
+/// `MAX_SLACK_EVENT_FILES` files, so sixteen 128 MiB attachments cannot
+/// commit two gigabytes to one turn.
+pub const MAX_SLACK_TURN_ATTACHMENT_BYTES: u64 = 128 * 1024 * 1024;
+/// Dispatcher-wide aggregate inbound attachment budget across concurrent turns.
+///
+/// Every native turn executing under the dispatcher's turn pool shares this
+/// global budget in addition to its own [`slack_turn_attachment_budget`]: the
+/// bytes a turn downloads stay reserved against the global pool until the
+/// turn finishes, so `MAX_CONCURRENT_SLACK_TURNS` concurrent turns cannot
+/// jointly buffer a multiple-gigabyte aggregate. A reservation is always
+/// released — on completion, failure, or cancellation of the turn — through
+/// the RAII guard [`GlobalAttachmentReservation`].
+/// [`SlackSocketDispatcher::with_global_attachment_budget`] may lower this
+/// ceiling, but never raise it.
+pub const MAX_SLACK_GLOBAL_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of inbound files read from one event.
+const MAX_SLACK_EVENT_FILES: usize = 16;
+/// Maximum UTF-8 bytes retained as a downloaded text attachment preview.
+const MAX_SLACK_ATTACHMENT_PREVIEW_BYTES: usize = 16 * 1024;
+/// Maximum accepted byte length of one inbound file name.
+const MAX_SLACK_FILE_NAME_BYTES: usize = 512;
+/// Maximum accepted byte length of one inbound file mimetype.
+const MAX_SLACK_MIME_TYPE_BYTES: usize = 128;
+/// Timeout for one inbound file download attempt.
+const SLACK_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Attempts for a download failing with a timeout, 429, or 5xx status.
+const SLACK_FILE_DOWNLOAD_ATTEMPTS: u32 = 3;
+/// Backoff between download attempts, scaled by the attempt number.
+const SLACK_FILE_RETRY_BACKOFF_MS: u64 = 1_500;
+/// Maximum redirect hops for one inbound file download.
+const MAX_SLACK_FILE_REDIRECTS: u32 = 3;
+/// Header of the notice block naming skipped or capped inbound files.
+const SLACK_ATTACHMENT_NOTICE_HEADER: &str = "[Slack attachment notice]";
+/// Hosts the bot token may be sent to for inbound file downloads
+/// (`files.slack.com`, Enterprise Grid `*.slack.com`, legacy `*.slack-files.com`).
+const SLACK_FILE_CDN_HOSTS: &[&str] = &["slack.com", "slack-files.com"];
+/// Suffixes of hosts the bot token may be sent to for inbound file downloads.
+const SLACK_FILE_CDN_HOST_SUFFIXES: &[&str] = &[".slack.com", ".slack-files.com"];
+/// Path roots Slack serves inbound files from.
+const SLACK_FILE_PATH_ROOTS: &[&str] = &["files-pri", "files-tmb"];
 
 /// Slack Socket Mode envelope type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -710,6 +771,9 @@ pub struct SlackInboundTurn {
     pub chat_type: Option<String>,
     /// Thread timestamp to preserve during delivery.
     pub thread_ts: Option<String>,
+    /// Successfully downloaded attachments, bounded to metadata and small
+    /// validated text previews so the turn handler can use them.
+    pub downloaded_attachments: Vec<SlackDownloadedAttachment>,
     /// Audience that must be pinned before executing this turn.
     pub approval_audience: ApprovalAudience,
 }
@@ -727,6 +791,7 @@ impl fmt::Debug for SlackInboundTurn {
             .field("text", &"[REDACTED]")
             .field("chat_type", &self.chat_type)
             .field("thread_ts", &"[REDACTED]")
+            .field("downloaded_attachments", &self.downloaded_attachments.len())
             .field("approval_audience", &self.approval_audience)
             .finish()
     }
@@ -792,7 +857,7 @@ impl SlackTurnHandler for SlackGatewayTurnHandler {
             Arc::clone(&self.controls),
             Some(Arc::clone(&self.approval_broker)),
             turn.session_id.clone(),
-            turn.text.clone(),
+            slack_turn_prompt(turn),
             None,
             prebooked,
         )
@@ -801,9 +866,1075 @@ impl SlackTurnHandler for SlackGatewayTurnHandler {
     }
 }
 
+/// Inbound Slack file kind derived from the reported mimetype.
+///
+/// The attachment limit only distinguishes documents — Slack's 20 MB bot
+/// upload cap applies to them alone — mirroring the upstream size gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackInboundFileKind {
+    /// An `image/*` file.
+    Image,
+    /// An `audio/*` file.
+    Audio,
+    /// A `video/*` file.
+    Video,
+    /// Anything else, including unknown mimetypes.
+    Document,
+}
+
+impl SlackInboundFileKind {
+    /// Stable wire name of this kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Audio => "audio",
+            Self::Video => "video",
+            Self::Document => "document",
+        }
+    }
+
+    /// Classify a reported mimetype; unknown or missing types are documents.
+    pub fn from_mimetype(mimetype: &str) -> Self {
+        if mimetype.starts_with("image/") {
+            Self::Image
+        } else if mimetype.starts_with("audio/") {
+            Self::Audio
+        } else if mimetype.starts_with("video/") {
+            Self::Video
+        } else {
+            Self::Document
+        }
+    }
+}
+
+/// One inbound Slack file as reported by a message event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackInboundFile {
+    /// Slack file identifier, or an empty string when the event omitted it.
+    pub id: String,
+    /// Sanitized, bounded uploader-controlled file name (possibly empty).
+    pub name: String,
+    /// Sanitized reported mimetype, or `unknown` when the event omitted it.
+    pub mimetype: String,
+    /// Reported byte size; `None` when missing or not a JSON integer.
+    pub size: Option<u64>,
+    /// `url_private_download` or `url_private` download URL.
+    pub url: String,
+}
+
+impl SlackInboundFile {
+    /// Human label for user-facing attachment notices.
+    ///
+    /// Falls back to the file id, then to a generic placeholder. The label is
+    /// uploader-controlled, so mentions and Slack mrkdwn angle-bracket
+    /// directives are neutralized: notices join turn text, and a crafted name
+    /// must not render `@everyone`, `<!channel>`, `<@U123>`, or a spoofed
+    /// `<https://host|label>` link.
+    pub fn attachment_label(&self) -> String {
+        let label = if !self.name.is_empty() {
+            self.name.as_str()
+        } else if !self.id.is_empty() {
+            self.id.as_str()
+        } else {
+            "this attachment"
+        };
+        sanitize_attachment_field(label)
+    }
+}
+
+/// One successfully downloaded inbound Slack file, bounded in memory.
+///
+/// Raw bytes are intentionally not retained after the download: the turn
+/// carries bounded metadata and, for small text-like files, a validated UTF-8
+/// preview. This keeps downloaded attachments visible to the turn handler
+/// without preserving a multi-megabyte buffer for the life of the turn.
+/// Uploader-controlled `name` and `mimetype` are neutralized through
+/// `sanitize_attachment_field` when the DTO is built, so a crafted
+/// `<!channel>.txt`, `<@U123>`, or `<https://evil|click>` value can never
+/// survive into the turn prompt or an echoed notice as a live Slack mrkdwn
+/// directive; the text preview stays readable file content and is
+/// JSON-quoted by the prompt builder instead.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SlackDownloadedAttachment {
+    /// Slack file identifier, or an empty string when the event omitted it.
+    pub id: String,
+    /// Sanitized, bounded uploader-controlled file name (possibly empty).
+    pub name: String,
+    /// Sanitized reported mimetype, or `unknown` when the event omitted it.
+    pub mimetype: String,
+    /// File kind derived from the reported mimetype.
+    pub kind: SlackInboundFileKind,
+    /// Downloaded byte length.
+    pub size: u64,
+    /// Lowercase hexadecimal SHA-256 of the downloaded bytes.
+    pub sha256: String,
+    /// Validated UTF-8 preview for small text-like files.
+    pub text_preview: Option<String>,
+}
+
+impl SlackDownloadedAttachment {
+    fn from_download(file: &SlackInboundFile, kind: SlackInboundFileKind, bytes: &[u8]) -> Self {
+        Self {
+            id: file.id.clone(),
+            // The retained name and mimetype are uploader-controlled and are
+            // echoed into the turn prompt and notices, so `@` cannot mention
+            // anyone and Slack mrkdwn angle-bracket directives are defanged
+            // before the DTO is built. Kind classification and preview
+            // validation keep reading the raw parsed values, which never
+            // reach the prompt or a notice.
+            name: sanitize_attachment_field(&file.name),
+            mimetype: sanitize_attachment_field(&file.mimetype),
+            kind,
+            size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            sha256: hex::encode(Sha256::digest(bytes)),
+            text_preview: slack_attachment_text_preview(file, bytes),
+        }
+    }
+}
+
+impl fmt::Debug for SlackDownloadedAttachment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SlackDownloadedAttachment")
+            .field("id", &"[REDACTED]")
+            .field("name", &"[REDACTED]")
+            .field("mimetype", &self.mimetype)
+            .field("kind", &self.kind)
+            .field("size", &self.size)
+            .field("sha256", &self.sha256)
+            .field(
+                "text_preview_bytes",
+                &self.text_preview.as_ref().map(String::len),
+            )
+            .finish()
+    }
+}
+
+/// Whether a small downloaded file can be surfaced as a UTF-8 text preview.
+fn slack_attachment_is_textual(file: &SlackInboundFile) -> bool {
+    let mimetype = file
+        .mimetype
+        .split(';')
+        .next()
+        .map_or("", str::trim)
+        .to_ascii_lowercase();
+    if mimetype.starts_with("text/") {
+        return true;
+    }
+    if matches!(
+        mimetype.as_str(),
+        "application/json"
+            | "application/x-ndjson"
+            | "application/xml"
+            | "application/javascript"
+            | "application/yaml"
+            | "application/x-yaml"
+            | "application/toml"
+            | "application/sql"
+            | "application/csv"
+    ) {
+        return true;
+    }
+    if mimetype.starts_with("image/")
+        || mimetype.starts_with("audio/")
+        || mimetype.starts_with("video/")
+        || matches!(
+            mimetype.as_str(),
+            "application/pdf" | "application/zip" | "application/gzip" | "application/x-tar"
+        )
+    {
+        return false;
+    }
+    let extension = file
+        .name
+        .rsplit_once('.')
+        .map_or("", |(_, extension)| extension)
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "txt"
+            | "md"
+            | "csv"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "log"
+            | "xml"
+            | "html"
+            | "htm"
+            | "rs"
+            | "py"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "css"
+            | "sql"
+            | "sh"
+    )
+}
+
+/// Return a validated UTF-8 preview for a small text-like downloaded file.
+fn slack_attachment_text_preview(file: &SlackInboundFile, bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty()
+        || bytes.len() > MAX_SLACK_ATTACHMENT_PREVIEW_BYTES
+        || !slack_attachment_is_textual(file)
+    {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    (!text.contains('\0')).then(|| text.to_owned())
+}
+
+/// JSON-quote one uploader-controlled prompt field, with a fixed fallback.
+fn slack_prompt_json_text(value: &str, fallback: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| format!("\"{fallback}\""))
+}
+
+/// Build the agent prompt for a turn, surfacing downloaded attachment metadata.
+///
+/// Uploader-controlled values are JSON-quoted so a filename or preview cannot
+/// spoof an attachment frame, and the name and mimetype are additionally run
+/// through `sanitize_attachment_field` so a hand-built
+/// [`SlackDownloadedAttachment`] cannot smuggle a live `@` mention or a
+/// Slack mrkdwn angle-bracket directive into the model's context (the DTO
+/// constructor already neutralizes both). The block stays bounded by the
+/// per-turn byte budget plus at most one preview per file. Command captions
+/// stay untouched so the leading `/` is never shifted off the command,
+/// mirroring the notice rule; the typed attachments remain available on the
+/// turn itself.
+fn slack_turn_prompt(turn: &SlackInboundTurn) -> String {
+    use std::fmt::Write as _;
+
+    if turn.downloaded_attachments.is_empty() || turn.text.trim_start().starts_with('/') {
+        return turn.text.clone();
+    }
+    let mut prompt = String::from("[Slack attachments downloaded]\n");
+    for attachment in &turn.downloaded_attachments {
+        let name =
+            slack_prompt_json_text(&sanitize_attachment_field(&attachment.name), "attachment");
+        let mimetype =
+            slack_prompt_json_text(&sanitize_attachment_field(&attachment.mimetype), "unknown");
+        let kind = attachment.kind.as_str();
+        let size = attachment.size;
+        let sha256 = attachment.sha256.as_str();
+        let _ = writeln!(
+            prompt,
+            "- name={name}; mimetype={mimetype}; kind={kind}; bytes={size}; sha256={sha256}"
+        );
+        if let Some(preview) = attachment.text_preview.as_deref() {
+            let preview = slack_prompt_json_text(preview, "[unavailable]");
+            let _ = writeln!(prompt, "  text_preview={preview}");
+        }
+    }
+    prompt.push('\n');
+    prompt.push_str(&turn.text);
+    prompt
+}
+
+/// Parse the bounded inbound file list of one message event.
+///
+/// At most `MAX_SLACK_EVENT_FILES` entries are read; malformed entries and
+/// entries without a download URL are skipped, and a reported size counts
+/// only when it is a JSON integer (so booleans, strings, floats, and negative
+/// numbers read as unknown sizes and stay bounded by the streaming cap).
+pub fn parse_slack_inbound_files(event: &Map<String, Value>) -> Vec<SlackInboundFile> {
+    let Some(files) = event.get("files").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut parsed = Vec::new();
+    for entry in files.iter().take(MAX_SLACK_EVENT_FILES) {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let url = object
+            .get("url_private_download")
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                object
+                    .get("url_private")
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.is_empty())
+            });
+        let Some(url) = url else {
+            continue;
+        };
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .map_or_default(|id| {
+                sanitize_telegram_inline_text(id, MAX_SLACK_ID_BYTES)
+                    .trim()
+                    .to_owned()
+            });
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map_or_default(|name| sanitize_telegram_inline_text(name, MAX_SLACK_FILE_NAME_BYTES));
+        let mimetype = object
+            .get("mimetype")
+            .and_then(Value::as_str)
+            .map(|mimetype| sanitize_telegram_inline_text(mimetype, MAX_SLACK_MIME_TYPE_BYTES))
+            .filter(|mimetype| !mimetype.trim().is_empty())
+            .unwrap_or_else(|| "unknown".to_owned());
+        parsed.push(SlackInboundFile {
+            id,
+            name,
+            mimetype,
+            size: object.get("size").and_then(Value::as_u64),
+            url: url.to_owned(),
+        });
+    }
+    parsed
+}
+
+/// Configured byte limit for one inbound file of `kind`.
+///
+/// `max_inbound_media_bytes` of zero disables the user-configured cap for
+/// non-document kinds; documents are additionally bounded by Slack's 20 MB bot
+/// upload cap, so a document limit is `min(media cap, 20 MB)` when the cap is
+/// enabled and exactly 20 MB when it is disabled. Download callers must use
+/// [`effective_slack_attachment_limit`], which applies the absolute engineering
+/// backstop to a disabled non-document cap.
+pub fn slack_attachment_limit(kind: SlackInboundFileKind, max_inbound_media_bytes: u64) -> u64 {
+    match kind {
+        SlackInboundFileKind::Document => {
+            if max_inbound_media_bytes == 0 {
+                SLACK_MAX_DOCUMENT_BYTES
+            } else {
+                max_inbound_media_bytes.min(SLACK_MAX_DOCUMENT_BYTES)
+            }
+        }
+        SlackInboundFileKind::Image | SlackInboundFileKind::Audio | SlackInboundFileKind::Video => {
+            max_inbound_media_bytes
+        }
+    }
+}
+
+/// Effective streaming limit for one inbound file, including the hard backstop.
+///
+/// A user cap of zero leaves normal large non-documents usable, but it never
+/// removes [`HARD_MAX_SLACK_INBOUND_FILE_BYTES`]; positive documents retain
+/// Slack's 20 MB cap.
+pub fn effective_slack_attachment_limit(
+    kind: SlackInboundFileKind,
+    max_inbound_media_bytes: u64,
+) -> u64 {
+    let configured = slack_attachment_limit(kind, max_inbound_media_bytes);
+    if configured == 0 {
+        HARD_MAX_SLACK_INBOUND_FILE_BYTES
+    } else {
+        configured.min(HARD_MAX_SLACK_INBOUND_FILE_BYTES)
+    }
+}
+
+/// Aggregate inbound attachment budget for one turn.
+///
+/// The budget is at least [`MAX_SLACK_TURN_ATTACHMENT_BYTES`] and grows with a
+/// larger configured per-file cap, but never beyond
+/// [`HARD_MAX_SLACK_INBOUND_FILE_BYTES`]. It is shared by every file in one
+/// event, so sixteen large attachments cannot each consume a full per-file cap.
+pub fn slack_turn_attachment_budget(max_inbound_media_bytes: u64) -> u64 {
+    max_inbound_media_bytes.clamp(
+        MAX_SLACK_TURN_ATTACHMENT_BYTES,
+        HARD_MAX_SLACK_INBOUND_FILE_BYTES,
+    )
+}
+
+/// Streaming limit for one file after the remaining turn budget is applied.
+fn slack_turn_file_limit(
+    kind: SlackInboundFileKind,
+    max_inbound_media_bytes: u64,
+    remaining_turn_bytes: u64,
+) -> u64 {
+    effective_slack_attachment_limit(kind, max_inbound_media_bytes).min(remaining_turn_bytes)
+}
+
+/// Lock-free global inbound-attachment byte budget shared by all turns.
+///
+/// One [`SlackSocketDispatcher`] owns a single budget and shares it with every
+/// spawned native-turn task, so the aggregate attachment bytes buffered across
+/// all concurrent turns stay bounded by [`MAX_SLACK_GLOBAL_ATTACHMENT_BYTES`].
+/// Reservations are granted through a compare-and-swap loop that never lets
+/// the running total pass the ceiling, and are returned through a saturating
+/// release that can never underflow, so a misbehaving or dropped turn can
+/// never wedge the shared pool.
+pub struct SlackGlobalAttachmentBudget {
+    used: AtomicU64,
+    limit: u64,
+}
+
+impl SlackGlobalAttachmentBudget {
+    /// Construct the dispatcher-wide default budget of
+    /// [`MAX_SLACK_GLOBAL_ATTACHMENT_BYTES`].
+    pub fn new() -> Self {
+        Self::with_limit(MAX_SLACK_GLOBAL_ATTACHMENT_BYTES)
+    }
+
+    /// Construct a budget with an explicit ceiling.
+    fn with_limit(limit: u64) -> Self {
+        Self {
+            used: AtomicU64::new(0),
+            limit,
+        }
+    }
+
+    /// Total byte ceiling of this budget.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// Bytes currently reserved by in-flight downloads and active turns.
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Acquire)
+    }
+
+    /// Bytes still available under the ceiling.
+    pub fn remaining(&self) -> u64 {
+        self.limit.saturating_sub(self.used())
+    }
+
+    /// Reserve up to `requested` bytes, returning the amount granted.
+    ///
+    /// The grant is capped by whatever budget remains at reservation time, so
+    /// concurrent turns competing for the shared pool can never jointly
+    /// reserve more than the ceiling, and a saturated budget grants nothing.
+    fn acquire(&self, requested: u64) -> u64 {
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let remaining = self.limit.saturating_sub(current);
+            if remaining == 0 {
+                return 0;
+            }
+            let granted = requested.min(remaining);
+            match self.used.compare_exchange_weak(
+                current,
+                current.saturating_add(granted),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return granted,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Return previously reserved bytes to the pool.
+    ///
+    /// The subtraction saturates at zero, so a double release or an over
+    /// release can never wrap the counter past the ceiling.
+    fn release(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_sub(bytes);
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Default for SlackGlobalAttachmentBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for SlackGlobalAttachmentBudget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SlackGlobalAttachmentBudget")
+            .field("used", &self.used())
+            .field("limit", &self.limit)
+            .finish()
+    }
+}
+
+/// RAII reservation of global inbound-attachment bytes for one native turn.
+///
+/// The dispatcher opens one reservation per turn while it holds a global turn
+/// permit. Bytes are reserved upfront, before a download opens, for at most the
+/// per-file limit narrowed by the remaining turn and global budgets; once the
+/// actual download size is known, the over-reservation is returned while the
+/// downloaded bytes stay held — they count against the global pool until the
+/// turn finishes, mirroring the per-turn budget accounting. Dropping the guard
+/// always releases every held byte, so a turn that completes, fails, or is
+/// cancelled mid-flight can never leak global budget.
+pub struct GlobalAttachmentReservation {
+    budget: Arc<SlackGlobalAttachmentBudget>,
+    held: u64,
+}
+
+impl GlobalAttachmentReservation {
+    /// Open an empty reservation against the shared global budget.
+    fn new(budget: Arc<SlackGlobalAttachmentBudget>) -> Self {
+        Self { budget, held: 0 }
+    }
+
+    /// Bytes this reservation currently holds against the global budget.
+    pub fn held(&self) -> u64 {
+        self.held
+    }
+
+    /// Total byte ceiling of the shared global budget.
+    pub fn limit(&self) -> u64 {
+        self.budget.limit()
+    }
+
+    /// Bytes still available under the shared global budget.
+    pub fn remaining(&self) -> u64 {
+        self.budget.remaining()
+    }
+
+    /// Reserve up to `requested` bytes for one download, returning the grant.
+    fn reserve(&mut self, requested: u64) -> u64 {
+        let granted = self.budget.acquire(requested);
+        self.held = self.held.saturating_add(granted);
+        granted
+    }
+
+    /// Return `bytes` of this reservation to the shared global budget.
+    ///
+    /// Releasing more than this reservation holds returns only what it holds,
+    /// so one turn can never give back bytes another turn is still holding.
+    fn release(&mut self, bytes: u64) {
+        let returned = bytes.min(self.held);
+        self.budget.release(returned);
+        self.held -= returned;
+    }
+}
+
+impl Drop for GlobalAttachmentReservation {
+    fn drop(&mut self) {
+        self.budget.release(self.held);
+    }
+}
+
+impl fmt::Debug for GlobalAttachmentReservation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GlobalAttachmentReservation")
+            .field("held", &self.held)
+            .field("budget_limit", &self.limit())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Pre-download size-gate decision for one inbound file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackAttachmentSizeGate {
+    /// The reported size is within the limit (or unknown and not a document),
+    /// so the download may open, bounded while streaming.
+    Download,
+    /// The file is over the limit, or a document whose size is missing, so
+    /// the download must not open.
+    Skip,
+}
+
+/// Gate one inbound file on its reported size before the download opens.
+///
+/// A known size over a positive limit skips the file, and a document with a
+/// missing or zero reported size skips too (unknown-size documents stay
+/// skipped); a missing or understated size for any other file is still
+/// bounded by the streaming cap while the body is read. Rust intentionally
+/// fails closed when composing parsing with this gate: Slack sizes that are
+/// strings (`"4096"`), booleans (`true`), negative numbers (`-5`), or floats
+/// (`1.5`) deserialize as `None`, so a document with such a malformed size is
+/// skipped rather than trusted.
+pub fn gate_slack_inbound_file(
+    kind: SlackInboundFileKind,
+    size: Option<u64>,
+    limit: u64,
+) -> SlackAttachmentSizeGate {
+    if matches!(kind, SlackInboundFileKind::Document) && size.is_none_or(|size| size == 0) {
+        return SlackAttachmentSizeGate::Skip;
+    }
+    if let Some(size) = size.filter(|size| *size > 0)
+        && limit > 0
+        && size > limit
+    {
+        return SlackAttachmentSizeGate::Skip;
+    }
+    SlackAttachmentSizeGate::Download
+}
+
+/// Fail-closed outcome of one inbound Slack file download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlackFileDownloadError {
+    /// The streaming cap stopped the body; `limit` is the cap that was enforced.
+    TooLarge {
+        /// The byte limit that rejected the body.
+        limit: u64,
+    },
+    /// Slack answered HTML (a sign-in page) instead of file bytes.
+    Html,
+    /// The endpoint answered a non-successful HTTP status.
+    Status(u16),
+    /// The URL, or a redirect target, failed SSRF or shape validation.
+    UnsafeUrl,
+    /// The URL, or a redirect target, left Slack's file CDN.
+    NotCdnUrl,
+    /// The download followed more than three redirects.
+    TooManyRedirects,
+    /// A transport failure that is not a timeout.
+    Transport,
+    /// A transport timeout.
+    Timeout,
+}
+
+impl fmt::Display for SlackFileDownloadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::TooLarge { .. } => "Slack file download exceeded the attachment limit",
+            Self::Html => "Slack returned HTML instead of file bytes",
+            Self::Status(_) => "Slack file download returned an HTTP error",
+            Self::UnsafeUrl => "Blocked unsafe Slack file URL (SSRF protection)",
+            Self::NotCdnUrl => "Blocked non-Slack-CDN file URL (token-exfiltration protection)",
+            Self::TooManyRedirects => "Too many Slack file redirects (maximum 3)",
+            Self::Transport => "Slack file download transport failure",
+            Self::Timeout => "Slack file download timed out",
+        };
+        formatter.write_str(message)
+    }
+}
+
+/// Verdict for a URL offered as a Slack inbound file download target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlackFileUrlVerdict {
+    /// A Slack file-CDN URL the bot token may be sent to.
+    FileUrl,
+    /// A Slack host answering with its root path (a sign-in redirect).
+    SigninRedirect,
+    /// A URL outside Slack's file CDN.
+    NotCdnUrl,
+    /// A malformed or unsafe URL.
+    Unsafe,
+}
+
+/// Classify a download URL before the bot token is attached.
+///
+/// Production URLs must be credential-free HTTPS on port 443 of a Slack CDN
+/// host with a Slack file route (`/files-pri/...` or `/files-tmb/...` read
+/// the way Slack's router reads it: percent-decoded, `\` as `/`, `;params`
+/// dropped, and no dot segments). A Slack host answering its root path is a
+/// sign-in redirect; everything else off the CDN would exfiltrate the token.
+/// Loopback URLs are accepted only for the loopback test client.
+fn classify_slack_file_url(url: &reqwest::Url, allow_loopback: bool) -> SlackFileUrlVerdict {
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return SlackFileUrlVerdict::Unsafe;
+    }
+    if allow_loopback {
+        let loopback = url.host_str().is_some_and(|host| {
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+        });
+        if !loopback || !matches!(url.scheme(), "http" | "https") {
+            return SlackFileUrlVerdict::Unsafe;
+        }
+        return SlackFileUrlVerdict::FileUrl;
+    }
+    if url.scheme() != "https" || url.port().is_some_and(|port| port != 443) {
+        return SlackFileUrlVerdict::Unsafe;
+    }
+    let Some(host) = url.domain() else {
+        return SlackFileUrlVerdict::NotCdnUrl;
+    };
+    let host = host.trim_end_matches('.');
+    let slack_host = SLACK_FILE_CDN_HOSTS.contains(&host)
+        || SLACK_FILE_CDN_HOST_SUFFIXES
+            .iter()
+            .any(|suffix| host.ends_with(suffix));
+    if !slack_host {
+        return SlackFileUrlVerdict::NotCdnUrl;
+    }
+    if is_slack_file_path(url.path()) {
+        SlackFileUrlVerdict::FileUrl
+    } else if matches!(url.path(), "" | "/") {
+        SlackFileUrlVerdict::SigninRedirect
+    } else {
+        SlackFileUrlVerdict::NotCdnUrl
+    }
+}
+
+/// Whether `path` is a Slack file route (`/files-pri/...` or `/files-tmb/...`).
+///
+/// The path is read the way Slack's router reads it: percent-decoded, with
+/// `\` treated as `/` and `;parameters` dropped from each segment below the
+/// root. Dot segments are rejected after that normalization, and the root
+/// itself must match exactly.
+fn is_slack_file_path(path: &str) -> bool {
+    let decoded = percent_decode_lossy(path);
+    let collapsed = collapse_slashes(&decoded);
+    let trimmed = collapsed.trim_start_matches('/');
+    let Some((root, rest)) = trimmed.split_once('/') else {
+        return false;
+    };
+    if !SLACK_FILE_PATH_ROOTS.contains(&root) {
+        return false;
+    }
+    let stripped = strip_semicolon_params(rest);
+    let mut any_segment = false;
+    for segment in stripped.split('/') {
+        if segment == "." || segment == ".." {
+            return false;
+        }
+        if !segment.is_empty() {
+            any_segment = true;
+        }
+    }
+    any_segment
+}
+
+/// Percent-decode `%XX` escapes, leaving invalid escapes as written.
+fn percent_decode_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (
+                hexadecimal_value(bytes[index + 1]),
+                hexadecimal_value(bytes[index + 2]),
+            )
+        {
+            decoded.push(high * 16 + low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Value of one hexadecimal digit, or `None` for any other byte.
+const fn hexadecimal_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Collapse runs of `/` and `\` into single `/` separators.
+fn collapse_slashes(decoded: &str) -> String {
+    let mut collapsed = String::with_capacity(decoded.len());
+    let mut previous_was_separator = false;
+    for character in decoded.chars() {
+        if character == '/' || character == '\\' {
+            if !previous_was_separator {
+                collapsed.push('/');
+            }
+            previous_was_separator = true;
+        } else {
+            collapsed.push(character);
+            previous_was_separator = false;
+        }
+    }
+    collapsed
+}
+
+/// Drop `;parameters` from every segment below the file root.
+fn strip_semicolon_params(rest: &str) -> String {
+    let mut stripped = String::with_capacity(rest.len());
+    let mut in_parameters = false;
+    for character in rest.chars() {
+        if in_parameters {
+            if character == '/' {
+                in_parameters = false;
+                stripped.push('/');
+            }
+            continue;
+        }
+        if character == ';' {
+            in_parameters = true;
+            continue;
+        }
+        stripped.push(character);
+    }
+    stripped
+}
+
+/// Parse and validate the initial URL of an inbound file download.
+fn validate_slack_file_url(
+    raw: &str,
+    allow_loopback: bool,
+) -> Result<reqwest::Url, SlackFileDownloadError> {
+    if raw.is_empty()
+        || raw.len() > MAX_SLACK_RESPONSE_URL_BYTES
+        || raw.trim() != raw
+        || raw.contains(['\r', '\n'])
+    {
+        return Err(SlackFileDownloadError::UnsafeUrl);
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| SlackFileDownloadError::UnsafeUrl)?;
+    match classify_slack_file_url(&url, allow_loopback) {
+        SlackFileUrlVerdict::FileUrl => Ok(url),
+        SlackFileUrlVerdict::NotCdnUrl | SlackFileUrlVerdict::SigninRedirect => {
+            Err(SlackFileDownloadError::NotCdnUrl)
+        }
+        SlackFileUrlVerdict::Unsafe => Err(SlackFileDownloadError::UnsafeUrl),
+    }
+}
+
+/// The user-facing notice for a download failure that names the file.
+///
+/// Streaming-cap stops are narrated by [`capped_attachment_notice`] instead;
+/// failures without a notice are logged only.
+fn slack_download_failure_notice(label: &str, error: &SlackFileDownloadError) -> Option<String> {
+    match error {
+        SlackFileDownloadError::Html => Some(format!(
+            "Slack attachment access failed for {label}: Slack returned an HTML/login or \
+             non-media response. This usually means a scope, auth, or file-permission problem."
+        )),
+        SlackFileDownloadError::Status(401) => Some(format!(
+            "Slack attachment access failed for {label} with HTTP 401. The bot token is not \
+             authorized for this file."
+        )),
+        SlackFileDownloadError::Status(403) => Some(format!(
+            "Slack attachment access failed for {label} with HTTP 403. The bot likely lacks \
+             permission or scope to read this file."
+        )),
+        SlackFileDownloadError::Status(404) => Some(format!(
+            "Slack attachment {label} returned HTTP 404 and is no longer reachable."
+        )),
+        _ => None,
+    }
+}
+
+/// Notice line for a file refused by the aggregate per-turn attachment budget.
+fn turn_attachment_budget_notice(label: &str, budget: u64) -> String {
+    let budget = format_bytes(budget);
+    format!(
+        "Slack attachment {label} was not downloaded: the {budget} per-turn inbound attachment \
+         budget would be exceeded."
+    )
+}
+
+/// Notice line for a file refused by the dispatcher-wide global budget.
+///
+/// `label` is already neutralized by [`SlackInboundFile::attachment_label`],
+/// so a crafted file name cannot smuggle a mention or a Slack mrkdwn directive
+/// into the notice.
+fn global_attachment_budget_notice(label: &str, budget: u64) -> String {
+    let budget = format_bytes(budget);
+    format!(
+        "Slack attachment {label} was not downloaded: the {budget} global inbound attachment \
+         budget shared across concurrent turns would be exceeded."
+    )
+}
+
+/// Gate, download, and narrate one event's inbound files onto the turn text.
+///
+/// Every file is first gated on its reported size, so an over-limit file is
+/// skipped before the download opens; admitted files stream under
+/// [`effective_slack_attachment_limit`] so a missing or understated size cannot
+/// buffer unbounded bytes. The per-file caps are then shared through
+/// [`slack_turn_attachment_budget`], so the files in one event cannot jointly
+/// retain more than the turn budget, and through the dispatcher-wide
+/// [`SlackGlobalAttachmentBudget`] carried by `reservation`, so the turns
+/// currently executing under the dispatcher's turn pool cannot jointly buffer
+/// more than [`MAX_SLACK_GLOBAL_ATTACHMENT_BYTES`]: each download reserves its
+/// narrowed limit upfront against the global pool, returns the over-reservation
+/// once the real byte count is known, and keeps the downloaded bytes reserved
+/// until the turn's reservation is dropped. A file that would exceed either
+/// budget is skipped and named in a notice instead of being downloaded.
+/// Successfully downloaded files are added as bounded
+/// [`SlackDownloadedAttachment`] metadata on the turn. Skipped, capped, and
+/// budget-refused files are named in a notice block prepended to the turn
+/// text — never overwriting it — unless the text is a `/command` caption, which
+/// stays the command: the notice is dropped (the skip is still logged) rather
+/// than shifting the `/` off the turn's start.
+#[allow(clippy::too_many_lines)]
+async fn apply_inbound_attachment_notices(
+    turn: &mut SlackInboundTurn,
+    files: &[SlackInboundFile],
+    delivery: &SlackWebClient,
+    max_inbound_media_bytes: u64,
+    reservation: &mut GlobalAttachmentReservation,
+) {
+    turn.downloaded_attachments.clear();
+    if files.is_empty() {
+        return;
+    }
+    let is_command_text = turn.text.trim_start().starts_with('/');
+    let turn_budget = slack_turn_attachment_budget(max_inbound_media_bytes);
+    let global_ceiling = reservation.limit();
+    let mut turn_bytes_used = 0_u64;
+    let mut notices = Vec::new();
+    for file in files {
+        let kind = SlackInboundFileKind::from_mimetype(&file.mimetype);
+        let per_file_limit = effective_slack_attachment_limit(kind, max_inbound_media_bytes);
+        let remaining_turn_bytes = turn_budget.saturating_sub(turn_bytes_used);
+        let label = file.attachment_label();
+        if remaining_turn_bytes == 0 {
+            tracing::warn!(
+                file = %label,
+                kind = kind.as_str(),
+                turn_budget,
+                "skipping Slack inbound file after the turn attachment budget was exhausted"
+            );
+            notices.push(turn_attachment_budget_notice(&label, turn_budget));
+            continue;
+        }
+        let remaining_global_bytes = reservation.remaining();
+        if remaining_global_bytes == 0 {
+            tracing::warn!(
+                file = %label,
+                kind = kind.as_str(),
+                global_ceiling,
+                "skipping Slack inbound file after the global attachment budget was exhausted"
+            );
+            notices.push(global_attachment_budget_notice(&label, global_ceiling));
+            continue;
+        }
+        let turn_limit = slack_turn_file_limit(kind, max_inbound_media_bytes, remaining_turn_bytes);
+        let limit = turn_limit.min(remaining_global_bytes);
+        if matches!(
+            gate_slack_inbound_file(kind, file.size, per_file_limit),
+            SlackAttachmentSizeGate::Skip
+        ) {
+            tracing::warn!(
+                file = %label,
+                kind = kind.as_str(),
+                limit = per_file_limit,
+                reported_size = ?file.size,
+                "skipping Slack inbound file over the attachment limit"
+            );
+            notices.push(skipped_attachment_notice(
+                "Slack",
+                &label,
+                file.size,
+                per_file_limit,
+                &file.mimetype,
+            ));
+            continue;
+        }
+        if file
+            .size
+            .is_some_and(|reported| reported > 0 && reported > remaining_turn_bytes)
+        {
+            tracing::warn!(
+                file = %label,
+                kind = kind.as_str(),
+                turn_budget,
+                remaining_turn_bytes,
+                reported_size = ?file.size,
+                "skipping Slack inbound file over the remaining turn attachment budget"
+            );
+            notices.push(turn_attachment_budget_notice(&label, turn_budget));
+            continue;
+        }
+        if file
+            .size
+            .is_some_and(|reported| reported > 0 && reported > remaining_global_bytes)
+        {
+            tracing::warn!(
+                file = %label,
+                kind = kind.as_str(),
+                global_ceiling,
+                remaining_global_bytes,
+                reported_size = ?file.size,
+                "skipping Slack inbound file over the remaining global attachment budget"
+            );
+            notices.push(global_attachment_budget_notice(&label, global_ceiling));
+            continue;
+        }
+        // Reserve the narrowed limit upfront, before the download opens, so
+        // the body streams against bytes this turn actually owns in the
+        // dispatcher-wide pool. A concurrent turn may have consumed part of
+        // the remaining budget in between; the grant then narrows the
+        // streaming cap further, and an empty grant refuses the file.
+        let granted = reservation.reserve(limit);
+        if granted == 0 {
+            tracing::warn!(
+                file = %label,
+                kind = kind.as_str(),
+                global_ceiling,
+                "skipping Slack inbound file after the global attachment budget was exhausted"
+            );
+            notices.push(global_attachment_budget_notice(&label, global_ceiling));
+            continue;
+        }
+        match delivery.download_file_bytes(&file.url, granted).await {
+            Ok(bytes) => {
+                let downloaded = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                // Return the over-reservation; the downloaded bytes stay
+                // held against the global pool until the turn finishes.
+                reservation.release(granted.saturating_sub(downloaded));
+                turn_bytes_used = turn_bytes_used.saturating_add(downloaded).min(turn_budget);
+                tracing::debug!(
+                    file = %label,
+                    bytes = bytes.len(),
+                    remaining_turn_bytes = turn_budget.saturating_sub(turn_bytes_used),
+                    remaining_global_bytes = reservation.remaining(),
+                    "Slack inbound file downloaded under the attachment, turn, and global byte \
+                     limits"
+                );
+                turn.downloaded_attachments
+                    .push(SlackDownloadedAttachment::from_download(file, kind, &bytes));
+            }
+            Err(SlackFileDownloadError::TooLarge { limit }) => {
+                // Nothing was retained, so the whole grant goes back.
+                reservation.release(granted);
+                if limit < turn_limit {
+                    notices.push(global_attachment_budget_notice(&label, global_ceiling));
+                } else if limit < per_file_limit {
+                    notices.push(turn_attachment_budget_notice(&label, turn_budget));
+                } else {
+                    notices.push(capped_attachment_notice("Slack", &label, limit));
+                }
+            }
+            Err(error) => {
+                // Nothing was retained, so the whole grant goes back.
+                reservation.release(granted);
+                if let Some(notice) = slack_download_failure_notice(&label, &error) {
+                    notices.push(notice);
+                } else {
+                    tracing::warn!(%error, file = %label, "Slack inbound file download failed");
+                }
+            }
+        }
+    }
+    if notices.is_empty() || is_command_text {
+        return;
+    }
+    let block = format!(
+        "{SLACK_ATTACHMENT_NOTICE_HEADER}\n{}",
+        notices
+            .iter()
+            .map(|notice| format!("- {notice}"))
+            .collect::<Vec<String>>()
+            .join("\n")
+    );
+    turn.text = if turn.text.is_empty() {
+        block
+    } else {
+        format!("{block}\n\n{}", turn.text)
+    };
+}
+
 struct SlackNativeWork {
     turn: SlackInboundTurn,
     response_url: Option<Zeroizing<String>>,
+    inbound_files: Vec<SlackInboundFile>,
+    max_inbound_media_bytes: u64,
+    global_attachment_budget: Arc<SlackGlobalAttachmentBudget>,
 }
 
 /// One FIFO lane: the last queued turn's completion receiver and its depth.
@@ -912,6 +2043,8 @@ struct SlackNativeTurns {
     bot_user_id: String,
     permits: Arc<Semaphore>,
     ordering: Arc<SlackTurnOrdering>,
+    max_inbound_media_bytes: u64,
+    global_attachment_budget: Arc<SlackGlobalAttachmentBudget>,
 }
 
 /// Authenticated, redirect-disabled client for native Slack replies.
@@ -1132,6 +2265,11 @@ impl SlackSocketDispatcher {
     }
 
     /// Enable native Events API and Slash Commands turns with bounded delivery.
+    ///
+    /// Every spawned turn task shares one dispatcher-wide
+    /// [`SlackGlobalAttachmentBudget`] of
+    /// [`MAX_SLACK_GLOBAL_ATTACHMENT_BYTES`] in addition to its per-turn
+    /// attachment budget.
     pub fn with_native_turns(
         mut self,
         handler: Arc<dyn SlackTurnHandler>,
@@ -1150,8 +2288,44 @@ impl SlackSocketDispatcher {
             bot_user_id,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SLACK_TURNS)),
             ordering: Arc::new(SlackTurnOrdering::new()),
+            max_inbound_media_bytes: DEFAULT_MAX_INBOUND_MEDIA_BYTES,
+            global_attachment_budget: Arc::new(SlackGlobalAttachmentBudget::new()),
         });
         Ok(self)
+    }
+
+    /// Set the inbound media cap applied to native turns' files.
+    ///
+    /// `max_inbound_media_bytes` of zero disables the user-configured cap for
+    /// non-document kinds while retaining
+    /// [`HARD_MAX_SLACK_INBOUND_FILE_BYTES`]; documents always keep
+    /// [`SLACK_MAX_DOCUMENT_BYTES`] through [`slack_attachment_limit`]. Every
+    /// event also shares [`slack_turn_attachment_budget`]. Configures the cap
+    /// only when native turns are already enabled.
+    pub fn with_inbound_media_cap(mut self, max_inbound_media_bytes: u64) -> Self {
+        if let Some(native) = self.native_turns.as_mut() {
+            native.max_inbound_media_bytes = max_inbound_media_bytes;
+        }
+        self
+    }
+
+    /// Set the dispatcher-wide inbound attachment byte budget.
+    ///
+    /// The budget bounds the aggregate attachment bytes downloaded by all
+    /// concurrently active turns: a turn's downloaded bytes stay reserved
+    /// against it until the turn finishes, so sixteen concurrent turns cannot
+    /// jointly buffer a multiple-gigabyte aggregate. `budget_bytes` is
+    /// clamped to `1..=MAX_SLACK_GLOBAL_ATTACHMENT_BYTES`; zero cannot
+    /// disable the global bound, and values above the ceiling clamp to the
+    /// ceiling. Configures the budget only when native turns are already
+    /// enabled.
+    pub fn with_global_attachment_budget(mut self, budget_bytes: u64) -> Self {
+        if let Some(native) = self.native_turns.as_mut() {
+            native.global_attachment_budget = Arc::new(SlackGlobalAttachmentBudget::with_limit(
+                budget_bytes.clamp(1, MAX_SLACK_GLOBAL_ATTACHMENT_BYTES),
+            ));
+        }
+        self
     }
 
     /// Register or replace one action handler after sanitizing its action ID.
@@ -1483,6 +2657,9 @@ impl SlackSocketDispatcher {
                 envelope, team_id, channel_id, user_id, text, chat_type, thread_ts,
             ),
             response_url: None,
+            inbound_files: parse_slack_inbound_files(event),
+            max_inbound_media_bytes: native.max_inbound_media_bytes,
+            global_attachment_budget: Arc::clone(&native.global_attachment_budget),
         })
     }
 
@@ -1522,6 +2699,9 @@ impl SlackSocketDispatcher {
                 envelope, team_id, channel_id, user_id, text, chat_type, None,
             ),
             response_url: Some(Zeroizing::new(response_url)),
+            inbound_files: Vec::new(),
+            max_inbound_media_bytes: native.max_inbound_media_bytes,
+            global_attachment_budget: Arc::clone(&native.global_attachment_budget),
         })
     }
 
@@ -1603,7 +2783,7 @@ async fn run_native_turn(
     delivery: Arc<SlackWebClient>,
     permits: Arc<Semaphore>,
     mut ticket: SlackTurnTicket,
-    work: SlackNativeWork,
+    mut work: SlackNativeWork,
     start: Option<tokio::sync::oneshot::Receiver<()>>,
 ) {
     if let Some(start) = start
@@ -1617,11 +2797,30 @@ async fn run_native_turn(
     ticket.wait_for_turn().await;
     let reply = {
         // The permit bounds concurrent agent execution only; it is released as
-        // soon as the turn completes, before the reply is delivered.
+        // soon as the turn completes, before the reply is delivered. Inbound
+        // files are gated, downloaded, and narrated under the same permit and
+        // share the per-turn attachment budget, so their buffered bytes stay
+        // bounded by both the turn pool and the aggregate turn budget. The
+        // turn additionally holds one RAII reservation against the
+        // dispatcher-wide global attachment budget — every byte it downloads
+        // stays reserved there until this block ends, so concurrent turns
+        // share that pool and a dropped task always gives the bytes back.
         let Ok(_permit) = permits.acquire_owned().await else {
             return;
         };
-        native_turn_reply(handler.handle_turn(&work.turn).await)
+        let mut reservation =
+            GlobalAttachmentReservation::new(Arc::clone(&work.global_attachment_budget));
+        apply_inbound_attachment_notices(
+            &mut work.turn,
+            &work.inbound_files,
+            &delivery,
+            work.max_inbound_media_bytes,
+            &mut reservation,
+        )
+        .await;
+        let reply = native_turn_reply(handler.handle_turn(&work.turn).await);
+        drop(reservation);
+        reply
     };
     // The ticket stays alive across delivery, so a later turn on the same
     // stripe cannot post its answer before this turn's reply.
@@ -1733,6 +2932,7 @@ fn native_turn(
         text,
         chat_type,
         thread_ts,
+        downloaded_attachments: Vec::new(),
         approval_audience,
     }
 }
@@ -1813,6 +3013,162 @@ impl SlackWebClient {
             .await
             .map_err(|_| slack_provider_error("Slack message-delivery transport failure"))
     }
+
+    /// Download one inbound file with the bot token under a streaming cap.
+    ///
+    /// The URL must pass SSRF resolution and the Slack file-CDN allowlist
+    /// before the token is attached (a forged URL could otherwise exfiltrate
+    /// it to any host), redirect targets are re-validated, and an HTML body
+    /// (a sign-in page) is rejected so bogus bytes are never delivered. The
+    /// body streams under `max_bytes`: an oversized `Content-Length` is
+    /// rejected before the body is read and the running total is re-checked
+    /// per chunk, so a missing or understated size cannot buffer unbounded
+    /// bytes. `max_bytes` of zero resolves to
+    /// [`HARD_MAX_SLACK_INBOUND_FILE_BYTES`], and any larger value is clamped
+    /// to that absolute backstop; callers pass
+    /// [`effective_slack_attachment_limit`] so documents keep Slack's upload
+    /// cap and the remaining turn budget is honored. Timeout, 429, and 5xx
+    /// failures are retried up to three attempts.
+    pub async fn download_file_bytes(
+        &self,
+        raw_url: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, SlackFileDownloadError> {
+        let max_bytes = if max_bytes == 0 {
+            HARD_MAX_SLACK_INBOUND_FILE_BYTES
+        } else {
+            max_bytes.min(HARD_MAX_SLACK_INBOUND_FILE_BYTES)
+        };
+        let initial_url = validate_slack_file_url(raw_url, self.allow_loopback)?;
+        let mut attempt = 1_u32;
+        loop {
+            match self.download_file_attempt(&initial_url, max_bytes).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) => {
+                    let retryable = matches!(
+                        error,
+                        SlackFileDownloadError::Timeout
+                            | SlackFileDownloadError::Status(429 | 500..=599)
+                    );
+                    if !retryable || attempt >= SLACK_FILE_DOWNLOAD_ATTEMPTS {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(Duration::from_millis(
+                        SLACK_FILE_RETRY_BACKOFF_MS * u64::from(attempt),
+                    ))
+                    .await;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// One download attempt: validated redirects, then a capped stream read.
+    async fn download_file_attempt(
+        &self,
+        initial_url: &reqwest::Url,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, SlackFileDownloadError> {
+        let mut download_url = initial_url.clone();
+        let mut redirects = 0_u32;
+        loop {
+            let addresses = resolve_slack_addresses(&download_url, self.allow_loopback)
+                .await
+                .map_err(|_| SlackFileDownloadError::UnsafeUrl)?;
+            let client = build_slack_http_client(&download_url, &addresses, SLACK_DOWNLOAD_TIMEOUT)
+                .map_err(|_| SlackFileDownloadError::Transport)?;
+            let sent = client
+                .get(download_url.clone())
+                .bearer_auth(self.bot_token.as_str())
+                .send()
+                .await;
+            let response = match sent {
+                Ok(response) => response,
+                Err(error) if error.is_timeout() => return Err(SlackFileDownloadError::Timeout),
+                Err(_) => return Err(SlackFileDownloadError::Transport),
+            };
+            let status = response.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::trim);
+                let Some(location) = location.filter(|location| !location.is_empty()) else {
+                    // A redirect without a location: the status itself fails.
+                    return Err(SlackFileDownloadError::Status(status.as_u16()));
+                };
+                let target = download_url
+                    .join(location)
+                    .map_err(|_| SlackFileDownloadError::UnsafeUrl)?;
+                match classify_slack_file_url(&target, self.allow_loopback) {
+                    SlackFileUrlVerdict::FileUrl => {}
+                    SlackFileUrlVerdict::SigninRedirect => {
+                        return Err(SlackFileDownloadError::Html);
+                    }
+                    SlackFileUrlVerdict::NotCdnUrl => {
+                        return Err(SlackFileDownloadError::NotCdnUrl);
+                    }
+                    SlackFileUrlVerdict::Unsafe => return Err(SlackFileDownloadError::UnsafeUrl),
+                }
+                if redirects >= MAX_SLACK_FILE_REDIRECTS {
+                    return Err(SlackFileDownloadError::TooManyRedirects);
+                }
+                redirects += 1;
+                download_url = target;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(SlackFileDownloadError::Status(status.as_u16()));
+            }
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if content_type.to_ascii_lowercase().contains("text/html") {
+                return Err(SlackFileDownloadError::Html);
+            }
+            return read_slack_file_body(response, max_bytes).await;
+        }
+    }
+}
+
+/// Read a file-download body under the streaming cap.
+///
+/// An oversized `Content-Length` is rejected before any body byte is read and
+/// the running total is re-checked per chunk. A zero cap resolves to
+/// [`HARD_MAX_SLACK_INBOUND_FILE_BYTES`] here as defense in depth, so no caller
+/// can reach an unbounded body path.
+async fn read_slack_file_body(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+) -> Result<Vec<u8>, SlackFileDownloadError> {
+    let max_bytes = if max_bytes == 0 {
+        HARD_MAX_SLACK_INBOUND_FILE_BYTES
+    } else {
+        max_bytes.min(HARD_MAX_SLACK_INBOUND_FILE_BYTES)
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes)
+    {
+        return Err(SlackFileDownloadError::TooLarge { limit: max_bytes });
+    }
+    let mut body = Vec::new();
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) if error.is_timeout() => return Err(SlackFileDownloadError::Timeout),
+            Err(_) => return Err(SlackFileDownloadError::Transport),
+        };
+        if body.len().saturating_add(chunk.len()) as u64 > max_bytes {
+            return Err(SlackFileDownloadError::TooLarge { limit: max_bytes });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[derive(Deserialize)]
@@ -2521,6 +3877,7 @@ mod tests {
             text: text.to_owned(),
             chat_type: Some("channel".to_owned()),
             thread_ts: None,
+            downloaded_attachments: Vec::new(),
             approval_audience: ApprovalAudience::for_chat_type("channel")
                 .with_requester(requester, None),
         }
@@ -3899,9 +5256,13 @@ mod tests {
                 text: "hello".to_owned(),
                 chat_type: Some("channel".to_owned()),
                 thread_ts: None,
+                downloaded_attachments: Vec::new(),
                 approval_audience: ApprovalAudience::default(),
             },
             response_url: None,
+            inbound_files: Vec::new(),
+            max_inbound_media_bytes: DEFAULT_MAX_INBOUND_MEDIA_BYTES,
+            global_attachment_budget: Arc::new(SlackGlobalAttachmentBudget::new()),
         };
         let ordering = Arc::new(SlackTurnOrdering::new());
         let ticket = ordering.enqueue(&work.turn.session_id).unwrap();
@@ -4230,6 +5591,496 @@ mod tests {
         );
     }
 
+    /// Serve one loopback inbound-file download and return the requested path.
+    async fn serve_loopback_file(
+        listener: &TcpListener,
+        content_type: &str,
+        body: &[u8],
+    ) -> String {
+        let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut request = Vec::new();
+        loop {
+            let mut buffer = [0_u8; 1024];
+            let read = timeout(Duration::from_secs(5), stream.read(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(read > 0, "file download closed before its headers");
+            request.extend_from_slice(&buffer[..read]);
+            assert!(request.len() <= 32 * 1024, "unbounded test file request");
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&request).into_owned();
+        let path = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            head.starts_with("GET "),
+            "inbound file downloads must be GETs"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        );
+        timeout(
+            Duration::from_secs(5),
+            stream.write_all(response.as_bytes()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        timeout(Duration::from_secs(5), stream.write_all(body))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), stream.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        path
+    }
+
+    fn loopback_file_url(address: std::net::SocketAddr, path: &str) -> String {
+        format!("http://{address}/files-pri/T1/{path}")
+    }
+
+    fn native_file_entry(name: &str, mimetype: &str, size: u64, url: &str) -> Value {
+        json!({
+            "id": format!("F-{name}"),
+            "name": name,
+            "mimetype": mimetype,
+            "size": size,
+            "url_private_download": url,
+        })
+    }
+
+    fn native_files_event_raw(
+        envelope_id: &str,
+        channel_id: &str,
+        user_id: &str,
+        text: &str,
+        files: &Value,
+    ) -> String {
+        json!({
+            "type": "events_api",
+            "envelope_id": envelope_id,
+            "accepts_response_payload": false,
+            "retry_attempt": 0,
+            "payload": {
+                "team_id": "T1",
+                "event": {
+                    "type": "message",
+                    "user": user_id,
+                    "channel": channel_id,
+                    "channel_type": "channel",
+                    "text": text,
+                    "ts": "1700000000.000100",
+                    "files": files
+                }
+            }
+        })
+        .to_string()
+    }
+
+    struct GlobalBudgetProbeHandler {
+        turns: Mutex<Vec<SlackInboundTurn>>,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        gated_envelope: String,
+    }
+
+    #[async_trait::async_trait]
+    impl SlackTurnHandler for GlobalBudgetProbeHandler {
+        async fn handle_turn(&self, turn: &SlackInboundTurn) -> HermesResult<String> {
+            self.turns.lock().unwrap().push(turn.clone());
+            if turn.envelope_id == self.gated_envelope {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            Ok("ok".to_owned())
+        }
+    }
+
+    async fn wait_for_recorded_turns(handler: &GlobalBudgetProbeHandler, count: usize) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if handler.turns.lock().unwrap().len() >= count {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn wait_for_global_budget_drain(budget: &SlackGlobalAttachmentBudget) {
+        timeout(Duration::from_secs(5), async {
+            while budget.used() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn concurrent_turns_share_the_global_attachment_budget() {
+        let post_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let post_address = post_listener.local_addr().unwrap();
+
+        let files_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let files_address = files_listener.local_addr().unwrap();
+        let file_body = vec![b'x'; 1536];
+        let files_server = tokio::spawn(async move {
+            loop {
+                let _ = serve_loopback_file(&files_listener, "image/png", &file_body).await;
+            }
+        });
+
+        let handler = Arc::new(GlobalBudgetProbeHandler {
+            turns: Mutex::new(Vec::new()),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            gated_envelope: "event-global-a".to_owned(),
+        });
+        let dispatcher = SlackSocketDispatcher::new(
+            SlackClickerAllowlist::new(["U1", "U2"]),
+            BTreeMap::new(),
+            DEFAULT_MAX_SLACK_SEEN_ENVELOPES,
+        )
+        .with_native_turns(
+            Arc::clone(&handler) as Arc<dyn SlackTurnHandler>,
+            loopback_delivery(post_address),
+            "UBOT",
+        )
+        .unwrap()
+        .with_global_attachment_budget(3072);
+        let budget = Arc::clone(
+            &dispatcher
+                .native_turns
+                .as_ref()
+                .unwrap()
+                .global_attachment_budget,
+        );
+        assert_eq!(budget.limit(), 3072);
+        assert_eq!(budget.used(), 0);
+
+        // Pin the precondition: the two concurrent sessions must map to
+        // distinct ordering stripes, so turn B truly runs beside gated turn A.
+        let session_a = native_session_id("U1", "C1", Some("channel"));
+        let session_b = native_session_id("U2", "C2", Some("channel"));
+        assert_ne!(
+            SlackTurnOrdering::stripe_index(&session_a),
+            SlackTurnOrdering::stripe_index(&session_b),
+            "the concurrent sessions must map to distinct ordering stripes"
+        );
+
+        let max_used = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sampler = tokio::spawn({
+            let budget = Arc::clone(&budget);
+            let max_used = Arc::clone(&max_used);
+            async move {
+                loop {
+                    max_used.fetch_max(budget.used(), Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        });
+
+        // Turn A downloads two 1536-byte files, jointly saturating the 3.0 KB
+        // global budget, then holds its turn (and reservation) open.
+        let files_a = json!([
+            native_file_entry(
+                "a1.png",
+                "image/png",
+                1536,
+                &loopback_file_url(files_address, "a1.png")
+            ),
+            native_file_entry(
+                "a2.png",
+                "image/png",
+                1536,
+                &loopback_file_url(files_address, "a2.png")
+            ),
+        ]);
+        let raw_a = native_files_event_raw("event-global-a", "C1", "U1", "first", &files_a);
+        let ack = dispatcher
+            .handle_envelope_json(&raw_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ack.payload.is_none(), "turn A must be admitted: {ack:?}");
+        timeout(Duration::from_secs(5), handler.started.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            budget.used(),
+            3072,
+            "turn A must hold its downloaded bytes against the global budget"
+        );
+        {
+            let turns = handler.turns.lock().unwrap();
+            let turn_a = turns
+                .iter()
+                .find(|turn| turn.envelope_id == "event-global-a")
+                .unwrap();
+            assert_eq!(
+                turn_a.downloaded_attachments.len(),
+                2,
+                "turn A must download both files under the global budget"
+            );
+            assert_eq!(turn_a.text, "first");
+        }
+
+        // Turn B runs concurrently on another session: the saturated global
+        // budget must refuse its files with a clear notice, never a download.
+        let files_b = json!([
+            native_file_entry(
+                "b1.png",
+                "image/png",
+                1536,
+                &loopback_file_url(files_address, "b1.png")
+            ),
+            native_file_entry(
+                "b2.png",
+                "image/png",
+                1536,
+                &loopback_file_url(files_address, "b2.png")
+            ),
+        ]);
+        let raw_b = native_files_event_raw("event-global-b", "C2", "U2", "second", &files_b);
+        let ack = dispatcher
+            .handle_envelope_json(&raw_b)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ack.payload.is_none(), "turn B must be admitted: {ack:?}");
+        wait_for_recorded_turns(&handler, 2).await;
+        {
+            let turns = handler.turns.lock().unwrap();
+            let turn_b = turns
+                .iter()
+                .find(|turn| turn.envelope_id == "event-global-b")
+                .unwrap();
+            assert!(
+                turn_b.downloaded_attachments.is_empty(),
+                "turn B must not download while turn A saturates the global budget"
+            );
+            assert_eq!(
+                turn_b.text,
+                "[Slack attachment notice]\n\
+                 - Slack attachment b1.png was not downloaded: the 3.0 KB global inbound \
+                 attachment budget shared across concurrent turns would be exceeded.\n\
+                 - Slack attachment b2.png was not downloaded: the 3.0 KB global inbound \
+                 attachment budget shared across concurrent turns would be exceeded.\n\n\
+                 second",
+                "turn B must name both files with the global budget notice"
+            );
+        }
+        assert_eq!(
+            budget.used(),
+            3072,
+            "turn B must not change the bytes held by turn A"
+        );
+        // Turn B delivers its reply while turn A is still gated, proving it
+        // ran concurrently rather than queued behind turn A.
+        let reply_b = timeout(
+            Duration::from_secs(5),
+            accept_slack_post(&post_listener, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_b, "ok");
+
+        // Finishing turn A releases its reservation back to the global pool.
+        handler.release.notify_one();
+        let reply_a = timeout(
+            Duration::from_secs(5),
+            accept_slack_post(&post_listener, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_a, "ok");
+        wait_for_global_budget_drain(&budget).await;
+
+        // The released budget is immediately reusable by a later turn.
+        let files_c = json!([native_file_entry(
+            "c1.png",
+            "image/png",
+            1536,
+            &loopback_file_url(files_address, "c1.png")
+        )]);
+        let raw_c = native_files_event_raw("event-global-c", "C1", "U1", "third", &files_c);
+        let ack = dispatcher
+            .handle_envelope_json(&raw_c)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ack.payload.is_none(), "turn C must be admitted: {ack:?}");
+        wait_for_recorded_turns(&handler, 3).await;
+        {
+            let turns = handler.turns.lock().unwrap();
+            let turn_c = turns
+                .iter()
+                .find(|turn| turn.envelope_id == "event-global-c")
+                .unwrap();
+            assert_eq!(
+                turn_c.downloaded_attachments.len(),
+                1,
+                "the released global budget must be reusable by a later turn"
+            );
+            assert_eq!(
+                turn_c.text, "third",
+                "turn C must download without a budget notice"
+            );
+        }
+        let reply_c = timeout(
+            Duration::from_secs(5),
+            accept_slack_post(&post_listener, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_c, "ok");
+        wait_for_global_budget_drain(&budget).await;
+
+        sampler.abort();
+        let _ = sampler.await;
+        files_server.abort();
+        let _ = files_server.await;
+        assert!(
+            max_used.load(Ordering::SeqCst) <= 3072,
+            "the sampled global reservation must never exceed the ceiling"
+        );
+    }
+
+    struct TurnRecorderHandler {
+        turns: Mutex<Vec<SlackInboundTurn>>,
+        recorded: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl SlackTurnHandler for TurnRecorderHandler {
+        async fn handle_turn(&self, turn: &SlackInboundTurn) -> HermesResult<String> {
+            self.turns.lock().unwrap().push(turn.clone());
+            self.recorded.notify_one();
+            Ok(turn.text.clone())
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn hostile_attachment_metadata_is_neutralized_through_the_download_roundtrip() {
+        let post_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let post_address = post_listener.local_addr().unwrap();
+
+        let files_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let files_address = files_listener.local_addr().unwrap();
+        let body = b"readable file content".to_vec();
+        let body_len = u64::try_from(body.len()).unwrap();
+        let files_server = tokio::spawn(async move {
+            loop {
+                let _ =
+                    serve_loopback_file(&files_listener, "application/octet-stream", &body).await;
+            }
+        });
+
+        let handler = Arc::new(TurnRecorderHandler {
+            turns: Mutex::new(Vec::new()),
+            recorded: Arc::new(tokio::sync::Notify::new()),
+        });
+        let dispatcher = SlackSocketDispatcher::new(
+            SlackClickerAllowlist::new(["U1"]),
+            BTreeMap::new(),
+            DEFAULT_MAX_SLACK_SEEN_ENVELOPES,
+        )
+        .with_native_turns(
+            Arc::clone(&handler) as Arc<dyn SlackTurnHandler>,
+            loopback_delivery(post_address),
+            "UBOT",
+        )
+        .unwrap();
+
+        // A hostile uploader-controlled name and mimetype ride the real
+        // download path; the URL stays valid so the download really opens.
+        let files = json!([native_file_entry(
+            "<!channel> <@U123> @everyone.txt",
+            "<https://evil.invalid|click>/plain",
+            body_len,
+            &loopback_file_url(files_address, "hostile.txt")
+        )]);
+        let raw = native_files_event_raw(
+            "event-hostile-meta",
+            "C1",
+            "U1",
+            "summarize the attachment",
+            &files,
+        );
+        let ack = dispatcher
+            .handle_envelope_json(&raw)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ack.payload.is_none(), "the turn must be admitted: {ack:?}");
+        timeout(Duration::from_secs(5), handler.recorded.notified())
+            .await
+            .unwrap();
+
+        let turns = handler.turns.lock().unwrap().clone();
+        let turn = turns
+            .iter()
+            .find(|turn| turn.envelope_id == "event-hostile-meta")
+            .unwrap();
+        let attachment = turn
+            .downloaded_attachments
+            .last()
+            .expect("the hostile file must download successfully");
+        assert_eq!(attachment.name, "[!channel] [_U123] _everyone.txt");
+        assert_eq!(attachment.mimetype, "[https://evil.invalid|click]/plain");
+        assert_eq!(
+            attachment.size, body_len,
+            "the neutralized metadata must not change the real byte count"
+        );
+        assert_eq!(
+            attachment.text_preview.as_deref(),
+            Some("readable file content")
+        );
+
+        // The agent prompt built from the same turn stays free of live
+        // mention and mrkdwn directives while surfacing the metadata.
+        let prompt = slack_turn_prompt(turn);
+        for forbidden in ["<!channel>", "<@U123>", "@everyone", "<https://"] {
+            assert!(
+                !prompt.contains(forbidden),
+                "{forbidden} must not survive the loopback roundtrip: {prompt}"
+            );
+        }
+        assert!(prompt.contains("name=\"[!channel] [_U123] _everyone.txt\""));
+        assert!(prompt.contains("mimetype=\"[https://evil.invalid|click]/plain\""));
+        assert!(prompt.contains("text_preview=\"readable file content\""));
+        assert!(prompt.ends_with("summarize the attachment"));
+
+        let reply = timeout(
+            Duration::from_secs(5),
+            accept_slack_post(&post_listener, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, "summarize the attachment");
+        files_server.abort();
+        let _ = files_server.await;
+    }
+
     #[test]
     fn public_socket_types_are_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
@@ -4243,5 +6094,708 @@ mod tests {
         assert_send_sync::<SlackSocketRunner>();
         assert_send_sync::<SlackApprovalActionHandler>();
         assert_send_sync::<Arc<dyn SlackActionHandler>>();
+        assert_send_sync::<SlackInboundFile>();
+        assert_send_sync::<SlackDownloadedAttachment>();
+        assert_send_sync::<SlackInboundFileKind>();
+        assert_send_sync::<SlackAttachmentSizeGate>();
+        assert_send_sync::<SlackFileDownloadError>();
+        assert_send_sync::<SlackGlobalAttachmentBudget>();
+        assert_send_sync::<GlobalAttachmentReservation>();
+    }
+
+    #[test]
+    fn slack_attachment_limits_keep_disabled_caps_and_the_document_cap() {
+        for kind in [
+            SlackInboundFileKind::Image,
+            SlackInboundFileKind::Audio,
+            SlackInboundFileKind::Video,
+        ] {
+            assert_eq!(slack_attachment_limit(kind, 0), 0);
+            assert_eq!(slack_attachment_limit(kind, 1024), 1024);
+            assert_eq!(
+                slack_attachment_limit(kind, 128 * 1024 * 1024),
+                128 * 1024 * 1024
+            );
+        }
+        assert_eq!(
+            slack_attachment_limit(SlackInboundFileKind::Document, 0),
+            SLACK_MAX_DOCUMENT_BYTES
+        );
+        assert_eq!(
+            slack_attachment_limit(SlackInboundFileKind::Document, 1024),
+            1024
+        );
+        assert_eq!(
+            slack_attachment_limit(SlackInboundFileKind::Document, SLACK_MAX_DOCUMENT_BYTES + 1),
+            SLACK_MAX_DOCUMENT_BYTES
+        );
+        assert_eq!(DEFAULT_MAX_INBOUND_MEDIA_BYTES, 128 * 1024 * 1024);
+        assert_eq!(SLACK_MAX_DOCUMENT_BYTES, 20 * 1024 * 1024);
+    }
+
+    #[test]
+    fn size_gate_skips_oversized_files_before_the_download_opens() {
+        use SlackAttachmentSizeGate::{Download, Skip};
+        // Known sizes over a positive limit skip for every kind.
+        for kind in [
+            SlackInboundFileKind::Image,
+            SlackInboundFileKind::Audio,
+            SlackInboundFileKind::Video,
+            SlackInboundFileKind::Document,
+        ] {
+            assert_eq!(gate_slack_inbound_file(kind, Some(4096), 1024), Skip);
+            assert_eq!(gate_slack_inbound_file(kind, Some(1025), 1024), Skip);
+            assert_eq!(gate_slack_inbound_file(kind, Some(1024), 1024), Download);
+            assert_eq!(gate_slack_inbound_file(kind, Some(512), 1024), Download);
+            // A disabled cap stays disabled for non-document kinds...
+            assert_eq!(gate_slack_inbound_file(kind, Some(4096), 0), Download);
+            // ...and documents keep Slack's upload cap when the media cap is off.
+            assert_eq!(
+                gate_slack_inbound_file(
+                    kind,
+                    Some(SLACK_MAX_DOCUMENT_BYTES + 1),
+                    slack_attachment_limit(kind, 0)
+                ),
+                match kind {
+                    SlackInboundFileKind::Document => Skip,
+                    _ => Download,
+                }
+            );
+        }
+        // Unknown-size documents stay skipped; other kinds proceed.
+        assert_eq!(
+            gate_slack_inbound_file(SlackInboundFileKind::Document, None, 1024),
+            Skip
+        );
+        assert_eq!(
+            gate_slack_inbound_file(SlackInboundFileKind::Document, Some(0), 1024),
+            Skip
+        );
+        assert_eq!(
+            gate_slack_inbound_file(SlackInboundFileKind::Image, None, 1024),
+            Download
+        );
+        assert_eq!(
+            gate_slack_inbound_file(SlackInboundFileKind::Video, Some(0), 1024),
+            Download
+        );
+        // A disabled cap keeps unknown-size documents at the document cap.
+        assert_eq!(
+            gate_slack_inbound_file(SlackInboundFileKind::Document, None, 0),
+            Skip
+        );
+    }
+
+    #[test]
+    fn zero_media_cap_keeps_the_hard_per_file_backstop_while_allowing_normal_files() {
+        use SlackAttachmentSizeGate::{Download, Skip};
+        for kind in [
+            SlackInboundFileKind::Image,
+            SlackInboundFileKind::Audio,
+            SlackInboundFileKind::Video,
+        ] {
+            // The user-facing helper reports the disabled user cap...
+            assert_eq!(slack_attachment_limit(kind, 0), 0);
+            // ...but the effective download cap never becomes unbounded.
+            assert_eq!(
+                effective_slack_attachment_limit(kind, 0),
+                HARD_MAX_SLACK_INBOUND_FILE_BYTES
+            );
+            let limit = effective_slack_attachment_limit(kind, 0);
+            assert_eq!(
+                gate_slack_inbound_file(kind, Some(3 * 1024), limit),
+                Download
+            );
+            assert_eq!(
+                gate_slack_inbound_file(kind, Some(50 * 1024 * 1024), limit),
+                Download
+            );
+            assert_eq!(
+                gate_slack_inbound_file(kind, Some(HARD_MAX_SLACK_INBOUND_FILE_BYTES + 1), limit),
+                Skip
+            );
+            assert_eq!(
+                effective_slack_attachment_limit(kind, HARD_MAX_SLACK_INBOUND_FILE_BYTES + 1),
+                HARD_MAX_SLACK_INBOUND_FILE_BYTES
+            );
+            // The remaining turn budget still narrows the per-file window.
+            assert_eq!(
+                slack_turn_file_limit(kind, 0, 3 * 1024),
+                3 * 1024,
+                "a tiny remaining budget must cap a zero-cap file"
+            );
+            assert_eq!(gate_slack_inbound_file(kind, Some(3 * 1024), 1024), Skip);
+        }
+        assert_eq!(
+            DEFAULT_MAX_INBOUND_MEDIA_BYTES,
+            MAX_SLACK_TURN_ATTACHMENT_BYTES
+        );
+    }
+
+    #[test]
+    fn turn_budget_prevents_sixteen_large_files_from_committing_two_gigabytes() {
+        let budget = slack_turn_attachment_budget(0);
+        assert_eq!(budget, MAX_SLACK_TURN_ATTACHMENT_BYTES);
+        assert_eq!(slack_turn_attachment_budget(64 * 1024 * 1024), budget);
+        assert_eq!(
+            slack_turn_attachment_budget(200 * 1024 * 1024),
+            200 * 1024 * 1024
+        );
+        assert_eq!(
+            slack_turn_attachment_budget(u64::MAX),
+            HARD_MAX_SLACK_INBOUND_FILE_BYTES
+        );
+
+        let mut remaining = budget;
+        let mut downloaded = 0_u64;
+        let mut skipped = 0_usize;
+        for _ in 0..MAX_SLACK_EVENT_FILES {
+            let limit = slack_turn_file_limit(SlackInboundFileKind::Image, 0, remaining);
+            assert!(limit <= remaining);
+            if limit == 0 {
+                skipped += 1;
+                continue;
+            }
+            let bytes = limit.min(128 * 1024 * 1024);
+            downloaded = downloaded.saturating_add(bytes);
+            remaining -= bytes;
+        }
+        assert_eq!(
+            downloaded, MAX_SLACK_TURN_ATTACHMENT_BYTES,
+            "one turn must retain at most its aggregate attachment budget"
+        );
+        assert_eq!(
+            skipped,
+            MAX_SLACK_EVENT_FILES - 1,
+            "the remaining files must be refused once the budget is spent"
+        );
+        assert!(downloaded < 16 * 128 * 1024 * 1024);
+        assert_eq!(
+            turn_attachment_budget_notice("big.mp4", budget),
+            "Slack attachment big.mp4 was not downloaded: the 128.0 MB per-turn inbound \
+             attachment budget would be exceeded."
+        );
+        assert_eq!(
+            global_attachment_budget_notice("big.mp4", MAX_SLACK_GLOBAL_ATTACHMENT_BYTES),
+            "Slack attachment big.mp4 was not downloaded: the 256.0 MB global inbound attachment \
+             budget shared across concurrent turns would be exceeded."
+        );
+    }
+
+    #[test]
+    fn global_attachment_budget_grants_release_and_never_exceed_the_ceiling() {
+        let budget = SlackGlobalAttachmentBudget::with_limit(1024);
+        assert_eq!(budget.limit(), 1024);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.remaining(), 1024);
+        assert_eq!(budget.acquire(512), 512);
+        assert_eq!(budget.remaining(), 512);
+        assert_eq!(budget.acquire(512), 512);
+        assert_eq!(budget.remaining(), 0);
+        assert_eq!(
+            budget.acquire(1),
+            0,
+            "a saturated budget must grant nothing"
+        );
+        budget.release(512);
+        assert_eq!(budget.remaining(), 512);
+        // An over-release saturates at zero instead of wrapping past the ceiling.
+        budget.release(u64::MAX);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.remaining(), 1024);
+        assert_eq!(
+            SlackGlobalAttachmentBudget::new().limit(),
+            MAX_SLACK_GLOBAL_ATTACHMENT_BYTES
+        );
+        assert_eq!(
+            SlackGlobalAttachmentBudget::default().limit(),
+            MAX_SLACK_GLOBAL_ATTACHMENT_BYTES
+        );
+        assert_eq!(MAX_SLACK_GLOBAL_ATTACHMENT_BYTES, 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn global_attachment_reservations_settle_excess_and_release_on_drop() {
+        let budget = Arc::new(SlackGlobalAttachmentBudget::with_limit(2048));
+        let mut first = GlobalAttachmentReservation::new(Arc::clone(&budget));
+        assert_eq!(first.held(), 0);
+        assert_eq!(first.remaining(), 2048);
+        assert_eq!(first.reserve(1536), 1536);
+        assert_eq!(first.held(), 1536);
+        assert_eq!(budget.used(), 1536);
+
+        // A concurrent turn's reservation sees only the remainder of the pool.
+        let mut second = GlobalAttachmentReservation::new(Arc::clone(&budget));
+        assert_eq!(
+            second.reserve(1024),
+            512,
+            "a grant must clamp to the remaining global bytes"
+        );
+        assert_eq!(second.held(), 512);
+        assert_eq!(budget.used(), 2048);
+        assert_eq!(second.remaining(), 0);
+
+        // Settling a download that used fewer bytes returns the over-reservation.
+        second.release(512);
+        assert_eq!(second.held(), 0);
+        assert_eq!(budget.used(), 1536);
+        // An empty reservation cannot return bytes another turn still holds.
+        second.release(1);
+        assert_eq!(second.held(), 0);
+        assert_eq!(budget.used(), 1536);
+
+        // Dropping the guard always releases every byte it still holds.
+        drop(first);
+        assert_eq!(budget.used(), 0, "drop must release every held byte");
+        assert_eq!(budget.remaining(), 2048);
+    }
+
+    #[test]
+    fn concurrent_global_budget_reservations_never_exceed_the_ceiling() {
+        let budget = Arc::new(SlackGlobalAttachmentBudget::with_limit(4096));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let budget = Arc::clone(&budget);
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        let mut reservation = GlobalAttachmentReservation::new(Arc::clone(&budget));
+                        let granted = reservation.reserve(97);
+                        assert!(granted <= 97);
+                        assert!(
+                            budget.used() <= 4096,
+                            "the shared pool must never exceed its ceiling"
+                        );
+                        if granted.is_multiple_of(2) {
+                            reservation.release(granted / 2);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .expect("reservation hammer thread must not panic");
+        }
+        assert_eq!(
+            budget.used(),
+            0,
+            "every dropped reservation must return its bytes"
+        );
+    }
+
+    #[test]
+    fn global_budget_caps_sixteen_concurrent_turns_below_two_gigabytes() {
+        let budget = Arc::new(SlackGlobalAttachmentBudget::new());
+        let turn_budget = slack_turn_attachment_budget(DEFAULT_MAX_INBOUND_MEDIA_BYTES);
+        let mut held_total = 0_u64;
+        let mut refused = 0_usize;
+        let mut reservations = Vec::new();
+        for _ in 0..MAX_CONCURRENT_SLACK_TURNS {
+            let mut reservation = GlobalAttachmentReservation::new(Arc::clone(&budget));
+            let granted = reservation.reserve(turn_budget);
+            if granted == 0 {
+                refused += 1;
+                continue;
+            }
+            held_total = held_total.saturating_add(granted);
+            reservations.push(reservation);
+        }
+        assert_eq!(
+            held_total, MAX_SLACK_GLOBAL_ATTACHMENT_BYTES,
+            "concurrent turns must jointly hold at most the global ceiling"
+        );
+        assert!(
+            refused >= 1,
+            "a second 128 MiB turn must be refused against the 256 MiB global budget"
+        );
+        assert!(held_total < 16 * turn_budget);
+        assert_eq!(budget.used(), MAX_SLACK_GLOBAL_ATTACHMENT_BYTES);
+        drop(reservations);
+        assert_eq!(
+            budget.used(),
+            0,
+            "finishing every turn must drain the global budget"
+        );
+    }
+
+    #[test]
+    fn malformed_sizes_parse_as_unknown_and_skip_documents_fail_closed() {
+        use SlackAttachmentSizeGate::{Download, Skip};
+        let event = json!({
+            "files": [
+                {"id": "F1", "name": "string.pdf", "mimetype": "application/pdf",
+                 "size": "4096",
+                 "url_private_download": "https://files.slack.com/files-pri/T1/F1/doc.pdf"},
+                {"id": "F2", "name": "bool.pdf", "mimetype": "application/pdf",
+                 "size": true,
+                 "url_private_download": "https://files.slack.com/files-pri/T1/F2/doc.pdf"},
+                {"id": "F3", "name": "negative.pdf", "mimetype": "application/pdf",
+                 "size": -5,
+                 "url_private_download": "https://files.slack.com/files-pri/T1/F3/doc.pdf"},
+                {"id": "F4", "name": "float.pdf", "mimetype": "application/pdf",
+                 "size": 1.5,
+                 "url_private_download": "https://files.slack.com/files-pri/T1/F4/doc.pdf"},
+                {"id": "F5", "name": "string.png", "mimetype": "image/png",
+                 "size": "4096",
+                 "url_private_download": "https://files.slack.com/files-pri/T1/F5/image.png"}
+            ]
+        });
+        let files = parse_slack_inbound_files(
+            event
+                .as_object()
+                .expect("test event must remain a JSON object"),
+        );
+        assert_eq!(files.len(), 5);
+        for file in &files[..4] {
+            assert_eq!(
+                file.size, None,
+                "malformed non-integer or negative sizes must read as unknown"
+            );
+            let kind = SlackInboundFileKind::Document;
+            let limit = effective_slack_attachment_limit(kind, 0);
+            assert_eq!(
+                gate_slack_inbound_file(kind, file.size, limit),
+                Skip,
+                "a document with a malformed size must fail closed"
+            );
+        }
+        assert_eq!(files[4].size, None);
+        assert_eq!(
+            gate_slack_inbound_file(
+                SlackInboundFileKind::Image,
+                files[4].size,
+                effective_slack_attachment_limit(SlackInboundFileKind::Image, 0)
+            ),
+            Download,
+            "non-document files with malformed sizes stay bounded while streaming"
+        );
+    }
+
+    #[test]
+    fn downloaded_attachment_metadata_is_bounded_and_previews_only_valid_text() {
+        let text_file = SlackInboundFile {
+            id: "F1".to_owned(),
+            name: "notes.txt".to_owned(),
+            mimetype: "text/plain".to_owned(),
+            size: Some(5),
+            url: "https://files.slack.com/files-pri/T1/F1/notes.txt".to_owned(),
+        };
+        let attachment = SlackDownloadedAttachment::from_download(
+            &text_file,
+            SlackInboundFileKind::Document,
+            b"hello",
+        );
+        assert_eq!(attachment.size, 5);
+        assert_eq!(
+            attachment.sha256,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(attachment.text_preview.as_deref(), Some("hello"));
+
+        let binary_file = SlackInboundFile {
+            name: "pixel.png".to_owned(),
+            mimetype: "image/png".to_owned(),
+            ..text_file.clone()
+        };
+        let binary = SlackDownloadedAttachment::from_download(
+            &binary_file,
+            SlackInboundFileKind::Image,
+            b"hello",
+        );
+        assert_eq!(binary.text_preview, None);
+
+        let oversized = vec![b'a'; MAX_SLACK_ATTACHMENT_PREVIEW_BYTES + 1];
+        let oversized_attachment = SlackDownloadedAttachment::from_download(
+            &text_file,
+            SlackInboundFileKind::Document,
+            &oversized,
+        );
+        assert_eq!(oversized_attachment.text_preview, None);
+
+        let invalid = SlackDownloadedAttachment::from_download(
+            &text_file,
+            SlackInboundFileKind::Document,
+            b"hello\xff",
+        );
+        assert_eq!(invalid.text_preview, None);
+    }
+
+    #[test]
+    fn turn_prompt_surfaces_downloaded_attachment_metadata_and_preview() {
+        let mut turn = slack_gateway_turn("event-prompt", "summarize", "U-A");
+        turn.downloaded_attachments.push(SlackDownloadedAttachment {
+            id: "F1".to_owned(),
+            name: "notes.txt".to_owned(),
+            mimetype: "text/plain".to_owned(),
+            kind: SlackInboundFileKind::Document,
+            size: 5,
+            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".to_owned(),
+            text_preview: Some("hello".to_owned()),
+        });
+        let prompt = slack_turn_prompt(&turn);
+        assert!(prompt.starts_with("[Slack attachments downloaded]\n"));
+        assert!(prompt.contains("name=\"notes.txt\""));
+        assert!(prompt.contains("mimetype=\"text/plain\""));
+        assert!(prompt.contains("bytes=5"));
+        assert!(prompt.contains("text_preview=\"hello\""));
+        assert!(prompt.ends_with("summarize"));
+
+        let mut command = turn.clone();
+        command.text = "/goal summarize".to_owned();
+        assert_eq!(
+            slack_turn_prompt(&command),
+            "/goal summarize",
+            "a command caption must stay the first bytes of the prompt"
+        );
+    }
+
+    #[test]
+    fn downloaded_attachment_metadata_neutralizes_mentions_and_mrkdwn_directives() {
+        let hostile = SlackInboundFile {
+            id: "F1".to_owned(),
+            name: "<!channel> <@U123> @everyone.txt".to_owned(),
+            mimetype: "<https://evil.invalid|click>/plain".to_owned(),
+            size: Some(15),
+            url: "https://files.slack.com/files-pri/T1/F1/x.txt".to_owned(),
+        };
+        let attachment = SlackDownloadedAttachment::from_download(
+            &hostile,
+            SlackInboundFileKind::Document,
+            b"readable content",
+        );
+        assert_eq!(attachment.name, "[!channel] [_U123] _everyone.txt");
+        assert_eq!(attachment.mimetype, "[https://evil.invalid|click]/plain");
+        // The preview stays readable file content.
+        assert_eq!(attachment.text_preview.as_deref(), Some("readable content"));
+
+        let mut turn = slack_gateway_turn("event-hostile-meta", "summarize", "U-A");
+        turn.downloaded_attachments.push(attachment);
+        let prompt = slack_turn_prompt(&turn);
+        for forbidden in ["<!channel>", "<@U123>", "@everyone", "<https://"] {
+            assert!(
+                !prompt.contains(forbidden),
+                "{forbidden} must not survive into the turn prompt: {prompt}"
+            );
+        }
+        assert!(prompt.contains("name=\"[!channel] [_U123] _everyone.txt\""));
+        assert!(prompt.contains("mimetype=\"[https://evil.invalid|click]/plain\""));
+        assert!(prompt.contains("text_preview=\"readable content\""));
+
+        // A hand-built DTO with hostile fields is neutralized by the prompt
+        // builder too, so the DTO constructor is not the only defense.
+        turn.downloaded_attachments.clear();
+        turn.downloaded_attachments.push(SlackDownloadedAttachment {
+            id: "F2".to_owned(),
+            name: "<!everyone> @channel.bin".to_owned(),
+            mimetype: "<https://evil.invalid|click>/octet-stream".to_owned(),
+            kind: SlackInboundFileKind::Document,
+            size: 4,
+            sha256: "00".repeat(32),
+            text_preview: None,
+        });
+        let prompt = slack_turn_prompt(&turn);
+        for forbidden in ["<!everyone>", "@channel", "<https://"] {
+            assert!(
+                !prompt.contains(forbidden),
+                "{forbidden} leaked through the prompt: {prompt}"
+            );
+        }
+        assert!(prompt.contains("name=\"[!everyone] _channel.bin\""));
+        assert!(prompt.contains("mimetype=\"[https://evil.invalid|click]/octet-stream\""));
+    }
+
+    #[test]
+    fn inbound_files_parse_only_reported_integer_sizes_and_bounded_entries() {
+        let event = json!({
+            "files": [
+                {"id": "F1", "name": "big.png", "mimetype": "image/png", "size": 4096,
+                 "url_private_download": "https://files.slack.com/files-pri/T1/F1/big.png"},
+                {"id": "F2", "name": "memo.mp3", "mimetype": "audio/mpeg", "size": 512,
+                 "url_private": "https://files.slack.com/files-pri/T1/F2/memo.mp3"},
+                {"id": "F3", "mimetype": "application/pdf", "size": "4096",
+                 "url_private_download": "https://files.slack.com/files-pri/T1/F3/doc.pdf"},
+                {"id": "F4", "size": true,
+                 "url_private_download": "https://files.slack.com/files-pri/T1/F4/bool"},
+                {"id": "F5", "size": 512.5,
+                 "url_private_download": "https://files.slack.com/files-pri/T1/F5/float"},
+                {"id": "F6", "size": -1,
+                 "url_private_download": "https://files.slack.com/files-pri/T1/F6/negative"},
+                "not-an-object",
+                {"id": "F7", "size": 64},
+                {"id": "F8", "size": 64, "url_private_download": ""}
+            ]
+        });
+        let object = event.as_object().unwrap();
+        let files = parse_slack_inbound_files(object);
+        assert_eq!(files.len(), 6);
+        assert_eq!(files[0].name, "big.png");
+        assert_eq!(files[0].mimetype, "image/png");
+        assert_eq!(files[0].size, Some(4096));
+        assert_eq!(
+            files[0].url,
+            "https://files.slack.com/files-pri/T1/F1/big.png"
+        );
+        assert_eq!(files[1].size, Some(512));
+        assert_eq!(
+            files[1].url,
+            "https://files.slack.com/files-pri/T1/F2/memo.mp3"
+        );
+        for file in &files[2..6] {
+            assert_eq!(file.size, None, "non-integer sizes must read as unknown");
+        }
+        let missing = json!({"text": "no files here"});
+        assert_eq!(
+            parse_slack_inbound_files(missing.as_object().unwrap()),
+            Vec::<SlackInboundFile>::new()
+        );
+
+        let many = json!({"files": (0..MAX_SLACK_EVENT_FILES + 4).map(|index| {
+            json!({"id": format!("F{index}"), "size": 1,
+                   "url_private_download": format!("https://files.slack.com/files-pri/T/{index}")})
+        }).collect::<Vec<_>>()});
+        assert_eq!(
+            parse_slack_inbound_files(many.as_object().unwrap()).len(),
+            MAX_SLACK_EVENT_FILES
+        );
+    }
+
+    #[test]
+    fn attachment_labels_neutralize_mentions_and_fall_back_to_the_id() {
+        let file = SlackInboundFile {
+            id: "F1".to_owned(),
+            name: "@everyone report.pdf".to_owned(),
+            mimetype: "application/pdf".to_owned(),
+            size: Some(4096),
+            url: "https://files.slack.com/files-pri/T1/F1/x.pdf".to_owned(),
+        };
+        assert_eq!(file.attachment_label(), "_everyone report.pdf");
+        for (name, expected) in [
+            ("<!channel>.pdf", "[!channel].pdf"),
+            ("<!everyone>.pdf", "[!everyone].pdf"),
+            ("<!here>.pdf", "[!here].pdf"),
+            ("<!subteam^S123>.pdf", "[!subteam^S123].pdf"),
+            ("<@U123>.pdf", "[_U123].pdf"),
+            (
+                "<https://evil.invalid|click>.pdf",
+                "[https://evil.invalid|click].pdf",
+            ),
+        ] {
+            let broadcast = SlackInboundFile {
+                name: name.to_owned(),
+                ..file.clone()
+            };
+            assert_eq!(broadcast.attachment_label(), expected, "{name}");
+        }
+        let unnamed = SlackInboundFile {
+            id: "@channel-ID".to_owned(),
+            name: String::new(),
+            mimetype: "unknown".to_owned(),
+            size: None,
+            url: "https://files.slack.com/files-pri/T1/F2/x".to_owned(),
+        };
+        assert_eq!(unnamed.attachment_label(), "_channel-ID");
+        let bare = SlackInboundFile {
+            id: String::new(),
+            name: String::new(),
+            mimetype: "unknown".to_owned(),
+            size: None,
+            url: "https://files.slack.com/files-pri/T1/F3/x".to_owned(),
+        };
+        assert_eq!(bare.attachment_label(), "this attachment");
+    }
+
+    #[test]
+    fn file_urls_must_stay_on_the_slack_file_cdn() {
+        use SlackFileUrlVerdict::{FileUrl, NotCdnUrl, SigninRedirect, Unsafe};
+        let production = |raw: &str| {
+            let url = reqwest::Url::parse(raw).unwrap();
+            classify_slack_file_url(&url, false)
+        };
+        assert_eq!(
+            production("https://files.slack.com/files-pri/T1/F1/download"),
+            FileUrl
+        );
+        assert_eq!(
+            production("https://files.slack.com/files-tmb/T1-F1/image.png"),
+            FileUrl
+        );
+        assert_eq!(
+            production("https://enterprise.slack.com/files-pri/T1/F1/x?token=t"),
+            FileUrl
+        );
+        assert_eq!(
+            production("https://slack-files.com/files-pri/T1/F1/x"),
+            FileUrl
+        );
+        // Sign-in redirects answer the CDN host's root path.
+        assert_eq!(
+            production("https://team.slack.com/?redir=x"),
+            SigninRedirect
+        );
+        assert_eq!(production("https://slack.com/"), SigninRedirect);
+        // Off the CDN, wrong routes, and malformed shapes are refused.
+        assert_eq!(
+            production("https://evil.example.invalid/files-pri/T1/x"),
+            NotCdnUrl
+        );
+        assert_eq!(
+            production("https://files.slack.com/api/chat.postMessage"),
+            NotCdnUrl
+        );
+        assert_eq!(production("https://files.slack.com/files-pri"), NotCdnUrl);
+        assert_eq!(production("https://files.slack.com/files-pri/"), NotCdnUrl);
+        assert_eq!(
+            production("https://user:pass@files.slack.com/files-pri/T1/x"),
+            Unsafe
+        );
+        assert_eq!(production("http://files.slack.com/files-pri/T1/x"), Unsafe);
+        assert_eq!(
+            production("https://files.slack.com:8443/files-pri/T1/x"),
+            Unsafe
+        );
+        // Traversal is rejected after URL normalization folds dot segments.
+        for path in ["/files-pri/T1/../../etc/passwd", "/files-pri/T1/.."] {
+            let raw = format!("https://files.slack.com{path}");
+            let url = reqwest::Url::parse(&raw).unwrap();
+            assert_ne!(classify_slack_file_url(&url, false), FileUrl, "{path}");
+        }
+        // The raw path check rejects dot and encoded-dot segments even before
+        // URL parsing would normalize them away.
+        assert!(!is_slack_file_path("/files-pri/T1/."));
+        assert!(!is_slack_file_path("/files-pri/T1/.."));
+        assert!(!is_slack_file_path("/files-pri/../x"));
+        assert!(!is_slack_file_path("/files-pri/%2e%2e/x"));
+        assert!(!is_slack_file_path("/files-pri/%2E/x"));
+        // Backslashes read as separators, parameters are dropped, and repeated
+        // separators collapse the way Slack's router reads them.
+        assert!(is_slack_file_path("/files-pri/T1//x"));
+        assert!(is_slack_file_path("//files-pri//T1//x"));
+        assert!(is_slack_file_path("/files-pri\\T1\\x"));
+        assert!(is_slack_file_path("/files-pri/T1;x/y"));
+        assert!(!is_slack_file_path("/files-pri"));
+        assert!(!is_slack_file_path("/files-pri/"));
+        assert!(!is_slack_file_path("/webapp-files-pri/T1/x"));
+
+        // Loopback URLs are accepted only for the loopback test client.
+        let loopback = |raw: &str| {
+            let url = reqwest::Url::parse(raw).unwrap();
+            classify_slack_file_url(&url, true)
+        };
+        assert_eq!(loopback("http://127.0.0.1:39201/files-pri/T1/x"), FileUrl);
+        assert_eq!(loopback("https://[::1]:39201/files-pri/T1/x"), FileUrl);
+        assert_eq!(loopback("http://example.invalid/files-pri/T1/x"), Unsafe);
+        assert_eq!(loopback("ftp://127.0.0.1/files-pri/T1/x"), Unsafe);
+    }
+
+    #[test]
+    fn percent_decoding_leaves_invalid_escapes_as_written() {
+        assert_eq!(percent_decode_lossy("plain"), "plain");
+        assert_eq!(percent_decode_lossy("%41%42"), "AB");
+        assert_eq!(percent_decode_lossy("%2f%2F"), "//");
+        assert_eq!(percent_decode_lossy("%zz"), "%zz");
+        assert_eq!(percent_decode_lossy("100%"), "100%");
+        assert_eq!(percent_decode_lossy("%e2%9c%93"), "✓");
+        assert_eq!(percent_decode_lossy("%ff"), "\u{fffd}");
     }
 }

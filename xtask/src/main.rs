@@ -13,10 +13,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod ci;
+mod licenses;
 mod package;
 mod sbom;
 
 use crate::ci::CiError;
+use crate::licenses::LicensesCommand;
 use crate::package::PackageCommand;
 use crate::sbom::{SbomCommand, VerifySbomCommand};
 
@@ -41,6 +43,11 @@ Subcommands:
                        release inputs.
   verify-sbom          Verify a CycloneDX 1.5/1.6 SBOM against the
                        telemetry, Python, and Node.js dependency policy.
+  third-party-licenses
+                       Generate the deterministic
+                       THIRD_PARTY_LICENSES.txt inventory for the hermes
+                       release binary from the pinned cargo metadata
+                       output.
   package              Package the hermes release archive, staged SBOM,
                        and checksums for one target.
   workspace-version    Read a [workspace.package] field of the workspace
@@ -71,14 +78,25 @@ Options (verify-sbom):
   --self-test               run the built-in fixture suite
   --help                    print this help
 
+Options (third-party-licenses):
+  --target <TRIPLE>         Rust target triple (required)
+  --metadata <PATH>         cargo metadata output filtered for the target (required)
+  --output <PATH>           output path, or - for standard output [default: -]
+  --help                    print this help
+
 Options (package):
   --binary <PATH>            release binary built for the target (required)
   --sbom <PATH>              generated sbom.cdx.json (required)
+  --licenses <PATH>          generated THIRD_PARTY_LICENSES.txt (required)
   --target <TRIPLE>          Rust target triple (required)
   --version <VERSION>        workspace release version (required)
   --dist <PATH>              output directory [default: dist]
   --license <PATH>           license file [default: LICENSE]
+  --notice <PATH>            notice file [default: NOTICE]
   --readme <PATH>            readme file [default: README.md]
+  --upstream-attribution <PATH>
+                             upstream attribution file [default:
+                             UPSTREAM_ATTRIBUTION.md]
   --skills-root <PATH>       skills tree bundled as share/hermes/skills/
                              [default: skills]
   --optional-skills-root <PATH>
@@ -143,6 +161,9 @@ fn run(arguments: &[String]) -> Result<(), Failure> {
     match subcommand.as_str() {
         "sbom" => sbom::run(&parse_sbom_args(rest)?).map_err(Failure::Fatal),
         "verify-sbom" => sbom::run_verify(&parse_verify_sbom_args(rest)?).map_err(Failure::Fatal),
+        "third-party-licenses" => {
+            licenses::run(&parse_licenses_args(rest)?).map_err(Failure::Fatal)
+        }
         "package" => package::run(&parse_package_args(rest)?).map_err(Failure::Fatal),
         "workspace-version"
         | "release-manifest"
@@ -271,6 +292,60 @@ fn parse_sbom_args(tokens: &[String]) -> Result<SbomCommand, Failure> {
     })
 }
 
+/// Parses the `third-party-licenses` subcommand options, mirroring the
+/// `sbom` subcommand's flags and defaults.
+fn parse_licenses_args(tokens: &[String]) -> Result<LicensesCommand, Failure> {
+    // The reference parser exits successfully wherever --help appears.
+    if tokens
+        .iter()
+        .any(|token| token == "--help" || token == "-h")
+    {
+        print!("{USAGE}");
+        std::process::exit(0);
+    }
+    let mut target: Option<String> = None;
+    let mut metadata: Option<PathBuf> = None;
+    let mut output = String::from("-");
+
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        index += 1;
+        let (flag, inline_value) = match token.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (token, None),
+        };
+        match flag {
+            "--target" => target = Some(take_value(flag, inline_value, tokens, &mut index)?),
+            "--metadata" => {
+                metadata = Some(PathBuf::from(take_value(
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?));
+            }
+            "--output" => output = take_value(flag, inline_value, tokens, &mut index)?,
+            _ => return Err(Failure::Usage(format!("unrecognized argument `{token}`"))),
+        }
+    }
+    let Some(target) = target else {
+        return Err(Failure::Usage(
+            "missing required option `--target`".to_owned(),
+        ));
+    };
+    let Some(metadata) = metadata else {
+        return Err(Failure::Usage(
+            "missing required option `--metadata`".to_owned(),
+        ));
+    };
+    Ok(LicensesCommand {
+        target,
+        metadata,
+        output,
+    })
+}
+
 /// Parses the `verify-sbom` subcommand arguments: one SBOM path or
 /// `--self-test`.
 fn parse_verify_sbom_args(tokens: &[String]) -> Result<VerifySbomCommand, Failure> {
@@ -319,11 +394,14 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
     }
     let mut binary: Option<PathBuf> = None;
     let mut sbom: Option<PathBuf> = None;
+    let mut licenses: Option<PathBuf> = None;
     let mut target: Option<String> = None;
     let mut version: Option<String> = None;
     let mut dist = PathBuf::from("dist");
     let mut license = PathBuf::from("LICENSE");
+    let mut notice = PathBuf::from("NOTICE");
     let mut readme = PathBuf::from("README.md");
+    let mut upstream_attribution = PathBuf::from("UPSTREAM_ATTRIBUTION.md");
     let mut skills_root = PathBuf::from("skills");
     let mut optional_skills_root = PathBuf::from("optional-skills");
     let mut locales_root = PathBuf::from("locales");
@@ -354,6 +432,14 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
                     &mut index,
                 )?));
             }
+            "--licenses" => {
+                licenses = Some(PathBuf::from(take_value(
+                    flag,
+                    inline_value,
+                    tokens,
+                    &mut index,
+                )?));
+            }
             "--target" => target = Some(take_value(flag, inline_value, tokens, &mut index)?),
             "--version" => version = Some(take_value(flag, inline_value, tokens, &mut index)?),
             "--dist" => {
@@ -362,8 +448,15 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
             "--license" => {
                 license = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
             }
+            "--notice" => {
+                notice = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+            }
             "--readme" => {
                 readme = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
+            }
+            "--upstream-attribution" => {
+                upstream_attribution =
+                    PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
             }
             "--skills-root" => {
                 skills_root = PathBuf::from(take_value(flag, inline_value, tokens, &mut index)?);
@@ -391,6 +484,11 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
             "missing required option `--sbom`".to_owned(),
         ));
     };
+    let Some(licenses) = licenses else {
+        return Err(Failure::Usage(
+            "missing required option `--licenses`".to_owned(),
+        ));
+    };
     let Some(target) = target else {
         return Err(Failure::Usage(
             "missing required option `--target`".to_owned(),
@@ -404,11 +502,14 @@ fn parse_package_args(tokens: &[String]) -> Result<PackageCommand, Failure> {
     Ok(PackageCommand {
         binary,
         sbom,
+        licenses,
         target,
         version,
         dist,
         license,
+        notice,
         readme,
+        upstream_attribution,
         skills_root,
         optional_skills_root,
         locales_root,
@@ -470,6 +571,22 @@ mod tests {
 
     fn package_usage_error(list: &[&str]) -> String {
         match parse_package_args(&tokens(list)) {
+            Err(Failure::Usage(message)) => message,
+            Ok(_) | Err(Failure::Fatal(_) | Failure::Retryable(_)) => {
+                panic!("expected a usage error")
+            }
+        }
+    }
+
+    fn parsed_licenses(list: &[&str]) -> LicensesCommand {
+        match parse_licenses_args(&tokens(list)) {
+            Ok(command) => command,
+            Err(failure) => panic!("parse failed: {}", failure.message()),
+        }
+    }
+
+    fn licenses_usage_error(list: &[&str]) -> String {
+        match parse_licenses_args(&tokens(list)) {
             Err(Failure::Usage(message)) => message,
             Ok(_) | Err(Failure::Fatal(_) | Failure::Retryable(_)) => {
                 panic!("expected a usage error")
@@ -605,6 +722,7 @@ mod tests {
     fn dispatches_subcommands() {
         assert!(run(&tokens(&["sbom", "--target"])).is_err());
         assert!(run(&tokens(&["verify-sbom"])).is_err());
+        assert!(run(&tokens(&["third-party-licenses", "--target"])).is_err());
         assert!(run(&tokens(&["package", "--target"])).is_err());
         assert!(run(&tokens(&["unknown"])).is_err());
         assert!(run(&tokens(&[])).is_err());
@@ -642,11 +760,74 @@ mod tests {
     }
 
     #[test]
+    fn parses_licenses_flags_and_inline_values() {
+        let command = parsed_licenses(&[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--metadata=metadata.json",
+            "--output",
+            "THIRD_PARTY_LICENSES.txt",
+        ]);
+        assert_eq!(command.target, "x86_64-unknown-linux-gnu");
+        assert_eq!(command.metadata, PathBuf::from("metadata.json"));
+        assert_eq!(command.output, "THIRD_PARTY_LICENSES.txt");
+    }
+
+    #[test]
+    fn fills_licenses_defaults() {
+        let command = parsed_licenses(&[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--metadata",
+            "metadata.json",
+        ]);
+        assert_eq!(command.output, "-");
+    }
+
+    #[test]
+    fn rejects_licenses_missing_required_options() {
+        assert_eq!(
+            licenses_usage_error(&["--metadata", "metadata.json"]),
+            "missing required option `--target`"
+        );
+        assert_eq!(
+            licenses_usage_error(&["--target", "x86_64-unknown-linux-gnu"]),
+            "missing required option `--metadata`"
+        );
+    }
+
+    #[test]
+    fn rejects_licenses_unknown_and_option_like_arguments() {
+        assert_eq!(
+            licenses_usage_error(&[
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--metadata",
+                "metadata.json",
+                "--verbose"
+            ]),
+            "unrecognized argument `--verbose`"
+        );
+        assert_eq!(
+            licenses_usage_error(&[
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--metadata",
+                "metadata.json",
+                "--output"
+            ]),
+            "option `--output` requires a value"
+        );
+    }
+
+    #[test]
     fn parses_package_flags_and_inline_values() {
         let command = parsed_package(&[
             "--binary",
             "target/release/hermes",
             "--sbom=sbom.cdx.json",
+            "--licenses",
+            "THIRD_PARTY_LICENSES.txt",
             "--target",
             "x86_64-unknown-linux-gnu",
             "--version",
@@ -655,8 +836,12 @@ mod tests {
             "release",
             "--license",
             "COPYING",
+            "--notice",
+            "NOTICE.txt",
             "--readme",
             "INTRO.md",
+            "--upstream-attribution",
+            "ATTRIBUTION.md",
             "--skills-root",
             "packaged-skills",
             "--optional-skills-root",
@@ -668,11 +853,17 @@ mod tests {
         ]);
         assert_eq!(command.binary, PathBuf::from("target/release/hermes"));
         assert_eq!(command.sbom, PathBuf::from("sbom.cdx.json"));
+        assert_eq!(command.licenses, PathBuf::from("THIRD_PARTY_LICENSES.txt"));
         assert_eq!(command.target, "x86_64-unknown-linux-gnu");
         assert_eq!(command.version, "0.1.0");
         assert_eq!(command.dist, PathBuf::from("release"));
         assert_eq!(command.license, PathBuf::from("COPYING"));
+        assert_eq!(command.notice, PathBuf::from("NOTICE.txt"));
         assert_eq!(command.readme, PathBuf::from("INTRO.md"));
+        assert_eq!(
+            command.upstream_attribution,
+            PathBuf::from("ATTRIBUTION.md")
+        );
         assert_eq!(command.skills_root, PathBuf::from("packaged-skills"));
         assert_eq!(
             command.optional_skills_root,
@@ -689,6 +880,8 @@ mod tests {
             "hermes",
             "--sbom",
             "sbom.cdx.json",
+            "--licenses",
+            "THIRD_PARTY_LICENSES.txt",
             "--target",
             "x86_64-unknown-linux-gnu",
             "--version",
@@ -696,7 +889,12 @@ mod tests {
         ]);
         assert_eq!(command.dist, PathBuf::from("dist"));
         assert_eq!(command.license, PathBuf::from("LICENSE"));
+        assert_eq!(command.notice, PathBuf::from("NOTICE"));
         assert_eq!(command.readme, PathBuf::from("README.md"));
+        assert_eq!(
+            command.upstream_attribution,
+            PathBuf::from("UPSTREAM_ATTRIBUTION.md")
+        );
         assert_eq!(command.skills_root, PathBuf::from("skills"));
         assert_eq!(
             command.optional_skills_root,
@@ -709,19 +907,68 @@ mod tests {
     #[test]
     fn rejects_package_missing_required_options() {
         assert_eq!(
-            package_usage_error(&["--sbom", "s", "--target", "t", "--version", "v"]),
+            package_usage_error(&[
+                "--sbom",
+                "s",
+                "--licenses",
+                "l",
+                "--target",
+                "t",
+                "--version",
+                "v"
+            ]),
             "missing required option `--binary`"
         );
         assert_eq!(
-            package_usage_error(&["--binary", "b", "--target", "t", "--version", "v"]),
+            package_usage_error(&[
+                "--binary",
+                "b",
+                "--licenses",
+                "l",
+                "--target",
+                "t",
+                "--version",
+                "v"
+            ]),
             "missing required option `--sbom`"
         );
         assert_eq!(
-            package_usage_error(&["--binary", "b", "--sbom", "s", "--version", "v"]),
+            package_usage_error(&[
+                "--binary",
+                "b",
+                "--sbom",
+                "s",
+                "--target",
+                "t",
+                "--version",
+                "v"
+            ]),
+            "missing required option `--licenses`"
+        );
+        assert_eq!(
+            package_usage_error(&[
+                "--binary",
+                "b",
+                "--sbom",
+                "s",
+                "--licenses",
+                "l",
+                "--version",
+                "v"
+            ]),
             "missing required option `--target`"
         );
         assert_eq!(
-            package_usage_error(&["--binary", "b", "--sbom", "s", "--target", "t"]),
+            package_usage_error(&[
+                "--binary",
+                "b",
+                "--sbom",
+                "s",
+                "--licenses",
+                "l",
+                "--target",
+                "t"
+            ]),
             "missing required option `--version`"
         );
     }

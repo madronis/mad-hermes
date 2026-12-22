@@ -3668,7 +3668,12 @@ pub(crate) fn build_gateway_slack_socket(
     secrets: &SecretScope,
     approval_broker: &Arc<GatewayApprovalBroker>,
 ) -> HermesResult<Option<Arc<SlackSocketRunner>>> {
-    build_gateway_slack_socket_inner(secrets, approval_broker, None)
+    build_gateway_slack_socket_inner(
+        secrets,
+        approval_broker,
+        None,
+        hermes_gateway::DEFAULT_MAX_INBOUND_MEDIA_BYTES,
+    )
 }
 
 fn build_gateway_slack_socket_with_native_turns(
@@ -3676,11 +3681,13 @@ fn build_gateway_slack_socket_with_native_turns(
     approval_broker: &Arc<GatewayApprovalBroker>,
     agent: &Arc<AIAgent>,
     controls: &Arc<TurnControls>,
+    max_inbound_media_bytes: u64,
 ) -> HermesResult<Option<Arc<SlackSocketRunner>>> {
     build_gateway_slack_socket_inner(
         secrets,
         approval_broker,
         Some((Arc::clone(agent), Arc::clone(controls))),
+        max_inbound_media_bytes,
     )
 }
 
@@ -3688,6 +3695,7 @@ fn build_gateway_slack_socket_inner(
     secrets: &SecretScope,
     approval_broker: &Arc<GatewayApprovalBroker>,
     native_turns: Option<(Arc<AIAgent>, Arc<TurnControls>)>,
+    max_inbound_media_bytes: u64,
 ) -> HermesResult<Option<Arc<SlackSocketRunner>>> {
     let Some(app_token) = secrets.get_respecting_empty("SLACK_APP_TOKEN") else {
         return Ok(None);
@@ -3721,8 +3729,9 @@ fn build_gateway_slack_socket_inner(
             let bot_user_id = secrets
                 .get_respecting_empty("SLACK_BOT_USER_ID")
                 .map_or_default(|value| value.trim().to_owned());
-            dispatcher =
-                dispatcher.with_native_turns(Arc::new(handler), Arc::new(delivery), bot_user_id)?;
+            dispatcher = dispatcher
+                .with_native_turns(Arc::new(handler), Arc::new(delivery), bot_user_id)?
+                .with_inbound_media_cap(max_inbound_media_bytes);
             tracing::info!("enabled native Slack events and slash commands");
         } else {
             tracing::info!(
@@ -3944,6 +3953,7 @@ async fn serve_gateway_loaded(
         &approval_broker,
         &runtime.agent,
         &controls,
+        config.max_inbound_media_bytes,
     )?;
     drop(pairing_secret);
     // Every served gateway requires authentication. A configured bearer token

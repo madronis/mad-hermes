@@ -267,7 +267,7 @@ fn generate(command: &SbomCommand, files: &InputText<'_>) -> Result<Generated, S
 }
 
 /// Reads a file as UTF-8 text.
-fn read_text(path: &Path) -> Result<String, String> {
+pub(crate) fn read_text(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
 }
 
@@ -361,7 +361,7 @@ fn serial_number(version: &str, target: &str, lock_sha256: &str) -> String {
 }
 
 /// Parses the `cargo metadata` document, rejecting non-objects.
-fn parse_metadata(text: &str, source: &Path) -> Result<Value, String> {
+pub(crate) fn parse_metadata(text: &str, source: &Path) -> Result<Value, String> {
     let document: Value = serde_json::from_str(text)
         .map_err(|error| format!("cannot parse {} as JSON: {error}", source.display()))?;
     if !document.is_object() {
@@ -371,35 +371,49 @@ fn parse_metadata(text: &str, source: &Path) -> Result<Value, String> {
 }
 
 /// Package facts extracted from `cargo metadata` output.
-struct MetadataIndex {
+pub(crate) struct MetadataIndex {
     /// Package entries in document order.
-    entries: Vec<PackageEntry>,
+    pub(crate) entries: Vec<PackageEntry>,
     /// Maps a package id to its index in `entries`.
     by_id: HashMap<String, usize>,
 }
 
 impl MetadataIndex {
     /// Looks up a package by id.
-    fn entry(&self, id: &str) -> Option<&PackageEntry> {
+    pub(crate) fn entry(&self, id: &str) -> Option<&PackageEntry> {
         self.by_id.get(id).map(|position| &self.entries[*position])
     }
 }
 
-/// One package entry extracted from `cargo metadata` output.
-struct PackageEntry {
+/// One package entry extracted from `cargo metadata` output. The SBOM
+/// itself consumes only the identity and binary fields; the
+/// third-party license inventory reads the license, repository, source,
+/// and authors fields of the same shared index.
+pub(crate) struct PackageEntry {
     /// Unique package id used by the resolve graph.
-    id: String,
+    pub(crate) id: String,
     /// Package name.
-    name: String,
+    pub(crate) name: String,
     /// Package version.
-    version: String,
+    pub(crate) version: String,
     /// Whether one of the package targets is a `bin` named after the
     /// release binary.
-    builds_binary: bool,
+    pub(crate) builds_binary: bool,
+    /// SPDX license expression the package manifest declares, when the
+    /// manifest carries one as a string.
+    pub(crate) license: Option<String>,
+    /// Repository URL the package manifest declares, when the manifest
+    /// carries one as a string.
+    pub(crate) repository: Option<String>,
+    /// Source URL the package was resolved from; `None` marks a
+    /// workspace path package.
+    pub(crate) source: Option<String>,
+    /// Manifest authors in document order.
+    pub(crate) authors: Vec<String>,
 }
 
 /// Validates and indexes the metadata `packages` array.
-fn metadata_packages(document: &Value, source: &Path) -> Result<MetadataIndex, String> {
+pub(crate) fn metadata_packages(document: &Value, source: &Path) -> Result<MetadataIndex, String> {
     let Some(packages) = document
         .get("packages")
         .and_then(Value::as_array)
@@ -431,6 +445,8 @@ fn metadata_packages(document: &Value, source: &Path) -> Result<MetadataIndex, S
                 &format!("has a package without name or version ({package_id})"),
             ));
         };
+        reject_control_characters(name, "name", package_id, source)?;
+        reject_control_characters(version, "version", package_id, source)?;
         if by_id.contains_key(package_id) {
             return Err(fail(
                 source,
@@ -443,9 +459,93 @@ fn metadata_packages(document: &Value, source: &Path) -> Result<MetadataIndex, S
             name: name.to_owned(),
             version: version.to_owned(),
             builds_binary: provides_binary(package),
+            license: package_string_field(package, "license", package_id, source)?,
+            repository: package_string_field(package, "repository", package_id, source)?,
+            source: package_string_field(package, "source", package_id, source)?,
+            authors: package_authors(package, package_id, source)?,
         });
     }
     Ok(MetadataIndex { entries, by_id })
+}
+
+/// Reads a package string field, failing closed on malformed values:
+/// the field may be absent or JSON null (nothing declared), any present
+/// non-null value must be a control-character-free JSON string, and a
+/// number, boolean, array, or object is an error instead of silently
+/// reading as "nothing declared".
+fn package_string_field(
+    package: &Value,
+    key: &str,
+    package_id: &str,
+    source: &Path,
+) -> Result<Option<String>, String> {
+    match package.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            reject_control_characters(value, key, package_id, source)?;
+            if value.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(value.clone()))
+            }
+        }
+        Some(_) => Err(fail(
+            source,
+            &format!("has a non-string {key} field for package {package_id}"),
+        )),
+    }
+}
+
+/// Fails closed when a package metadata string carries any control
+/// character (C0 or C1, including `\r`, `\n`, `\t`, and `\0`): the
+/// name, version, license, repository, authors, and source fields are
+/// rendered into the plain-text third-party license inventory, so
+/// adversarial metadata must never forge line endings, field lines,
+/// or package headers.
+fn reject_control_characters(
+    value: &str,
+    field: &str,
+    package_id: &str,
+    source: &Path,
+) -> Result<(), String> {
+    if value.chars().any(char::is_control) {
+        return Err(fail(
+            source,
+            &format!("has a control character in the {field} field for package {package_id}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Reads a package's manifest authors, failing closed on a malformed
+/// list or on any control character in an author. An absent or null
+/// list is an empty author set.
+fn package_authors(
+    package: &Value,
+    package_id: &str,
+    source: &Path,
+) -> Result<Vec<String>, String> {
+    match package.get("authors") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(authors)) => {
+            let mut parsed = Vec::new();
+            for author in authors {
+                let Some(author) = author.as_str() else {
+                    return Err(fail(
+                        source,
+                        &format!("has a non-string author for package {package_id}"),
+                    ));
+                };
+                reject_control_characters(author, "authors", package_id, source)?;
+                parsed.push(author.to_owned());
+            }
+            Ok(parsed)
+        }
+        Some(_) => Err(fail(
+            source,
+            &format!("has a non-array authors list for package {package_id}"),
+        )),
+    }
 }
 
 /// Whether a package target is a `bin` named after the release binary.
@@ -468,7 +568,10 @@ fn provides_binary(package: &Value) -> bool {
 
 /// Resolves the SBOM root: the package building the release binary,
 /// or by fallback name when no package builds it.
-fn find_root_binary_package(index: &MetadataIndex, source: &Path) -> Result<usize, String> {
+pub(crate) fn find_root_binary_package(
+    index: &MetadataIndex,
+    source: &Path,
+) -> Result<usize, String> {
     let by_binary: Vec<usize> = index
         .entries
         .iter()
@@ -510,7 +613,7 @@ fn find_root_binary_package(index: &MetadataIndex, source: &Path) -> Result<usiz
 /// Node ids are validated up front; each node's dependency edges are
 /// validated lazily as the walk reaches them. Any unclassifiable
 /// dependency kind fails closed.
-fn resolved_runtime_ids(
+pub(crate) fn resolved_runtime_ids(
     document: &Value,
     root_id: &str,
     source: &Path,
@@ -2242,6 +2345,50 @@ checksum = "1111111111111111111111111111111111111111111111111111111111111111"
 ]}"#;
         let error = expect_error(metadata, LOCK_BASE, MANIFEST, TOOLCHAIN);
         assert_eq!(error, "metadata.json has duplicate package id 'root'");
+    }
+
+    #[test]
+    fn rejects_non_string_and_control_character_package_fields() {
+        let non_string_license = r#"{
+  "packages": [
+    {"id": "root", "name": "hermes", "version": "0.1.0", "license": 42, "targets": [{"kind": ["bin"], "name": "hermes"}]}
+  ],
+  "resolve": {"nodes": [{"id": "root", "deps": []}]}
+}"#;
+        assert_eq!(
+            expect_error(non_string_license, LOCK_BASE, MANIFEST, TOOLCHAIN),
+            "metadata.json has a non-string license field for package root"
+        );
+        let non_string_source = r#"{
+  "packages": [
+    {"id": "root", "name": "hermes", "version": "0.1.0", "source": [], "targets": [{"kind": ["bin"], "name": "hermes"}]}
+  ],
+  "resolve": {"nodes": [{"id": "root", "deps": []}]}
+}"#;
+        assert_eq!(
+            expect_error(non_string_source, LOCK_BASE, MANIFEST, TOOLCHAIN),
+            "metadata.json has a non-string source field for package root"
+        );
+        let control_character_name = r#"{
+  "packages": [
+    {"id": "root", "name": "her\rmes", "version": "0.1.0", "targets": [{"kind": ["bin"], "name": "hermes"}]}
+  ],
+  "resolve": {"nodes": [{"id": "root", "deps": []}]}
+}"#;
+        assert_eq!(
+            expect_error(control_character_name, LOCK_BASE, MANIFEST, TOOLCHAIN),
+            "metadata.json has a control character in the name field for package root"
+        );
+        let control_character_authors = r#"{
+  "packages": [
+    {"id": "root", "name": "hermes", "version": "0.1.0", "authors": ["Evil\r\nAuthor"], "targets": [{"kind": ["bin"], "name": "hermes"}]}
+  ],
+  "resolve": {"nodes": [{"id": "root", "deps": []}]}
+}"#;
+        assert_eq!(
+            expect_error(control_character_authors, LOCK_BASE, MANIFEST, TOOLCHAIN),
+            "metadata.json has a control character in the authors field for package root"
+        );
     }
 
     #[test]
