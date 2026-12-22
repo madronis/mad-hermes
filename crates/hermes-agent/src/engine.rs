@@ -18,6 +18,7 @@ use hermes_core::{
     SessionMetadata, TerminalBackendKind, TokenUsage, ToolCall, truncate_head_tail,
 };
 use hermes_providers::MAX_PENDING_TOOL_CALLS;
+use hermes_providers::TurnFastRetryState;
 use hermes_providers::catalog::ModelCatalog;
 use hermes_providers::diagnostics::{
     ProviderFailureClass, ProviderTurnTracker, TurnTrace, TurnTraceGuard, current_provider_turn,
@@ -2490,6 +2491,9 @@ impl AIAgent {
         let mut next_reply_segment = 2_u64;
         let mut turn_checkpoint: Option<CheckpointInfo> = None;
         let mut checkpoint_attempted = false;
+        let turn_fast_retry = (delegation_depth == 0
+            && is_attended_platform(&session.platform))
+        .then(|| Arc::new(TurnFastRetryState::new()));
 
         while iterations < max_iterations {
             Self::ensure_not_cancelled(&cancel)?;
@@ -2512,6 +2516,7 @@ impl AIAgent {
                     messages.clone(),
                     self.tool_definitions(),
                     completion_cancel,
+                    turn_fast_retry.clone(),
                 ),
             )
             .await??;
@@ -2644,7 +2649,13 @@ impl AIAgent {
             let completion_cancel = cancel.clone();
             let response = Self::await_with_cancel(
                 &mut cancel,
-                self.complete(session_id, messages.clone(), Vec::new(), completion_cancel),
+                self.complete(
+                    session_id,
+                    messages.clone(),
+                    Vec::new(),
+                    completion_cancel,
+                    turn_fast_retry.clone(),
+                ),
             )
             .await??;
             iterations = iterations.saturating_add(1);
@@ -3481,8 +3492,18 @@ impl AIAgent {
         messages: Vec<Message>,
         tools: Vec<ToolDefinition>,
         cancel: watch::Receiver<bool>,
+        turn_fast_retry: Option<Arc<TurnFastRetryState>>,
     ) -> HermesResult<ChatResponse> {
         let model = self.current_model();
+        let service_tier = self
+            .config
+            .config
+            .agent
+            .service_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|tier| !tier.is_empty())
+            .map(str::to_owned);
         let request = ChatRequest {
             max_tokens: self.effective_max_tokens(&model),
             model,
@@ -3493,6 +3514,8 @@ impl AIAgent {
             reasoning_effort: self.config.config.reasoning_effort.clone(),
             thinking_budget: self.config.config.thinking_budget,
             tool_choice: None,
+            service_tier,
+            watched_turn_fast_retry: turn_fast_retry,
         };
         let (sender, mut receiver) = mpsc::channel::<StreamChunk>(128);
         let agent = self.clone();
@@ -4964,6 +4987,18 @@ fn alias_expanded_tool_policy(policy: &[(String, ToolVerb)]) -> Vec<(String, Too
         }
     }
     expanded
+}
+
+/// Whether a session platform has a person watching the turn as it runs.
+///
+/// Only attended interactive surfaces may retry an edge error page sooner than
+/// a provider's long `Retry-After`. Cron, messaging transports, webhook
+/// callers, delegated children, and unknown surfaces stay on the normal wait.
+fn is_attended_platform(platform: &str) -> bool {
+    matches!(
+        platform.trim().to_ascii_lowercase().as_str(),
+        "cli" | "tui" | "acp" | "desktop" | "web" | "local"
+    )
 }
 
 /// Whether `raw` could contain a `tools` mapping key without decoding YAML.
@@ -7785,6 +7820,41 @@ mod tests {
         (agent, dir)
     }
 
+    fn agent_with_recorded_provider(
+        config: HermesConfig,
+        registry: ToolRegistry,
+        responses: Vec<ChatResponse>,
+    ) -> (AIAgent, Arc<MockProvider>, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let home = HermesHome::new(dir.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let background = Arc::new(super::BackgroundProcessRegistry::new(&workspace));
+        let skills = Arc::new(super::SkillManager::new(&home, Vec::new()));
+        let provider = Arc::new(MockProvider::new(responses));
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        let agent = AIAgent::new(
+            AgentConfig {
+                config,
+                context_window: 32_768,
+                workspace_root: workspace,
+                home,
+            },
+            provider_dyn,
+            Arc::new(registry),
+            Arc::new(StateStore::open_in_memory().unwrap()),
+            skills,
+            Arc::new(SecretScope::in_memory()),
+            Arc::new(AllowAllApprovalHandler),
+            Arc::new(NullTerminal),
+            background,
+            Vec::new(),
+        )
+        .unwrap();
+        (agent, provider, dir)
+    }
+
     fn assert_provider_safe_tool_sequence(messages: &[Message]) {
         assert_eq!(
             messages.first().map(|message| message.role),
@@ -10395,6 +10465,125 @@ mod tests {
         assert_eq!(requests[0].max_tokens, Some(12_345));
         assert_eq!(requests[0].reasoning_effort.as_deref(), Some("high"));
         assert_eq!(requests[0].thinking_budget, Some(4_096));
+    }
+
+    #[tokio::test]
+    async fn completion_forwards_configured_service_tier_and_omits_unset() {
+        for (configured, expected) in [
+            (Some(" priority "), Some("priority")),
+            (Some("   "), None),
+            (None, None),
+        ] {
+            let mut config = HermesConfig::default();
+            config.agent.service_tier = configured.map(str::to_owned);
+            let (agent, provider, _dir) =
+                agent_with_recorded_provider(config, ToolRegistry::new(), vec![stop_response()]);
+            let session = agent.new_session("service-tier", "cli").unwrap();
+            agent
+                .run_turn(&session.id, "hello", watch::channel(false).1)
+                .await
+                .unwrap();
+
+            let requests = provider.recorded_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].service_tier.as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn attended_platform_turns_reuse_one_fast_retry_watcher_per_turn() {
+        for platform in ["cli", "tui", "acp", "desktop", "web", "local", " TUI "] {
+            let mut registry = ToolRegistry::new();
+            registry.register(Arc::new(NamedStubTool("noop")));
+            let mut config = HermesConfig::default();
+            config.approval.mode = ApprovalMode::Yolo;
+            let (agent, provider, _dir) = agent_with_recorded_provider(
+                config,
+                registry,
+                vec![
+                    tool_call_response("fast-retry-1", "noop"),
+                    stop_response(),
+                    stop_response(),
+                ],
+            );
+            let session = agent.new_session("attended-fast-retry", platform).unwrap();
+            agent
+                .run_turn(&session.id, "first", watch::channel(false).1)
+                .await
+                .unwrap();
+            agent
+                .run_turn(&session.id, "second", watch::channel(false).1)
+                .await
+                .unwrap();
+
+            let requests = provider.recorded_requests();
+            assert_eq!(requests.len(), 3, "platform={platform}");
+            let first = requests[0]
+                .watched_turn_fast_retry
+                .as_ref()
+                .unwrap_or_else(|| panic!("first completion must watch, platform={platform}"));
+            let second = requests[1]
+                .watched_turn_fast_retry
+                .as_ref()
+                .unwrap_or_else(|| panic!("second completion must watch, platform={platform}"));
+            assert!(
+                Arc::ptr_eq(first, second),
+                "one turn must reuse its watcher, platform={platform}"
+            );
+            let next_turn = requests[2]
+                .watched_turn_fast_retry
+                .as_ref()
+                .unwrap_or_else(|| panic!("next turn must watch, platform={platform}"));
+            assert!(
+                !Arc::ptr_eq(first, next_turn),
+                "next turn must allocate a fresh watcher, platform={platform}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unattended_platform_turns_do_not_watch_fast_retry() {
+        for platform in [
+            "cron", "telegram", "discord", "slack", "subagent", "webhook",
+        ] {
+            let (agent, provider, _dir) = agent_with_recorded_provider(
+                HermesConfig::default(),
+                ToolRegistry::new(),
+                vec![stop_response()],
+            );
+            let session = agent
+                .new_session("unattended-fast-retry", platform)
+                .unwrap();
+            agent
+                .run_turn(&session.id, "hello", watch::channel(false).1)
+                .await
+                .unwrap();
+
+            let requests = provider.recorded_requests();
+            assert_eq!(requests.len(), 1, "platform={platform}");
+            assert!(
+                requests[0].watched_turn_fast_retry.is_none(),
+                "unattended platform must not watch, platform={platform}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_child_turns_do_not_watch_fast_retry() {
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![stop_response()],
+        );
+        let session = agent.new_session("delegated-fast-retry", "cli").unwrap();
+        agent
+            .run_turn_with_limit(&session.id, "child", watch::channel(false).1, 1, 1)
+            .await
+            .unwrap();
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].watched_turn_fast_retry.is_none());
     }
 
     fn stop_text_response(text: impl Into<String>) -> ChatResponse {

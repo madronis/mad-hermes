@@ -20,6 +20,7 @@ pub mod catalog;
 pub mod credential_reload;
 pub mod diagnostics;
 pub mod failure;
+pub mod fast_mode;
 pub mod llm_http_response;
 pub mod openai;
 pub mod pool;
@@ -42,7 +43,11 @@ pub use catalog::{
 pub use credential_reload::{CredentialReload, FileCredentialReload, SecretStoreCredentialReload};
 pub use failure::{
     ProviderFailureClass, ProviderFailureVerdict, ProviderTurnTracker, RouteAttemptTally,
-    TurnFailureFields,
+    TurnFailureFields, TurnFastRetryState, is_cdn_error_page, should_fast_retry_cdn_error,
+};
+pub use fast_mode::{
+    SERVICE_TIER_PRIORITY, is_official_openai_host, openai_fast_region_allows,
+    resolve_service_tier_eligibility,
 };
 pub use llm_http_response::{
     LLM_HTTP_RESPONSE_HOOK, LlmHttpResponseEvent, LlmHttpResponseObserver,
@@ -1035,6 +1040,8 @@ mod tests {
             reasoning_effort: None,
             thinking_budget: None,
             tool_choice: None,
+            service_tier: None,
+            watched_turn_fast_retry: None,
         }
     }
 

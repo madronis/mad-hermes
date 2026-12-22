@@ -21,7 +21,7 @@ pub mod voice_transcripts;
 pub mod yaml;
 
 pub use config::{
-    A2AConfig, ApprovalConfig, ApprovalMode, AuxiliaryRouteConfig, CompressionConfig,
+    A2AConfig, AgentSection, ApprovalConfig, ApprovalMode, AuxiliaryRouteConfig, CompressionConfig,
     ConfigKeyClassification, DisplayConfig, GatewayConfig, GroupSessionsConfig, HermesConfig,
     McpServerConfig, MemoryConfig, PrivacyConfig, RecallScope, SecurityConfig, TerminalBackendKind,
     TerminalConfig, ToolsetsConfig, UPSTREAM_CONFIG_KEYS, is_known_upstream_config_key,

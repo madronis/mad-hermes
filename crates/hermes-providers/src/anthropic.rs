@@ -15,6 +15,7 @@ use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
 use crate::diagnostics::{ApiAttemptTiming, FirstOutputKind};
+use crate::failure::{is_cdn_error_page, should_fast_retry_cdn_error};
 use crate::llm_http_response::{LlmHttpResponseObserver, notify_llm_http_response};
 use crate::pool::{
     CredentialPool, LIVE_RETRY_WAIT_CAP, RetryConfig, compute_backoff, is_retryable_status,
@@ -47,6 +48,27 @@ pub struct AnthropicProvider {
     cache_ttl: CacheTtl,
     credential_reload: Option<Arc<dyn CredentialReload>>,
     http_response_observer: Option<LlmHttpResponseObserver>,
+}
+
+/// HTTP failure plus the response metadata needed by the per-turn CDN retry.
+struct AttemptFailure {
+    error: ProviderError,
+    status: Option<StatusCode>,
+    content_type: Option<String>,
+    body: String,
+    retry_after: Option<Duration>,
+}
+
+impl AttemptFailure {
+    fn from_error(error: ProviderError) -> Self {
+        Self {
+            error,
+            status: None,
+            content_type: None,
+            body: String::new(),
+            retry_after: None,
+        }
+    }
 }
 
 impl AnthropicProvider {
@@ -133,7 +155,7 @@ impl AnthropicProvider {
         credential: Option<&str>,
         stream_tx: Option<ChunkSender>,
         auth_after_rotation: bool,
-    ) -> Result<ChatResponse, ProviderError> {
+    ) -> Result<ChatResponse, AttemptFailure> {
         let timing = ApiAttemptTiming::new(
             "anthropic",
             model,
@@ -144,14 +166,16 @@ impl AnthropicProvider {
             .await;
         match &result {
             Ok(_) => timing.record_refusal_if_present(),
-            Err(error) => {
-                if auth_after_rotation && provider_status(error) == Some(StatusCode::UNAUTHORIZED) {
+            Err(failure) => {
+                if auth_after_rotation
+                    && provider_status(&failure.error) == Some(StatusCode::UNAUTHORIZED)
+                {
                     timing.failure_as(
-                        error,
+                        &failure.error,
                         crate::diagnostics::ProviderFailureClass::AuthPermanent,
                     );
                 } else {
-                    timing.failure(error);
+                    timing.failure(&failure.error);
                 }
             }
         }
@@ -166,7 +190,7 @@ impl AnthropicProvider {
         credential: Option<&str>,
         stream_tx: Option<ChunkSender>,
         timing: &ApiAttemptTiming,
-    ) -> Result<ChatResponse, ProviderError> {
+    ) -> Result<ChatResponse, AttemptFailure> {
         let active_credential = credential.filter(|value| !value.is_empty());
         let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
         let (validated_url, client) = resolve_and_pin_provider_client(
@@ -178,7 +202,8 @@ impl AnthropicProvider {
             active_credential,
             streaming,
         )
-        .await?;
+        .await
+        .map_err(AttemptFailure::from_error)?;
         let mut request = client
             .post(validated_url)
             .header("anthropic-version", "2023-06-01")
@@ -193,7 +218,8 @@ impl AnthropicProvider {
                 active_credential,
             )
         })
-        .await?;
+        .await
+        .map_err(AttemptFailure::from_error)?;
         timing.headers();
         let status = response.status();
         // Fired before body consumption and the status check so observers see error
@@ -211,23 +237,146 @@ impl AnthropicProvider {
             if matches!(status.as_u16(), 429 | 503 | 529) {
                 timing.advertised_reset(response.headers());
             }
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let header_retry_after = retry_after_delay(response.headers());
             let retry_after = if status == StatusCode::TOO_MANY_REQUESTS {
-                retry_after_delay(response.headers())
+                header_retry_after
             } else {
                 None
             };
             let err_body = read_error_body(response, active_credential, timing).await;
-            return Err(status_error(status, &err_body, retry_after));
+            return Err(AttemptFailure {
+                error: status_error(status, &err_body, retry_after),
+                status: Some(status),
+                content_type,
+                body: err_body,
+                retry_after: header_retry_after,
+            });
         }
         if streaming {
-            parse_stream(model, response, stream_tx, active_credential, timing).await
+            parse_stream(model, response, stream_tx, active_credential, timing)
+                .await
+                .map_err(AttemptFailure::from_error)
         } else {
-            let value = read_bounded_json(response, "Anthropic", active_credential, timing).await?;
+            let value = read_bounded_json(response, "Anthropic", active_credential, timing)
+                .await
+                .map_err(AttemptFailure::from_error)?;
             let parsed = parse_response(model, &value);
             if let Ok(response) = &parsed {
                 timing.response_output(response);
             }
-            parsed
+            parsed.map_err(AttemptFailure::from_error)
+        }
+    }
+
+    async fn rotated_401_credential(
+        &self,
+        status: StatusCode,
+        immediate_401_retry_used: &mut bool,
+        credential: Option<&zeroize::Zeroizing<String>>,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
+        if status != StatusCode::UNAUTHORIZED || *immediate_401_retry_used {
+            return Ok(None);
+        }
+        *immediate_401_retry_used = true;
+        let Some(fresh) =
+            reload_rotated_credential(self.credential_reload.as_ref(), credential, cancel).await?
+        else {
+            return Ok(None);
+        };
+        tracing::info!(
+            provider = "anthropic",
+            "retrying HTTP 401 immediately with a rotated credential"
+        );
+        Ok(Some(fresh))
+    }
+
+    async fn select_credential(
+        &self,
+        rotated_credential: &mut Option<zeroize::Zeroizing<String>>,
+        slept_for_429_cooldown: &mut bool,
+        cooldown_threshold: Duration,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
+        let mut credential = rotated_credential
+            .take()
+            .or_else(|| self.pool.next_key_for_endpoint(&self.endpoint));
+        if credential.is_none()
+            && *slept_for_429_cooldown
+            && let Some(remaining) = self.pool.next_cooldown_remaining(&self.endpoint)
+            && remaining <= cooldown_threshold
+        {
+            sleep_or_cancel(remaining.saturating_add(Duration::from_millis(1)), cancel).await?;
+            credential = self.pool.next_key_for_endpoint(&self.endpoint);
+        }
+        *slept_for_429_cooldown = false;
+        if credential.is_none() && !self.pool.is_empty() {
+            return Err(exhausted_pool_error(&self.pool, &self.endpoint));
+        }
+        Ok(credential)
+    }
+
+    fn should_stop_retrying(
+        &self,
+        status: StatusCode,
+        content_type: Option<&str>,
+        body: &str,
+        attempt: usize,
+        credential: Option<&str>,
+    ) -> bool {
+        let cdn_error_page = is_cdn_error_page(status.as_u16(), content_type, body);
+        if (is_retryable_status(status.as_u16()) || cdn_error_page)
+            && attempt < self.retry.max_retries
+        {
+            return false;
+        }
+        if self.credential_reload.is_none()
+            && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && let Some(key) = credential
+        {
+            let reason = format!("provider rejected credential with HTTP {}", status.as_u16());
+            let relogin_required = status == StatusCode::UNAUTHORIZED;
+            let _ = self.pool.mark_dead_by_key(key, &reason, relogin_required);
+        }
+        true
+    }
+
+    fn retry_delay(
+        &self,
+        request: &ChatRequest,
+        status: StatusCode,
+        content_type: Option<&str>,
+        body: &str,
+        retry_after: Option<Duration>,
+        attempt: usize,
+    ) -> Duration {
+        let fast_retry = request
+            .watched_turn_fast_retry
+            .as_ref()
+            .is_some_and(|state| {
+                should_fast_retry_cdn_error(
+                    state,
+                    status.as_u16(),
+                    content_type,
+                    body,
+                    retry_after,
+                    true,
+                )
+            });
+        if fast_retry {
+            tracing::info!(
+                provider = "anthropic",
+                status = status.as_u16(),
+                "fast retrying a CDN error page once this turn"
+            );
+            Duration::ZERO
+        } else {
+            compute_backoff(&self.retry, attempt)
         }
     }
 
@@ -244,25 +393,14 @@ impl AnthropicProvider {
         let mut slept_for_429_cooldown = false;
         loop {
             ensure_not_cancelled(cancel.as_ref())?;
-            let mut credential = rotated_credential
-                .take()
-                .or_else(|| self.pool.next_key_for_endpoint(&self.endpoint));
-            if credential.is_none()
-                && slept_for_429_cooldown
-                && let Some(remaining) = self.pool.next_cooldown_remaining(&self.endpoint)
-                && remaining <= Duration::from_millis(50)
-            {
-                sleep_or_cancel(
-                    remaining.saturating_add(Duration::from_millis(1)),
+            let credential = self
+                .select_credential(
+                    &mut rotated_credential,
+                    &mut slept_for_429_cooldown,
+                    Duration::from_millis(50),
                     cancel.as_ref(),
                 )
                 .await?;
-                credential = self.pool.next_key_for_endpoint(&self.endpoint);
-            }
-            slept_for_429_cooldown = false;
-            if credential.is_none() && !self.pool.is_empty() {
-                return Err(exhausted_pool_error(&self.pool, &self.endpoint));
-            }
             let result = if let Some(cancel) = cancel.as_ref() {
                 let mut rx = cancel.clone();
                 tokio::select! {
@@ -290,42 +428,44 @@ impl AnthropicProvider {
                 )
                 .await
             };
-            let Err(error) = result else {
-                return result;
+            let failure = match result {
+                Ok(response) => return Ok(response),
+                Err(failure) => failure,
             };
-            let Some(status) = provider_status(&error) else {
-                return Err(error);
+            let Some(status) = failure.status else {
+                return Err(failure.error);
             };
-            if status == StatusCode::UNAUTHORIZED && !immediate_401_retry_used {
-                immediate_401_retry_used = true;
-                if let Some(fresh) = reload_rotated_credential(
-                    self.credential_reload.as_ref(),
+            let error = failure.error;
+            if let Some(fresh) = self
+                .rotated_401_credential(
+                    status,
+                    &mut immediate_401_retry_used,
                     credential.as_ref(),
                     cancel.as_ref(),
                 )
                 .await?
-                {
-                    tracing::info!(
-                        provider = "anthropic",
-                        "retrying HTTP 401 immediately with a rotated credential"
-                    );
-                    rotated_credential = Some(fresh);
-                    continue;
-                }
+            {
+                rotated_credential = Some(fresh);
+                continue;
             }
-            if !is_retryable_status(status.as_u16()) || attempt >= self.retry.max_retries {
-                if self.credential_reload.is_none()
-                    && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                    && let Some(key) = credential.as_deref()
-                {
-                    let reason =
-                        format!("provider rejected credential with HTTP {}", status.as_u16());
-                    let relogin_required = status == StatusCode::UNAUTHORIZED;
-                    let _ = self.pool.mark_dead_by_key(key, &reason, relogin_required);
-                }
+            let content_type = failure.content_type.as_deref();
+            if self.should_stop_retrying(
+                status,
+                content_type,
+                &failure.body,
+                attempt,
+                credential.as_deref().map(String::as_str),
+            ) {
                 return Err(error);
             }
-            let delay = compute_backoff(&self.retry, attempt);
+            let delay = self.retry_delay(
+                request,
+                status,
+                content_type,
+                &failure.body,
+                failure.retry_after,
+                attempt,
+            );
             if status == StatusCode::TOO_MANY_REQUESTS
                 && let Some(key) = credential.as_deref()
             {
@@ -1649,6 +1789,8 @@ mod tests {
             reasoning_effort: None,
             thinking_budget: None,
             tool_choice: None,
+            service_tier: None,
+            watched_turn_fast_retry: None,
         }
     }
 

@@ -2,11 +2,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use hermes_core::{HermesError, Message, TokenUsage};
 use serde_json::Value;
+
+use crate::failure::TurnFastRetryState;
 
 /// Errors produced by language-model provider implementations.
 #[derive(Debug, thiserror::Error)]
@@ -116,6 +118,18 @@ pub struct ChatRequest {
     /// Optional provider-neutral policy controlling tool invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    /// Optional OpenAI service tier requested for this completion.
+    ///
+    /// Providers emit it only when the resolved route is eligible; a
+    /// third-party proxy or a non-fast model drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    /// Per-turn state for the single CDN error-page fast retry.
+    ///
+    /// Shared by every provider request inside one top-level agent turn and
+    /// never serialized or compared as request content.
+    #[serde(skip)]
+    pub watched_turn_fast_retry: Option<Arc<TurnFastRetryState>>,
 }
 
 pub(crate) fn normalized_reasoning_effort(value: Option<&str>) -> Option<String> {

@@ -146,6 +146,8 @@ impl VisionAnalyzeTool {
             reasoning_effort: None,
             thinking_budget: None,
             tool_choice: None,
+            service_tier: None,
+            watched_turn_fast_retry: None,
         };
         let response = match backend.provider.complete(&request, None).await {
             Ok(response) => response,
@@ -304,6 +306,8 @@ transitions. Then answer the following question:\n\n{question}"
             reasoning_effort: None,
             thinking_budget: None,
             tool_choice: None,
+            service_tier: None,
+            watched_turn_fast_retry: None,
         };
         let response = match backend.provider.complete(&request, None).await {
             Ok(response) => response,

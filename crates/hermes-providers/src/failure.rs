@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -914,6 +914,230 @@ fn is_numeric_count(token: &str) -> bool {
     is_plain_number(body)
 }
 
+const CDN_ERROR_SCAN_LIMIT: usize = 8 * 1024;
+
+const CDN_PAGE_MARKERS: [&str; 19] = [
+    "cloudflare",
+    "cf-ray",
+    "cf-error",
+    "akamai",
+    "fastly",
+    "cloudfront",
+    "x-amz-cf-id",
+    "x-cache",
+    "x-served-by",
+    "bad gateway",
+    "gateway time-out",
+    "gateway timeout",
+    "service temporarily unavailable",
+    "service unavailable",
+    "origin is unreachable",
+    "web server is down",
+    "the origin web server",
+    "request could not be satisfied",
+    "error code: 5",
+];
+
+const HTML_PAGE_MARKERS: [&str; 5] = ["<html", "<!doctype html", "<head", "<body", "<title"];
+
+/// Return whether a response is a transient CDN or edge error page.
+///
+/// Detection is limited to server/edge statuses (`>= 500`, excluding the
+/// provider-overload `503`/`529`), a bounded prefix of the body, and either a
+/// structured JSON `cloudflare_error: true` marker or an HTML page with a known
+/// edge-vendor marker. An arbitrarily large response is never fully scanned or
+/// copied, and a JSON string field cannot spoof the structured marker.
+#[must_use]
+pub fn is_cdn_error_page(status: u16, content_type: Option<&str>, body: &str) -> bool {
+    if !(500..600).contains(&status) || matches!(status, 503 | 529) {
+        return false;
+    }
+    let prefix = &body.as_bytes()[..body.len().min(CDN_ERROR_SCAN_LIMIT)];
+    if json_cloudflare_error(prefix) {
+        return true;
+    }
+    if let Some(content_type) = content_type
+        && !is_html_content_type(content_type)
+    {
+        return false;
+    }
+    looks_like_html_page(prefix)
+        && CDN_PAGE_MARKERS
+            .iter()
+            .any(|marker| contains_ascii_ignore_case(prefix, marker.as_bytes()))
+}
+
+fn json_cloudflare_error(prefix: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(prefix) else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text.trim())
+    else {
+        return false;
+    };
+    map.get("cloudflare_error")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        || map
+            .get("error")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|error| error.get("cloudflare_error"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
+fn is_html_content_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim();
+    mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+fn looks_like_html_page(prefix: &[u8]) -> bool {
+    let Some(start) = prefix.iter().position(|byte| !byte.is_ascii_whitespace()) else {
+        return false;
+    };
+    prefix[start] == b'<'
+        && HTML_PAGE_MARKERS
+            .iter()
+            .any(|marker| contains_ascii_ignore_case(prefix, marker.as_bytes()))
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Per-turn accounting for the single fast retry of a CDN error page.
+///
+/// This is owned by one turn and shared through an [`std::sync::Arc`] across
+/// that turn's requests; it is never global, so one turn cannot spend another
+/// turn's retry. The atomic keeps it lock-free and cheap to share.
+#[derive(Debug, Default)]
+pub struct TurnFastRetryState {
+    used: AtomicBool,
+}
+
+impl TurnFastRetryState {
+    /// Create a fresh per-turn tracker.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            used: AtomicBool::new(false),
+        }
+    }
+
+    /// Return whether this turn already spent its fast retry.
+    #[must_use]
+    pub fn used(&self) -> bool {
+        self.used.load(Ordering::SeqCst)
+    }
+
+    /// Return the turn to its initial state.
+    pub fn reset(&self) {
+        self.used.store(false, Ordering::SeqCst);
+    }
+
+    fn try_consume(&self) -> bool {
+        self.used
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
+impl Clone for TurnFastRetryState {
+    fn clone(&self) -> Self {
+        Self {
+            used: AtomicBool::new(self.used()),
+        }
+    }
+}
+
+impl PartialEq for TurnFastRetryState {
+    fn eq(&self, other: &Self) -> bool {
+        self.used() == other.used()
+    }
+}
+
+impl Eq for TurnFastRetryState {}
+
+/// Decide whether a watched turn should make its one fast retry of a CDN page.
+///
+/// The retry fires at most once per turn, only for a watched turn on a genuine
+/// CDN error page. Cloudflare echoes the page's own `retry_after` in a
+/// `Retry-After` header; a header that is absent or exactly equal to the body's
+/// value is that boilerplate. A header that differs from the body's value (or
+/// any header when the body carries no matching value) is the origin's own
+/// cooldown and is honoured without spending the turn's retry.
+pub fn should_fast_retry_cdn_error(
+    state: &TurnFastRetryState,
+    status: u16,
+    content_type: Option<&str>,
+    body: &str,
+    retry_after: Option<Duration>,
+    watched: bool,
+) -> bool {
+    if !watched || state.used() || !is_cdn_error_page(status, content_type, body) {
+        return false;
+    }
+    if let Some(header) = retry_after
+        && body_retry_after(body) != Some(header)
+    {
+        return false;
+    }
+    state.try_consume()
+}
+
+fn body_retry_after(body: &str) -> Option<Duration> {
+    let prefix = &body.as_bytes()[..body.len().min(CDN_ERROR_SCAN_LIMIT)];
+    let text = std::str::from_utf8(prefix).ok()?;
+    if let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_str::<serde_json::Value>(text.trim())
+        && let Some(seconds) = map.get("retry_after")
+        && let Some(duration) = json_seconds(seconds)
+    {
+        return Some(duration);
+    }
+    html_retry_after_hint(text)
+}
+
+fn json_seconds(value: &serde_json::Value) -> Option<Duration> {
+    let seconds = value
+        .as_f64()
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)?;
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+fn html_retry_after_hint(text: &str) -> Option<Duration> {
+    let lower = text.to_ascii_lowercase();
+    let mut search = lower.as_str();
+    while let Some(found) = search.find("retry-after") {
+        let rest = text[found + "retry-after".len()..].trim_start();
+        let rest = rest
+            .strip_prefix(':')
+            .or_else(|| rest.strip_prefix('='))
+            .map_or(rest, str::trim_start);
+        let number: String = rest
+            .chars()
+            .take_while(|character| character.is_ascii_digit() || *character == '.')
+            .collect();
+        if let Ok(seconds) = number.parse::<f64>()
+            && seconds.is_finite()
+            && seconds >= 0.0
+            && let Ok(duration) = Duration::try_from_secs_f64(seconds)
+        {
+            return Some(duration);
+        }
+        search = &lower[found + 1..];
+    }
+    None
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1456,5 +1680,202 @@ mod tests {
         })
         .await;
         assert_eq!(parent.latest_failure().unwrap().failure_attempts, 2);
+    }
+
+    const CLOUDFLARE_PAGE: &str = "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head>\
+<body><h1>502 Bad Gateway</h1><p>cloudflare</p><p>Retry-After: 30</p></body></html>";
+
+    const CLOUDFLARE_PAGE_WITHOUT_RETRY_AFTER: &str = "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head>\
+<body><h1>502 Bad Gateway</h1><p>cloudflare</p></body></html>";
+
+    #[test]
+    fn cdn_error_pages_are_html_server_errors_only() {
+        for status in [502, 504, 520, 522, 530] {
+            assert!(
+                is_cdn_error_page(status, Some("text/html; charset=UTF-8"), CLOUDFLARE_PAGE),
+                "{status}"
+            );
+        }
+        for (status, content_type, body) in [
+            (400, Some("text/html"), CLOUDFLARE_PAGE),
+            (429, Some("text/html"), CLOUDFLARE_PAGE),
+            (503, Some("text/html"), CLOUDFLARE_PAGE),
+            (529, Some("text/html"), CLOUDFLARE_PAGE),
+            (502, Some("application/json"), CLOUDFLARE_PAGE),
+            (502, Some("text/html"), "{\"error\":\"bad gateway\"}"),
+            (502, None, "{\"error\":\"bad gateway\"}"),
+            (
+                502,
+                Some("text/html"),
+                "<html><body>origin ok</body></html>",
+            ),
+            (
+                502,
+                Some("text/html"),
+                "<html><head><title>Error 500</title></head></html>",
+            ),
+        ] {
+            assert!(
+                !is_cdn_error_page(status, content_type, body),
+                "{status} {content_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cloudflare_json_pages_require_the_structured_flag() {
+        for body in [
+            "{\"cloudflare_error\":true,\"retryable\":true,\"retry_after\":60}",
+            "{\"error\":{\"cloudflare_error\":true}}",
+        ] {
+            assert!(
+                is_cdn_error_page(502, Some("application/json"), body),
+                "{body}"
+            );
+        }
+        for body in [
+            "{\"error\":\"cloudflare_error: true\"}",
+            "{\"message\":\"bad gateway 'cloudflare_error': true\"}",
+            "{\"cloudflare_error\":false}",
+        ] {
+            assert!(
+                !is_cdn_error_page(502, Some("application/json"), body),
+                "{body}"
+            );
+        }
+        assert!(!is_cdn_error_page(
+            503,
+            Some("application/json"),
+            "{\"cloudflare_error\":true}"
+        ));
+        assert!(!is_cdn_error_page(
+            529,
+            Some("application/json"),
+            "{\"cloudflare_error\":true}"
+        ));
+    }
+
+    #[test]
+    fn cdn_error_pages_recognize_common_edge_vendors() {
+        for body in [
+            "<html><body>Akamai Reference #18.abc</body></html>",
+            "<html><body>Fastly error: unknown domain</body></html>",
+            "<html><body>CloudFront: request could not be satisfied</body></html>",
+            "<!doctype html><title>Access blocked</title><body>cf-error-details</body>",
+        ] {
+            assert!(is_cdn_error_page(502, Some("text/html"), body), "{body}");
+        }
+    }
+
+    #[test]
+    fn watched_turn_gets_one_fast_retry_of_a_cloudflare_page() {
+        let state = TurnFastRetryState::new();
+        assert!(!state.used());
+        assert!(should_fast_retry_cdn_error(
+            &state,
+            502,
+            Some("text/html"),
+            CLOUDFLARE_PAGE,
+            Some(Duration::from_secs(30)),
+            true,
+        ));
+        assert!(state.used());
+        assert!(!should_fast_retry_cdn_error(
+            &state,
+            522,
+            Some("text/html"),
+            CLOUDFLARE_PAGE,
+            None,
+            true,
+        ));
+        state.reset();
+        assert!(!should_fast_retry_cdn_error(
+            &state,
+            520,
+            Some("text/html"),
+            CLOUDFLARE_PAGE,
+            Some(Duration::from_secs(30)),
+            false,
+        ));
+        assert!(!state.used());
+        assert!(should_fast_retry_cdn_error(
+            &state,
+            520,
+            Some("text/html"),
+            CLOUDFLARE_PAGE,
+            Some(Duration::from_secs(30)),
+            true,
+        ));
+    }
+
+    #[test]
+    fn origin_retry_after_that_differs_from_the_page_is_honoured_without_spending() {
+        let state = TurnFastRetryState::new();
+        assert!(!should_fast_retry_cdn_error(
+            &state,
+            502,
+            Some("text/html"),
+            CLOUDFLARE_PAGE,
+            Some(Duration::from_secs(120)),
+            true,
+        ));
+        assert!(!state.used());
+        assert!(!should_fast_retry_cdn_error(
+            &state,
+            502,
+            Some("text/html"),
+            CLOUDFLARE_PAGE_WITHOUT_RETRY_AFTER,
+            Some(Duration::from_secs(30)),
+            true,
+        ));
+        assert!(!state.used());
+        assert!(should_fast_retry_cdn_error(
+            &state,
+            502,
+            Some("application/json"),
+            "{\"cloudflare_error\":true,\"retry_after\":30}",
+            Some(Duration::from_secs(30)),
+            true,
+        ));
+        assert!(state.used());
+    }
+
+    #[test]
+    fn json_rate_limits_and_server_errors_are_never_fast_retried() {
+        for (status, body) in [
+            (429, "{\"error\":\"rate limit\",\"retry_after\":60}"),
+            (500, "{\"error\":\"internal server error\"}"),
+            (503, "{\"error\":\"overloaded\"}"),
+            (
+                529,
+                "{\"error\":{\"type\":\"overloaded_error\"},\"retry_after\":60}",
+            ),
+        ] {
+            let state = TurnFastRetryState::new();
+            assert!(
+                !should_fast_retry_cdn_error(
+                    &state,
+                    status,
+                    Some("application/json"),
+                    body,
+                    Some(Duration::from_secs(60)),
+                    true,
+                ),
+                "{status}"
+            );
+            assert!(!state.used());
+        }
+    }
+
+    #[test]
+    fn huge_bodies_are_scanned_only_in_a_bounded_prefix() {
+        let mut body = String::from("<html><body>");
+        body.push_str(&"x".repeat(CDN_ERROR_SCAN_LIMIT));
+        body.push_str("cloudflare bad gateway</body></html>");
+        assert!(!is_cdn_error_page(502, Some("text/html"), &body));
+
+        let mut bounded = CLOUDFLARE_PAGE.to_owned();
+        bounded.push_str(&"y".repeat(4 * 1024 * 1024));
+        assert!(is_cdn_error_page(502, Some("text/html"), &bounded));
     }
 }

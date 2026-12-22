@@ -14,6 +14,8 @@ use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
 use crate::diagnostics::{ApiAttemptTiming, FirstOutputKind};
+use crate::failure::{is_cdn_error_page, should_fast_retry_cdn_error};
+use crate::fast_mode::resolve_service_tier_eligibility;
 use crate::llm_http_response::{LlmHttpResponseObserver, notify_llm_http_response};
 use crate::pool::{
     CredentialPool, LIVE_RETRY_WAIT_CAP, RetryConfig, compute_backoff, is_retryable_status,
@@ -45,6 +47,28 @@ pub struct OpenAiCompatibleProvider {
     retry: RetryConfig,
     credential_reload: Option<Arc<dyn CredentialReload>>,
     http_response_observer: Option<LlmHttpResponseObserver>,
+    service_tier_base_url: Option<String>,
+}
+
+/// HTTP failure plus the response metadata needed by the per-turn CDN retry.
+struct AttemptFailure {
+    error: ProviderError,
+    status: Option<StatusCode>,
+    content_type: Option<String>,
+    body: String,
+    retry_after: Option<Duration>,
+}
+
+impl AttemptFailure {
+    fn from_error(error: ProviderError) -> Self {
+        Self {
+            error,
+            status: None,
+            content_type: None,
+            body: String::new(),
+            retry_after: None,
+        }
+    }
 }
 
 impl OpenAiCompatibleProvider {
@@ -73,7 +97,18 @@ impl OpenAiCompatibleProvider {
             retry,
             credential_reload: None,
             http_response_observer: None,
+            service_tier_base_url: None,
         })
+    }
+
+    /// Use a separate route URL when deciding OpenAI service-tier eligibility.
+    ///
+    /// The transport endpoint is unchanged; this only names the route whose
+    /// official-host and regional gates decide whether `service_tier` is sent.
+    #[must_use]
+    pub fn with_service_tier_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.service_tier_base_url = Some(base_url.into());
+        self
     }
 
     /// Provider identifier supplied at construction time.
@@ -110,7 +145,7 @@ impl OpenAiCompatibleProvider {
         credential: Option<&str>,
         stream_tx: Option<ChunkSender>,
         auth_after_rotation: bool,
-    ) -> Result<ChatResponse, ProviderError> {
+    ) -> Result<ChatResponse, AttemptFailure> {
         let timing = ApiAttemptTiming::new(
             &self.name,
             model,
@@ -121,14 +156,16 @@ impl OpenAiCompatibleProvider {
             .await;
         match &result {
             Ok(_) => timing.record_refusal_if_present(),
-            Err(error) => {
-                if auth_after_rotation && provider_status(error) == Some(StatusCode::UNAUTHORIZED) {
+            Err(failure) => {
+                if auth_after_rotation
+                    && provider_status(&failure.error) == Some(StatusCode::UNAUTHORIZED)
+                {
                     timing.failure_as(
-                        error,
+                        &failure.error,
                         crate::diagnostics::ProviderFailureClass::AuthPermanent,
                     );
                 } else {
-                    timing.failure(error);
+                    timing.failure(&failure.error);
                 }
             }
         }
@@ -143,7 +180,7 @@ impl OpenAiCompatibleProvider {
         credential: Option<&str>,
         stream_tx: Option<ChunkSender>,
         timing: &ApiAttemptTiming,
-    ) -> Result<ChatResponse, ProviderError> {
+    ) -> Result<ChatResponse, AttemptFailure> {
         let active_credential = credential.filter(|value| !value.is_empty());
         let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
         let (validated_url, client) = resolve_and_pin_provider_client(
@@ -155,7 +192,8 @@ impl OpenAiCompatibleProvider {
             active_credential,
             streaming,
         )
-        .await?;
+        .await
+        .map_err(AttemptFailure::from_error)?;
         let mut request = client.post(validated_url).json(body);
         if let Some(credential) = active_credential {
             request = request.bearer_auth(credential);
@@ -167,7 +205,8 @@ impl OpenAiCompatibleProvider {
                 active_credential,
             )
         })
-        .await?;
+        .await
+        .map_err(AttemptFailure::from_error)?;
         timing.headers();
         let status = response.status();
         // Fired before body consumption and the status check so observers see error
@@ -185,18 +224,34 @@ impl OpenAiCompatibleProvider {
             if matches!(status.as_u16(), 429 | 503 | 529) {
                 timing.advertised_reset(response.headers());
             }
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let header_retry_after = retry_after_delay(response.headers());
             let retry_after = if status == StatusCode::TOO_MANY_REQUESTS {
-                retry_after_delay(response.headers())
+                header_retry_after
             } else {
                 None
             };
             let err_body = read_error_body(response, active_credential, timing).await;
-            return Err(status_error(status, &err_body, retry_after));
+            return Err(AttemptFailure {
+                error: status_error(status, &err_body, retry_after),
+                status: Some(status),
+                content_type,
+                body: err_body,
+                retry_after: header_retry_after,
+            });
         }
         if streaming {
-            parse_stream(model, response, stream_tx, active_credential, timing).await
+            parse_stream(model, response, stream_tx, active_credential, timing)
+                .await
+                .map_err(AttemptFailure::from_error)
         } else {
-            let value = read_bounded_json(response, "OpenAI", active_credential, timing).await?;
+            let value = read_bounded_json(response, "OpenAI", active_credential, timing)
+                .await
+                .map_err(AttemptFailure::from_error)?;
             let parsed = parse_response(model, &value);
             if let Ok(response) = &parsed {
                 timing.response_output(response);
@@ -212,7 +267,114 @@ impl OpenAiCompatibleProvider {
             {
                 timing.refusal_finish("refusal");
             }
-            parsed
+            parsed.map_err(AttemptFailure::from_error)
+        }
+    }
+
+    async fn rotated_401_credential(
+        &self,
+        status: StatusCode,
+        immediate_401_retry_used: &mut bool,
+        credential: Option<&zeroize::Zeroizing<String>>,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
+        if status != StatusCode::UNAUTHORIZED || *immediate_401_retry_used {
+            return Ok(None);
+        }
+        *immediate_401_retry_used = true;
+        let Some(fresh) =
+            reload_rotated_credential(self.credential_reload.as_ref(), credential, cancel).await?
+        else {
+            return Ok(None);
+        };
+        tracing::info!(
+            provider = %self.name,
+            "retrying HTTP 401 immediately with a rotated credential"
+        );
+        Ok(Some(fresh))
+    }
+
+    async fn select_credential(
+        &self,
+        rotated_credential: &mut Option<zeroize::Zeroizing<String>>,
+        slept_for_429_cooldown: &mut bool,
+        cooldown_threshold: Duration,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
+        let mut credential = rotated_credential
+            .take()
+            .or_else(|| self.pool.next_key_for_endpoint(&self.endpoint));
+        if credential.is_none()
+            && *slept_for_429_cooldown
+            && let Some(remaining) = self.pool.next_cooldown_remaining(&self.endpoint)
+            && remaining <= cooldown_threshold
+        {
+            sleep_or_cancel(remaining.saturating_add(Duration::from_millis(1)), cancel).await?;
+            credential = self.pool.next_key_for_endpoint(&self.endpoint);
+        }
+        *slept_for_429_cooldown = false;
+        if credential.is_none() && !self.pool.is_empty() {
+            return Err(exhausted_pool_error(&self.pool, &self.endpoint));
+        }
+        Ok(credential)
+    }
+
+    fn should_stop_retrying(
+        &self,
+        status: StatusCode,
+        content_type: Option<&str>,
+        body: &str,
+        attempt: usize,
+        credential: Option<&str>,
+    ) -> bool {
+        let cdn_error_page = is_cdn_error_page(status.as_u16(), content_type, body);
+        if (is_retryable_status(status.as_u16()) || cdn_error_page)
+            && attempt < self.retry.max_retries
+        {
+            return false;
+        }
+        if self.credential_reload.is_none()
+            && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && let Some(key) = credential
+        {
+            let reason = format!("provider rejected credential with HTTP {}", status.as_u16());
+            let relogin_required = status == StatusCode::UNAUTHORIZED;
+            let _ = self.pool.mark_dead_by_key(key, &reason, relogin_required);
+        }
+        true
+    }
+
+    fn retry_delay(
+        &self,
+        request: &ChatRequest,
+        status: StatusCode,
+        content_type: Option<&str>,
+        body: &str,
+        retry_after: Option<Duration>,
+        attempt: usize,
+    ) -> Duration {
+        let fast_retry = request
+            .watched_turn_fast_retry
+            .as_ref()
+            .is_some_and(|state| {
+                should_fast_retry_cdn_error(
+                    state,
+                    status.as_u16(),
+                    content_type,
+                    body,
+                    retry_after,
+                    true,
+                )
+            });
+        if fast_retry {
+            tracing::info!(
+                provider = %self.name,
+                status = status.as_u16(),
+                "fast retrying a CDN error page once this turn"
+            );
+            Duration::ZERO
+        } else {
+            compute_backoff(&self.retry, attempt)
         }
     }
 
@@ -222,32 +384,29 @@ impl OpenAiCompatibleProvider {
         stream_tx: Option<ChunkSender>,
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<ChatResponse, ProviderError> {
-        let body = request_body(request)?;
+        let mut body = request_body(request)?;
+        apply_service_tier(
+            &mut body,
+            request,
+            &self.name,
+            self.service_tier_base_url
+                .as_deref()
+                .unwrap_or(&self.endpoint),
+        );
         let mut attempt = 0_usize;
         let mut immediate_401_retry_used = false;
         let mut rotated_credential = None;
         let mut slept_for_429_cooldown = false;
         loop {
             ensure_not_cancelled(cancel.as_ref())?;
-            let mut credential = rotated_credential
-                .take()
-                .or_else(|| self.pool.next_key_for_endpoint(&self.endpoint));
-            if credential.is_none()
-                && slept_for_429_cooldown
-                && let Some(remaining) = self.pool.next_cooldown_remaining(&self.endpoint)
-                && remaining <= Duration::from_millis(5)
-            {
-                sleep_or_cancel(
-                    remaining.saturating_add(Duration::from_millis(1)),
+            let credential = self
+                .select_credential(
+                    &mut rotated_credential,
+                    &mut slept_for_429_cooldown,
+                    Duration::from_millis(5),
                     cancel.as_ref(),
                 )
                 .await?;
-                credential = self.pool.next_key_for_endpoint(&self.endpoint);
-            }
-            slept_for_429_cooldown = false;
-            if credential.is_none() && !self.pool.is_empty() {
-                return Err(exhausted_pool_error(&self.pool, &self.endpoint));
-            }
             let result = if let Some(cancel) = cancel.as_ref() {
                 let mut rx = cancel.clone();
                 tokio::select! {
@@ -275,42 +434,44 @@ impl OpenAiCompatibleProvider {
                 )
                 .await
             };
-            let Err(error) = result else {
-                return result;
+            let failure = match result {
+                Ok(response) => return Ok(response),
+                Err(failure) => failure,
             };
-            let Some(status) = provider_status(&error) else {
-                return Err(error);
+            let Some(status) = failure.status else {
+                return Err(failure.error);
             };
-            if status == StatusCode::UNAUTHORIZED && !immediate_401_retry_used {
-                immediate_401_retry_used = true;
-                if let Some(fresh) = reload_rotated_credential(
-                    self.credential_reload.as_ref(),
+            let error = failure.error;
+            if let Some(fresh) = self
+                .rotated_401_credential(
+                    status,
+                    &mut immediate_401_retry_used,
                     credential.as_ref(),
                     cancel.as_ref(),
                 )
                 .await?
-                {
-                    tracing::info!(
-                        provider = %self.name,
-                        "retrying HTTP 401 immediately with a rotated credential"
-                    );
-                    rotated_credential = Some(fresh);
-                    continue;
-                }
+            {
+                rotated_credential = Some(fresh);
+                continue;
             }
-            if !is_retryable_status(status.as_u16()) || attempt >= self.retry.max_retries {
-                if self.credential_reload.is_none()
-                    && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                    && let Some(key) = credential.as_deref()
-                {
-                    let reason =
-                        format!("provider rejected credential with HTTP {}", status.as_u16());
-                    let relogin_required = status == StatusCode::UNAUTHORIZED;
-                    let _ = self.pool.mark_dead_by_key(key, &reason, relogin_required);
-                }
+            let content_type = failure.content_type.as_deref();
+            if self.should_stop_retrying(
+                status,
+                content_type,
+                &failure.body,
+                attempt,
+                credential.as_deref().map(String::as_str),
+            ) {
                 return Err(error);
             }
-            let delay = compute_backoff(&self.retry, attempt);
+            let delay = self.retry_delay(
+                request,
+                status,
+                content_type,
+                &failure.body,
+                failure.retry_after,
+                attempt,
+            );
             if status == StatusCode::TOO_MANY_REQUESTS
                 && let Some(key) = credential.as_deref()
             {
@@ -417,6 +578,23 @@ pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError
         }
     }
     Ok(Value::Object(body))
+}
+
+fn apply_service_tier(body: &mut Value, request: &ChatRequest, provider: &str, base_url: &str) {
+    let Some(tier) = request
+        .service_tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|tier| !tier.is_empty())
+    else {
+        return;
+    };
+    if resolve_service_tier_eligibility(provider, Some(base_url), &request.model).is_none() {
+        return;
+    }
+    if let Value::Object(map) = body {
+        map.insert("service_tier".to_owned(), json!(tier));
+    }
 }
 
 pub(crate) fn tool_choice_body(choice: &ToolChoice) -> Value {
@@ -1079,6 +1257,7 @@ mod tests {
     use zeroize::Zeroizing;
 
     use crate::credential_reload::FileCredentialReload;
+    use crate::failure::TurnFastRetryState;
     use crate::llm_http_response::{
         LLM_HTTP_RESPONSE_HOOK, LlmHttpResponseEvent, MAX_RESPONSE_HEADER_VALUE_BYTES,
         MAX_RESPONSE_HEADERS, register_llm_http_response_observer,
@@ -1097,10 +1276,16 @@ mod tests {
         replies: Arc<Mutex<VecDeque<StatusCode>>>,
         requests: Arc<AtomicUsize>,
         keys: Arc<Mutex<Vec<String>>>,
+        bodies: Arc<Mutex<Vec<String>>>,
     }
 
-    async fn pool_handler(State(mock): State<MockPool>, headers: HeaderMap) -> impl IntoResponse {
+    async fn pool_handler(
+        State(mock): State<MockPool>,
+        headers: HeaderMap,
+        body: String,
+    ) -> impl IntoResponse {
         mock.requests.fetch_add(1, Ordering::SeqCst);
+        mock.bodies.lock().unwrap().push(body);
         let key = headers
             .get("authorization")
             .and_then(|value| value.to_str().ok())
@@ -1113,12 +1298,16 @@ mod tests {
             .unwrap()
             .pop_front()
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let body = if status == StatusCode::OK {
+        let response_body = if status == StatusCode::OK {
             CHAT_COMPLETION_BODY
         } else {
             "rejected"
         };
-        (status, [("content-type", "application/json")], body)
+        (
+            status,
+            [("content-type", "application/json")],
+            response_body,
+        )
     }
 
     async fn mock_pool(replies: Vec<StatusCode>) -> (MockPool, String) {
@@ -1126,11 +1315,70 @@ mod tests {
             replies: Arc::new(Mutex::new(replies.into())),
             requests: Arc::new(AtomicUsize::new(0)),
             keys: Arc::new(Mutex::new(Vec::new())),
+            bodies: Arc::new(Mutex::new(Vec::new())),
         };
         let app = Router::new()
             .route("/v1/chat/completions", post(pool_handler))
             .with_state(mock.clone());
         (mock, spawn_server(app).await)
+    }
+
+    #[derive(Clone)]
+    struct RetryMock {
+        replies: Arc<Mutex<VecDeque<StatusCode>>>,
+        requests: Arc<AtomicUsize>,
+    }
+
+    const CLOUDFLARE_EDGE_PAGE: &str = "<!DOCTYPE html><html><head><title>520 Web server is down</title></head>\
+<body><h1>520 Web server is down</h1><p>cloudflare</p></body></html>";
+
+    async fn retry_handler(State(mock): State<RetryMock>) -> impl IntoResponse {
+        mock.requests.fetch_add(1, Ordering::SeqCst);
+        let status = mock
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        if status == StatusCode::OK {
+            (
+                status,
+                [("content-type", "application/json")],
+                CHAT_COMPLETION_BODY,
+            )
+        } else {
+            (
+                status,
+                [("content-type", "text/html")],
+                CLOUDFLARE_EDGE_PAGE,
+            )
+        }
+    }
+
+    async fn retry_mock(replies: Vec<StatusCode>) -> (RetryMock, String) {
+        let mock = RetryMock {
+            replies: Arc::new(Mutex::new(replies.into())),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(retry_handler))
+            .with_state(mock.clone());
+        (mock, spawn_server(app).await)
+    }
+
+    fn retry_provider(base_url: &str, base_delay_ms: u64) -> OpenAiCompatibleProvider {
+        OpenAiCompatibleProvider::new(
+            "openai-test",
+            base_url,
+            true,
+            CredentialPool::new(Vec::new()),
+            RetryConfig {
+                max_retries: 5,
+                base_delay_ms,
+                max_delay_ms: base_delay_ms,
+            },
+        )
+        .unwrap()
     }
 
     fn pool_provider(base_url: &str, keys: &[&str]) -> OpenAiCompatibleProvider {
@@ -1162,6 +1410,8 @@ mod tests {
             reasoning_effort: None,
             thinking_budget: None,
             tool_choice: None,
+            service_tier: None,
+            watched_turn_fast_retry: None,
         }
     }
 
@@ -2016,5 +2266,99 @@ mod tests {
                 "credential leaked in {value}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn service_tier_is_sent_only_for_an_eligible_official_openai_route() {
+        let (mock, base) = mock_pool(vec![StatusCode::OK]).await;
+        let provider = OpenAiCompatibleProvider::new(
+            "openai",
+            &base,
+            true,
+            CredentialPool::new(Vec::new()),
+            RetryConfig {
+                max_retries: 0,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+            },
+        )
+        .unwrap()
+        .with_service_tier_base_url("https://api.openai.com/v1");
+        let mut req = request(false);
+        req.model = "gpt-6.1-sol".to_owned();
+        req.service_tier = Some("priority".to_owned());
+        provider.chat_inner(&req, None, None).await.unwrap();
+        let official = {
+            let bodies = mock.bodies.lock().unwrap();
+            serde_json::from_str::<Value>(&bodies[0]).unwrap()
+        };
+        assert_eq!(official.get("service_tier"), Some(&json!("priority")));
+
+        let (proxy_mock, proxy_base) = mock_pool(vec![StatusCode::OK]).await;
+        let proxy = OpenAiCompatibleProvider::new(
+            "custom",
+            &proxy_base,
+            true,
+            CredentialPool::new(Vec::new()),
+            RetryConfig {
+                max_retries: 0,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+            },
+        )
+        .unwrap();
+        proxy.chat_inner(&req, None, None).await.unwrap();
+        let proxied = {
+            let bodies = proxy_mock.bodies.lock().unwrap();
+            serde_json::from_str::<Value>(&bodies[0]).unwrap()
+        };
+        assert!(
+            proxied.get("service_tier").is_none(),
+            "a third-party proxy must not receive a service tier"
+        );
+    }
+
+    #[tokio::test]
+    async fn cdn_error_page_fast_retry_is_once_per_turn_and_never_for_503() {
+        let cdn_520 = StatusCode::from_u16(520).unwrap();
+
+        let (mock, base) = retry_mock(vec![cdn_520, StatusCode::OK]).await;
+        let provider = retry_provider(&base, 1_000);
+        let mut req = request(false);
+        req.watched_turn_fast_retry = Some(Arc::new(TurnFastRetryState::new()));
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            provider.chat_inner(&req, None, None),
+        )
+        .await;
+        assert!(result.is_ok(), "the first CDN page must retry immediately");
+        assert_eq!(mock.requests.load(Ordering::SeqCst), 2);
+
+        let (mock, base) = retry_mock(vec![cdn_520, cdn_520, StatusCode::OK]).await;
+        let provider = retry_provider(&base, 1_000);
+        let mut req = request(false);
+        req.watched_turn_fast_retry = Some(Arc::new(TurnFastRetryState::new()));
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            provider.chat_inner(&req, None, None),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a second CDN page in the same turn must wait for normal backoff"
+        );
+        assert_eq!(mock.requests.load(Ordering::SeqCst), 2);
+
+        let (mock, base) = retry_mock(vec![StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK]).await;
+        let provider = retry_provider(&base, 1_000);
+        let mut req = request(false);
+        req.watched_turn_fast_retry = Some(Arc::new(TurnFastRetryState::new()));
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            provider.chat_inner(&req, None, None),
+        )
+        .await;
+        assert!(result.is_err(), "503 must never fast retry");
+        assert_eq!(mock.requests.load(Ordering::SeqCst), 1);
     }
 }

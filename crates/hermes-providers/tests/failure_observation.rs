@@ -161,6 +161,8 @@ fn request(model: &str, stream: bool) -> ChatRequest {
         reasoning_effort: None,
         thinking_budget: None,
         tool_choice: None,
+        service_tier: None,
+        watched_turn_fast_retry: None,
     }
 }
 

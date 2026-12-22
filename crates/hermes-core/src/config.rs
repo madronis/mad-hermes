@@ -67,6 +67,32 @@ pub enum TerminalBackendKind {
     Vercel,
 }
 
+/// Typed subset of the upstream `agent:` configuration section.
+///
+/// Settings without a Rust consumer remain in [`AgentSection::upstream`] so a
+/// configuration written by a newer upstream release still round-trips
+/// without losing data.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentSection {
+    /// Optional OpenAI fast-mode tier requested for primary completions.
+    ///
+    /// Upstream writes an empty string for the default (`normal`) tier, so
+    /// consumers must trim and reject empty values before requesting it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    /// Upstream `agent.*` settings retained without typed semantics.
+    #[serde(flatten)]
+    pub upstream: BTreeMap<String, serde_json::Value>,
+}
+
+impl AgentSection {
+    /// Return whether this section carries no configured value.
+    fn is_empty(&self) -> bool {
+        self.service_tier.is_none() && self.upstream.is_empty()
+    }
+}
+
 /// Root Hermes configuration loaded from `HERMES_CONFIG_PATH` or `<HERMES_HOME>/config.yaml`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HermesConfig {
@@ -114,6 +140,8 @@ pub struct HermesConfig {
     pub privacy: PrivacyConfig,
     /// Shared group-session recall scope controls.
     pub group_sessions: GroupSessionsConfig,
+    /// Upstream `agent:` runtime settings.
+    pub agent: AgentSection,
     /// Auxiliary side-LLM route overrides (`compression`, `title`, `session_search`, `curator`).
     pub auxiliary: BTreeMap<String, AuxiliaryRouteConfig>,
     /// Upstream auxiliary scalar and known-list controls preserved outside the
@@ -232,6 +260,7 @@ struct HermesConfigSeed {
     toolsets: Option<ToolsetsConfig>,
     privacy: Option<PrivacyConfig>,
     group_sessions: Option<GroupSessionsConfig>,
+    agent: Option<AgentSection>,
     #[serde(default)]
     auxiliary: Option<BTreeMap<String, serde_yaml_ng::Value>>,
     mcp_servers: Option<BTreeMap<String, McpServerConfig>>,
@@ -241,6 +270,7 @@ struct HermesConfigSeed {
 
 /// Top-level keys consumed by [`HermesConfig`] deserialization.
 const TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
+    "agent",
     "api_mode",
     "approval",
     "approvals",
@@ -486,6 +516,7 @@ impl Default for HermesConfig {
             toolsets: ToolsetsConfig::default(),
             privacy: PrivacyConfig::default(),
             group_sessions: GroupSessionsConfig::default(),
+            agent: AgentSection::default(),
             auxiliary: BTreeMap::new(),
             auxiliary_controls: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
@@ -532,6 +563,9 @@ impl Serialize for HermesConfig {
         mapping.serialize_entry("toolsets", &self.toolsets)?;
         mapping.serialize_entry("privacy", &self.privacy)?;
         mapping.serialize_entry("group_sessions", &self.group_sessions)?;
+        if !self.agent.is_empty() {
+            mapping.serialize_entry("agent", &self.agent)?;
+        }
         mapping.serialize_entry(
             "auxiliary",
             &AuxiliarySection {
@@ -2195,6 +2229,7 @@ impl HermesConfig {
             toolsets,
             privacy,
             group_sessions,
+            agent,
             auxiliary,
             mcp_servers,
             upstream,
@@ -2248,6 +2283,7 @@ impl HermesConfig {
             toolsets: toolsets.unwrap_or(defaults.toolsets),
             privacy: privacy.unwrap_or(defaults.privacy),
             group_sessions: group_sessions.unwrap_or(defaults.group_sessions),
+            agent: agent.unwrap_or(defaults.agent),
             auxiliary,
             auxiliary_controls,
             mcp_servers: mcp_servers.unwrap_or(defaults.mcp_servers),
