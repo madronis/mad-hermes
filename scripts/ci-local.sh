@@ -5,7 +5,8 @@
 # Runs the Rust and repository checks that the required CI workflow
 # (.github/workflows/rust-workspace.yml) enforces on Linux:
 #
-#   1. cargo fmt --check for the workspace, xtask, and fuzz
+#   1. cargo fmt --check for the workspace, xtask, and fuzz, and a check that
+#      fuzz/Cargo.lock matches fuzz/Cargo.toml
 #   2. clippy with warnings denied for the workspace and xtask
 #   3. cargo doc --workspace --no-deps --locked with warnings denied
 #   4. the xtask and workspace test suites
@@ -101,6 +102,9 @@ step "cargo fmt --check (workspace, xtask, fuzz)"
 cargo fmt --all --check
 cargo fmt --manifest-path xtask/Cargo.toml --check
 cargo fmt --manifest-path fuzz/Cargo.toml --check
+
+step "cargo metadata --locked (fuzz lockfile is up to date)"
+cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 
 step "cargo clippy --all-targets --locked -- -D warnings (xtask, workspace)"
 cargo clippy --manifest-path xtask/Cargo.toml --all-targets --locked -- -D warnings

@@ -1,7 +1,7 @@
 # Validation and build check for the mdBook documentation site under docs/site/.
 #
-# On every pull request and push touching docs/site/** (or this workflow), it
-# checks that:
+# On every pull request and push touching docs/site/**, xtask/** (which holds
+# the checker), or this workflow, and on manual runs, it checks that:
 #   - docs/site/book.toml parses, points at an existing source directory, and
 #     keeps build-dir in its proper [build] table,
 #   - every chapter listed in docs/site/src/SUMMARY.md resolves to a real,
@@ -23,12 +23,15 @@ on:
   pull_request:
     paths:
       - 'docs/site/**'
+      - 'xtask/**'
       - '.github/workflows/docs.yml'
   push:
     branches: [main]
     paths:
       - 'docs/site/**'
+      - 'xtask/**'
       - '.github/workflows/docs.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -278,7 +278,7 @@ jobs:
             ~/.cargo/git/db
             target
             xtask/target
-          key: cargo-hygiene-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'xtask/Cargo.lock') }}
+          key: cargo-hygiene-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'xtask/Cargo.lock', 'fuzz/Cargo.lock') }}
           restore-keys: |
             cargo-hygiene-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
@@ -286,10 +286,12 @@ jobs:
       - name: Fetch pinned workspace dependencies
         # Populate the registry cache for both the release workspace and the
         # standalone xtask helper workspace so every --offline invocation in
-        # the supply-chain and hygiene gates resolves locally.
+        # the supply-chain and hygiene gates resolves locally. Fetching the
+        # fuzz workspace with --locked fails when its lockfile has drifted.
         run: |
           cargo fetch --locked
           cargo fetch --locked --manifest-path xtask/Cargo.toml
+          cargo fetch --locked --manifest-path fuzz/Cargo.toml
 
       - name: Restore pinned supply-chain tool archives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -387,14 +389,26 @@ jobs:
         run: |
           set -euo pipefail
           zero="0000000000000000000000000000000000000000"
-          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE}" ] && [ -n "${PR_HEAD}" ]; then
-              range="${PR_BASE}..${PR_HEAD}"
-          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "${zero}" ] && [ -n "${PUSH_SHA}" ]; then
-              range="${PUSH_BEFORE}..${PUSH_SHA}"
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+              range=("${PR_BASE:?}..${PR_HEAD:?}")
+          elif [ "${EVENT_NAME}" = "push" ] && [ "${PUSH_BEFORE}" != "${zero}" ] &&
+              git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              range=("${PUSH_BEFORE}..${PUSH_SHA}")
           else
-              range="-1"
+              # A manual run, a new branch, or a force push that dropped the
+              # previous tip: scan the newest commits instead.
+              range=(-n 200 "${PUSH_SHA}")
           fi
-          gitleaks git --config .gitleaks.toml --redact --log-opts="--first-parent ${range}"
+          # gitleaks exits 0 even when git cannot read the range, so resolve
+          # the range first and fail on any error gitleaks reports.
+          commits="$(git rev-list --count --first-parent "${range[@]}")"
+          echo "Commits to scan: ${commits}"
+          report="${RUNNER_TEMP}/gitleaks.log"
+          gitleaks git --config .gitleaks.toml --redact --no-color --log-opts="--first-parent ${range[*]}" 2>&1 | tee "${report}"
+          if grep -qE ' (ERR|FTL) ' "${report}"; then
+              echo "::error::gitleaks reported an error, so not every commit was scanned"
+              exit 1
+          fi
 
       - name: Enforce local repository hygiene gates
         # These mirror scripts/ci-local.sh so CI enforces the exact local

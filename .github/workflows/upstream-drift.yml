@@ -61,7 +61,12 @@ jobs:
           restore-keys: |
             xtask-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
 
-      - name: Compare the pinned merge-base with upstream main
+      - name: Compare the pinned merge-base with the upstream base branch
+        env:
+          # A missing or private repository must fail, not wait for a prompt,
+          # and git has to report errors in English for the match below.
+          GIT_TERMINAL_PROMPT: "0"
+          LC_ALL: C
         run: |
           set -euo pipefail
 
@@ -78,11 +83,12 @@ jobs:
               exit 1
           fi
 
-          # --- Parse the upstream repository and pinned merge-base -------
+          # --- Parse the upstream repository, branch, and merge-base -----
           parsed="$(cargo run --manifest-path xtask/Cargo.toml --locked -- parse-sync-state --file "${state_file}")"
           upstream_repo="$(printf '%s\n' "${parsed}" | sed -n 's/^upstream_repo=//p')"
           pinned_commit="$(printf '%s\n' "${parsed}" | sed -n 's/^commit_sha=//p')"
-          if [ -z "${upstream_repo}" ] || [ -z "${pinned_commit}" ]; then
+          base_branch="$(printf '%s\n' "${parsed}" | sed -n 's/^base_branch=//p')"
+          if [ -z "${upstream_repo}" ] || [ -z "${pinned_commit}" ] || [ -z "${base_branch}" ]; then
               echo "::error::${state_file} does not record a valid upstream sync state"
               exit 1
           fi
@@ -94,39 +100,75 @@ jobs:
               echo "::error::${state_file} does not record a valid 40-hex merge-base commit"
               exit 1
           fi
+          if ! git check-ref-format --branch "${base_branch}" > /dev/null; then
+              echo "::error::${state_file} does not record a valid upstream branch name"
+              exit 1
+          fi
 
-          # --- Fetch upstream main (read-only; nothing is pushed) --------
+          # --- Fetch the upstream branch (read-only; nothing is pushed) ---
           work_dir="$(mktemp -d)"
           cleanup() { rm -rf "${work_dir}"; }
           trap cleanup EXIT
-          git clone --bare --filter=blob:none --no-tags --single-branch --branch main \
-              "https://github.com/${upstream_repo}.git" "${work_dir}/upstream.git"
-          upstream_head="$(git --git-dir="${work_dir}/upstream.git" rev-parse refs/heads/main)"
-
+          upstream_git="${work_dir}/upstream.git"
+          clone_log="${work_dir}/clone.log"
           summary="${GITHUB_STEP_SUMMARY}"
+
+          # Errors that pass on their own. Anything else, such as a missing
+          # repository or branch, fails the run.
+          transient='returned error: (429|5[0-9]{2})|HTTP (429|5[0-9]{2})|rate limit|could not resolve host|failed to connect|connection (timed out|reset|refused)|operation timed out|early EOF|RPC failed|unexpected disconnect'
+          attempt=1
+          while ! git clone --bare --filter=blob:none --no-tags --single-branch --branch "${base_branch}" \
+              "https://github.com/${upstream_repo}.git" "${upstream_git}" 2> "${clone_log}"; do
+              cat "${clone_log}" >&2
+              rm -rf "${upstream_git}"
+              if ! grep -qiE "${transient}" "${clone_log}"; then
+                  echo "::error::cannot clone ${upstream_repo} (branch ${base_branch})"
+                  exit 1
+              fi
+              if [ "${attempt}" -ge 3 ]; then
+                  {
+                      echo "## Upstream drift report"
+                      echo
+                      echo "\`${upstream_repo}\` could not be reached after ${attempt} attempts (rate limit or network error), so drift was not measured. The next scheduled run tries again."
+                  } >> "${summary}"
+                  echo "::warning::${upstream_repo} is unreachable (rate limit or network error); drift was not measured"
+                  exit 0
+              fi
+              sleep "$((attempt * 60))"
+              attempt=$((attempt + 1))
+          done
+          upstream_head="$(git --git-dir="${upstream_git}" rev-parse "refs/heads/${base_branch}")"
+
           {
               echo "## Upstream drift report"
               echo
-              echo "- Upstream repository: \`${upstream_repo}\` (branch \`main\`)"
+              echo "- Upstream repository: \`${upstream_repo}\` (branch \`${base_branch}\`)"
               echo "- Pinned merge-base: \`${pinned_commit}\`"
-              echo "- Upstream \`main\` HEAD: \`${upstream_head}\`"
+              echo "- Upstream \`${base_branch}\` HEAD: \`${upstream_head}\`"
           } >> "${summary}"
 
-          if ! git --git-dir="${work_dir}/upstream.git" cat-file -e "${pinned_commit}^{commit}" 2>/dev/null; then
+          if ! git --git-dir="${upstream_git}" merge-base --is-ancestor "${pinned_commit}" "${upstream_head}"; then
               {
                   echo
-                  echo "The pinned merge-base is no longer present in the upstream repository; the sync state is stale or upstream rewrote history. Re-run the upstream sync flow and update the state file."
+                  echo "The pinned merge-base is not in the history of the upstream branch; the sync state is stale or upstream rewrote history. Re-run the upstream sync flow and update the state file."
               } >> "${summary}"
-              echo "::error::pinned merge-base ${pinned_commit} is not present in ${upstream_repo}"
+              echo "::error::pinned merge-base ${pinned_commit} is not an ancestor of ${upstream_repo}@${base_branch}"
               exit 1
           fi
 
           # --- Compute and report drift -----------------------------------
-          commit_count="$(git --git-dir="${work_dir}/upstream.git" rev-list --count "${pinned_commit}..${upstream_head}")"
-          changed_paths="$(git --git-dir="${work_dir}/upstream.git" diff --name-only "${pinned_commit}" "${upstream_head}")"
+          commit_count="$(git --git-dir="${upstream_git}" rev-list --count "${pinned_commit}..${upstream_head}")"
+          # Without rename detection the comparison needs no file contents, so
+          # the blobless clone is enough.
+          changed_paths="$(git --git-dir="${upstream_git}" diff --name-only --no-renames "${pinned_commit}" "${upstream_head}")"
           changed_count="$(printf '%s\n' "${changed_paths}" | grep -c . || true)"
+          count_under() { printf '%s\n' "${changed_paths}" | grep -c "^$1/" || true; }
+          skills_count="$(count_under skills)"
+          optional_skills_count="$(count_under optional-skills)"
+          locales_count="$(count_under locales)"
+          other_count=$((changed_count - skills_count - optional_skills_count - locales_count))
 
-          echo "Upstream main is ${commit_count} commits ahead of the pinned merge-base (${changed_count} changed paths)."
+          echo "Upstream ${base_branch} is ${commit_count} commits ahead of the pinned merge-base (${changed_count} changed paths)."
 
           {
               echo "- Commits ahead of the pin: **${commit_count}**"
@@ -135,6 +177,13 @@ jobs:
               if [ "${commit_count}" -eq 0 ]; then
                   echo "The port is up to date with the pinned upstream merge-base."
               else
+                  echo "| Area | Changed paths | Follow-up |"
+                  echo "|---|---|---|"
+                  echo "| \`skills/\` | ${skills_count} | Mirror byte for byte |"
+                  echo "| \`optional-skills/\` | ${optional_skills_count} | Mirror byte for byte |"
+                  echo "| \`locales/\` | ${locales_count} | Mirror byte for byte; \`locales/_keys.desktop.json\` stays local |"
+                  echo "| Everything else | ${other_count} | Review for porting; record the outcome in \`UPSTREAM.md\` and \`PARITY.md\` |"
+                  echo
                   echo "### Changed paths since the pin"
                   echo
                   echo '```'

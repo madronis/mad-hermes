@@ -33,8 +33,44 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  # Built in a job of its own, which runs no Rust code. The CI gate tests this
+  # exact bundle and every release archive ships it.
+  dashboard:
+    name: dashboard bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Build dashboard bundle
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload dashboard bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: web/dist/
+          if-no-files-found: error
+          retention-days: 7
+
   ci-gate:
     name: CI gate
+    needs: dashboard
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -58,23 +94,18 @@ jobs:
       - name: Run Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Set up Node.js for dashboard test fixture
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - name: Download the dashboard bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          node-version: 26
-          package-manager-cache: false
-
-      - name: Build dashboard bundle
-        working-directory: web
-        run: |
-          npm ci
-          npx vite build
+          name: web-dist
+          path: web/dist
 
       - name: Run workspace test suite
         run: cargo test --workspace --locked --no-fail-fast
 
   build:
     name: build (${{ matrix.target }})
+    needs: dashboard
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     permissions:
@@ -271,6 +302,23 @@ jobs:
       - name: Enforce SBOM guarantees (fail-closed)
         run: env -u GH_TOKEN -u GITHUB_TOKEN cargo run --manifest-path xtask/Cargo.toml --locked -- verify-sbom sbom.cdx.json
 
+      - name: Download the dashboard bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+
+      # The packager bundles web/dist only when it exists, so a missing bundle
+      # must stop here instead of shipping an archive without the dashboard.
+      - name: Require the dashboard bundle (fail-closed)
+        run: |
+          for file in web/dist/index.html web/dist/theme-init.js; do
+            if [ ! -f "$file" ]; then
+              echo "::error::${file} is missing from the dashboard bundle"
+              exit 1
+            fi
+          done
+
       - name: Package release archive and checksums
         run: |
           if [[ "$TARGET" == *-msvc || "$TARGET" == *-windows-* ]]; then
@@ -335,11 +383,12 @@ jobs:
           fi
           (cd dist && sha256sum hermes-* sbom-*.cdx.json SHA256SUMS-* > SHA256SUMS && sha256sum -c SHA256SUMS)
 
+      # Installed on dry runs too, so a dry run exercises the pinned installer
+      # and cosign release.
       - name: Install cosign
-        if: github.event_name == 'push'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
-          cosign-release: 'v3.1.5'
+          cosign-release: 'v3.1.6'
 
       - name: Keyless-sign all release artifacts (Sigstore OIDC)
         # Only a real tag push writes to the public Rekor transparency log;
@@ -447,10 +496,9 @@ jobs:
           echo "Release tag ${tag} is bound to commit ${run_commit}."
 
       - name: Install cosign
-        if: github.event_name == 'push'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
-          cosign-release: 'v3.1.5'
+          cosign-release: 'v3.1.6'
 
       - name: Download signed release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -518,6 +566,22 @@ jobs:
           else
             echo "All expected archives, SBOMs, checksums, aggregate SHA256SUMS, and signature bundles are present."
           fi
+
+      - name: Assert every archive carries the dashboard (fail-closed)
+        run: |
+          set -euo pipefail
+          for archive in dist/hermes-*.tar.gz dist/hermes-*.zip; do
+            case "$archive" in
+              *.zip) listing="$(unzip -Z1 "$archive")" ;;
+              *) listing="$(tar -tzf "$archive")" ;;
+            esac
+            for member in share/hermes/web/dist/index.html share/hermes/web/dist/theme-init.js; do
+              if ! grep -qxF "$member" <<< "$listing"; then
+                echo "::error::${archive} does not contain ${member}"
+                exit 1
+              fi
+            done
+          done
 
       - name: Enforce SBOM guarantees (fail-closed)
         run: |
