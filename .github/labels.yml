@@ -43,6 +43,14 @@
   color: "0366d6"
   description: "Dependency additions, upgrades, or advisories"
 
+- name: "rust"
+  color: "dea584"
+  description: "Rust workspace crates, toolchain, and Cargo dependency changes"
+
+- name: "web"
+  color: "bfd4f2"
+  description: "Web dashboard (web/) dependencies and changes"
+
 - name: "area:gateway"
   color: "c5def5"
   description: "hermes-gateway: HTTP and WebSocket serving, webhooks, and dashboard API"

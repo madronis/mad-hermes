@@ -398,6 +398,18 @@ What is actually verified, and where — stated precisely:
   exemption record in `supply-chain/` in its `supply-chain` job (included
   in `all-required-checks`) on pull requests and pushes to `main`.
   `./scripts/ci-local.sh` runs them locally when installed.
+- **Automated dependency updates:** the Mend Renovate GitHub App
+  (`.github/renovate.json`) owns every dependency-update pull request:
+  weekly grouped minor/patch batches after a seven-day release cooldown
+  (`minimumReleaseAge`), ungrouped major bumps for manual review,
+  automatic lock-file maintenance disabled fail-closed so transitive
+  refreshes cannot bypass the release cooldown, and immediate ungrouped
+  OSV/GHSA vulnerability remediation (`osvVulnerabilityAlerts`) labeled
+  `security` + `dependencies`. GitHub's Dependabot alerts remain
+  enabled as defense-in-depth detection, but Dependabot opens no pull
+  requests — `.github/dependabot.yml` was removed so the two bots
+  never collide on `Cargo.lock`, `web/package-lock.json`, or
+  `.github/workflows/`.
 - **Workspace invariants:** `#![forbid(unsafe_code)]` in all 17 crates;
   Rust toolchain pinned to `1.100.1` by `rust-toolchain.toml`; CI
   workflow actions pinned by commit SHA.

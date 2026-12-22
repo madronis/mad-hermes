@@ -1,15 +1,13 @@
 name: Workflow security
 
-# zizmor audits the Dependabot configuration as well as the workflows.
+# zizmor audits the GitHub Actions workflows in this repository.
 on:
   pull_request:
     paths:
-      - .github/dependabot.yml
       - .github/workflows/**
   push:
     branches: [main]
     paths:
-      - .github/dependabot.yml
       - .github/workflows/**
   workflow_dispatch:
 

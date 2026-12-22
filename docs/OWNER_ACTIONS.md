@@ -23,6 +23,7 @@ Every owner-supplied value used anywhere in `docs/AUDIT.md` and `docs/LAUNCH_PLA
 | `TODO(owner):github-pages` | Enable GitHub Pages for the docs site | B | Workstream 6, Workstream 7 |
 | `TODO(owner):actions-oidc-policy` | Allowed Actions permissions/OIDC policy for release jobs | B | Workstream 3, Workstream 4 |
 | `TODO(owner):upstream-drift-issues` | Opt-in `issues: write` for `.github/workflows/upstream-drift.yml` | B | Workstream 3 |
+| `TODO(owner):renovate-app` | Install the Mend Renovate GitHub App on `madronis/mad-hermes` so Renovate owns every dependency-update pull request | B | Workstream 3 |
 | `TODO(owner):secondary-maintainer-access` | Second maintainer access for bus-factor continuity | B | Workstream 7 |
 | `TODO(owner):open-ssf-questionnaire` | OpenSSF Best Practices questionnaire completion | B | Workstream 7 |
 | `TODO(owner):first-release-tag` | Approval to push the first stable `vX.Y.Z` release tag (inherited upstream mirror tags such as `v0.21.6`–`v1.0.8` already exist and must be archived or clarified first) | C | Workstream 4, Workstream 7 |
@@ -46,6 +47,11 @@ Every owner-supplied value used anywhere in `docs/AUDIT.md` and `docs/LAUNCH_PLA
 
 - [ ] **Branch protection (`TODO(owner):branch-protection`):** protect `main` with pull requests, at least one review, required check `All required checks pass (v2)` (`rust-workspace.yml:83-98`), no force pushes or deletions, and protected `v*.*.*` tags.
 - [ ] **Private vulnerability reporting (`TODO(owner):private-vuln-reporting`):** enable GitHub private vulnerability reporting/advisories and confirm the security contact from Batch A works.
+- [ ] **Renovate GitHub App (`TODO(owner):renovate-app`):** install the Mend Renovate App so Renovate (`renovate[bot]`) owns every dependency-update pull request, replacing the deleted `.github/dependabot.yml` (one update stream; see `.github/renovate.json`):
+  1. Open `https://github.com/apps/renovate` → **Install** → authorize for the `madronis` account → **Only select repositories** → pick `madronis/mad-hermes` → Install. The App needs no repository secrets and no workflow of its own.
+  2. Verify the **Dependency Dashboard** issue opens on `madronis/mad-hermes` within the first run (it lists pending, grouped, and vulnerability-driven updates and is the single control panel for approving or closing updates).
+  3. Verify the first Renovate pull requests run and pass **`All required checks pass (v2)`** (`rust-workspace.yml`), and verify that workflow-changing Renovate pull requests (touching `.github/workflows/**`) also run and pass **`Workflow security`** (`zizmor.yml`); branch protection on `main` must enforce required checks exactly as for human pull requests.
+  4. In repository **Settings → Code security and analysis**, keep **Dependabot alerts** enabled (defense-in-depth detection alongside Renovate `osvVulnerabilityAlerts`) and disable **Dependabot security updates** so Dependabot never opens dependency pull requests; PR creation is owned solely by Renovate, which applies a seven-day release cooldown to routine updates (with automatic lock-file maintenance disabled fail-closed so transitive refreshes cannot bypass the cooldown) while vulnerability remediation opens immediately, ungrouped.
 - [ ] **GitHub Pages (`TODO(owner):github-pages`):** enable Pages for the docs site after Workstream 6 lands, bound to `TODO(owner):public-domain`.
 - [ ] **Actions OIDC permissions (`TODO(owner):actions-oidc-policy`):** set default `GITHUB_TOKEN` permissions to read-only; allow `id-token: write` and `attestations: write` only for release builds (`release.yml:23-24`), and `contents: write` only for the publish job (`release.yml:507`); restrict allowed Actions to approved pins.
 - [ ] **`issues: write` opt-in (`TODO(owner):upstream-drift-issues`):** approve or deny write access for `.github/workflows/upstream-drift.yml` once Workstream 3 adds it; keep read-only/fail-closed if denied.

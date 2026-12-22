@@ -1,0 +1,127 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    ":semanticCommits",
+    ":dependencyDashboard"
+  ],
+  "timezone": "UTC",
+  "schedule": ["before 07:00 on Monday"],
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "rebaseWhen": "behind-base-branch",
+  "minimumReleaseAge": "7 days",
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "labels": ["security", "dependencies"],
+    "minimumReleaseAge": null,
+    "schedule": ["at any time"]
+  },
+  "lockFileMaintenance": {
+    "enabled": false
+  },
+  "packageRules": [
+    {
+      "description": "Rust major version bumps stay ungrouped for careful manual review.",
+      "matchManagers": ["cargo", "rust-toolchain"],
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": false
+    },
+    {
+      "description": "Group minor and patch updates for the Rust workspace (root manifest, crates/*, and the xtask helper workspace).",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "Rust workspace dependencies (minor & patch)",
+      "labels": ["dependencies", "rust"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps"
+    },
+    {
+      "description": "Keep fuzz harness dependency updates separate from the root workspace group.",
+      "matchManagers": ["cargo"],
+      "matchFileNames": ["fuzz/**"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "Fuzz harness dependencies (minor & patch)",
+      "labels": ["dependencies", "rust"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "fuzz-deps"
+    },
+    {
+      "description": "Security-critical crates keep the seven-day release cooldown for routine updates; vulnerability remediation bypasses it immediately via vulnerabilityAlerts.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": [
+        "rustls*",
+        "ring",
+        "tokio*",
+        "hyper*",
+        "reqwest*",
+        "axum*",
+        "openssl*",
+        "serde*",
+        "rusqlite",
+        "*tungstenite"
+      ],
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": "Group GitHub Actions minor, patch, pin, and digest updates; every action stays pinned to a 40-character commit SHA with a version comment.",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "groupName": "GitHub Actions (minor, patch & digest)",
+      "labels": ["dependencies", "ci"],
+      "semanticCommitType": "ci",
+      "semanticCommitScope": "deps",
+      "pinDigests": true
+    },
+    {
+      "description": "Group web dashboard minor and patch updates.",
+      "matchManagers": ["npm"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "Web dashboard dependencies (minor & patch)",
+      "labels": ["dependencies", "web"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "web-deps"
+    },
+    {
+      "description": "Group Containerfile base-image minor, patch, and digest updates; keep every image digest-pinned.",
+      "matchManagers": ["dockerfile"],
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "groupName": "Container images (minor, patch & digest)",
+      "labels": ["dependencies", "ci"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "container-deps",
+      "pinDigests": true
+    },
+    {
+      "description": "Rust toolchain channel bumps arrive as single-purpose review units (native rust-toolchain manager).",
+      "matchManagers": ["rust-toolchain"],
+      "labels": ["dependencies", "rust"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "toolchain"
+    },
+    {
+      "description": "Version pins tracked by the custom regex manager are CI tool changes.",
+      "matchManagers": ["custom.regex"],
+      "labels": ["dependencies", "ci"],
+      "semanticCommitType": "ci",
+      "semanticCommitScope": "deps"
+    },
+    {
+      "description": "Label monthly lockfile maintenance pull requests.",
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "labels": ["dependencies"]
+    }
+  ],
+  "customManagers": [
+    {
+      "description": "Track the cargo-llvm-cov version pinned for the coverage workflow's taiki-e/install-action tool argument.",
+      "customType": "regex",
+      "managerFilePatterns": [".github/workflows/*.yml"],
+      "matchStrings": ["tool:\\s*cargo-llvm-cov@(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "taiki-e/cargo-llvm-cov",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.+)$"
+    }
+  ]
+}

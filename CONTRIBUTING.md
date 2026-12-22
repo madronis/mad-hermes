@@ -68,6 +68,32 @@ cargo deny check
 `deny.toml` pins the license allowlist and bans known-problematic
 crates; both tools must pass with the advisory database current.
 
+### Automated dependency updates
+
+All dependency-update pull requests are opened by the Mend Renovate
+GitHub App, configured in `.github/renovate.json` (installation is an
+owner action; see `docs/OWNER_ACTIONS.md`, Batch B). Routine minor and
+patch updates arrive weekly in grouped batches behind a seven-day
+release cooldown, major bumps stay ungrouped for manual review,
+automatic lock-file maintenance is disabled fail-closed so transitive
+refreshes cannot bypass the seven-day cooldown, and OSV/GHSA
+vulnerability fixes open immediately, bypassing the cooldown. GitHub Dependabot alerts stay
+enabled as defense-in-depth, but Dependabot opens no update pull
+requests (`dependabot.yml` was removed so the bots never file
+competing PRs).
+
+When reviewing or following up on a Renovate pull request:
+
+- Rust PRs update manifests and `Cargo.lock` together; a new crate
+  version may still need a `cargo vet` follow-up (audit or exemption,
+  `supply-chain/README.md`) before the `All required checks pass (v2)`
+  supply-chain gate goes green.
+- Workflow updates must keep every action pinned to a 40-character
+  commit SHA with its version comment intact; reject a pin that drops
+  either, or `zizmor` and Scorecard will fail.
+- The pinned Rust toolchain (`rust-toolchain.toml`) and the
+  `Containerfile` base images are tracked as their own review units.
+
 ### Release tooling
 
 ```bash
