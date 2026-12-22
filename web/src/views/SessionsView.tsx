@@ -21,6 +21,7 @@ import type {
   UndoSessionResponse,
 } from "@/api/types";
 import { SafeMarkdown } from "@/components/SafeMarkdown";
+import { safeErrorMessage } from "@/lib/errorText";
 import { Alert, Badge, Button, Card, CardContent, CardHeader, CardTitle } from "../ui";
 
 export interface SessionsViewProps {
@@ -209,7 +210,7 @@ export function SessionsView({
       }
       setActionFeedback({
         kind: "error",
-        text: err instanceof Error ? err.message : "Failed to compact session.",
+        text: safeErrorMessage(err, "Failed to compact session."),
       });
     } finally {
       if (actionSeqRef.current === reqSeq) {
@@ -261,7 +262,7 @@ export function SessionsView({
       }
       setActionFeedback({
         kind: "error",
-        text: err instanceof Error ? err.message : "Failed to undo session.",
+        text: safeErrorMessage(err, "Failed to undo session."),
       });
     } finally {
       if (actionSeqRef.current === reqSeq) {
@@ -312,7 +313,7 @@ export function SessionsView({
       }
       setModelFeedback({
         kind: "error",
-        text: err instanceof Error ? err.message : "Failed to switch active model.",
+        text: safeErrorMessage(err, "Failed to switch active model."),
       });
     } finally {
       if (modelSwitchSeqRef.current === reqSeq) {

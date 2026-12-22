@@ -124,7 +124,7 @@ mod tests {
         WriteHalf,
     };
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::{Notify, mpsc, watch};
     use tokio::task::JoinHandle;
     use tokio::time::{sleep, timeout};
     use zeroize::Zeroizing;
@@ -317,6 +317,53 @@ mod tests {
         _dir: TempDir,
         agent: Arc<AIAgent>,
         store: Arc<StateStore>,
+    }
+
+    struct GatedRealAgent {
+        agent: Arc<AIAgent>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for GatedRealAgent {
+        async fn execute_turn(
+            &self,
+            session_id: &SessionId,
+            prompt: &str,
+            events: Option<crate::server::EventSender>,
+            mut cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            self.started.notify_one();
+            tokio::select! {
+                () = self.release.notified() => {}
+                changed = cancel.changed() => {
+                    if changed.is_err() || *cancel.borrow() {
+                        return Err(HermesError::Cancelled(
+                            "gated real-agent turn cancelled".to_owned(),
+                        ));
+                    }
+                }
+            }
+            GatewayAgent::execute_turn(self.agent.as_ref(), session_id, prompt, events, cancel)
+                .await
+        }
+
+        fn uses_blocking_create_session(&self) -> bool {
+            true
+        }
+
+        fn create_session_sync(&self, session_id: &SessionId, platform: &str) -> HermesResult<()> {
+            self.agent.ensure_session(session_id, platform).map(|_| ())
+        }
+
+        fn steer(&self, session_id: &SessionId, text: &str) -> HermesResult<()> {
+            self.agent.try_steer_session(session_id, text)
+        }
+
+        fn streams_events(&self) -> bool {
+            true
+        }
     }
 
     fn scripted_agent_fixture(responses: &[&str]) -> ScriptedAgentFixture {
@@ -3444,37 +3491,103 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_turn_steer_reaches_real_agent_steer_session() {
-        let fixture = scripted_agent_fixture(&["steered reply"]);
+        let fixture = scripted_agent_fixture(&["draft reply", "steered reply"]);
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let gated_agent: Arc<dyn GatewayAgent> = Arc::new(GatedRealAgent {
+            agent: Arc::clone(&fixture.agent),
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
         let pairing = Arc::new(Mutex::new(PairingGate::new(b"steer-pairing").unwrap()));
-        let (router, _store, _controls) = build_router_for_test(
-            fixture.agent.clone(),
-            pairing,
-            None,
-            None,
-            GatewayConfig::default(),
-        )
-        .unwrap();
+        let (router, _store, _controls) =
+            build_router_for_test(gated_agent, pairing, None, None, GatewayConfig::default())
+                .unwrap();
         let (address, server) = spawn_router(router).await;
         let mut client = WsClient::connect(address).await;
+
+        // A brand-new session has no live turn claim and must fail closed.
         client
             .send_text(
                 &json!({
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "turn.steer",
-                    "params": { "session_id": "steer-live", "prompt": "focus on security tests" }
+                    "params": { "session_id": "steer-idle", "prompt": "must not queue" }
                 })
                 .to_string(),
             )
             .await;
         let responses = ws_responses(&mut client, &[1]).await;
+        assert_eq!(responses[0]["error"]["code"], -32009);
+        assert_eq!(
+            responses[0]["error"]["message"],
+            "turn is not accepting steering"
+        );
+
+        client
+            .send_text(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "turn.send",
+                    "params": { "session_id": "steer-live", "prompt": "review the implementation" }
+                })
+                .to_string(),
+            )
+            .await;
+        timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+
+        // The claim is active and its real AIAgent has not returned, so steering is accepted.
+        client
+            .send_text(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "turn.steer",
+                    "params": { "session_id": "steer-live", "prompt": "focus on security tests" }
+                })
+                .to_string(),
+            )
+            .await;
+        let responses = ws_responses(&mut client, &[3]).await;
+        release.notify_one();
         assert_eq!(responses[0]["result"]["queued"], true);
+
+        let responses = ws_responses(&mut client, &[2]).await;
+        assert_eq!(responses[0]["result"]["response"], "steered reply");
         assert_eq!(
             fixture
                 .agent
                 .drain_steers_for(&SessionId("steer-live".to_owned())),
-            vec!["focus on security tests".to_owned()]
+            Vec::<String>::new()
         );
+        assert!(
+            fixture
+                .store
+                .load_messages(&SessionId("steer-live".to_owned()))
+                .unwrap()
+                .iter()
+                .any(|message| message.content == "focus on security tests"),
+            "the active AIAgent turn must consume the steering instruction"
+        );
+
+        // Once the turn has returned and released its claim, late steering fails closed too.
+        client
+            .send_text(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "turn.steer",
+                    "params": { "session_id": "steer-live", "prompt": "too late" }
+                })
+                .to_string(),
+            )
+            .await;
+        let responses = ws_responses(&mut client, &[4]).await;
+        assert_eq!(responses[0]["error"]["code"], -32009);
         server.abort();
     }
 

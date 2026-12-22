@@ -42,7 +42,7 @@ use hermes_skills::{
     LearningCurator, LearningNudgeConfig, SkillManager, build_user_message_injection,
     parse_slash_skill,
 };
-use hermes_storage::StateStore;
+use hermes_storage::{StateStore, is_refused_ask_row};
 use hermes_terminal::{BackgroundProcessRegistry, ExecOutput, ExecRequest, TerminalBackend};
 use hermes_tools::deferred::TOOL_CALL_NAME;
 use hermes_tools::registry::ToolRegistry;
@@ -331,6 +331,16 @@ fn resolve_turn_anchor_index(messages: &[Message], snapshot: &TurnAnchorSnapshot
             && message.created_at == snapshot.created_at
             && message.content == snapshot.content
     })
+}
+
+/// Drop display-only refused-ask rows from a provider-bound transcript.
+///
+/// The turn transcript mirrors stored rows exactly, because compaction and
+/// tool-call repair compare against and rewrite the persisted transcript, so
+/// the exclusion is applied at the request boundary instead of at load time.
+fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
+    messages.retain(|message| !is_refused_ask_row(message));
+    messages
 }
 
 fn capture_failed_turn_notice(messages: &[Message], anchor: &mut TurnAnchor) {
@@ -3819,7 +3829,7 @@ impl AIAgent {
         let request = ChatRequest {
             max_tokens: self.effective_max_tokens(&model),
             model,
-            messages,
+            messages: model_context_messages(messages),
             tools,
             temperature: None,
             stream: self.config.config.display.streaming,
@@ -6283,7 +6293,7 @@ mod tests {
     };
     use hermes_security::{ToolVerb, connector_tool_requires_once_only, extract_connector_effect};
     use hermes_skills::SkillManager;
-    use hermes_storage::StateStore;
+    use hermes_storage::{REFUSED_ASK_DISPLAY_KIND, StateStore, is_refused_ask_row};
     use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend};
     use hermes_tools::deferred::TOOL_CALL_NAME;
     use hermes_tools::registry::ToolRegistry;
@@ -11661,6 +11671,73 @@ mod tests {
         assert_eq!(results[0].tool_call_id.as_deref(), Some(call.id.as_str()));
         assert_eq!(results[0].name.as_deref(), Some(call.name.as_str()));
         assert_eq!(results[0].content, INTERRUPTED_TOOL_OUTPUT);
+    }
+
+    #[tokio::test]
+    async fn ordinary_resume_omits_refused_ask_rows_from_the_model_prompt() {
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![stop_response()],
+        );
+        let session = agent.new_session("refused resume", "cli").unwrap();
+        let system_before = agent.store.load_messages(&session.id).unwrap()[0].clone();
+        agent
+            .store
+            .append_message(&session.id, &Message::user("earlier ask"))
+            .unwrap();
+        agent
+            .store
+            .append_message(
+                &session.id,
+                &Message::assistant("earlier answer", None, Vec::new()),
+            )
+            .unwrap();
+        let mut refused = Message::user("refusedaskmarker body");
+        refused.display_kind = Some(REFUSED_ASK_DISPLAY_KIND.to_owned());
+        agent.store.append_message(&session.id, &refused).unwrap();
+
+        let outcome = agent
+            .run_turn(&session.id, "follow-up ask", watch::channel(false).1)
+            .await
+            .unwrap();
+        assert_eq!(outcome.final_response, "done");
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        let prompt = &requests[0].messages;
+        assert_eq!(prompt[0], system_before);
+        assert_eq!(
+            prompt
+                .iter()
+                .filter(|message| is_refused_ask_row(message))
+                .count(),
+            0
+        );
+        assert_eq!(
+            prompt
+                .iter()
+                .filter(|message| message.content.contains("refusedaskmarker"))
+                .count(),
+            0
+        );
+        assert_eq!(
+            prompt
+                .iter()
+                .map(|message| message.role)
+                .collect::<Vec<_>>(),
+            vec![Role::System, Role::User, Role::Assistant, Role::User]
+        );
+        assert_eq!(prompt[1].content, "earlier ask");
+        assert_eq!(prompt[2].content, "earlier answer");
+        assert!(prompt[3].content.contains("follow-up ask"));
+
+        // The stored transcript keeps the refused ask visible for history reads.
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored.len(), 6);
+        assert!(is_refused_ask_row(&stored[3]));
+        assert_eq!(stored[3].content, "refusedaskmarker body");
+        assert_eq!(stored[5].content, "done");
     }
 
     #[tokio::test]

@@ -1870,6 +1870,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn maybe_compress_never_summarizes_or_anchors_on_refused_ask_rows() {
+        const MIDDLE: &str = "refusedmiddlecompactionmarker";
+        const TAIL: &str = "refusedtailcompactionmarker";
+        // An empty auxiliary reply forces the deterministic fallback excerpt.
+        for (reply, summary_text, note) in [
+            (
+                "AUXILIARY CONTEXT SUMMARY",
+                "AUXILIARY CONTEXT SUMMARY",
+                "provider-assisted",
+            ),
+            (
+                "",
+                "Earlier conversation compacted",
+                "deterministic fallback summary",
+            ),
+        ] {
+            let mut harness = compression_harness();
+            let auxiliary = Arc::new(MockProvider::new(vec![final_response(reply)]));
+            use_compression_provider(&mut harness, auxiliary.clone());
+            let session = harness
+                .agent
+                .new_session("Refused compaction", "cli")
+                .unwrap();
+            seed_history(&harness.store, &session.id, 3);
+            let mut middle = Message::user(format!("{MIDDLE} refused ask body"));
+            middle.display_kind = Some(hermes_storage::REFUSED_ASK_DISPLAY_KIND.to_owned());
+            harness.store.append_message(&session.id, &middle).unwrap();
+            seed_history(&harness.store, &session.id, 2);
+            let mut tail = Message::user(format!("{TAIL} refused ask body"));
+            tail.display_kind = Some(hermes_storage::REFUSED_ASK_DISPLAY_KIND.to_owned());
+            harness.store.append_message(&session.id, &tail).unwrap();
+            let mut messages = harness.store.load_messages(&session.id).unwrap();
+            let tail = messages.last().cloned().unwrap();
+            assert!(hermes_storage::is_refused_ask_row(&tail));
+            let mut compressed = false;
+            let (_cancel_tx, mut cancel) = watch::channel(false);
+
+            harness
+                .agent
+                .maybe_compress(&session.id, &mut messages, &mut compressed, &mut cancel)
+                .await
+                .unwrap();
+
+            assert!(compressed);
+            let requests = auxiliary.recorded_requests();
+            assert_eq!(requests.len(), 1);
+            let prompt = requests[0]
+                .messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(prompt.contains("old user turn 0"));
+            assert!(!prompt.contains(MIDDLE));
+            assert!(!prompt.contains(TAIL));
+
+            let summary_rows: Vec<&Message> = messages
+                .iter()
+                .filter(|message| message.content.contains(summary_text))
+                .collect();
+            assert_eq!(summary_rows.len(), 1);
+            assert!(!hermes_storage::is_refused_ask_row(summary_rows[0]));
+            assert!(!summary_rows[0].content.contains(MIDDLE));
+            assert!(!summary_rows[0].content.contains(TAIL));
+
+            // The compacted refused ask is gone; the retained one stays a
+            // verbatim display-only row that model context filters out.
+            let marked: Vec<&Message> = messages
+                .iter()
+                .filter(|message| {
+                    message.content.contains(MIDDLE) || message.content.contains(TAIL)
+                })
+                .collect();
+            assert_eq!(marked.len(), 1);
+            assert_eq!(marked[0], &tail);
+            assert_eq!(messages.last(), Some(&tail));
+            assert_eq!(harness.store.load_messages(&session.id).unwrap(), messages);
+            let records = harness.store.list_compressions(&session.id).unwrap();
+            assert_eq!(records.len(), 1);
+            assert!(records[0].summary_note.contains(note));
+        }
+    }
+
+    #[tokio::test]
     async fn maybe_compress_below_threshold_does_not_prune_or_add_audit_rows() {
         let harness = TestHarness::new(
             base_config(),

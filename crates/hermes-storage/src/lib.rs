@@ -18,7 +18,8 @@ pub use models::{
 pub use schema::{HERMES_RUST_APPLICATION_ID, SCHEMA_VERSION};
 pub use store::{
     DetachedStoreOutcome, LOCAL_OWNER_PREFIX, LOCAL_SESSION_SOURCES, MAX_WEBHOOK_REPLY_BYTES,
-    StateStore, WebhookEventClaim, WebhookEventStatus,
+    REFUSED_ASK_DISPLAY_KIND, StateStore, WebhookEventClaim, WebhookEventStatus,
+    is_refused_ask_row,
 };
 
 /// Crate version string.

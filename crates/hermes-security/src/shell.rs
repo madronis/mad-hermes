@@ -404,6 +404,10 @@ impl<'a> HeredocScanner<'a> {
         true
     }
 
+    fn is_awaiting_redirect_target(&self) -> bool {
+        self.awaiting_redirect_target || self.awaiting_input_redirect_target
+    }
+
     fn step_unquoted(&mut self, ch: char) -> bool {
         if ch == '\\' {
             self.handle_backslash();
@@ -427,7 +431,9 @@ impl<'a> HeredocScanner<'a> {
             self.taint_current_word();
         }
         if matches!(ch, '\'' | '"') {
-            self.cmd_word.invalidate_if_collecting();
+            if !self.is_awaiting_redirect_target() {
+                self.cmd_word.invalidate_if_collecting();
+            }
             self.taint_current_word();
             self.quote = Some(if ch == '\'' {
                 ScanQuote::Single
@@ -485,7 +491,9 @@ impl<'a> HeredocScanner<'a> {
             self.pos += 1;
             return true;
         }
-        self.cmd_word.push_char(ch);
+        if !self.is_awaiting_redirect_target() {
+            self.cmd_word.push_char(ch);
+        }
         self.push_current_char(ch);
         self.word_start = false;
         self.pos += ch.len_utf8();
@@ -509,7 +517,9 @@ impl<'a> HeredocScanner<'a> {
             return false;
         };
         if tail.starts_with("$'") {
-            self.cmd_word.invalidate_if_collecting();
+            if !self.is_awaiting_redirect_target() {
+                self.cmd_word.invalidate_if_collecting();
+            }
             self.taint_current_word();
             self.quote = Some(ScanQuote::AnsiSingle);
             self.pos += 2;
@@ -517,7 +527,9 @@ impl<'a> HeredocScanner<'a> {
             return true;
         }
         if tail.starts_with("$\"") {
-            self.cmd_word.invalidate_if_collecting();
+            if !self.is_awaiting_redirect_target() {
+                self.cmd_word.invalidate_if_collecting();
+            }
             self.taint_current_word();
             self.quote = Some(ScanQuote::Double);
             self.pos += 2;
@@ -545,7 +557,9 @@ impl<'a> HeredocScanner<'a> {
             }
             return;
         }
-        self.cmd_word.invalidate_if_collecting();
+        if !self.is_awaiting_redirect_target() {
+            self.cmd_word.invalidate_if_collecting();
+        }
         self.taint_current_word();
         self.pos = next_pos + tail.chars().next().map_or(0, char::len_utf8);
         self.word_start = false;
@@ -1011,6 +1025,31 @@ fn assignment_mutates_sensitive_environment(word: &str) -> bool {
     ) || name.starts_with("ld_")
 }
 
+/// Collapse repeated separators and `.` components in a redirect target.
+/// Returns `None` for any `..` component so ambiguous traversal fails closed.
+fn normalize_redirect_target(argument: &str) -> Option<String> {
+    let absolute = argument.starts_with('/');
+    let mut normalized = String::with_capacity(argument.len());
+    if absolute {
+        normalized.push('/');
+    }
+    let mut has_component = false;
+    for component in argument.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => return None,
+            component => {
+                if has_component {
+                    normalized.push('/');
+                }
+                normalized.push_str(&component.to_ascii_lowercase());
+                has_component = true;
+            }
+        }
+    }
+    Some(normalized)
+}
+
 fn redirect_target_is_sensitive(argument: &str) -> bool {
     if argument.is_empty() {
         return true;
@@ -1028,8 +1067,10 @@ fn redirect_target_is_sensitive(argument: &str) -> bool {
         return true;
     }
 
-    let normalized = argument.trim_end_matches('/').to_ascii_lowercase();
-    if normalized.is_empty() {
+    let Some(normalized) = normalize_redirect_target(argument) else {
+        return true;
+    };
+    if normalized.is_empty() || normalized == "/" {
         return true;
     }
     if normalized == "/etc"
@@ -1150,7 +1191,9 @@ fn tee_argument_is_sensitive(argument: &str) -> bool {
         return true;
     }
 
-    let normalized = argument.trim_end_matches('/').to_ascii_lowercase();
+    let Some(normalized) = normalize_redirect_target(argument) else {
+        return true;
+    };
     if normalized.is_empty() {
         return true;
     }
@@ -1860,6 +1903,71 @@ mod tests {
             assert!(
                 !analysis_text(command).contains("rm -rf /"),
                 "benign cat target must blank the body: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_redirections_do_not_become_the_heredoc_reader() {
+        for command in [
+            "< /bin/cat sh <<'EOF'\nrm -rf /\nEOF\n",
+            "<<< cat sh <<'EOF'\nrm -rf /\nEOF\n",
+            "0< /bin/cat sh <<'EOF'\nrm -rf /\nEOF\n",
+            "> cat sh <<'EOF'\nrm -rf /\nEOF\n",
+            "< \"/bin/cat\" sh <<'EOF'\nrm -rf /\nEOF\n",
+            "> 'cat' sh <<'EOF'\nrm -rf /\nEOF\n",
+            "< /bin/cat > /tmp/out sh <<'EOF'\nrm -rf /\nEOF\n",
+            "2>/dev/null < /bin/cat sh <<'EOF'\nrm -rf /\nEOF\n",
+        ] {
+            assert_eq!(
+                literal_heredoc_bodies(command).len(),
+                0,
+                "leading redirect target must not become the command word: {command:?}"
+            );
+            assert!(
+                analysis_text(command).contains("rm -rf /"),
+                "leading redirect target must preserve the payload: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_path_normalization_keeps_sensitive_targets_visible() {
+        for command in [
+            "cat <<'EOF' > //etc/ld.so.preload\nrm -rf /\nEOF\n",
+            "cat <<'EOF' > ///dev/sda\nrm -rf /\nEOF\n",
+            "cat <<'EOF' > /tmp/../etc/ld.so.preload\nrm -rf /\nEOF\n",
+            "tee notes.md > //etc/ld.so.preload <<'EOF'\nrm -rf /\nEOF\n",
+            "cat <<'EOF' > /./etc/shadow\nrm -rf /\nEOF\n",
+        ] {
+            assert_eq!(
+                literal_heredoc_bodies(command).len(),
+                0,
+                "normalized sensitive redirect target must disable blanking: {command:?}"
+            );
+            assert!(
+                analysis_text(command).contains("rm -rf /"),
+                "normalized sensitive redirect target must preserve the payload: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn benign_redirects_keep_literal_heredoc_blanking() {
+        for command in [
+            "< input.txt cat <<'EOF' > notes.md\nrm -rf /\nEOF\n",
+            "cat <<'EOF' > notes.md\nrm -rf /\nEOF\n",
+            "< \"input.txt\" cat <<'EOF' > notes.md\nrm -rf /\nEOF\n",
+            "< /dev/null cat <<'EOF' > notes.md\nrm -rf /\nEOF\n",
+        ] {
+            assert_eq!(
+                literal_heredoc_bodies(command).len(),
+                1,
+                "benign redirects must still blank the literal heredoc: {command:?}"
+            );
+            assert!(
+                !analysis_text(command).contains("rm -rf /"),
+                "benign redirects must still blank the payload: {command:?}"
             );
         }
     }

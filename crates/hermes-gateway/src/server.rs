@@ -3454,6 +3454,7 @@ pub(crate) enum InputAdmission {
 #[derive(Debug)]
 pub(crate) enum InputCancelOutcome {
     InFlight(u64),
+    Returned(u64),
     PreAdmission,
 }
 
@@ -3472,6 +3473,13 @@ struct ActiveTurnSlot {
     cancel: watch::Sender<bool>,
     principal_id: Option<u64>,
     input_id: Option<String>,
+    phase: ActiveTurnPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTurnPhase {
+    Running,
+    Returned,
 }
 
 impl TurnControls {
@@ -3523,6 +3531,7 @@ impl TurnControls {
                 cancel: sender,
                 principal_id,
                 input_id,
+                phase: ActiveTurnPhase::Running,
             },
         );
         drop(active);
@@ -3555,11 +3564,12 @@ impl TurnControls {
         Ok(InputAdmission::Admitted(pair))
     }
 
-    /// Cancel the caller's active turn for `input_id`, or record a pre-admission tombstone
-    /// when no such turn is running. The tombstone key includes the principal so one caller
-    /// can never cancel or pre-cancel another caller's `input_id`; each principal's queue
-    /// is bounded independently, and recording fails closed once the registry already
-    /// tracks tombstones for the maximum number of distinct principals.
+    /// Cancel the caller's active turn for `input_id`, report a matching returned turn without
+    /// changing it, or record a pre-admission tombstone when no matching turn was admitted. The
+    /// tombstone key includes the principal so one caller can never cancel or pre-cancel another
+    /// caller's `input_id`; each principal's queue is bounded independently, and recording fails
+    /// closed once the registry already tracks tombstones for the maximum number of distinct
+    /// principals.
     pub(crate) fn cancel_input_or_tombstone(
         &self,
         session_id: &SessionId,
@@ -3576,8 +3586,11 @@ impl TurnControls {
             && slot.principal_id == Some(principal_id)
             && slot.input_id.as_deref() == Some(input_id)
         {
-            let _ = slot.cancel.send(true);
-            return Ok(InputCancelOutcome::InFlight(slot.generation));
+            if slot.phase == ActiveTurnPhase::Running {
+                let _ = slot.cancel.send(true);
+                return Ok(InputCancelOutcome::InFlight(slot.generation));
+            }
+            return Ok(InputCancelOutcome::Returned(slot.generation));
         }
         drop(active);
         tombstones.record(principal_id, input_id)?;
@@ -3601,7 +3614,7 @@ impl TurnControls {
         let Some(slot) = active.get(session_id) else {
             return false;
         };
-        slot.cancel.send(true).is_ok()
+        slot.phase == ActiveTurnPhase::Running && slot.cancel.send(true).is_ok()
     }
 
     pub(crate) fn begin_shutdown(&self) {
@@ -3622,7 +3635,9 @@ impl TurnControls {
         let Some(slot) = active.get(session_id) else {
             return false;
         };
-        slot.generation == generation && slot.cancel.send(true).is_ok()
+        slot.generation == generation
+            && slot.phase == ActiveTurnPhase::Running
+            && slot.cancel.send(true).is_ok()
     }
 
     /// Return whether any session currently holds an active turn lease.
@@ -3650,7 +3665,11 @@ impl TurnControls {
             Ok(active) => active
                 .get(session_id)
                 .map_or((false, false, shutting_down), |slot| {
-                    (true, *slot.cancel.borrow(), shutting_down)
+                    (
+                        slot.phase == ActiveTurnPhase::Running,
+                        *slot.cancel.borrow(),
+                        shutting_down,
+                    )
                 }),
             Err(_) => (true, true, shutting_down),
         }
@@ -3697,6 +3716,7 @@ impl TurnControls {
                 cancel: sender,
                 principal_id: None,
                 input_id: None,
+                phase: ActiveTurnPhase::Running,
             },
         );
         drop(active);
@@ -3738,6 +3758,29 @@ impl TurnControls {
         Ok(())
     }
 
+    /// Run one steering delivery only while the exact turn is still executing.
+    ///
+    /// The active-turn mutex is also the interrupt mutex. Holding it across `deliver` makes the
+    /// decision atomic with [`ActiveTurn::mark_returned`] and [`ActiveTurn::drop`]: a turn that
+    /// stored its return value, failed, or was cancelled can never accept a queued steer.
+    fn steer_running(
+        &self,
+        session_id: &SessionId,
+        deliver: impl FnOnce() -> HermesResult<()>,
+    ) -> HermesResult<bool> {
+        let active = self.active.lock().map_err(|_| {
+            HermesError::Storage("turn cancellation registry is poisoned".to_owned())
+        })?;
+        let Some(slot) = active.get(session_id) else {
+            return Ok(false);
+        };
+        if slot.phase != ActiveTurnPhase::Running {
+            return Ok(false);
+        }
+        deliver()?;
+        Ok(true)
+    }
+
     fn take_steering(&self, session_id: &SessionId) -> Vec<String> {
         self.steering
             .lock()
@@ -3752,7 +3795,8 @@ impl TurnControls {
 /// A stalled backend `stop_session` must never delay interrupting the turn that
 /// is already running. Returning the original lineage error still tells RPC
 /// callers that durability was not proven, even though live cancellation was
-/// attempted first.
+/// attempted first. Child subagents are always reached, but they never make a
+/// late Stop report that an already-returned parent was interrupted.
 pub(crate) fn cancel_session(
     agent: &Arc<dyn GatewayAgent>,
     controls: &TurnControls,
@@ -3761,8 +3805,7 @@ pub(crate) fn cancel_session(
     let active = controls.cancel(session_id);
     let lineage = agent.stop_session(session_id, "session stop requested");
     match lineage {
-        Ok(children) => Ok(active || children > 0),
-        Err(HermesError::NotFound(_)) => Ok(active),
+        Ok(_) | Err(HermesError::NotFound(_)) => Ok(active),
         Err(error) => Err(error),
     }
 }
@@ -3831,6 +3874,26 @@ pub(crate) struct ActiveTurn {
 impl ActiveTurn {
     pub(crate) const fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Atomically mark that this turn stored its return result.
+    ///
+    /// The slot remains reserved until drop so a following turn cannot overlap final event
+    /// publication, but Stop and steer decisions immediately treat the parent as finished.
+    fn mark_returned(&self) -> bool {
+        let mut active = self
+            .controls
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(slot) = active.get_mut(&self.session_id) else {
+            return false;
+        };
+        if slot.generation != self.generation {
+            return false;
+        }
+        slot.phase = ActiveTurnPhase::Returned;
+        true
     }
 }
 
@@ -4188,7 +4251,7 @@ async fn run_controlled_turn_traced(
             queued.join("\n")
         )
     };
-    let (mut cancel, _active) = match prebooked {
+    let (mut cancel, active) = match prebooked {
         Some(pair) => pair,
         None => controls.begin(session_id.clone())?,
     };
@@ -4225,7 +4288,12 @@ async fn run_controlled_turn_traced(
     // warning would surface in the chat as a spurious failure notice.
     let output = agent
         .execute_turn(&turn_session_id, &prompt, events.clone(), cancel.clone())
-        .await?;
+        .await;
+    // The backend has returned (success, failure, or cancellation). Keep the slot reserved while
+    // final events are emitted, but atomically close it to Stop and steer before doing any of that
+    // work. This is the Rust equivalent of storing a claim's return result before settlement.
+    let _ = active.mark_returned();
+    let output = output?;
 
     if !agent.streams_events() {
         for chunk in stable_chunks(&output.content) {
@@ -6424,9 +6492,16 @@ fn cancelled_input_receipt(
     input_id: &str,
     outcome: &InputCancelOutcome,
 ) -> Value {
-    let (pre_admission, execution_generation) = match outcome {
-        InputCancelOutcome::InFlight(generation) => (false, Some(*generation)),
-        InputCancelOutcome::PreAdmission => (true, None),
+    let (pre_admission, execution_generation, cancelled) = match outcome {
+        InputCancelOutcome::InFlight(generation) => (false, Some(*generation), true),
+        InputCancelOutcome::Returned(generation) => (false, Some(*generation), false),
+        InputCancelOutcome::PreAdmission => (true, None, true),
+    };
+    let outcome_label = if cancelled { "cancelled" } else { "finished" };
+    let cancelled_input_ids = if cancelled {
+        vec![input_id]
+    } else {
+        Vec::new()
     };
     json!({
         "session_id": session_id,
@@ -6434,10 +6509,10 @@ fn cancelled_input_receipt(
         "admission_id": "",
         "sequence": 0,
         "status": "terminal",
-        "outcome": "cancelled",
-        "cancelled": true,
+        "outcome": outcome_label,
+        "cancelled": cancelled,
         "pre_admission": pre_admission,
-        "cancelled_input_ids": [input_id],
+        "cancelled_input_ids": cancelled_input_ids,
         "terminal_input_ids": [input_id],
         "execution_generation": execution_generation,
     })
@@ -6472,15 +6547,18 @@ fn handle_prompt_cancel(
     Ok(cancelled_input_receipt(&session_id, &input_id, &outcome))
 }
 
-fn queue_ws_steering(state: &RuntimeState, session_id: &SessionId, text: &str) -> HermesResult<()> {
-    if state.agent.streams_events() {
-        state.agent.steer(session_id, text)
-    } else {
-        state
-            .agent
-            .steer(session_id, text)
-            .and_then(|()| state.controls.steer(session_id.clone(), text.to_owned()))
-    }
+fn queue_ws_steering(
+    state: &RuntimeState,
+    session_id: &SessionId,
+    text: &str,
+) -> HermesResult<bool> {
+    state.controls.steer_running(session_id, || {
+        state.agent.steer(session_id, text)?;
+        if !state.agent.streams_events() {
+            state.controls.steer(session_id.clone(), text.to_owned())?;
+        }
+        Ok(())
+    })
 }
 
 async fn ws_session_is_stored(state: &RuntimeState, session_id: &SessionId) -> HermesResult<bool> {
@@ -6522,7 +6600,8 @@ async fn handle_session_steer(
         return Ok(json!({ "status": "rejected", "text": rejected_text }));
     }
     match queue_ws_steering(state, session_id, text) {
-        Ok(()) => Ok(json!({ "status": "queued", "text": text })),
+        Ok(true) => Ok(json!({ "status": "queued", "text": text })),
+        Ok(false) => Ok(json!({ "status": "rejected", "text": text })),
         Err(HermesError::Validation(_)) => {
             Ok(json!({ "status": "rejected", "text": rejected_text }))
         }
@@ -6921,7 +7000,8 @@ async fn handle_ws_request(
             {
                 Some(text) if !text.trim().is_empty() => {
                     match queue_ws_steering(state, &session_id, text) {
-                        Ok(()) => Ok(json!({ "session_id": session_id, "queued": true })),
+                        Ok(true) => Ok(json!({ "session_id": session_id, "queued": true })),
+                        Ok(false) => Err((-32009, "turn is not accepting steering".to_owned())),
                         Err(error @ HermesError::Validation(_)) => {
                             Err((-32602, sanitize_hermes_error_message(&error)))
                         }
@@ -12581,6 +12661,65 @@ mod approval_tests {
         assert_eq!(broker.pending_count(), 0);
     }
 
+    // A one-shot deadline decides the value, not the timing: the timer always
+    // fires, and only the denial it produces is asserted.
+    #[tokio::test]
+    async fn parked_approval_fails_closed_to_deny_when_no_answer_arrives() {
+        let broker = GatewayApprovalBroker::with_timeout(Duration::from_millis(50));
+        let session = SessionId("timeout-deny".to_owned());
+        let choice = broker
+            .park(ApprovalRequest::new(
+                session.clone(),
+                "write_file".to_owned(),
+                json!({"path": "/tmp/edit.txt"}),
+                "edit approval request".to_owned(),
+                hermes_security::approval::RiskLevel::Medium,
+            ))
+            .await
+            .unwrap();
+
+        // An unanswered prompt denies at its deadline instead of waiting
+        // forever or failing open.
+        assert_eq!(choice, ApprovalChoice::Deny);
+        assert_eq!(broker.pending_count(), 0);
+        assert!(!broker.respond_for_session(
+            session.as_str(),
+            session.as_str(),
+            ApprovalChoice::ApproveOnce
+        ));
+    }
+
+    #[tokio::test]
+    async fn parked_approval_denies_immediately_when_the_pending_map_is_saturated() {
+        // A deadline far beyond the guard below: if saturation ever waited
+        // for the prompt's own timeout, the guard fails the test instead.
+        let broker = GatewayApprovalBroker::with_timeout(Duration::from_secs(600));
+        let mut live = Vec::new();
+        for index in 0..MAX_PENDING_APPROVALS {
+            live.push(broker.register(format!("saturation-{index}")));
+        }
+
+        let choice = tokio::time::timeout(
+            Duration::from_secs(5),
+            broker.park(ApprovalRequest::new(
+                SessionId("saturation-session".to_owned()),
+                "write_file".to_owned(),
+                json!({"path": "/tmp/edit.txt"}),
+                "edit approval request".to_owned(),
+                hermes_security::approval::RiskLevel::Medium,
+            )),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("parked approval waited for its deadline instead of denying at saturation")
+        })
+        .unwrap();
+
+        assert_eq!(choice, ApprovalChoice::Deny);
+        assert_eq!(broker.pending_count(), MAX_PENDING_APPROVALS);
+        drop(live);
+    }
+
     async fn wait_until_pending(broker: &GatewayApprovalBroker, expected: usize) {
         tokio::time::timeout(Duration::from_secs(2), async {
             while broker.pending_count() < expected {
@@ -12673,6 +12812,92 @@ mod turn_control_tests {
     }
 
     #[test]
+    fn returned_turn_rejects_steer_and_stop_but_stop_still_reaches_children() {
+        let controls = Arc::new(TurnControls::default());
+        let session_id = SessionId("returned-parent".to_owned());
+        let (cancel, active) = controls.begin(session_id.clone()).unwrap();
+        let delivered_steer = AtomicBool::new(false);
+        assert!(active.mark_returned());
+        assert!(
+            !controls
+                .steer_running(&session_id, || {
+                    delivered_steer.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert!(!delivered_steer.load(Ordering::SeqCst));
+
+        let agent = Arc::new(StopAwareAgent::default());
+        *agent.cancel.lock().unwrap() = Some(cancel.clone());
+        let backend: Arc<dyn GatewayAgent> = agent.clone();
+        assert!(!cancel_session(&backend, &controls, &session_id).unwrap());
+        assert!(!*cancel.borrow());
+        assert_eq!(agent.stops.load(Ordering::SeqCst), 1);
+        assert!(
+            !agent
+                .root_was_active_during_lineage_stop
+                .load(Ordering::SeqCst)
+        );
+        drop(active);
+    }
+
+    #[test]
+    fn returned_input_cancel_reports_finished_without_arming_a_tombstone() {
+        let controls = Arc::new(TurnControls::default());
+        let session_id = SessionId("returned-input".to_owned());
+        let Ok(InputAdmission::Admitted((cancel, active))) =
+            controls.begin_input(session_id.clone(), 7, "input-a".to_owned())
+        else {
+            panic!("input must be admitted");
+        };
+        let generation = active.generation();
+        assert!(active.mark_returned());
+
+        assert!(matches!(
+            controls.cancel_input_or_tombstone(&session_id, 7, "input-a"),
+            Ok(InputCancelOutcome::Returned(returned)) if returned == generation
+        ));
+        assert!(!*cancel.borrow());
+        assert_eq!(
+            controls.cancel_tombstones.lock().unwrap().principal_count(),
+            0
+        );
+        let receipt = cancelled_input_receipt(
+            &session_id,
+            "input-a",
+            &InputCancelOutcome::Returned(generation),
+        );
+        assert_eq!(receipt["cancelled"], false);
+        assert_eq!(receipt["outcome"], "finished");
+        assert_eq!(
+            receipt["cancelled_input_ids"].as_array().map(Vec::len),
+            Some(0)
+        );
+        drop(active);
+    }
+
+    #[test]
+    fn failed_or_cancelled_turn_without_a_live_slot_cannot_take_queued_steer() {
+        let controls = Arc::new(TurnControls::default());
+        let session_id = SessionId("terminal-turn".to_owned());
+        let (_cancel, active) = controls.begin(session_id.clone()).unwrap();
+        drop(active);
+
+        let delivered = AtomicBool::new(false);
+        assert!(
+            !controls
+                .steer_running(&session_id, || {
+                    delivered.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert!(!delivered.load(Ordering::SeqCst));
+        assert!(!controls.cancel(&session_id));
+    }
+
+    #[test]
     fn stale_active_turn_drop_preserves_the_newer_generation() {
         let controls = Arc::new(TurnControls::default());
         let session_id = SessionId("shared-session".to_owned());
@@ -12718,16 +12943,25 @@ mod turn_control_tests {
         }
 
         let controls = Arc::new(TurnControls::default());
+        let session_id = SessionId("cancelled-turn".to_owned());
         let (events, mut received) = mpsc::channel(8);
         let result = run_controlled_turn(
             Arc::new(CancelledAgent),
-            controls,
-            SessionId("cancelled-turn".to_owned()),
+            Arc::clone(&controls),
+            session_id.clone(),
             "hello".to_owned(),
             Some(events),
         )
         .await;
         assert!(matches!(result, Err(HermesError::Cancelled(_))));
+        assert!(!controls.cancel(&session_id));
+        assert!(
+            !controls
+                .steer_running(&session_id, || {
+                    panic!("cancelled turn accepted steering");
+                })
+                .unwrap()
+        );
 
         let mut started = false;
         while let Ok(event) = received.try_recv() {
@@ -12740,6 +12974,66 @@ mod turn_control_tests {
             }
         }
         assert!(started, "the turn-start event must still be emitted");
+    }
+
+    #[tokio::test]
+    async fn successful_return_rejects_stop_and_steer_before_final_events_finish() {
+        struct SuccessfulAgent;
+
+        #[async_trait]
+        impl GatewayAgent for SuccessfulAgent {
+            async fn execute_turn(
+                &self,
+                _session_id: &SessionId,
+                _prompt: &str,
+                _events: Option<EventSender>,
+                _cancel: watch::Receiver<bool>,
+            ) -> HermesResult<TurnOutput> {
+                Ok(TurnOutput {
+                    content: "done".to_owned(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        let controls = Arc::new(TurnControls::default());
+        let session_id = SessionId("returned-before-events".to_owned());
+        // TurnStarted fills this channel. The first final event then parks the task after the
+        // execution result is stored and marked Returned, exposing the settlement window.
+        let (events, received) = mpsc::channel(1);
+        let task = tokio::spawn(run_controlled_turn(
+            Arc::new(SuccessfulAgent),
+            Arc::clone(&controls),
+            session_id.clone(),
+            "hello".to_owned(),
+            Some(events),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if controls.has_active_turn(&session_id)
+                    && !controls.ws_control_status(&session_id).0
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(controls.has_active_turn(&session_id));
+        assert!(!controls.ws_control_status(&session_id).0);
+        assert!(!controls.cancel(&session_id));
+        assert!(
+            !controls
+                .steer_running(&session_id, || {
+                    panic!("returned turn accepted steering");
+                })
+                .unwrap()
+        );
+
+        drop(received);
+        assert_eq!(task.await.unwrap().unwrap().content, "done");
     }
 
     #[test]

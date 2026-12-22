@@ -50,6 +50,7 @@ import type {
   ToolsetsResponse,
   UpsertMemoryRequest,
 } from "@/api/types";
+import { safeErrorMessage } from "@/lib/errorText";
 import type { CreateJobInput } from "@/state/useGatewayDashboard";
 import {
   Alert,
@@ -197,7 +198,7 @@ export function OperationsView({
   const [runningJobId, setRunningJobId] = useState<string | null>(null);
   const [confirmDeleteJobId, setConfirmDeleteJobId] = useState<string | null>(null);
   const [expandedRunsJobId, setExpandedRunsJobId] = useState<string | null>(null);
-  const [jobRunsById, setJobRunsById] = useState<Record<string, JobRunsState>>({});
+  const [jobRunsById, setJobRunsById] = useState<Map<string, JobRunsState>>(() => new Map());
   const runsEpochRef = useRef(0);
   const jobRunsSeqRef = useRef(new Map<string, number>());
 
@@ -243,7 +244,7 @@ export function OperationsView({
       memSearchSeqRef.current += 1;
       jobRunsSeqRef.current.clear();
       setExpandedRunsJobId(null);
-      setJobRunsById({});
+      setJobRunsById(new Map());
       setMemSearching(false);
       if (!isConnected) {
         setRunningJobId(null);
@@ -320,11 +321,14 @@ export function OperationsView({
       if (result !== false && result !== null) {
         jobRunsSeqRef.current.delete(jobId);
         setExpandedRunsJobId((prev) => (prev === jobId ? null : prev));
-        setJobRunsById((prev) =>
-          jobId in prev
-            ? Object.fromEntries(Object.entries(prev).filter(([key]) => key !== jobId))
-            : prev,
-        );
+        setJobRunsById((prev) => {
+          if (!prev.has(jobId)) {
+            return prev;
+          }
+          const next = new Map(prev);
+          next.delete(jobId);
+          return next;
+        });
       }
     } finally {
       setBusyJobId((prev) => (prev === jobId ? null : prev));
@@ -344,29 +348,35 @@ export function OperationsView({
     const epoch = runsEpochRef.current;
     const reqSeq = (jobRunsSeqRef.current.get(jobId) ?? 0) + 1;
     jobRunsSeqRef.current.set(jobId, reqSeq);
-    setJobRunsById((prev) => ({
-      ...prev,
-      [jobId]: { loading: true, runs: prev[jobId]?.runs ?? [], error: null },
-    }));
+    setJobRunsById((prev) => {
+      const next = new Map(prev);
+      next.set(jobId, { loading: true, runs: prev.get(jobId)?.runs ?? [], error: null });
+      return next;
+    });
     try {
       const runs = await onLoadJobRuns(jobId);
       if (runsEpochRef.current !== epoch || jobRunsSeqRef.current.get(jobId) !== reqSeq) {
         return;
       }
-      setJobRunsById((prev) => ({
-        ...prev,
-        [jobId]: { loading: false, runs, error: null },
-      }));
+      setJobRunsById((prev) => {
+        const next = new Map(prev);
+        next.set(jobId, { loading: false, runs, error: null });
+        return next;
+      });
     } catch (loadError) {
       if (runsEpochRef.current !== epoch || jobRunsSeqRef.current.get(jobId) !== reqSeq) {
         return;
       }
-      const message =
-        loadError instanceof Error ? loadError.message : "Failed to load job run history";
-      setJobRunsById((prev) => ({
-        ...prev,
-        [jobId]: { loading: false, runs: prev[jobId]?.runs ?? [], error: message },
-      }));
+      const message = safeErrorMessage(loadError, "Failed to load job run history");
+      setJobRunsById((prev) => {
+        const next = new Map(prev);
+        next.set(jobId, {
+          loading: false,
+          runs: prev.get(jobId)?.runs ?? [],
+          error: message,
+        });
+        return next;
+      });
     }
   };
 
@@ -386,12 +396,11 @@ export function OperationsView({
         const nextSeq = (jobRunsSeqRef.current.get(jobId) ?? 0) + 1;
         jobRunsSeqRef.current.set(jobId, nextSeq);
         setJobRunsById((prev) => {
-          const existing = prev[jobId]?.runs ?? [];
+          const existing = prev.get(jobId)?.runs ?? [];
           const deduped = [run, ...existing.filter((item) => item.id !== run.id)];
-          return {
-            ...prev,
-            [jobId]: { loading: false, runs: deduped, error: null },
-          };
+          const next = new Map(prev);
+          next.set(jobId, { loading: false, runs: deduped, error: null });
+          return next;
         });
         setExpandedRunsJobId(jobId);
       }
@@ -458,9 +467,7 @@ export function OperationsView({
       }
     } catch (searchError) {
       if (runsEpochRef.current === epoch && memSearchSeqRef.current === searchSeq) {
-        setMemSearchError(
-          searchError instanceof Error ? searchError.message : "Failed to search memory entries",
-        );
+        setMemSearchError(safeErrorMessage(searchError, "Failed to search memory entries"));
       }
     } finally {
       if (runsEpochRef.current === epoch && memSearchSeqRef.current === searchSeq) {
@@ -1299,7 +1306,7 @@ export function OperationsView({
                 const isBusy = busyJobId === job.id || runningJobId === job.id;
                 const confirming = confirmDeleteJobId === job.id;
                 const isExpanded = expandedRunsJobId === job.id;
-                const runsState = jobRunsById[job.id];
+                const runsState = jobRunsById.get(job.id);
                 const runs = asRecordArray<unknown>(runsState?.runs).map(normalizeCronRun);
                 return (
                   <Card key={job.id} surface="surface">

@@ -17,6 +17,11 @@ import {
   type RpcRequest,
   GatewayApiError as TypesGatewayApiError,
 } from "@/api/types";
+import {
+  ERROR_TEXT_FALLBACK,
+  ERROR_TEXT_TOO_LARGE,
+  MAX_ERROR_TEXT_BYTES,
+} from "@/lib/errorText";
 
 class MockWebSocket implements WebSocketLike {
   readyState = 0;
@@ -137,6 +142,237 @@ describe("HermesGatewayClient", () => {
       error: { code: -32601, message: "Method not found" },
     });
     await expect(badPromise).rejects.toThrow(GatewayRpcError);
+
+    const atLimitMessage = "x".repeat(MAX_ERROR_TEXT_BYTES);
+    const atLimitError = client.request("boundary.error");
+    ws?.emitServerJson({
+      jsonrpc: "2.0",
+      id: 5,
+      error: { code: -32603, message: atLimitMessage },
+    });
+    await expect(atLimitError).rejects.toMatchObject({
+      name: "GatewayRpcError",
+      message: atLimitMessage,
+    });
+
+    const oversizedError = client.request("oversized.error");
+    ws?.emitServerJson({
+      jsonrpc: "2.0",
+      id: 6,
+      error: { code: -32603, message: "x".repeat(MAX_ERROR_TEXT_BYTES + 1) },
+    });
+    await expect(oversizedError).rejects.toThrow(ERROR_TEXT_TOO_LARGE);
+
+    client.disconnect();
+  });
+
+  it("rejects malformed RPC errors with a bounded fallback instead of leaving them pending", async () => {
+    let socket: MockWebSocket | undefined;
+    const client = new HermesGatewayClient({
+      baseUrl: "http://127.0.0.1:8787",
+      webSocketFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        socket = ws;
+        queueMicrotask(() => ws.open());
+        return ws;
+      },
+    });
+    await client.connect();
+
+    const malformed = client.request("malformed.error");
+    const malformedFrame = JSON.parse(socket?.sent[0] ?? "{}") as RpcRequest;
+    socket?.emitServerJson({
+      jsonrpc: "2.0",
+      id: malformedFrame.id,
+      error: { code: -32603 },
+    });
+
+    await expect(malformed).rejects.toMatchObject({
+      name: "GatewayRpcError",
+      code: -32603,
+      message: ERROR_TEXT_FALLBACK,
+    });
+
+    const next = client.request("next.call");
+    const nextFrame = JSON.parse(socket?.sent[1] ?? "{}") as RpcRequest;
+    socket?.emitServerJson({ jsonrpc: "2.0", id: nextFrame.id, result: { ok: true } });
+    await expect(next).resolves.toEqual({ ok: true });
+
+    client.disconnect();
+  });
+
+  it("detects nested oversized error messages before JSON.parse for SSE and WebSocket frames", async () => {
+    const oversizedMessage = "x".repeat(MAX_ERROR_TEXT_BYTES + 1);
+    const nestedErrorFrame = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      error: {
+        code: -32603,
+        data: { message: "nested" },
+        message: oversizedMessage,
+      },
+    });
+
+    const sseParseSpy = vi.spyOn(JSON, "parse");
+    let sseResult: ReturnType<typeof parseOpenAiSseData> = null;
+    let sseParseCalls = 0;
+    try {
+      sseResult = parseOpenAiSseData(nestedErrorFrame);
+      sseParseCalls = sseParseSpy.mock.calls.length;
+    } finally {
+      sseParseSpy.mockRestore();
+    }
+    expect(sseParseCalls).toBe(0);
+    expect(sseResult).toEqual({
+      done: false,
+      errorMessage: ERROR_TEXT_TOO_LARGE,
+    });
+
+    let socket: MockWebSocket | undefined;
+    const client = new HermesGatewayClient({
+      baseUrl: "http://127.0.0.1:8787",
+      webSocketFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        socket = ws;
+        queueMicrotask(() => ws.open());
+        return ws;
+      },
+    });
+    await client.connect();
+
+    const first = client.request("first.call");
+    const firstFrame = JSON.parse(socket?.sent[0] ?? "{}") as RpcRequest;
+    const second = client.request("second.call");
+    const secondRejection = expect(second).rejects.toThrow(ERROR_TEXT_TOO_LARGE);
+
+    const rpcParseSpy = vi.spyOn(JSON, "parse");
+    let rpcParseCalls = 0;
+    try {
+      socket?.onmessage?.(new MessageEvent("message", { data: nestedErrorFrame }));
+      rpcParseCalls = rpcParseSpy.mock.calls.length;
+    } finally {
+      rpcParseSpy.mockRestore();
+    }
+    expect(rpcParseCalls).toBe(0);
+    await secondRejection;
+
+    socket?.emitServerJson({ jsonrpc: "2.0", id: firstFrame.id, result: { ok: true } });
+    await expect(first).resolves.toEqual({ ok: true });
+
+    client.disconnect();
+  });
+
+  it("does not disturb unrelated requests for oversized notifications and targets only the matching RPC id", async () => {
+    let socket: MockWebSocket | undefined;
+    const client = new HermesGatewayClient({
+      baseUrl: "http://127.0.0.1:8787",
+      webSocketFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        socket = ws;
+        queueMicrotask(() => ws.open());
+        return ws;
+      },
+    });
+    await client.connect();
+
+    const events: GatewayEventNotification[] = [];
+    client.onEvent((notification) => events.push(notification));
+
+    const first = client.request("first.call");
+    const second = client.request("second.call");
+    let firstState = "pending";
+    void first.then(
+      () => {
+        firstState = "resolved";
+      },
+      () => {
+        firstState = "rejected";
+      },
+    );
+
+    const oversizedMessage = "x".repeat(MAX_ERROR_TEXT_BYTES + 1);
+    const notificationFrame = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "event",
+      params: {
+        session_id: "sess-1",
+        event: {
+          type: "turn_failed",
+          session_id: "sess-1",
+          error: oversizedMessage,
+        },
+      },
+    });
+    socket?.onmessage?.(new MessageEvent("message", { data: notificationFrame }));
+    await Promise.resolve();
+
+    expect(firstState).toBe("pending");
+    expect(events).toEqual([
+      {
+        sessionId: "sess-1",
+        event: {
+          type: "turn_failed",
+          session_id: "sess-1",
+          error: ERROR_TEXT_TOO_LARGE,
+        },
+      },
+    ]);
+
+    const secondRejection = expect(second).rejects.toThrow(ERROR_TEXT_TOO_LARGE);
+    const oversizedErrorFrame = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      error: {
+        code: -32603,
+        data: { message: "nested" },
+        message: oversizedMessage,
+      },
+    });
+    socket?.onmessage?.(new MessageEvent("message", { data: oversizedErrorFrame }));
+    await secondRejection;
+    await Promise.resolve();
+
+    expect(firstState).toBe("pending");
+    socket?.emitServerJson({ jsonrpc: "2.0", id: 1, result: { ok: true } });
+    await expect(first).resolves.toEqual({ ok: true });
+    expect(firstState).toBe("resolved");
+
+    client.disconnect();
+  });
+
+  it("resolves successful RPC results containing a nested error without treating them as failures", async () => {
+    let socket: MockWebSocket | undefined;
+    const client = new HermesGatewayClient({
+      baseUrl: "http://127.0.0.1:8787",
+      webSocketFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        socket = ws;
+        queueMicrotask(() => ws.open());
+        return ws;
+      },
+    });
+    await client.connect();
+
+    const nestedMessage = "x".repeat(MAX_ERROR_TEXT_BYTES + 1);
+    const resultFrame = client.request("result.with.nested.error");
+    const requestFrame = JSON.parse(socket?.sent[0] ?? "{}") as RpcRequest;
+    socket?.onmessage?.(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          jsonrpc: "2.0",
+          id: requestFrame.id,
+          result: {
+            ok: true,
+            error: { code: -32603, message: nestedMessage },
+          },
+        }),
+      }),
+    );
+
+    await expect(resultFrame).resolves.toEqual({
+      ok: true,
+      error: { code: -32603, message: nestedMessage },
+    });
 
     client.disconnect();
   });
@@ -305,6 +541,9 @@ describe("HermesGatewayClient", () => {
       risk: "high",
       reason: "destructive",
     });
+    for (const inheritedName of ["constructor", "toString", "__proto__"]) {
+      expect(normalizeAgentEvent({ type: inheritedName })).toBeNull();
+    }
 
     client.disconnect();
   });
@@ -367,6 +606,14 @@ describe("HermesGatewayClient", () => {
     expect(chunks).toEqual(["Hello ", "Hermes!"]);
     expect(full).toBe("Hello Hermes!");
     expect(parseOpenAiSseData("[DONE]")).toEqual({ done: true });
+    expect(
+      parseOpenAiSseData(
+        JSON.stringify({ error: { message: "x".repeat(MAX_ERROR_TEXT_BYTES + 1) } }),
+      ),
+    ).toEqual({
+      done: false,
+      errorMessage: ERROR_TEXT_TOO_LARGE,
+    });
   });
 
   it("includes session_id in approval.respond when provided and omits it when blank", async () => {

@@ -51,6 +51,7 @@ import type {
   UndoSessionResponse,
   UpsertMemoryRequest,
 } from "@/api/types";
+import { safeErrorMessage } from "@/lib/errorText";
 import { DEFAULT_MEMORY_PREVIEW, DEFAULT_TOOL_CATALOG } from "./offlineCatalog";
 
 export type ChatTransportMode = "ws" | "sse" | "http";
@@ -309,12 +310,13 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
 
   const handleMutationError = useCallback((error: unknown, fallback: string) => {
     if (error instanceof GatewayApiError && error.isManagedLocked) {
+      const message = safeErrorMessage(error, fallback);
       setManagedLocked(true);
-      setManagedLockMessage(error.message);
-      setLastError(error.message);
+      setManagedLockMessage(message);
+      setLastError(message);
       return;
     }
-    setLastError(error instanceof Error ? error.message : fallback);
+    setLastError(safeErrorMessage(error, fallback));
   }, []);
 
   const updatePendingApprovals = useCallback(
@@ -355,7 +357,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         }
       }
     } catch (error) {
-      setLastError(error instanceof Error ? error.message : "Failed to load sessions");
+      setLastError(safeErrorMessage(error, "Failed to load sessions"));
     } finally {
       setLoadingSessions(false);
     }
@@ -393,7 +395,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         setMemory([]);
         return;
       }
-      setLastError(error instanceof Error ? error.message : "Failed to load memory entries");
+      setLastError(safeErrorMessage(error, "Failed to load memory entries"));
     }
   }, []);
 
@@ -431,7 +433,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           setMemory([]);
           return false;
         }
-        setLastError(error instanceof Error ? error.message : "Failed to search memory entries");
+        setLastError(safeErrorMessage(error, "Failed to search memory entries"));
         return false;
       }
     },
@@ -465,7 +467,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         return false;
       }
       setToolsetsLoading(false);
-      setToolsetsError(error instanceof Error ? error.message : "Failed to load toolsets");
+      setToolsetsError(safeErrorMessage(error, "Failed to load toolsets"));
       return false;
     }
   }, []);
@@ -497,7 +499,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         return false;
       }
       setSkillsLoading(false);
-      setSkillsError(error instanceof Error ? error.message : "Failed to load skills");
+      setSkillsError(safeErrorMessage(error, "Failed to load skills"));
       return false;
     }
   }, []);
@@ -546,14 +548,14 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         .then((data) => ({ kind: "ok" as const, data }))
         .catch((error: unknown) => ({
           kind: "error" as const,
-          message: error instanceof Error ? error.message : "Failed to load toolsets",
+          message: safeErrorMessage(error, "Failed to load toolsets"),
         }));
       const skillsPromise = client
         .listSkills()
         .then((data) => ({ kind: "ok" as const, data }))
         .catch((error: unknown) => ({
           kind: "error" as const,
-          message: error instanceof Error ? error.message : "Failed to load skills",
+          message: safeErrorMessage(error, "Failed to load skills"),
         }));
       const [
         jobs,
@@ -671,7 +673,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       if (skillsSeqRef.current === skillsSeq) {
         setSkillsLoading(false);
       }
-      setLastError(error instanceof Error ? error.message : "Failed to inspect gateway operations");
+      setLastError(safeErrorMessage(error, "Failed to inspect gateway operations"));
     }
   }, []);
 
@@ -861,7 +863,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     } catch (error) {
       setHealth(null);
       setLatencyMs(null);
-      setLastError(error instanceof Error ? error.message : "Gateway health check failed");
+      setLastError(safeErrorMessage(error, "Gateway health check failed"));
     }
   }, []);
 
@@ -918,9 +920,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       }
       await Promise.all([refreshSessions(), refreshOperations()]);
     } catch (error) {
-      setLastError(
-        error instanceof Error ? error.message : "Unable to connect to Hermes gateway WebSocket",
-      );
+      setLastError(safeErrorMessage(error, "Unable to connect to Hermes gateway WebSocket"));
     }
   }, [refreshOperations, refreshSessions, resetLiveAdminState]);
 
@@ -966,7 +966,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       try {
         normalized = normalizeGatewayBaseUrl(nextUrl);
       } catch (error) {
-        const message = error instanceof Error ? error.message : "Invalid gateway URL";
+        const message = safeErrorMessage(error, "Invalid gateway URL");
         setLastError(message);
         setStatusBanner({ level: "error", message });
         return;
@@ -1042,7 +1042,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       if (sessionRequestSeqRef.current !== requestSeq || activeSessionRef.current !== sessionId) {
         return;
       }
-      setLastError(error instanceof Error ? error.message : "Failed to load session history");
+      setLastError(safeErrorMessage(error, "Failed to load session history"));
     } finally {
       if (sessionRequestSeqRef.current === requestSeq) {
         setLoadingHistory(false);
@@ -1118,7 +1118,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         return created;
       } catch (error) {
         if (sessionRequestSeqRef.current === sessionSeq) {
-          setLastError(error instanceof Error ? error.message : "Failed to create session");
+          setLastError(safeErrorMessage(error, "Failed to create session"));
         }
         return null;
       }
@@ -1640,7 +1640,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         setStatusBanner({ level: "info", message: `Steering queued: “${trimmed}”` });
       }
     } catch (error) {
-      setLastError(error instanceof Error ? error.message : "Failed to queue steering guidance");
+      setLastError(safeErrorMessage(error, "Failed to queue steering guidance"));
     }
   }, []);
 
@@ -1654,7 +1654,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         await client.cancelTurn(sessionId);
         setStatusBanner({ level: "warn", message: "Cancellation requested for active turn." });
       } catch (error) {
-        setLastError(error instanceof Error ? error.message : "Failed to cancel active turn");
+        setLastError(safeErrorMessage(error, "Failed to cancel active turn"));
       }
     }
     setIsTurnRunning(false);
@@ -1715,8 +1715,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           message: `Approval decision sent: ${label}.`,
         });
       } catch (error) {
-        const message =
-          error instanceof Error ? error.message : "Failed to submit approval response";
+        const message = safeErrorMessage(error, "Failed to submit approval response");
         setLastError(message);
         setStatusBanner({ level: "error", message });
       } finally {
@@ -1855,7 +1854,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         }
       } catch (error) {
         if (isCurrentTurn() && !(error instanceof DOMException && error.name === "AbortError")) {
-          const message = error instanceof Error ? error.message : "Turn execution failed";
+          const message = safeErrorMessage(error, "Turn execution failed");
           setLastError(message);
           setStatusBanner({ level: "error", message });
         }

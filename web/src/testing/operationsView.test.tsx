@@ -272,6 +272,49 @@ describe("OperationsView admin parity", () => {
     expect(screen.getByRole("button", { name: /New Job/i })).toBeDisabled();
   });
 
+  it("keeps run status independent for job IDs named like object members", async () => {
+    const objectMemberIds = ["constructor", "toString", "__proto__"];
+    const jobs = objectMemberIds.map((id, index) => ({
+      ...SAMPLE_JOB,
+      id,
+      name: `Object member ${index + 1}`,
+    }));
+    const onLoadJobRuns = vi.fn(async (jobId: string) => [
+      {
+        id: objectMemberIds.indexOf(jobId) + 1,
+        job_id: jobId,
+        started_at: "2026-12-17T02:00:00Z",
+        finished_at: "2026-12-17T02:00:01Z",
+        status: "success",
+        summary: `Loaded ${jobId}`,
+      },
+    ]);
+
+    renderWithProviders(
+      <OperationsView
+        connectionState="connected"
+        cronJobs={jobs}
+        kanban={[]}
+        memory={[]}
+        onLoadJobRuns={onLoadJobRuns}
+        onRefresh={vi.fn()}
+        skills={null}
+        tools={[]}
+        usingOfflineCatalog={false}
+      />,
+    );
+
+    openTab(/Cron \(3\)/i);
+    for (const [index, id] of objectMemberIds.entries()) {
+      fireEvent.click(
+        screen.getByRole("button", { name: `Runs for job Object member ${index + 1}` }),
+      );
+      await waitFor(() => expect(screen.getByText(`Loaded ${id}`)).toBeInTheDocument());
+    }
+
+    expect(onLoadJobRuns.mock.calls.map(([jobId]) => jobId)).toEqual(objectMemberIds);
+  });
+
   it("clears pending delete confirmations when switching Operations sub-tabs", () => {
     renderWithProviders(
       <OperationsView

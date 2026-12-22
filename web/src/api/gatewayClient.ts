@@ -1,4 +1,11 @@
 import {
+  boundedErrorText,
+  ERROR_TEXT_FALLBACK,
+  ERROR_TEXT_TOO_LARGE,
+  isErrorTextTooLarge,
+  MAX_ERROR_TEXT_BYTES,
+} from "@/lib/errorText";
+import {
   type AgentEvent,
   type ApprovalChoice,
   type ApprovalRespondResult,
@@ -29,7 +36,6 @@ import {
   type OpenAiModelList,
   type PairingStatusResponse,
   type RiskTier,
-  type RpcErrorObject,
   type RpcRequest,
   type RpcResponse,
   type SessionMetadata,
@@ -632,7 +638,9 @@ export function normalizeAgentEvent(raw: unknown): AgentEvent | null {
     return null;
   }
   const rawType = asString(rec.type);
-  const canonicalType = EVENT_TYPE_ALIASES[rawType];
+  const canonicalType = Object.prototype.hasOwnProperty.call(EVENT_TYPE_ALIASES, rawType)
+    ? EVENT_TYPE_ALIASES[rawType]
+    : undefined;
   if (!canonicalType) {
     return null;
   }
@@ -694,7 +702,7 @@ export function normalizeAgentEvent(raw: unknown): AgentEvent | null {
       return {
         type: "status",
         level: asString(rec.level, "info"),
-        message: asString(rec.message),
+        message: boundedErrorText(asString(rec.message)),
       };
     case "approval_requested":
       return {
@@ -716,7 +724,7 @@ export function normalizeAgentEvent(raw: unknown): AgentEvent | null {
       return {
         type: "turn_failed",
         session_id: asString(rec.session_id),
-        error: asString(rec.error, "Unknown agent error"),
+        error: boundedErrorText(asString(rec.error, "Unknown agent error")),
       };
   }
 }
@@ -729,8 +737,404 @@ export interface ParsedSseFrame {
   errorMessage?: string;
 }
 
+function isJsonWhitespace(character: string | undefined): boolean {
+  return (
+    character === " " || character === "\n" || character === "\r" || character === "\t"
+  );
+}
+
+function skipJsonWhitespace(data: string, index: number): number {
+  while (index < data.length && isJsonWhitespace(data[index])) {
+    index += 1;
+  }
+  return index;
+}
+
+function isJsonValueDelimiter(character: string | undefined): boolean {
+  return (
+    character === undefined ||
+    isJsonWhitespace(character) ||
+    character === "," ||
+    character === "}" ||
+    character === "]"
+  );
+}
+
+function scanJsonStringEnd(data: string, startIndex: number): number | null {
+  if (data[startIndex] !== '"') {
+    return null;
+  }
+  let index = startIndex + 1;
+  while (index < data.length) {
+    const character = data[index];
+    if (character === '"') {
+      return index + 1;
+    }
+    if (character === "\\") {
+      index += 2;
+      continue;
+    }
+    index += 1;
+  }
+  return null;
+}
+
+function decodeJsonStringContent(data: string, start: number, end: number): string {
+  let decoded = "";
+  for (let index = start; index < end; index += 1) {
+    const character = data[index];
+    if (character !== "\\") {
+      decoded += character;
+      continue;
+    }
+    index += 1;
+    if (index >= end) {
+      break;
+    }
+    const escaped = data[index];
+    switch (escaped) {
+      case '"':
+      case "\\":
+      case "/":
+        decoded += escaped;
+        break;
+      case "b":
+        decoded += "\b";
+        break;
+      case "f":
+        decoded += "\f";
+        break;
+      case "n":
+        decoded += "\n";
+        break;
+      case "r":
+        decoded += "\r";
+        break;
+      case "t":
+        decoded += "\t";
+        break;
+      case "u": {
+        const hex = data.slice(index + 1, index + 5);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          decoded += String.fromCharCode(Number.parseInt(hex, 16));
+          index += 4;
+        } else {
+          decoded += "u";
+        }
+        break;
+      }
+      default:
+        decoded += escaped;
+        break;
+    }
+  }
+  return decoded;
+}
+
+type JsonScanFrameState = "keyOrEnd" | "key" | "colon" | "value" | "valueOrEnd" | "commaOrEnd";
+
+interface JsonScanFrame {
+  kind: "object" | "array";
+  state: JsonScanFrameState;
+  pendingKey: string | null;
+  isTopLevel: boolean;
+  isErrorObject: boolean;
+  isTopLevelErrorObject: boolean;
+}
+
+interface JsonFrameScan {
+  isObject: boolean;
+  hasTopLevelError: boolean;
+  hasTopLevelResult: boolean;
+  hasTopLevelMethod: boolean;
+  hasUsableId: boolean;
+  id: string | number | null;
+  errorCode: number | null;
+  oversizedErrorText: boolean;
+}
+
+/**
+ * Inspect the JSON shape needed for error routing without calling `JSON.parse`.
+ * The walk tracks container depth and string escapes so only a top-level
+ * response's own fields and each `error` object's direct `message` value are
+ * measured; nested values such as `data.message` are ignored.
+ */
+function scanJsonFrame(data: string): JsonFrameScan {
+  const result: JsonFrameScan = {
+    isObject: false,
+    hasTopLevelError: false,
+    hasTopLevelResult: false,
+    hasTopLevelMethod: false,
+    hasUsableId: false,
+    id: null,
+    errorCode: null,
+    oversizedErrorText: false,
+  };
+  const rootStart = skipJsonWhitespace(data, 0);
+  if (rootStart >= data.length || data[rootStart] !== "{") {
+    return result;
+  }
+  result.isObject = true;
+
+  const markErrorText = (start: number, end: number): void => {
+    if (result.oversizedErrorText) {
+      return;
+    }
+    if (end - start > MAX_ERROR_TEXT_BYTES || isErrorTextTooLarge(data.slice(start, end))) {
+      result.oversizedErrorText = true;
+    }
+  };
+
+  const recordStringMember = (
+    frame: JsonScanFrame,
+    key: string,
+    contentStart: number,
+    contentEnd: number,
+  ): void => {
+    if (frame.isTopLevel) {
+      if (key === "id") {
+        result.id = decodeJsonStringContent(data, contentStart, contentEnd);
+        result.hasUsableId = true;
+      } else if (key === "method") {
+        result.hasTopLevelMethod = true;
+      } else if (key === "result") {
+        result.hasTopLevelResult = true;
+      } else if (key === "error") {
+        result.hasTopLevelError = true;
+      }
+    }
+    if (key === "error") {
+      markErrorText(contentStart, contentEnd);
+    }
+    if (frame.isErrorObject && key === "message") {
+      markErrorText(contentStart, contentEnd);
+    }
+  };
+
+  const recordContainerMember = (frame: JsonScanFrame, key: string): void => {
+    if (!frame.isTopLevel) {
+      return;
+    }
+    if (key === "method") {
+      result.hasTopLevelMethod = true;
+    } else if (key === "result") {
+      result.hasTopLevelResult = true;
+    } else if (key === "error") {
+      result.hasTopLevelError = true;
+    }
+  };
+
+  const recordPrimitiveMember = (
+    frame: JsonScanFrame,
+    key: string,
+    start: number,
+    end: number,
+  ): void => {
+    if (frame.isTopLevelErrorObject && key === "code") {
+      const numericCode = Number(data.slice(start, end));
+      if (Number.isFinite(numericCode)) {
+        result.errorCode = numericCode;
+      }
+    }
+    if (!frame.isTopLevel) {
+      return;
+    }
+    if (key === "id") {
+      const raw = data.slice(start, end);
+      if (raw !== "null") {
+        const numericId = Number(raw);
+        if (Number.isFinite(numericId)) {
+          result.id = numericId;
+          result.hasUsableId = true;
+        }
+      }
+    } else if (key === "method") {
+      result.hasTopLevelMethod = true;
+    } else if (key === "result") {
+      result.hasTopLevelResult = true;
+    } else if (key === "error") {
+      result.hasTopLevelError = true;
+    }
+  };
+
+  const stack: JsonScanFrame[] = [
+    {
+      kind: "object",
+      state: "keyOrEnd",
+      pendingKey: null,
+      isTopLevel: true,
+      isErrorObject: false,
+      isTopLevelErrorObject: false,
+    },
+  ];
+  let index = rootStart + 1;
+  let rootClosed = false;
+
+  const closeContainer = (): void => {
+    stack.pop();
+    index += 1;
+    const parent = stack[stack.length - 1];
+    if (!parent) {
+      rootClosed = true;
+      return;
+    }
+    parent.state = "commaOrEnd";
+    parent.pendingKey = null;
+  };
+
+  while (index < data.length && !rootClosed) {
+    index = skipJsonWhitespace(data, index);
+    if (index >= data.length) {
+      break;
+    }
+    const frame = stack[stack.length - 1];
+    if (!frame) {
+      break;
+    }
+    const character = data[index];
+
+    if (frame.kind === "array") {
+      if (frame.state === "commaOrEnd") {
+        if (character === ",") {
+          frame.state = "value";
+          index += 1;
+          continue;
+        }
+        if (character === "]") {
+          closeContainer();
+          continue;
+        }
+        break;
+      }
+      if (frame.state === "valueOrEnd" && character === "]") {
+        closeContainer();
+        continue;
+      }
+      if (character === "{" || character === "[") {
+        stack.push({
+          kind: character === "{" ? "object" : "array",
+          state: character === "{" ? "keyOrEnd" : "valueOrEnd",
+          pendingKey: null,
+          isTopLevel: false,
+          isErrorObject: false,
+          isTopLevelErrorObject: false,
+        });
+        index += 1;
+        continue;
+      }
+      if (character === '"') {
+        const stringEnd = scanJsonStringEnd(data, index);
+        if (stringEnd === null) {
+          break;
+        }
+        frame.state = "commaOrEnd";
+        index = stringEnd;
+        continue;
+      }
+      let valueEnd = index;
+      while (valueEnd < data.length && !isJsonValueDelimiter(data[valueEnd])) {
+        valueEnd += 1;
+      }
+      if (valueEnd === index) {
+        break;
+      }
+      frame.state = "commaOrEnd";
+      index = valueEnd;
+      continue;
+    }
+
+    if (frame.state === "keyOrEnd" || frame.state === "key") {
+      if (character === "}" && frame.state === "keyOrEnd") {
+        closeContainer();
+        continue;
+      }
+      if (character !== '"') {
+        break;
+      }
+      const keyEnd = scanJsonStringEnd(data, index);
+      if (keyEnd === null) {
+        break;
+      }
+      frame.pendingKey = decodeJsonStringContent(data, index + 1, keyEnd - 1);
+      frame.state = "colon";
+      index = keyEnd;
+      continue;
+    }
+
+    if (frame.state === "colon") {
+      if (character !== ":") {
+        break;
+      }
+      frame.state = "value";
+      index += 1;
+      continue;
+    }
+
+    if (frame.state === "commaOrEnd") {
+      if (character === ",") {
+        frame.state = "key";
+        index += 1;
+        continue;
+      }
+      if (character === "}") {
+        closeContainer();
+        continue;
+      }
+      break;
+    }
+
+    const key = frame.pendingKey ?? "";
+    if (character === "{" || character === "[") {
+      recordContainerMember(frame, key);
+      stack.push({
+        kind: character === "{" ? "object" : "array",
+        state: character === "{" ? "keyOrEnd" : "valueOrEnd",
+        pendingKey: null,
+        isTopLevel: false,
+        isErrorObject: character === "{" && key === "error",
+        isTopLevelErrorObject: frame.isTopLevel && character === "{" && key === "error",
+      });
+      index += 1;
+      continue;
+    }
+    if (character === '"') {
+      const stringEnd = scanJsonStringEnd(data, index);
+      if (stringEnd === null) {
+        break;
+      }
+      recordStringMember(frame, key, index + 1, stringEnd - 1);
+      frame.state = "commaOrEnd";
+      frame.pendingKey = null;
+      index = stringEnd;
+      continue;
+    }
+    let valueEnd = index;
+    while (valueEnd < data.length && !isJsonValueDelimiter(data[valueEnd])) {
+      valueEnd += 1;
+    }
+    if (valueEnd === index) {
+      break;
+    }
+    recordPrimitiveMember(frame, key, index, valueEnd);
+    frame.state = "commaOrEnd";
+    frame.pendingKey = null;
+    index = valueEnd;
+  }
+
+  return result;
+}
+
+/** Find oversized wire-level error text without parsing the full JSON frame. */
+function isOversizedJsonErrorFrame(data: string): boolean {
+  const frame = scanJsonFrame(data);
+  return frame.hasTopLevelError && frame.oversizedErrorText;
+}
+
 /** Parse one SSE `data: ...` payload emitted by `/v1/chat/completions`. */
 export function parseOpenAiSseData(data: string): ParsedSseFrame | null {
+  if (isOversizedJsonErrorFrame(data)) {
+    return { done: false, errorMessage: ERROR_TEXT_TOO_LARGE };
+  }
   const trimmed = data.trim();
   if (!trimmed) {
     return null;
@@ -744,7 +1148,7 @@ export function parseOpenAiSseData(data: string): ParsedSseFrame | null {
     if (errObj) {
       return {
         done: false,
-        errorMessage: asString(errObj.message, "Streaming completion error"),
+        errorMessage: boundedErrorText(asString(errObj.message, "Streaming completion error")),
       };
     }
     const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
@@ -1775,16 +2179,56 @@ export class HermesGatewayClient {
     rejectPendingConnect?.(disconnectError);
   }
 
-  #rejectAllPending(error: Error): void {
-    for (const [id, entry] of this.#pending.entries()) {
-      clearTimeout(entry.timer);
-      entry.reject(error);
-      this.#pending.delete(id);
+  #settlePending(requestId: number | string, settle: (entry: PendingRpc) => void): void {
+    const entry = this.#pending.get(requestId);
+    if (!entry) {
+      return;
     }
+    clearTimeout(entry.timer);
+    try {
+      settle(entry);
+    } catch (error) {
+      try {
+        entry.reject(
+          error instanceof Error ? error : new Error("Failed to settle JSON-RPC request"),
+        );
+      } catch {
+        // Settlement was attempted before the pending entry is removed.
+      }
+    } finally {
+      this.#pending.delete(requestId);
+    }
+  }
+
+  #rejectAllPending(error: Error): void {
+    for (const requestId of [...this.#pending.keys()]) {
+      this.#settlePending(requestId, (entry) => entry.reject(error));
+    }
+  }
+
+  #rejectOversizedRpcError(frame: JsonFrameScan): void {
+    const requestId = frame.id;
+    if (!frame.hasUsableId || requestId === null) {
+      this.#rejectAllPending(new Error(ERROR_TEXT_TOO_LARGE));
+      return;
+    }
+    this.#settlePending(requestId, (entry) => {
+      entry.reject(new GatewayRpcError(frame.errorCode ?? -32603, ERROR_TEXT_TOO_LARGE));
+    });
   }
 
   #handleIncomingFrame(rawData: unknown): void {
     if (typeof rawData !== "string") {
+      return;
+    }
+    const frame = scanJsonFrame(rawData);
+    if (
+      frame.oversizedErrorText &&
+      frame.hasTopLevelError &&
+      !frame.hasTopLevelMethod &&
+      !frame.hasTopLevelResult
+    ) {
+      this.#rejectOversizedRpcError(frame);
       return;
     }
     let parsed: Record<string, unknown>;
@@ -1815,22 +2259,30 @@ export class HermesGatewayClient {
     }
 
     const response = parsed as unknown as RpcResponse;
-    if (response.id === undefined || response.id === null) {
+    const responseId = response.id;
+    if (responseId === undefined || responseId === null) {
       return;
     }
-    const pending = this.#pending.get(response.id);
-    if (!pending) {
-      return;
+    let rpcError: GatewayRpcError | null = null;
+    if (response.error !== undefined && response.error !== null) {
+      const errorRecord = asRecord(response.error);
+      const code =
+        typeof errorRecord?.code === "number" && Number.isFinite(errorRecord.code)
+          ? errorRecord.code
+          : -32603;
+      const message = boundedErrorText(
+        errorRecord ? errorRecord.message : response.error,
+        ERROR_TEXT_FALLBACK,
+      );
+      rpcError = new GatewayRpcError(code, message, errorRecord?.data);
     }
-    clearTimeout(pending.timer);
-    this.#pending.delete(response.id);
-
-    if (response.error) {
-      const rpcErr: RpcErrorObject = response.error;
-      pending.reject(new GatewayRpcError(rpcErr.code, rpcErr.message, rpcErr.data));
-      return;
-    }
-    pending.resolve(response.result);
+    this.#settlePending(responseId, (entry) => {
+      if (rpcError) {
+        entry.reject(rpcError);
+        return;
+      }
+      entry.resolve(response.result);
+    });
   }
 
   request<TResult = unknown>(

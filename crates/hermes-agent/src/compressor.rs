@@ -17,6 +17,7 @@ use hermes_core::{
 };
 use hermes_providers::types::{ChatRequest, LlmProvider};
 use hermes_security::Redactor;
+use hermes_storage::is_refused_ask_row;
 use uuid::Uuid;
 
 /// Maximum characters of old transcript retained inside a fallback summary.
@@ -1710,7 +1711,7 @@ impl ContextCompressor {
         let user_positions: Vec<usize> = messages
             .iter()
             .enumerate()
-            .filter_map(|(index, message)| (message.role == Role::User).then_some(index))
+            .filter_map(|(index, message)| is_model_context_user(message).then_some(index))
             .collect();
         let keep = keep_recent_turns.max(1);
         let candidate = if user_positions.len() > keep {
@@ -1739,6 +1740,11 @@ impl ContextCompressor {
                         start = owner;
                         continue;
                     }
+                    start = start.saturating_sub(1);
+                }
+                // A refused ask never anchors the summary: it is filtered out
+                // of model context, so a summary merged into it would vanish.
+                Role::User if is_refused_ask_row(&messages[start]) => {
                     start = start.saturating_sub(1);
                 }
                 Role::Assistant | Role::System | Role::User => break,
@@ -1835,7 +1841,7 @@ fn transcript_tokens(messages: &[Message]) -> usize {
 fn initial_user_preserved_index(messages: &[Message], start: usize) -> Option<usize> {
     messages
         .iter()
-        .position(|message| message.role == Role::User)
+        .position(is_model_context_user)
         .filter(|index| {
             *index < start
                 && messages
@@ -1843,8 +1849,16 @@ fn initial_user_preserved_index(messages: &[Message], start: usize) -> Option<us
                     .is_some_and(|message| message.role == Role::Assistant)
                 && !messages[*index + 1..start]
                     .iter()
-                    .any(|message| message.role == Role::User)
+                    .any(is_model_context_user)
         })
+}
+
+/// Whether `message` is a user turn that reaches model context.
+///
+/// Display-only refused-ask rows are user rows that are never replayed to a
+/// model, so compaction neither summarizes them nor anchors a summary on them.
+fn is_model_context_user(message: &Message) -> bool {
+    message.role == Role::User && !is_refused_ask_row(message)
 }
 
 /// Estimate the compacted range, excluding the permanently preserved index-0
@@ -1981,7 +1995,7 @@ fn previous_compaction_summary(messages: &[Message], start: usize) -> Option<(us
         return None;
     }
     let message = messages.get(index)?;
-    if message.role != Role::User {
+    if !is_model_context_user(message) {
         return None;
     }
     let spans = matched_compressed_context_spans(&message.content);
@@ -2009,10 +2023,12 @@ fn previous_compaction_summary(messages: &[Message], start: usize) -> Option<(us
 /// Select the messages a new compaction pass must summarize.
 ///
 /// Returns borrowed messages so full transcript rows are never cloned into an
-/// intermediate collection. Every non-system message in the range is retained;
-/// a canonical prior summary contributes only its non-envelope remainder, so a
-/// retained original request is not duplicated wholesale. Earlier non-summary
-/// messages are never discarded even if future summary placement changes.
+/// intermediate collection. Every non-system message in the range is retained
+/// except display-only refused asks, which must never reach a summarizer or a
+/// summary excerpt; a canonical prior summary contributes only its
+/// non-envelope remainder, so a retained original request is not duplicated
+/// wholesale. Earlier non-summary messages are never discarded even if future
+/// summary placement changes.
 fn summarization_messages(
     messages: &[Message],
     start: usize,
@@ -2022,7 +2038,7 @@ fn summarization_messages(
     let prior_in_range = previous_index.filter(|prior| *prior < limit);
     let mut selected = Vec::with_capacity(limit);
     for (index, message) in messages[..limit].iter().enumerate() {
-        if message.role == Role::System {
+        if message.role == Role::System || is_refused_ask_row(message) {
             continue;
         }
         if prior_in_range == Some(index) {
@@ -2258,6 +2274,7 @@ pub fn format_child_brief_with_secrets(
 /// latest user turn followed by assistant or tool activity, such as a user
 /// turn inside a tool loop, is untrusted mid-conversation input and is never
 /// inspected, so a pasted `<child_brief>` cannot be extracted from it.
+/// Display-only refused-ask rows are never user turns for this purpose.
 /// The trimmed inner text is redacted against the ambient credential shapes
 /// and bounded to [`MAX_CHILD_BRIEF_CHARS`] characters.
 #[must_use]
@@ -2275,9 +2292,7 @@ pub fn extract_child_brief_with_secrets(
     messages: &[Message],
     secrets: Option<&SecretScope>,
 ) -> Option<String> {
-    let initial = messages
-        .iter()
-        .position(|message| message.role == Role::User)?;
+    let initial = messages.iter().position(is_model_context_user)?;
     if let Some(brief) = messages
         .get(initial)
         .and_then(|message| find_child_brief(&message.content))
@@ -2286,7 +2301,7 @@ pub fn extract_child_brief_with_secrets(
     }
     let final_turn = messages
         .iter()
-        .rposition(|message| message.role == Role::User)
+        .rposition(is_model_context_user)
         .filter(|final_turn| *final_turn != initial)
         // Only a brief retained verbatim as the transcript's closing user
         // message is trusted; a latest user turn followed by assistant or

@@ -67,6 +67,9 @@ const PLUGIN_LOCK_MUTEX_FILENAME: &str = ".plugins-lock.lock";
 /// Maximum allowed plugin description length.
 const MAX_DESCRIPTION_LEN: usize = 1024;
 
+/// Directory name prefix for package-scoped companion state.
+const COMPANION_STATE_PREFIX: &str = "pkg-";
+
 /// Capabilities a plugin may declare in its manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1264,16 +1267,120 @@ impl PluginLockFile {
 }
 
 /// Verified plugin discovered inside the plugins root directory.
+///
+/// The manifest and paths are private immutable snapshots. Loading or discovery validates them
+/// once; a held value never consults the plugin directory again, so later manifest replacement
+/// cannot alter that loaded plugin's capabilities, entrypoint, or package identity. A subsequent
+/// [`PluginManager::load`] or [`PluginManager::discover`] performs a fresh verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredPlugin {
-    /// Validated manifest.
-    pub manifest: PluginManifest,
-    /// Canonical plugin directory path.
-    pub dir: PathBuf,
-    /// Canonical entrypoint file path.
-    pub entry_path: PathBuf,
-    /// Whether the plugin is marked enabled in `plugins.lock.json`.
-    pub enabled: bool,
+    manifest: Arc<PluginManifest>,
+    dir: PathBuf,
+    entry_path: PathBuf,
+    enabled: bool,
+    package_scope: PluginPackageScope,
+}
+
+impl DiscoveredPlugin {
+    /// Validated manifest snapshot pinned when this plugin loaded.
+    pub fn manifest(&self) -> &PluginManifest {
+        self.manifest.as_ref()
+    }
+
+    /// Canonical plugin directory pinned when this plugin loaded.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Canonical entrypoint path pinned when this plugin loaded.
+    pub fn entry_path(&self) -> &Path {
+        &self.entry_path
+    }
+
+    /// Whether this plugin was enabled when it loaded.
+    pub const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Package-owned settings and storage scope for this plugin.
+    pub fn package_scope(&self) -> &PluginPackageScope {
+        &self.package_scope
+    }
+
+    /// Package-owned settings and storage scope for one companion provider.
+    ///
+    /// The companion's own manifest name is deliberately irrelevant: the owner package and
+    /// companion directory name form the identity, preventing same-named companions from sharing
+    /// state or impersonating a standalone plugin.
+    pub fn companion_scope(&self, companion: &str) -> HermesResult<PluginPackageScope> {
+        PluginPackageScope::companion(self.package_scope.owner(), companion)
+    }
+}
+
+/// Immutable identity used to isolate one plugin package's settings and persistent storage.
+///
+/// Standalone plugins retain their slug as the settings key and storage directory. A companion
+/// provider is keyed as `<owner>/<companion>` and receives a flat SHA-256-derived directory, so
+/// separators can never create nested or shared storage.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PluginPackageScope {
+    owner: String,
+    companion: Option<String>,
+    settings_key: String,
+    storage_namespace: String,
+}
+
+impl PluginPackageScope {
+    fn package(owner: &str) -> HermesResult<Self> {
+        validate_slug(owner, "plugin package")?;
+        Ok(Self {
+            owner: owner.to_owned(),
+            companion: None,
+            settings_key: owner.to_owned(),
+            storage_namespace: owner.to_owned(),
+        })
+    }
+
+    fn companion(owner: &str, companion: &str) -> HermesResult<Self> {
+        validate_slug(owner, "plugin package")?;
+        validate_slug(companion, "companion provider")?;
+        let settings_key = format!("{owner}/{companion}");
+        let storage_namespace = format!(
+            "{COMPANION_STATE_PREFIX}{}",
+            Redactor::sha256_hex(settings_key.as_bytes())
+        );
+        Ok(Self {
+            owner: owner.to_owned(),
+            companion: Some(companion.to_owned()),
+            settings_key,
+            storage_namespace,
+        })
+    }
+
+    /// Owning package slug.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Companion directory slug, or `None` for the package itself.
+    pub fn companion_name(&self) -> Option<&str> {
+        self.companion.as_deref()
+    }
+
+    /// Exact package-scoped key for settings lookup.
+    pub fn settings_key(&self) -> &str {
+        &self.settings_key
+    }
+
+    /// Flat directory namespace for persistent state.
+    pub fn storage_namespace(&self) -> &str {
+        &self.storage_namespace
+    }
+
+    /// Persistent state directory below an application-owned plugin-data root.
+    pub fn storage_dir(&self, plugin_data_root: &Path) -> PathBuf {
+        plugin_data_root.join(&self.storage_namespace)
+    }
 }
 
 /// Security validator enforcing plugin manifest schemas, path confinement, SHA-256
@@ -2429,8 +2536,33 @@ impl PluginManager {
             }
         }
 
-        discovered.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
+        discovered.sort_by(|a, b| a.manifest().name.cmp(&b.manifest().name));
         Ok(discovered)
+    }
+
+    /// Load one enabled plugin as an immutable, validated snapshot.
+    ///
+    /// Every call re-reads and verifies the on-disk package. The returned value is independent of
+    /// later disk edits and is therefore safe to retain for capability, route, and auth decisions.
+    pub fn load(&self, name: &str) -> HermesResult<DiscoveredPlugin> {
+        validate_slug(name, "plugin")?;
+        if !self.root_exists_checked()? {
+            return Err(HermesError::NotFound(format!(
+                "plugin '{name}' is not installed"
+            )));
+        }
+        let _lock_guard = self.acquire_lock()?;
+        let policy = PathPolicy::new(&self.plugins_root)?;
+        let lock = PluginLockFile::load(&self.lock_path())?;
+        let loaded = self
+            .discover_single(&policy, &lock, name)?
+            .ok_or_else(|| HermesError::NotFound(format!("plugin '{name}' is not installed")))?;
+        if !loaded.enabled() {
+            return Err(HermesError::Security(format!(
+                "plugin '{name}' is disabled"
+            )));
+        }
+        Ok(loaded)
     }
 
     fn discover_single(
@@ -2471,7 +2603,8 @@ impl PluginManager {
             false
         };
         Ok(Some(DiscoveredPlugin {
-            manifest: loaded.manifest,
+            package_scope: PluginPackageScope::package(&loaded.manifest.name)?,
+            manifest: Arc::new(loaded.manifest),
             dir: canonical_dir,
             entry_path: verified.entry_path,
             enabled,
@@ -3007,6 +3140,69 @@ mod tests {
     }
 
     #[test]
+    fn loaded_plugin_pins_validated_manifest_until_explicit_reload() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        write_valid_plugin(&source, "pinned", "1.0.0", b"trusted");
+        let manager = PluginManager::new(dir.path().join("plugins"), PluginGuard::strict_default());
+        manager.install(&source).unwrap();
+
+        let held = manager.load("pinned").unwrap();
+        assert_eq!(held.manifest().version, "1.0.0");
+        assert_eq!(held.manifest().capabilities, vec![PluginCapability::Tools]);
+
+        let installed_manifest = manager.root().join("pinned").join(PLUGIN_MANIFEST_JSON);
+        let mut tampered = held.manifest().clone();
+        tampered.version = "9.0.0".to_owned();
+        tampered.capabilities = vec![PluginCapability::Network];
+        std::fs::write(
+            installed_manifest,
+            serde_json::to_vec_pretty(&tampered).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(held.manifest().version, "1.0.0");
+        assert_eq!(held.manifest().capabilities, vec![PluginCapability::Tools]);
+        assert!(matches!(
+            manager.load("pinned").unwrap_err(),
+            HermesError::Security(_)
+        ));
+    }
+
+    #[test]
+    fn companion_state_scope_belongs_to_owning_package() {
+        let directory = tempdir().unwrap();
+        let source_a = directory.path().join("source-a");
+        let source_b = directory.path().join("source-b");
+        write_valid_plugin(&source_a, "pkg-a", "1.0.0", b"first");
+        write_valid_plugin(&source_b, "pkg-b", "1.0.0", b"second");
+        let manager = PluginManager::new(
+            directory.path().join("plugins"),
+            PluginGuard::strict_default(),
+        );
+        manager.install(&source_a).unwrap();
+        manager.install(&source_b).unwrap();
+
+        let root = Path::new("/plugin-data");
+        let package_a = manager.load("pkg-a").unwrap();
+        let package_b = manager.load("pkg-b").unwrap();
+        let first = package_a.companion_scope("route").unwrap();
+        let second = package_b.companion_scope("route").unwrap();
+
+        assert_eq!(package_a.package_scope().settings_key(), "pkg-a");
+        assert_eq!(
+            package_a.package_scope().storage_dir(root),
+            root.join("pkg-a")
+        );
+        assert_eq!(first.settings_key(), "pkg-a/route");
+        assert_eq!(second.settings_key(), "pkg-b/route");
+        assert_ne!(first.storage_namespace(), second.storage_namespace());
+        assert_ne!(first.storage_dir(root), second.storage_dir(root));
+        assert_eq!(first.storage_dir(root).parent(), Some(root));
+        assert_eq!(second.storage_dir(root).parent(), Some(root));
+    }
+
+    #[test]
     fn yaml_manifest_rejects_anchors_aliases_and_merge_keys() {
         let dir = tempdir().unwrap();
         let sha = Redactor::sha256_hex(b"ok");
@@ -3293,7 +3489,12 @@ mod tests {
             .discover()
             .unwrap()
             .into_iter()
-            .map(|p| (p.manifest.name, p.manifest.version))
+            .map(|plugin| {
+                (
+                    plugin.manifest().name.clone(),
+                    plugin.manifest().version.clone(),
+                )
+            })
             .collect();
         assert!(discovered.contains(&("demo".to_owned(), "1.0.0".to_owned())));
         assert!(discovered.contains(&("other".to_owned(), "2.0.0".to_owned())));

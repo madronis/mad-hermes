@@ -125,6 +125,26 @@ const MAX_LOAD_MESSAGES_ROWS: usize = 1_000_000;
 /// process memory while materializing results.
 const MAX_LIST_ROWS: i64 = 10_000;
 
+/// Display kind of a user row retained for display only after a safety
+/// refusal.
+///
+/// Upstream archives such a row out of the model context while keeping it
+/// visible in history reads. This port's turn loop writes no refusal rows; they
+/// arrive through imported transcripts, so the kind exists as the read-side
+/// contract for stored transcripts: a row carrying it
+/// stays visible to history reads but must never re-enter a model
+/// conversation context. [`StateStore::fork_session`] enforces this by
+/// excluding it from the copied transcript, and the agent's provider request
+/// on an ordinary resume excludes it through [`is_refused_ask_row`].
+pub const REFUSED_ASK_DISPLAY_KIND: &str = "content_refused";
+
+/// Whether `message` is a display-only refused-ask row that model-context
+/// replay must exclude while history reads keep it visible.
+#[must_use]
+pub fn is_refused_ask_row(message: &Message) -> bool {
+    message.display_kind.as_deref() == Some(REFUSED_ASK_DISPLAY_KIND)
+}
+
 /// Terminal state for a claimed webhook event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebhookEventStatus {
@@ -1094,7 +1114,9 @@ impl StateStore {
     /// Unicode scalar values. The stored source transcript is validated inside
     /// the copying transaction — the row cap, the 32 MiB approximate byte
     /// budget, and duplicate durable message IDs all fail closed before the
-    /// forked session row is created.
+    /// forked session row is created. Display-only refused-ask rows
+    /// ([`REFUSED_ASK_DISPLAY_KIND`]) are validated but not copied, so the
+    /// forked transcript stays a model context.
     pub fn fork_session(
         &self,
         source_id: &SessionId,
@@ -1108,7 +1130,9 @@ impl StateStore {
     /// The caller owns selecting the completed boundary before a turn starts. Snapshot insertion
     /// and new-session creation are atomic, so subsequent source-turn appends or compression cannot
     /// leak into the branch. Duplicate durable message IDs and invalid or oversized snapshots are
-    /// rejected before the new session row is created.
+    /// rejected before the new session row is created. Display-only refused-ask rows
+    /// ([`REFUSED_ASK_DISPLAY_KIND`]) in the snapshot are dropped, so the forked
+    /// transcript stays a model context.
     pub fn fork_session_from_history(
         &self,
         source_id: &SessionId,
@@ -1119,6 +1143,22 @@ impl StateStore {
             return Err(HermesError::Conflict(
                 "cannot fork session before any turn has completed".to_owned(),
             ));
+        }
+        // The snapshot comes from a history read, which keeps display-only
+        // refused-ask rows visible; the fork's transcript is a model context,
+        // so those rows are dropped exactly as the stored-row copy does.
+        if history.iter().any(is_refused_ask_row) {
+            let model_history: Vec<Message> = history
+                .iter()
+                .filter(|message| !is_refused_ask_row(message))
+                .cloned()
+                .collect();
+            if model_history.is_empty() {
+                return Err(HermesError::Conflict(
+                    "cannot fork session before any turn has completed".to_owned(),
+                ));
+            }
+            return self.fork_session_inner(source_id, title, Some(&model_history));
         }
         self.fork_session_inner(source_id, title, Some(history))
     }
@@ -1177,6 +1217,10 @@ impl StateStore {
                 let _ = insert_message_in_tx(&transaction, &forked.id, message)?;
             }
         } else {
+            // The copied transcript is a model context, so a display-only
+            // refused ask is not replayed into the fork, mirroring upstream's
+            // archived-row isolation on resume. History reads of the source
+            // keep the row visible.
             transaction
                 .execute(
                     "INSERT INTO messages (
@@ -1186,9 +1230,13 @@ impl StateStore {
                     SELECT ?1, seq, role, content, reasoning, tool_calls_json,
                            tool_call_id, tool_name, created_at, message_uid, display_kind
                     FROM messages
-                    WHERE session_id = ?2
+                    WHERE session_id = ?2 AND COALESCE(display_kind, '') <> ?3
                     ORDER BY seq ASC, id ASC",
-                    params![forked.id.as_str(), source_id.as_str()],
+                    params![
+                        forked.id.as_str(),
+                        source_id.as_str(),
+                        REFUSED_ASK_DISPLAY_KIND
+                    ],
                 )
                 .storage()?;
         }
@@ -3369,7 +3417,8 @@ fn validate_messages_for_storage(messages: &[Message]) -> HermesResult<()> {
 }
 
 /// Validate the stored transcript a no-history [`StateStore::fork_session`] is
-/// about to copy, returning its row count.
+/// about to copy, returning the row count the copy inserts (display-only
+/// refused-ask rows are validated but not copied).
 ///
 /// The `INSERT ... SELECT` copy never passes through the Rust message
 /// validation path, so the source rows are checked inside the copying
@@ -3430,7 +3479,19 @@ fn validate_fork_source_rows(
             "fork source contains duplicate durable message IDs".to_owned(),
         ));
     }
-    count_to_usize(rows)
+    // The row and byte caps above hold over every stored row (the stricter
+    // bound); the returned count names what the copy inserts, so the forked
+    // session's message count matches its replayed transcript, which excludes
+    // display-only refused-ask rows.
+    let copyable_rows: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE session_id = ?1 AND COALESCE(display_kind, '') <> ?2",
+            params![source_id.as_str(), REFUSED_ASK_DISPLAY_KIND],
+            |row| row.get(0),
+        )
+        .storage()?;
+    count_to_usize(copyable_rows)
 }
 
 /// Collapse an untrusted memory key onto one safe line for markdown rendering.
@@ -8922,6 +8983,113 @@ mod isolation_bounds_tests {
         assert!(matches!(
             store.fork_session(&source, None),
             Err(HermesError::Validation(_))
+        ));
+        assert_eq!(store.count_sessions().unwrap(), 1);
+    }
+
+    #[test]
+    fn refused_ask_rows_stay_in_history_reads_and_leave_fork_replay() {
+        let store = StateStore::open_in_memory().unwrap();
+        let source = SessionId("fork-refused-source".to_owned());
+        store
+            .create_session(&session("fork-refused-source", None))
+            .unwrap();
+        store
+            .append_message(&source, &Message::system("system"))
+            .unwrap();
+        store
+            .append_message(&source, &Message::user("earlier ask"))
+            .unwrap();
+        store
+            .append_message(
+                &source,
+                &Message::assistant("earlier reply", None, Vec::new()),
+            )
+            .unwrap();
+        let mut refused = Message::user("refused ask");
+        refused.display_kind = Some(REFUSED_ASK_DISPLAY_KIND.to_owned());
+        store.append_message(&source, &refused).unwrap();
+        store
+            .append_message(
+                &source,
+                &Message::assistant("after the refusal", None, Vec::new()),
+            )
+            .unwrap();
+
+        // History reads keep the refused ask visible and round-trip its kind,
+        // so the display projection never loses the row.
+        let stored = store.load_messages(&source).unwrap();
+        assert_eq!(stored.len(), 5);
+        assert_eq!(
+            stored[3].display_kind.as_deref(),
+            Some(REFUSED_ASK_DISPLAY_KIND)
+        );
+        let page = store
+            .load_messages_page_bounded(&source, None, 0, 50, MAX_LOAD_MESSAGES_BYTES)
+            .unwrap();
+        assert_eq!(page.messages.len(), 5);
+        assert_eq!(
+            page.messages[3].display_kind.as_deref(),
+            Some(REFUSED_ASK_DISPLAY_KIND)
+        );
+
+        // The fork's transcript is a model context: the refused ask is not
+        // replayed into it, while every unrefused row keeps its order.
+        let forked = store.fork_session(&source, Some("Refused fork")).unwrap();
+        let copied = store.load_messages(&forked.id).unwrap();
+        assert_eq!(copied.len(), 4);
+        assert!(copied.iter().all(|message| !is_refused_ask_row(message)));
+        assert_eq!(copied[0].content, "system");
+        assert_eq!(copied[1].content, "earlier ask");
+        assert_eq!(copied[2].content, "earlier reply");
+        assert_eq!(copied[3].content, "after the refusal");
+        assert_eq!(forked.message_count, 4);
+
+        // The source transcript is untouched by the isolated copy.
+        assert_eq!(store.load_messages(&source).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn fork_from_history_drops_display_only_refused_ask_rows() {
+        let store = StateStore::open_in_memory().unwrap();
+        let source = SessionId("fork-history-refused".to_owned());
+        store
+            .create_session(&session("fork-history-refused", None))
+            .unwrap();
+        store
+            .append_message(&source, &Message::user("kept ask"))
+            .unwrap();
+        store
+            .append_message(&source, &Message::assistant("kept reply", None, Vec::new()))
+            .unwrap();
+        // A completed-history snapshot comes from a history read, which keeps
+        // the refused ask visible; the fork must still drop it.
+        let mut snapshot = store.load_messages(&source).unwrap();
+        let mut refused = Message::user("refused ask");
+        refused.display_kind = Some(REFUSED_ASK_DISPLAY_KIND.to_owned());
+        snapshot.push(refused);
+
+        let forked = store
+            .fork_session_from_history(&source, Some("Branch"), &snapshot)
+            .unwrap();
+        let copied = store.load_messages(&forked.id).unwrap();
+        assert_eq!(copied.len(), 2);
+        assert!(copied.iter().all(|message| !is_refused_ask_row(message)));
+        assert_eq!(copied[1].content, "kept reply");
+    }
+
+    #[test]
+    fn fork_from_history_all_refused_snapshot_fails_closed() {
+        let store = StateStore::open_in_memory().unwrap();
+        let source = SessionId("fork-history-all-refused".to_owned());
+        store
+            .create_session(&session("fork-history-all-refused", None))
+            .unwrap();
+        let mut refused = Message::user("refused ask");
+        refused.display_kind = Some(REFUSED_ASK_DISPLAY_KIND.to_owned());
+        assert!(matches!(
+            store.fork_session_from_history(&source, None, std::slice::from_ref(&refused)),
+            Err(HermesError::Conflict(_))
         ));
         assert_eq!(store.count_sessions().unwrap(), 1);
     }

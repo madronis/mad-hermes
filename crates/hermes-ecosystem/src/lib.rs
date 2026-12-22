@@ -36,10 +36,10 @@ pub use plugins::{
     LLM_HTTP_RESPONSE_HOOK, MAX_SWEEP_WAIT_TIMEOUT, PLUGIN_CATALOG_REMOVED_FILE,
     PLUGIN_CATALOG_RESERVED_ENTRY_NAME, PLUGIN_HOOK_POLICIES, PluginCapability, PluginGuard,
     PluginHookIsolation, PluginHookPolicy, PluginLockEntry, PluginLockFile, PluginManager,
-    PluginManifest, PluginSweepCoordinator, audit_plugin_hook_isolation, hosted_ctx_call_is_served,
-    hosted_ctx_method_is_registration, is_plugin_catalog_removed_file, plugin_hook_policy,
-    validate_plugin_catalog_entry_file_name, validate_plugin_catalog_entry_name,
-    validate_plugin_hook_registration,
+    PluginManifest, PluginPackageScope, PluginSweepCoordinator, audit_plugin_hook_isolation,
+    hosted_ctx_call_is_served, hosted_ctx_method_is_registration, is_plugin_catalog_removed_file,
+    plugin_hook_policy, validate_plugin_catalog_entry_file_name,
+    validate_plugin_catalog_entry_name, validate_plugin_hook_registration,
 };
 pub use secret_store::ExclusiveSecretStoreLoader;
 pub use skills_hub::{
@@ -1136,7 +1136,7 @@ mod tests {
 
         let discovered = mgr.discover().unwrap();
         assert_eq!(discovered.len(), 1);
-        assert!(discovered[0].enabled);
+        assert!(discovered[0].enabled());
 
         let disabled = mgr.disable("linter-ext").unwrap();
         assert!(!disabled.enabled);
@@ -2031,7 +2031,7 @@ mod tests {
         mgr.install(&src).unwrap();
         let initial = mgr.discover().unwrap();
         assert_eq!(initial.len(), 1);
-        assert!(initial[0].enabled);
+        assert!(initial[0].enabled());
 
         let installed_dir = mgr.root().join("lock-checked");
 

@@ -608,7 +608,8 @@ const PYTHON_SESSIONS_OPTIONAL_COLUMNS: &[&str] = &[
 /// Columns that must exist in the Python `messages` table.
 const PYTHON_MESSAGES_REQUIRED_COLUMNS: &[&str] = &["session_id", "role", "content", "timestamp"];
 /// Columns read from the Python `messages` table when present.
-const PYTHON_MESSAGES_OPTIONAL_COLUMNS: &[&str] = &["reasoning", "tool_call_id", "tool_name"];
+const PYTHON_MESSAGES_OPTIONAL_COLUMNS: &[&str] =
+    &["reasoning", "tool_call_id", "tool_name", "display_kind"];
 /// Chunk size used while streaming the SHA-256 digest of a source database.
 const PYTHON_IMPORT_HASH_CHUNK: usize = 65_536;
 /// Messages fetched from the Python database per keyed page while importing.
@@ -637,8 +638,9 @@ const PYTHON_IMPORT_ORDER_ALIAS: &str = "_hermes_import_order";
 /// that changed while being imported fails closed.
 ///
 /// Python session ids, titles, sources, models, working directories, token
-/// usage, timestamps, message roles, message content, and message ordering are
-/// preserved. Every session's transcript is read and validated from the
+/// usage, timestamps, message roles, message content, message display
+/// classification (such as display-only refused asks), and message ordering
+/// are preserved. Every session's transcript is read and validated from the
 /// private copy before it is written atomically in a single transaction, so a
 /// malformed row never leaves a durable partial session. Sessions already
 /// present in the target store (by id) are skipped wholesale, so re-running
@@ -1019,6 +1021,7 @@ fn python_message_budget_bytes(message: &Message) -> usize {
         .saturating_add(message.reasoning.as_deref().map_or(0, str::len))
         .saturating_add(message.tool_call_id.as_deref().map_or(0, str::len))
         .saturating_add(message.name.as_deref().map_or(0, str::len))
+        .saturating_add(message.display_kind.as_deref().map_or(0, str::len))
 }
 
 /// Read and validate every message of one Python session from the private copy.
@@ -1282,6 +1285,10 @@ fn python_message_from_row(row: &Row<'_>) -> HermesResult<(i64, Message)> {
     let reasoning: Option<String> = row.get("reasoning").map_err(python_storage_error)?;
     let tool_call_id: Option<String> = row.get("tool_call_id").map_err(python_storage_error)?;
     let tool_name: Option<String> = row.get("tool_name").map_err(python_storage_error)?;
+    let display_kind: Option<String> = row
+        .get::<_, Option<String>>("display_kind")
+        .map_err(python_storage_error)?
+        .filter(|kind| !kind.trim().is_empty());
     Ok((
         ordering_id,
         Message {
@@ -1293,7 +1300,7 @@ fn python_message_from_row(row: &Row<'_>) -> HermesResult<(i64, Message)> {
             tool_calls: Vec::new(),
             tool_call_id,
             name: tool_name,
-            display_kind: None,
+            display_kind,
             uid: None,
             created_at: python_unix_seconds(timestamp, "message timestamp")?,
         },
@@ -6368,6 +6375,104 @@ mod tests {
         assert_eq!(messages[255].content, "message-255");
         assert_eq!(messages[256].content, "message-256");
         assert_eq!(messages[699].content, "message-699");
+    }
+
+    #[test]
+    fn python_message_budget_counts_display_kind_bytes() {
+        let mut message = Message::user("ask");
+        let base = python_message_budget_bytes(&message);
+        message.display_kind = Some("k".repeat(4_096));
+        assert_eq!(python_message_budget_bytes(&message), base + 4_096);
+    }
+
+    #[test]
+    fn python_session_import_preserves_refused_ask_display_kind() {
+        use hermes_storage::{REFUSED_ASK_DISPLAY_KIND, is_refused_ask_row};
+
+        let directory = tempdir().unwrap();
+        let source_db = directory.path().join("state.db");
+        {
+            let connection = Connection::open(&source_db).unwrap();
+            create_python_tables(&connection);
+            connection
+                .execute_batch(
+                    "INSERT INTO sessions (id, source, started_at)
+                     VALUES ('py-refused', 'cli', 1700000000.0);
+                     INSERT INTO messages (id, session_id, role, content, timestamp)
+                     VALUES (1, 'py-refused', 'user', 'ordinary ask', 1700000000.25);
+                     INSERT INTO messages (id, session_id, role, content, timestamp)
+                     VALUES (2, 'py-refused', 'assistant', 'ordinary answer', 1700000000.5);
+                     INSERT INTO messages (id, session_id, role, content, timestamp, \
+                     display_kind)
+                     VALUES (3, 'py-refused', 'user', 'refused ask', 1700000000.75, \
+                     'content_refused');
+                     INSERT INTO messages (id, session_id, role, content, timestamp, \
+                     display_kind)
+                     VALUES (4, 'py-refused', 'user', 'blank kind', 1700000001.0, '  ');",
+                )
+                .unwrap();
+        }
+
+        let store = StateStore::open_in_memory().unwrap();
+        let report = import_python_sessions(&source_db, &store).unwrap();
+        assert_eq!(report.imported_sessions, 1);
+        assert_eq!(report.imported_messages, 4);
+
+        let messages = store
+            .load_messages(&python_session_id("py-refused"))
+            .unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].display_kind, None);
+        assert_eq!(messages[1].display_kind, None);
+        assert_eq!(messages[2].content, "refused ask");
+        assert_eq!(
+            messages[2].display_kind.as_deref(),
+            Some(REFUSED_ASK_DISPLAY_KIND)
+        );
+        assert!(is_refused_ask_row(&messages[2]));
+        assert_eq!(messages[3].display_kind, None);
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| is_refused_ask_row(message))
+                .count(),
+            1
+        );
+
+        // A source written before the column existed imports every row
+        // unclassified instead of failing.
+        let legacy_db = directory.path().join("legacy-state.db");
+        {
+            let connection = Connection::open(&legacy_db).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE sessions (
+                         id TEXT PRIMARY KEY,
+                         source TEXT NOT NULL,
+                         started_at REAL NOT NULL
+                     );
+                     CREATE TABLE messages (
+                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         session_id TEXT NOT NULL REFERENCES sessions(id),
+                         role TEXT NOT NULL,
+                         content TEXT,
+                         timestamp REAL NOT NULL
+                     );
+                     INSERT INTO sessions (id, source, started_at)
+                     VALUES ('py-legacy', 'cli', 1700000000.0);
+                     INSERT INTO messages (session_id, role, content, timestamp)
+                     VALUES ('py-legacy', 'user', 'legacy ask', 1700000000.5);",
+                )
+                .unwrap();
+        }
+        let legacy_report = import_python_sessions(&legacy_db, &store).unwrap();
+        assert_eq!(legacy_report.imported_sessions, 1);
+        assert_eq!(legacy_report.imported_messages, 1);
+        let legacy = store
+            .load_messages(&python_session_id("py-legacy"))
+            .unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].display_kind, None);
     }
 
     #[test]

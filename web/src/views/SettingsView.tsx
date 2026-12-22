@@ -15,6 +15,7 @@ import type React from "react";
 import { useEffect, useId, useState } from "react";
 import { getDefaultGatewayUrl } from "@/api/gatewayClient";
 import type { ConnectionState, HealthResponse } from "@/api/types";
+import { safeErrorMessage } from "@/lib/errorText";
 import { Alert, Badge, Button, Card, CardContent, CardHeader, CardTitle, useTheme } from "../ui";
 
 export interface SettingsViewProps {
@@ -73,7 +74,7 @@ export function SettingsView({
     try {
       await onSaveConnection(urlDraft, tokenDraft, persistDraft);
     } catch (error) {
-      setValidationError(error instanceof Error ? error.message : "Invalid gateway configuration");
+      setValidationError(safeErrorMessage(error, "Invalid gateway configuration"));
     } finally {
       setSaving(false);
     }
