@@ -2,23 +2,30 @@
 
 This repository is a Rust port of [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent).
 The `upstream/main` remote carries the original implementation this port tracks.
-The current synced upstream commit is `b1645bc40fa`
-(`b1645bc40fa632d9a2abc3f683c8be608e53487f`, `2026-12-22`).
+The current recorded upstream snapshot is `b17a92a47a8`
+(`b17a92a47a8172d8f7cfa782525ef16e1356e9bf`, `2026-12-22`). The previous recorded snapshot was
+`b1645bc40fa` (`b1645bc40fa632d9a2abc3f683c8be608e53487f`).
 
 ## How this branch relates to upstream
 
 - The branch shares history with upstream. `SYNC_STATE` records the upstream repository and the
-  merge-base commit — the upstream commit this branch actually contains
-  (`git merge-base HEAD upstream/main`).
-- Upstream changes reach this branch through reviewed merges of `upstream/main`. The merge-base in
-  `SYNC_STATE` is refreshed with every merge.
+  recorded upstream snapshot this branch tracks. This branch ports the
+  `b1645bc40fa..b17a92a47a8` delta while staging the corresponding upstream merge; once that
+  merge lands, `git merge-base HEAD upstream/main` equals the recorded snapshot.
+- Upstream changes reach this branch through reviewed merges of `upstream/main`. The recorded
+  snapshot in `SYNC_STATE` is refreshed with every merge.
 - Upstream features are ported into the Rust workspace crate by crate under the workspace's
   fail-closed security boundaries.
+- Dispositions use `ported` for a Rust change in this sync, `already-covered` when the invariant is
+  already enforced or the upstream surface has no Rust runtime counterpart (noted per commit), and
+  `n/a-electron` for the Electron/React desktop tree and the eval documentation that describes its
+  removed harness.
 
 ## Recent upstream disposition log
 
 | Upstream range | Commits / files | Disposition | Summary and Rust exposure note |
 |---|---|---|---|
+| `b1645bc40fa..b17a92a47a8` | 51 commits, 113 files (`gateway/*`, `plugins/platforms/*`, `hermes_cli/web_server_keepalive.py`, `tui_gateway/*.py`, `apps/desktop/*`, `evals/botmode-dm-*`, `nix/devShell.nix`, `tests/*`) | `ported` / `already-covered` / `n/a-electron` | Quiet release of cancelled/abandoned turns is ported into `crates/hermes-gateway/src/server.rs` (no synthetic `Turn cancelled.` status on the live event stream) and `crates/hermes-gateway/src/slack_socket.rs` (a cancelled native turn posts no failure notice). Native Slack turns take a synchronous FIFO ticket on their ordering stripe before the task is spawned, and the global turn permit is acquired only after the previous same-session turn releases its ticket, so arrival order is strict and a stalled session's queued turns hold no global permits. Broker settlement checks the session's current turn binding, retires prompts superseded by a newer turn, and rejects both the new and the stale capability against a retired prompt. Turn-generation ownership is already enforced by `TurnControls`, detached `try_begin_detached`, and broker turn bindings; new regression tests pin stale turn guards, stale parked prompts, strict-reply ordering, cross-session permit availability, and quiet cancellation. Docker media pinned-copy semantics are already enforced by `crates/hermes-gateway/src/media_upload.rs`; a parent-directory-swap regression test was added. `crates/hermes-gateway/src/a2a.rs` already implements the A2A task state machine (`submitted`/`working`/`completed`/`failed`/`canceled`), bounded pending-task admission (`MAX_A2A_TASKS` plus `A2A_TASK_STORE_FULL`), cancellation, attempt-sequence fencing, and in-flight abandonment cleanup, so the upstream per-context waiter queue is a Python runtime detail with no additional Rust surface. The platform-specific Google Chat thinking-card, Discord reaction-claim, and Matrix reaction-redaction states have no directly equivalent Rust state machine because the Rust platform adapters are outbound REST/webhook clients, while the shared turn-lease ownership invariant is covered by `TurnControls` plus broker bindings. The Electron renderer close log, the legacy Desktop browser-suite removal, and the archived `evals/botmode-dm-*` probe documentation are `n/a-electron`; the web dashboard attaches no socket `onclose` logger, so no close-reason data is emitted to sanitize. The WebSocket drain-guard series is covered by the bounded outgoing frame channel plus the five-second writer send timeout and its existing backpressure test. Every commit is listed below; zero Python runtime files added. |
 | `05c4b8c8030..b1645bc40fa` | 195 files changed (`persistence/sqlite/*`, `agent/subagents/*`, `agent/retry_utils.py`, `hermes_cli/plugins.py`, `hermes_cli/skill_catalog/*`, `tools/skill_manager_batch.py`, `gateway/*`, `ui-tui/*`, `evals/*`, `apps/desktop/*`) | `ported` / `tracked` / `N/A` | Scoped FTS5 self-repair and schema-race retry (`#172704`, `crates/hermes-storage/src/{schema.rs,store.rs}`), subagent check receipts with staleness detection (`crates/hermes-agent/src/{receipts.rs,delegate.rs,engine.rs}`), per-manager lazy plugin sweep coordinator (`crates/hermes-ecosystem/src/plugins.rs`), atomic skill batch rollback and catalog ownership checks (`#158218`/`#158219`, `crates/hermes-skills/src/{batch.rs,catalog.rs,registry.rs}`), OpenAI service-tier gate and attended CDN fast-retry (`crates/hermes-providers/src/{fast_mode.rs,failure.rs,openai.rs,anthropic.rs}` + `crates/hermes-agent/src/engine.rs`), and gateway finish-wake drain plus linear TUI reasoning and first-delta paint (`crates/hermes-gateway/src/stream.rs` + `crates/hermes-tui/src/{reasoning.rs,state.rs}`) are ported; the deferred gateway route-row activity touch optimization (`365bacb4868..8572759655f`) remains tracked, while `llm_http_response` hardening is already shipped (`crates/hermes-providers/src/llm_http_response.rs`); the Python first-token overhead eval harness (`evals/first_token_overhead/*`), Python parallel test slot runner (`scripts/run_tests/*`), and Electron desktop UI/packaging (`apps/desktop/*`) are `N/A`; zero Python runtime files added. |
 | `0ce8cd7912a..05c4b8c8030` | 33 commits, 95 files (`apps/desktop/*`, `hermes_cli/*`, `environments/*`, `plugins/*`, `pm/signed-artifacts.json`, `tests/*`) | `ported` / `tracked` / `N/A` | Docker live-only mount cleanup and privilege-stripping security hardening (`#174334` + `#174336`) is ported into `crates/hermes-terminal/src/docker.rs`; strict plugin manifest validation (`#174349`, refusing `.example` synthesis and unparseable manifests) is verified against `crates/hermes-ecosystem/src/plugins.rs`; Electron desktop task folding (`#174311`), desktop perf CI (`#174211`), and Windows `llama.cpp` artifact hashes (`05c4b8c8030`) are `N/A`, while remote native OAuth sign-out (`#172663`) is tracked for follow-up; zero Python runtime files added. |
 | `7945d567ccb..0ce8cd7912a` | 4 commits, 60 files (`agent/prompt_builder.py`, `apps/desktop/*`, `tools/connectors/*`, `tests/*`) | `ported` / `N/A` | Clean startup context-file prompt-injection scanning with Unicode NFKC normalization and a 128-entry SHA-256 LRU digest cache across fresh sessions (`3cfa0e09936` + `50610585a74`) is ported into `crates/hermes-security/src/context_scan.rs` and `crates/hermes-agent/src/prompt.rs`; desktop Connect/Install chat cards and excluded desktop shared-metrics (`3f021e84b86`, #174238) and the desktop narrow-window header (`0ce8cd7912a`, #174305) are `N/A` (Electron desktop / zero-telemetry excluded; zero Python runtime files added). |
@@ -33,6 +40,67 @@ The current synced upstream commit is `b1645bc40fa`
 | `8849af4ecf7d..db230aed6d41` | 11 commits (gateway drain, desktop) | `ported` / `N/A` | External drain-control marker contract wired into live `/api/status` and WebSocket RPC gating with 55 golden cases in `crates/hermes-gateway/src/drain_control.rs`; desktop edits `N/A`. |
 | `e2b8af9c4b7e..8849af4ecf7d` | 14 commits (gateway public status, connectors) | `ported` / `N/A` | Public gateway status projection wired into live `/api/status` with 48 golden cases in `crates/hermes-gateway/src/public_status.rs`; desktop edits `N/A`. |
 | `997291122501..e2b8af9c4b7e` | 29 commits (voice transcripts, connector targets, error surface) | `ported` / `N/A` | Live-voice transcript merging (`crates/hermes-core/src/voice_transcripts.rs`, 36 cases), connector target normalization & credential hygiene (`crates/hermes-tools/src/connector_targets.rs`, 48 cases), and structured error-surface classification (`crates/hermes-agent/src/error_surface.rs`, 50 cases) ported and verified. |
+
+### Commit dispositions for the recorded snapshot
+
+The range resolves to 51 commits: the 28 primary gateway/platform and desktop-close commits, plus
+17 adjacent drain-guard, test-harness, and image-placeholder commits, plus 6 Electron browser-suite
+removal and eval-documentation commits. Every commit in
+`b1645bc40fa6..b17a92a47a8172d8f7cfa782525ef16e1356e9bf` is listed below.
+
+| Upstream commit | Subject | Disposition and Rust evidence |
+|---|---|---|
+| `ab6df1a76b2` | fix(gateway): closing an abandoned turn coroutine no longer sends an error notice | `ported` — `server.rs` no longer emits a synthetic `Turn cancelled.` status when a turn is cancelled; `slack_socket.rs` maps cancellation to no reply, so no failure notice reaches the chat. |
+| `f62c2a0499d` | test: wait for the suspended turn before exercising closure | `already-covered` — Python coroutine-close test; Rust has no coroutine-generator finalizer path, and the user-visible quiet-release invariant is covered by the new Rust tests. |
+| `34ab85b3a62` | test: drain background typing work and avoid a pending turn task on close | `already-covered` — Python typing-refresh teardown; Rust typing calls are per-turn awaits with no detached refresh task on close. |
+| `91f4772a2df` | fix(gateway): close queued turns quietly and retire abandoned Matrix reactions | `ported` — quiet cancellation in `server.rs`/`slack_socket.rs`; the Matrix reaction half is `already-covered` because the Rust Matrix adapter is outbound-only and has no reaction state. |
+| `1fdd83c7126` | fix(matrix): include traceback when delayed reaction cleanup fails | `already-covered` — no delayed Matrix reaction redaction exists in Rust; adapter errors are logged with context. |
+| `7478c900bc5` | test: handle asyncio debug diagnostics in the off-loop Matrix close test | `already-covered` — Python asyncio test only; no Rust runtime counterpart. |
+| `57e18ef3704` | test: wait for Matrix redaction on its owner loop instead of sampling pending tasks | `already-covered` — Python Matrix test only; no Rust reaction-redaction loop. |
+| `15045298bd9` | fix(gateway): release abandoned agent turns without routing failures or stealing replies | `ported` — quiet cancellation plus stale-guard/stale-prompt regression tests; Discord, Google Chat, and Matrix abandonment bookkeeping has no Rust runtime counterpart because those adapters are outbound-only, while A2A abandonment is independently covered by the `a2a.rs` task state machine, cancellation watch, attempt-sequence fencing, and in-flight cleanup. TurnControls generation ownership covers the shared routing invariant. |
+| `1fd4880e34c` | fix(gateway): recognize closing turns through profile scopes and preserve queued Chat delivery | `ported` — `SlackTurnOrdering` assigns synchronous arrival tickets per session stripe and holds them through reply delivery, so a later turn cannot overtake an earlier reply and queued turns consume no global permit; profile-scope detection is Python-specific and `already-covered`. |
+| `28e2daefafb` | fix(gateway): type the Chat loop guard and document the runner mixin binding | `already-covered` — type annotation and docstring only; no behavior change. |
+| `fc9b10df1bc` | fix(gateway): keep abandoned workers out of the next turn and isolate cleanup by owner | `already-covered` — `TurnControls` generation fencing and broker entry/binding guards already isolate cleanup; new tests pin stale guards and parked prompts. |
+| `ec0b698fc46` | fix(gateway): honor the event generation under stop and wait for cancelled Discord writes | `already-covered` — generation-fenced cancellation is covered by existing `cancel_generation` tests; Rust has no Discord reaction-write queue. |
+| `50296d75687` | fix(gateway): stop late agent builds and retire abandoned work in its original profile | `already-covered` — pinned media copies are already enforced by `media_upload.rs`; a parent-directory-swap regression test was added. Late-build isolation is covered by the turn-lease and stale-binding guards. |
+| `b0761e3d19b` | fix(google-chat): reserve the thinking card before checking turn ownership | `already-covered` — the Rust Google Chat adapter has no thinking-card state; no equivalent race surface. |
+| `6aaeb258650` | fix(gateway): keep a late worker from replacing or clearing the next turn’s prompts | `already-covered` — `ApprovalTurnBindingGuard` clears only its own turn; new test proves a stale guard preserves the newer binding. |
+| `f793f601625` | fix(gateway): retire abandoned prompt ownership before the next plugin choice | `already-covered` — broker turn bindings and parked-prompt guards already retire per-turn ownership; new test proves a stale prompt cannot be settled under the newer binding. |
+| `0618a804965` | fix(gateway): prevent late questions and release turns closed during follow-up preparation | `already-covered` — no clarify registry in Rust; turn generation, approval bindings, and quiet cancellation cover the shared late-worker invariant. |
+| `be36e6db859` | fix(desktop): log why the renderer closes its own gateway socket | `n/a-electron` — Electron renderer change. The web dashboard attaches no socket `onclose` logger, and the Rust gateway does not log peer close reasons, so no close-reason data is emitted to sanitize. |
+| `c351215deb2` | fix(desktop): keep the gateway-close line safe, honest and in budget | `n/a-electron` — Electron renderer close-log formatting and budget. |
+| `fc66cd51b0c` | fix: never let the close log line throw outside a renderer window | `n/a-electron` — Electron renderer logging guard. |
+| `f37f5b8bcff` | fix: log close reasons as fixed categories and opaque connection ids | `n/a-electron` — Electron renderer log categories and connection IDs. |
+| `928ade71c91` | fix: name the resolved connection and coalesce routine one-off closes | `n/a-electron` — Electron renderer one-off socket log coalescing. |
+| `df6304d3a99` | fix: silence only successful sessionless one-off closes, name failures | `n/a-electron` — Electron renderer one-off close classification. |
+| `8f8bd6a7838` | fix: a one-off close fails only when the server never answered | `n/a-electron` — Electron renderer one-off close classification. |
+| `1828948e999` | refactor: mark routine one-off closes with a typed flag, drop outcome guessing | `n/a-electron` — Electron renderer typed close flag. |
+| `abfcf5d38a7` | fix: a one-off request that threw always logs its close | `n/a-electron` — Electron renderer one-off request logging. |
+| `5ddc4661e3c` | fix: an unanswered one-off request keeps its shared socket's close logged | `n/a-electron` — Electron renderer shared-socket close logging. |
+| `722ffa4bc4c` | test: pin that an unanswered request keeps a shared socket close logged | `n/a-electron` — Electron renderer regression test. |
+| `17356928018` | fix: make the Ctrl-C worker-slot test interrupt the slot wait | `already-covered` — Python test-harness change only; no Rust runtime exposure. |
+| `5c4c4a30ad8` | fix(gateway): drop a WebSocket client that stopped reading instead of holding it forever | `already-covered` — `server.rs` uses a bounded outgoing frame channel, a five-second per-frame writer timeout, and a bounded writer close; existing `bounded_stream_forwarders_cancel_on_backpressure_and_exit_on_shutdown` covers the stall path. |
+| `71a41d585ef` | fix(gateway): keep a slow reader that is still draining a large reply | `already-covered` — the five-second timeout is per frame, so a reader that keeps draining is never disconnected. |
+| `1e7cf7c3dc6` | fix(gateway): count the kernel send queue as drain progress | `already-covered` — Rust does not inspect kernel queues; the per-frame send timeout already distinguishes progress from a stalled peer. |
+| `105920f0258` | fix(gateway): drain guard waits for in-flight data and stays off where it is blind | `already-covered` — no kernel drain guard is needed above the bounded Tokio writer. |
+| `a3ef4573926` | fix(gateway): drain guard runs on Linux only | `already-covered` — the Rust writer timeout is platform-neutral. |
+| `0101d192b40` | fix(gateway): judge a stalled peer by the kernel's ACK count, not flow control | `already-covered` — no kernel ACK probe exists in Rust; the bounded writer handles stalled peers. |
+| `678467d6b63` | fix(gateway): reset a frozen peer's socket when another path closes it first | `already-covered` — the writer task owns the socket and closes it when its send timeout or shutdown fires. |
+| `11d7f8db8e6` | fix(gateway): reset only on the drain guard's confirmed stall, also after a close | `already-covered` — no speculative reset path exists in Rust. |
+| `8b753044de5` | fix(gateway): release the after-close watch's socket when its loop ends | `already-covered` — Rust never creates an after-close watch; the writer task releases the socket when it exits. |
+| `fa07029b9c0` | test: drop the duplicate os import in the frozen-peer test | `already-covered` — Python test-only import cleanup. |
+| `6912b05e174` | fix(gateway): drop the after-close watch; the kernel reaps a closed frozen peer | `already-covered` — final upstream simplification of a Python mechanism Rust never had. |
+| `aadd7eeeada` | test: correct the drain-guard docstring in the builder test | `already-covered` — Python test docstring only. |
+| `7d4d10f4a26` | fix(desktop): keep image placeholders drawn after the canvas is resized | `n/a-electron` — Electron/React image-placeholder rendering. |
+| `87081923c9f` | test(desktop): render placeholders through the file's own helper | `n/a-electron` — Electron/React image-placeholder test. |
+| `d616ebb48e2` | fix(desktop): redraw image placeholders once a resize settles | `n/a-electron` — Electron/React image-placeholder rendering. |
+| `d8749267c47` | fix(desktop): repaint image placeholders only when the palette changes | `n/a-electron` — Electron/React image-placeholder rendering. |
+| `51a4bccb6eb` | chore(tests): remove the legacy Desktop browser suite (apps/desktop/e2e top level) | `n/a-electron` — deletes the top-level Playwright browser suite, its harness, the root config, and the `test:e2e*` scripts while leaving `e2e/core` and `e2e/update` in place. This port has no `apps/desktop` tree and no Playwright job, so there is zero Rust runtime exposure. |
+| `d86a43d5749` | test(desktop): keep the two guards the browser suite held alone | `n/a-electron` — moves the sandboxed-preload allowlist check into `bundle-electron-main.test.mjs` and the owner-only `connection.json` write/tighten check into an Electron test; no Rust counterpart. |
+| `4bc1b6cbd43` | docs(desktop): drop mentions of the removed browser suite | `n/a-electron` — comment-only updates in the core Playwright config, the Electron tracing patch, the nix dev shell, and `tui_gateway/entry.py`; no runtime behavior changes in any language. |
+| `338f8e3285c` | test(desktop): cover the sidebar SOUL.md editor and ignore commented-out calls | `n/a-electron` — adds a vitest for the sidebar Edit SOUL.md dialog, strips comments before the `connection.json` source assertion, and points the botmode-dm READMEs at the commit that still has their harness; no Rust runtime exposure. |
+| `5b394792ccc` | refactor(desktop): test connection.json permissions on real files | `n/a-electron` — moves `connection.json` read/write into `connection-config-file.ts` and tests owner-only mode on temporary files; Electron main-process only. |
+| `b17a92a47a8` | docs(evals): mark the botmode-dm probes as archived | `n/a-electron` — the probes import the removed Desktop browser harness, so their READMEs record that they do not run against current code and reproduce at `722ffa4bc4c8a`; documentation-only, no Rust exposure. |
 
 ## Trees mirrored byte for byte
 

@@ -227,12 +227,6 @@ impl BrokerEntry {
             .as_ref()
             .is_none_or(|binding| binding.allows(principal, turn_id))
     }
-
-    fn binding_principal_allows(&self, principal: Option<&str>) -> bool {
-        self.binding
-            .as_ref()
-            .is_none_or(|binding| binding.principal_allows(principal))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,25 +274,30 @@ struct BrokerInner {
 }
 
 impl BrokerInner {
+    /// Whether `entry` is still owned by the session's current turn binding.
+    ///
+    /// A parked prompt carries the binding that was active when it was raised.
+    /// Matching that capability alone is not enough: once a newer turn binds
+    /// the session, the parked entry's own binding still matches its own
+    /// `turn_id`, so an `old-turn` capability would otherwise settle the
+    /// abandoned prompt. The entry is live only while the session's current
+    /// binding is the entry's binding; anything else is stale and retired.
     fn binding_allows_entry(
         &self,
         entry: &BrokerEntry,
         principal: Option<&str>,
         turn_id: Option<&str>,
     ) -> bool {
-        if turn_id.is_some() {
-            return entry.binding_allows(principal, turn_id);
-        }
-        if !entry.binding_principal_allows(principal) {
+        let Some(binding) = entry.binding.as_ref() else {
+            return true;
+        };
+        if self.turn_bindings.get(&entry.session_id) != Some(binding) {
             return false;
         }
-        match entry.binding.as_ref() {
-            Some(binding) => self
-                .turn_bindings
-                .get(&entry.session_id)
-                .is_some_and(|current| current.turn_id == binding.turn_id),
-            None => true,
+        if turn_id.is_some() {
+            return binding.allows(principal, turn_id);
         }
+        binding.principal_allows(principal)
     }
 
     fn prune_closed_pending(&mut self) {
@@ -441,24 +440,60 @@ impl GatewayApprovalBroker {
     }
 
     /// Bind subsequent approvals raised in `session_id` to one authenticated
-    /// principal and turn. A new turn supersedes the previous binding.
+    /// principal and turn.
+    ///
+    /// A new turn supersedes the previous binding. Prompt entries still parked
+    /// under an older binding are retired here, before the new turn can raise
+    /// its own prompts: they are removed from the pending map and their worker
+    /// wakes with the fail-closed [`ApprovalChoice::Deny`] instead of holding a
+    /// dead prompt until the timeout.
     pub(crate) fn bind_turn(
         &self,
         session_id: &str,
         principal: impl Into<String>,
         turn_id: impl Into<String>,
     ) {
-        let mut inner = match self.inner.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        let binding = ApprovalTurnBinding {
+            principal: principal.into(),
+            turn_id: turn_id.into(),
         };
-        inner.turn_bindings.insert(
-            session_id.to_owned(),
-            ApprovalTurnBinding {
-                principal: principal.into(),
-                turn_id: turn_id.into(),
-            },
+        let retired = {
+            let mut inner = match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let stale = inner
+                .pending
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.session_id == session_id
+                        && entry
+                            .binding
+                            .as_ref()
+                            .is_some_and(|parked| parked != &binding)
+                })
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            let retired = stale
+                .into_iter()
+                .filter_map(|key| inner.remove_entry(&key))
+                .collect::<Vec<_>>();
+            inner.turn_bindings.insert(session_id.to_owned(), binding);
+            retired
+        };
+        if retired.is_empty() {
+            return;
+        }
+        tracing::info!(
+            target: "hermes::audit::approval",
+            session_key = sanitize_audit_identifier(session_id),
+            retired = retired.len(),
+            "Superseded approval prompts retired by a newer turn binding"
         );
+        for entry in retired {
+            let settled = entry.settled(ApprovalChoice::Deny);
+            let _ = entry.sender.send(settled);
+        }
     }
 
     /// Drop one turn binding only when it still belongs to `turn_id`.
@@ -846,7 +881,7 @@ impl GatewayApprovalBroker {
                         })
                     });
                     !entry.audience_policy.actor_allowed(None)
-                        || !entry.binding_allows(principal, resolved_turn)
+                        || !inner.binding_allows_entry(entry, principal, resolved_turn)
                 });
                 if blocked {
                     (None, None, false)
@@ -1015,7 +1050,7 @@ impl GatewayApprovalBroker {
                     let allowed_binding = inner
                         .pending
                         .get(&target)
-                        .is_some_and(|entry| entry.binding_allows(principal, turn_id));
+                        .is_some_and(|entry| inner.binding_allows_entry(entry, principal, turn_id));
                     if !allowed_actor {
                         actor_denied = true;
                         None
@@ -1548,7 +1583,7 @@ impl GatewayApprovalBroker {
                 inner
                     .pending
                     .get(key)
-                    .is_some_and(|entry| !entry.binding_allows(principal, turn_id))
+                    .is_some_and(|entry| !inner.binding_allows_entry(entry, principal, turn_id))
             }) {
                 return ApprovalResponse::NotFound;
             }
@@ -4150,22 +4185,12 @@ async fn run_controlled_turn_traced(
     }
 
     let turn_session_id = session_id.clone();
-    let output = match agent
+    // A cancelled or abandoned turn is released quietly: the transport's
+    // completion event already reports the interruption, and a synthetic
+    // warning would surface in the chat as a spurious failure notice.
+    let output = agent
         .execute_turn(&turn_session_id, &prompt, events.clone(), cancel.clone())
-        .await
-    {
-        Ok(output) => output,
-        Err(error @ HermesError::Cancelled(_)) => {
-            if let Some(events) = events.as_ref() {
-                let _ = events.try_send(AgentEvent::Status {
-                    level: "warn".to_owned(),
-                    message: "Turn cancelled.".to_owned(),
-                });
-            }
-            return Err(error);
-        }
-        Err(error) => return Err(error),
-    };
+        .await?;
 
     if !agent.streams_events() {
         for chunk in stable_chunks(&output.content) {
@@ -12262,6 +12287,131 @@ mod approval_tests {
         );
         assert_eq!(summarize_approval_choices(&[]), "no decisions");
     }
+
+    #[test]
+    fn late_turn_binding_guard_never_clears_the_next_turn() {
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let session = SessionId("binding-owner".to_owned());
+        let old_context = TurnApprovalContext {
+            principal: "telegram:7".to_owned(),
+            turn_id: "old-turn".to_owned(),
+        };
+        let new_context = TurnApprovalContext {
+            principal: "telegram:7".to_owned(),
+            turn_id: "new-turn".to_owned(),
+        };
+        let old_guard = bind_turn_approvals(Some(&broker), &session, Some(&old_context)).unwrap();
+        let new_guard = bind_turn_approvals(Some(&broker), &session, Some(&new_context)).unwrap();
+
+        // Dropping an abandoned worker's guard must not retire the turn that
+        // already replaced it.
+        drop(old_guard);
+        assert_eq!(
+            broker.turn_binding(session.as_str()),
+            Some(ApprovalTurnBinding {
+                principal: "telegram:7".to_owned(),
+                turn_id: "new-turn".to_owned(),
+            })
+        );
+        drop(new_guard);
+        assert!(broker.turn_binding(session.as_str()).is_none());
+    }
+
+    #[tokio::test]
+    async fn superseding_turn_binding_retires_the_old_prompt_and_rejects_both_capabilities() {
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let session = SessionId("prompt-owner".to_owned());
+        let session_key = session.as_str().to_owned();
+        broker.bind_turn(&session_key, "telegram:7", "old-turn");
+
+        let old_broker = Arc::clone(&broker);
+        let old_session = session.clone();
+        let old_turn = tokio::spawn(async move {
+            old_broker
+                .park(
+                    ApprovalRequest::new(
+                        old_session,
+                        "shell".to_owned(),
+                        json!({"command": "true"}),
+                        "old turn prompt".to_owned(),
+                        hermes_security::approval::RiskLevel::High,
+                    )
+                    .with_request_id("old-question"),
+                )
+                .await
+        });
+        wait_until_pending(&broker, 1).await;
+
+        // A newer turn becomes the session's current binding while the
+        // abandoned worker is still parked on its old prompt.
+        broker.bind_turn(&session_key, "telegram:7", "new-turn");
+
+        // Superseded prompts are retired fail-closed: the abandoned worker
+        // wakes immediately with Deny instead of waiting for the timeout.
+        assert_eq!(old_turn.await.unwrap().unwrap(), ApprovalChoice::Deny);
+        assert_eq!(broker.pending_count(), 0);
+
+        // Neither the new capability nor the stale old capability may settle
+        // the retired prompt.
+        for capability in ["new-turn", "old-turn"] {
+            assert_eq!(
+                broker.respond_for_session_settled_bound(
+                    &session_key,
+                    "old-question",
+                    ApprovalChoice::ApproveOnce,
+                    "telegram:7",
+                    capability,
+                ),
+                ApprovalResponse::NotFound,
+                "{capability} settled a retired prompt"
+            );
+        }
+        assert_eq!(broker.pending_count(), 0);
+
+        // The current turn can still raise and settle its own prompt.
+        let new_broker = Arc::clone(&broker);
+        let new_session = session.clone();
+        let new_turn = tokio::spawn(async move {
+            new_broker
+                .park(
+                    ApprovalRequest::new(
+                        new_session,
+                        "shell".to_owned(),
+                        json!({"command": "true"}),
+                        "new turn prompt".to_owned(),
+                        hermes_security::approval::RiskLevel::High,
+                    )
+                    .with_request_id("new-question"),
+                )
+                .await
+        });
+        wait_until_pending(&broker, 1).await;
+        assert_eq!(
+            broker.respond_for_session_settled_bound(
+                &session_key,
+                "new-question",
+                ApprovalChoice::ApproveOnce,
+                "telegram:7",
+                "new-turn",
+            ),
+            ApprovalResponse::Settled(ApprovalChoice::ApproveOnce)
+        );
+        assert_eq!(
+            new_turn.await.unwrap().unwrap(),
+            ApprovalChoice::ApproveOnce
+        );
+        assert_eq!(broker.pending_count(), 0);
+    }
+
+    async fn wait_until_pending(broker: &GatewayApprovalBroker, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while broker.pending_count() < expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -12368,6 +12518,50 @@ mod turn_control_tests {
 
         drop(second);
         assert!(!controls.active.lock().unwrap().contains_key(&session_id));
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_is_released_without_a_user_visible_failure_status() {
+        struct CancelledAgent;
+
+        #[async_trait]
+        impl GatewayAgent for CancelledAgent {
+            async fn execute_turn(
+                &self,
+                _session_id: &SessionId,
+                _prompt: &str,
+                _events: Option<EventSender>,
+                _cancel: watch::Receiver<bool>,
+            ) -> HermesResult<TurnOutput> {
+                Err(HermesError::Cancelled(
+                    "turn stopped by control command".to_owned(),
+                ))
+            }
+        }
+
+        let controls = Arc::new(TurnControls::default());
+        let (events, mut received) = mpsc::channel(8);
+        let result = run_controlled_turn(
+            Arc::new(CancelledAgent),
+            controls,
+            SessionId("cancelled-turn".to_owned()),
+            "hello".to_owned(),
+            Some(events),
+        )
+        .await;
+        assert!(matches!(result, Err(HermesError::Cancelled(_))));
+
+        let mut started = false;
+        while let Ok(event) = received.try_recv() {
+            match event {
+                AgentEvent::TurnStarted { .. } => started = true,
+                AgentEvent::Status { message, .. } => {
+                    panic!("cancelled turn leaked a status notice: {message}")
+                }
+                _ => {}
+            }
+        }
+        assert!(started, "the turn-start event must still be emitted");
     }
 
     #[test]

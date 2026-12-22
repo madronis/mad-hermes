@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, client_async_tls_with_config};
@@ -56,6 +57,10 @@ pub const SLACK_CHAT_POST_MESSAGE_URL: &str = "https://slack.com/api/chat.postMe
 const SLACK_NATIVE_BUSY_NOTICE: &str =
     "Slack is busy with other requests. Please try again shortly.";
 const SLACK_NATIVE_FAILURE_NOTICE: &str = "The request could not be completed.";
+/// Fixed number of per-session turn-ordering stripes.
+const SLACK_TURN_ORDER_STRIPES: usize = 64;
+/// Maximum native turns admitted but not yet finished on one ordering stripe.
+const MAX_PENDING_SLACK_TURNS_PER_STRIPE: usize = 4;
 const SLACK_NATIVE_ACK_SEND_TIMEOUT: Duration = Duration::from_millis(2_500);
 const SLACK_DELIVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_SLACK_RESPONSE_URL_BYTES: usize = 16 * 1024;
@@ -801,11 +806,112 @@ struct SlackNativeWork {
     response_url: Option<Zeroizing<String>>,
 }
 
+/// One FIFO lane: the last queued turn's completion receiver and its depth.
+struct SlackTurnStripe {
+    /// Receiver for the completion of the stripe's most recently admitted turn.
+    tail: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// Turns admitted on this stripe that have not finished yet.
+    pending: AtomicUsize,
+}
+
+/// Fixed-size per-session FIFO ordering for native turns.
+///
+/// A turn's `ActiveTurn` lease ends when the agent returns, before the reply is
+/// posted. Without a fence a later same-session turn could complete and post its
+/// answer first, leaving the older reply to overwrite the visible conversation
+/// order. Admission takes a ticket synchronously on the socket loop before the
+/// turn is spawned, so arrival order — not task-scheduling order — defines the
+/// chain, and the admission path never awaits. Stripes bound memory: a hash
+/// collision serializes two unrelated sessions and shares this stripe's
+/// admission cap, but never reorders one session's turns.
+struct SlackTurnOrdering {
+    stripes: [SlackTurnStripe; SLACK_TURN_ORDER_STRIPES],
+}
+
+impl SlackTurnOrdering {
+    fn new() -> Self {
+        Self {
+            stripes: std::array::from_fn(|_| SlackTurnStripe {
+                tail: std::sync::Mutex::new(None),
+                pending: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    fn stripe_index(session_id: &SessionId) -> usize {
+        let digest = Sha256::digest(session_id.as_str().as_bytes());
+        usize::from(digest[0]) % SLACK_TURN_ORDER_STRIPES
+    }
+
+    /// Reserve the next FIFO position for `session_id` without awaiting.
+    ///
+    /// Returns `None` when the stripe already holds
+    /// [`MAX_PENDING_SLACK_TURNS_PER_STRIPE`] unfinished turns, so the caller
+    /// answers `turn_busy` without spawning a task or consuming a global turn
+    /// permit.
+    fn enqueue(self: &Arc<Self>, session_id: &SessionId) -> Option<SlackTurnTicket> {
+        let stripe_index = Self::stripe_index(session_id);
+        let stripe = &self.stripes[stripe_index];
+        let mut tail = match stripe.tail.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if stripe.pending.load(Ordering::Acquire) >= MAX_PENDING_SLACK_TURNS_PER_STRIPE {
+            return None;
+        }
+        stripe.pending.fetch_add(1, Ordering::AcqRel);
+        let (done, waiting) = tokio::sync::oneshot::channel();
+        let previous = tail.replace(waiting);
+        drop(tail);
+        Some(SlackTurnTicket {
+            ordering: Arc::clone(self),
+            stripe_index,
+            previous,
+            done: Some(done),
+        })
+    }
+}
+
+/// One admitted native turn's FIFO position on its ordering stripe.
+///
+/// The ticket carries the previous turn's completion receiver. It is dropped
+/// after this turn's reply is delivered, or when the task is cancelled; either
+/// way the next waiter is woken, so a failed turn can never deadlock the chain.
+struct SlackTurnTicket {
+    ordering: Arc<SlackTurnOrdering>,
+    stripe_index: usize,
+    previous: Option<tokio::sync::oneshot::Receiver<()>>,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl SlackTurnTicket {
+    /// Wait for the previous turn on this stripe to release its ticket.
+    async fn wait_for_turn(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            // An error means the previous ticket was dropped (panic or
+            // cancellation); either way that turn will not deliver a reply.
+            let _ = previous.await;
+        }
+    }
+}
+
+impl Drop for SlackTurnTicket {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            let _ = done.send(());
+        }
+        self.ordering.stripes[self.stripe_index]
+            .pending
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct SlackNativeTurns {
     handler: Arc<dyn SlackTurnHandler>,
     delivery: Arc<SlackWebClient>,
     bot_user_id: String,
     permits: Arc<Semaphore>,
+    ordering: Arc<SlackTurnOrdering>,
 }
 
 /// Authenticated, redirect-disabled client for native Slack replies.
@@ -1043,6 +1149,7 @@ impl SlackSocketDispatcher {
             delivery,
             bot_user_id,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SLACK_TURNS)),
+            ordering: Arc::new(SlackTurnOrdering::new()),
         });
         Ok(self)
     }
@@ -1270,7 +1377,11 @@ impl SlackSocketDispatcher {
         let Some(work) = work else {
             return build_slack_socket_ack(envelope.envelope_id.clone(), None).map(Some);
         };
-        let Ok(permit) = Arc::clone(&native.permits).try_acquire_owned() else {
+        // Reserve the session's FIFO position synchronously, before spawning,
+        // so arrival order — not task scheduling — defines the reply chain.
+        // The per-stripe cap fails closed without spawning or taking a global
+        // permit; unrelated sessions are unaffected.
+        let Some(ticket) = native.ordering.enqueue(&work.turn.session_id) else {
             return build_slack_socket_ack(
                 envelope.envelope_id.clone(),
                 Some(serde_json::json!({
@@ -1294,9 +1405,10 @@ impl SlackSocketDispatcher {
         tokio::spawn(run_native_turn(
             Arc::clone(&native.handler),
             Arc::clone(&native.delivery),
+            Arc::clone(&native.permits),
+            ticket,
             work,
             start,
-            permit,
         ));
         build_slack_socket_ack(envelope.envelope_id.clone(), None).map(Some)
     }
@@ -1472,21 +1584,49 @@ fn neutral_acknowledgement(envelope_id: &str, notice: &str) -> HermesResult<Slac
     )
 }
 
+/// Map one native turn result to the reply that may be posted.
+///
+/// A cancelled or abandoned turn is released quietly: `/stop` and session
+/// teardown already own the user-visible outcome, so posting a failure notice
+/// would be a spurious error in the chat. Every other failure keeps the static,
+/// secret-free notice.
+fn native_turn_reply(result: HermesResult<String>) -> Option<String> {
+    match result {
+        Ok(reply) => Some(reply),
+        Err(HermesError::Cancelled(_)) => None,
+        Err(_) => Some(SLACK_NATIVE_FAILURE_NOTICE.to_owned()),
+    }
+}
+
 async fn run_native_turn(
     handler: Arc<dyn SlackTurnHandler>,
     delivery: Arc<SlackWebClient>,
+    permits: Arc<Semaphore>,
+    mut ticket: SlackTurnTicket,
     work: SlackNativeWork,
     start: Option<tokio::sync::oneshot::Receiver<()>>,
-    _permit: OwnedSemaphorePermit,
 ) {
     if let Some(start) = start
         && start.await.is_err()
     {
         return;
     }
-    let reply = match handler.handle_turn(&work.turn).await {
-        Ok(reply) => reply,
-        Err(_) => SLACK_NATIVE_FAILURE_NOTICE.to_owned(),
+    // Wait for this session's earlier turn before competing for a global
+    // permit. A queued turn therefore holds no permit, so one stalled session
+    // cannot starve unrelated sessions out of the shared turn pool.
+    ticket.wait_for_turn().await;
+    let reply = {
+        // The permit bounds concurrent agent execution only; it is released as
+        // soon as the turn completes, before the reply is delivered.
+        let Ok(_permit) = permits.acquire_owned().await else {
+            return;
+        };
+        native_turn_reply(handler.handle_turn(&work.turn).await)
+    };
+    // The ticket stays alive across delivery, so a later turn on the same
+    // stripe cannot post its answer before this turn's reply.
+    let Some(reply) = reply else {
+        return;
     };
     if delivery.deliver_native_reply(&work, &reply).await.is_err() {
         tracing::warn!("Slack native reply delivery failed");
@@ -3709,6 +3849,385 @@ mod tests {
             .unwrap();
         assert_eq!(connections_open_calls.load(Ordering::SeqCst), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cancelled_native_turns_are_quiet_and_failures_are_noticed() {
+        assert_eq!(
+            native_turn_reply(Ok("reply".to_owned())),
+            Some("reply".to_owned())
+        );
+        assert_eq!(
+            native_turn_reply(Err(HermesError::Cancelled("stopped".to_owned()))),
+            None
+        );
+        assert_eq!(
+            native_turn_reply(Err(HermesError::Protocol("transport failed".to_owned()))),
+            Some(SLACK_NATIVE_FAILURE_NOTICE.to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_native_turn_posts_nothing_to_slack() {
+        struct CancelledHandler;
+
+        #[async_trait::async_trait]
+        impl SlackTurnHandler for CancelledHandler {
+            async fn handle_turn(&self, _turn: &SlackInboundTurn) -> HermesResult<String> {
+                Err(HermesError::Cancelled("stopped".to_owned()))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let delivery = Arc::new(
+            SlackWebClient::with_loopback_api_base_for_test(
+                Zeroizing::new("xoxb-test-token".to_owned()),
+                &format!("http://{address}"),
+                &SecretScope::in_memory(),
+            )
+            .unwrap(),
+        );
+        let work = SlackNativeWork {
+            turn: SlackInboundTurn {
+                envelope_id: "event-cancelled".to_owned(),
+                envelope_kind: SlackEnvelopeKind::EventsApi,
+                session_id: SessionId("slack-cancelled-session".to_owned()),
+                team_id: "T1".to_owned(),
+                channel_id: "C1".to_owned(),
+                user_id: "U1".to_owned(),
+                text: "hello".to_owned(),
+                chat_type: Some("channel".to_owned()),
+                thread_ts: None,
+                approval_audience: ApprovalAudience::default(),
+            },
+            response_url: None,
+        };
+        let ordering = Arc::new(SlackTurnOrdering::new());
+        let ticket = ordering.enqueue(&work.turn.session_id).unwrap();
+        run_native_turn(
+            Arc::new(CancelledHandler),
+            delivery,
+            Arc::new(Semaphore::new(1)),
+            ticket,
+            work,
+            None,
+        )
+        .await;
+
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "a cancelled native turn must not post a failure notice"
+        );
+    }
+
+    fn native_event_raw(envelope_id: &str, channel_id: &str, user_id: &str, text: &str) -> String {
+        json!({
+            "type": "events_api",
+            "envelope_id": envelope_id,
+            "accepts_response_payload": false,
+            "retry_attempt": 0,
+            "payload": {
+                "team_id": "T1",
+                "event": {
+                    "type": "message",
+                    "user": user_id,
+                    "channel": channel_id,
+                    "channel_type": "channel",
+                    "text": text,
+                    "ts": "1700000000.000100"
+                }
+            }
+        })
+        .to_string()
+    }
+
+    async fn read_loopback_http_body(stream: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        loop {
+            let mut buffer = [0_u8; 1024];
+            let read = timeout(Duration::from_secs(5), stream.read(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(read > 0, "HTTP request closed before its body");
+            request.extend_from_slice(&buffer[..read]);
+            assert!(request.len() <= 32 * 1024, "unbounded test HTTP request");
+            let Some(headers_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..headers_end]);
+            let Some(content_length) = headers.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            }) else {
+                panic!("test HTTP request has no Content-Length");
+            };
+            let body_start = headers_end + 4;
+            if request.len() >= body_start + content_length {
+                return String::from_utf8(
+                    request[body_start..body_start + content_length].to_vec(),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    async fn accept_slack_post(
+        listener: &TcpListener,
+        sent: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> String {
+        let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let body = read_loopback_http_body(&mut stream).await;
+        let payload: Value = serde_json::from_str(&body).unwrap();
+        let text = payload["text"].as_str().unwrap().to_owned();
+        if let Some(sent) = sent {
+            let _ = sent.send(text.clone());
+        }
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        timeout(
+            Duration::from_secs(5),
+            stream.write_all(response.as_bytes()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        timeout(Duration::from_secs(5), stream.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        text
+    }
+
+    async fn collect_slack_posts(listener: TcpListener, expected: usize) -> Vec<String> {
+        let mut texts = Vec::with_capacity(expected);
+        for _ in 0..expected {
+            texts.push(accept_slack_post(&listener, None).await);
+        }
+        texts
+    }
+
+    fn loopback_delivery(address: std::net::SocketAddr) -> Arc<SlackWebClient> {
+        Arc::new(
+            SlackWebClient::with_loopback_api_base_for_test(
+                Zeroizing::new("xoxb-test-token".to_owned()),
+                &format!("http://{address}"),
+                &SecretScope::in_memory(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn native_dispatcher(
+        handler: Arc<dyn SlackTurnHandler>,
+        delivery: Arc<SlackWebClient>,
+    ) -> SlackSocketDispatcher {
+        SlackSocketDispatcher::new(
+            // Native events use the same identity allowlist as clickers; allow
+            // both users so the distinct-session test below reaches dispatch.
+            SlackClickerAllowlist::new(["U1", "U2"]),
+            BTreeMap::new(),
+            DEFAULT_MAX_SLACK_SEEN_ENVELOPES,
+        )
+        .with_native_turns(handler, delivery, "UBOT")
+        .unwrap()
+    }
+
+    struct OrderedNativeHandler {
+        calls: Arc<Mutex<Vec<String>>>,
+        first_started: Arc<tokio::sync::Notify>,
+        release_first: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl SlackTurnHandler for OrderedNativeHandler {
+        async fn handle_turn(&self, turn: &SlackInboundTurn) -> HermesResult<String> {
+            self.calls.lock().unwrap().push(turn.text.clone());
+            if turn.text == "first" {
+                self.first_started.notify_one();
+                self.release_first.notified().await;
+            }
+            Ok(turn.text.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn native_turns_admitted_in_order_deliver_in_strict_arrival_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(collect_slack_posts(listener, 2));
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let dispatcher = native_dispatcher(
+            Arc::new(OrderedNativeHandler {
+                calls: Arc::clone(&calls),
+                first_started: Arc::clone(&first_started),
+                release_first: Arc::clone(&release_first),
+            }),
+            loopback_delivery(address),
+        );
+
+        // Admission order is the call order; no stripe is pre-locked by the
+        // test, so this exercises the synchronous arrival ticket itself.
+        let first = native_event_raw("event-first", "C1", "U1", "first");
+        let second = native_event_raw("event-second", "C1", "U1", "second");
+        assert!(
+            dispatcher
+                .handle_envelope_json(&first)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            dispatcher
+                .handle_envelope_json(&second)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        timeout(Duration::from_secs(2), first_started.notified())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["first".to_owned()],
+            "the second turn must not start before the first turn finishes"
+        );
+
+        release_first.notify_one();
+        let delivered = timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered, vec!["first".to_owned(), "second".to_owned()]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["first".to_owned(), "second".to_owned()]
+        );
+    }
+
+    struct StalledNativeHandler {
+        first_started: Arc<tokio::sync::Notify>,
+        release_first: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl SlackTurnHandler for StalledNativeHandler {
+        async fn handle_turn(&self, turn: &SlackInboundTurn) -> HermesResult<String> {
+            if turn.text == "a1" {
+                self.first_started.notify_one();
+                self.release_first.notified().await;
+            }
+            Ok(turn.text.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_same_session_turns_do_not_consume_global_turn_permits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut texts = Vec::new();
+            for _ in 0..5 {
+                texts.push(accept_slack_post(&listener, Some(&sent)).await);
+            }
+            texts
+        });
+
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let mut dispatcher = native_dispatcher(
+            Arc::new(StalledNativeHandler {
+                first_started: Arc::clone(&first_started),
+                release_first: Arc::clone(&release_first),
+            }),
+            loopback_delivery(address),
+        );
+        // Two global slots: the stalled session may hold one, while its queued
+        // waiters must hold none so session B can still use the other.
+        dispatcher.native_turns.as_mut().unwrap().permits = Arc::new(Semaphore::new(2));
+
+        // Pin the precondition instead of relying on a 2s timeout: if these two
+        // sessions ever share a stripe, B would queue behind stalled A1.
+        let session_a = native_session_id("U1", "C1", Some("channel"));
+        let session_b = native_session_id("U2", "C2", Some("channel"));
+        assert_ne!(
+            SlackTurnOrdering::stripe_index(&session_a),
+            SlackTurnOrdering::stripe_index(&session_b),
+            "test sessions must map to distinct ordering stripes"
+        );
+
+        for (index, text) in ["a1", "a2", "a3", "a4"].into_iter().enumerate() {
+            let raw = native_event_raw(&format!("event-a{index}"), "C1", "U1", text);
+            let ack = dispatcher
+                .handle_envelope_json(&raw)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                ack.payload.is_none(),
+                "queued turn {text} was refused early: {ack:?}"
+            );
+        }
+        let raw = native_event_raw("event-a5", "C1", "U1", "a5");
+        let ack = dispatcher
+            .handle_envelope_json(&raw)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack.payload.as_ref().unwrap()["error"], "turn_busy");
+
+        timeout(Duration::from_secs(2), first_started.notified())
+            .await
+            .unwrap();
+
+        // Session B hashes to a different stripe; it must obtain the second
+        // permit and deliver while session A's first turn is still stalled.
+        let raw = native_event_raw("event-b", "C2", "U2", "b");
+        let ack = dispatcher
+            .handle_envelope_json(&raw)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ack.payload.is_none(), "session B was refused: {ack:?}");
+        assert_eq!(
+            timeout(Duration::from_secs(2), received.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "b",
+            "session B must deliver while session A's first turn is stalled"
+        );
+
+        // Session A's queued turns still deliver in admission order.
+        release_first.notify_one();
+        let delivered = timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            delivered,
+            vec![
+                "b".to_owned(),
+                "a1".to_owned(),
+                "a2".to_owned(),
+                "a3".to_owned(),
+                "a4".to_owned()
+            ]
+        );
     }
 
     #[test]

@@ -1818,6 +1818,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn pinned_media_preparation_survives_parent_directory_swap() {
+        let (directory, policy, secrets, workspace) = fixture();
+        let out = workspace.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let source = out.join("report.txt");
+        let original = b"workspace-copy";
+        std::fs::write(&source, original).unwrap();
+        let pinned =
+            validate_pinned_media_copy_with_policy(&source, &workspace, &policy, 1_024).unwrap();
+
+        // A process inside a sandbox can replace the bind-mounted directory
+        // while the final reply is still being delivered. The pinned bytes,
+        // not whatever now sits at the approved path, must be uploaded.
+        let elsewhere = directory.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("report.txt"), b"not-for-delivery").unwrap();
+        std::fs::rename(&out, workspace.join("out.old")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &out).unwrap();
+
+        let upload = prepare_outbound_upload_from_pinned(pinned, &policy, &secrets, 1_024).unwrap();
+        assert_eq!(upload.bytes(), original);
+        assert_eq!(upload.filename(), "report.txt");
+        assert_ne!(
+            upload.bytes(),
+            std::fs::read(elsewhere.join("report.txt"))
+                .unwrap()
+                .as_slice()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn validate_pinned_media_copy_refuses_every_symlink_component_and_traversal() {
         let directory = tempdir().unwrap();
         let root = directory.path().join("staged");
