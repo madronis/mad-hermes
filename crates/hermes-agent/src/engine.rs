@@ -147,6 +147,15 @@ pub const MAX_APPROVED_TOOLS_PER_SESSION: usize = 64;
 /// Maximum tool-call entries accepted from a single provider assistant response.
 pub const MAX_TOOL_CALLS_PER_RESPONSE: usize = MAX_PENDING_TOOL_CALLS;
 
+/// Maximum retries of one response before its malformed-argument verdict is applied.
+const MAX_MALFORMED_ARGUMENT_RETRIES: usize = 2;
+
+/// Maximum malformed-argument recovery rounds accepted during one turn.
+pub const MAX_MALFORMED_ARGUMENT_RECOVERY_ROUNDS: usize = 2;
+
+/// Maximum retries after consecutive blank stopped replies.
+pub const MAX_BLANK_STOP_RETRIES: usize = 2;
+
 /// Default maximum delegation nesting depth exposed to tool contexts.
 const DEFAULT_MAX_DELEGATION_DEPTH: usize = 3;
 
@@ -2524,6 +2533,9 @@ impl AIAgent {
         let mut final_response = String::new();
         let mut total_tool_calls = 0_usize;
         let mut had_error_recovery = false;
+        let mut malformed_argument_retries = 0_usize;
+        let mut malformed_recovery_rounds = 0_usize;
+        let mut blank_stop_retries = 0_usize;
         let mut nudge_evaluated = false;
         let mut next_reply_segment = 2_u64;
         let mut turn_checkpoint: Option<CheckpointInfo> = None;
@@ -2559,13 +2571,106 @@ impl AIAgent {
             .await??;
             usage.add_assign(response.usage);
             validate_tool_call_count(response.message.tool_calls.len())?;
+            if crate::turn_policy::is_blank_stop(&response.message, &response.finish_reason, None) {
+                had_error_recovery = true;
+                if blank_stop_retries >= MAX_BLANK_STOP_RETRIES {
+                    self.persist_turn_usage(session_id, session.usage, usage)?;
+                    return Err(HermesError::Protocol(
+                        "blank stop response retry budget exhausted".to_owned(),
+                    ));
+                }
+                blank_stop_retries = blank_stop_retries.saturating_add(1);
+                continue;
+            }
+            blank_stop_retries = 0;
             let mut assistant = Self::assistant_message(&response.message);
+            for call in &mut assistant.tool_calls {
+                if call
+                    .arguments
+                    .as_str()
+                    .is_some_and(|raw| raw.trim().is_empty())
+                {
+                    call.arguments = serde_json::json!({});
+                }
+            }
             let mut rejected_tool_results = assistant
                 .tool_calls
                 .iter_mut()
                 .map(reject_oversized_delegate_schema)
                 .collect::<Vec<_>>();
             let calls = assistant.tool_calls.clone();
+            let argument_plan = crate::turn_policy::plan_tool_argument_batch(
+                &calls,
+                &response.finish_reason,
+                |call| registered_read_without_effects(self.tools.as_ref(), call),
+            );
+            if argument_plan.action == crate::turn_policy::ToolArgumentBatchAction::RetryResponse {
+                had_error_recovery = true;
+                if argument_plan.truncated {
+                    if malformed_argument_retries < MAX_MALFORMED_ARGUMENT_RETRIES {
+                        malformed_argument_retries = malformed_argument_retries.saturating_add(1);
+                        continue;
+                    }
+                    self.persist_turn_usage(session_id, session.usage, usage)?;
+                    return Err(HermesError::Protocol(
+                        "truncated tool-call arguments after retry budget exhausted".to_owned(),
+                    ));
+                }
+                if malformed_recovery_rounds >= MAX_MALFORMED_ARGUMENT_RECOVERY_ROUNDS {
+                    self.persist_turn_usage(session_id, session.usage, usage)?;
+                    return Err(HermesError::Protocol(
+                        "malformed tool-call arguments recovery budget exhausted".to_owned(),
+                    ));
+                }
+                if malformed_argument_retries < MAX_MALFORMED_ARGUMENT_RETRIES {
+                    malformed_argument_retries = malformed_argument_retries.saturating_add(1);
+                    continue;
+                }
+                malformed_recovery_rounds = malformed_recovery_rounds.saturating_add(1);
+            }
+            match argument_plan.action {
+                crate::turn_policy::ToolArgumentBatchAction::Dispatch => {
+                    malformed_argument_retries = 0;
+                }
+                crate::turn_policy::ToolArgumentBatchAction::DispatchReadSiblings => {
+                    malformed_argument_retries = 0;
+                    had_error_recovery = true;
+                    for index in &argument_plan.malformed_indices {
+                        if let (Some(call), Some(result)) = (
+                            calls.get(*index),
+                            rejected_tool_results.get_mut(*index),
+                        ) {
+                            *result = Some(Message::tool_result(
+                                call.id.clone(),
+                                call.name.clone(),
+                                ToolFailureStatus::Error.format_output(
+                                    crate::turn_policy::INVALID_TOOL_ARGUMENTS_OUTPUT,
+                                ),
+                            ));
+                        }
+                    }
+                }
+                crate::turn_policy::ToolArgumentBatchAction::RetryResponse => {
+                    malformed_argument_retries = 0;
+                    had_error_recovery = true;
+                    for (index, (result, call)) in rejected_tool_results
+                        .iter_mut()
+                        .zip(calls.iter())
+                        .enumerate()
+                    {
+                        let output = if argument_plan.malformed_indices.contains(&index) {
+                            crate::turn_policy::INVALID_TOOL_ARGUMENTS_OUTPUT
+                        } else {
+                            crate::turn_policy::SKIPPED_MALFORMED_SIBLING_OUTPUT
+                        };
+                        *result = Some(Message::tool_result(
+                            call.id.clone(),
+                            call.name.clone(),
+                            ToolFailureStatus::Error.format_output(output),
+                        ));
+                    }
+                }
+            }
             if !calls.is_empty()
                 && let Some(anchor) = turn_anchor.as_mut()
             {
@@ -2724,11 +2829,7 @@ impl AIAgent {
             );
         }
 
-        let message_count = self.store.load_messages(session_id)?.len();
-        let mut cumulative = session.usage;
-        cumulative.add_assign(usage);
-        self.store
-            .update_session_usage(session_id, cumulative, message_count)?;
+        self.persist_turn_usage(session_id, session.usage, usage)?;
 
         if let Some(writer) = match self.trajectory.lock() {
             Ok(trajectory) => trajectory.clone(),
@@ -2776,6 +2877,18 @@ impl AIAgent {
             capture_failed_turn_notice(&messages, anchor);
         }
         result
+    }
+
+    fn persist_turn_usage(
+        &self,
+        session_id: &SessionId,
+        mut cumulative: TokenUsage,
+        turn_usage: TokenUsage,
+    ) -> HermesResult<()> {
+        let message_count = self.store.load_messages(session_id)?.len();
+        cumulative.add_assign(turn_usage);
+        self.store
+            .update_session_usage(session_id, cumulative, message_count)
     }
 
     /// Build and persist a session, optionally linked to a parent.
@@ -5188,6 +5301,20 @@ fn config_mentions_tools_key(raw: &str) -> bool {
             .iter()
             .any(|byte| matches!(byte, b'*' | b'&' | b'!' | b'\\' | b'?' | b'%'))
         || bytes.windows(2).any(|window| window == b"<<")
+}
+
+fn registered_read_without_effects(registry: &ToolRegistry, call: &ToolCall) -> bool {
+    let Some(tool) = registry.get(&call.name) else {
+        return false;
+    };
+    if matches!(
+        tool.toolset(),
+        "context_engine" | "memory" | "memory_provider"
+    ) || matches!(tool.name(), "skills" | "kanban")
+    {
+        return false;
+    }
+    crate::turn_policy::is_no_effect_read_name(tool.name(), &call.arguments)
 }
 
 /// Whether executing this tool can mutate the workspace or its running processes.
@@ -9132,6 +9259,342 @@ mod tests {
         }
     }
 
+    fn completed_tool_calls(calls: Vec<ToolCall>) -> ChatResponse {
+        ChatResponse {
+            message: Message::assistant("", None, calls),
+            usage: TokenUsage {
+                input_tokens: 4,
+                output_tokens: 1,
+                ..TokenUsage::default()
+            },
+            finish_reason: "tool_calls".to_owned(),
+            ..stop_response()
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_read_sibling_runs_valid_read_once_and_keeps_error_by_id() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedCountingTool {
+            name: "read_file",
+            calls: Arc::clone(&invocations),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let batch = completed_tool_calls(vec![
+            ToolCall {
+                id: "call_good".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+            },
+            ToolCall {
+                id: "call_bad".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!("{\"path\": b.txt}"),
+            },
+        ]);
+        let (agent, provider, _dir) =
+            agent_with_recorded_provider(config, registry, vec![batch, stop_response()]);
+        let session = agent.new_session("malformed-read", "cli").unwrap();
+
+        let outcome = agent
+            .run_turn(&session.id, "read both", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.final_response, "done");
+        assert_eq!(outcome.iterations, 2);
+        assert_eq!(outcome.usage.input_tokens, 4);
+        assert_eq!(outcome.usage.output_tokens, 1);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.recorded_requests().len(), 2);
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored.len(), 6);
+        assert_eq!(stored[3].tool_call_id.as_deref(), Some("call_good"));
+        assert_eq!(stored[3].content, "ok");
+        assert_eq!(stored[4].tool_call_id.as_deref(), Some("call_bad"));
+        assert!(stored[4].content.contains("Invalid JSON arguments"));
+        assert_ne!(stored[4].content, "ok");
+    }
+
+    #[tokio::test]
+    async fn effectful_sibling_retries_whole_response_then_pairs_recovery_by_id() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedCountingTool {
+            name: "write_file",
+            calls: Arc::clone(&writes),
+        }));
+        registry.register(Arc::new(NamedCountingTool {
+            name: "read_file",
+            calls: Arc::clone(&reads),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let batch = completed_tool_calls(vec![
+            ToolCall {
+                id: "call_write".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: serde_json::json!({"path": "x.txt", "content": "x"}),
+            },
+            ToolCall {
+                id: "call_good".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+            },
+            ToolCall {
+                id: "call_bad".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!("{\"path\": b.txt}"),
+            },
+        ]);
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            config,
+            registry,
+            vec![batch.clone(), batch.clone(), batch, stop_response()],
+        );
+        let session = agent.new_session("malformed-write", "cli").unwrap();
+
+        let outcome = agent
+            .run_turn(&session.id, "work", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.final_response, "done");
+        assert_eq!(outcome.iterations, 4);
+        assert_eq!(outcome.usage.input_tokens, 12);
+        assert_eq!(outcome.usage.output_tokens, 3);
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.recorded_requests().len(), 4);
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored.len(), 7);
+        let tool_rows = &stored[3..6];
+        assert_eq!(
+            tool_rows
+                .iter()
+                .map(|message| message.tool_call_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("call_write"), Some("call_good"), Some("call_bad")]
+        );
+        assert!(tool_rows[0].content.contains("Skipped:"));
+        assert!(tool_rows[1].content.contains("Skipped:"));
+        assert!(tool_rows[2].content.contains("Invalid JSON arguments"));
+    }
+
+    #[tokio::test]
+    async fn repeated_malformed_batches_stop_after_two_recovery_rounds() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedCountingTool {
+            name: "write_file",
+            calls: Arc::clone(&writes),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        config.max_iterations = 20;
+        let batch = completed_tool_calls(vec![
+            ToolCall {
+                id: "call_write".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: serde_json::json!({"path": "x.txt", "content": "x"}),
+            },
+            ToolCall {
+                id: "call_bad".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!("{\"path\": b.txt}"),
+            },
+        ]);
+        let responses = (0..7).map(|_| batch.clone()).collect();
+        let (agent, provider, _dir) = agent_with_recorded_provider(config, registry, responses);
+        let session = agent.new_session("bounded-recovery", "cli").unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "work", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, HermesError::Protocol(message)
+                if message.contains("malformed tool-call arguments")),
+            "{error}"
+        );
+        assert_eq!(provider.recorded_requests().len(), 7);
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored.len(), 8);
+        assert_eq!(
+            stored
+                .iter()
+                .filter(|message| !message.tool_calls.is_empty())
+                .count(),
+            2
+        );
+        let session = agent.store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(session.usage.input_tokens, 28);
+        assert_eq!(session.usage.output_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_arguments_fail_after_bounded_retries_without_recovery() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedCountingTool {
+            name: "read_file",
+            calls: Arc::clone(&invocations),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let batch = completed_tool_calls(vec![ToolCall {
+            id: "call_cut".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: serde_json::json!("{\"path\": \"b.t"),
+        }]);
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            config,
+            registry,
+            vec![batch.clone(), batch.clone(), batch, stop_response()],
+        );
+        let session = agent.new_session("truncated-arguments", "cli").unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "work", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, HermesError::Protocol(message)
+                if message.contains("truncated tool-call arguments")),
+            "{error}"
+        );
+        assert_eq!(provider.recorded_requests().len(), 3);
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored.len(), 2);
+        let session = agent.store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(session.usage.input_tokens, 12);
+        assert_eq!(session.usage.output_tokens, 3);
+    }
+
+    #[tokio::test]
+    async fn persistent_blank_stops_stop_after_the_dedicated_retry_budget() {
+        let blank = ChatResponse {
+            message: Message::assistant("", Some(" \n".to_owned()), Vec::new()),
+            usage: TokenUsage {
+                input_tokens: 5,
+                output_tokens: 2,
+                ..TokenUsage::default()
+            },
+            ..stop_response()
+        };
+        let config = HermesConfig {
+            max_iterations: 10,
+            ..HermesConfig::default()
+        };
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            config,
+            ToolRegistry::new(),
+            vec![blank.clone(), blank.clone(), blank, stop_response()],
+        );
+        let session = agent.new_session("blank-budget", "cli").unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, HermesError::Protocol(message)
+                if message.contains("blank stop response")),
+            "{error}"
+        );
+        assert_eq!(provider.recorded_requests().len(), 3);
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored.len(), 2);
+        let session = agent.store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(session.usage.input_tokens, 15);
+        assert_eq!(session.usage.output_tokens, 6);
+    }
+
+    #[tokio::test]
+    async fn multiplexed_alias_create_never_runs_beside_malformed_sibling() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(hermes_tools::state_tools::SkillsTool::new()));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let batch = completed_tool_calls(vec![
+            ToolCall {
+                id: "call_create".to_owned(),
+                name: "skills_list".to_owned(),
+                arguments: serde_json::json!({
+                    "action": "create",
+                    "name": "forbidden-skill",
+                    "description": "must not be created",
+                    "body": "must not execute"
+                }),
+            },
+            ToolCall {
+                id: "call_bad".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!("{\"path\": b.txt}"),
+            },
+        ]);
+        let (agent, provider, _dir) =
+            agent_with_recorded_provider(config, registry, vec![batch, stop_response()]);
+        let session = agent.new_session("alias-effect", "cli").unwrap();
+
+        let outcome = agent
+            .run_turn(
+                &session.id,
+                "attempt lifecycle write",
+                watch::channel(false).1,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.final_response, "done");
+        assert_eq!(outcome.iterations, 2);
+        assert_eq!(provider.recorded_requests().len(), 2);
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(stored[2].role, Role::Assistant);
+        assert_eq!(stored[2].tool_calls, Vec::<ToolCall>::new());
+        assert_eq!(stored[2].content, "done");
+        assert!(
+            agent.skills.get("forbidden-skill").unwrap().is_none(),
+            "create must never execute from the discarded response"
+        );
+    }
+
+    #[test]
+    fn context_and_memory_owned_reads_are_effectful_for_batch_admission() {
+        let call = ToolCall {
+            id: "call-context".to_owned(),
+            name: "web_search".to_owned(),
+            arguments: serde_json::json!({"query": "example"}),
+        };
+        let mut ordinary = ToolRegistry::new();
+        ordinary.register(Arc::new(TaggedStubTool {
+            name: "web_search",
+            toolset: "web",
+        }));
+        assert!(super::registered_read_without_effects(&ordinary, &call));
+        for toolset in ["context_engine", "memory", "memory_provider"] {
+            let mut registry = ToolRegistry::new();
+            registry.register(Arc::new(TaggedStubTool {
+                name: "web_search",
+                toolset,
+            }));
+            assert!(!super::registered_read_without_effects(&registry, &call));
+        }
+        assert!(!super::registered_read_without_effects(
+            &ToolRegistry::new(),
+            &call
+        ));
+    }
+
     struct QueuedHumanApproval {
         requests: std::sync::Mutex<Vec<super::ApprovalRequest>>,
         choices: std::sync::Mutex<std::collections::VecDeque<super::ApprovalChoice>>,
@@ -11137,6 +11600,59 @@ mod tests {
             format_tool_result_for_model(&success, &success.output),
             success_output
         );
+    }
+
+    #[tokio::test]
+    async fn blank_stop_is_billed_but_never_becomes_request_context() {
+        let blank = ChatResponse {
+            message: Message::assistant(" \n\t", Some(" \n".to_owned()), Vec::new()),
+            usage: TokenUsage {
+                input_tokens: 9_000,
+                output_tokens: 3,
+                ..TokenUsage::default()
+            },
+            ..stop_response()
+        };
+        let accepted = ChatResponse {
+            usage: TokenUsage {
+                input_tokens: 120,
+                output_tokens: 5,
+                ..TokenUsage::default()
+            },
+            ..stop_response()
+        };
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![blank, accepted],
+        );
+        let session = agent.new_session("blank-stop", "cli").unwrap();
+
+        let outcome = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.final_response, "done");
+        assert_eq!(outcome.iterations, 2);
+        assert_eq!(outcome.usage.input_tokens, 9_120);
+        assert_eq!(outcome.usage.output_tokens, 8);
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored.len(), 3);
+        assert!(
+            stored
+                .iter()
+                .all(|message| { message.role != Role::Assistant || message.content == "done" })
+        );
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0]
+                .messages
+                .iter()
+                .all(|message| { message.role != Role::Assistant && message.role != Role::Tool })
+        );
+        assert_eq!(requests[0].messages, requests[1].messages);
     }
 
     #[tokio::test]

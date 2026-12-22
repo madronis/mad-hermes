@@ -997,7 +997,10 @@ fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, Pr
         .to_owned();
     Ok(ChatResponse {
         message: Message::assistant(content, reasoning, finish_tool_calls(pending)),
-        usage: parse_openai_usage(value.get("usage")),
+        usage: value
+            .get("usage")
+            .and_then(parse_openai_usage_snapshot)
+            .unwrap_or_default(),
         finish_reason,
         model,
     })
@@ -1019,28 +1022,98 @@ fn parse_content(content: Option<&Value>) -> String {
     }
 }
 
-fn parse_openai_usage(usage: Option<&Value>) -> TokenUsage {
-    let Some(usage) = usage else {
-        return TokenUsage::default();
-    };
-    TokenUsage {
-        input_tokens: usage
-            .get("prompt_tokens")
-            .and_then(Value::as_u64)
+const OPENAI_USAGE_COUNTER_PATHS: [&str; 10] = [
+    "/prompt_tokens",
+    "/input_tokens",
+    "/completion_tokens",
+    "/output_tokens",
+    "/prompt_tokens_details/cached_tokens",
+    "/prompt_tokens_details/cache_write_tokens",
+    "/cache_creation_input_tokens",
+    "/cache_creation/ephemeral_5m_input_tokens",
+    "/cache_creation/ephemeral_1h_input_tokens",
+    "/completion_tokens_details/reasoning_tokens",
+];
+
+fn openai_usage_counter(usage: &Value, path: &str) -> Option<u64> {
+    usage
+        .pointer(path)
+        .filter(|value| !value.is_null())
+        .and_then(Value::as_u64)
+}
+
+fn has_openai_usage_counter(usage: &Value, path: &str) -> bool {
+    usage.pointer(path).is_some_and(|value| !value.is_null())
+}
+
+fn openai_usage_alias(usage: &Value, paths: &[&str]) -> u64 {
+    paths
+        .iter()
+        .find_map(|path| openai_usage_counter(usage, path))
+        .unwrap_or(0)
+}
+
+fn parse_openai_usage_snapshot(usage: &Value) -> Option<TokenUsage> {
+    if !usage.is_object() {
+        return None;
+    }
+    for key in [
+        "cache_creation",
+        "prompt_tokens_details",
+        "input_tokens_details",
+        "completion_tokens_details",
+        "output_tokens_details",
+    ] {
+        if usage
+            .get(key)
+            .is_some_and(|value| !value.is_null() && !value.is_object())
+        {
+            return None;
+        }
+    }
+    let mut counters = 0_usize;
+    for path in OPENAI_USAGE_COUNTER_PATHS {
+        if has_openai_usage_counter(usage, path) {
+            counters = counters.saturating_add(1);
+            openai_usage_counter(usage, path)?;
+        }
+    }
+    if counters == 0 {
+        return None;
+    }
+    let split_cache_write = [
+        "/cache_creation/ephemeral_1h_input_tokens",
+        "/cache_creation/ephemeral_5m_input_tokens",
+    ]
+    .into_iter()
+    .filter_map(|path| openai_usage_counter(usage, path))
+    .fold(None, |total, value| {
+        Some(total.map_or(value, |current: u64| current.saturating_add(value)))
+    });
+    Some(TokenUsage {
+        input_tokens: openai_usage_alias(usage, &["/prompt_tokens", "/input_tokens"]),
+        output_tokens: openai_usage_alias(usage, &["/completion_tokens", "/output_tokens"]),
+        cache_read_tokens: openai_usage_counter(usage, "/prompt_tokens_details/cached_tokens")
             .unwrap_or(0),
-        output_tokens: usage
-            .get("completion_tokens")
-            .and_then(Value::as_u64)
+        cache_write_tokens: split_cache_write
+            .or_else(|| openai_usage_counter(usage, "/prompt_tokens_details/cache_write_tokens"))
+            .or_else(|| openai_usage_counter(usage, "/cache_creation_input_tokens"))
             .unwrap_or(0),
-        cache_read_tokens: usage
-            .pointer("/prompt_tokens_details/cached_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        cache_write_tokens: 0,
-        reasoning_tokens: usage
-            .pointer("/completion_tokens_details/reasoning_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        reasoning_tokens: openai_usage_counter(
+            usage,
+            "/completion_tokens_details/reasoning_tokens",
+        )
+        .unwrap_or(0),
+    })
+}
+
+fn merge_openai_stream_usage(state: &mut OpenAiStreamState, update: &Value) {
+    if let Some(usage) = parse_openai_usage_snapshot(update) {
+        state.usage = usage;
+        state.has_usage_snapshot = true;
+    } else if !state.has_usage_snapshot {
+        state.usage = TokenUsage::default();
+        state.has_usage_snapshot = true;
     }
 }
 
@@ -1050,6 +1123,7 @@ struct OpenAiStreamState {
     reasoning: String,
     pending: BTreeMap<u64, PendingToolCall>,
     usage: TokenUsage,
+    has_usage_snapshot: bool,
     finished: bool,
     saw_terminal_event: bool,
 }
@@ -1187,7 +1261,7 @@ async fn handle_stream_line(
         )
     })?;
     if let Some(stream_usage) = value.get("usage").filter(|usage| !usage.is_null()) {
-        state.usage = parse_openai_usage(Some(stream_usage));
+        merge_openai_stream_usage(state, stream_usage);
     }
     if let Some(error) = value.get("error") {
         return Err(protocol_error(error.to_string(), context.credential));
@@ -1877,6 +1951,148 @@ mod tests {
             matches!(&result, Err(ProviderError::Cancelled(_))),
             "{result:?}"
         );
+    }
+
+    fn usage_after(updates: &[Value]) -> TokenUsage {
+        let mut state = OpenAiStreamState::default();
+        for update in updates {
+            merge_openai_stream_usage(&mut state, update);
+        }
+        state.usage
+    }
+
+    #[test]
+    fn stream_usage_empty_objects_preserve_counts_and_explicit_zeroes_supersede() {
+        for (updates, expected_input) in [
+            (vec![json!(101), json!({})], 101),
+            (vec![json!(0), json!({})], 0),
+            (vec![json!(75), json!(101), json!(0)], 0),
+        ] {
+            let snapshots: Vec<Value> = updates
+                .into_iter()
+                .map(|value| {
+                    if value.is_object() {
+                        value
+                    } else {
+                        json!({
+                            "prompt_tokens": value,
+                            "completion_tokens": 2,
+                        })
+                    }
+                })
+                .collect();
+            assert_eq!(usage_after(&snapshots).input_tokens, expected_input);
+        }
+
+        assert_eq!(
+            usage_after(&[
+                json!({}),
+                json!({"input_tokens": 11, "output_tokens": 2}),
+                json!({}),
+            ]),
+            TokenUsage {
+                input_tokens: 11,
+                output_tokens: 2,
+                ..TokenUsage::default()
+            }
+        );
+        assert_eq!(
+            usage_after(&[json!({}), json!({"prompt_tokens": 11})]).input_tokens,
+            11
+        );
+        assert_eq!(
+            usage_after(&[
+                json!({"prompt_tokens": 11, "completion_tokens": 2}),
+                json!({"prompt_tokens": 99, "completion_tokens": -1}),
+            ])
+            .input_tokens,
+            11
+        );
+    }
+
+    #[test]
+    fn usage_snapshot_validates_every_bucket_atomically() {
+        assert_eq!(
+            parse_openai_usage_snapshot(&json!({"prompt_tokens": null, "input_tokens": 11})),
+            Some(TokenUsage {
+                input_tokens: 11,
+                ..TokenUsage::default()
+            })
+        );
+        let baseline = json!({
+            "prompt_tokens": 11,
+            "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 7},
+            "completion_tokens_details": {"reasoning_tokens": 3},
+            "cache_creation": {"ephemeral_1h_input_tokens": 5}
+        });
+        for malformed in [
+            json!({"prompt_tokens": 99, "cache_creation": "bad"}),
+            json!({"prompt_tokens": 99, "prompt_tokens_details": []}),
+            json!({"prompt_tokens": 99, "input_tokens_details": true}),
+            json!({"prompt_tokens": 99, "completion_tokens_details": 3}),
+            json!({"prompt_tokens": 99, "output_tokens_details": "bad"}),
+            json!({"cache_creation": {"ephemeral_1h_input_tokens": -1}}),
+            json!({"cache_creation": {"ephemeral_5m_input_tokens": true}}),
+            json!({"cache_creation_input_tokens": "7"}),
+            json!({"prompt_tokens_details": {"cached_tokens": -1}}),
+            json!({"prompt_tokens_details": {"cache_write_tokens": 1.5}}),
+            json!({"completion_tokens_details": {"reasoning_tokens": false}}),
+        ] {
+            assert_eq!(
+                usage_after(&[baseline.clone(), malformed.clone()]),
+                TokenUsage {
+                    input_tokens: 11,
+                    output_tokens: 2,
+                    cache_read_tokens: 7,
+                    cache_write_tokens: 5,
+                    reasoning_tokens: 3,
+                },
+                "{malformed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_stream_preserves_counts_and_one_hour_cache_writes_before_empty_usage() {
+        let events = [
+            json!({"choices": [{"delta": {"content": "Hi"}, "finish_reason": "stop"}]}),
+            json!({
+                "choices": [],
+                "usage": {
+                    "input_tokens": 11,
+                    "output_tokens": 2,
+                    "cache_creation": {"ephemeral_1h_input_tokens": 1_000_000}
+                }
+            }),
+            json!({"choices": [], "usage": {}}),
+        ];
+        let mut payload = String::new();
+        for event in events {
+            let _ = std::fmt::Write::write_fmt(&mut payload, format_args!("data: {event}\n\n"));
+        }
+        payload.push_str("data: [DONE]\n\n");
+        let stream = futures_util::stream::iter([Ok::<Vec<u8>, std::convert::Infallible>(
+            payload.into_bytes(),
+        )]);
+        let timing = ApiAttemptTiming::new("openai-test", "test-model", true);
+
+        let response = parse_stream_with_limits(
+            "test-model",
+            test_response(stream),
+            None,
+            None,
+            &timing,
+            Duration::from_secs(5),
+            100,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.message.content, "Hi");
+        assert_eq!(response.usage.input_tokens, 11);
+        assert_eq!(response.usage.output_tokens, 2);
+        assert_eq!(response.usage.cache_write_tokens, 1_000_000);
     }
 
     #[test]

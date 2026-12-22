@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::{Borrow, Cow};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -2055,38 +2055,41 @@ fn previous_summary_transcript(previous: &str) -> String {
 /// Build bounded provider transcript chunks covering the full selected range.
 ///
 /// Each entry is sized by its rendered UTF-8 byte length, including role
-/// headers, newlines, and tool metadata. Messages are grouped by that budget and
-/// each group is assembled by [`build_bounded_transcript`]; because the group's
-/// rendered bytes never exceed [`PROVIDER_SUMMARY_CHUNK_BYTES`] (half of
-/// [`MAX_SUMMARY_INPUT_BYTES`]), that assembler cannot reach its head/tail
-/// dropping path. The summarizer therefore receives every selected message
-/// instead of silently losing middle entries. A single rendered entry larger
-/// than one chunk is split on UTF-8 character boundaries and never discarded.
+/// headers, newlines, and tool metadata. Groups below
+/// [`PROVIDER_SUMMARY_CHUNK_BYTES`] are assembled directly, so no middle entry
+/// is silently dropped. A single larger entry is split on UTF-8 character
+/// boundaries. One shared identity index keeps tool numbering stable across
+/// chunk boundaries.
 fn build_transcript_chunks(
     selected: &[&Message],
     previous: Option<&str>,
     secrets: Option<&SecretScope>,
 ) -> Vec<String> {
+    let emitted: Vec<bool> = selected
+        .iter()
+        .map(|message| message.role != Role::System)
+        .collect();
+    let identity = SummaryToolIdentity::new(selected, &emitted, secrets);
     let mut chunks = Vec::new();
     if let Some(previous) = previous.map(str::trim).filter(|body| !body.is_empty()) {
         let transcript = previous_summary_transcript(previous);
         if !transcript.is_empty() {
-            let entry = render_transcript_entry_content(Role::User, &transcript, &[], secrets);
+            let entry =
+                render_transcript_entry_content(Role::User, &transcript, &[], &[], None, secrets);
             push_rendered_transcript_entry(&mut chunks, &entry);
         }
     }
-    let mut current: Vec<&Message> = Vec::new();
+    let mut current = String::new();
     let mut current_bytes = 0_usize;
-    for &message in selected {
+    for (position, &message) in selected.iter().enumerate() {
         if message.role == Role::System {
             continue;
         }
-        let entry = render_transcript_entry(message, secrets);
+        let entry = render_transcript_entry_indexed(message, position, &identity, secrets);
         let entry_bytes = entry.len();
         if entry_bytes > PROVIDER_SUMMARY_CHUNK_BYTES {
             if !current.is_empty() {
-                chunks.push(build_bounded_transcript(&current, current.len(), secrets));
-                current.clear();
+                chunks.push(std::mem::take(&mut current));
                 current_bytes = 0;
             }
             push_rendered_transcript_entry(&mut chunks, &entry);
@@ -2095,15 +2098,14 @@ fn build_transcript_chunks(
         if !current.is_empty()
             && current_bytes.saturating_add(entry_bytes) > PROVIDER_SUMMARY_CHUNK_BYTES
         {
-            chunks.push(build_bounded_transcript(&current, current.len(), secrets));
-            current.clear();
+            chunks.push(std::mem::take(&mut current));
             current_bytes = 0;
         }
         current_bytes = current_bytes.saturating_add(entry_bytes);
-        current.push(message);
+        current.push_str(&entry);
     }
     if !current.is_empty() {
-        chunks.push(build_bounded_transcript(&current, current.len(), secrets));
+        chunks.push(current);
     }
     chunks
 }
@@ -2553,23 +2555,192 @@ fn role_label(role: Role) -> &'static str {
     }
 }
 
-/// Render one message as a sanitized, byte-bounded summarization-transcript entry.
-///
-/// Continuation lines of untrusted content are indented with
-/// [`TRANSCRIPT_CONTINUATION_PREFIX`] so embedded newlines cannot forge a
-/// top-level `user:`/`system:`/`assistant:` header, tool-call activity is
-/// summarized as `[tool_calls: ...]`, the redacted content is bounded to
-/// [`SUMMARY_ENTRY_CHARS`] characters, and stale summary envelopes are stripped
-/// from user turns. Redaction scans only bounded head and tail samples, each
-/// with [`REDACTION_OVERLAP_CHARS`] beyond its truncation cut, so a scoped
-/// secret straddling either boundary is replaced without scanning the full
-/// hostile message. Every sample is normalized before redaction, so a secret
-/// split by invisible or bidi control characters is redacted as a complete
-/// match instead of being reconstructed by later control stripping. Stale
-/// automation-carry delimiters are stripped or neutralized before redaction
-/// so a truncated carry block cannot ride along and cannot join secret
-/// fragments after they were redacted.
+const MAX_SUMMARY_TOOL_ID_BYTES: usize = 256;
+const MAX_SUMMARY_TOOL_ID_SEGMENTS: usize = 8;
+const MAX_SUMMARY_TOOL_CALL_NAMES: usize = 16;
+
+struct SummaryCallEntry {
+    position: usize,
+    number: usize,
+    name: String,
+}
+
+#[derive(Default)]
+struct SummaryToolIdentity {
+    call_numbers: Vec<Vec<Option<usize>>>,
+    entries: Vec<SummaryCallEntry>,
+    by_exact_id: HashMap<String, Vec<usize>>,
+    by_alias_id: HashMap<String, Vec<usize>>,
+}
+
+enum PrecedingCall {
+    One(usize),
+    Ambiguous,
+    Absent,
+}
+
+impl SummaryToolIdentity {
+    fn new<M: Borrow<Message>>(
+        messages: &[M],
+        emitted: &[bool],
+        secrets: Option<&SecretScope>,
+    ) -> Self {
+        let mut identity = Self::default();
+        let mut call_count = 0_usize;
+        for (position, message) in messages.iter().enumerate() {
+            let message = message.borrow();
+            if emitted.get(position) != Some(&true) || message.role == Role::System {
+                identity.call_numbers.push(Vec::new());
+                continue;
+            }
+            let mut numbers = Vec::with_capacity(message.tool_calls.len());
+            let mut shown = 0_usize;
+            for call in &message.tool_calls {
+                let visible = shown < MAX_SUMMARY_TOOL_CALL_NAMES
+                    && !render_summary_identity(&call.name, 64, secrets).is_empty();
+                if visible {
+                    shown = shown.saturating_add(1);
+                    call_count = call_count.saturating_add(1);
+                    let call_index = identity.entries.len();
+                    identity.entries.push(SummaryCallEntry {
+                        position,
+                        number: call_count,
+                        name: call.name.clone(),
+                    });
+                    numbers.push(Some(call_count));
+                    let mut variants = tool_id_variants(&call.id).into_iter();
+                    if let Some(exact) = variants.next() {
+                        identity
+                            .by_exact_id
+                            .entry(exact)
+                            .or_default()
+                            .push(call_index);
+                    }
+                    for alias in variants {
+                        identity
+                            .by_alias_id
+                            .entry(alias)
+                            .or_default()
+                            .push(call_index);
+                    }
+                } else {
+                    numbers.push(None);
+                }
+            }
+            identity.call_numbers.push(numbers);
+        }
+        identity
+    }
+
+    fn call_numbers(&self, position: usize) -> Option<&[Option<usize>]> {
+        self.call_numbers.get(position).map(Vec::as_slice)
+    }
+
+    fn preceding_call(
+        candidates: &[usize],
+        entries: &[SummaryCallEntry],
+        position: usize,
+    ) -> PrecedingCall {
+        let latest_position = candidates
+            .iter()
+            .filter_map(|index| entries.get(*index))
+            .filter(|entry| entry.position < position)
+            .map(|entry| entry.position)
+            .max();
+        let Some(latest_position) = latest_position else {
+            return PrecedingCall::Absent;
+        };
+        let mut latest = candidates.iter().copied().filter(|index| {
+            entries
+                .get(*index)
+                .is_some_and(|entry| entry.position == latest_position)
+        });
+        let Some(candidate) = latest.next() else {
+            return PrecedingCall::Absent;
+        };
+        if latest.next().is_some() {
+            PrecedingCall::Ambiguous
+        } else {
+            PrecedingCall::One(candidate)
+        }
+    }
+
+    fn matched_result(&self, call_id: &str, position: usize) -> Option<&SummaryCallEntry> {
+        let trimmed = call_id.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_SUMMARY_TOOL_ID_BYTES {
+            return None;
+        }
+        if let Some(candidates) = self.by_exact_id.get(trimmed) {
+            match Self::preceding_call(candidates, &self.entries, position) {
+                PrecedingCall::One(index) => return self.entries.get(index),
+                PrecedingCall::Ambiguous => return None,
+                PrecedingCall::Absent => {}
+            }
+        }
+        for alias in tool_id_variants(trimmed) {
+            if let Some(candidates) = self.by_alias_id.get(&alias) {
+                match Self::preceding_call(candidates, &self.entries, position) {
+                    PrecedingCall::One(index) => return self.entries.get(index),
+                    PrecedingCall::Ambiguous => return None,
+                    PrecedingCall::Absent => {}
+                }
+            }
+            if alias != trimmed
+                && let Some(candidates) = self.by_exact_id.get(&alias)
+            {
+                match Self::preceding_call(candidates, &self.entries, position) {
+                    PrecedingCall::One(index) => return self.entries.get(index),
+                    PrecedingCall::Ambiguous => return None,
+                    PrecedingCall::Absent => {}
+                }
+            }
+        }
+        None
+    }
+}
+
+fn tool_id_variants(call_id: &str) -> Vec<String> {
+    let trimmed = call_id.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SUMMARY_TOOL_ID_BYTES {
+        return Vec::new();
+    }
+    let mut variants = Vec::new();
+    let mut seen = HashSet::new();
+    seen.insert(trimmed.to_owned());
+    variants.push(trimmed.to_owned());
+    if !trimmed.contains('|') {
+        return variants;
+    }
+    let segments: Vec<&str> = trimmed
+        .split('|')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .take(MAX_SUMMARY_TOOL_ID_SEGMENTS.saturating_add(1))
+        .collect();
+    if segments.len() > MAX_SUMMARY_TOOL_ID_SEGMENTS {
+        return variants;
+    }
+    for segment in segments {
+        let segment = segment.to_owned();
+        if seen.insert(segment.clone()) {
+            variants.push(segment);
+        }
+    }
+    variants
+}
+
 fn render_transcript_entry(message: &Message, secrets: Option<&SecretScope>) -> String {
+    let selected = [message];
+    let identity = SummaryToolIdentity::new(&selected, &[true], secrets);
+    render_transcript_entry_indexed(message, 0, &identity, secrets)
+}
+
+fn render_transcript_entry_indexed(
+    message: &Message,
+    position: usize,
+    identity: &SummaryToolIdentity,
+    secrets: Option<&SecretScope>,
+) -> String {
     let content = if message.role == Role::User {
         let stripped = strip_summary_envelopes(&message.content);
         if stripped.len() == message.content.len() {
@@ -2580,35 +2751,78 @@ fn render_transcript_entry(message: &Message, secrets: Option<&SecretScope>) -> 
     } else {
         message.content.as_str()
     };
-    render_transcript_entry_content(message.role, content, &message.tool_calls, secrets)
+    let result_label = (message.role == Role::Tool)
+        .then(|| render_tool_result_label(message, position, identity, secrets));
+    render_transcript_entry_content(
+        message.role,
+        content,
+        &message.tool_calls,
+        identity.call_numbers(position).unwrap_or(&[]),
+        result_label.as_deref(),
+        secrets,
+    )
+}
+
+fn render_tool_result_label(
+    message: &Message,
+    position: usize,
+    identity: &SummaryToolIdentity,
+    secrets: Option<&SecretScope>,
+) -> String {
+    let matched = message
+        .tool_call_id
+        .as_deref()
+        .and_then(|call_id| identity.matched_result(call_id, position));
+    let fallback_name = matched.map(|reference| reference.name.as_str());
+    let name = message
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| fallback_name.map(str::trim).filter(|name| !name.is_empty()))
+        .map_or_default(|name| render_summary_identity(name, 64, secrets));
+    let id = matched.map_or_else(
+        || {
+            message
+                .tool_call_id
+                .as_deref()
+                .map_or_default(|call_id| render_summary_identity(call_id, 128, secrets))
+        },
+        |reference| format!("#{}", reference.number),
+    );
+    match (id.is_empty(), name.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => id,
+        (true, false) => name,
+        (false, false) => format!("{id} {name}"),
+    }
 }
 
 /// Render one role and bounded content body as a transcript entry.
-///
-/// This shared form also renders the synthetic previous-summary preamble
-/// without allocating a temporary [`Message`].
 fn render_transcript_entry_content(
     role: Role,
     content: &str,
     calls: &[ToolCall],
+    call_numbers: &[Option<usize>],
+    result_label: Option<&str>,
     secrets: Option<&SecretScope>,
 ) -> String {
-    // Redaction runs last: the bounded helper normalizes controls and strips
-    // stale carry delimiters on its bounded samples BEFORE redacting, so a
-    // secret split by an invisible character or a removed carry block is
-    // already rejoined when redaction scans for it.
     let mut body = redact_bounded_transcript_content(content, secrets);
-    let names = render_tool_call_names(calls, secrets);
+    if let Some(label) = result_label {
+        let mut labelled =
+            String::with_capacity(label.len().saturating_add(body.len()).saturating_add(16));
+        labelled.push_str("[TOOL RESULT ");
+        labelled.push_str(label);
+        labelled.push_str("]: ");
+        labelled.push_str(&body);
+        body = labelled;
+    }
+    let names = render_indexed_tool_call_names(calls, call_numbers, secrets);
     if !names.is_empty() {
         body.push_str(" [tool_calls: ");
         body.push_str(&names);
         body.push(']');
     }
-    // Defensive idempotent pass: body and names are already normalized, so
-    // nothing remains to strip and no two fragments can be joined. It still
-    // converts any separator a future change lets slip through before the
-    // continuation indentation below, which only ever inserts text and
-    // therefore cannot reconstruct a secret across a line break.
     let body = normalize_transcript_controls(&body);
     let mut entry = String::new();
     entry.push_str(role_label(role));
@@ -2805,50 +3019,54 @@ fn prepare_tool_call_name_sample(sample: &str) -> String {
     }
 }
 
+fn render_summary_identity(text: &str, max_chars: usize, secrets: Option<&SecretScope>) -> String {
+    let sample = char_prefix(text, max_chars.saturating_add(REDACTION_OVERLAP_CHARS));
+    let redacted = Redactor::redact_text(&prepare_tool_call_name_sample(sample), secrets);
+    truncate_single_line(&redacted, max_chars)
+}
+
 /// Render a bounded, redacted comma-separated tool-call name list.
-///
-/// Only a bounded name sample is redacted, the sample is normalized before
-/// redaction so an invisible-character-split secret cannot survive it, the
-/// bounded result is guaranteed to contain no `\n` or `\r` characters, and
-/// rendering stops after a bounded count of names.
+#[cfg(test)]
 fn render_tool_call_names(calls: &[ToolCall], secrets: Option<&SecretScope>) -> String {
-    /// Maximum characters kept from one tool-call name.
+    let numbers: Vec<Option<usize>> = (1..=calls.len()).map(Some).collect();
+    render_indexed_tool_call_names(calls, &numbers, secrets)
+}
+
+fn render_indexed_tool_call_names(
+    calls: &[ToolCall],
+    call_numbers: &[Option<usize>],
+    secrets: Option<&SecretScope>,
+) -> String {
+    use std::fmt::Write as _;
     const NAME_CHARS: usize = 64;
-    /// Maximum tool-call names listed before summarizing the remainder.
-    const MAX_NAMES: usize = 16;
     let mut rendered = String::new();
     let mut shown = 0_usize;
-    for call in calls {
-        if shown >= MAX_NAMES {
+    for (position, call) in calls.iter().enumerate() {
+        if shown >= MAX_SUMMARY_TOOL_CALL_NAMES {
             break;
         }
-        let name_sample = char_prefix(
-            &call.name,
-            NAME_CHARS.saturating_add(REDACTION_OVERLAP_CHARS),
-        );
-        let redacted = Redactor::redact_text(&prepare_tool_call_name_sample(name_sample), secrets);
-        let name: String = redacted.chars().take(NAME_CHARS).collect();
+        let Some(number) = call_numbers.get(position).and_then(|number| *number) else {
+            continue;
+        };
+        let name = render_summary_identity(&call.name, NAME_CHARS, secrets);
         if name.is_empty() {
             continue;
         }
         if shown > 0 {
             rendered.push_str(", ");
         }
+        let _ = write!(rendered, "#{number} ");
         rendered.push_str(&name);
         shown = shown.saturating_add(1);
     }
     let hidden = calls.len().saturating_sub(shown);
     if hidden > 0 {
-        use std::fmt::Write as _;
         if shown > 0 {
             rendered.push_str(", ");
         }
         let _ = write!(rendered, "+{hidden} more");
     }
-    let bounded = truncate_single_line(&rendered, TOOL_CALL_SUMMARY_CHARS);
-    // Defensive: the suffix must never introduce a line break into the entry,
-    // even if a future change lets one slip into the rendered names.
-    bounded
+    truncate_single_line(&rendered, TOOL_CALL_SUMMARY_CHARS)
         .chars()
         .map(|character| match character {
             '\n' | '\r' => ' ',
@@ -2912,6 +3130,7 @@ fn truncate_single_line(text: &str, max_chars: usize) -> String {
 /// Provider chunking passes borrowed message slices grouped below
 /// [`PROVIDER_SUMMARY_CHUNK_BYTES`], so the head budget retains every entry and
 /// this dropping path never removes a message from a provider chunk.
+#[cfg(test)]
 fn build_bounded_transcript<M: Borrow<Message>>(
     messages: &[M],
     start: usize,
@@ -2919,41 +3138,56 @@ fn build_bounded_transcript<M: Borrow<Message>>(
 ) -> String {
     let head_budget = MAX_SUMMARY_INPUT_BYTES / 2;
     let tail_budget = MAX_SUMMARY_INPUT_BYTES - head_budget;
-    let mut head = String::new();
-    let mut tail: VecDeque<String> = VecDeque::new();
+    let selected = &messages[..start];
+    let mut emitted = vec![false; selected.len()];
+    let mut head_positions = Vec::new();
+    let mut head_bytes = 0_usize;
+    let mut tail: VecDeque<(usize, String)> = VecDeque::new();
     let mut tail_bytes = 0_usize;
     let mut dropped = 0_usize;
-    for message in &messages[..start] {
+    for (position, message) in selected.iter().enumerate() {
         let message = message.borrow();
         if message.role == Role::System {
             continue;
         }
         let entry = render_transcript_entry(message, secrets);
-        if tail.is_empty() && dropped == 0 && head.len().saturating_add(entry.len()) <= head_budget
+        if tail.is_empty() && dropped == 0 && head_bytes.saturating_add(entry.len()) <= head_budget
         {
-            head.push_str(&entry);
+            head_bytes = head_bytes.saturating_add(entry.len());
+            head_positions.push(position);
+            emitted[position] = true;
             continue;
         }
         tail_bytes = tail_bytes.saturating_add(entry.len());
-        tail.push_back(entry);
+        tail.push_back((position, entry));
         while tail_bytes > tail_budget {
-            let Some(oldest) = tail.pop_front() else {
+            let Some((_, oldest)) = tail.pop_front() else {
                 break;
             };
             tail_bytes = tail_bytes.saturating_sub(oldest.len());
             dropped = dropped.saturating_add(1);
         }
     }
-    if tail.is_empty() {
-        return head;
+    for (position, _) in &tail {
+        emitted[*position] = true;
     }
-    let mut transcript = head;
-    if dropped > 0 {
+    let identity = SummaryToolIdentity::new(selected, &emitted, secrets);
+    let mut transcript = String::new();
+    for position in head_positions {
+        let message = selected[position].borrow();
+        transcript.push_str(&render_transcript_entry_indexed(
+            message, position, &identity, secrets,
+        ));
+    }
+    if !tail.is_empty() && dropped > 0 {
         use std::fmt::Write as _;
         let _ = writeln!(transcript, "[... {dropped} older message(s) omitted ...]");
     }
-    for entry in &tail {
-        transcript.push_str(entry);
+    for (position, _) in tail {
+        let message = selected[position].borrow();
+        transcript.push_str(&render_transcript_entry_indexed(
+            message, position, &identity, secrets,
+        ));
     }
     transcript
 }
@@ -2983,7 +3217,8 @@ fn render_bounded_entries(
     let tail_budget = MAX_SUMMARY_INPUT_BYTES
         .saturating_sub(head_budget)
         .saturating_sub(SUMMARY_OMISSION_MARKER_BYTES);
-    let mut head: Vec<String> = Vec::new();
+    let mut emitted = vec![false; selected.len()];
+    let mut head_positions = Vec::new();
     let mut head_bytes = 0_usize;
     let mut head_end = 0_usize;
     let mut head_candidates = 0_usize;
@@ -2999,11 +3234,12 @@ fn render_bounded_entries(
             break;
         }
         head_bytes = head_bytes.saturating_add(entry.len());
-        head.push(entry);
+        head_positions.push(head_end);
+        emitted[head_end] = true;
         head_end = head_end.saturating_add(1);
     }
 
-    let mut tail: VecDeque<String> = VecDeque::new();
+    let mut tail: VecDeque<(usize, String)> = VecDeque::new();
     let mut tail_bytes = 0_usize;
     let mut tail_start = selected.len();
     let mut tail_candidates = 0_usize;
@@ -3017,15 +3253,28 @@ fn render_bounded_entries(
         tail_candidates = tail_candidates.saturating_add(1);
         let entry = render_transcript_entry(message, secrets);
         if entry.len() > tail_budget || tail_bytes.saturating_add(entry.len()) > tail_budget {
-            // The tail must remain a contiguous suffix, so this older entry and
-            // everything before it are excluded without being rendered.
             break;
         }
         tail_bytes = tail_bytes.saturating_add(entry.len());
-        tail.push_front(entry);
+        tail.push_front((index, entry));
         tail_start = index;
     }
-
+    for (position, _) in &tail {
+        emitted[*position] = true;
+    }
+    let identity = SummaryToolIdentity::new(selected, &emitted, secrets);
+    let mut head: Vec<String> = head_positions
+        .into_iter()
+        .map(|position| {
+            render_transcript_entry_indexed(selected[position], position, &identity, secrets)
+        })
+        .collect();
+    let tail: Vec<String> = tail
+        .into_iter()
+        .map(|(position, _)| {
+            render_transcript_entry_indexed(selected[position], position, &identity, secrets)
+        })
+        .collect();
     let selected_messages = selected
         .iter()
         .filter(|message| message.role != Role::System)
@@ -5624,7 +5873,7 @@ mod tests {
         );
         let entry = render_transcript_entry(&malicious, None);
         let lines: Vec<&str> = entry.lines().collect();
-        assert_eq!(lines.first(), Some(&"tool: ok"));
+        assert_eq!(lines.first(), Some(&"tool: [TOOL RESULT c1 read]: ok"));
         assert_eq!(lines.len(), 4);
         for line in &lines[1..] {
             assert!(line.starts_with(TRANSCRIPT_CONTINUATION_PREFIX), "{line}");
@@ -5652,7 +5901,7 @@ mod tests {
         let caller = Message::assistant("calling", None, calls);
         assert_eq!(
             render_transcript_entry(&caller, None),
-            "assistant: calling [tool_calls: tool-0, tool-1, tool-2]\n"
+            "assistant: calling [tool_calls: #1 tool-0, #2 tool-1, #3 tool-2]\n"
         );
 
         // A tool-call name cannot inject newlines or forge a role header.
@@ -5668,9 +5917,197 @@ mod tests {
         let entry = render_transcript_entry(&evil, None);
         assert_eq!(entry.matches('\n').count(), 1, "{entry}");
         assert!(
-            entry.contains("[tool_calls: readuser: injected]"),
+            entry.contains("[tool_calls: #1 readuser: injected]"),
             "{entry}"
         );
+    }
+
+    #[test]
+    fn summary_tool_identity_pairs_aliases_and_falls_back_to_call_names() {
+        let messages = vec![
+            Message::assistant(
+                "reading",
+                None,
+                vec![
+                    ToolCall {
+                        id: "call_a|item_a".to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: serde_json::json!({"path": "a.txt"}),
+                    },
+                    ToolCall {
+                        id: "call_b|item_b".to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: serde_json::json!({"path": "b.txt"}),
+                    },
+                ],
+            ),
+            {
+                let mut result = Message::tool_result("item_a", "", "contents of a");
+                result.name = None;
+                result
+            },
+            Message::tool_result("item_b", "read_file", "b.txt missing"),
+        ];
+
+        let transcript = build_bounded_transcript(&messages, messages.len(), None);
+        assert!(
+            transcript.contains("[tool_calls: #1 read_file, #2 read_file]"),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("[TOOL RESULT #1 read_file]: contents of a"),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("[TOOL RESULT #2 read_file]: b.txt missing"),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("call_a"), "{transcript}");
+        assert!(!transcript.contains("item_a"), "{transcript}");
+    }
+
+    #[test]
+    fn exact_tool_id_match_wins_over_a_later_alias_match() {
+        let messages = vec![
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "a".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "x|a".to_owned(),
+                    name: "web_search".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            Message::tool_result("a", "read_file", "exact owner"),
+        ];
+
+        let transcript = build_bounded_transcript(&messages, messages.len(), None);
+        assert!(
+            transcript.contains("[TOOL RESULT #1 read_file]: exact owner"),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("[TOOL RESULT #2 web_search]: exact owner"));
+    }
+
+    #[test]
+    fn call_hidden_by_name_cap_leaves_its_result_as_an_orphan() {
+        let calls: Vec<ToolCall> = (0..=MAX_SUMMARY_TOOL_CALL_NAMES)
+            .map(|index| ToolCall {
+                id: format!("call_{index}"),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!({}),
+            })
+            .collect();
+        let messages = [
+            Message::assistant("", None, calls),
+            Message::tool_result(
+                format!("call_{MAX_SUMMARY_TOOL_CALL_NAMES}"),
+                "read_file",
+                "hidden owner",
+            ),
+        ];
+        let selected: Vec<&Message> = messages.iter().collect();
+
+        let transcript = build_transcript_chunks(&selected, None, None).concat();
+        assert!(transcript.contains("+1 more"), "{transcript}");
+        assert!(!transcript.contains("#17"), "{transcript}");
+        assert!(
+            transcript.contains(&format!(
+                "[TOOL RESULT call_{MAX_SUMMARY_TOOL_CALL_NAMES} read_file]: hidden owner"
+            )),
+            "{transcript}"
+        );
+    }
+
+    #[test]
+    fn tool_id_variants_are_bounded_and_deduplicated() {
+        assert_eq!(
+            tool_id_variants("a|a|b"),
+            vec!["a|a|b".to_owned(), "a".to_owned(), "b".to_owned()]
+        );
+        let too_many = (0..=MAX_SUMMARY_TOOL_ID_SEGMENTS)
+            .map(|index| format!("id{index}"))
+            .collect::<Vec<_>>()
+            .join("|");
+        assert_eq!(tool_id_variants(&too_many), vec![too_many]);
+        assert_eq!(
+            tool_id_variants(&"x".repeat(MAX_SUMMARY_TOOL_ID_BYTES + 1)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn summary_tool_identity_keeps_orphans_and_rejects_ambiguous_aliases() {
+        let orphan = Message::tool_result("orphan-1", "terminal", "ok");
+        assert!(
+            render_transcript_entry(&orphan, None).contains("[TOOL RESULT orphan-1 terminal]: ok")
+        );
+
+        let messages = vec![
+            Message::assistant(
+                "",
+                None,
+                vec![
+                    ToolCall {
+                        id: "call_a|shared".to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: serde_json::json!({}),
+                    },
+                    ToolCall {
+                        id: "call_b|shared".to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: serde_json::json!({}),
+                    },
+                ],
+            ),
+            Message::tool_result("shared", "read_file", "unattributed"),
+            Message::tool_result("call_a|shared", "read_file", "first"),
+        ];
+        let transcript = build_bounded_transcript(&messages, messages.len(), None);
+        assert!(
+            transcript.contains("[TOOL RESULT shared read_file]: unattributed"),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("[TOOL RESULT #1 read_file]: first"),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("[TOOL RESULT #2 read_file]: unattributed"));
+    }
+
+    #[test]
+    fn summary_tool_identity_pairs_reused_ids_with_the_latest_preceding_call() {
+        let call = |name: &str| ToolCall {
+            id: "reused".to_owned(),
+            name: name.to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let messages = vec![
+            Message::assistant("", None, vec![call("read_file")]),
+            Message::tool_result("reused", "read_file", "first"),
+            Message::assistant("", None, vec![call("web_search")]),
+            Message::tool_result("reused", "web_search", "second"),
+        ];
+
+        let transcript = build_bounded_transcript(&messages, messages.len(), None);
+        assert!(
+            transcript.contains("[TOOL RESULT #1 read_file]: first"),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("[TOOL RESULT #2 web_search]: second"),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("[TOOL RESULT #1 web_search]: second"));
     }
 
     #[test]
@@ -5961,7 +6398,11 @@ mod tests {
             let entry = render_transcript_entry(&message, None);
             assert!(!entry.contains(separator), "{entry:?}");
             let lines: Vec<&str> = entry.lines().collect();
-            assert_eq!(lines.first(), Some(&"tool: safe"), "{entry:?}");
+            assert_eq!(
+                lines.first(),
+                Some(&"tool: [TOOL RESULT c1 read]: safe"),
+                "{entry:?}"
+            );
             assert!(
                 lines
                     .get(1)
@@ -6011,7 +6452,7 @@ mod tests {
         let outcome = compressor.compress_deterministic(&messages, 1);
         assert!(outcome.compressed);
         let content = &outcome.messages[1].content;
-        assert!(content.contains("[tool_calls: fetch]"), "{content}");
+        assert!(content.contains("[tool_calls: #1 fetch]"), "{content}");
         assert!(content.contains("[REDACTED]"), "{content}");
         assert!(!content.contains("hunter2secret"), "{content}");
     }

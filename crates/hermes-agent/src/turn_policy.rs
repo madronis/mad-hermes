@@ -1,8 +1,8 @@
-//! Pure policy helpers for failed-turn retry guidance.
+//! Pure policy helpers for turn recovery, empty replies, and tool-call admission.
 
 #![forbid(unsafe_code)]
 
-use hermes_core::{Message, Role, STEER_DISPLAY_KIND};
+use hermes_core::{Message, Role, STEER_DISPLAY_KIND, ToolCall};
 
 const RETRY_NOTICE: &str = "The Hermes turn failed safely; please retry.";
 pub(crate) const VERIFY_EFFECTS_NOTICE: &str = "This turn did not complete. Some actions may already have run; verify their effects before resending.";
@@ -25,6 +25,152 @@ pub fn untyped_failed_turn_display_kind(role: Role, content: &str) -> Option<&'s
             RETRY_NOTICE | VERIFY_EFFECTS_NOTICE | LOST_CHAT_TURN_NOTICE
         ))
     .then_some(FAILED_TURN_DISPLAY_KIND)
+}
+
+/// Whether provider metadata carries a value that makes an otherwise empty reply meaningful.
+#[must_use]
+pub fn has_meaningful_provider_data(provider_data: Option<&serde_json::Value>) -> bool {
+    fn meaningful(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(text) => !text.trim().is_empty(),
+            serde_json::Value::Array(items) => !items.is_empty(),
+            serde_json::Value::Object(fields) => !fields.is_empty(),
+            serde_json::Value::Bool(_) | serde_json::Value::Number(_) => true,
+        }
+    }
+
+    match provider_data {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Object(fields)) => fields.values().any(meaningful),
+        Some(value) => meaningful(value),
+    }
+}
+
+/// Whether a stopped assistant reply has no content worth accepting or anchoring.
+#[must_use]
+pub fn is_blank_stop(
+    message: &Message,
+    finish_reason: &str,
+    provider_data: Option<&serde_json::Value>,
+) -> bool {
+    message.role == Role::Assistant
+        && finish_reason == "stop"
+        && message.content.trim().is_empty()
+        && message.images.is_empty()
+        && message.videos.is_empty()
+        && message.tool_calls.is_empty()
+        && message
+            .reasoning
+            .as_deref()
+            .is_none_or(|reasoning| reasoning.trim().is_empty())
+        && !has_meaningful_provider_data(provider_data)
+}
+
+/// How a response with malformed tool arguments may proceed without partial side effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolArgumentBatchAction {
+    /// Every call has an argument object and may proceed normally.
+    Dispatch,
+    /// Broken calls receive their own errors while well-formed read siblings run.
+    DispatchReadSiblings,
+    /// No call runs until the whole response has been retried or recovered.
+    RetryResponse,
+}
+
+/// Per-call malformed argument assessment for one assistant response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolArgumentBatchPlan {
+    /// Safe next action for the whole response.
+    pub action: ToolArgumentBatchAction,
+    /// Positions of calls whose arguments are not JSON objects.
+    pub malformed_indices: Vec<usize>,
+    /// Whether the response or one malformed argument string looks cut off.
+    pub truncated: bool,
+}
+
+/// Invalid-argument result text paired with the broken call's own ID.
+pub const INVALID_TOOL_ARGUMENTS_OUTPUT: &str = "Error: Invalid JSON arguments. Arguments must be a JSON object. For tools with no required parameters, use an empty object: {}. Please retry with valid JSON.";
+
+/// Result text for a valid call deliberately not run beside a malformed sibling.
+pub const SKIPPED_MALFORMED_SIBLING_OUTPUT: &str =
+    "Skipped: other tool call in this response had invalid JSON.";
+
+fn malformed_argument_looks_truncated(call: &ToolCall) -> bool {
+    let Some(raw) = call.arguments.as_str() else {
+        return false;
+    };
+    if serde_json::from_str::<serde_json::Value>(raw).is_ok() {
+        return false;
+    }
+    let trimmed = raw.trim();
+    (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && !trimmed.ends_with('}')
+        && !trimmed.ends_with(']')
+}
+
+/// Judge malformed arguments by call position, never by a shared tool name.
+#[must_use]
+pub fn plan_tool_argument_batch(
+    calls: &[ToolCall],
+    finish_reason: &str,
+    mut can_run_read: impl FnMut(&ToolCall) -> bool,
+) -> ToolArgumentBatchPlan {
+    let malformed_indices: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter_map(|(index, call)| (!call.arguments.is_object()).then_some(index))
+        .collect();
+    let truncated = !malformed_indices.is_empty()
+        && (finish_reason == "length"
+            || malformed_indices
+                .iter()
+                .any(|index| malformed_argument_looks_truncated(&calls[*index])));
+    let action = if truncated {
+        ToolArgumentBatchAction::RetryResponse
+    } else if malformed_indices.is_empty() {
+        ToolArgumentBatchAction::Dispatch
+    } else {
+        let mut runnable = calls
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !malformed_indices.contains(index))
+            .map(|(_, call)| call)
+            .peekable();
+        if runnable.peek().is_some() && runnable.all(&mut can_run_read) {
+            ToolArgumentBatchAction::DispatchReadSiblings
+        } else {
+            ToolArgumentBatchAction::RetryResponse
+        }
+    };
+    ToolArgumentBatchPlan {
+        action,
+        malformed_indices,
+        truncated,
+    }
+}
+
+/// Whether a resolved tool identity is explicitly known to perform a side-effect-free read.
+#[must_use]
+pub fn is_no_effect_read_name(resolved_name: &str, _arguments: &serde_json::Value) -> bool {
+    if matches!(resolved_name, "skills" | "kanban") {
+        return false;
+    }
+    matches!(
+        resolved_name,
+        "read_file"
+            | "search_files"
+            | "session_search"
+            | "skill_view"
+            | "web_fetch"
+            | "web_search"
+            | "vision_analyze"
+            | "browser_snapshot"
+            | "browser_get_images"
+            | "browser_console"
+            | "read_terminal"
+            | "read_window_below"
+    )
 }
 
 /// Select the message suffix relevant to failed-turn retry guidance.
@@ -285,5 +431,127 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn blank_stop_ignores_whitespace_reasoning_and_empty_provider_data() {
+        let blank = Message::assistant(" \n\t", Some(" \n".to_owned()), Vec::new());
+        assert!(is_blank_stop(&blank, "stop", None));
+        for data in [
+            json!(null),
+            json!({}),
+            json!({"reasoning_content": ""}),
+            json!({"reasoning": " \n"}),
+            json!({"extra_content": {}}),
+            json!({"items": []}),
+        ] {
+            assert!(is_blank_stop(&blank, "stop", Some(&data)), "{data}");
+            assert!(!has_meaningful_provider_data(Some(&data)), "{data}");
+        }
+    }
+
+    #[test]
+    fn blank_stop_preserves_meaningful_replies_and_other_finish_reasons() {
+        assert!(!is_blank_stop(
+            &Message::assistant("answer", None, Vec::new()),
+            "stop",
+            None
+        ));
+        assert!(!is_blank_stop(
+            &Message::assistant("", Some("reasoning".to_owned()), Vec::new()),
+            "stop",
+            None
+        ));
+        assert!(!is_blank_stop(&assistant_call("call-1"), "stop", None));
+        assert!(!is_blank_stop(
+            &Message::assistant("", None, Vec::new()),
+            "length",
+            None
+        ));
+        assert!(!is_blank_stop(
+            &Message::assistant("", None, Vec::new()),
+            "stop",
+            Some(&json!({"response_id": "response-1"}))
+        ));
+        assert!(!is_blank_stop(&Message::user(""), "stop", None));
+    }
+
+    fn argument_call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        }
+    }
+
+    #[test]
+    fn malformed_argument_batch_is_judged_per_call_not_shared_name() {
+        let calls = vec![
+            argument_call("call_good", "read_file", json!({"path": "a.txt"})),
+            argument_call("call_bad", "read_file", json!("{\"path\": b.txt}")),
+        ];
+        let plan = plan_tool_argument_batch(&calls, "tool_calls", |call| {
+            is_no_effect_read_name(&call.name, &call.arguments)
+        });
+
+        assert_eq!(plan.action, ToolArgumentBatchAction::DispatchReadSiblings);
+        assert_eq!(plan.malformed_indices, vec![1]);
+        assert!(!plan.truncated);
+    }
+
+    #[test]
+    fn complete_non_object_values_are_malformed_but_not_truncated() {
+        for arguments in [
+            json!("\"done\""),
+            json!("done"),
+            json!("42"),
+            json!(42),
+            json!(true),
+        ] {
+            let plan = plan_tool_argument_batch(
+                &[argument_call("call_bad", "read_file", arguments)],
+                "tool_calls",
+                |_| true,
+            );
+            assert_eq!(plan.malformed_indices, vec![0]);
+            assert!(!plan.truncated, "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn cutoff_shape_not_finished_syntax_errors_controls_truncation() {
+        let complete = argument_call("call_bad", "read_file", json!("{\"path\": b.txt}"));
+        let complete_plan =
+            plan_tool_argument_batch(std::slice::from_ref(&complete), "tool_calls", |_| true);
+        assert!(!complete_plan.truncated);
+        assert_eq!(complete_plan.action, ToolArgumentBatchAction::RetryResponse);
+
+        for (finish_reason, raw, truncated) in [
+            ("tool_calls", "{\"path\": \"b.t", true),
+            ("length", "{\"path\": b.txt}", true),
+        ] {
+            let plan = plan_tool_argument_batch(
+                &[argument_call("call_bad", "read_file", json!(raw))],
+                finish_reason,
+                |_| true,
+            );
+            assert_eq!(plan.truncated, truncated);
+            assert_eq!(plan.action, ToolArgumentBatchAction::RetryResponse);
+        }
+    }
+
+    #[test]
+    fn effectful_or_unknown_siblings_keep_whole_response_retry() {
+        for name in ["write_file", "memory", "deferred_lookup"] {
+            let calls = vec![
+                argument_call("call_valid", name, json!({})),
+                argument_call("call_bad", "read_file", json!("{\"path\": b.txt}")),
+            ];
+            let plan = plan_tool_argument_batch(&calls, "tool_calls", |call| {
+                is_no_effect_read_name(&call.name, &call.arguments)
+            });
+            assert_eq!(plan.action, ToolArgumentBatchAction::RetryResponse);
+            assert!(!plan.truncated);
+        }
     }
 }

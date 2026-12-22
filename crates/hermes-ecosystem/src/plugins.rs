@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
+use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{HermesError, HermesHome, HermesResult, ensure_private_dir, reject_yaml_aliases};
 use hermes_security::{PathPolicy, Redactor};
 use serde::{Deserialize, Serialize};
@@ -18,8 +19,8 @@ use walkdir::WalkDir;
 
 use crate::support::{
     acquire_exclusive_lock, atomic_write_private, normalize_sha256_hex, read_file_bounded,
-    read_to_string_bounded, reject_symlink, validate_safe_relative_path, validate_slug,
-    verify_sha256_hex,
+    read_opened_regular_file_bounded, read_to_string_bounded, reject_symlink,
+    validate_safe_relative_path, validate_slug, verify_sha256_hex,
 };
 use crate::updater::SemVer;
 
@@ -213,6 +214,790 @@ pub fn audit_plugin_hook_isolation(hook: &str, isolation: PluginHookIsolation) -
             policy.hook
         ))),
     }
+}
+
+/// Maximum allowed size of one hosted plugin locale catalog file (256 KiB).
+pub const MAX_PLUGIN_LOCALE_FILE_BYTES: usize = 256 * 1024;
+
+/// Maximum number of translation entries one hosted plugin locale catalog may carry (500).
+pub const MAX_PLUGIN_LOCALE_ENTRIES: usize = 500;
+
+/// Maximum YAML nesting depth of one hosted plugin locale catalog.
+const MAX_PLUGIN_LOCALE_DEPTH: usize = 16;
+
+/// Maximum flattened dotted-key byte length accepted in a hosted plugin locale catalog.
+const MAX_PLUGIN_LOCALE_KEY_BYTES: usize = 256;
+
+/// Maximum byte length of one sanitized locale string value.
+const MAX_PLUGIN_LOCALE_VALUE_BYTES: usize = 4096;
+
+/// Maximum byte length of a catalog endonym string.
+const MAX_PLUGIN_LOCALE_ENDONYM_BYTES: usize = 128;
+
+/// Locale surfaces a hosted plugin catalog may target, mirroring the layer names the
+/// registering process merges (`core` read by translations, `tui` and `desktop` opaque).
+pub const PLUGIN_LOCALE_SURFACES: [&str; 3] = ["core", "tui", "desktop"];
+
+/// Normalize a locale language tag for comparison: trimmed, lowercased, `_` -> `-`.
+fn normalize_locale_language_tag(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+/// Validate a locale language tag (`pl`, `zh-hant`, `pt-br`, `sr-latn-rs`): a two-to-three
+/// letter primary subtag plus zero or more two-to-eight character alphanumeric subtags,
+/// ported from upstream `_LANGUAGE_ID_RE`. Returns the normalized tag.
+fn validate_locale_language_tag(raw: &str) -> HermesResult<String> {
+    let normalized = normalize_locale_language_tag(raw);
+    let invalid = || {
+        HermesError::Validation(format!(
+            "invalid plugin locale language tag '{raw}': expected a 2-3 letter primary subtag \
+             plus 2-8 character alphanumeric subtags"
+        ))
+    };
+    let mut subtags = normalized.split('-');
+    let Some(primary) = subtags.next() else {
+        return Err(invalid());
+    };
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(invalid());
+    }
+    for subtag in subtags {
+        if !(2..=8).contains(&subtag.len()) || !subtag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(invalid());
+        }
+    }
+    Ok(normalized)
+}
+
+/// Whether one character is a Unicode bidirectional or format (Cf) character that
+/// can spoof, reorder, or hide interface text invisibly: the Arabic letter mark,
+/// zero-width and joiner marks, direction marks and overrides, isolate
+/// characters, word joiners, and the byte-order mark.
+const fn is_bidi_spoofing_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whether one character is forbidden in hosted plugin locale text: terminal-control
+/// characters (C0/C1 controls other than tab, newline, and carriage return, which
+/// `char::is_control` covers) or the Unicode bidirectional / format characters that
+/// `char::is_control` misses but that can spoof or reorder interface text.
+const fn is_forbidden_locale_char(ch: char) -> bool {
+    if matches!(ch, '\t' | '\n' | '\r') {
+        return false;
+    }
+    ch.is_control() || is_bidi_spoofing_char(ch)
+}
+
+/// Sanitize one locale string value: refuse oversized values and strip forbidden
+/// characters — terminal controls and bidirectional / format spoofing characters —
+/// so a hosted catalog cannot smuggle escape sequences or invisible text
+/// reordering into interface strings.
+fn sanitize_locale_text(raw: &str) -> HermesResult<String> {
+    if raw.len() > MAX_PLUGIN_LOCALE_VALUE_BYTES {
+        return Err(HermesError::Validation(format!(
+            "plugin locale value exceeds maximum of {MAX_PLUGIN_LOCALE_VALUE_BYTES} bytes"
+        )));
+    }
+    let mut sanitized = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if !is_forbidden_locale_char(ch) {
+            sanitized.push(ch);
+        }
+    }
+    Ok(sanitized)
+}
+
+/// One validated, in-memory locale catalog payload transferred across the hosted plugin
+/// boundary.
+///
+/// Port of upstream PR `#174385`: a hosted plugin's locale files are read by the plugin
+/// host inside its own confinement — never by the registering process — and only this
+/// in-memory catalog crosses the boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginLocaleCatalog {
+    /// Normalized language tag (`pl`, `zh-hant`, `pt-br`).
+    pub lang: String,
+    /// Catalog surface this layer targets (`core`, `tui`, or `desktop`).
+    pub surface: String,
+    /// Optional endonym: the language's name for itself, recorded with the layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endonym: Option<String>,
+    /// Whether the language renders right-to-left.
+    #[serde(default)]
+    pub rtl: bool,
+    /// Flattened `{dotted.key: text}` translation entries, sanitized of control and
+    /// bidirectional / format characters.
+    pub entries: BTreeMap<String, String>,
+}
+
+impl PluginLocaleCatalog {
+    /// Fails closed on an unnormalized or invalid language tag, an unknown surface, an
+    /// endonym that is oversized or still carries forbidden control or bidirectional
+    /// characters, an entry count above [`MAX_PLUGIN_LOCALE_ENTRIES`], a key that is
+    /// not a plain dotted identifier within `MAX_PLUGIN_LOCALE_KEY_BYTES`, or a value
+    /// that is oversized or still carries forbidden characters.
+    pub fn validate(&self) -> HermesResult<()> {
+        let lang = validate_locale_language_tag(&self.lang)?;
+        if self.lang != lang {
+            return Err(HermesError::Validation(format!(
+                "plugin locale language tag '{}' must be normalized (lowercase, hyphenated)",
+                self.lang
+            )));
+        }
+        if !PLUGIN_LOCALE_SURFACES.contains(&self.surface.as_str()) {
+            return Err(HermesError::Validation(format!(
+                "unknown plugin locale surface '{}' (expected one of {})",
+                self.surface,
+                PLUGIN_LOCALE_SURFACES.join(", ")
+            )));
+        }
+        if let Some(endonym) = &self.endonym {
+            if endonym.len() > MAX_PLUGIN_LOCALE_ENDONYM_BYTES {
+                return Err(HermesError::Validation(format!(
+                    "plugin locale endonym exceeds maximum of {MAX_PLUGIN_LOCALE_ENDONYM_BYTES} bytes"
+                )));
+            }
+            if endonym.chars().any(is_forbidden_locale_char) {
+                return Err(HermesError::Security(
+                    "plugin locale endonym contains control or bidirectional characters".to_owned(),
+                ));
+            }
+        }
+        if self.entries.len() > MAX_PLUGIN_LOCALE_ENTRIES {
+            return Err(HermesError::Security(format!(
+                "plugin locale catalog entry count exceeds maximum of {MAX_PLUGIN_LOCALE_ENTRIES}"
+            )));
+        }
+        for (key, value) in &self.entries {
+            let key_shape_ok = !key.is_empty()
+                && key.len() <= MAX_PLUGIN_LOCALE_KEY_BYTES
+                && key.split('.').all(|segment| {
+                    !segment.is_empty()
+                        && segment
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                });
+            if !key_shape_ok {
+                return Err(HermesError::Validation(format!(
+                    "invalid plugin locale key '{key}': expected dot-separated \
+                     [a-z0-9A-Z_-] segments"
+                )));
+            }
+            if value.len() > MAX_PLUGIN_LOCALE_VALUE_BYTES {
+                return Err(HermesError::Validation(format!(
+                    "plugin locale value for '{key}' exceeds maximum of \
+                     {MAX_PLUGIN_LOCALE_VALUE_BYTES} bytes"
+                )));
+            }
+            if value.chars().any(is_forbidden_locale_char) {
+                return Err(HermesError::Security(format!(
+                    "plugin locale value for '{key}' contains control or bidirectional characters"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-language metadata supplied alongside one hosted plugin locale directory
+/// registration, ported from upstream `register_locale_dir(path, metadata=...)`.
+///
+/// `metadata` maps each language tag the directory holds to that language's
+/// endonym and right-to-left flag, applied to every catalog loaded for that
+/// language from the directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocaleLanguageMetadata {
+    /// The language's name for itself, recorded with the layer.
+    pub endonym: Option<String>,
+    /// Whether the language renders right-to-left.
+    pub rtl: bool,
+}
+
+/// Opaque handle to one registered hosted plugin locale layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginLocaleHandle {
+    /// Registration token ordering layers; the last layer registered for a
+    /// `(lang, surface)` pair wins per key.
+    pub token: u64,
+    /// Layer's normalized language tag.
+    pub lang: String,
+    /// Layer's surface.
+    pub surface: String,
+}
+
+/// In-memory registry of locale layers registered by hosted plugins.
+///
+/// Port of upstream pack registration: layers are partial per-`(language, surface)`
+/// catalogs, later layers override earlier ones per key, and the merged view for one
+/// `(lang, surface)` pair is [`Self::layer`]. State belongs to the registry instance;
+/// nothing here is process-global.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginLocaleRegistry {
+    next_token: u64,
+    layers: Vec<PluginLocaleCatalog>,
+}
+
+impl PluginLocaleRegistry {
+    /// Construct an empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of registered layers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Whether no layer is registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    /// Register one catalog layer after validating it, returning its handle.
+    ///
+    /// Fails closed when the payload fails [`PluginLocaleCatalog::validate`].
+    fn register(&mut self, catalog: PluginLocaleCatalog) -> HermesResult<PluginLocaleHandle> {
+        catalog.validate()?;
+        let handle = PluginLocaleHandle {
+            token: self.next_token,
+            lang: catalog.lang.clone(),
+            surface: catalog.surface.clone(),
+        };
+        self.next_token = self.next_token.saturating_add(1);
+        self.layers.push(catalog);
+        Ok(handle)
+    }
+
+    /// Merged `{dotted.key: text}` view for `(lang, surface)`, later layers overriding
+    /// earlier ones per key; empty when the pair has no layer.
+    #[must_use]
+    pub fn layer(&self, lang: &str, surface: &str) -> BTreeMap<String, String> {
+        let mut merged = BTreeMap::new();
+        for layer in &self.layers {
+            if layer.lang == lang && layer.surface == surface {
+                merged.extend(layer.entries.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        merged
+    }
+
+    /// Registered language tags across every layer, in deterministic order.
+    #[must_use]
+    pub fn languages(&self) -> BTreeSet<String> {
+        self.layers.iter().map(|layer| layer.lang.clone()).collect()
+    }
+}
+
+/// One `ctx` locale registration call as it arrives from a hosted plugin across the plugin
+/// host boundary.
+///
+/// # Security
+///
+/// A plugin host launcher confines the plugin's own process — the files it opens, the
+/// programs it starts, and the connections it makes, as far as the sandbox runner restricts
+/// them. It does not confine the `ctx` callbacks a hosted plugin invokes: those run in the
+/// host process, outside the launcher, so a launcher does not replace reviewing a plugin
+/// before installing it. A locale call may therefore only cross as an in-memory
+/// [`PluginLocaleCatalog`] that the plugin host read itself inside the plugin's confined
+/// root; a hosted plugin that names a host path is asking the host process to open a file
+/// outside its confinement and publish its contents as interface strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostedPluginLocaleCall {
+    /// `ctx.register_locale(catalog)`: an in-memory catalog payload.
+    RegisterCatalog(PluginLocaleCatalog),
+    /// `ctx.register_locale(lang, path)`: names a file of the host's to open. Rejected.
+    RegisterLocalePath {
+        /// Requested language tag.
+        lang: String,
+        /// Host path the plugin named.
+        path: PathBuf,
+    },
+    /// `ctx.register_locale_dir(path)`: names a directory of the host's to scan. Rejected.
+    RegisterLocaleDir {
+        /// Host directory path the plugin named.
+        path: PathBuf,
+    },
+}
+
+/// Register one hosted plugin's in-memory, validated locale catalog payload.
+///
+/// This is the only form of hosted locale registration that crosses the plugin host
+/// boundary: the catalog was already read and validated inside the plugin's own confined
+/// root ([`load_hosted_locale_catalog`]), so the registering process opens no file a
+/// plugin points at. Fails closed when the payload fails [`PluginLocaleCatalog::validate`].
+pub fn register_hosted_locale_catalog(
+    registry: &mut PluginLocaleRegistry,
+    catalog: PluginLocaleCatalog,
+) -> HermesResult<PluginLocaleHandle> {
+    registry.register(catalog)
+}
+
+/// Dispatch one hosted plugin locale `ctx` call across the plugin host boundary into
+/// `registry`.
+///
+/// Fail-closed port of upstream `#174385`: only an in-memory catalog payload is
+/// accepted; a path-based `ctx.register_locale(lang, path)` or `ctx.register_locale_dir(path)`
+/// request is rejected with the boundary's error instead of the named file ever being
+/// opened, wherever the path points — inside the plugin's own root or out of it.
+pub fn dispatch_hosted_plugin_locale_call(
+    registry: &mut PluginLocaleRegistry,
+    call: HostedPluginLocaleCall,
+) -> HermesResult<PluginLocaleHandle> {
+    match call {
+        HostedPluginLocaleCall::RegisterCatalog(catalog) => {
+            register_hosted_locale_catalog(registry, catalog)
+        }
+        HostedPluginLocaleCall::RegisterLocalePath { lang, path } => {
+            Err(HermesError::Security(format!(
+                "ctx.register_locale() takes a catalog, not a path, across the plugin host \
+                 boundary: refusing to open '{}' named by a hosted plugin (language tag \
+                 '{lang}') outside its confinement",
+                path.display()
+            )))
+        }
+        HostedPluginLocaleCall::RegisterLocaleDir { path } => Err(HermesError::Security(format!(
+            "ctx.register_locale_dir() takes a catalog, not a path, across the plugin host \
+             boundary: refusing to open '{}' named by a hosted plugin outside its confinement",
+            path.display()
+        ))),
+    }
+}
+
+/// Refuse a hosted plugin root whose lexical components traverse or name a
+/// symlink, independent of path spelling.
+///
+/// On Linux, `symlink_metadata("link/")` and `symlink_metadata("link/.")`
+/// dereference the link and report the target (`is_dir() == true,
+/// is_symlink() == false`), so a check on the path as spelled would let a
+/// symlinked root through behind a trailing separator. The check instead splits
+/// the trusted OS prefix anchor — canonicalized once, so macOS `/var` / `/tmp`
+/// ancestors that `tempdir()` roots live behind keep working — and walks the
+/// remaining tail one component at a time, never a spelling with a trailing
+/// separator or `/.`. Any `..` component is rejected outright.
+fn reject_symlinked_plugin_root(plugin_root: &Path) -> HermesResult<()> {
+    if plugin_root.as_os_str().is_empty() {
+        return Err(HermesError::Validation(
+            "hosted plugin root must not be empty".to_owned(),
+        ));
+    }
+    let (anchor, tail) = split_trusted_os_prefix(plugin_root);
+    let mut current = anchor;
+    for component in tail.components() {
+        match component {
+            Component::Normal(part) => {
+                current.push(part);
+                if std::fs::symlink_metadata(&current)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    return Err(HermesError::Security(format!(
+                        "refusing symlinked hosted plugin root component '{}'",
+                        current.display()
+                    )));
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(HermesError::Security(format!(
+                    "hosted plugin root '{}' contains a forbidden path component",
+                    plugin_root.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse when any component of `relative` below `root` is a symlink.
+///
+/// Only used where no descriptor-relative walk is available: on Unix the
+/// `PathPolicy` descriptor walk already refuses every symlinked component
+/// atomically at open time, so this pre-check would only widen a
+/// check-then-open race.
+#[cfg(not(unix))]
+fn reject_locale_symlink_components(root: &Path, relative: &Path) -> HermesResult<()> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        reject_symlink(&current)?;
+    }
+    Ok(())
+}
+
+/// Walk one parsed locale YAML value into `out` as `{dotted.key: text}`.
+///
+/// Depth-bounded and entry-count-bounded; every leaf must be text (a number, sequence,
+/// or null under a dotted key is a validation error, the strict registration form), and
+/// every value is sanitized of forbidden control and bidirectional characters via
+/// [`sanitize_locale_text`].
+fn flatten_locale_value(
+    prefix: &str,
+    value: &serde_yaml_ng::Value,
+    depth: usize,
+    out: &mut BTreeMap<String, String>,
+) -> HermesResult<()> {
+    if depth > MAX_PLUGIN_LOCALE_DEPTH {
+        return Err(HermesError::Security(format!(
+            "plugin locale YAML nesting depth exceeds maximum of {MAX_PLUGIN_LOCALE_DEPTH}"
+        )));
+    }
+    match value {
+        serde_yaml_ng::Value::Mapping(map) => {
+            for (key, val) in map {
+                let Some(key_text) = key.as_str() else {
+                    return Err(HermesError::Validation(
+                        "plugin locale YAML keys must be strings".to_owned(),
+                    ));
+                };
+                let dotted_len = if prefix.is_empty() {
+                    key_text.len()
+                } else {
+                    prefix
+                        .len()
+                        .saturating_add(1)
+                        .saturating_add(key_text.len())
+                };
+                if key_text.is_empty() || dotted_len > MAX_PLUGIN_LOCALE_KEY_BYTES {
+                    return Err(HermesError::Validation(format!(
+                        "plugin locale YAML key at '{prefix}' is empty or exceeds maximum of \
+                         {MAX_PLUGIN_LOCALE_KEY_BYTES} bytes"
+                    )));
+                }
+                let dotted = if prefix.is_empty() {
+                    key_text.to_owned()
+                } else {
+                    format!("{prefix}.{key_text}")
+                };
+                flatten_locale_value(&dotted, val, depth.saturating_add(1), out)?;
+            }
+        }
+        serde_yaml_ng::Value::String(text) if !prefix.is_empty() => {
+            if out.len() >= MAX_PLUGIN_LOCALE_ENTRIES {
+                return Err(HermesError::Security(format!(
+                    "plugin locale catalog entry count exceeds maximum of \
+                     {MAX_PLUGIN_LOCALE_ENTRIES}"
+                )));
+            }
+            let sanitized = sanitize_locale_text(text)?;
+            if out.insert(prefix.to_owned(), sanitized).is_some() {
+                return Err(HermesError::Validation(format!(
+                    "plugin locale catalog contains duplicate key '{prefix}'"
+                )));
+            }
+        }
+        serde_yaml_ng::Value::Null if prefix.is_empty() => {}
+        _ if prefix.is_empty() => {
+            return Err(HermesError::Validation(
+                "plugin locale document must be a mapping".to_owned(),
+            ));
+        }
+        _ => {
+            return Err(HermesError::Validation(format!(
+                "plugin locale value at '{prefix}' must be text or a mapping"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Read one locale catalog file from inside a hosted plugin's own confined root.
+///
+/// The host-side half of upstream `#174385` (`RemotePluginContext::register_locale`): the
+/// plugin host reads the file under the launcher the operator configured for it, and only
+/// the resulting in-memory [`PluginLocaleCatalog`] crosses to the registering process.
+/// The read is strictly path-pinned inside `plugin_root`: the root's own components are
+/// checked for symlinks independent of path spelling (`reject_symlinked_plugin_root`),
+/// and the file is opened through [`PathPolicy::open_read`] — a descriptor-relative,
+/// root-pinned walk that refuses every symlinked component atomically at open time, so no
+/// check-then-reopen window exists — then read bounded from the already-open descriptor,
+/// which is itself re-verified to be a regular file. The [`MAX_PLUGIN_LOCALE_FILE_BYTES`]
+/// bound is enforced, YAML anchors and aliases are rejected up front, the parsed
+/// `serde_yaml_ng::Value` is walked with a depth bound and an entry-count bound, and
+/// control and bidirectional / format characters are sanitized out of every value.
+pub fn load_hosted_locale_catalog(
+    plugin_root: &Path,
+    lang: &str,
+    surface: &str,
+    relative_path: &str,
+    endonym: Option<&str>,
+    rtl: bool,
+) -> HermesResult<PluginLocaleCatalog> {
+    let normalized_lang = validate_locale_language_tag(lang)?;
+    if !PLUGIN_LOCALE_SURFACES.contains(&surface) {
+        return Err(HermesError::Validation(format!(
+            "unknown plugin locale surface '{surface}' (expected one of {})",
+            PLUGIN_LOCALE_SURFACES.join(", ")
+        )));
+    }
+    validate_safe_relative_path(relative_path, "plugin locale file")?;
+    reject_symlinked_plugin_root(plugin_root)?;
+    let policy = PathPolicy::new(plugin_root)?;
+    #[cfg(not(unix))]
+    reject_locale_symlink_components(plugin_root, Path::new(relative_path))?;
+    let file = policy.open_read(Path::new(relative_path))?;
+    parse_hosted_locale_catalog_file(file, &normalized_lang, surface, relative_path, endonym, rtl)
+}
+
+/// Parse one locale catalog from a file descriptor already opened inside the
+/// plugin's confined root.
+///
+/// The bytes are read bounded from the pinned descriptor, which is re-verified
+/// to be a regular file through its own metadata, so a path swapped for a
+/// symlink or other entry after the confined open can never redirect the read.
+/// Every error this returns is a content-level failure (size, UTF-8, YAML
+/// anchors or parse shape, entry bounds) — confinement failures happen in the
+/// callers' pinned opens and propagate from there.
+fn parse_hosted_locale_catalog_file(
+    file: File,
+    lang: &str,
+    surface: &str,
+    relative_path: &str,
+    endonym: Option<&str>,
+    rtl: bool,
+) -> HermesResult<PluginLocaleCatalog> {
+    let normalized_lang = validate_locale_language_tag(lang)?;
+    let endonym = endonym.map(sanitize_locale_text).transpose()?;
+    let bytes = read_opened_regular_file_bounded(
+        file,
+        MAX_PLUGIN_LOCALE_FILE_BYTES,
+        "plugin locale file",
+        Path::new(relative_path),
+    )?;
+    let raw = String::from_utf8(bytes).map_err(|err| {
+        HermesError::Validation(format!(
+            "plugin locale file '{relative_path}' is not valid UTF-8: {err}"
+        ))
+    })?;
+    reject_yaml_aliases(&raw)?;
+    let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw)?;
+    let mut entries = BTreeMap::new();
+    flatten_locale_value("", &parsed, 0, &mut entries)?;
+    let catalog = PluginLocaleCatalog {
+        lang: normalized_lang,
+        surface: surface.to_owned(),
+        endonym,
+        rtl,
+        entries,
+    };
+    catalog.validate()?;
+    Ok(catalog)
+}
+
+/// Split a locale file name into its `(lang, surface)` pair, ported from upstream
+/// `_LOCALE_FILE_RE`: `<lang>[.<surface>].ya?ml` with a valid language tag, `pl.yaml` ->
+/// `("pl", "core")`, `pl.tui.yaml` -> `("pl", "tui")`. Anything else is not a locale file.
+fn split_locale_file_name(name: &str) -> Option<(String, String)> {
+    let stem = name
+        .strip_suffix(".yaml")
+        .or_else(|| name.strip_suffix(".yml"))?;
+    let (lang, surface) = match stem.split_once('.') {
+        Some((lang, surface)) => (lang, surface),
+        None => (stem, "core"),
+    };
+    if validate_locale_language_tag(lang).is_err() {
+        return None;
+    }
+    if surface.is_empty() || !surface.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    Some((lang.to_owned(), surface.to_owned()))
+}
+
+/// Scan one locale directory inside a hosted plugin's own confined root, loading every
+/// `<lang>[.<surface>].ya?ml` file it holds.
+///
+/// The host-side half of `ctx.register_locale_dir` (`RemotePluginContext`), ported from
+/// upstream `f9e10ef354b`: the directory is read under the plugin host's own confinement
+/// and only the resulting in-memory catalogs cross. The root's own components are checked
+/// for symlinks independent of path spelling (`reject_symlinked_plugin_root`), and the
+/// enumeration itself is anchored to a pinned directory descriptor opened through
+/// [`PathPolicy::open_dir`] with no-follow traversal, so neither an intermediate directory
+/// swap nor a child swap can escape: every child is inspected with no-follow metadata and
+/// must be a regular file, then opened with a descriptor-relative, root-pinned
+/// [`PathPolicy::open_read`]. A confinement violation — a symlinked or non-regular child,
+/// a symlinked directory, an escaping path — always fails the whole scan closed, while a
+/// genuinely broken file (malformed YAML, oversize, over the entry bound) is skipped
+/// with a warning so it never disables the rest of the pack, matching the in-process
+/// behavior. `metadata` optionally maps each language tag to that language's
+/// [`LocaleLanguageMetadata`] (endonym and RTL flag) recorded with its catalogs.
+pub fn load_hosted_locale_dir(
+    plugin_root: &Path,
+    relative_dir: &str,
+    metadata: Option<&BTreeMap<String, LocaleLanguageMetadata>>,
+) -> HermesResult<Vec<PluginLocaleCatalog>> {
+    validate_safe_relative_path(relative_dir, "plugin locale directory")?;
+    reject_symlinked_plugin_root(plugin_root)?;
+    let policy = PathPolicy::new(plugin_root)?;
+    let mut names: Vec<(String, bool)> = Vec::new();
+    #[cfg(unix)]
+    {
+        let (dir_fd, _) = policy
+            .open_dir(Path::new(relative_dir))
+            .map_err(|err| match err {
+                HermesError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                    HermesError::Security(format!(
+                        "plugin locale directory '{relative_dir}' does not exist inside the \
+                     plugin root"
+                    ))
+                }
+                other => other,
+            })?;
+        let (entries, truncated) =
+            PathPolicy::read_dir_entries_in_dir_bounded(&dir_fd, MAX_PLUGIN_FILES)?;
+        if truncated {
+            return Err(HermesError::Security(format!(
+                "plugin locale directory '{relative_dir}' exceeds maximum file count \
+                 ({MAX_PLUGIN_FILES})"
+            )));
+        }
+        names.extend(entries.into_iter().filter_map(|entry| {
+            let name = entry.name().to_str()?;
+            Some((name.to_owned(), entry.is_regular_file()))
+        }));
+    }
+    #[cfg(not(unix))]
+    {
+        reject_locale_symlink_components(plugin_root, Path::new(relative_dir))?;
+        let confined_dir = policy.check_read(Path::new(relative_dir))?;
+        for entry in std::fs::read_dir(&confined_dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if names.len() >= MAX_PLUGIN_FILES {
+                return Err(HermesError::Security(format!(
+                    "plugin locale directory '{relative_dir}' exceeds maximum file count \
+                     ({MAX_PLUGIN_FILES})"
+                )));
+            }
+            names.push((name, entry.file_type()?.is_file()));
+        }
+    }
+    names.sort();
+    let mut catalogs = Vec::new();
+    for (name, is_regular_file) in names {
+        let Some((lang, surface)) = split_locale_file_name(&name) else {
+            continue;
+        };
+        // A locale file that is not a regular file — a symlink, a FIFO, a directory —
+        // is a confinement violation of the scan itself and fails closed.
+        if !is_regular_file {
+            return Err(HermesError::Security(format!(
+                "plugin locale file '{relative_dir}/{name}' is not a regular file inside its \
+                 pinned directory"
+            )));
+        }
+        if !PLUGIN_LOCALE_SURFACES.contains(&surface.as_str()) {
+            tracing::warn!(
+                file = %name,
+                "ignoring hosted plugin locale file with unknown surface '{surface}'"
+            );
+            continue;
+        }
+        let relative = format!("{relative_dir}/{name}");
+        // Confined open of the child: any confinement failure here propagates
+        // fail-closed instead of being downgraded to a skipped file.
+        let file = policy.open_read(Path::new(&relative))?;
+        // The metadata map is keyed by normalized language tag, like the catalogs;
+        // split_locale_file_name already validated the tag, so this cannot fail.
+        let lang = validate_locale_language_tag(&lang).unwrap_or(lang);
+        let lang_meta = metadata.and_then(|map| map.get(&lang));
+        let endonym = lang_meta.and_then(|meta| meta.endonym.as_deref());
+        let rtl = lang_meta.is_some_and(|meta| meta.rtl);
+        match parse_hosted_locale_catalog_file(file, &lang, &surface, &relative, endonym, rtl) {
+            Ok(catalog) => catalogs.push(catalog),
+            Err(err) => tracing::warn!(
+                file = %relative,
+                error = %err,
+                "skipping broken hosted plugin locale file"
+            ),
+        }
+    }
+    Ok(catalogs)
+}
+
+/// Primary registration categories a hosted plugin can capture in its `register()`.
+///
+/// Port of upstream `2e29320d425`: the plugin host binds no forwarding context for a
+/// hosted context engine or cron scheduler — every secondary registration they attempt
+/// is dropped as a no-op, never an error — while a memory provider forwards its
+/// registrations, and a failed one is logged instead of fatal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginRegistrationCategory {
+    /// `ctx.register_context_engine(...)`: no context is bound; other registrations
+    /// are dropped.
+    ContextEngine,
+    /// `ctx.register_cron_scheduler(...)`: no context is bound; other registrations
+    /// are dropped.
+    CronScheduler,
+    /// `ctx.register_memory_provider(...)`: registrations forward; failures are logged,
+    /// not fatal.
+    MemoryProvider,
+}
+
+/// Completed primary registration of one hosted category plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedCategoryPluginRegistration {
+    /// Plugin slug whose primary registration was captured.
+    pub plugin: String,
+    /// Primary category the plugin registered as.
+    pub category: PluginRegistrationCategory,
+    /// Locale handles the registration retained; empty when the calls were dropped
+    /// (context engine, cron scheduler) or failed non-fatally (memory provider).
+    pub locale_handles: Vec<PluginLocaleHandle>,
+}
+
+/// Run one hosted category plugin's `register()` body through to its primary registration.
+///
+/// Port of upstream `2e29320d425` (`_CapturingContext`): the primary category registration
+/// always completes. A hosted context engine or cron scheduler registers with no bound
+/// context, so each of its locale calls is dropped as a no-op; a memory provider's locale
+/// calls cross the boundary through [`dispatch_hosted_plugin_locale_call`], and one that
+/// fails — including a path-based call the boundary rejects — is logged and skipped: a
+/// secondary registration must not cost the plugin its primary one.
+pub fn register_hosted_category_plugin(
+    registry: &mut PluginLocaleRegistry,
+    plugin: &str,
+    category: PluginRegistrationCategory,
+    locale_calls: Vec<HostedPluginLocaleCall>,
+) -> HermesResult<HostedCategoryPluginRegistration> {
+    validate_slug(plugin, "plugin")?;
+    let mut locale_handles = Vec::new();
+    for call in locale_calls {
+        match category {
+            PluginRegistrationCategory::ContextEngine
+            | PluginRegistrationCategory::CronScheduler => {
+                // No context is bound for these categories: every secondary
+                // registration, locale calls included, is dropped rather than
+                // forwarded or failed.
+            }
+            PluginRegistrationCategory::MemoryProvider => {
+                match dispatch_hosted_plugin_locale_call(registry, call) {
+                    Ok(handle) => locale_handles.push(handle),
+                    Err(err) => tracing::warn!(
+                        plugin = plugin,
+                        error = %err,
+                        "hosted memory provider locale registration failed; skipped"
+                    ),
+                }
+            }
+        }
+    }
+    Ok(HostedCategoryPluginRegistration {
+        plugin: plugin.to_owned(),
+        category,
+        locale_handles,
+    })
 }
 
 /// Declarative manifest describing a Hermes plugin package.
@@ -2009,7 +2794,7 @@ fn copy_directory_confined_with_limits(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::similar_names)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Barrier};
@@ -2022,14 +2807,18 @@ mod tests {
     use time::{Duration as TimeDuration, OffsetDateTime};
 
     use super::{
-        DEFAULT_SWEEP_WAIT_TIMEOUT, HERMES_SAFE_MODE_ENV, LLM_HTTP_RESPONSE_HOOK,
-        MAX_PLUGIN_ENTRIES, MAX_PLUGIN_FILES, MAX_PLUGIN_WALK_DEPTH, MAX_SWEEP_WAIT_TIMEOUT,
-        PLUGIN_HOOK_POLICIES, PLUGIN_LOCK_MUTEX_FILENAME, PLUGIN_LOCK_SCHEMA_VERSION,
-        PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML, PLUGIN_STAGING_PREFIX, PluginCapability,
-        PluginGuard, PluginHookIsolation, PluginLockFile, PluginManager, PluginManifest,
-        PluginSweepCoordinator, audit_plugin_hook_isolation, copy_directory_confined_with_limits,
-        env_flag_enabled, load_manifest_from_dir, normalize_plugin_extra_files, plugin_hook_policy,
-        validate_plugin_hook_registration,
+        DEFAULT_SWEEP_WAIT_TIMEOUT, HERMES_SAFE_MODE_ENV, HostedPluginLocaleCall,
+        LLM_HTTP_RESPONSE_HOOK, LocaleLanguageMetadata, MAX_PLUGIN_ENTRIES, MAX_PLUGIN_FILES,
+        MAX_PLUGIN_LOCALE_ENTRIES, MAX_PLUGIN_LOCALE_FILE_BYTES, MAX_PLUGIN_WALK_DEPTH,
+        MAX_SWEEP_WAIT_TIMEOUT, PLUGIN_HOOK_POLICIES, PLUGIN_LOCK_MUTEX_FILENAME,
+        PLUGIN_LOCK_SCHEMA_VERSION, PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML,
+        PLUGIN_STAGING_PREFIX, PluginCapability, PluginGuard, PluginHookIsolation,
+        PluginLocaleCatalog, PluginLocaleRegistry, PluginLockFile, PluginManager, PluginManifest,
+        PluginRegistrationCategory, PluginSweepCoordinator, audit_plugin_hook_isolation,
+        copy_directory_confined_with_limits, dispatch_hosted_plugin_locale_call, env_flag_enabled,
+        load_hosted_locale_catalog, load_hosted_locale_dir, load_manifest_from_dir,
+        normalize_plugin_extra_files, plugin_hook_policy, register_hosted_category_plugin,
+        register_hosted_locale_catalog, validate_plugin_hook_registration,
     };
 
     fn write_plugin_with_capabilities(
@@ -4050,5 +4839,669 @@ mod tests {
         sweeper.join().unwrap().unwrap();
         assert!(registered.load(Ordering::SeqCst));
         assert!(coordinator.sweep_finished());
+    }
+
+    fn locale_catalog(lang: &str, surface: &str, entries: &[(&str, &str)]) -> PluginLocaleCatalog {
+        PluginLocaleCatalog {
+            lang: lang.to_owned(),
+            surface: surface.to_owned(),
+            endonym: None,
+            rtl: false,
+            entries: entries
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn hosted_locale_path_calls_are_rejected_across_the_boundary_fail_closed() {
+        let mut registry = PluginLocaleRegistry::new();
+
+        // A hosted plugin that skips the ctx it was handed can name any file of the host's,
+        // wherever it points: nothing is opened and every call is refused at the boundary.
+        let calls = [
+            (
+                "register_locale",
+                HostedPluginLocaleCall::RegisterLocalePath {
+                    lang: "pl".to_owned(),
+                    path: PathBuf::from("/etc/passwd"),
+                },
+            ),
+            (
+                "register_locale",
+                HostedPluginLocaleCall::RegisterLocalePath {
+                    lang: "pl".to_owned(),
+                    path: PathBuf::from("../outside/pl.yaml"),
+                },
+            ),
+            (
+                "register_locale_dir",
+                HostedPluginLocaleCall::RegisterLocaleDir {
+                    path: PathBuf::from("/etc/passwd"),
+                },
+            ),
+            (
+                "register_locale_dir",
+                HostedPluginLocaleCall::RegisterLocaleDir {
+                    path: PathBuf::from("../outside"),
+                },
+            ),
+        ];
+        for (method, call) in calls {
+            let err = dispatch_hosted_plugin_locale_call(&mut registry, call).unwrap_err();
+            assert!(
+                matches!(&err, HermesError::Security(message)
+                    if message.contains(method) && message.contains("across the plugin host boundary")),
+                "{err}"
+            );
+            assert!(registry.is_empty());
+        }
+
+        // Even a path that really is the plugin's own file is refused across the boundary:
+        // the plugin host reads those, not the registering process.
+        let dir = tempdir().unwrap();
+        let own = dir.path().join("ownpack");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("pl.yaml"), "approval:\n  denied: Odrzucono\n").unwrap();
+        let err = dispatch_hosted_plugin_locale_call(
+            &mut registry,
+            HostedPluginLocaleCall::RegisterLocalePath {
+                lang: "pl".to_owned(),
+                path: own.join("pl.yaml"),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, HermesError::Security(message)
+                if message.contains("across the plugin host boundary")),
+            "{err}"
+        );
+        assert!(registry.is_empty());
+
+        // A symlinked file is refused the same way, without ever reading its target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let secret = dir.path().join("secret.yaml");
+            std::fs::write(&secret, "approval:\n  denied: never published\n").unwrap();
+            let link = dir.path().join("pl.yaml");
+            symlink(&secret, &link).unwrap();
+            for call in [
+                HostedPluginLocaleCall::RegisterLocalePath {
+                    lang: "pl".to_owned(),
+                    path: link.clone(),
+                },
+                HostedPluginLocaleCall::RegisterLocaleDir { path: link.clone() },
+            ] {
+                let err = dispatch_hosted_plugin_locale_call(&mut registry, call).unwrap_err();
+                assert!(
+                    matches!(&err, HermesError::Security(message)
+                        if message.contains("across the plugin host boundary")),
+                    "{err}"
+                );
+            }
+            assert!(registry.is_empty());
+        }
+    }
+
+    #[test]
+    fn hosted_locale_confined_load_and_catalog_transfer_are_accepted() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("plugin-root");
+        let locales = root.join("locales");
+        std::fs::create_dir_all(&locales).unwrap();
+        std::fs::write(
+            locales.join("pl.yaml"),
+            "approval:\n  denied: Odrzucono\nstatus:\n  ready: Gotowy\n",
+        )
+        .unwrap();
+
+        // The confined-side read happens inside the plugin's own root...
+        let catalog = load_hosted_locale_catalog(
+            &root,
+            "pl",
+            "core",
+            "locales/pl.yaml",
+            Some("polski"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(catalog.lang, "pl");
+        assert_eq!(catalog.endonym.as_deref(), Some("polski"));
+        assert_eq!(
+            catalog.entries.get("approval.denied").map(String::as_str),
+            Some("Odrzucono")
+        );
+
+        // ...then only the in-memory catalog crosses the boundary and is registered.
+        let mut registry = PluginLocaleRegistry::new();
+        let handle = register_hosted_locale_catalog(&mut registry, catalog).unwrap();
+        assert_eq!(
+            (handle.lang.as_str(), handle.surface.as_str()),
+            ("pl", "core")
+        );
+        assert_eq!(
+            registry
+                .layer("pl", "core")
+                .get("approval.denied")
+                .map(String::as_str),
+            Some("Odrzucono")
+        );
+
+        // A surface layer registers beside the core one, and a later layer for the same
+        // pair overrides per key while the earlier one fills the rest.
+        std::fs::write(locales.join("pl.tui.yaml"), "status:\n  ready: Gotowe\n").unwrap();
+        let tui =
+            load_hosted_locale_catalog(&root, "pl", "tui", "locales/pl.tui.yaml", None, false)
+                .unwrap();
+        register_hosted_locale_catalog(&mut registry, tui).unwrap();
+        assert!(registry.layer("pl", "tui").contains_key("status.ready"));
+        assert!(!registry.layer("pl", "tui").contains_key("approval.denied"));
+        let handle = register_hosted_locale_catalog(
+            &mut registry,
+            locale_catalog("pl", "core", &[("approval.denied", "Odrzucono ponownie")]),
+        )
+        .unwrap();
+        assert!(handle.token > 0);
+        assert_eq!(
+            registry
+                .layer("pl", "core")
+                .get("approval.denied")
+                .map(String::as_str),
+            Some("Odrzucono ponownie")
+        );
+        assert_eq!(
+            registry
+                .layer("pl", "core")
+                .get("status.ready")
+                .map(String::as_str),
+            Some("Gotowy")
+        );
+        assert_eq!(registry.len(), 3);
+        assert!(registry.languages().contains("pl"));
+    }
+
+    #[test]
+    fn hosted_locale_confined_load_enforces_bounds_and_hygiene_fail_closed() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("plugin-root");
+        let locales = root.join("locales");
+        std::fs::create_dir_all(&locales).unwrap();
+        std::fs::write(locales.join("pl.yaml"), "approval:\n  denied: Odrzucono\n").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("pl.yaml"),
+            "approval:\n  denied: never the plugin's file\n",
+        )
+        .unwrap();
+
+        // Path hygiene: a traversal or absolute path never reaches an open, wherever it
+        // points.
+        for path in ["../outside/pl.yaml", "/etc/passwd"] {
+            let err =
+                load_hosted_locale_catalog(&root, "pl", "core", path, None, false).unwrap_err();
+            assert!(matches!(err, HermesError::Security(_)), "{path}: {err}");
+        }
+
+        // File size bound (256 KiB).
+        let big = format!("value: {}\n", "a".repeat(MAX_PLUGIN_LOCALE_FILE_BYTES));
+        std::fs::write(locales.join("big.yaml"), big).unwrap();
+        let err = load_hosted_locale_catalog(&root, "pl", "core", "locales/big.yaml", None, false)
+            .unwrap_err();
+        assert!(matches!(err, HermesError::Security(_)), "{err}");
+
+        // Entry count bound (500).
+        let mut many = String::new();
+        for index in 0..=MAX_PLUGIN_LOCALE_ENTRIES {
+            let _ = std::fmt::Write::write_fmt(&mut many, format_args!("k{index}: v{index}\n"));
+        }
+        std::fs::write(locales.join("many.yaml"), many).unwrap();
+        let err = load_hosted_locale_catalog(&root, "pl", "core", "locales/many.yaml", None, false)
+            .unwrap_err();
+        assert!(matches!(err, HermesError::Security(_)), "{err}");
+
+        // Nesting depth bound.
+        let deep = format!(
+            "key: {}1{}\n",
+            "{a: ".repeat(super::MAX_PLUGIN_LOCALE_DEPTH + 4),
+            "}".repeat(super::MAX_PLUGIN_LOCALE_DEPTH + 4)
+        );
+        std::fs::write(locales.join("deep.yaml"), deep).unwrap();
+        let err = load_hosted_locale_catalog(&root, "pl", "core", "locales/deep.yaml", None, false)
+            .unwrap_err();
+        assert!(matches!(err, HermesError::Security(_)), "{err}");
+
+        // YAML anchors, aliases, and merge keys never reach the parser.
+        std::fs::write(
+            locales.join("alias.yaml"),
+            "base: &b\n  denied: nope\nmerged:\n  <<: *b\n",
+        )
+        .unwrap();
+        let err =
+            load_hosted_locale_catalog(&root, "pl", "core", "locales/alias.yaml", None, false)
+                .unwrap_err();
+        assert!(matches!(err, HermesError::Security(_)), "{err}");
+
+        // Strict shape: non-text leaves, non-mapping documents, and non-string keys are
+        // refused.
+        for (name, text) in [
+            ("num.yaml", "count: 42\n"),
+            ("seq.yaml", "- not\n- a mapping\n"),
+            ("null-key.yaml", "null: value\n"),
+        ] {
+            std::fs::write(locales.join(name), text).unwrap();
+            let relative = format!("locales/{name}");
+            let err = load_hosted_locale_catalog(&root, "pl", "core", &relative, None, false)
+                .unwrap_err();
+            assert!(matches!(err, HermesError::Validation(_)), "{name}: {err}");
+        }
+
+        // Control characters are sanitized out of every value on the confined side.
+        std::fs::write(locales.join("ctrl.yaml"), "banner: \"a\\x07b\\u001bc\"\n").unwrap();
+        let catalog =
+            load_hosted_locale_catalog(&root, "pl", "core", "locales/ctrl.yaml", None, false)
+                .unwrap();
+        assert_eq!(
+            catalog.entries.get("banner").map(String::as_str),
+            Some("abc")
+        );
+
+        // Language tags and surfaces are validated before anything is read.
+        for lang in ["p", "polski!", "pl-", "pl-verylongsubtag"] {
+            let err =
+                load_hosted_locale_catalog(&root, lang, "core", "locales/pl.yaml", None, false)
+                    .unwrap_err();
+            assert!(matches!(err, HermesError::Validation(_)), "{lang}: {err}");
+        }
+        let err = load_hosted_locale_catalog(&root, "pl", "tiu", "locales/pl.yaml", None, false)
+            .unwrap_err();
+        assert!(matches!(err, HermesError::Validation(_)), "{err}");
+
+        // A payload that crosses the boundary is revalidated: an unnormalized tag, an
+        // unknown surface, a bad key, a value still carrying control characters, or an
+        // entry count above the bound all fail closed without touching the registry.
+        let mut registry = PluginLocaleRegistry::new();
+        let bad_payloads = vec![
+            PluginLocaleCatalog {
+                lang: "PL".to_owned(),
+                ..locale_catalog("pl", "core", &[("k", "v")])
+            },
+            PluginLocaleCatalog {
+                surface: "tiu".to_owned(),
+                ..locale_catalog("pl", "core", &[("k", "v")])
+            },
+            locale_catalog("pl", "core", &[("k", "has\u{7}control")]),
+            locale_catalog("pl", "core", &[("bad key", "v")]),
+            locale_catalog("pl", "core", &[("a..b", "v")]),
+            PluginLocaleCatalog {
+                entries: (0..=MAX_PLUGIN_LOCALE_ENTRIES)
+                    .map(|index| (format!("k{index}"), format!("v{index}")))
+                    .collect(),
+                ..locale_catalog("pl", "core", &[])
+            },
+        ];
+        for payload in bad_payloads {
+            let err = register_hosted_locale_catalog(&mut registry, payload).unwrap_err();
+            assert!(
+                matches!(err, HermesError::Validation(_) | HermesError::Security(_)),
+                "{err}"
+            );
+            assert!(registry.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosted_locale_confined_load_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("plugin-root");
+        let locales = root.join("locales");
+        std::fs::create_dir_all(&locales).unwrap();
+        let secret = dir.path().join("secret.yaml");
+        std::fs::write(&secret, "approval:\n  denied: never the plugin's file\n").unwrap();
+
+        // A locale file that is a symlink is a confinement violation, even one pointing
+        // back inside the plugin's own root.
+        symlink(locales.join("pl.yaml"), locales.join("in-root.yaml")).unwrap();
+        std::fs::write(locales.join("pl.yaml"), "approval:\n  denied: Odrzucono\n").unwrap();
+        let err =
+            load_hosted_locale_catalog(&root, "pl", "core", "locales/in-root.yaml", None, false)
+                .unwrap_err();
+        assert!(matches!(err, HermesError::Security(_)), "{err}");
+
+        std::fs::remove_file(locales.join("pl.yaml")).unwrap();
+        symlink(&secret, locales.join("pl.yaml")).unwrap();
+        let err = load_hosted_locale_catalog(&root, "pl", "core", "locales/pl.yaml", None, false)
+            .unwrap_err();
+        assert!(matches!(err, HermesError::Security(_)), "{err}");
+        let err = load_hosted_locale_dir(&root, "locales", None).unwrap_err();
+        assert!(matches!(err, HermesError::Security(_)), "{err}");
+
+        // A symlinked intermediate directory is refused the same way.
+        std::fs::remove_file(locales.join("pl.yaml")).unwrap();
+        std::fs::remove_file(locales.join("in-root.yaml")).unwrap();
+        symlink(&locales, root.join("linked-locales")).unwrap();
+        let err =
+            load_hosted_locale_catalog(&root, "de", "core", "linked-locales/de.yaml", None, false)
+                .unwrap_err();
+        assert!(matches!(err, HermesError::Security(_)), "{err}");
+        let err = load_hosted_locale_dir(&root, "linked-locales", None).unwrap_err();
+        assert!(matches!(err, HermesError::Security(_)), "{err}");
+    }
+
+    #[test]
+    fn hosted_locale_dir_scan_skips_broken_files_and_ignores_unknown_names() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("plugin-root");
+        let locales = root.join("locales");
+        std::fs::create_dir_all(&locales).unwrap();
+        std::fs::write(locales.join("pl.yaml"), "approval:\n  denied: Odrzucono\n").unwrap();
+        std::fs::write(locales.join("de.tui.yaml"), "status:\n  ready: Bereit\n").unwrap();
+        // One broken file never disables the rest of the pack.
+        std::fs::write(locales.join("fr.yaml"), "- not a mapping\n").unwrap();
+        // An unknown surface and a non-locale name are ignored entirely.
+        std::fs::write(locales.join("pl.tiu.yaml"), "status:\n  ready: x\n").unwrap();
+        std::fs::write(locales.join("README.txt"), "notes\n").unwrap();
+
+        let catalogs = load_hosted_locale_dir(&root, "locales", None).unwrap();
+        assert_eq!(catalogs.len(), 2);
+
+        // Only the in-memory catalogs cross the boundary.
+        let mut registry = PluginLocaleRegistry::new();
+        for catalog in catalogs {
+            register_hosted_locale_catalog(&mut registry, catalog).unwrap();
+        }
+        assert_eq!(
+            registry
+                .layer("pl", "core")
+                .get("approval.denied")
+                .map(String::as_str),
+            Some("Odrzucono")
+        );
+        assert_eq!(
+            registry
+                .layer("de", "tui")
+                .get("status.ready")
+                .map(String::as_str),
+            Some("Bereit")
+        );
+        assert!(registry.layer("fr", "core").is_empty());
+        assert_eq!(registry.languages().len(), 2);
+
+        // A missing directory is an error, not an empty pack.
+        let err = load_hosted_locale_dir(&root, "missing", None).unwrap_err();
+        assert!(matches!(err, HermesError::Security(_)), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosted_locale_refuses_symlinked_plugin_root_behind_separator_spellings() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let real_root = dir.path().join("plugin-root");
+        let locales = real_root.join("locales");
+        std::fs::create_dir_all(&locales).unwrap();
+        std::fs::write(locales.join("pl.yaml"), "approval:\n  denied: Odrzucono\n").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("pl.yaml"),
+            "approval:\n  denied: never the plugin's file\n",
+        )
+        .unwrap();
+        symlink(&outside, dir.path().join("linked-root")).unwrap();
+
+        // On Linux, `symlink_metadata("link/")` and `symlink_metadata("link/.")`
+        // dereference the link and report the target directory, so a spelling-sensitive
+        // check would accept a symlinked root written with a trailing separator or `/.`.
+        // Both spellings must be refused fail-closed.
+        for spelling in ["linked-root/", "linked-root/."] {
+            let root = dir.path().join(spelling);
+            let err =
+                load_hosted_locale_catalog(&root, "pl", "core", "locales/pl.yaml", None, false)
+                    .unwrap_err();
+            assert!(matches!(err, HermesError::Security(_)), "{spelling}: {err}");
+            let err = load_hosted_locale_dir(&root, "locales", None).unwrap_err();
+            assert!(matches!(err, HermesError::Security(_)), "{spelling}: {err}");
+        }
+
+        // The same spellings on the real directory still load: only symlinked roots
+        // are refused, and a trailing separator is not itself a refusal.
+        for spelling in ["plugin-root/", "plugin-root/."] {
+            let root = dir.path().join(spelling);
+            let catalog =
+                load_hosted_locale_catalog(&root, "pl", "core", "locales/pl.yaml", None, false)
+                    .unwrap();
+            assert_eq!(
+                catalog.entries.get("approval.denied").map(String::as_str),
+                Some("Odrzucono"),
+                "{spelling}"
+            );
+            let catalogs = load_hosted_locale_dir(&root, "locales", None).unwrap();
+            assert_eq!(catalogs.len(), 1, "{spelling}");
+        }
+    }
+
+    #[test]
+    fn hosted_locale_rejects_bidi_and_format_spoofing_characters() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("plugin-root");
+        let locales = root.join("locales");
+        std::fs::create_dir_all(&locales).unwrap();
+
+        // YAML-loaded values and endonyms have control and bidirectional / format
+        // characters stripped, not just C0/C1 controls.
+        std::fs::write(locales.join("pl.yaml"), "banner: \"a\\u202Eb\\u2066c\"\n").unwrap();
+        let catalog = load_hosted_locale_catalog(
+            &root,
+            "pl",
+            "core",
+            "locales/pl.yaml",
+            Some("pol\u{202E}ski"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            catalog.entries.get("banner").map(String::as_str),
+            Some("abc")
+        );
+        assert_eq!(catalog.endonym.as_deref(), Some("polski"));
+
+        // A directly registered catalog is revalidated fail-closed: RLO and LRI in a
+        // value, and hostile ESC, BEL, RLO, or LRI in a directly supplied endonym,
+        // never reach the registry.
+        let mut registry = PluginLocaleRegistry::new();
+        let hostile_payloads = vec![
+            locale_catalog("pl", "core", &[("k", "RLO\u{202E}value")]),
+            locale_catalog("pl", "core", &[("k", "LRI\u{2066}value")]),
+            PluginLocaleCatalog {
+                endonym: Some("esc\u{1b}endonym".to_owned()),
+                ..locale_catalog("pl", "core", &[("k", "v")])
+            },
+            PluginLocaleCatalog {
+                endonym: Some("bel\u{7}endonym".to_owned()),
+                ..locale_catalog("pl", "core", &[("k", "v")])
+            },
+            PluginLocaleCatalog {
+                endonym: Some("rlo\u{202E}endonym".to_owned()),
+                ..locale_catalog("pl", "core", &[("k", "v")])
+            },
+            PluginLocaleCatalog {
+                endonym: Some("lri\u{2066}endonym".to_owned()),
+                ..locale_catalog("pl", "core", &[("k", "v")])
+            },
+        ];
+        for payload in hostile_payloads {
+            let err = register_hosted_locale_catalog(&mut registry, payload).unwrap_err();
+            assert!(matches!(err, HermesError::Security(_)), "{err}");
+            assert!(registry.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosted_locale_dir_propagates_confinement_errors_but_skips_malformed_siblings() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("plugin-root");
+        let locales = root.join("locales");
+        std::fs::create_dir_all(&locales).unwrap();
+        std::fs::write(locales.join("pl.yaml"), "approval:\n  denied: Odrzucono\n").unwrap();
+        // A malformed sibling is skipped while the valid file still loads...
+        std::fs::write(locales.join("fr.yaml"), "- not a mapping\n").unwrap();
+        let catalogs = load_hosted_locale_dir(&root, "locales", None).unwrap();
+        assert_eq!(catalogs.len(), 1);
+        assert_eq!(catalogs[0].lang, "pl");
+
+        // ...but a symlinked locale file among them fails the whole scan closed
+        // instead of being downgraded to a skipped file: after the malformed fr.yaml
+        // is skipped and pl.yaml loads, the symlinked sibling propagates as an error.
+        let secret = dir.path().join("secret.yaml");
+        std::fs::write(&secret, "approval:\n  denied: never the plugin's file\n").unwrap();
+        symlink(&secret, locales.join("zz.yaml")).unwrap();
+        let err = load_hosted_locale_dir(&root, "locales", None).unwrap_err();
+        assert!(matches!(err, HermesError::Security(_)), "{err}");
+    }
+
+    #[test]
+    fn hosted_locale_dir_preserves_per_language_metadata() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("plugin-root");
+        let locales = root.join("locales");
+        std::fs::create_dir_all(&locales).unwrap();
+        std::fs::write(locales.join("pl.yaml"), "approval:\n  denied: Odrzucono\n").unwrap();
+        std::fs::write(locales.join("he.tui.yaml"), "status:\n  ready: מוכן\n").unwrap();
+
+        let metadata = BTreeMap::from([
+            (
+                "pl".to_owned(),
+                LocaleLanguageMetadata {
+                    endonym: Some("polski".to_owned()),
+                    rtl: false,
+                },
+            ),
+            (
+                "he".to_owned(),
+                LocaleLanguageMetadata {
+                    endonym: Some("עברית".to_owned()),
+                    rtl: true,
+                },
+            ),
+        ]);
+        let catalogs = load_hosted_locale_dir(&root, "locales", Some(&metadata)).unwrap();
+        assert_eq!(catalogs.len(), 2);
+
+        // Each language's endonym and RTL flag round-trip through the scan and the
+        // boundary registration.
+        let mut registry = PluginLocaleRegistry::new();
+        for catalog in catalogs {
+            if catalog.lang == "pl" {
+                assert_eq!(catalog.endonym.as_deref(), Some("polski"));
+                assert!(!catalog.rtl);
+            } else {
+                assert_eq!(catalog.lang, "he");
+                assert_eq!(catalog.surface, "tui");
+                assert_eq!(catalog.endonym.as_deref(), Some("עברית"));
+                assert!(catalog.rtl);
+            }
+            register_hosted_locale_catalog(&mut registry, catalog).unwrap();
+        }
+        assert_eq!(
+            registry
+                .layer("pl", "core")
+                .get("approval.denied")
+                .map(String::as_str),
+            Some("Odrzucono")
+        );
+        assert_eq!(
+            registry
+                .layer("he", "tui")
+                .get("status.ready")
+                .map(String::as_str),
+            Some("מוכן")
+        );
+    }
+
+    #[test]
+    fn hosted_category_plugin_registration_survives_locale_failures() {
+        let mut registry = PluginLocaleRegistry::new();
+        let catalog = locale_catalog("pl", "core", &[("approval.denied", "Odrzucono")]);
+        let raw_path = HostedPluginLocaleCall::RegisterLocalePath {
+            lang: "pl".to_owned(),
+            path: PathBuf::from("../outside/pl.yaml"),
+        };
+
+        // A hosted context engine or cron scheduler binds no context: its locale calls —
+        // even ones that would be accepted — are dropped, never forwarded, and the primary
+        // registration still completes.
+        for category in [
+            PluginRegistrationCategory::ContextEngine,
+            PluginRegistrationCategory::CronScheduler,
+        ] {
+            let registration = register_hosted_category_plugin(
+                &mut registry,
+                "localeengine",
+                category,
+                vec![
+                    HostedPluginLocaleCall::RegisterCatalog(catalog.clone()),
+                    raw_path.clone(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(registration.plugin, "localeengine");
+            assert_eq!(registration.category, category);
+            assert_eq!(registration.locale_handles, Vec::new());
+            assert!(registry.layer("pl", "core").is_empty());
+        }
+
+        // A memory provider forwards its locale calls: a path-based one the boundary
+        // rejects, a valid catalog, then an invalid payload — only the second is retained,
+        // and the provider's primary registration completes through all three.
+        let registration = register_hosted_category_plugin(
+            &mut registry,
+            "localememory",
+            PluginRegistrationCategory::MemoryProvider,
+            vec![
+                raw_path.clone(),
+                HostedPluginLocaleCall::RegisterCatalog(catalog),
+                HostedPluginLocaleCall::RegisterCatalog(locale_catalog(
+                    "pl",
+                    "nope",
+                    &[("k", "v")],
+                )),
+            ],
+        )
+        .unwrap();
+        assert_eq!(registration.plugin, "localememory");
+        assert_eq!(registration.locale_handles.len(), 1);
+        assert_eq!(
+            registry
+                .layer("pl", "core")
+                .get("approval.denied")
+                .map(String::as_str),
+            Some("Odrzucono")
+        );
+
+        // A failed locale call never costs the provider a later one either.
+        let registration = register_hosted_category_plugin(
+            &mut registry,
+            "localememory",
+            PluginRegistrationCategory::MemoryProvider,
+            vec![HostedPluginLocaleCall::RegisterCatalog(locale_catalog(
+                "pl",
+                "core",
+                &[("k", "bad\u{7}value")],
+            ))],
+        )
+        .unwrap();
+        assert_eq!(registration.locale_handles, Vec::new());
+        assert_eq!(registry.layer("pl", "core").len(), 1);
     }
 }
