@@ -2393,13 +2393,14 @@ mod cli_tests {
 /// Driver and approval-broker tests for the interactive terminal surface.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod driver_tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use clap::Parser;
     use hermes_agent::{AIAgent, AgentConfig, ApprovalHandler, ApprovalRequest};
     use hermes_core::{
-        AgentEvent, ApprovalChoice, HermesConfig, HermesError, HermesHome, SecretScope, SessionId,
+        AgentEvent, ApprovalChoice, HermesConfig, HermesError, HermesHome, HermesResult,
+        SecretScope, SessionId,
     };
     use hermes_providers::types::{LlmProvider, MockProvider};
     use hermes_security::RiskLevel;
@@ -2490,6 +2491,31 @@ mod driver_tests {
                 .await
                 .unwrap()
         })
+    }
+
+    /// Non-automated approval handler standing in for a human operator who
+    /// approves each request exactly once while recording what was asked.
+    #[derive(Default)]
+    struct HumanApproveOnceHandler {
+        requests: Mutex<Vec<ApprovalRequest>>,
+    }
+
+    impl HumanApproveOnceHandler {
+        fn requests(&self) -> Vec<ApprovalRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ApprovalHandler for HumanApproveOnceHandler {
+        async fn request_approval(&self, request: ApprovalRequest) -> HermesResult<ApprovalChoice> {
+            self.requests.lock().unwrap().push(request);
+            Ok(ApprovalChoice::ApproveOnce)
+        }
+
+        fn is_automated(&self) -> bool {
+            false
+        }
     }
 
     #[test]
@@ -2613,6 +2639,114 @@ mod driver_tests {
         let background = Arc::new(BackgroundProcessRegistry::new(&workspace));
         let mut config = HermesConfig::default();
         config.approval.mode = hermes_core::ApprovalMode::Yolo;
+        let approval = Arc::new(HumanApproveOnceHandler::default());
+        let agent = AIAgent::new(
+            AgentConfig {
+                config,
+                context_window: 32_768,
+                workspace_root: workspace.clone(),
+                home,
+            },
+            Arc::new(provider),
+            Arc::new(registry),
+            Arc::clone(&store),
+            skills,
+            secrets,
+            Arc::clone(&approval) as Arc<dyn ApprovalHandler>,
+            terminal,
+            background,
+            Vec::new(),
+        )
+        .unwrap();
+        let session = agent.new_session("Real browser exec", "test").unwrap();
+        let (_cancel_sender, cancel) = tokio::sync::watch::channel(false);
+
+        let outcome = agent
+            .run_turn(&session.id, "run the approved script", cancel)
+            .await
+            .unwrap();
+        assert_eq!(outcome.final_response, "done");
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("real-browser-exec.out")).unwrap(),
+            "approved"
+        );
+        // The prepared invocation must be approved one-shot by the human
+        // handler, with no session or permanent grant on the table.
+        let requests = approval.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.tool_name, "browser_exec");
+        assert_eq!(request.risk, RiskLevel::Critical);
+        assert!(request.reason.contains("prepared invocation"));
+        assert!(!request.allow_always);
+        assert!(!request.allow_session);
+        let tool_message = store
+            .load_messages(&session.id)
+            .unwrap()
+            .into_iter()
+            .find(|message| message.name.as_deref() == Some("browser_exec"))
+            .expect("real browser_exec tool result must be persisted");
+        assert!(tool_message.content.contains("\"exit_code\":0"));
+        assert!(tool_message.content.contains("\"stdout\":\"approved\""));
+        assert!(
+            tool_message
+                .content
+                .contains("\"call_id\":\"real-browser-exec-call\"")
+        );
+    }
+
+    /// An automated approval handler must never satisfy the explicit one-shot
+    /// human approval a prepared `browser_exec` invocation requires: even under
+    /// `Yolo` with `AllowAllApprovalHandler`, the script must not run.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ai_agent_refuses_real_browser_exec_under_automated_approval_handler() {
+        let directory = tempdir().unwrap();
+        let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("run.sh"),
+            "#!/bin/sh\nprintf '%s' \"$1\"\nprintf '%s' \"$1\" > real-browser-exec.out\n",
+        )
+        .unwrap();
+        let approvals = Arc::new(hermes_browser::exec_harness::ExecApprovalGate::default());
+        let tool = hermes_browser::exec_harness::BrowserExecTool::with_tokio_runner(approvals);
+        let mut registry = hermes_tools::registry::ToolRegistry::new();
+        registry.register(Arc::new(tool));
+        let provider = MockProvider::new(vec![
+            hermes_providers::types::ChatResponse {
+                message: hermes_core::Message::assistant(
+                    "",
+                    None,
+                    vec![hermes_core::ToolCall {
+                        id: "automated-browser-exec-call".to_owned(),
+                        name: "browser_exec".to_owned(),
+                        arguments: serde_json::json!({
+                            "script": "run.sh",
+                            "script_args": ["approved"]
+                        }),
+                    }],
+                ),
+                usage: hermes_core::TokenUsage::default(),
+                finish_reason: "tool_calls".to_owned(),
+                model: "mock-model".to_owned(),
+            },
+            hermes_providers::types::ChatResponse {
+                message: hermes_core::Message::assistant("done", None, Vec::new()),
+                usage: hermes_core::TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: "mock-model".to_owned(),
+            },
+        ]);
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let skills = Arc::new(SkillManager::new(&home, Vec::new()));
+        let secrets = Arc::new(SecretScope::in_memory());
+        let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::new(workspace.clone()));
+        let background = Arc::new(BackgroundProcessRegistry::new(&workspace));
+        let mut config = HermesConfig::default();
+        config.approval.mode = hermes_core::ApprovalMode::Yolo;
         let agent = AIAgent::new(
             AgentConfig {
                 config,
@@ -2631,7 +2765,9 @@ mod driver_tests {
             Vec::new(),
         )
         .unwrap();
-        let session = agent.new_session("Real browser exec", "test").unwrap();
+        let session = agent
+            .new_session("Automated browser exec refusal", "test")
+            .unwrap();
         let (_cancel_sender, cancel) = tokio::sync::watch::channel(false);
 
         let outcome = agent
@@ -2639,22 +2775,18 @@ mod driver_tests {
             .await
             .unwrap();
         assert_eq!(outcome.final_response, "done");
-        assert_eq!(
-            std::fs::read_to_string(workspace.join("real-browser-exec.out")).unwrap(),
-            "approved"
-        );
+        assert!(!workspace.join("real-browser-exec.out").exists());
         let tool_message = store
             .load_messages(&session.id)
             .unwrap()
             .into_iter()
             .find(|message| message.name.as_deref() == Some("browser_exec"))
-            .expect("real browser_exec tool result must be persisted");
-        assert!(tool_message.content.contains("\"exit_code\":0"));
-        assert!(tool_message.content.contains("\"stdout\":\"approved\""));
+            .expect("refused browser_exec tool result must be persisted");
+        assert!(tool_message.content.contains("[tool status: denied]"));
         assert!(
             tool_message
                 .content
-                .contains("\"call_id\":\"real-browser-exec-call\"")
+                .contains("no user is present to approve it")
         );
     }
 
