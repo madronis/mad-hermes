@@ -1,0 +1,718 @@
+//! Skill catalog ownership markers, provider claims, and disabled-name helpers.
+//!
+//! A catalog provider publishes a skill together with a `.hermes-catalog.json`
+//! marker. Local writes must respect that ownership even when the skill is
+//! reached through a symlink, so the ownership scan walks the same cycle-safe
+//! skill index as lookup instead of a plain `rglob`. Rollback also needs to
+//! notice when a provider replaced the directory or its marker mid-batch; the
+//! [`CatalogClaim`] captured before the first edit carries the marker bytes and
+//! directory identity used for that comparison.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::error::SkillError;
+
+/// Marker file a catalog provider publishes beside a managed skill's `SKILL.md`.
+pub const MARKER_FILE: &str = ".hermes-catalog.json";
+
+/// Hidden swap directory used by rollback staging so temporary copies never
+/// appear in the skill index.
+pub const DIST_SWAP_DIR: &str = ".hermes-dist";
+
+/// Directory/file name of the canonical skill document.
+const SKILL_FILE: &str = "SKILL.md";
+
+/// Bound on the number of indexed skill documents inspected for ownership.
+const MAX_INDEX_FILES: usize = 8_192;
+
+/// Bound on the total directory entries and directories visited by one walk.
+const MAX_WALK_ENTRIES: usize = 16_384;
+
+/// Bound on the entries accepted from a single directory during one walk.
+const MAX_WALK_DIR_ENTRIES: usize = 4_096;
+
+/// Maximum directory nesting accepted by the ownership walk.
+const MAX_WALK_DEPTH: usize = 16;
+
+/// Bound on the maximum marker size accepted from disk.
+const MAX_MARKER_BYTES: u64 = 64 * 1024;
+
+/// Directory names never scanned as skill packages.
+const EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    ".github",
+    ".hub",
+    ".archive",
+    ".curator_backups",
+    ".locks",
+    DIST_SWAP_DIR,
+    ".venv",
+    "venv",
+    "node_modules",
+    "site-packages",
+    "__pycache__",
+    ".tox",
+    ".nox",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+];
+
+/// Progressive-disclosure directories inside a skill package.
+const SKILL_SUPPORT_DIRS: &[&str] = &["references", "templates", "assets", "scripts"];
+
+/// Local-edit policy declared by a catalog marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalEditPolicy {
+    /// The provider permits local edits to the managed skill.
+    Allow,
+    /// The provider refuses local edits to the managed skill.
+    Refuse,
+}
+
+/// Validated catalog ownership marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogMarker {
+    /// Installed plugin that owns the skill.
+    pub plugin_id: String,
+    /// Catalog identifier (`source:name`) of the published skill.
+    pub identifier: String,
+    /// Identifier source previous to the first `:`.
+    pub source: String,
+    /// Whether local writes are allowed or refused.
+    pub local_edits: LocalEditPolicy,
+}
+
+/// Result of reading a skill's marker: either validated ownership or the
+/// unreadable-marker warning that still guards the marker's own directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogMarkerState {
+    /// A valid marker naming its owning plugin.
+    Managed(CatalogMarker),
+    /// A marker file exists but cannot be trusted; writes to its own directory
+    /// must still be refused.
+    Unreadable(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogMarkerWire {
+    schema_version: u32,
+    plugin_id: String,
+    identifier: String,
+    source: String,
+    #[serde(default)]
+    local_edits: Option<String>,
+}
+
+/// Marker bytes plus directory identity captured before a batch edits a skill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogClaim {
+    marker: Option<Vec<u8>>,
+    identity: Option<DirectoryIdentity>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectoryIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectoryIdentity {
+    canonical: PathBuf,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Capture the marker bytes and directory identity that a provider changes when
+/// it installs, updates, or uninstalls a managed skill.
+#[must_use]
+pub fn claim(directory: &Path) -> CatalogClaim {
+    let marker = fs::read(directory.join(MARKER_FILE)).ok();
+    let identity = directory_identity(directory);
+    CatalogClaim { marker, identity }
+}
+
+/// Whether a provider changed the directory since `before` was captured.
+///
+/// A changed marker always counts as a provider change. A changed directory
+/// identity only counts when the original claim had one; a target the batch
+/// itself is about to create has no identity to compare.
+#[must_use]
+pub fn changed(before: &CatalogClaim, directory: &Path) -> bool {
+    let current = claim(directory);
+    if current.marker != before.marker {
+        return true;
+    }
+    before.identity.is_some() && current.identity != before.identity
+}
+
+/// Whether a directory moved aside during rollback was replaced by a provider.
+///
+/// This is the post-rename counterpart to [`changed`]. On Unix a directory's
+/// `(device, inode)` identity survives a rename, so both the identity and the
+/// marker inside `moved_dir` are verified. On non-Unix platforms the canonical
+/// path necessarily changes across a rename, so only the marker bytes read from
+/// inside `moved_dir` are compared, never the path itself.
+#[must_use]
+pub fn changed_after_move(skills_root: &Path, moved_dir: &Path, claim: &CatalogClaim) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = skills_root;
+        changed(claim, moved_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = skills_root;
+        marker_changed_after_move(claim, moved_dir)
+    }
+}
+
+/// Compare only the marker bytes inside a moved directory against the claim,
+/// ignoring the directory path that a non-Unix rename necessarily changes.
+#[cfg(any(test, not(unix)))]
+fn marker_changed_after_move(claim: &CatalogClaim, moved_dir: &Path) -> bool {
+    fs::read(moved_dir.join(MARKER_FILE)).ok() != claim.marker
+}
+
+fn directory_identity(directory: &Path) -> Option<DirectoryIdentity> {
+    let metadata = fs::metadata(directory).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(DirectoryIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(DirectoryIdentity {
+            canonical: canonical_lenient(directory),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+/// Canonicalize `path`, falling back to canonicalizing its parent when the leaf
+/// does not exist yet (for example a batch `create` target).
+#[must_use]
+pub fn canonical_lenient(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => canonical_lenient(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Bounds applied to one ownership walk.
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_field_names)]
+struct WalkLimits {
+    max_files: usize,
+    max_entries: usize,
+    max_dir_entries: usize,
+}
+
+const WALK_LIMITS: WalkLimits = WalkLimits {
+    max_files: MAX_INDEX_FILES,
+    max_entries: MAX_WALK_ENTRIES,
+    max_dir_entries: MAX_WALK_DIR_ENTRIES,
+};
+
+/// Mutable state accumulated while walking a skill index.
+#[derive(Debug)]
+struct WalkState {
+    visited: BTreeSet<PathBuf>,
+    entries: usize,
+    matches: Vec<PathBuf>,
+}
+
+/// Walk the skill index and return sorted `SKILL.md` paths.
+///
+/// Linked skill directories are followed with cycle detection, while hidden,
+/// VCS, dependency, cache, support, and staging directories are pruned. The
+/// walk fails closed with [`SkillError::Conflict`] when it exceeds the file or
+/// entry budget instead of silently truncating and letting a write through.
+///
+/// # Errors
+///
+/// Returns [`SkillError::Conflict`] when the walk exceeds its bounds.
+pub fn iter_skill_index_files(root: &Path) -> Result<Vec<PathBuf>, SkillError> {
+    let mut state = WalkState {
+        visited: BTreeSet::new(),
+        entries: 0,
+        matches: Vec::new(),
+    };
+    walk_index(root, 0, &mut state, WALK_LIMITS)?;
+    state.matches.sort();
+    Ok(state.matches)
+}
+
+fn walk_index(
+    directory: &Path,
+    depth: usize,
+    state: &mut WalkState,
+    limits: WalkLimits,
+) -> Result<(), SkillError> {
+    if depth > MAX_WALK_DEPTH {
+        return Ok(());
+    }
+    if state.entries >= limits.max_entries {
+        return Err(walk_limit_error());
+    }
+    let canonical = canonical_lenient(directory);
+    if !state.visited.insert(canonical) {
+        return Ok(());
+    }
+    state.entries = state.entries.saturating_add(1);
+    let Ok(read_dir) = fs::read_dir(directory) else {
+        return Ok(());
+    };
+    let has_skill_md =
+        fs::metadata(directory.join(SKILL_FILE)).is_ok_and(|metadata| metadata.is_file());
+    let mut directory_entries = 0_usize;
+    let mut entries = Vec::new();
+    // Enforce the per-directory bound while draining `read_dir` so memory stays
+    // bounded, then sort before iterating to make traversal deterministic.
+    for entry in read_dir.flatten() {
+        directory_entries = directory_entries.saturating_add(1);
+        if directory_entries > limits.max_dir_entries {
+            return Err(walk_limit_error());
+        }
+        entries.push(entry);
+    }
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        state.entries = state.entries.saturating_add(1);
+        if state.entries > limits.max_entries {
+            return Err(walk_limit_error());
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Hidden entries are skipped before their canonical directory is
+        // recorded, so a hidden symlink alias can never mark a real managed
+        // directory as already visited and suppress its ownership marker.
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir());
+        if is_dir {
+            if excluded_dir(&name) || (has_skill_md && SKILL_SUPPORT_DIRS.contains(&name.as_ref()))
+            {
+                continue;
+            }
+            walk_index(&path, depth + 1, state, limits)?;
+        } else if name.as_ref() == SKILL_FILE
+            && fs::metadata(&path).is_ok_and(|metadata| metadata.is_file())
+        {
+            if state.matches.len() >= limits.max_files {
+                return Err(walk_limit_error());
+            }
+            state.matches.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn walk_limit_error() -> SkillError {
+    SkillError::Conflict(
+        "skill catalog ownership scan exceeded its safety bounds; refusing local writes".to_owned(),
+    )
+}
+
+fn excluded_dir(name: &str) -> bool {
+    EXCLUDED_DIRS.contains(&name) || name.starts_with(".install-staging-")
+}
+
+/// The marker path when `directory` is a catalog-managed skill root.
+///
+/// A marker only counts at a skill root: a regular `SKILL.md` must sit beside
+/// it, the directory must not be the skills root itself, and no ancestor
+/// between it and the root may be another skill. Markers nested in a skill's
+/// own `templates/` tree therefore claim nothing.
+#[must_use]
+pub fn marker_file(skills_root: &Path, directory: &Path) -> Option<PathBuf> {
+    if !fs::metadata(directory.join(SKILL_FILE)).is_ok_and(|metadata| metadata.is_file()) {
+        return None;
+    }
+    let root = canonical_lenient(skills_root);
+    let directory_key = canonical_lenient(directory);
+    if directory_key == root {
+        return None;
+    }
+    for parent in directory_key.ancestors().skip(1) {
+        if parent == root || !parent.starts_with(&root) {
+            break;
+        }
+        if fs::metadata(parent.join(SKILL_FILE)).is_ok_and(|metadata| metadata.is_file()) {
+            return None;
+        }
+    }
+    let marker = directory.join(MARKER_FILE);
+    match fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => Some(marker),
+        _ => None,
+    }
+}
+
+/// Read and validate the marker at a skill root, if one is present.
+#[must_use]
+pub fn managed(skills_root: &Path, directory: &Path) -> Option<CatalogMarkerState> {
+    let marker = marker_file(skills_root, directory)?;
+    Some(match read_marker(&marker) {
+        Ok(parsed) => CatalogMarkerState::Managed(parsed),
+        Err(message) => CatalogMarkerState::Unreadable(message),
+    })
+}
+
+fn read_marker(path: &Path) -> Result<CatalogMarker, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
+    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
+        return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
+    }
+    let raw = fs::read(path)
+        .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
+    let bytes = raw
+        .strip_prefix(&b"\xEF\xBB\xBF"[..])
+        .unwrap_or(raw.as_slice());
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
+    let wire: CatalogMarkerWire = serde_json::from_str(text)
+        .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
+    if wire.schema_version != 1 || wire.plugin_id.is_empty() {
+        return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
+    }
+    let Some((source, _)) = wire.identifier.split_once(':') else {
+        return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
+    };
+    if source.is_empty() || wire.source != source {
+        return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
+    }
+    let local_edits = match wire.local_edits.as_deref() {
+        None | Some("allow") => LocalEditPolicy::Allow,
+        Some("refuse") => LocalEditPolicy::Refuse,
+        Some(_) => {
+            return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
+        }
+    };
+    Ok(CatalogMarker {
+        plugin_id: wire.plugin_id,
+        identifier: wire.identifier,
+        source: wire.source,
+        local_edits,
+    })
+}
+
+/// Refuse a local write that overlaps or collides with a provider-managed skill.
+///
+/// The scan follows linked skill directories, so a marker reached only through
+/// a symlinked skill root still protects its target. An unreadable marker only
+/// guards its own directory; a readable `refuse` marker or any name collision
+/// always refuses.
+///
+/// # Errors
+///
+/// Returns [`SkillError::Conflict`] when catalog ownership blocks the write.
+pub fn refuse(
+    skills_root: &Path,
+    targets: &[PathBuf],
+    name: Option<&str>,
+) -> Result<(), SkillError> {
+    if !skills_root.is_dir() {
+        return Ok(());
+    }
+    let targets = targets
+        .iter()
+        .map(|target| canonical_lenient(target))
+        .collect::<Vec<_>>();
+    let target_name = name.and_then(|value| Path::new(value).file_name());
+    for skill_md in iter_skill_index_files(skills_root)? {
+        let Some(directory) = skill_md.parent() else {
+            continue;
+        };
+        if marker_file(skills_root, directory).is_none() {
+            continue;
+        }
+        let Ok(relative) = directory.strip_prefix(skills_root) else {
+            continue;
+        };
+        if relative
+            .components()
+            .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+        {
+            continue;
+        }
+        let resolved = canonical_lenient(directory);
+        let overlaps = targets.iter().any(|target| {
+            resolved == *target
+                || resolved.starts_with(target.as_path())
+                || target.starts_with(&resolved)
+        });
+        let clash = target_name.is_some_and(|candidate| Some(candidate) == directory.file_name());
+        if !overlaps && !clash {
+            continue;
+        }
+        match managed(skills_root, directory) {
+            Some(CatalogMarkerState::Unreadable(message)) if overlaps => {
+                return Err(SkillError::Conflict(message));
+            }
+            Some(CatalogMarkerState::Managed(marker))
+                if clash || marker.local_edits == LocalEditPolicy::Refuse =>
+            {
+                return Err(SkillError::Conflict(
+                    "This skill refuses local writes under its provider policy. Use its catalog action."
+                        .to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Normalize a possibly-`null` disabled list to an empty slice.
+#[must_use]
+pub fn disabled_list(disabled: Option<&[String]>) -> &[String] {
+    disabled.unwrap_or(&[])
+}
+
+/// Whether `name` (optionally qualified by `category`) is in a disabled list.
+///
+/// A `None` list is treated exactly like an empty list.
+#[must_use]
+pub fn name_is_disabled(disabled: Option<&[String]>, name: &str, category: Option<&str>) -> bool {
+    let qualified = category.map(|category| format!("{category}/{name}"));
+    disabled_list(disabled).iter().any(|entry| {
+        entry.eq_ignore_ascii_case(name)
+            || qualified
+                .as_deref()
+                .is_some_and(|qualified| entry.eq_ignore_ascii_case(qualified))
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    fn write_skill(directory: &Path, name: &str, body: &str) {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(
+            directory.join(SKILL_FILE),
+            format!("---\nname: {name}\ndescription: fixture\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    fn marker(policy: &str) -> String {
+        format!(
+            "{{\"schema_version\":1,\"plugin_id\":\"fixture\",\"identifier\":\"fixture:managed\",\"source\":\"fixture\",\"local_edits\":\"{policy}\"}}"
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_is_honored_through_a_linked_skill_root() {
+        let home = tempdir().unwrap();
+        let external = tempdir().unwrap();
+        let skills_root = home.path().join("skills");
+        let target = external.path().join("managed");
+        write_skill(&target, "managed", "Original");
+        fs::create_dir_all(&skills_root).unwrap();
+        symlink(&target, skills_root.join("managed")).unwrap();
+
+        fs::write(target.join(MARKER_FILE), marker("refuse")).unwrap();
+        let error = refuse(&skills_root, &[target.join(SKILL_FILE)], Some("managed")).unwrap_err();
+        assert!(
+            error.to_string().contains("refuses local writes"),
+            "{error}"
+        );
+
+        fs::write(target.join(MARKER_FILE), marker("allow")).unwrap();
+        assert!(
+            refuse(&skills_root, &[target.join(SKILL_FILE)], None).is_ok(),
+            "an allow policy must keep a linked skill editable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_symlink_alias_does_not_suppress_a_managed_marker() {
+        let home = tempdir().unwrap();
+        let skills_root = home.path().join("skills");
+        let managed = skills_root.join("custom/managed");
+        write_skill(&managed, "managed", "Original");
+        fs::write(managed.join(MARKER_FILE), marker("refuse")).unwrap();
+        symlink(&managed, skills_root.join(".aaa")).unwrap();
+
+        let error = refuse(&skills_root, &[managed.join(SKILL_FILE)], Some("managed")).unwrap_err();
+        assert!(
+            error.to_string().contains("refuses local writes"),
+            "a hidden alias must not hide the real managed directory: {error}"
+        );
+
+        fs::write(managed.join(MARKER_FILE), marker("allow")).unwrap();
+        assert!(
+            refuse(&skills_root, &[managed.join(SKILL_FILE)], None).is_ok(),
+            "the real managed directory must still be editable under an allow policy"
+        );
+    }
+
+    #[test]
+    fn changed_after_move_ignores_its_own_rename_and_detects_marker_replacement() {
+        let home = tempdir().unwrap();
+        let skills_root = home.path().join("skills");
+        let skill = skills_root.join("custom/managed");
+        write_skill(&skill, "managed", "Original");
+        fs::write(skill.join(MARKER_FILE), marker("allow")).unwrap();
+        let claim = claim(&skill);
+        let aside = skills_root.join("aside");
+        fs::rename(&skill, &aside).unwrap();
+
+        assert!(
+            !changed_after_move(&skills_root, &aside, &claim),
+            "a rename performed by rollback must not look like a provider replacement"
+        );
+        assert!(
+            !marker_changed_after_move(&claim, &aside),
+            "non-Unix marker comparison must ignore the changed path"
+        );
+
+        fs::write(aside.join(MARKER_FILE), marker("refuse")).unwrap();
+        assert!(
+            changed_after_move(&skills_root, &aside, &claim),
+            "a marker replaced inside the moved directory must be detected"
+        );
+        assert!(
+            marker_changed_after_move(&claim, &aside),
+            "non-Unix marker comparison must detect a replaced marker"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_after_move_detects_directory_identity_replacement() {
+        let home = tempdir().unwrap();
+        let skills_root = home.path().join("skills");
+        let skill = skills_root.join("custom/managed");
+        write_skill(&skill, "managed", "Original");
+        fs::write(skill.join(MARKER_FILE), marker("allow")).unwrap();
+        let claim = claim(&skill);
+        let aside = skills_root.join("aside");
+        let kept_original = skills_root.join("kept-original");
+        fs::rename(&skill, &kept_original).unwrap();
+        write_skill(&aside, "managed", "Replacement");
+        fs::write(aside.join(MARKER_FILE), marker("allow")).unwrap();
+
+        assert!(
+            changed_after_move(&skills_root, &aside, &claim),
+            "a directory replaced after the move must be detected by its (dev, ino)"
+        );
+        let _ = kept_original;
+    }
+
+    #[test]
+    fn ownership_walk_fails_closed_when_a_bound_is_hit() {
+        let directory = tempdir().unwrap();
+        for index in 0..8 {
+            write_skill(
+                &directory.path().join(format!("skill-{index}")),
+                &format!("skill-{index}"),
+                "body",
+            );
+        }
+
+        let mut state = WalkState {
+            visited: BTreeSet::new(),
+            entries: 0,
+            matches: Vec::new(),
+        };
+        let entries_error = walk_index(
+            directory.path(),
+            0,
+            &mut state,
+            WalkLimits {
+                max_files: 64,
+                max_entries: 4,
+                max_dir_entries: 64,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(entries_error, SkillError::Conflict(_))
+                && entries_error.to_string().contains("safety bounds"),
+            "{entries_error}"
+        );
+
+        let mut state = WalkState {
+            visited: BTreeSet::new(),
+            entries: 0,
+            matches: Vec::new(),
+        };
+        let files_error = walk_index(
+            directory.path(),
+            0,
+            &mut state,
+            WalkLimits {
+                max_files: 1,
+                max_entries: 64,
+                max_dir_entries: 64,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(files_error, SkillError::Conflict(_))
+                && files_error.to_string().contains("safety bounds"),
+            "{files_error}"
+        );
+
+        let mut state = WalkState {
+            visited: BTreeSet::new(),
+            entries: 0,
+            matches: Vec::new(),
+        };
+        let dir_entries_error = walk_index(
+            directory.path(),
+            0,
+            &mut state,
+            WalkLimits {
+                max_files: 100,
+                max_entries: 100,
+                max_dir_entries: 2,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(dir_entries_error, SkillError::Conflict(_))
+                && dir_entries_error.to_string().contains("safety bounds"),
+            "{dir_entries_error}"
+        );
+    }
+
+    #[test]
+    fn null_disabled_list_matches_empty_list() {
+        let none: Option<&[String]> = None;
+        let empty: Vec<String> = Vec::new();
+        assert!(!name_is_disabled(none, "alpha", Some("custom")));
+        assert!(!name_is_disabled(Some(&empty), "alpha", Some("custom")));
+        let disabled = vec!["custom/alpha".to_owned()];
+        assert!(name_is_disabled(Some(&disabled), "alpha", Some("custom")));
+        assert!(!name_is_disabled(None, "alpha", Some("custom")));
+    }
+}

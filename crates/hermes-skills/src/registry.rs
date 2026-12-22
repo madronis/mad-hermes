@@ -30,16 +30,16 @@ use crate::error::SkillError;
 use crate::frontmatter::{self, ParsedSkill, SkillFrontmatter};
 
 /// Canonical filename of a skill document inside its skill directory.
-const SKILL_FILE: &str = "SKILL.md";
+pub(crate) const SKILL_FILE: &str = "SKILL.md";
 
 /// Category directory used when a skill has no explicit category.
-const DEFAULT_CATEGORY_DIR: &str = "custom";
+pub(crate) const DEFAULT_CATEGORY_DIR: &str = "custom";
 
 /// Prefix for sibling staging directories created during atomic skill installs.
-const STAGING_DIR_PREFIX: &str = ".install-staging-";
+pub(crate) const STAGING_DIR_PREFIX: &str = ".install-staging-";
 
 /// Monotonic counter ensuring unique staging directory names within a process.
-static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Description budget (chars) per entry in the compact catalog index.
 const INDEX_DESC_MAX_CHARS: usize = 110;
@@ -61,7 +61,7 @@ const RESERVED_PER_REMAINING_ROOT: usize = 64;
 const FILE_CACHE_MAX_ENTRIES: usize = 2_048;
 
 /// Oversized raw files or decoded records are never retained in the cache.
-const FILE_CACHE_MAX_DOCUMENT_BYTES: u64 = frontmatter::MAX_SKILL_FILE_BYTES as u64;
+pub(crate) const FILE_CACHE_MAX_DOCUMENT_BYTES: u64 = frontmatter::MAX_SKILL_FILE_BYTES as u64;
 
 /// Fresh timestamps can remain unchanged across a same-tick write, so they cannot back a cache hit yet.
 const RACY_STAT_WINDOW: Duration = Duration::from_secs(2);
@@ -378,7 +378,8 @@ impl SkillManager {
         }
     }
 
-    fn write_lock(&self) -> MutexGuard<'_, ()> {
+    /// Serialize create, install, remove, and rollback across registry clones.
+    pub(crate) fn write_lock(&self) -> MutexGuard<'_, ()> {
         self.write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -691,6 +692,54 @@ impl SkillManager {
         tracing::debug!(count, "skill discovery complete");
         // BTreeMap iteration is ordered by key, so records come out sorted by name.
         Ok(best.into_values().collect())
+    }
+
+    /// The writable user skills directory.
+    #[must_use]
+    pub fn skills_root(&self) -> &Path {
+        &self.home_skills_dir
+    }
+
+    /// Discover skills while omitting names from a possibly-`null` disabled list.
+    ///
+    /// A `None` list is treated identically to an empty list.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] if discovery fails.
+    pub fn discover_with_disabled(
+        &self,
+        disabled: Option<&[String]>,
+    ) -> HermesResult<Vec<SkillRecord>> {
+        let mut records = self.discover()?;
+        records.retain(|record| {
+            !crate::catalog::name_is_disabled(disabled, &record.name, record.category.as_deref())
+        });
+        Ok(records)
+    }
+
+    /// Fetch a skill by name unless a possibly-`null` disabled list excludes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] if the read is refused or fails.
+    pub fn get_with_disabled(
+        &self,
+        name: &str,
+        disabled: Option<&[String]>,
+    ) -> HermesResult<Option<(SkillRecord, String)>> {
+        let leaf = name.rsplit('/').next().unwrap_or(name);
+        let Some(record) = self
+            .discover()?
+            .into_iter()
+            .find(|record| record.name == leaf || record.name == name)
+        else {
+            return Ok(None);
+        };
+        if crate::catalog::name_is_disabled(disabled, &record.name, record.category.as_deref()) {
+            return Ok(None);
+        }
+        self.load_skill_from_record(&record.name, &record).map(Some)
     }
 
     /// Fetch a skill by exact name, returning its metadata and full body.
@@ -1340,7 +1389,7 @@ fn relevance(record: &SkillRecord, needle: &str) -> u32 {
 
 /// Canonicalize `root` when possible so path comparisons and confinement
 /// checks agree regardless of how the root was specified.
-fn effective_root(root: &Path) -> PathBuf {
+pub(crate) fn effective_root(root: &Path) -> PathBuf {
     root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
 }
 
@@ -1353,7 +1402,7 @@ fn updated_at_of(path: &Path) -> OffsetDateTime {
 }
 
 /// Category directory name for a skill (`custom` when unset), validated as a slug.
-fn category_dir_name(fm: &SkillFrontmatter) -> Result<String, SkillError> {
+pub(crate) fn category_dir_name(fm: &SkillFrontmatter) -> Result<String, SkillError> {
     match &fm.category {
         Some(category) => {
             frontmatter::validate_slug(category)?;

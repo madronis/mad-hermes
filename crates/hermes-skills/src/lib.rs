@@ -21,6 +21,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod batch;
+pub mod catalog;
 pub mod curator;
 pub mod error;
 pub mod frontmatter;
@@ -29,6 +31,8 @@ pub mod ledger;
 pub mod linter;
 pub mod registry;
 
+pub use batch::{SkillBatchAction, SkillBatchApplied, SkillBatchOp, SkillBatchOutcome};
+pub use catalog::{CatalogClaim, CatalogMarker, CatalogMarkerState, LocalEditPolicy, MARKER_FILE};
 pub use curator::{LearningCurator, LearningNudgeConfig};
 pub use error::SkillError;
 pub use frontmatter::{ParsedSkill, SkillFrontmatter, parse_skill_markdown, render_skill_markdown};
