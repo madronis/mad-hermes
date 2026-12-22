@@ -1040,6 +1040,7 @@ dependencies = [
  "hermes-terminal",
  "hermes-tools",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

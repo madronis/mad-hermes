@@ -117,10 +117,24 @@ reachable.
 
 OS-level namespace and network isolation goes through Linux `bwrap`
 (bubblewrap) and is not guaranteed by default: executions are wrapped
-in a `bwrap` namespace whenever the `bwrap` binary resolves on the
-kernel's effective `PATH`, enforcing PID, IPC, and UTS isolation, a
-network namespace whenever networking is disabled, read-only system
-mounts, and a writable per-session `/work` mount.
+in a `bwrap` namespace whenever `bwrap` resolves as an executable regular
+file on the ambient system `PATH` (never the injected interpreter search
+list). The wrapper enforces `--die-with-parent`, `--new-session`, PID,
+IPC, and UTS namespaces, a best-effort cgroup namespace
+(`--unshare-cgroup-try`), a network namespace whenever networking is
+disabled, and `--cap-drop ALL`. It binds `/usr`, `/bin`, `/lib`, and
+`/lib64` read-only when present, mounts the session directory writable at
+`/work`, provides fresh `/proc` and `/dev`, and mounts a fresh `/tmp`
+tmpfs bounded with `--size 67108864`. Both the custom interpreter
+directory injected through the interpreter search list and the canonical
+directory of the executable it resolves to (including the target
+directory of a symlinked interpreter) are bound read-only after the
+`/tmp` mount, so an interpreter under `/opt`, a temporary bin directory,
+or a symlink into a runtime directory still executes. The session bind
+source, the interpreter directory, and the resolved executable are
+canonicalized fail-closed before use, and the sandboxed child `PATH`
+carries the normalized/canonical spelling of every entry so a `..`
+component cannot name a directory the fresh tmpfs never creates.
 `KernelLimits::require_os_isolation` opts in to a guaranteed posture:
 when set to `true`, execution fails closed with a security error unless
 a supported sandbox binary is available, so that posture requires

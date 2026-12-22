@@ -30,10 +30,22 @@
 //!
 //! OS-level isolation is opt-in and honest about its limits. On Linux,
 //! executions are wrapped in a `bwrap` (bubblewrap) namespace whenever the
-//! sandbox binary is resolvable, enforcing PID, IPC, and UTS namespaces,
-//! a network namespace whenever [`KernelLimits::allow_network`] is
-//! disabled, read-only system mounts, a writable `/work` session mount,
-//! and `--die-with-parent` orphan termination.
+//! sandbox binary is resolvable, enforcing PID, IPC, UTS, and (when the
+//! host allows it) cgroup namespaces, a network namespace whenever
+//! [`KernelLimits::allow_network`] is disabled, dropped capabilities,
+//! read-only system mounts, a writable `/work` session mount, a
+//! size-bounded `/tmp` tmpfs, and `--die-with-parent` orphan termination.
+//! Automatic `bwrap` discovery always searches the ambient system `PATH`,
+//! never the injected interpreter search list, so restricting interpreter
+//! lookup to a custom bin directory never silently disables isolation. When
+//! an injected interpreter search list is in use, both the directory holding
+//! the resolved interpreter and the canonical directory of the executable
+//! itself are bind-mounted read-only inside the sandbox, so interpreters
+//! under custom paths — including a symlinked interpreter whose target lives
+//! outside the search-list directory — remain executable. The child `PATH`
+//! carries the same normalized/canonical spellings as those mounts, because
+//! a `..` component would otherwise name a parent directory that the fresh
+//! `/tmp` tmpfs never creates.
 //! [`KernelLimits::require_os_isolation`] fails closed with a security
 //! error before the interpreter spawns when no supported sandbox binary is
 //! available. An unavailable explicitly pinned binary also fails closed
@@ -44,14 +56,26 @@
 //! egress isolation must be provided by the host sandbox runtime
 //! (container or namespace) executing the kernel.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType as RustixFileType, Mode, OFlags, fchmod, openat, statat,
+};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 
 use hermes_core::{HermesError, HermesResult, SecretScope, ensure_private_dir};
 use hermes_security::Redactor;
@@ -73,6 +97,11 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Default execution deadline in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+/// Absolute ceiling on any effective execution deadline in seconds (one
+/// day), so an extreme `KernelLimits::timeout_secs` can never overflow the
+/// deadline arithmetic that schedules the execution timeout.
+const MAX_TIMEOUT_SECS: u64 = 86_400;
 
 /// Absolute ceiling on raw bytes retained per output stream before bounded
 /// capture; bytes past the ceiling are drained but discarded so a snippet can
@@ -220,7 +249,9 @@ pub struct KernelLimits {
     ///
     /// A configured value of zero is treated as one second so
     /// `KernelLimits { timeout_secs: 0, .. }` cannot turn every execution
-    /// into an immediate timeout.
+    /// into an immediate timeout, and every effective deadline is
+    /// additionally clamped to `MAX_TIMEOUT_SECS` (86_400 seconds, one
+    /// day).
     pub timeout_secs: u64,
     /// Maximum captured bytes per output stream before head-and-tail
     /// truncation; per-request values may only lower this ceiling.
@@ -305,6 +336,7 @@ pub struct CodeExecutionKernel {
     interpreter_path: Option<OsString>,
     sandbox_binary: Option<PathBuf>,
     active_sessions: Arc<Mutex<BTreeSet<PathBuf>>>,
+    shutting_down: AtomicBool,
 }
 
 impl CodeExecutionKernel {
@@ -328,6 +360,7 @@ impl CodeExecutionKernel {
             interpreter_path: None,
             sandbox_binary: None,
             active_sessions: Arc::new(Mutex::new(BTreeSet::new())),
+            shutting_down: AtomicBool::new(false),
         })
     }
 
@@ -348,7 +381,7 @@ impl CodeExecutionKernel {
     }
 
     /// Pin the OS-level sandbox binary (Linux `bwrap`) instead of automatic
-    /// discovery on the kernel's effective `PATH`.
+    /// discovery on the ambient system `PATH`.
     ///
     /// The pinned binary is used only when it resolves to an executable
     /// regular file. Otherwise execution fails closed with a security error,
@@ -370,11 +403,17 @@ impl CodeExecutionKernel {
             .or_else(|| std::env::var_os("PATH"))
     }
 
-    /// Inspect OS-level isolation with this kernel's configured binary and
-    /// effective interpreter search path, without spawning a process.
+    /// Inspect OS-level isolation with this kernel's configured binary,
+    /// without spawning a process.
+    ///
+    /// Automatic `bwrap` discovery searches the ambient system `PATH` —
+    /// exactly the list [`CodeExecutionKernel::execute_with_secrets`]
+    /// resolves against — never the injected interpreter search list, so
+    /// the reported status always matches the isolation execution would
+    /// actually apply.
     #[must_use]
     pub fn os_isolation_status(&self) -> crate::OsIsolationStatus {
-        let path = self.effective_path();
+        let path = std::env::var_os("PATH");
         os_isolation_status_on(self.sandbox_binary.as_deref(), path.as_deref())
     }
 
@@ -428,10 +467,16 @@ impl CodeExecutionKernel {
         let language = request.language;
         self.ensure_interpreter_available(language)?;
         let (timeout_secs, max_output_bytes) = self.resolve_limits(&request)?;
+        // Automatic `bwrap` discovery always searches the ambient system
+        // `PATH`, never the injected interpreter search list, so
+        // restricting interpreter lookup to a custom bin directory cannot
+        // silently disable OS-level isolation. An explicitly pinned binary
+        // ignores the search list entirely and fails closed when invalid.
+        let ambient_path = std::env::var_os("PATH");
         let sandbox = resolve_os_sandbox_binary(
             self.limits.require_os_isolation,
             self.sandbox_binary.as_deref(),
-            self.effective_path().as_deref(),
+            ambient_path.as_deref(),
             self.limits.allow_network,
         )?;
         let (session_dir, _session) = self.create_session()?;
@@ -451,7 +496,7 @@ impl CodeExecutionKernel {
             self.interpreter_path.as_deref(),
             !stdin_bytes.is_empty(),
             sandbox.as_ref(),
-        );
+        )?;
 
         tracing::debug!(
             interpreter = language.interpreter(),
@@ -532,13 +577,15 @@ impl CodeExecutionKernel {
         }
         // Kernel limits of zero clamp to one so `KernelLimits { timeout_secs:
         // 0, .. }` cannot become an always-zero deadline (an instant
-        // timeout) and `max_output_bytes: 0` cannot disable capture.
-        let max_timeout_secs = self.limits.timeout_secs.max(1);
+        // timeout) and `max_output_bytes: 0` cannot disable capture. The
+        // timeout ceiling itself clamps to one day so an extreme
+        // `timeout_secs` (for example `u64::MAX`) can never overflow the
+        // deadline arithmetic inside `tokio::time::timeout`.
+        let max_timeout_secs = self.limits.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
         let timeout_secs = request
             .timeout_secs
             .unwrap_or(max_timeout_secs)
-            .max(1)
-            .min(max_timeout_secs);
+            .clamp(1, max_timeout_secs);
         let max_output_bytes_ceiling = self.limits.max_output_bytes.max(1);
         let max_output_bytes = request
             .max_output_bytes
@@ -553,13 +600,26 @@ impl CodeExecutionKernel {
     }
 
     /// Create and register a fresh ephemeral session directory.
+    ///
+    /// Fails closed with [`kernel_shutdown_error`] once
+    /// [`CodeExecutionKernel::shutdown`] has begun: the registry lock is
+    /// held across the flag check and the insert, and `shutdown` raises the
+    /// flag before taking the same lock, so a session can never be
+    /// registered after the shutdown sweep has cleared the registry.
     fn create_session(&self) -> HermesResult<(PathBuf, ScratchGuard)> {
+        let Ok(mut sessions) = self.active_sessions.lock() else {
+            return Err(HermesError::Io(std::io::Error::other(
+                "kernel session registry lock poisoned",
+            )));
+        };
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(kernel_shutdown_error());
+        }
         ensure_private_kernel_dir(&self.scratch_root)?;
         let session_dir = self.scratch_root.join(Uuid::new_v4().to_string());
         ensure_private_kernel_dir(&session_dir)?;
-        if let Ok(mut sessions) = self.active_sessions.lock() {
-            sessions.insert(session_dir.clone());
-        }
+        sessions.insert(session_dir.clone());
+        drop(sessions);
         let guard = ScratchGuard {
             path: session_dir.clone(),
             sessions: Arc::clone(&self.active_sessions),
@@ -570,13 +630,24 @@ impl CodeExecutionKernel {
     /// Remove every leftover session directory and the scratch root itself.
     ///
     /// Intended for a quiesced kernel (no executions in flight); returns the
-    /// number of leftover session directories removed.
+    /// number of leftover session directories removed. Once shutdown has
+    /// begun, further session creation fails closed instead of racing the
+    /// sweep. A session whose removal fails stays registered so
+    /// [`CodeExecutionKernel::active_session_count`] continues to report it
+    /// and a later [`CodeExecutionKernel::shutdown`] can retry it; only
+    /// successful removals and already-absent paths are unregistered.
     pub fn shutdown(&self) -> HermesResult<usize> {
+        // Raise the flag before taking the registry lock so a concurrent
+        // `create_session` either observes it under the lock and fails
+        // closed, or finishes its insert before this sweep takes the lock
+        // and is swept too.
+        self.shutting_down.store(true, Ordering::SeqCst);
         let mut removed = 0_usize;
         let mut failure: Option<std::io::Error> = None;
         if let Ok(mut sessions) = self.active_sessions.lock() {
+            let mut retained = BTreeSet::new();
             for path in &*sessions {
-                restore_owner_permissions_no_follow(path, PERMISSION_RESTORE_MAX_DEPTH);
+                restore_owner_permissions_no_follow(path);
                 match std::fs::remove_dir_all(path) {
                     Ok(()) => removed += 1,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => removed += 1,
@@ -584,15 +655,17 @@ impl CodeExecutionKernel {
                         tracing::warn!(
                             path = %path.display(),
                             error = %error,
-                            "failed to remove kernel session directory during shutdown"
+                            "failed to remove kernel session directory during shutdown; \
+                             retaining it for retry"
                         );
+                        retained.insert(path.clone());
                         failure = failure.or(Some(error));
                     }
                 }
             }
-            sessions.clear();
+            *sessions = retained;
         }
-        restore_owner_permissions_no_follow(&self.scratch_root, PERMISSION_RESTORE_MAX_DEPTH);
+        restore_owner_permissions_no_follow(&self.scratch_root);
         match std::fs::remove_dir_all(&self.scratch_root) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -610,6 +683,16 @@ impl CodeExecutionKernel {
             None => Ok(removed),
         }
     }
+}
+
+/// Error returned when a session is requested after
+/// [`CodeExecutionKernel::shutdown`] has begun, so a racing execution fails
+/// closed instead of registering a session the shutdown sweep would never
+/// observe.
+fn kernel_shutdown_error() -> HermesError {
+    HermesError::Cancelled(
+        "code execution kernel is shutting down and refuses new sessions".to_owned(),
+    )
 }
 
 struct ExecutionCapture {
@@ -732,65 +815,112 @@ impl Drop for ScratchGuard {
         // A snippet can revoke permissions on a directory it created (for
         // example `chmod 000 sub`), which would otherwise leave the session
         // directory unremovable and unremovable-by-descendants forever.
-        restore_owner_permissions_no_follow(&self.path, PERMISSION_RESTORE_MAX_DEPTH);
-        if let Err(error) = std::fs::remove_dir_all(&self.path) {
-            tracing::debug!(
-                path = %self.path.display(),
-                error = %error,
-                "failed to remove kernel session directory"
-            );
-        }
-        if let Ok(mut sessions) = self.sessions.lock() {
+        restore_owner_permissions_no_follow(&self.path);
+        let removed = match std::fs::remove_dir_all(&self.path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => {
+                // Keep the session registered so `shutdown()` retries its
+                // removal instead of silently leaking it to disk forever.
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %error,
+                    "failed to remove kernel session directory; it stays registered \
+                     for shutdown to retry"
+                );
+                false
+            }
+        };
+        if removed && let Ok(mut sessions) = self.sessions.lock() {
             sessions.remove(&self.path);
         }
     }
 }
 
-/// Maximum subdirectory depth walked when restoring owner permissions on a
-/// scratch tree before removal; deeper adversarial nesting is left for the
-/// removal attempt to report.
-const PERMISSION_RESTORE_MAX_DEPTH: usize = 64;
+/// Maximum number of directory entries inspected when restoring owner
+/// permissions on a scratch tree before removal, including the root itself.
+/// The walk runs iteratively over an explicit worklist of pinned directory
+/// descriptors, so no recursion (and no call-stack overflow) is possible,
+/// arbitrarily deep nesting is handled, and an adversarially wide or deep
+/// tree degrades to a bounded amount of work before the removal attempt
+/// reports what it could not clear.
+const MAX_CLEANUP_ENTRIES: usize = 65_536;
 
-/// Restore owner-only `0700` permissions on `root` and its nested
-/// subdirectories (bounded by `max_depth`) so a snippet that revoked
-/// permissions on a directory it created cannot permanently orphan the
-/// scratch tree.
+/// Restore owner-only `0700` permissions on `root` and every nested
+/// subdirectory so a snippet that revoked permissions on a directory it
+/// created cannot permanently orphan the scratch tree.
 ///
-/// The walk inspects `root` and every entry with `symlink_metadata`, so
-/// symlinks are never followed and never traversed: a symlink used as the root
-/// or planted inside a session directory can neither redirect permission
-/// restoration outside the scratch tree nor have its own link permissions
-/// restored.
+/// The root is opened once with `O_NOFOLLOW | O_DIRECTORY`, changed through
+/// that descriptor, and every child directory is opened relative to its
+/// already-open parent with `openat(..., O_NOFOLLOW | O_DIRECTORY)`.
+/// Directory entries are enumerated from the pinned descriptors themselves;
+/// no path is ever re-resolved between metadata inspection and permission
+/// mutation, so a concurrent symlink swap cannot redirect the walk outside
+/// the scratch tree. Entries are inspected with
+/// `statat(..., AT_SYMLINK_NOFOLLOW)`, so symlinks are never followed or
+/// traversed. Every yielded entry (file, symlink, or subdirectory) counts
+/// against [`MAX_CLEANUP_ENTRIES`], bounding wide flat directories too. A
+/// parent is always restored before its children are read, so traversal
+/// stays possible all the way down.
+///
 /// No-op on non-Unix platforms where directory permission bits do not gate
 /// directory traversal and removal.
 #[cfg(unix)]
-fn restore_owner_permissions_no_follow(root: &Path, max_depth: usize) {
-    use std::os::unix::fs::PermissionsExt;
+fn restore_owner_permissions_no_follow(root: &Path) {
+    let _ = restore_owner_permissions_no_follow_bounded(root, MAX_CLEANUP_ENTRIES);
+}
 
-    let Ok(meta) = std::fs::symlink_metadata(root) else {
-        return;
-    };
-    if !meta.file_type().is_dir() {
-        return;
+/// Bounded implementation of [`restore_owner_permissions_no_follow`] that
+/// returns the number of entries visited (including the root when it opens).
+#[cfg(unix)]
+fn restore_owner_permissions_no_follow_bounded(root: &Path, max_entries: usize) -> usize {
+    if max_entries == 0 || root.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        return 0;
     }
-    let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
-    if max_depth == 0 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(root_fd) = openat(CWD, root, flags, Mode::empty()) else {
+        return 0;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-            restore_owner_permissions_no_follow(&path, max_depth - 1);
+    let _ = fchmod(&root_fd, Mode::from_raw_mode(0o700));
+
+    let mut worklist: Vec<OwnedFd> = vec![root_fd];
+    let mut visited = 1_usize;
+    while let Some(directory) = worklist.pop() {
+        let Ok(mut entries) = Dir::read_from(&directory) else {
+            continue;
+        };
+        while let Some(entry) = entries.read() {
+            let Ok(entry) = entry else {
+                break;
+            };
+            let name_bytes = entry.file_name().to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            if visited >= max_entries {
+                return visited;
+            }
+            visited += 1;
+            let name = OsStr::from_bytes(name_bytes);
+            let Ok(metadata) = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) else {
+                continue;
+            };
+            if RustixFileType::from_raw_mode(metadata.st_mode) != RustixFileType::Directory {
+                continue;
+            }
+            let Ok(child_fd) = openat(&directory, name, flags, Mode::empty()) else {
+                continue;
+            };
+            let _ = fchmod(&child_fd, Mode::from_raw_mode(0o700));
+            worklist.push(child_fd);
         }
     }
+    visited
 }
 
 /// Non-Unix platforms have no directory permission bits to restore.
 #[cfg(not(unix))]
-fn restore_owner_permissions_no_follow(_root: &Path, _max_depth: usize) {}
+fn restore_owner_permissions_no_follow(_root: &Path) {}
 
 /// Build the interpreter [`Command`] with a cleaned environment, piped I/O, and
 /// (on Unix) its own process group so timeouts and cancellations can terminate
@@ -800,12 +930,20 @@ fn restore_owner_permissions_no_follow(_root: &Path, _max_depth: usize) {}
 /// [`CodeExecutionKernel::with_interpreter_path`], the child `PATH` is
 /// overridden with that gated search list so the spawned interpreter and its
 /// subprocesses resolve on exactly the list that passed the availability
-/// gate, never on the ambient `PATH`.
+/// gate, never on the ambient `PATH`. Inside an OS-level sandbox, both the
+/// resolved interpreter directory and the canonical directory of the
+/// executable itself are additionally bind-mounted read-only so an
+/// interpreter available only under a custom path (for example `/opt/...`,
+/// a temporary bin directory, or a symlink into a runtime directory) still
+/// executes. The child `PATH` entries carry the normalized/canonical
+/// spelling of those mounts, so a `..` component cannot name a directory
+/// the sandbox never creates.
 ///
 /// When a supported OS-level sandbox (Linux `bwrap`) was resolved for this
 /// execution, the command instead invokes that binary with the pure-argv
 /// wrapper from [`build_bwrap_args`] and the working directory is taken
-/// from the wrapper's `--chdir /work` inside the sandbox.
+/// from the wrapper's `--chdir /work` inside the sandbox. Building the
+/// wrapper fails closed when the session directory cannot be canonicalized.
 fn build_interpreter_command(
     language: CodeLanguage,
     file_name: &str,
@@ -814,7 +952,7 @@ fn build_interpreter_command(
     interpreter_path: Option<&OsStr>,
     has_stdin: bool,
     sandbox: Option<&SandboxSpec>,
-) -> Command {
+) -> HermesResult<Command> {
     let mut command = if let Some(spec) = sandbox {
         let mut command = Command::new(&spec.binary);
         for arg in build_bwrap_args(
@@ -822,7 +960,8 @@ fn build_interpreter_command(
             spec.allow_network,
             language.interpreter(),
             file_name,
-        ) {
+            interpreter_path,
+        )? {
             command.arg(arg);
         }
         command
@@ -852,7 +991,7 @@ fn build_interpreter_command(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    command
+    Ok(command)
 }
 
 /// The `PATH` value handed to a spawned snippet when
@@ -860,9 +999,17 @@ fn build_interpreter_command(
 ///
 /// Only non-empty absolute entries survive — the same entries the
 /// availability gate consults — so the child never resolves against
-/// `.`-style entries that would point at the session cwd. Rejoining fails
-/// only for NUL-containing entries, which the gate skips anyway; `PATH` is
-/// removed from the child environment (fail-closed) in that case.
+/// `.`-style entries that would point at the session cwd. Every surviving
+/// entry is then rewritten to the spelling the sandbox actually mounts:
+/// canonicalization resolves symlinks and `..` components the way the
+/// kernel would, entries that no longer resolve fall back to lexical
+/// normalization, and duplicate spellings are collapsed. Leaving an entry
+/// verbatim would break lookup inside `bwrap`: a fresh `/tmp` tmpfs never
+/// creates the intermediate `unused` directory of
+/// `/opt/tools/unused/../bin`, so only the bound `/opt/tools/bin`
+/// destination still resolves. Rejoining fails only for NUL-containing
+/// entries, which the gate skips anyway; `PATH` is removed from the child
+/// environment (fail-closed) in that case.
 fn gated_child_path(path_value: &OsStr) -> Option<OsString> {
     let absolute: Vec<PathBuf> = std::env::split_paths(path_value)
         .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
@@ -873,42 +1020,82 @@ fn gated_child_path(path_value: &OsStr) -> Option<OsString> {
     {
         return None;
     }
-    std::env::join_paths(absolute).ok()
+    let mut normalized: Vec<PathBuf> = Vec::with_capacity(absolute.len());
+    for directory in absolute {
+        let directory = normalized_child_path_entry(&directory);
+        if !normalized.contains(&directory) {
+            normalized.push(directory);
+        }
+    }
+    std::env::join_paths(normalized).ok()
 }
 
-/// Name of the OS-level sandbox executable searched on the effective `PATH`.
+/// Normalize one absolute `PATH` entry to the directory a sandbox bind
+/// exposes.
+///
+/// Canonicalization runs first so symlinked directories and any `..`
+/// component resolve exactly as the kernel resolves them; an entry that no
+/// longer exists falls back to lexical normalization, and a path that is not
+/// normalizable (it escapes the filesystem root) is preserved verbatim so no
+/// search-list entry is silently dropped.
+fn normalized_child_path_entry(directory: &Path) -> PathBuf {
+    std::fs::canonicalize(directory)
+        .ok()
+        .or_else(|| normalized_absolute_path(directory))
+        .unwrap_or_else(|| directory.to_path_buf())
+}
+
+/// Name of the OS-level sandbox executable searched on the ambient `PATH`.
 #[cfg(target_os = "linux")]
 const SANDBOX_BINARY_NAME: &str = "bwrap";
+
+/// Size bound in bytes for the sandbox `/tmp` tmpfs (64 MiB), so a snippet
+/// filling `/tmp` cannot exhaust host memory backed by the tmpfs.
+const SANDBOX_TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Build the pure-argv `bwrap` wrapper for one interpreter execution.
 ///
 /// The wrapper:
 ///
 /// - dies with the kernel process (`--die-with-parent`) and starts a fresh
-///   terminal session and PID, IPC, and UTS namespaces;
+///   terminal session and PID, IPC, UTS, and (when the host allows it)
+///   cgroup namespaces, and drops every ambient Linux capability
+///   (`--cap-drop ALL`);
 /// - unshares the network namespace whenever `allow_network` is false;
 /// - binds the system interpreter prefixes (`/usr`, `/bin`, `/lib`,
 ///   `/lib64`, only those present) read-only at their original paths;
 /// - exposes the session directory as a writable `/work` mount, changes
-///   into it, and provides fresh `/tmp`, `/proc`, and `/dev` mounts; and
+///   into it, and provides fresh `/tmp` (a tmpfs size-bounded at
+///   [`SANDBOX_TMPFS_MAX_BYTES`]), `/proc`, and `/dev` mounts;
+/// - when a custom interpreter search list was injected, binds the
+///   canonicalized directories holding the resolved interpreter and the
+///   executable itself read-only, after the `/tmp` tmpfs so a custom
+///   temporary bin directory survives; and
 /// - terminates its argv with `--` before the interpreter and snippet file
 ///   names, so a snippet or file name can never be parsed as a `bwrap`
 ///   flag.
 ///
 /// The session directory is canonicalized for the bind source so the mount
-/// never depends on the kernel process's working directory.
+/// never depends on the kernel process's working directory; a session
+/// directory, custom interpreter directory, or resolved interpreter
+/// executable that cannot be canonicalized fails closed with an error
+/// instead of binding an unverifiable path.
 fn build_bwrap_args(
     session_dir: &Path,
     allow_network: bool,
     interpreter: &str,
     snippet_file: &str,
-) -> Vec<OsString> {
+    interpreter_path: Option<&OsStr>,
+) -> HermesResult<Vec<OsString>> {
     let mut args: Vec<OsString> = [
         "--die-with-parent",
         "--unshare-pid",
         "--new-session",
         "--unshare-ipc",
         "--unshare-uts",
+        "--unshare-cgroup-try",
+        "--cap-drop",
+        "ALL",
     ]
     .into_iter()
     .map(OsString::from)
@@ -925,16 +1112,32 @@ fn build_bwrap_args(
             ]);
         }
     }
-    let work_source =
-        std::fs::canonicalize(session_dir).unwrap_or_else(|_| session_dir.to_path_buf());
+    let work_source = std::fs::canonicalize(session_dir)?;
     args.extend([
         OsString::from("--bind"),
         work_source.into_os_string(),
         OsString::from("/work"),
         OsString::from("--chdir"),
         OsString::from("/work"),
+        // `--size` applies to the next `--tmpfs` only, bounding `/tmp` so a
+        // snippet cannot exhaust host memory through the tmpfs.
+        OsString::from("--size"),
+        OsString::from(SANDBOX_TMPFS_MAX_BYTES.to_string()),
         OsString::from("--tmpfs"),
         OsString::from("/tmp"),
+    ]);
+    // Custom interpreter mounts must follow the `/tmp` tmpfs: a custom bin
+    // directory under `/tmp` would otherwise be masked by the fresh tmpfs.
+    if let Some(path_value) = interpreter_path {
+        for (source, destination) in interpreter_bind_dirs(interpreter, path_value)? {
+            args.extend([
+                OsString::from("--ro-bind"),
+                source.into_os_string(),
+                destination.into_os_string(),
+            ]);
+        }
+    }
+    args.extend([
         OsString::from("--proc"),
         OsString::from("/proc"),
         OsString::from("--dev"),
@@ -943,7 +1146,147 @@ fn build_bwrap_args(
         OsString::from(interpreter),
         OsString::from(snippet_file),
     ]);
-    args
+    Ok(args)
+}
+
+/// Resolve the directory holding `interpreter` on a custom search list and
+/// return read-only bind pairs `(source, destination)` for it.
+///
+/// Two directories are bound. First the canonical directory of the resolved
+/// executable itself: a custom bin directory may hold a symlinked
+/// interpreter whose real directory lives elsewhere (for example
+/// `<custom-bin>/sh -> /opt/runtime/sh`), and binding only the search-list
+/// directory would leave the executable target absent inside the sandbox.
+/// Then the canonical search-list directory that resolved it, plus that
+/// directory's normalized original spelling when the two differ.
+///
+/// Every bound directory must be safe to expose to the sandbox: never `/`,
+/// never a special filesystem (`/proc`, `/sys`, `/dev`), and never the
+/// sandbox's own `/tmp` or `/work` mount points. A custom temporary
+/// subdirectory beneath `/tmp` is allowed; its mount is emitted after the
+/// fresh `/tmp` tmpfs so it remains visible. System interpreter prefixes are
+/// already covered by the read-only `/usr`, `/bin`, `/lib`, and `/lib64`
+/// binds. Bind destinations are deduplicated, and an executable or directory
+/// that cannot be canonicalized fails closed instead of mounting an
+/// unverifiable path.
+fn interpreter_bind_dirs(
+    interpreter: &str,
+    interpreter_path: &OsStr,
+) -> HermesResult<Vec<(PathBuf, PathBuf)>> {
+    let executable =
+        resolve_executable_on(interpreter, Some(interpreter_path)).ok_or_else(|| {
+            HermesError::Security(format!(
+                "custom interpreter '{interpreter}' no longer resolves on the configured PATH"
+            ))
+        })?;
+    let parent = executable
+        .parent()
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .ok_or_else(|| {
+            HermesError::Security(format!(
+                "custom interpreter '{}' has no bindable parent directory",
+                executable.display()
+            ))
+        })?;
+    let canonical = std::fs::canonicalize(parent).map_err(|error| {
+        HermesError::Security(format!(
+            "custom interpreter directory '{}' cannot be canonicalized: {error}",
+            parent.display()
+        ))
+    })?;
+    if !canonical.is_dir() || !is_bindable_interpreter_dir(&canonical) {
+        return Err(HermesError::Security(format!(
+            "refusing to bind unsafe custom interpreter directory '{}'",
+            canonical.display()
+        )));
+    }
+    // Resolve the executable itself, not only its search-list directory: a
+    // symlinked interpreter such as `<custom-bin>/sh -> /opt/runtime/sh`
+    // executes its target, so the target's directory must be visible inside
+    // the sandbox too. An executable that cannot be canonicalized fails
+    // closed rather than running against an unverifiable mount.
+    let canonical_executable = std::fs::canonicalize(&executable).map_err(|error| {
+        HermesError::Security(format!(
+            "custom interpreter executable '{}' cannot be canonicalized: {error}",
+            executable.display()
+        ))
+    })?;
+    let executable_parent = canonical_executable
+        .parent()
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .ok_or_else(|| {
+            HermesError::Security(format!(
+                "custom interpreter '{}' has no bindable parent directory",
+                canonical_executable.display()
+            ))
+        })?;
+    if !executable_parent.is_dir() || !is_bindable_interpreter_dir(executable_parent) {
+        return Err(HermesError::Security(format!(
+            "refusing to bind unsafe canonical interpreter directory '{}'",
+            executable_parent.display()
+        )));
+    }
+
+    let mut binds: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for directory in [executable_parent, canonical.as_path()] {
+        if !is_system_interpreter_dir(directory)
+            && binds.iter().all(|(_, existing)| existing != directory)
+        {
+            binds.push((directory.to_path_buf(), directory.to_path_buf()));
+        }
+    }
+    if let Some(destination) = normalized_absolute_path(parent)
+        && destination != canonical
+        && !is_system_interpreter_dir(&destination)
+        && is_bindable_interpreter_dir(&destination)
+        && binds.iter().all(|(_, existing)| existing != &destination)
+    {
+        binds.push((canonical, destination));
+    }
+    Ok(binds)
+}
+
+/// Whether `path` is covered by one of the read-only system interpreter
+/// binds that [`build_bwrap_args`] always emits.
+fn is_system_interpreter_dir(path: &Path) -> bool {
+    ["/usr", "/bin", "/lib", "/lib64"]
+        .into_iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+/// Whether `path` is safe to expose read-only inside the sandbox as a custom
+/// interpreter directory.
+fn is_bindable_interpreter_dir(path: &Path) -> bool {
+    path.is_absolute()
+        && path != Path::new("/")
+        && path != Path::new("/tmp")
+        && !path.starts_with("/work")
+        && !path.starts_with("/proc")
+        && !path.starts_with("/sys")
+        && !path.starts_with("/dev")
+}
+
+/// Lexically normalize an absolute path without resolving symlinks or touching
+/// the filesystem. Returns `None` for relative paths, empty paths, and paths
+/// whose `..` components escape the filesystem root.
+fn normalized_absolute_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(name) => normalized.push(name),
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+    (normalized != Path::new("/")).then_some(normalized)
 }
 
 /// Resolve the OS-level sandbox wrapper for one execution.
@@ -987,7 +1330,8 @@ struct SandboxSpec {
 ///
 /// Only Linux `bwrap` is supported: an explicitly configured binary is
 /// honored only when it resolves to an executable regular file. Automatic
-/// discovery searches the effective `PATH` only when no binary was configured.
+/// discovery searches the supplied search list only when no binary was
+/// configured; callers pass the ambient system `PATH`.
 #[cfg(target_os = "linux")]
 fn resolve_supported_sandbox_binary(
     configured: Option<&Path>,
@@ -1296,16 +1640,23 @@ fn kernel_env(extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 /// Whether an environment key can alter process loading, command execution,
 /// or interpreter resolution, and must never reach a snippet.
 ///
-/// Beyond the loader prefixes (`LD_*`, `DYLD_*`) and exact command-hijack
-/// names, every interpreter and shell family prefix is blocked
-/// case-insensitively: `PYTHON*`, `NODE_*`, `RUST*`, `CARGO_*`, `BASH*`,
-/// and `SHELL*` cover startup files, module search paths, wrapper
-/// redirections, and shell option injection for every language the kernel
-/// executes.
+/// Beyond the loader prefixes (`LD_*`, `DYLD_*`, `GLIBC_*`) and the crypto
+/// configuration prefix (`OPENSSL_*`), every interpreter and shell family
+/// prefix is blocked case-insensitively: `PYTHON*`, `NODE_*`, `RUST*`,
+/// `CARGO_*`, `BASH*`, and `SHELL*` cover startup files, module search
+/// paths, wrapper redirections, and shell option injection for every
+/// language the kernel executes. The exact names cover shell and git
+/// command hijacking (`ENV`, `IFS`, `PROMPT_COMMAND`, `CDPATH`,
+/// `GIT_*`), interpreter option injection (`PERL5OPT`, `RUBYOPT`), loader
+/// path redirection (`GCONV_PATH`), locale and resolver redirection
+/// (`LOCPATH`, `NLSPATH`, `HOSTALIASES`), and TLS key exfiltration
+/// (`SSLKEYLOGFILE`).
 fn is_forbidden_env_key(key: &str) -> bool {
     let normalized = key.to_ascii_uppercase();
     normalized.starts_with("LD_")
         || normalized.starts_with("DYLD_")
+        || normalized.starts_with("GLIBC_")
+        || normalized.starts_with("OPENSSL_")
         || normalized.starts_with("PYTHON")
         || normalized.starts_with("NODE_")
         || normalized.starts_with("RUST")
@@ -1318,11 +1669,17 @@ fn is_forbidden_env_key(key: &str) -> bool {
                 | "ENV"
                 | "IFS"
                 | "PROMPT_COMMAND"
+                | "CDPATH"
                 | "GIT_EXTERNAL_DIFF"
                 | "GIT_SSH_COMMAND"
                 | "GIT_EXEC_PATH"
                 | "PERL5OPT"
                 | "RUBYOPT"
+                | "GCONV_PATH"
+                | "LOCPATH"
+                | "NLSPATH"
+                | "HOSTALIASES"
+                | "SSLKEYLOGFILE"
         )
 }
 
@@ -1978,6 +2335,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kernel_shutdown_retains_sessions_whose_removal_fails() {
+        let directory = tempdir().unwrap();
+        let kernel = kernel(&directory);
+        // `remove_dir_all` rejects a regular file with a non-NotFound error,
+        // which deterministically exercises the failed-removal branch even
+        // when the tests run as root.
+        let failed = scratch_root(&directory).join("not-a-directory");
+        std::fs::write(&failed, "x").unwrap();
+        kernel
+            .active_sessions
+            .lock()
+            .unwrap()
+            .insert(failed.clone());
+
+        let error = kernel.shutdown().unwrap_err();
+        assert!(matches!(error, HermesError::Io(_)), "{error}");
+        assert_eq!(kernel.active_session_count(), 1);
+        assert!(
+            kernel.active_sessions.lock().unwrap().contains(&failed),
+            "failed session path must stay registered for retry"
+        );
+
+        // The existing scratch-root sweep removed the blocking file, so a
+        // retry observes NotFound, counts it as removed, and unregisters it.
+        assert_eq!(kernel.shutdown().unwrap(), 1);
+        assert_eq!(kernel.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn kernel_refuses_new_sessions_after_shutdown() {
+        if !CodeLanguage::Sh.is_available() {
+            return;
+        }
+        let directory = tempdir().unwrap();
+        let kernel = kernel(&directory);
+        kernel.shutdown().unwrap();
+
+        let error = kernel
+            .execute(request(CodeLanguage::Sh, "echo never-runs"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Cancelled(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("shutting down"), "{message}");
+        // The refusal happened before any session directory was created,
+        // and the removed scratch root was not recreated.
+        assert_eq!(kernel.active_session_count(), 0);
+        assert!(!scratch_root(&directory).exists());
+    }
+
+    #[tokio::test]
     async fn kernel_redacts_secrets_before_truncating_and_guards_overflow_tail() {
         let mut secrets = SecretScope::in_memory();
         let secret = "opaque-kernel-split-secret-12345";
@@ -2261,6 +2669,33 @@ wait"#;
     }
 
     #[test]
+    fn forbidden_env_keys_cover_loader_crypto_and_command_hijack_families() {
+        for key in [
+            "GLIBC_TUNABLES",
+            "OPENSSL_CONF",
+            "GCONV_PATH",
+            "SSLKEYLOGFILE",
+            "CDPATH",
+            "GIT_SSH_COMMAND",
+            "LOCPATH",
+            "NLSPATH",
+            "HOSTALIASES",
+        ] {
+            assert!(is_forbidden_env_key(key), "{key} must be forbidden");
+            let lowercase = key.to_ascii_lowercase();
+            assert!(
+                is_forbidden_env_key(&lowercase),
+                "{lowercase} must be forbidden"
+            );
+        }
+        // Near-miss keys outside the blocked families still pass through
+        // this filter (the clean-env allowlist applies separately).
+        for key in ["CDPATHS", "HOSTALIAS", "SSLKEYLOGFILES"] {
+            assert!(!is_forbidden_env_key(key), "{key} must be allowed");
+        }
+    }
+
+    #[test]
     fn resolve_limits_clamps_zero_kernel_limits_to_one() {
         let directory = tempdir().unwrap();
         let kernel = CodeExecutionKernel::new(
@@ -2294,6 +2729,32 @@ wait"#;
     }
 
     #[test]
+    fn resolve_limits_clamps_extreme_timeouts_to_one_day() {
+        let directory = tempdir().unwrap();
+        let kernel = CodeExecutionKernel::new(
+            directory.path(),
+            KernelLimits {
+                timeout_secs: u64::MAX,
+                ..KernelLimits::default()
+            },
+        )
+        .unwrap();
+        // An extreme kernel timeout ceiling must clamp to one day instead
+        // of overflowing the deadline arithmetic that schedules the
+        // execution timeout.
+        assert_eq!(
+            kernel
+                .resolve_limits(&request(CodeLanguage::Sh, "true"))
+                .unwrap()
+                .0,
+            86_400
+        );
+        let mut req = request(CodeLanguage::Sh, "true");
+        req.timeout_secs = Some(u64::MAX);
+        assert_eq!(kernel.resolve_limits(&req).unwrap().0, 86_400);
+    }
+
+    #[test]
     fn build_bwrap_args_wraps_interpreter_with_namespaces_and_binds() {
         let directory = tempdir().unwrap();
         let session_dir = directory.path().join("session");
@@ -2303,12 +2764,8 @@ wait"#;
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect()
         };
-        let args = render(build_bwrap_args(
-            &session_dir,
-            false,
-            "python3",
-            "snippet.py",
-        ));
+        let args =
+            render(build_bwrap_args(&session_dir, false, "python3", "snippet.py", None).unwrap());
 
         // Lifecycle and namespace flags are always present.
         for flag in [
@@ -2317,6 +2774,7 @@ wait"#;
             "--new-session",
             "--unshare-ipc",
             "--unshare-uts",
+            "--unshare-cgroup-try",
         ] {
             assert!(args.contains(&flag.to_owned()), "{flag} missing: {args:?}");
         }
@@ -2326,12 +2784,8 @@ wait"#;
             args.contains(&"--unshare-net".to_owned()),
             "--unshare-net missing: {args:?}"
         );
-        let networked = render(build_bwrap_args(
-            &session_dir,
-            true,
-            "python3",
-            "snippet.py",
-        ));
+        let networked =
+            render(build_bwrap_args(&session_dir, true, "python3", "snippet.py", None).unwrap());
         assert!(
             !networked.contains(&"--unshare-net".to_owned()),
             "--unshare-net must be absent when network is allowed: {networked:?}"
@@ -2360,7 +2814,15 @@ wait"#;
             .position(|arg| arg == "--chdir")
             .expect("--chdir missing");
         assert_eq!(args[chdir_index + 1], "/work");
-        assert!(args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/tmp"));
+        // `/tmp` is a tmpfs bounded to 64 MiB; `--size` applies to the next
+        // `--tmpfs` only, so it must directly precede the mount.
+        assert!(
+            args.windows(4).any(|w| w[0] == "--size"
+                && w[1] == "67108864"
+                && w[2] == "--tmpfs"
+                && w[3] == "/tmp"),
+            "bounded --tmpfs /tmp missing: {args:?}"
+        );
         assert!(args.windows(2).any(|w| w[0] == "--proc" && w[1] == "/proc"));
         assert!(args.windows(2).any(|w| w[0] == "--dev" && w[1] == "/dev"));
 
@@ -2372,6 +2834,273 @@ wait"#;
         assert_eq!(
             args[terminator + 1..].to_vec(),
             vec!["python3".to_owned(), "snippet.py".to_owned()]
+        );
+    }
+
+    #[test]
+    fn build_bwrap_args_drops_caps_bounds_tmpfs_and_fails_closed() {
+        let directory = tempdir().unwrap();
+        let session_dir = directory.path().join("session");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let args: Vec<String> =
+            build_bwrap_args(&session_dir, false, "python3", "snippet.py", None)
+                .unwrap()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+
+        // Every ambient Linux capability is dropped inside the sandbox.
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--cap-drop" && w[1] == "ALL"),
+            "--cap-drop ALL missing: {args:?}"
+        );
+        assert!(
+            args.contains(&"--unshare-cgroup-try".to_owned()),
+            "--unshare-cgroup-try missing: {args:?}"
+        );
+        // `/tmp` is bounded to 64 MiB; `--size` applies to the next
+        // `--tmpfs` only, so it must directly precede the mount.
+        assert!(
+            args.windows(4).any(|w| {
+                w[0] == "--size" && w[1] == "67108864" && w[2] == "--tmpfs" && w[3] == "/tmp"
+            }),
+            "bounded --tmpfs /tmp missing: {args:?}"
+        );
+
+        // A session directory that cannot be canonicalized fails closed
+        // instead of binding an unverifiable path.
+        let missing = directory.path().join("missing-session");
+        assert!(
+            build_bwrap_args(&missing, false, "python3", "snippet.py", None).is_err(),
+            "a missing session directory must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_bwrap_args_binds_a_custom_interpreter_directory_after_the_tmpfs() {
+        let directory = tempdir().unwrap();
+        let bin = directory.path().join("custom-bin");
+        std::fs::create_dir(&bin).unwrap();
+        write_interpreter_stub(&bin.join("sh"), 0o755);
+        let path_value = std::env::join_paths([bin.as_os_str().to_owned()]).unwrap();
+        let session_dir = directory.path().join("session");
+        std::fs::create_dir(&session_dir).unwrap();
+        let args: Vec<String> = build_bwrap_args(
+            &session_dir,
+            false,
+            "sh",
+            "snippet.sh",
+            Some(path_value.as_os_str()),
+        )
+        .unwrap()
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        let canonical_bin = std::fs::canonicalize(&bin).unwrap();
+        let canonical_bin = canonical_bin.display().to_string();
+
+        let bind_index = args
+            .windows(3)
+            .position(|window| {
+                window[0] == "--ro-bind" && window[1] == canonical_bin && window[2] == canonical_bin
+            })
+            .unwrap_or_else(|| panic!("custom interpreter --ro-bind missing: {args:?}"));
+        let tmpfs_index = args
+            .windows(2)
+            .position(|window| window[0] == "--tmpfs" && window[1] == "/tmp")
+            .expect("--tmpfs /tmp missing");
+        // A custom bin directory under `/tmp` must survive the fresh tmpfs,
+        // so its bind has to follow the tmpfs mount.
+        assert!(
+            bind_index > tmpfs_index,
+            "custom interpreter bind must follow --tmpfs /tmp: {args:?}"
+        );
+
+        // If the custom search list no longer resolves the interpreter, the
+        // wrapper fails closed instead of spawning outside the sandbox.
+        let empty = directory.path().join("empty-bin");
+        std::fs::create_dir(&empty).unwrap();
+        let empty_path = std::env::join_paths([empty.as_os_str().to_owned()]).unwrap();
+        assert!(
+            build_bwrap_args(
+                &session_dir,
+                false,
+                "sh",
+                "snippet.sh",
+                Some(empty_path.as_os_str()),
+            )
+            .is_err(),
+            "an unresolvable custom interpreter must fail closed"
+        );
+    }
+
+    /// Read back one environment entry from a [`Command`] built by
+    /// [`build_interpreter_command`], so tests can assert the `PATH` the
+    /// sandboxed child actually resolves with.
+    #[cfg(unix)]
+    fn command_env(command: &Command, key: &str) -> Option<String> {
+        command
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| name.to_string_lossy() == key)
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_string_lossy().into_owned())
+    }
+
+    /// Build the `bwrap` argv for `interpreter` on `path_value` and render it
+    /// as strings for assertions.
+    #[cfg(unix)]
+    fn rendered_bwrap_args(session_dir: &Path, interpreter_path: &OsStr) -> Vec<String> {
+        build_bwrap_args(
+            session_dir,
+            false,
+            "sh",
+            "snippet.sh",
+            Some(interpreter_path),
+        )
+        .unwrap()
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+    }
+
+    /// Build the sandboxed interpreter command for `path_value`; the `bwrap`
+    /// binary itself is never spawned by these unit tests.
+    #[cfg(unix)]
+    fn sandboxed_command(session_dir: &Path, interpreter_path: &OsStr) -> Command {
+        build_interpreter_command(
+            CodeLanguage::Sh,
+            "snippet.sh",
+            session_dir,
+            &BTreeMap::new(),
+            Some(interpreter_path),
+            false,
+            Some(&SandboxSpec {
+                binary: PathBuf::from("bwrap"),
+                allow_network: false,
+            }),
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_bwrap_args_binds_a_symlinked_interpreter_target_after_the_tmpfs() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap();
+        let bin = directory.path().join("custom-bin");
+        let runtime = directory.path().join("custom-real");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        write_interpreter_stub(&runtime.join("sh"), 0o755);
+        // A search-list directory that holds only a symlink to the real
+        // interpreter: binding just `custom-bin` would leave the target
+        // directory absent inside the sandbox.
+        symlink(runtime.join("sh"), bin.join("sh")).unwrap();
+        let path_value = std::env::join_paths([bin.as_os_str().to_owned()]).unwrap();
+        let session_dir = directory.path().join("session");
+        std::fs::create_dir(&session_dir).unwrap();
+        let args = rendered_bwrap_args(&session_dir, path_value.as_os_str());
+        let tmpfs_index = args
+            .windows(2)
+            .position(|window| window[0] == "--tmpfs" && window[1] == "/tmp")
+            .expect("--tmpfs /tmp missing");
+
+        // Both the search-list directory and the symlink target's directory
+        // are bound read-only, each exactly once, after the fresh tmpfs.
+        for source in [&bin, &runtime] {
+            let canonical = std::fs::canonicalize(source).unwrap();
+            let canonical = canonical.display().to_string();
+            let destinations: Vec<usize> = args
+                .windows(3)
+                .enumerate()
+                .filter(|(_, window)| window[0] == "--ro-bind" && window[2] == canonical)
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(
+                destinations.len(),
+                1,
+                "expected exactly one --ro-bind destination {canonical}: {args:?}"
+            );
+            assert_eq!(
+                args[destinations[0] + 1],
+                canonical,
+                "the bind source must be the canonical directory {canonical}: {args:?}"
+            );
+            assert!(
+                destinations[0] > tmpfs_index,
+                "the bind for {canonical} must follow --tmpfs /tmp: {args:?}"
+            );
+        }
+
+        // The normalized child PATH names the bound search-list directory.
+        let canonical_bin = std::fs::canonicalize(&bin).unwrap();
+        assert_eq!(
+            command_env(
+                &sandboxed_command(&session_dir, path_value.as_os_str()),
+                "PATH"
+            ),
+            Some(canonical_bin.display().to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_bwrap_args_normalizes_a_dotted_custom_path_entry_everywhere() {
+        let directory = tempdir().unwrap();
+        let base = directory.path().join("a");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // The `..` component only resolves on the host because `unused`
+        // exists there; the sandbox's fresh `/tmp` tmpfs never creates it.
+        std::fs::create_dir(base.join("unused")).unwrap();
+        write_interpreter_stub(&bin.join("sh"), 0o755);
+        let dotted = base.join("unused").join("..").join("bin");
+        assert!(
+            dotted.to_string_lossy().contains(".."),
+            "fixture must be dotted"
+        );
+        let path_value = std::env::join_paths([dotted.as_os_str()]).unwrap();
+        let session_dir = directory.path().join("session");
+        std::fs::create_dir(&session_dir).unwrap();
+
+        let normalized_bin = std::fs::canonicalize(&bin).unwrap();
+        let normalized_bin = normalized_bin.display().to_string();
+        let args = rendered_bwrap_args(&session_dir, path_value.as_os_str());
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("unused") || arg.contains("..")),
+            "the bwrap argv must not keep the host-only `..` spelling: {args:?}"
+        );
+        let tmpfs_index = args
+            .windows(2)
+            .position(|window| window[0] == "--tmpfs" && window[1] == "/tmp")
+            .expect("--tmpfs /tmp missing");
+        let bind_index = args
+            .windows(3)
+            .position(|window| {
+                window[0] == "--ro-bind"
+                    && window[1] == normalized_bin
+                    && window[2] == normalized_bin
+            })
+            .unwrap_or_else(|| panic!("normalized interpreter --ro-bind missing: {args:?}"));
+        assert!(
+            bind_index > tmpfs_index,
+            "the normalized interpreter bind must follow --tmpfs /tmp: {args:?}"
+        );
+
+        // The child `PATH` must carry exactly the bound destination, not the
+        // spelling whose parent directory the tmpfs never creates.
+        assert_eq!(
+            command_env(
+                &sandboxed_command(&session_dir, path_value.as_os_str()),
+                "PATH"
+            ),
+            Some(normalized_bin)
         );
     }
 
@@ -2486,7 +3215,58 @@ wait"#;
         let root = directory.path().join("root-link");
         symlink(&outside, &root).unwrap();
 
-        restore_owner_permissions_no_follow(&root, PERMISSION_RESTORE_MAX_DEPTH);
+        restore_owner_permissions_no_follow(&root);
+
+        let outside_mode = std::fs::symlink_metadata(&outside)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let nested_mode = std::fs::symlink_metadata(&nested)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(outside_mode, 0o500);
+        assert_eq!(nested_mode, 0o000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_restore_counts_flat_entries_against_the_cap() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        for index in 0..32 {
+            std::fs::write(root.join(format!("entry-{index:02}")), "x").unwrap();
+        }
+
+        // The root itself consumes one slot; every flat file consumes the
+        // next. Only directory entries being queued as work is not enough to
+        // bound a wide flat directory.
+        assert_eq!(restore_owner_permissions_no_follow_bounded(&root, 5), 5);
+        assert_eq!(restore_owner_permissions_no_follow_bounded(&root, 100), 33);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_restore_does_not_follow_a_child_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempdir().unwrap();
+        let outside = directory.path().join("outside");
+        let nested = outside.join("nested");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let root = directory.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        symlink(&outside, root.join("outside-link")).unwrap();
+
+        restore_owner_permissions_no_follow(&root);
 
         let outside_mode = std::fs::symlink_metadata(&outside)
             .unwrap()
@@ -2521,6 +3301,46 @@ wait"#;
         assert!(
             !session_dir.exists(),
             "session directory with a 0o000 subdirectory must still be removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_guard_removes_deeply_nested_zero_permission_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let kernel = kernel(&directory);
+        let (session_dir, guard) = kernel.create_session().unwrap();
+        // Nest far deeper than any recursive depth bound (the previous walk
+        // stopped at 64 levels) and revoke traversal on every level, so
+        // removal requires restoring permissions all the way down
+        // iteratively.
+        let depth = 80_usize;
+        let mut chain: Vec<PathBuf> = Vec::with_capacity(depth);
+        let mut deep = session_dir.clone();
+        for _ in 0..depth {
+            deep = deep.join("d");
+            std::fs::create_dir(&deep).unwrap();
+            chain.push(deep.clone());
+        }
+        // Revoke deepest first so each chmod can still reach its target
+        // through the not-yet-revoked ancestors.
+        for path in chain.iter().rev() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        drop(guard);
+        assert!(
+            !session_dir.exists(),
+            "deeply nested 0o000 directories must be removed iteratively"
+        );
+        assert!(
+            std::fs::read_dir(scratch_root(&directory))
+                .unwrap()
+                .next()
+                .is_none(),
+            "no orphaned session directory may remain under the scratch root"
         );
     }
 

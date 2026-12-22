@@ -58,7 +58,7 @@ pub struct OsIsolationStatus {
 ///
 /// This performs filesystem metadata checks only and never shells out. Use
 /// [`CodeExecutionKernel::os_isolation_status`] to include an explicitly
-/// configured binary or interpreter search path.
+/// configured binary in the report.
 #[must_use]
 pub fn os_isolation_status() -> OsIsolationStatus {
     let path = std::env::var_os("PATH");
