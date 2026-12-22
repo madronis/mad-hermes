@@ -4,7 +4,7 @@
   "upstream_sha_short": "b1645bc40fa6",
   "upstream_utc_date": "2026-12-22T04:45:00Z",
   "crate_count": 17,
-  "tests_listed": 4348,
+  "tests_listed": 4425,
   "tests_ignored": 1,
   "tests_source": "cargo",
   "parity_verified": 61,
