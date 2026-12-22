@@ -11,7 +11,9 @@
 //!
 //! The registry is a typed catalog of names and flags only. The gateway and
 //! its platform inspection commands read the same environment keys directly
-//! from their own secret scopes; they do not consume this registry at runtime.
+//! from their own secret scopes and drive ordering, lookup, webhook paths, and
+//! status reporting from this catalog; descriptor values never include secret
+//! material.
 //!
 //! The canonical order groups the four built-in gateway adapters first (with
 //! Telegram as the sole native bidirectional transport), followed by the five
@@ -388,6 +390,15 @@ impl PlatformRegistry {
         PLATFORMS.iter().find(|descriptor| {
             descriptor.slug == candidate || aliases_for(descriptor.slug).contains(&candidate)
         })
+    }
+
+    /// Alias for [`PlatformRegistry::find`] used by the gateway inspection
+    /// surfaces. Lookup is bounded to [`MAX_PLATFORM_LOOKUP_BYTES`], trims
+    /// surrounding ASCII whitespace, and matches canonical slugs and aliases
+    /// case-insensitively.
+    #[must_use]
+    pub fn lookup(slug_or_alias: &str) -> Option<&'static PlatformDescriptor> {
+        Self::find(slug_or_alias)
     }
 
     /// Platforms in one transport tier, preserving canonical order.

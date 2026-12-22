@@ -1973,6 +1973,8 @@ pub struct GatewayState {
     pub telegram_health: Option<Arc<TelegramPollerHealth>>,
     /// Optional directory containing the built React 19 dashboard (`index.html` + static assets).
     pub web_dist_dir: Option<PathBuf>,
+    /// Optional live outbound platform outbox shared by the HTTP API and cron delivery.
+    pub platform_outbox: Option<Arc<crate::transports::PlatformOutbox>>,
     /// Listener and platform configuration.
     pub config: GatewayConfig,
 }
@@ -2128,6 +2130,8 @@ pub(crate) struct RuntimeState {
     /// Current gateway lifecycle state used for status projection.
     pub(crate) gateway_state: Option<String>,
     web_dist_dir: Option<PathBuf>,
+    /// Optional live outbound platform outbox shared by the HTTP API and cron delivery.
+    pub(crate) platform_outbox: Option<Arc<crate::transports::PlatformOutbox>>,
     pub(crate) hermes_home: Option<PathBuf>,
     /// Explicit workspace root override used by the dashboard files API.
     ///
@@ -2366,6 +2370,84 @@ impl RuntimeState {
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn secrets(&self) -> Option<&SecretScope> {
         Some(self.redaction_secrets.as_ref())
+    }
+
+    /// Whether a platform has live configuration in this runtime.
+    ///
+    /// This is the union of inbound webhook configuration and an active
+    /// outbound transport, so an outbound-only setup still reports the
+    /// platform as configured. Use [`Self::platform_inbound_configured`] when
+    /// the question is specifically whether inbound events can be accepted.
+    ///
+    /// Only boolean presence is derived; no credential value leaves its
+    /// owning field.
+    pub(crate) fn platform_configured(
+        &self,
+        descriptor: &hermes_platforms::PlatformDescriptor,
+    ) -> bool {
+        self.platform_inbound_configured(descriptor)
+            || self
+                .platform_outbox
+                .as_ref()
+                .is_some_and(|outbox| outbox.has_transport(descriptor.slug))
+    }
+
+    /// Whether a platform can accept inbound webhook events in this runtime.
+    ///
+    /// An outbound transport alone (for example LINE with only
+    /// `LINE_CHANNEL_ACCESS_TOKEN` and a placeholder channel secret) must not
+    /// report inbound readiness.
+    ///
+    /// Only boolean presence is derived; no credential value leaves its
+    /// owning field.
+    pub(crate) fn platform_inbound_configured(
+        &self,
+        descriptor: &hermes_platforms::PlatformDescriptor,
+    ) -> bool {
+        let matches_key = |key: &str| {
+            key == descriptor.slug
+                || key
+                    .rsplit_once(':')
+                    .is_some_and(|(_, platform)| platform == descriptor.slug)
+        };
+        if self
+            .configured_platforms
+            .as_ref()
+            .is_some_and(|configured| configured.iter().any(|key| matches_key(key)))
+        {
+            return true;
+        }
+        if self.gateway_platforms.iter().any(|(key, value)| {
+            matches_key(key) && !value.is_null() && value.as_bool() != Some(false)
+        }) {
+            return true;
+        }
+        match descriptor.slug {
+            "telegram" => self.telegram_health.is_some(),
+            "discord" | "slack" | "webhook" => self.webhook_secret.is_some(),
+            "whatsapp" => {
+                self.whatsapp_app_secret.is_some() && self.whatsapp_verify_token.is_some()
+            }
+            "msgraph" => self.msgraph_client_state.is_some(),
+            "matrix" => self.matrix_webhook_token.is_some(),
+            "mattermost" => self.mattermost_webhook_token.is_some(),
+            "signal" => self.signal_webhook_token.is_some(),
+            "google_chat" => self.google_chat_webhook_token.is_some(),
+            "line" => self.line_channel_secret.is_some(),
+            "bluebubbles" => self.bluebubbles_webhook_token.is_some(),
+            "ntfy" => self.ntfy_webhook_token.is_some(),
+            "dingtalk" => self.dingtalk_webhook_token.is_some(),
+            "feishu" => self.feishu_webhook_token.is_some(),
+            "wecom" => self.wecom_webhook_token.is_some(),
+            "weixin" => self.weixin_webhook_token.is_some(),
+            "qq" => self.qq_webhook_token.is_some(),
+            "sms" => self.sms_webhook_token.is_some(),
+            "email" => self.email_webhook_token.is_some(),
+            "irc" => self.irc_webhook_token.is_some(),
+            "simplex" => self.simplex_webhook_token.is_some(),
+            "home_assistant" => self.home_assistant_webhook_token.is_some(),
+            _ => false,
+        }
     }
 
     /// True when the profile home carries an active external drain marker.
@@ -4372,6 +4454,7 @@ fn runtime_from_gateway(
         gateway_running: true,
         gateway_state: Some("running".to_owned()),
         web_dist_dir: state.web_dist_dir.clone(),
+        platform_outbox: state.platform_outbox.clone(),
         hermes_home,
         workspace_root: None,
         config: state.config.clone(),
@@ -11688,6 +11771,7 @@ async fn serve_runtime(
         shutdown.clone(),
     );
     let controls = Arc::clone(&runtime.controls);
+    let platform_outbox = runtime.platform_outbox.clone();
     let router = match a2a {
         Some(a2a) => router_from_runtime_with_a2a(runtime, a2a),
         None => router_from_runtime(runtime),
@@ -11710,6 +11794,9 @@ async fn serve_runtime(
     } else {
         reclaim_task.abort();
         prune_task.abort();
+    }
+    if let Some(outbox) = platform_outbox {
+        outbox.shutdown().await;
     }
     serve_result?;
     Ok(())
@@ -11758,6 +11845,7 @@ pub(crate) struct TestRouterOptions {
     pub(crate) gateway_running: bool,
     pub(crate) gateway_state: Option<String>,
     pub(crate) web_dist_dir: Option<PathBuf>,
+    pub(crate) platform_outbox: Option<Arc<crate::transports::PlatformOutbox>>,
     pub(crate) hermes_home: Option<PathBuf>,
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) store: Option<Arc<StateStore>>,
@@ -11797,6 +11885,7 @@ impl Default for TestRouterOptions {
             gateway_running: true,
             gateway_state: Some("running".to_owned()),
             web_dist_dir: None,
+            platform_outbox: None,
             hermes_home: None,
             workspace_root: None,
             store: None,
@@ -11960,6 +12049,7 @@ fn build_runtime_for_test_with_options(
         gateway_running: options.gateway_running,
         gateway_state: options.gateway_state,
         web_dist_dir: options.web_dist_dir,
+        platform_outbox: options.platform_outbox,
         hermes_home: options.hermes_home,
         workspace_root: options.workspace_root,
         config: options.config,
@@ -12047,6 +12137,7 @@ pub(crate) async fn serve_for_test(
         gateway_running: true,
         gateway_state: Some("running".to_owned()),
         web_dist_dir: None,
+        platform_outbox: None,
         hermes_home: None,
         workspace_root: None,
         config: GatewayConfig::default(),
@@ -12938,6 +13029,7 @@ mod security_hardening_tests {
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
+            platform_outbox: None,
             config: GatewayConfig::default(),
         });
         let router = build_router_with_home(state, hermes_home);
@@ -17985,6 +18077,7 @@ mod tests {
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
+            platform_outbox: None,
             config: GatewayConfig::default(),
         });
         GatewayFixture { state, directory }

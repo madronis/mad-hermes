@@ -574,19 +574,52 @@ impl DeliveryQueue {
         now_epoch_secs: i64,
         sink: &dyn DeliverySink,
     ) -> HermesResult<FlushReport> {
+        self.flush_due_matching(now_epoch_secs, sink, |_| true)
+            .await
+    }
+
+    /// Deliver every due pending item for one of `platforms`.
+    ///
+    /// Platform names are compared ASCII case-insensitively and every other
+    /// platform's pending items are left untouched, so independent delivery
+    /// sinks can share one durable queue without dead-lettering each other's
+    /// items.
+    pub async fn flush_due_for_platforms(
+        &self,
+        now_epoch_secs: i64,
+        sink: &dyn DeliverySink,
+        platforms: &[&str],
+    ) -> HermesResult<FlushReport> {
+        self.flush_due_matching(now_epoch_secs, sink, |item| {
+            platforms
+                .iter()
+                .any(|platform| item.platform.eq_ignore_ascii_case(platform))
+        })
+        .await
+    }
+
+    async fn flush_due_matching<F>(
+        &self,
+        now_epoch_secs: i64,
+        sink: &dyn DeliverySink,
+        include: F,
+    ) -> HermesResult<FlushReport>
+    where
+        F: Fn(&DeliveryItem) -> bool,
+    {
         let _flush_guard = self.flush_gate.lock().await;
         let (pending_reconnect_reports, due) = {
             let state = self.lock_state()?;
             let due: Vec<DeliveryItem> = state
                 .pending
                 .iter()
-                .filter(|item| item.next_attempt_at_epoch_secs <= now_epoch_secs)
+                .filter(|item| item.next_attempt_at_epoch_secs <= now_epoch_secs && include(item))
                 .cloned()
                 .collect();
             let reconnect_reports = state
                 .pending
                 .iter()
-                .filter(|item| item.is_reconnect_report)
+                .filter(|item| item.is_reconnect_report && include(item))
                 .count();
             (reconnect_reports, due)
         };

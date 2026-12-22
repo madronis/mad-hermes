@@ -8975,6 +8975,7 @@ mod tests {
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
+            platform_outbox: None,
             config: GatewayConfig::default(),
         });
         let runtime_controls = runtime_controls_for_gateway(&state);

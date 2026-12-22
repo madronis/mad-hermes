@@ -694,7 +694,11 @@ pub(crate) enum GatewayCommand {
     /// Query the configured gateway's `/healthz` endpoint.
     Health,
     /// List supported chat platforms, pairing status, and delivery ledger telemetry.
-    Platforms,
+    Platforms {
+        /// Restrict output to one canonical slug or alias.
+        #[arg(long, value_name = "SLUG_OR_ALIAS")]
+        platform: Option<String>,
+    },
 }
 
 /// Model Context Protocol commands.

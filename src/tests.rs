@@ -2198,6 +2198,144 @@ mod cli_tests {
             IMPORT_INSTRUCTIONS
         );
     }
+
+    const GATEWAY_PLATFORM_SLUGS: [&str; 23] = [
+        "telegram",
+        "discord",
+        "slack",
+        "webhook",
+        "whatsapp",
+        "msgraph",
+        "matrix",
+        "mattermost",
+        "signal",
+        "google_chat",
+        "line",
+        "bluebubbles",
+        "ntfy",
+        "dingtalk",
+        "feishu",
+        "wecom",
+        "weixin",
+        "qq",
+        "sms",
+        "email",
+        "irc",
+        "simplex",
+        "home_assistant",
+    ];
+
+    #[tokio::test]
+    async fn gateway_platforms_human_renders_every_canonical_descriptor() {
+        let home = tempdir().unwrap();
+        let output = invoke_human(&home, &["gateway", "platforms"]).await;
+        assert!(
+            output.contains("Gateway platforms (canonical registry):"),
+            "{output}"
+        );
+        assert!(output.contains("TRANSPORT_TIER"), "{output}");
+        assert!(output.contains("PARITY"), "{output}");
+        assert!(output.contains("WEBHOOK_PATH"), "{output}");
+        let mut previous = 0;
+        for slug in GATEWAY_PLATFORM_SLUGS {
+            let needle = format!("\n{slug:<16} ");
+            let Some(position) = output.find(&needle) else {
+                panic!("missing canonical platform {slug}: {output}");
+            };
+            assert!(
+                position >= previous,
+                "platform {slug} is not in canonical registry order: {output}"
+            );
+            previous = position;
+        }
+        assert!(output.contains("native_bidirectional"), "{output}");
+        assert!(output.contains("core_webhook"), "{output}");
+        assert!(output.contains("gateway_relay"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn gateway_platforms_json_is_deterministic_and_complete() {
+        let home = tempdir().unwrap();
+        let first = invoke(&home, &["gateway", "platforms"]).await;
+        let second = invoke(&home, &["gateway", "platforms"]).await;
+        assert_eq!(first, second);
+        let report = decoded(&first);
+        assert_eq!(report["count"], 23);
+        let platforms = report["platforms"].as_array().unwrap();
+        assert_eq!(platforms.len(), 23);
+        for (entry, slug) in platforms.iter().zip(GATEWAY_PLATFORM_SLUGS) {
+            assert_eq!(entry["slug"], slug);
+            assert_eq!(entry["platform"], slug);
+            assert!(
+                entry["display_name"]
+                    .as_str()
+                    .is_some_and(|name| !name.is_empty())
+            );
+            assert!(entry["transport_tier"].as_str().is_some());
+            assert!(entry["parity_tier"].as_str().is_some());
+            assert!(entry["webhook_path"].as_str().is_some());
+            assert!(entry["configured"].is_boolean());
+        }
+        assert_eq!(platforms[0]["parity_tier"], "verified");
+        assert_eq!(platforms[1]["parity_tier"], "ported");
+    }
+
+    #[tokio::test]
+    async fn gateway_platforms_platform_alias_and_configured_status() {
+        let home = tempdir().unwrap();
+        let alias = invoke(
+            &home,
+            &["gateway", "platforms", "--platform", "microsoft-teams"],
+        )
+        .await;
+        let report = decoded(&alias);
+        assert_eq!(report["count"], 1);
+        assert_eq!(report["selected"], "msgraph");
+        let platforms = report["platforms"].as_array().unwrap();
+        assert_eq!(platforms.len(), 1);
+        assert_eq!(platforms[0]["slug"], "msgraph");
+        assert_eq!(platforms[0]["display_name"], "Microsoft Teams");
+
+        let mut secrets = SecretScope::load(&home.path().join(".env"), false).unwrap();
+        secrets
+            .set("LINE_CHANNEL_SECRET", "cli-line-secret-sentinel")
+            .unwrap();
+        secrets.save_atomic().unwrap();
+        let raw = invoke(&home, &["gateway", "platforms"]).await;
+        assert!(!raw.contains("cli-line-secret-sentinel"), "{raw}");
+        let report = decoded(&raw);
+        let line = report["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["slug"] == "line")
+            .unwrap();
+        assert_eq!(line["configured"], true);
+    }
+
+    #[tokio::test]
+    async fn gateway_platforms_unknown_platform_fails_closed() {
+        let home = tempdir().unwrap();
+        let error = invoke_result(
+            &home,
+            &["gateway", "platforms", "--platform", "not-a-platform"],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("unknown platform"),
+            "unexpected error: {error}"
+        );
+        let overlong = "a".repeat(65);
+        assert!(
+            invoke_result(
+                &home,
+                &["gateway", "platforms", "--platform", overlong.as_str()],
+            )
+            .await
+            .is_err()
+        );
+    }
 }
 
 /// Driver and approval-broker tests for the interactive terminal surface.
@@ -3736,6 +3874,7 @@ mod r5_remediation_tests {
             approval_broker: Some(Arc::clone(&approval_broker)),
             telegram_health: None,
             web_dist_dir: None,
+            platform_outbox: None,
             config: GatewayConfig {
                 bind: "127.0.0.1".to_owned(),
                 port,

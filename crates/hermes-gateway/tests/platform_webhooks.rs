@@ -154,6 +154,7 @@ impl RouterFixture {
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
+            platform_outbox: None,
             config: GatewayConfig {
                 allow_from: vec![
                     "whatsapp:15550001".to_owned(),

@@ -20,13 +20,17 @@ use hermes_core::{
     DEFAULT_PROFILE, HermesConfig, HermesError, HermesResult, Message, SecretScope, SessionId,
     validate_profile_name,
 };
+use hermes_platforms::{
+    MAX_PLATFORM_LOOKUP_BYTES, PlatformDescriptor, PlatformRegistry, PlatformRuntimeStatus,
+};
 use hermes_security::Redactor;
 use hermes_storage::{CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, StateStore};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::detached::{DetachedDeliveryOutcome, DetachedDeliveryRequest, DetachedDisplayKind};
 use crate::server::RuntimeState;
+use crate::transports::{MAX_OUTBOX_PENDING, OutboundEnqueueError, OutboundPlatformMessage};
 
 /// Maximum JSON request body accepted by dashboard mutation routes.
 const DASHBOARD_BODY_LIMIT_BYTES: usize = 16 * 1024;
@@ -87,6 +91,14 @@ const MAX_MEMORY_TAG_BYTES: usize = 48;
 const MAX_MEMORY_QUERY_BYTES: usize = 256;
 /// Maximum accepted model identifier length in bytes.
 const MAX_MODEL_NAME_BYTES: usize = 128;
+/// Maximum accepted outbound destination length in bytes.
+const MAX_PLATFORM_OUTBOX_DESTINATION_BYTES: usize = 256;
+/// Maximum accepted outbound message text length in bytes.
+const MAX_PLATFORM_OUTBOX_TEXT_BYTES: usize = 12 * 1024;
+/// Maximum accepted outbound reply-token length in bytes.
+const MAX_PLATFORM_OUTBOX_REPLY_TOKEN_BYTES: usize = 1_024;
+/// Maximum accepted outbound thread identifier length in bytes.
+const MAX_PLATFORM_OUTBOX_THREAD_BYTES: usize = 256;
 /// Maximum number of skills returned by `GET /v1/skills`.
 const MAX_SKILLS_CATALOG: usize = 500;
 /// Maximum characters retained per skill name or category in `GET /v1/skills`.
@@ -173,6 +185,8 @@ pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
         .route("/api/memory/search", get(search_memory))
         .route("/api/memory/{scope}/{key}", delete(delete_memory))
         .route("/api/pairing", get(pairing_status))
+        .route("/api/platforms", get(list_platforms))
+        .route("/api/platforms/outbox", post(enqueue_platform_outbox))
         .merge(files_api::files_routes())
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -230,6 +244,19 @@ struct CreateJobRequest {
     prompt: String,
     platform: Option<String>,
     target: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PlatformOutboxRequest {
+    platform: String,
+    #[serde(alias = "target", alias = "to")]
+    destination: String,
+    #[serde(alias = "message", alias = "body")]
+    text: String,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    reply_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -692,6 +719,8 @@ async fn capabilities() -> Response {
                 "/api/memory/search",
                 "/api/memory/{scope}/{key}",
                 "/api/pairing",
+                "/api/platforms",
+                "/api/platforms/outbox",
                 "/api/files",
                 "/api/files/read",
                 "/api/files/upload",
@@ -706,6 +735,8 @@ async fn capabilities() -> Response {
                 "memory_api": true,
                 "memory_search": true,
                 "pairing_status": true,
+                "platforms_api": true,
+                "platforms_outbox": true,
                 "jobs_crud": true,
                 "jobs_run": true,
                 "config_api": true,
@@ -2046,6 +2077,240 @@ fn pairing_summary(state: &RuntimeState) -> PairingStatusResponse {
     PairingStatusResponse {
         tracked_senders: guard.tracked_sender_count(),
         locked: guard.is_locked(),
+    }
+}
+
+fn platform_runtime_status(
+    descriptor: &PlatformDescriptor,
+    configured: bool,
+    outbound_transport_active: bool,
+) -> PlatformRuntimeStatus {
+    let mut status = descriptor.default_runtime_status();
+    if configured {
+        status = status.max(PlatformRuntimeStatus::Configured);
+    }
+    if outbound_transport_active {
+        status = status.max(PlatformRuntimeStatus::Running);
+    }
+    status
+}
+
+fn platform_outbound_transport_label(slug: &str) -> Option<&'static str> {
+    match slug {
+        "whatsapp" => Some("whatsapp_cloud"),
+        "line" => Some("line_messaging"),
+        _ => None,
+    }
+}
+
+async fn list_platforms(State(state): State<Arc<RuntimeState>>) -> Response {
+    let outbox = state.platform_outbox.as_ref();
+    let active_transports =
+        outbox.map_or_else(Vec::new, |outbox| outbox.active_transport_platforms());
+    let platforms: Vec<Value> = PlatformRegistry::all()
+        .iter()
+        .map(|descriptor| {
+            let outbound_transport_active =
+                outbox.is_some_and(|outbox| outbox.has_transport(descriptor.slug));
+            let inbound_ready = state.platform_inbound_configured(descriptor);
+            let configured = state.platform_configured(descriptor);
+            let runtime_status =
+                platform_runtime_status(descriptor, configured, outbound_transport_active);
+            json!({
+                "slug": descriptor.slug,
+                "platform": descriptor.slug,
+                "display_name": descriptor.display_name,
+                "webhook_path": descriptor.webhook_path,
+                "tier": descriptor.tier,
+                "transport_tier": descriptor.tier.as_str(),
+                "capabilities": descriptor.capabilities,
+                "default_parity_tier": descriptor.default_parity_tier,
+                "parity_tier": descriptor.default_parity_tier.as_str(),
+                "required_secret_keys": descriptor.required_secret_keys,
+                "outbound_config_keys": descriptor.outbound_config_keys,
+                "configured": configured,
+                "runtime_status": runtime_status,
+                "ready": runtime_status.is_at_least(PlatformRuntimeStatus::Configured),
+                "inbound_ready": inbound_ready,
+                "outbound_ready": outbound_transport_active,
+                "outbound_transport_active": outbound_transport_active,
+                "outbound_transport": platform_outbound_transport_label(descriptor.slug)
+                    .filter(|_| outbound_transport_active),
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "count": platforms.len(),
+            "platforms": platforms,
+            "outbox": {
+                "enabled": outbox.is_some(),
+                "pending_capacity": MAX_OUTBOX_PENDING,
+                "transports": active_transports,
+                "whatsapp_cloud": outbox.is_some_and(|outbox| outbox.has_transport("whatsapp")),
+                "whatsapp_cloud_active": outbox.is_some_and(|outbox| outbox.has_transport("whatsapp")),
+                "line_messaging": outbox.is_some_and(|outbox| outbox.has_transport("line")),
+                "line_messaging_active": outbox.is_some_and(|outbox| outbox.has_transport("line")),
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn platform_outbox_error(
+    status: StatusCode,
+    code: &'static str,
+    message: &'static str,
+    retryable: bool,
+) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "message": message,
+                "code": code,
+                "retryable": retryable,
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn valid_platform_target(value: &str, max_bytes: usize) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty() && trimmed.len() <= max_bytes && !trimmed.chars().any(char::is_control)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn enqueue_platform_outbox(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
+    if let Err(response) = enforce_managed_write(&state) {
+        return response;
+    }
+    let Ok(request) = serde_json::from_slice::<PlatformOutboxRequest>(&body) else {
+        return platform_outbox_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid JSON request body",
+            false,
+        );
+    };
+    if request.platform.len() > MAX_PLATFORM_LOOKUP_BYTES {
+        return platform_outbox_error(
+            StatusCode::BAD_REQUEST,
+            "unknown_platform",
+            "Unknown platform",
+            false,
+        );
+    }
+    let Some(descriptor) = PlatformRegistry::find(&request.platform) else {
+        return platform_outbox_error(
+            StatusCode::BAD_REQUEST,
+            "unknown_platform",
+            "Unknown platform",
+            false,
+        );
+    };
+    if !valid_platform_target(&request.destination, MAX_PLATFORM_OUTBOX_DESTINATION_BYTES) {
+        return platform_outbox_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_destination",
+            "Invalid destination",
+            false,
+        );
+    }
+    if request.text.is_empty()
+        || request.text.len() > MAX_PLATFORM_OUTBOX_TEXT_BYTES
+        || request.text.contains('\0')
+    {
+        return platform_outbox_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_text",
+            "Invalid message text",
+            false,
+        );
+    }
+    if request.reply_token.as_deref().is_some_and(|token| {
+        token.trim().is_empty()
+            || token.len() > MAX_PLATFORM_OUTBOX_REPLY_TOKEN_BYTES
+            || token.chars().any(char::is_control)
+    }) {
+        return platform_outbox_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_reply_token",
+            "Invalid reply token",
+            false,
+        );
+    }
+    if request.thread_id.as_deref().is_some_and(|thread| {
+        thread.trim().is_empty()
+            || thread.len() > MAX_PLATFORM_OUTBOX_THREAD_BYTES
+            || thread.chars().any(char::is_control)
+    }) {
+        return platform_outbox_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_thread",
+            "Invalid thread identifier",
+            false,
+        );
+    }
+    let Some(outbox) = state.platform_outbox.as_ref() else {
+        return platform_outbox_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "outbox_unavailable",
+            "Platform outbox is not available",
+            true,
+        );
+    };
+    if !outbox.has_transport(descriptor.slug) {
+        return platform_outbox_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "platform_unconfigured",
+            "Platform outbound transport is not configured",
+            false,
+        );
+    }
+
+    let mut message = OutboundPlatformMessage::new(
+        descriptor.slug,
+        request.destination.trim(),
+        request.text.as_str(),
+    );
+    if let Some(thread_id) = request.thread_id {
+        message = message.with_thread_id(thread_id.trim());
+    }
+    if let Some(reply_token) = request.reply_token {
+        message = message.with_reply_token(reply_token.trim());
+    }
+    let idempotency_key = message.idempotency_key().to_owned();
+    match outbox.try_enqueue_configured(message) {
+        Ok(_receipt) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "accepted",
+                "platform": descriptor.slug,
+                "idempotency_key": idempotency_key,
+            })),
+        )
+            .into_response(),
+        Err(OutboundEnqueueError::QueueFull) => platform_outbox_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "outbox_full",
+            "Platform outbox is full",
+            true,
+        ),
+        Err(OutboundEnqueueError::Unconfigured) => platform_outbox_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "platform_unconfigured",
+            "Platform outbound transport is not configured",
+            false,
+        ),
+        Err(OutboundEnqueueError::UnknownPlatform) => platform_outbox_error(
+            StatusCode::BAD_REQUEST,
+            "unknown_platform",
+            "Unknown platform",
+            false,
+        ),
     }
 }
 

@@ -112,6 +112,7 @@ impl Fixture {
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
+            platform_outbox: None,
             config: GatewayConfig {
                 bind: "127.0.0.1".to_owned(),
                 port: 0,

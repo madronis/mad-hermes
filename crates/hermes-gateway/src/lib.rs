@@ -71,9 +71,10 @@ pub use telegram_poller::{
     TelegramVoiceTranscriber,
 };
 pub use transports::{
-    LineMessagingOutTransport, MAX_OUTBOUND_RESPONSE_BYTES, MAX_OUTBOX_ATTEMPTS,
-    MAX_OUTBOX_PENDING, OUTBOX_SEND_TIMEOUT, OutboundDeliveryReceipt, OutboundError,
-    OutboundPlatformMessage, OutboundTransport, PlatformOutbox, WhatsAppCloudOutTransport,
+    DEFAULT_SHUTDOWN_TIMEOUT, LineMessagingOutTransport, MAX_OUTBOUND_RESPONSE_BYTES,
+    MAX_OUTBOX_ATTEMPTS, MAX_OUTBOX_PENDING, OUTBOX_CRON_RECEIPT_TIMEOUT, OUTBOX_SEND_TIMEOUT,
+    OutboundDeliveryReceipt, OutboundEnqueueError, OutboundError, OutboundPlatformMessage,
+    OutboundTransport, PlatformOutbox, PlatformOutboxCronSink, WhatsAppCloudOutTransport,
 };
 
 /// Crate semantic version.
@@ -1881,6 +1882,7 @@ mod tests {
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
+            platform_outbox: None,
             config,
         });
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1953,6 +1955,7 @@ mod tests {
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
+            platform_outbox: None,
             config: GatewayConfig::default(),
         });
         let router = build_router(state);

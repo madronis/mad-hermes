@@ -117,6 +117,7 @@ impl WsFixture {
             approval_broker: None,
             telegram_health: None,
             web_dist_dir: None,
+            platform_outbox: None,
             config: GatewayConfig::default(),
         });
         let router = match streaming_chunks {

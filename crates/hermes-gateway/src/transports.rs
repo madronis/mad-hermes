@@ -20,12 +20,18 @@
 //! 4. **outbox** — `PlatformOutbox::shutdown` tears down the sender and waits
 //!    for the worker to finish every queued item within a five-second budget.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, SecretScope};
-use hermes_platforms::{LineMessagingTransport, PlatformAdapter, WhatsAppCloudTransport};
+use hermes_cron::{DeliveryFuture, DeliveryItem, DeliveryOutcome, DeliverySink};
+use hermes_platforms::{
+    LineConfig, LineMessagingTransport, PlatformAdapter, PlatformRegistry, WhatsAppCloudTransport,
+    WhatsAppConfig,
+};
 use hermes_security::Redactor;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -50,8 +56,16 @@ pub const MAX_OUTBOUND_RESPONSE_BYTES: usize = 64 * 1024;
 /// bounded outbox channel.
 const MAX_OUTBOUND_MESSAGE_BYTES: usize = 256 * 1024;
 
-/// Drain budget for [`PlatformOutbox::shutdown`].
-const OUTBOX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default drain budget for [`PlatformOutbox::shutdown`].
+///
+/// Callers that must coordinate an in-flight delivery (for example the cron
+/// delivery pump) should read this value instead of hard-coding a timeout so
+/// their join budget stays strictly greater than the outbox drain budget.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time a cron delivery sink waits for one outbox receipt, covering
+/// all internal attempts, per-send timeouts, and backoff.
+pub const OUTBOX_CRON_RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Backoff base in milliseconds; doubles each retry.
 const BACKOFF_BASE_MS: u64 = 100;
@@ -176,6 +190,8 @@ pub enum OutboundDeliveryReceipt {
     Failed {
         /// HTTP status, when available.
         status: Option<u16>,
+        /// Whether the outbox classified the failure as transient.
+        retryable: bool,
         /// Bounded error detail (credentials already scrubbed).
         message: String,
         /// One-based attempt count.
@@ -184,6 +200,41 @@ pub enum OutboundDeliveryReceipt {
     /// The outbox channel was saturated and the message was dropped.
     RejectedFull,
 }
+
+/// Deterministic refusal from [`PlatformOutbox::try_enqueue_configured`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboundEnqueueError {
+    /// The requested platform slug or alias is not in the canonical registry.
+    UnknownPlatform,
+    /// No outbound transport is active for the requested platform.
+    Unconfigured,
+    /// The bounded outbox channel is full or the worker has been shut down.
+    QueueFull,
+}
+
+impl OutboundEnqueueError {
+    /// Stable lowercase machine-readable code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::UnknownPlatform => "unknown_platform",
+            Self::Unconfigured => "platform_unconfigured",
+            Self::QueueFull => "outbox_full",
+        }
+    }
+}
+
+impl std::fmt::Display for OutboundEnqueueError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnknownPlatform => "unknown platform",
+            Self::Unconfigured => "platform outbound transport is not configured",
+            Self::QueueFull => "platform outbox is full",
+        })
+    }
+}
+
+impl std::error::Error for OutboundEnqueueError {}
 
 /// Structured error returned by [`OutboundTransport::deliver`].
 ///
@@ -342,11 +393,13 @@ struct OutboundEnvelope {
 
 /// A bounded, background-drained outbox for outbound platform messages.
 pub struct PlatformOutbox {
-    /// Sender half of the bounded channel (held as `Option` so `shutdown`
-    /// can take it).
-    sender: Option<mpsc::Sender<OutboundEnvelope>>,
-    /// Background worker join handle.
-    worker: Option<tokio::task::JoinHandle<()>>,
+    /// Sender half of the bounded channel (held as `Option` so shutdown can
+    /// close it exactly once even when the outbox is shared through an `Arc`).
+    sender: StdMutex<Option<mpsc::Sender<OutboundEnvelope>>>,
+    /// Background worker join handle, taken by the first shutdown caller.
+    worker: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Preconfigured transports keyed by canonical registry slug.
+    transports: BTreeMap<String, Arc<dyn OutboundTransport>>,
 }
 
 impl PlatformOutbox {
@@ -358,9 +411,136 @@ impl PlatformOutbox {
         let (sender, receiver) = mpsc::channel::<OutboundEnvelope>(MAX_OUTBOX_PENDING);
         let worker = tokio::spawn(Self::run_worker(receiver, scope));
         Self {
-            sender: Some(sender),
-            worker: Some(worker),
+            sender: StdMutex::new(Some(sender)),
+            worker: tokio::sync::Mutex::new(Some(worker)),
+            transports: BTreeMap::new(),
         }
+    }
+
+    /// Attach one preconfigured outbound transport.
+    ///
+    /// The transport is keyed by its canonical [`PlatformRegistry`] slug, so
+    /// callers can enqueue by slug or alias through
+    /// [`PlatformOutbox::try_enqueue_configured`]. Unknown platform labels are
+    /// ignored rather than widening the accepted transport surface.
+    #[must_use]
+    pub fn with_transport(mut self, transport: Arc<dyn OutboundTransport>) -> Self {
+        if let Some(descriptor) = PlatformRegistry::find(transport.platform()) {
+            self.transports
+                .insert(descriptor.slug.to_owned(), transport);
+        }
+        self
+    }
+
+    /// Attach several preconfigured transports.
+    #[must_use]
+    pub fn with_transports(
+        mut self,
+        transports: impl IntoIterator<Item = Arc<dyn OutboundTransport>>,
+    ) -> Self {
+        for transport in transports {
+            self = self.with_transport(transport);
+        }
+        self
+    }
+
+    /// Build a live outbox from the active secret scope when WhatsApp Cloud
+    /// and/or LINE outbound credentials are present.
+    ///
+    /// WhatsApp requires `WHATSAPP_PHONE_NUMBER_ID` plus either
+    /// `WHATSAPP_ACCESS_TOKEN` or `WHATSAPP_TOKEN`; LINE requires
+    /// `LINE_CHANNEL_ACCESS_TOKEN`. The inbound-only WhatsApp app secret and
+    /// verify token and the LINE channel secret are used when present, with a
+    /// fixed non-secret outbound-only placeholder when absent. Returns `None`
+    /// when neither transport is configured.
+    pub fn from_secret_scope(secrets: &SecretScope) -> HermesResult<Option<Self>> {
+        let mut transports: Vec<Arc<dyn OutboundTransport>> = Vec::new();
+
+        let whatsapp_phone = scoped_secret(secrets, "WHATSAPP_PHONE_NUMBER_ID");
+        let whatsapp_token = scoped_secret(secrets, "WHATSAPP_ACCESS_TOKEN")
+            .or_else(|| scoped_secret(secrets, "WHATSAPP_TOKEN"));
+        if let (Some(phone), Some(token)) = (whatsapp_phone, whatsapp_token) {
+            let app_secret = scoped_secret(secrets, "WHATSAPP_APP_SECRET")
+                .unwrap_or_else(|| Zeroizing::new(OUTBOUND_ONLY_PLACEHOLDER.to_owned()));
+            let verify_token = scoped_secret(secrets, "WHATSAPP_VERIFY_TOKEN")
+                .unwrap_or_else(|| Zeroizing::new(OUTBOUND_ONLY_PLACEHOLDER.to_owned()));
+            let config = WhatsAppConfig::new(
+                phone.as_str(),
+                token.as_str(),
+                app_secret.as_str(),
+                verify_token.as_str(),
+            )?;
+            transports.push(Arc::new(WhatsAppCloudOutTransport::new(config)?));
+        }
+
+        if let Some(token) = scoped_secret(secrets, "LINE_CHANNEL_ACCESS_TOKEN") {
+            let channel_secret = scoped_secret(secrets, "LINE_CHANNEL_SECRET")
+                .unwrap_or_else(|| Zeroizing::new(OUTBOUND_ONLY_PLACEHOLDER.to_owned()));
+            let config = LineConfig::new(token.as_str(), channel_secret.as_str())?;
+            transports.push(Arc::new(LineMessagingOutTransport::new(config)?));
+        }
+
+        if transports.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self::new(secrets.clone()).with_transports(transports)))
+    }
+
+    /// Whether an outbound transport is active for a canonical slug or alias.
+    #[must_use]
+    pub fn has_transport(&self, slug_or_alias: &str) -> bool {
+        PlatformRegistry::find(slug_or_alias)
+            .is_some_and(|descriptor| self.transports.contains_key(descriptor.slug))
+    }
+
+    /// Whether the WhatsApp Cloud outbound transport is active.
+    #[must_use]
+    pub fn whatsapp_cloud_active(&self) -> bool {
+        self.has_transport("whatsapp")
+    }
+
+    /// Whether the LINE Messaging outbound transport is active.
+    #[must_use]
+    pub fn line_messaging_active(&self) -> bool {
+        self.has_transport("line")
+    }
+
+    /// Borrow one configured transport by canonical slug or alias.
+    #[must_use]
+    pub fn transport_for(&self, slug_or_alias: &str) -> Option<Arc<dyn OutboundTransport>> {
+        let descriptor = PlatformRegistry::find(slug_or_alias)?;
+        self.transports.get(descriptor.slug).map(Arc::clone)
+    }
+
+    /// Canonical slugs with an active outbound transport, in registry order
+    /// for stable JSON and table output.
+    #[must_use]
+    pub fn active_transport_platforms(&self) -> Vec<String> {
+        PlatformRegistry::all()
+            .iter()
+            .filter(|descriptor| self.transports.contains_key(descriptor.slug))
+            .map(|descriptor| descriptor.slug.to_owned())
+            .collect()
+    }
+
+    /// Non-blocking enqueue using the transport preconfigured for the
+    /// message's platform slug or alias.
+    ///
+    /// The message platform is canonicalized before it reaches the transport.
+    pub fn try_enqueue_configured(
+        &self,
+        mut message: OutboundPlatformMessage,
+    ) -> Result<mpsc::Receiver<OutboundDeliveryReceipt>, OutboundEnqueueError> {
+        let descriptor = PlatformRegistry::find(message.platform())
+            .ok_or(OutboundEnqueueError::UnknownPlatform)?;
+        let transport = self
+            .transports
+            .get(descriptor.slug)
+            .map(Arc::clone)
+            .ok_or(OutboundEnqueueError::Unconfigured)?;
+        descriptor.slug.clone_into(&mut message.platform);
+        self.try_enqueue(message, transport)
+            .map_err(|_| OutboundEnqueueError::QueueFull)
     }
 
     /// Non-blocking enqueue.
@@ -379,7 +559,11 @@ impl PlatformOutbox {
             transport,
             reply_tx: Some(reply_tx),
         };
-        match &self.sender {
+        let sender = match self.sender.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match sender.as_ref() {
             Some(sender) => {
                 if sender.try_send(envelope).is_ok() {
                     Ok(reply_rx)
@@ -391,9 +575,22 @@ impl PlatformOutbox {
         }
     }
 
+    /// Drain budget used by [`PlatformOutbox::shutdown`].
+    ///
+    /// Exposed so shutdown coordinators can size their own join deadline
+    /// strictly above the outbox drain budget.
+    #[must_use]
+    pub const fn shutdown_timeout() -> Duration {
+        DEFAULT_SHUTDOWN_TIMEOUT
+    }
+
     /// Drain remaining items and join the worker within the shutdown budget.
-    pub async fn shutdown(self) {
-        let _ = self.shutdown_with_timeout(OUTBOX_SHUTDOWN_TIMEOUT).await;
+    ///
+    /// The method takes `&self` so it can be invoked through
+    /// `Arc<PlatformOutbox>` during graceful gateway shutdown. It is
+    /// idempotent; concurrent or repeated callers observe the same drain.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_with_timeout(Self::shutdown_timeout()).await;
     }
 
     /// Drain remaining items and join the worker within `timeout`.
@@ -401,11 +598,17 @@ impl PlatformOutbox {
     /// Returns `true` when the worker drained and joined cleanly before the
     /// deadline, or `false` when it was aborted on the deadline and then
     /// joined so no detached task is left running.
-    pub(crate) async fn shutdown_with_timeout(mut self, timeout: Duration) -> bool {
-        self.sender.take();
-        let Some(mut worker) = self.worker.take() else {
+    pub(crate) async fn shutdown_with_timeout(&self, timeout: Duration) -> bool {
+        let sender = match self.sender.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        drop(sender);
+        let mut worker_guard = self.worker.lock().await;
+        let Some(mut worker) = worker_guard.take() else {
             return true;
         };
+        drop(worker_guard);
         match tokio::time::timeout(timeout, &mut worker).await {
             Ok(Ok(())) => true,
             Ok(Err(_)) => false,
@@ -432,6 +635,7 @@ impl PlatformOutbox {
 
             let mut receipt = OutboundDeliveryReceipt::Failed {
                 status: None,
+                retryable: false,
                 message: "worker drained without delivery attempt".to_owned(),
                 attempts: 0,
             };
@@ -462,6 +666,7 @@ impl PlatformOutbox {
                         let safe_message = error.scoped_message(&scope);
                         receipt = OutboundDeliveryReceipt::Failed {
                             status: error.status(),
+                            retryable: error.is_retryable(),
                             message: safe_message,
                             attempts: attempt + 1,
                         };
@@ -472,6 +677,7 @@ impl PlatformOutbox {
                     Err(_) => {
                         receipt = OutboundDeliveryReceipt::Failed {
                             status: None,
+                            retryable: true,
                             message: "send timeout".to_owned(),
                             attempts: attempt + 1,
                         };
@@ -489,6 +695,85 @@ impl PlatformOutbox {
                 let _ = reply_tx.send(receipt).await;
             }
         }
+    }
+}
+
+/// Fixed non-secret stand-in for inbound-only credentials that an
+/// outbound-only transport constructor requires.
+const OUTBOUND_ONLY_PLACEHOLDER: &str = "hermes-outbound-only-placeholder";
+
+/// Read one trimmed, non-empty scalar from a secret scope without exposing the
+/// value outside a zeroizing buffer.
+fn scoped_secret(secrets: &SecretScope, key: &str) -> Option<Zeroizing<String>> {
+    secrets
+        .get(key)
+        .map(|value| Zeroizing::new(value.trim().to_owned()))
+        .filter(|value| !value.is_empty())
+}
+
+/// Cron delivery sink that routes WhatsApp Cloud and LINE targets through a
+/// live [`PlatformOutbox`].
+pub struct PlatformOutboxCronSink {
+    outbox: Arc<PlatformOutbox>,
+}
+
+impl PlatformOutboxCronSink {
+    /// Construct a sink over a shared live outbox.
+    #[must_use]
+    pub fn new(outbox: Arc<PlatformOutbox>) -> Self {
+        Self { outbox }
+    }
+}
+
+impl DeliverySink for PlatformOutboxCronSink {
+    fn deliver(&self, item: &DeliveryItem) -> DeliveryFuture<'_> {
+        let outbox = Arc::clone(&self.outbox);
+        let platform = item.platform.clone();
+        let target = item.target.clone();
+        let payload = item.payload.clone();
+        Box::pin(async move {
+            let Some(descriptor) = PlatformRegistry::find(&platform) else {
+                return DeliveryOutcome::PermanentError("unknown platform".to_owned());
+            };
+            if !matches!(descriptor.slug, "whatsapp" | "line") {
+                return DeliveryOutcome::PermanentError(
+                    "cron delivery sink does not handle this platform".to_owned(),
+                );
+            }
+            let message = OutboundPlatformMessage::new(descriptor.slug, target, payload);
+            let mut receipt = match outbox.try_enqueue_configured(message) {
+                Ok(receiver) => receiver,
+                Err(OutboundEnqueueError::QueueFull) => {
+                    return DeliveryOutcome::RetryableError("platform outbox is full".to_owned());
+                }
+                Err(OutboundEnqueueError::Unconfigured) => {
+                    return DeliveryOutcome::PermanentError(
+                        "platform outbound transport is not configured".to_owned(),
+                    );
+                }
+                Err(OutboundEnqueueError::UnknownPlatform) => {
+                    return DeliveryOutcome::PermanentError("unknown platform".to_owned());
+                }
+            };
+            match tokio::time::timeout(OUTBOX_CRON_RECEIPT_TIMEOUT, receipt.recv()).await {
+                Ok(Some(OutboundDeliveryReceipt::Sent { .. })) => DeliveryOutcome::Delivered,
+                Ok(Some(OutboundDeliveryReceipt::Failed {
+                    retryable, message, ..
+                })) if retryable => DeliveryOutcome::RetryableError(message),
+                Ok(Some(OutboundDeliveryReceipt::Failed { message, .. })) => {
+                    DeliveryOutcome::PermanentError(message)
+                }
+                Ok(Some(OutboundDeliveryReceipt::RejectedFull)) => {
+                    DeliveryOutcome::RetryableError("platform outbox is full".to_owned())
+                }
+                Ok(None) => DeliveryOutcome::RetryableError(
+                    "platform outbox closed without a delivery receipt".to_owned(),
+                ),
+                Err(_) => DeliveryOutcome::RetryableError(
+                    "platform outbox delivery receipt timed out".to_owned(),
+                ),
+            }
+        })
     }
 }
 

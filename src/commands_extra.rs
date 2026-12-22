@@ -22,8 +22,8 @@ use hermes_media::{
 };
 use hermes_platforms::{
     DeliveryLedger, MAX_LEDGER_ENTRIES, MatrixAdapter, MatrixConfig, MattermostAdapter,
-    MattermostConfig, MsGraphAdapter, MsGraphConfig, NtfyAdapter, NtfyConfig, SignalAdapter,
-    SignalConfig, WhatsAppAdapter, WhatsAppConfig,
+    MattermostConfig, MsGraphAdapter, MsGraphConfig, NtfyAdapter, NtfyConfig, PlatformDescriptor,
+    PlatformRegistry, SignalAdapter, SignalConfig, WhatsAppAdapter, WhatsAppConfig,
 };
 use hermes_security::{PairingGate, SsrfPolicy};
 use serde_json::{Value, json};
@@ -1498,29 +1498,29 @@ fn count_assets(assets_dir: &Path) -> usize {
     })
 }
 
-/// Dispatch `hermes gateway platforms` listing every mounted chat-platform route,
-/// pairing readiness, and `DeliveryLedger` state.
-pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()> {
+/// Dispatch `hermes gateway platforms` listing every canonical chat platform
+/// from [`PlatformRegistry`], pairing readiness, and `DeliveryLedger` state.
+///
+/// `selected_platform` accepts a bounded, case-insensitive canonical slug or
+/// alias. Unknown values fail closed before any inspection work.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run_gateway_platforms(
+    cli: &Cli,
+    selected_platform: Option<&str>,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
     let config = environment.effective_config(cli)?;
-
-    let whatsapp_status = inspect_whatsapp(&environment.secrets);
-    let msgraph_status = inspect_msgraph(&environment.secrets);
-    let ntfy_status = inspect_ntfy(&environment.secrets);
-    let matrix_status = inspect_matrix(&environment.secrets);
-    let mattermost_status = inspect_mattermost(&environment.secrets);
-    let signal_status = inspect_signal(&environment.secrets);
 
     let ledger_path = environment.home.root().join("delivery-ledger.json");
     let (ledger, persisted) = load_delivery_ledger(&ledger_path)?;
 
-    let platforms = vec![
+    let inspected = vec![
         json!({
             "platform": "telegram",
             "crate": "hermes-gateway",
             "webhook": "POST /webhooks/telegram",
             "route": "POST /webhooks/telegram",
-            "configured": environment.secrets.get("TELEGRAM_BOT_TOKEN").is_some(),
             "auth": "HMAC-SHA256 + PairingGate",
         }),
         json!({
@@ -1528,7 +1528,6 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
             "crate": "hermes-gateway",
             "webhook": "POST /webhooks/discord",
             "route": "POST /webhooks/discord",
-            "configured": environment.secrets.get("DISCORD_BOT_TOKEN").is_some(),
             "auth": "HMAC-SHA256 + PairingGate",
         }),
         json!({
@@ -1536,23 +1535,21 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
             "crate": "hermes-gateway",
             "webhook": "POST /webhooks/slack",
             "route": "POST /webhooks/slack",
-            "configured": environment.secrets.get("SLACK_BOT_TOKEN").is_some(),
             "auth": "HMAC-SHA256 + PairingGate",
         }),
-        whatsapp_status,
-        msgraph_status,
+        inspect_whatsapp(&environment.secrets),
+        inspect_msgraph(&environment.secrets),
         json!({
             "platform": "webhook",
             "crate": "hermes-gateway",
             "webhook": "POST /webhooks/webhook",
             "route": "POST /webhooks/webhook",
-            "configured": environment.secrets.get("HERMES_GATEWAY_WEBHOOK_SECRET").is_some(),
             "auth": "HMAC-SHA256 + PairingGate",
         }),
-        ntfy_status,
-        matrix_status,
-        mattermost_status,
-        signal_status,
+        inspect_ntfy(&environment.secrets),
+        inspect_matrix(&environment.secrets),
+        inspect_mattermost(&environment.secrets),
+        inspect_signal(&environment.secrets),
         inspect_line(&environment.secrets),
         inspect_bluebubbles(&environment.secrets),
         inspect_email(&environment.secrets),
@@ -1568,8 +1565,63 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
         inspect_simplex(&environment.secrets),
     ];
 
+    let selected = match selected_platform {
+        Some(raw) => Some(PlatformRegistry::lookup(raw).ok_or_else(|| {
+            let safe = redact_display_text(
+                &raw.chars()
+                    .filter(|character| !character.is_control())
+                    .take(64)
+                    .collect::<String>(),
+                &environment.secrets,
+            );
+            HermesError::NotFound(format!(
+                "unknown platform '{safe}'; run `hermes gateway platforms` to list registered slugs"
+            ))
+        })?),
+        None => None,
+    };
+
+    let descriptors: Vec<&PlatformDescriptor> = selected.map_or_else(
+        || PlatformRegistry::all().iter().collect(),
+        |descriptor| vec![descriptor],
+    );
+    let mut platforms = Vec::with_capacity(descriptors.len());
+    for descriptor in descriptors {
+        let mut entry = inspected
+            .iter()
+            .find(|entry| entry["platform"].as_str() == Some(descriptor.slug))
+            .cloned()
+            .unwrap_or_else(|| {
+                json!({
+                    "platform": descriptor.slug,
+                    "crate": "hermes-platforms",
+                    "webhook": Value::Null,
+                    "route": descriptor.webhook_path,
+                })
+            });
+        let legacy_configured = entry["configured"].as_bool().unwrap_or(false);
+        let has_validation_error = !entry["validation_error"].is_null();
+        let configured = !has_validation_error
+            && (legacy_configured || descriptor_configured(descriptor, &environment.secrets));
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("platform".to_owned(), json!(descriptor.slug));
+            object.insert("slug".to_owned(), json!(descriptor.slug));
+            object.insert("display_name".to_owned(), json!(descriptor.display_name));
+            object.insert("webhook_path".to_owned(), json!(descriptor.webhook_path));
+            object.insert("transport_tier".to_owned(), json!(descriptor.tier.as_str()));
+            object.insert(
+                "parity_tier".to_owned(),
+                json!(descriptor.default_parity_tier.as_str()),
+            );
+            object.insert("capabilities".to_owned(), json!(descriptor.capabilities));
+            object.insert("configured".to_owned(), json!(configured));
+        }
+        platforms.push(entry);
+    }
+
     let value = json!({
         "count": platforms.len(),
+        "selected": selected.map(|descriptor| descriptor.slug),
         "platforms": platforms,
         "pairing": {
             "allow_from_count": config.gateway.allow_from.len(),
@@ -1589,17 +1641,24 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
     if printer.json {
         printer.value(&value)
     } else {
-        printer.line("Supported gateway chat platforms:")?;
+        printer.line("Gateway platforms (canonical registry):")?;
+        printer.line(&format!(
+            "{:<16} {:<20} {:<26} {:<8} {:<32} CONFIGURED",
+            "SLUG", "DISPLAY_NAME", "TRANSPORT_TIER", "PARITY", "WEBHOOK_PATH"
+        ))?;
         for item in &platforms {
             printer.line(&format!(
-                "  {:<14} {:<18} {:<44} configured={}",
-                item["platform"].as_str().unwrap_or(""),
-                item["crate"].as_str().unwrap_or(""),
-                item["webhook"]
-                    .as_str()
-                    .or_else(|| item["route"].as_str())
-                    .unwrap_or("outbound-only"),
-                item["configured"].as_bool().unwrap_or(false)
+                "{:<16} {:<20} {:<26} {:<8} {:<32} {}",
+                item["slug"].as_str().unwrap_or(""),
+                item["display_name"].as_str().unwrap_or(""),
+                item["transport_tier"].as_str().unwrap_or(""),
+                item["parity_tier"].as_str().unwrap_or(""),
+                item["webhook_path"].as_str().unwrap_or("-"),
+                if item["configured"].as_bool().unwrap_or(false) {
+                    "yes"
+                } else {
+                    "no"
+                }
             ))?;
         }
         printer.line(&format!(
@@ -1614,6 +1673,32 @@ pub(crate) fn run_gateway_platforms(cli: &Cli, printer: &mut Printer<'_>) -> Her
             if persisted { "persisted" } else { "in-memory" }
         ))
     }
+}
+
+/// Whether a canonical descriptor has all of its ingress or outbound keys in
+/// the active scope, or one of the legacy built-in bot-token keys.
+fn descriptor_configured(descriptor: &PlatformDescriptor, secrets: &SecretScope) -> bool {
+    let all_present =
+        |keys: &[&str]| !keys.is_empty() && keys.iter().all(|key| secrets.get(key).is_some());
+    if all_present(descriptor.required_secret_keys) || all_present(descriptor.outbound_config_keys)
+    {
+        return true;
+    }
+    let whatsapp_outbound = descriptor.slug == "whatsapp"
+        && secrets.get("WHATSAPP_PHONE_NUMBER_ID").is_some()
+        && (secrets.get("WHATSAPP_ACCESS_TOKEN").is_some()
+            || secrets.get("WHATSAPP_TOKEN").is_some());
+    let line_outbound =
+        descriptor.slug == "line" && secrets.get("LINE_CHANNEL_ACCESS_TOKEN").is_some();
+    if whatsapp_outbound || line_outbound {
+        return true;
+    }
+    let legacy_key = match descriptor.slug {
+        "discord" => Some("DISCORD_BOT_TOKEN"),
+        "slack" => Some("SLACK_BOT_TOKEN"),
+        _ => None,
+    };
+    legacy_key.is_some_and(|key| secrets.get(key).is_some())
 }
 
 fn inspect_whatsapp(secrets: &SecretScope) -> Value {
@@ -2298,7 +2383,7 @@ mod tests {
         .unwrap();
         let mut output = Vec::new();
         let mut printer = Printer::new(&mut output, true);
-        run_gateway_platforms(&cli, &mut printer).unwrap();
+        run_gateway_platforms(&cli, None, &mut printer).unwrap();
         String::from_utf8(output).unwrap()
     }
 

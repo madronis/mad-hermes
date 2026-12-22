@@ -25,10 +25,10 @@ use hermes_ecosystem::import_python_sessions;
 use hermes_gateway::telegram_media::DEFAULT_TELEGRAM_MEDIA_CACHE_BYTES;
 use hermes_gateway::{
     A2ARuntimeConfig, DEFAULT_MAX_SLACK_SEEN_ENVELOPES, GatewayApprovalBroker, GatewayState,
-    HermesMediaVoiceTranscriber, OutboundMediaGuard, SessionTurnCoordinator, SlackActionHandler,
-    SlackApprovalActionHandler, SlackClickerAllowlist, SlackSocketDispatcher, SlackSocketRunner,
-    TelegramAdapter, TelegramMediaCache, TelegramPoller, TelegramPollerConfig, TurnControls,
-    outbound_media_guard_for,
+    HermesMediaVoiceTranscriber, OutboundMediaGuard, PlatformOutbox, PlatformOutboxCronSink,
+    SessionTurnCoordinator, SlackActionHandler, SlackApprovalActionHandler, SlackClickerAllowlist,
+    SlackSocketDispatcher, SlackSocketRunner, TelegramAdapter, TelegramMediaCache, TelegramPoller,
+    TelegramPollerConfig, TurnControls, outbound_media_guard_for,
 };
 use hermes_media::OpenAiSttProvider;
 use hermes_platforms::{SafeProfileExportFile, open_safe_profile_export_files};
@@ -3215,7 +3215,9 @@ async fn run_gateway(
 ) -> HermesResult<()> {
     match command {
         GatewayCommand::Health => gateway_health(cli, printer).await,
-        GatewayCommand::Platforms => commands_extra::run_gateway_platforms(cli, printer),
+        GatewayCommand::Platforms { platform } => {
+            commands_extra::run_gateway_platforms(cli, platform.as_deref(), printer)
+        }
         GatewayCommand::Serve {
             bind,
             port,
@@ -3773,6 +3775,8 @@ async fn serve_gateway_loaded(
         DeliveryQueue::open(&environment.home.root().join("delivery-queue"))?
             .with_secret_scope((*environment.secrets).clone()),
     );
+    let platform_outbox =
+        PlatformOutbox::from_secret_scope(environment.secrets.as_ref())?.map(Arc::new);
     let cron = Arc::new(
         CronScheduler::new(Arc::clone(&runtime.store), 4, MissedRunPolicy::RunOnce)?
             .with_secret_scope((*environment.secrets).clone())
@@ -3790,7 +3794,7 @@ async fn serve_gateway_loaded(
         &approval_broker,
         &coordinator,
         &controls,
-        delivery_queue,
+        Arc::clone(&delivery_queue),
     )
     .await?;
     let slack_socket = build_gateway_slack_socket_with_native_turns(
@@ -3838,6 +3842,7 @@ async fn serve_gateway_loaded(
         approval_broker: Some(Arc::clone(&approval_broker)),
         telegram_health: telegram_poller.as_ref().map(|poller| poller.health()),
         web_dist_dir: web_dist_dir.clone(),
+        platform_outbox: platform_outbox.clone(),
         config: config.clone(),
     });
     let telegram_task = telegram_poller.map(|poller| {
@@ -3849,15 +3854,13 @@ async fn serve_gateway_loaded(
         let shutdown = shutdown_rx.clone();
         tokio::spawn(async move { runner.run(shutdown).await })
     });
-    let cron_task = tokio::spawn({
-        let cron = Arc::clone(&cron);
-        let shutdown = shutdown_rx.clone();
-        let executor = Arc::new(AgentJobExecutor::new(&runtime, cron_agent));
-        async move {
-            cron.run_loop(executor, Duration::from_secs(5), shutdown)
-                .await
-        }
-    });
+    let cron_task = tokio::spawn(run_gateway_cron_loop(
+        cron,
+        Arc::new(AgentJobExecutor::new(&runtime, cron_agent)),
+        delivery_queue,
+        platform_outbox,
+        shutdown_rx.clone(),
+    ));
 
     print_gateway_startup_banner(
         printer,
@@ -3866,20 +3869,7 @@ async fn serve_gateway_loaded(
         &environment.secrets,
     )?;
     let hermes_home = Some(environment.home.root().to_path_buf());
-    let server_task = if let Some(a2a) = a2a {
-        tokio::spawn(hermes_gateway::serve_with_home_and_a2a(
-            state,
-            hermes_home,
-            shutdown_rx,
-            a2a,
-        ))
-    } else {
-        tokio::spawn(hermes_gateway::serve_with_home(
-            state,
-            hermes_home,
-            shutdown_rx,
-        ))
-    };
+    let server_task = spawn_gateway_server(state, hermes_home, shutdown_rx, a2a);
     run_gateway_supervised(
         server_task,
         cron_task,
@@ -3891,6 +3881,139 @@ async fn serve_gateway_loaded(
         environment.secrets.as_ref(),
     )
     .await
+}
+
+/// Spawn the shared HTTP/WebSocket/Webhook server, attaching the optional A2A
+/// runtime.
+fn spawn_gateway_server(
+    state: Arc<GatewayState>,
+    hermes_home: Option<PathBuf>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    a2a: Option<A2ARuntimeConfig>,
+) -> GatewayTaskHandle {
+    match a2a {
+        Some(a2a) => tokio::spawn(hermes_gateway::serve_with_home_and_a2a(
+            state,
+            hermes_home,
+            shutdown,
+            a2a,
+        )),
+        None => tokio::spawn(hermes_gateway::serve_with_home(
+            state,
+            hermes_home,
+            shutdown,
+        )),
+    }
+}
+
+/// Platform labels the cron pump may route through the live outbox, including
+/// the aliases accepted by [`hermes_gateway::PlatformOutbox`].
+const CRON_PLATFORM_DELIVERY_TARGETS: &[&str] = &[
+    "whatsapp",
+    "wa",
+    "whats_app",
+    "line",
+    "line_bot",
+    "line_messaging",
+];
+
+/// Interval between cron delivery queue flushes.
+const CRON_PLATFORM_DELIVERY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Extra time granted to the cron pump beyond the outbox drain budget.
+///
+/// The pump must finish awaiting any in-flight receipt and commit the delivery
+/// to the durable queue before it is ever aborted, so its join budget is
+/// strictly greater than [`PlatformOutbox::shutdown_timeout`].
+const CRON_PLATFORM_DELIVERY_SHUTDOWN_HEADROOM: Duration = Duration::from_secs(1);
+
+/// Run the cron scheduler until gateway shutdown, optionally alongside the
+/// platform outbox delivery pump.
+///
+/// Once shutdown starts no new cron deliveries are scheduled. The live outbox
+/// then stops accepting new enqueues while it still drains already-queued cron
+/// deliveries, so an in-flight [`PlatformOutboxCronSink`] receipt can resolve
+/// and the pump can mark the item delivered before its join deadline expires.
+async fn run_gateway_cron_loop(
+    cron: Arc<CronScheduler>,
+    executor: Arc<AgentJobExecutor>,
+    delivery_queue: Arc<DeliveryQueue>,
+    platform_outbox: Option<Arc<PlatformOutbox>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> HermesResult<()> {
+    let platform_pump = platform_outbox.as_ref().map(|outbox| {
+        tracing::info!("starting platform outbox cron delivery pump");
+        tokio::spawn(run_platform_cron_delivery_pump(
+            delivery_queue,
+            Arc::clone(outbox),
+            shutdown.clone(),
+        ))
+    });
+    let result = cron
+        .run_loop(executor, Duration::from_secs(5), shutdown)
+        .await;
+    if let (Some(outbox), Some(mut pump)) = (platform_outbox, platform_pump) {
+        let drain_budget =
+            PlatformOutbox::shutdown_timeout() + CRON_PLATFORM_DELIVERY_SHUTDOWN_HEADROOM;
+        let ((), pump_outcome) = tokio::join!(
+            outbox.shutdown(),
+            tokio::time::timeout(drain_budget, &mut pump),
+        );
+        if pump_outcome.is_err() {
+            pump.abort();
+            let _ = pump.await;
+        }
+    }
+    result
+}
+
+/// Drain WhatsApp/LINE cron deliveries through the live platform outbox until
+/// the shared gateway shutdown signal fires.
+async fn run_platform_cron_delivery_pump(
+    queue: Arc<DeliveryQueue>,
+    outbox: Arc<PlatformOutbox>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let sink = PlatformOutboxCronSink::new(outbox);
+    let mut ticker = tokio::time::interval(CRON_PLATFORM_DELIVERY_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            () = wait_for_platform_pump_shutdown(&mut shutdown) => break,
+            _ = ticker.tick() => {}
+        }
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        match queue
+            .flush_due_for_platforms(now, &sink, CRON_PLATFORM_DELIVERY_TARGETS)
+            .await
+        {
+            Ok(report)
+                if report.delivered > 0 || report.retried > 0 || report.dead_lettered > 0 =>
+            {
+                tracing::info!(
+                    delivered = report.delivered,
+                    retried = report.retried,
+                    dead_lettered = report.dead_lettered,
+                    "platform cron delivery flush completed"
+                );
+            }
+            Ok(_) => {}
+            Err(_) => {
+                tracing::warn!("platform cron delivery flush failed");
+            }
+        }
+    }
+}
+
+async fn wait_for_platform_pump_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow_and_update() {
+            break;
+        }
+        if shutdown.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 fn print_gateway_startup_banner(
