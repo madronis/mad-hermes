@@ -32,6 +32,12 @@ pub const SLACK_MAX_CHARS: usize = 3_000;
 /// Default interval between stream-drain polls.
 pub const STREAM_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Upper bound on queued drain entries before chunks coalesce into the tail.
+const MAX_DRAIN_QUEUE_ITEMS: usize = 4_096;
+
+/// Hard upper bound on bytes buffered by the drain queue.
+const MAX_DRAIN_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
 /// One ordered drain of queued stream chunks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamDrainBatch {
@@ -46,6 +52,7 @@ pub struct StreamDrainBatch {
 struct StreamDrainState {
     items: VecDeque<StreamDrainItem>,
     done_queued: bool,
+    queued_bytes: usize,
 }
 
 /// A queued stream chunk or the turn's completion sentinel.
@@ -97,13 +104,34 @@ impl StreamDrainController {
     /// Empty chunks are ignored, matching the agent callback's own empty-delta
     /// suppression.
     pub fn push(&self, chunk: impl Into<String>) {
-        let chunk = chunk.into();
+        let mut chunk = chunk.into();
         if chunk.is_empty() {
             return;
         }
-        self.lock_state()
-            .items
-            .push_back(StreamDrainItem::Chunk(chunk));
+
+        let mut state = self.lock_state();
+        let available = MAX_DRAIN_QUEUE_BYTES.saturating_sub(state.queued_bytes);
+        if available == 0 {
+            return;
+        }
+        if chunk.len() > available {
+            chunk.truncate(floor_char_boundary(&chunk, available));
+            if chunk.is_empty() {
+                return;
+            }
+        }
+
+        let chunk_limit = MAX_DRAIN_QUEUE_ITEMS.saturating_sub(1);
+        if state.items.len() >= chunk_limit {
+            if let Some(StreamDrainItem::Chunk(tail)) = state.items.back_mut() {
+                tail.push_str(&chunk);
+                state.queued_bytes = state.queued_bytes.saturating_add(chunk.len());
+            }
+            return;
+        }
+
+        state.queued_bytes = state.queued_bytes.saturating_add(chunk.len());
+        state.items.push_back(StreamDrainItem::Chunk(chunk));
     }
 
     /// Queues the completion sentinel and wakes a waiting drain tick.
@@ -111,20 +139,14 @@ impl StreamDrainController {
     /// The sentinel is marked queued before it becomes visible to the drain
     /// loop.  Repeated calls are idempotent until the sentinel is drained.
     pub fn finish(&self) {
-        let queued = {
-            let mut state = self.lock_state();
-            if state.done_queued {
-                false
-            } else {
-                state.done_queued = true;
-                state.items.push_back(StreamDrainItem::Finish);
-                true
-            }
-        };
-        if queued {
-            self.wake_pending.store(true, Ordering::Release);
-            self.wake.notify_waiters();
+        let mut state = self.lock_state();
+        if state.done_queued {
+            return;
         }
+        state.done_queued = true;
+        state.items.push_back(StreamDrainItem::Finish);
+        self.wake_pending.store(true, Ordering::Release);
+        self.wake.notify_one();
     }
 
     /// Drains queued chunks in order until the completion sentinel or empty.
@@ -136,7 +158,10 @@ impl StreamDrainController {
         let mut batch = StreamDrainBatch::default();
         while let Some(item) = state.items.pop_front() {
             match item {
-                StreamDrainItem::Chunk(chunk) => batch.chunks.push(chunk),
+                StreamDrainItem::Chunk(chunk) => {
+                    state.queued_bytes = state.queued_bytes.saturating_sub(chunk.len());
+                    batch.chunks.push(chunk);
+                }
                 StreamDrainItem::Finish => {
                     state.done_queued = false;
                     batch.finished = true;
@@ -144,33 +169,23 @@ impl StreamDrainController {
                 }
             }
         }
+        self.wake_pending.store(false, Ordering::Release);
+        self.clear_stored_wake();
         batch
     }
 
     /// Waits for the next drain tick, or returns immediately when work is due.
     ///
-    /// `finish()` cuts the sleep short.  The wake is consumed so a polling loop
-    /// that cannot terminate this pass sleeps on its next tick instead of
-    /// spinning.  While the completion sentinel is queued behind other items,
-    /// the tick always yields once rather than sleeping before reaching it.
+    /// `finish()` cuts the sleep short exactly once.  The pending wake is
+    /// consumed here, so a polling loop that cannot terminate this pass sleeps
+    /// for [`Self::poll_interval`] on its next tick instead of spinning.
     pub async fn wait_for_tick(&self) {
         let notified = self.wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let finish_sentinel_queued = {
-            let state = self.lock_state();
-            state.done_queued && !state.items.is_empty()
-        };
-        if finish_sentinel_queued {
-            // Always yield: a stale flag with no queued sentinel falls through
-            // to the wake wait instead of becoming a no-sleep spin.
-            self.wake_pending.store(false, Ordering::Release);
-            tokio::task::yield_now().await;
-            return;
-        }
-
         if self.wake_pending.swap(false, Ordering::AcqRel) {
+            tokio::task::yield_now().await;
             return;
         }
 
@@ -186,8 +201,16 @@ impl StreamDrainController {
         let mut state = self.lock_state();
         state.items.clear();
         state.done_queued = false;
-        drop(state);
+        state.queued_bytes = 0;
         self.wake_pending.store(false, Ordering::Release);
+        self.clear_stored_wake();
+    }
+
+    /// Consumes a notification permit left by a completion wake.
+    fn clear_stored_wake(&self) {
+        let notified = self.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
     }
 
     /// Locks the queue, recovering its state after a producer panic.
@@ -208,10 +231,13 @@ pub struct PrefixStableStreamer {
     /// Maximum number of Unicode scalar values in one emitted chunk.
     max_chunk_chars: usize,
 
-    /// Text received but not emitted yet.
+    /// Buffered text, including any consumed prefix not yet compacted away.
     pending: String,
 
-    /// Number of Unicode scalar values currently in `pending`.
+    /// Byte offset of the first not-yet-emitted byte in `pending`.
+    pending_offset: usize,
+
+    /// Number of Unicode scalar values in the not-yet-emitted tail.
     pending_chars: usize,
 
     /// Total number of Unicode scalar values emitted over the stream's life.
@@ -226,6 +252,7 @@ impl PrefixStableStreamer {
         Self {
             max_chunk_chars: max_chunk_chars.max(1),
             pending: String::new(),
+            pending_offset: 0,
             pending_chars: 0,
             emitted_chars: 0,
         }
@@ -268,7 +295,7 @@ impl PrefixStableStreamer {
 
     /// Text received but not yet emitted.
     pub fn pending(&self) -> &str {
-        &self.pending
+        &self.pending[self.pending_offset..]
     }
 
     /// Number of Unicode scalar values awaiting emission.
@@ -283,7 +310,7 @@ impl PrefixStableStreamer {
 
     /// Whether no text is currently buffered.
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.pending_offset >= self.pending.len()
     }
 
     /// Append a model delta and return one ready chunk, if any.
@@ -315,28 +342,39 @@ impl PrefixStableStreamer {
     /// that nothing remained.
     pub fn flush(&mut self) -> Vec<String> {
         let mut chunks = Vec::new();
-        while self.pending_chars > 0 {
-            let Some(chunk) = self.take_chunk() else {
+        let mut remaining = self.pending_chars;
+        while remaining > 0 && self.pending_offset < self.pending.len() {
+            let end = self.chunk_boundary_from(self.pending_offset, remaining);
+            if end <= self.pending_offset {
                 break;
-            };
+            }
+            let chunk = self.pending[self.pending_offset..end].to_owned();
+            let chunk_chars = chunk.chars().count();
+            remaining = remaining.saturating_sub(chunk_chars);
+            self.emitted_chars = self.emitted_chars.saturating_add(chunk_chars);
             chunks.push(chunk);
+            self.pending_offset = end;
         }
+
+        self.pending_chars = remaining;
+        self.compact();
         chunks
     }
 
     /// Remove and return the next bounded chunk from the pending buffer.
     fn take_chunk(&mut self) -> Option<String> {
-        if self.pending.is_empty() {
+        if self.pending_offset >= self.pending.len() {
             return None;
         }
 
-        let boundary = self.chunk_boundary();
-        let tail = self.pending.split_off(boundary);
-        let chunk = std::mem::replace(&mut self.pending, tail);
+        let boundary = self.chunk_boundary_from(self.pending_offset, self.pending_chars);
+        let chunk = self.pending[self.pending_offset..boundary].to_owned();
+        self.pending_offset = boundary;
         let chunk_chars = chunk.chars().count();
 
         self.pending_chars = self.pending_chars.saturating_sub(chunk_chars);
         self.emitted_chars = self.emitted_chars.saturating_add(chunk_chars);
+        self.compact();
         Some(chunk)
     }
 
@@ -346,30 +384,47 @@ impl PrefixStableStreamer {
     /// candidate boundary is at least halfway through the allowed window.  This
     /// avoids pathological one-character chunks while keeping prose readable.
     /// If no suitable boundary exists, the exact character limit is used.
-    fn chunk_boundary(&self) -> usize {
-        if self.pending_chars <= self.max_chunk_chars {
+    fn chunk_boundary_from(&self, start: usize, remaining_chars: usize) -> usize {
+        if remaining_chars <= self.max_chunk_chars {
             return self.pending.len();
         }
-        let max_chars = self.max_chunk_chars.min(self.pending_chars).max(1);
-        let max_byte = byte_index_at_char(&self.pending, max_chars);
+        let tail = &self.pending[start..];
+        let max_chars = self.max_chunk_chars.min(remaining_chars).max(1);
+        let max_relative = byte_index_at_char(tail, max_chars);
+        let max_byte = start + max_relative;
         let minimum_chars = (max_chars / 2).max(1);
-        let minimum_byte = byte_index_at_char(&self.pending, minimum_chars.min(max_chars));
-        let candidate = &self.pending[..max_byte];
+        let minimum_relative = byte_index_at_char(tail, minimum_chars.min(max_chars));
+        let minimum_byte = start + minimum_relative;
+        let candidate = &tail[..max_relative];
 
-        let newline_boundary = candidate.rfind('\n').map(|index| index + 1);
+        let newline_boundary = candidate.rfind('\n').map(|index| start + index + 1);
         let whitespace_boundary = candidate.rfind(char::is_whitespace).and_then(|index| {
             candidate[index..]
                 .chars()
                 .next()
-                .map(|character| index + character.len_utf8())
+                .map(|character| start + index + character.len_utf8())
         });
-        let preferred = newline_boundary.or(whitespace_boundary);
+        let preferred = newline_boundary
+            .filter(|&boundary| boundary >= minimum_byte && boundary <= max_byte)
+            .or_else(|| {
+                whitespace_boundary
+                    .filter(|&boundary| boundary >= minimum_byte && boundary <= max_byte)
+            });
 
-        match preferred {
-            Some(boundary) if boundary >= minimum_byte && boundary <= max_byte => boundary,
-            _ => max_byte,
+        preferred.unwrap_or(max_byte).max(start + 1)
+    }
+
+    /// Releases consumed prefix bytes once the offset is worth reclaiming.
+    fn compact(&mut self) {
+        if self.pending_offset >= self.pending.len() {
+            self.pending.clear();
+            self.pending
+                .shrink_to(self.max_chunk_chars.saturating_mul(4));
+            self.pending_offset = 0;
+        } else if self.pending_offset >= 4096 && self.pending_offset >= self.pending.len() / 2 {
+            self.pending.drain(..self.pending_offset);
+            self.pending_offset = 0;
         }
-        .max(1)
     }
 }
 
@@ -387,6 +442,15 @@ fn byte_index_at_char(text: &str, target: usize) -> usize {
     text.char_indices()
         .nth(target)
         .map_or(text.len(), |(index, _)| index)
+}
+
+/// Clamp `index` down to the nearest UTF-8 character boundary in `text`.
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 /// One streamed text delta with stable reply-segment coordinates.
@@ -436,7 +500,9 @@ impl ReplySegmentTracker {
             delta,
         };
         self.offset = self.offset.saturating_add(delta.chars().count());
-        self.open = true;
+        if !delta.is_empty() {
+            self.open = true;
+        }
         recorded
     }
 
@@ -546,7 +612,7 @@ mod tests {
         let mut woken = Box::pin(controller.wait_for_tick());
         assert!(matches!(
             futures_util::poll!(woken.as_mut()),
-            std::task::Poll::Ready(())
+            std::task::Poll::Pending
         ));
 
         let mut next = Box::pin(controller.wait_for_tick());
@@ -554,6 +620,111 @@ mod tests {
             futures_util::poll!(next.as_mut()),
             std::task::Poll::Pending
         ));
+    }
+
+    #[tokio::test]
+    async fn queued_finish_without_drain_wakes_once_then_sleeps() {
+        let controller =
+            StreamDrainController::with_poll_interval(STREAM_DRAIN_POLL_INTERVAL * 10_000);
+        controller.finish();
+
+        let mut first = Box::pin(controller.wait_for_tick());
+        assert!(matches!(
+            futures_util::poll!(first.as_mut()),
+            std::task::Poll::Pending
+        ));
+        assert!(matches!(
+            futures_util::poll!(first.as_mut()),
+            std::task::Poll::Ready(())
+        ));
+
+        let mut second = Box::pin(controller.wait_for_tick());
+        assert!(matches!(
+            futures_util::poll!(second.as_mut()),
+            std::task::Poll::Pending
+        ));
+        assert!(matches!(
+            futures_util::poll!(second.as_mut()),
+            std::task::Poll::Pending
+        ));
+    }
+
+    #[test]
+    fn chunk_boundary_prefers_whitespace_over_a_too_early_newline() {
+        let mut streamer = PrefixStableStreamer::new(20);
+        let first = streamer.push_delta("hi\nalpha beta gammadelta");
+        assert_eq!(first.as_deref(), Some("hi\nalpha beta "));
+
+        let remaining = streamer.flush();
+        assert_eq!(remaining, vec!["gammadelta".to_owned()]);
+        assert!(streamer.is_empty());
+    }
+
+    #[test]
+    fn empty_delta_does_not_open_reply_segment() {
+        let mut stream = ReplySegmentTracker::default();
+        let recorded = stream.record_delta("");
+        assert_eq!(recorded.segment, 1);
+        assert_eq!(recorded.offset, 0);
+        assert!(!stream.is_open());
+        assert_eq!(stream.seal_before_follow_up(2), None);
+    }
+
+    #[test]
+    fn draining_a_large_pending_buffer_compacts_and_shrinks_capacity() {
+        let mut streamer = PrefixStableStreamer::new(16);
+        let large = "word ".repeat(10_000);
+        let mut emitted = Vec::new();
+        if let Some(chunk) = streamer.push_delta(&large) {
+            emitted.push(chunk);
+        }
+        emitted.extend(streamer.flush());
+
+        assert!(streamer.is_empty());
+        assert_eq!(streamer.pending(), "");
+        assert_eq!(streamer.pending_chars(), 0);
+        assert_eq!(streamer.pending_offset, 0);
+        assert!(
+            streamer.pending.capacity() <= streamer.max_chunk_chars.saturating_mul(4),
+            "capacity {} was not reclaimed",
+            streamer.pending.capacity()
+        );
+        assert_eq!(emitted.concat(), large);
+    }
+
+    #[test]
+    fn drain_queue_enforces_item_and_byte_bounds_after_finish() {
+        let controller = StreamDrainController::new();
+        for _ in 0..(MAX_DRAIN_QUEUE_ITEMS + 64) {
+            controller.push("x");
+        }
+        controller.finish();
+        controller.push("post-finish");
+        {
+            let state = controller.lock_state();
+            assert!(state.items.len() <= MAX_DRAIN_QUEUE_ITEMS);
+            assert_eq!(state.queued_bytes, MAX_DRAIN_QUEUE_ITEMS + 64);
+        }
+        controller.reset();
+
+        controller.finish();
+        let big = "a".repeat(MAX_DRAIN_QUEUE_BYTES + 64);
+        controller.push(big);
+        controller.push("overflow");
+        {
+            let state = controller.lock_state();
+            assert!(state.items.len() <= MAX_DRAIN_QUEUE_ITEMS);
+            assert_eq!(state.queued_bytes, MAX_DRAIN_QUEUE_BYTES);
+        }
+
+        let sentinel = controller.drain();
+        assert!(sentinel.finished);
+        assert_eq!(sentinel.chunks, Vec::<String>::new());
+
+        let trailing = controller.drain();
+        let drained_bytes: usize = trailing.chunks.iter().map(String::len).sum();
+        assert_eq!(drained_bytes, MAX_DRAIN_QUEUE_BYTES);
+        assert!(trailing.chunks.iter().all(|chunk| chunk != "overflow"));
     }
 
     #[tokio::test]

@@ -11,8 +11,8 @@ use hermes_security::approval::RiskLevel;
 use time::OffsetDateTime;
 
 use crate::reasoning::{
-    LeadingReasoningTracker, has_reasoning_tag, split_reasoning, split_reasoning_streaming,
-    starts_with_partial_opening_tag,
+    LeadingReasoningTracker, split_reasoning, starts_with_partial_opening_tag,
+    visible_junction_opens_reasoning, visible_stream_projection,
 };
 use crate::theme::Palette;
 
@@ -512,18 +512,20 @@ impl AppState {
 
         if self.leading_reasoning.is_in_reasoning() {
             if self.leading_reasoning.should_rescan(raw) {
-                let visible = visible_stream_text(raw);
-                self.leading_reasoning.observe(raw, &visible);
-                self.replace_streaming_visible(&visible);
+                let projection = visible_stream_projection(raw);
+                self.leading_reasoning.observe_projection(raw, &projection);
+                self.replace_streaming_visible(&projection.text);
             }
             return;
         }
 
         if self.visible_shown {
-            if delta.contains('<') || delta.contains('>') {
-                let visible = visible_stream_text(raw);
-                self.leading_reasoning.observe(raw, &visible);
-                self.replace_streaming_visible(&visible);
+            if self.leading_reasoning.should_rescan(raw)
+                || visible_junction_opens_reasoning(&self.streaming_text, delta)
+            {
+                let projection = visible_stream_projection(raw);
+                self.leading_reasoning.observe_projection(raw, &projection);
+                self.replace_streaming_visible(&projection.text);
             } else {
                 append_bounded_str(&mut self.streaming_text, delta, MAX_STREAMING_BYTES);
             }
@@ -538,9 +540,9 @@ impl AppState {
             return;
         }
 
-        let visible = visible_stream_text(raw);
-        self.leading_reasoning.observe(raw, &visible);
-        self.replace_streaming_visible(&visible);
+        let projection = visible_stream_projection(raw);
+        self.leading_reasoning.observe_projection(raw, &projection);
+        self.replace_streaming_visible(&projection.text);
     }
 
     /// Replaces the painted streaming projection and updates the first-paint
@@ -1533,18 +1535,6 @@ fn push_bounded<T>(items: &mut Vec<T>, item: T, max: usize) {
     items.push(item);
 }
 
-/// Projects a raw, leading-trimmed model buffer onto its visible reply text.
-///
-/// Streaming retains trailing whitespace so the next delta lands on the same
-/// word boundary; the final commit trims it for the transcript.
-fn visible_stream_text(raw: &str) -> String {
-    if has_reasoning_tag(raw) {
-        split_reasoning_streaming(raw).text
-    } else {
-        raw.to_owned()
-    }
-}
-
 fn append_bounded_str(buffer: &mut String, delta: &str, max_bytes: usize) {
     let remaining = max_bytes.saturating_sub(buffer.len());
     if remaining == 0 {
@@ -1845,6 +1835,183 @@ mod tests {
         assert_eq!(state.streaming_text, "Hello");
         assert!(state.visible_shown);
         assert!(state.take_immediate_paint());
+    }
+
+    #[test]
+    fn lt_in_every_visible_delta_does_not_rescan_the_full_buffer() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        push_text(&mut state, "Answer");
+        let scans = state.leading_reasoning.scan_count();
+        for _ in 0..16_000 {
+            push_text(&mut state, "<");
+        }
+
+        assert!(state.visible_shown);
+        assert!(state.streaming_text.starts_with("Answer"));
+        assert!(state.leading_reasoning.scan_count() <= scans + 1);
+    }
+
+    #[test]
+    fn mid_stream_reasoning_after_visible_prefix_never_leaks() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        for delta in [
+            "Answer",
+            concat!("<", "reasoning>secret"),
+            " still hidden",
+            concat!("</", "reasoning> done"),
+        ] {
+            push_text(&mut state, delta);
+            assert!(
+                !state.streaming_text.contains("secret"),
+                "{delta}: {:?}",
+                state.streaming_text
+            );
+            assert!(
+                !state.streaming_text.contains("hidden"),
+                "{delta}: {:?}",
+                state.streaming_text
+            );
+        }
+
+        assert_eq!(state.streaming_text, "Answer done");
+    }
+
+    #[test]
+    fn split_mid_stream_reasoning_tags_after_visible_prefix_never_leak() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        for delta in ["Answer<th", "ink>secret", " hidden</th", "ink> tail"] {
+            push_text(&mut state, delta);
+            assert!(
+                !state.streaming_text.contains("secret"),
+                "{delta}: {:?}",
+                state.streaming_text
+            );
+            assert!(
+                !state.streaming_text.contains("hidden"),
+                "{delta}: {:?}",
+                state.streaming_text
+            );
+        }
+
+        assert_eq!(state.streaming_text, "Answer tail");
+    }
+
+    #[test]
+    fn spliced_mid_stream_reasoning_never_leaks_on_later_deltas() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        let reason_open = concat!("<", "reasoning>");
+        let reason_close = concat!("</", "reasoning>");
+        let think_close = concat!("</", "think>");
+
+        push_text(&mut state, &format!("Answer<th{reason_open}x"));
+        push_text(&mut state, &format!("{reason_close}ink>secret"));
+        assert_eq!(state.streaming_text, "Answer");
+
+        push_text(&mut state, " still hidden");
+        assert_eq!(state.streaming_text, "Answer");
+        assert!(!state.streaming_text.contains("hidden"));
+
+        push_text(&mut state, &format!("{think_close} done"));
+        assert_eq!(state.streaming_text, "Answer done");
+    }
+
+    #[test]
+    fn exhausted_splice_payload_after_visible_text_stays_fail_closed() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        push_text(&mut state, "Answer");
+        assert_eq!(state.streaming_text, "Answer");
+
+        let reason_open = concat!("<", "reasoning>");
+        let reason_close = concat!("</", "reasoning>");
+        let think_open = concat!("<", "think>");
+        let think_close = concat!("</", "think>");
+        let mut payload = format!("<th{reason_open}x{reason_close}ink>secret{think_close}");
+        for _ in 1..10 {
+            payload = format!("<re{think_open}x{think_close}{payload}asoning>secret{reason_close}");
+        }
+
+        push_text(&mut state, &payload);
+        assert!(state.leading_reasoning.is_quarantined());
+        assert!(state.leading_reasoning.is_in_reasoning());
+        assert!(!state.streaming_text.contains("secret"));
+
+        for delta in [
+            " still hidden",
+            " more secret",
+            concat!("</", "reasoning> exposed"),
+        ] {
+            push_text(&mut state, delta);
+            assert!(
+                !state.streaming_text.contains("hidden"),
+                "{delta}: {:?}",
+                state.streaming_text
+            );
+            assert!(
+                !state.streaming_text.contains("secret"),
+                "{delta}: {:?}",
+                state.streaming_text
+            );
+        }
+
+        state.leading_reasoning.reset();
+        assert!(!state.leading_reasoning.is_quarantined());
+        assert!(!state.leading_reasoning.is_in_reasoning());
+    }
+
+    #[test]
+    fn exhausted_splice_payload_streamed_byte_by_byte_never_leaks() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        push_text(&mut state, "Answer");
+
+        let reason_open = concat!("<", "reasoning>");
+        let reason_close = concat!("</", "reasoning>");
+        let think_open = concat!("<", "think>");
+        let think_close = concat!("</", "think>");
+        let mut payload = format!("<th{reason_open}x{reason_close}ink>secret{think_close}");
+        for _ in 1..10 {
+            payload = format!("<re{think_open}x{think_close}{payload}asoning>secret{reason_close}");
+        }
+
+        for ch in payload.chars() {
+            let delta = ch.to_string();
+            push_text(&mut state, &delta);
+            assert!(
+                !state.streaming_text.contains("secret"),
+                "{delta:?}: {:?}",
+                state.streaming_text
+            );
+            assert!(
+                !state.streaming_text.contains("hidden"),
+                "{delta:?}: {:?}",
+                state.streaming_text
+            );
+        }
+
+        for delta in [" still hidden", " more secret"] {
+            push_text(&mut state, delta);
+            assert!(
+                !state.streaming_text.contains("hidden"),
+                "{delta}: {:?}",
+                state.streaming_text
+            );
+            assert!(
+                !state.streaming_text.contains("secret"),
+                "{delta}: {:?}",
+                state.streaming_text
+            );
+        }
     }
 
     #[test]

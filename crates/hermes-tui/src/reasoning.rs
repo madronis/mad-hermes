@@ -31,6 +31,22 @@ pub struct SplitReasoning {
     pub text: String,
 }
 
+/// Visible streaming projection with the reasoning block still open at its end.
+///
+/// The visible text and the open block are produced by the same splice-removal
+/// pass, so [`LeadingReasoningTracker`] never has to re-inspect an un-spliced
+/// buffer and diverge from the painted projection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct VisibleStreamProjection {
+    /// Visible reply text after paired, leading, and spliced blocks are removed.
+    pub text: String,
+    /// Canonical closing tag and nesting depth of the block still open at the
+    /// end of the final splice pass.
+    pub active_block: Option<(&'static str, usize)>,
+    /// Whether splice passes were exhausted before every tag could be removed.
+    pub quarantined: bool,
+}
+
 /// Incremental state for the TUI's leading-reasoning fast path.
 ///
 /// The tracker records the exact closing tag for the open leading block and a
@@ -41,7 +57,10 @@ pub struct SplitReasoning {
 pub struct LeadingReasoningTracker {
     close_tag: Option<&'static str>,
     scan_cursor: usize,
+    nesting_depth: usize,
     partial_opening: bool,
+    observed: bool,
+    quarantined: bool,
     #[cfg(test)]
     scans: usize,
 }
@@ -53,8 +72,11 @@ impl LeadingReasoningTracker {
     }
 
     /// Whether the accumulated buffer is inside an unclosed leading reasoning block.
+    ///
+    /// A quarantined stream is always treated as reasoning so raw deltas stay
+    /// fail-closed until the turn commits or [`Self::reset`] runs.
     pub fn is_in_reasoning(&self) -> bool {
-        self.close_tag.is_some()
+        self.quarantined || self.close_tag.is_some()
     }
 
     /// Whether the trimmed buffer currently ends at an incomplete opening tag.
@@ -65,59 +87,169 @@ impl LeadingReasoningTracker {
     /// Whether a new delta requires rescanning the accumulated buffer.
     ///
     /// While a leading reasoning block is open, only the overlap between the
-    /// previous scan cursor and the new buffer tail is inspected.  The window is
-    /// bounded by `delta.len() + closing_tag.len()`, so the total work stays
-    /// linear even when every delta contains `>`.
-    pub fn should_rescan(&mut self, raw: &str) -> bool {
-        let Some(close_tag) = self.close_tag else {
-            return true;
-        };
-
-        let overlap = close_tag.len().saturating_sub(1);
-        let mut start = self.scan_cursor.saturating_sub(overlap).min(raw.len());
-        while start > 0 && !raw.is_char_boundary(start) {
-            start -= 1;
+    /// previous scan cursor and the new buffer tail is inspected.  Matching
+    /// open and close tags update the nesting depth, and a rescan is requested
+    /// only when that depth returns to zero.  The window is bounded by
+    /// `delta.len() + closing_tag.len()`, so the total work stays linear even
+    /// when every delta contains `>` or closes a nested same-tag block.
+    ///
+    /// After a block closes, ordinary visible text is advanced one delta at a
+    /// time.  A rescan is requested only when the overlap window contains a
+    /// complete recognized opening tag whose `>` falls at or after the previous
+    /// cursor; bare `<` characters never trigger a full-buffer rescan.
+    ///
+    /// A quarantined stream never rescans or advances visible text, keeping the
+    /// per-delta cost constant and every later delta hidden.
+    pub fn should_rescan(&mut self, buffer: &str) -> bool {
+        if self.quarantined {
+            self.scan_cursor = buffer.len();
+            return false;
         }
-        let Some(window) = raw.get(start..) else {
+
+        if buffer.len() < self.scan_cursor {
+            self.scan_cursor = buffer.len();
+            return true;
+        }
+
+        if let Some(close_tag) = self.close_tag {
+            let overlap = close_tag.len().saturating_sub(1);
+            let old_cursor = self.scan_cursor;
+            let start =
+                floor_char_boundary(buffer, old_cursor.saturating_sub(overlap).min(buffer.len()));
+            self.scan_cursor = buffer.len();
+            let Some(window) = buffer.get(start..) else {
+                return true;
+            };
+
+            let tag = reasoning_tag_name(close_tag);
+            let tag_len = tag.len();
+            let close_len = close_tag.len();
+            let bytes = window.as_bytes();
+            let mut index = 0;
+            while index < bytes.len() {
+                if bytes[index] != b'<' {
+                    index += 1;
+                    continue;
+                }
+                if tag_matches_at(bytes, index, tag, true) {
+                    if start + index + close_len > old_cursor {
+                        self.nesting_depth = self.nesting_depth.saturating_sub(1);
+                        if self.nesting_depth == 0 {
+                            return true;
+                        }
+                    }
+                    index += close_len;
+                    continue;
+                }
+                if tag_matches_at(bytes, index, tag, false) {
+                    if start + index + tag_len + 2 > old_cursor {
+                        self.nesting_depth = self.nesting_depth.saturating_add(1);
+                    }
+                    index += tag_len + 2;
+                    continue;
+                }
+                index += 1;
+            }
+            return false;
+        }
+
+        if !self.observed {
+            self.scan_cursor = buffer.len();
+            return true;
+        }
+
+        let old_cursor = self.scan_cursor;
+        let overlap = max_opening_marker_len().saturating_sub(1);
+        let start =
+            floor_char_boundary(buffer, old_cursor.saturating_sub(overlap).min(buffer.len()));
+        self.scan_cursor = buffer.len();
+        let Some(window) = buffer.get(start..) else {
             return true;
         };
-        let found = window
-            .as_bytes()
-            .windows(close_tag.len())
-            .any(|candidate| candidate.eq_ignore_ascii_case(close_tag.as_bytes()));
-
-        self.scan_cursor = raw.len();
-        found
+        let bytes = window.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'<'
+                && opening_tag_at(window, index)
+                    .is_some_and(|tag| start + index + tag.len() + 1 >= old_cursor)
+            {
+                return true;
+            }
+            index += 1;
+        }
+        false
     }
 
     /// Records the result of one full-buffer visibility split.
     ///
-    /// `trimmed_buffer` must already have leading whitespace removed and
-    /// `visible_text` is the text returned by [`split_reasoning`] (or the raw
-    /// trimmed buffer when it has no reasoning tag).
-    pub fn observe(&mut self, trimmed_buffer: &str, visible_text: &str) {
+    /// `buffer` must be the same accumulated string passed to
+    /// [`Self::should_rescan`]; `visible_text` is the text returned by
+    /// [`split_reasoning`] (or the raw buffer when it has no reasoning tag).
+    ///
+    /// Any reasoning block still open in `buffer` keeps its closing tag active,
+    /// whether the block started at the beginning of the stream or after a
+    /// visible prefix.  This keeps later deltas routed through the linear
+    /// overlap scan until the matching close tag arrives.
+    pub fn observe(&mut self, buffer: &str, visible_text: &str) {
+        let projection = visible_stream_projection(buffer);
+        self.apply_observation(buffer, &projection, visible_text);
+    }
+
+    /// Records one already-computed visible projection.
+    ///
+    /// The projection must be the one produced for `buffer`, so the tracker and
+    /// the painted text share the same post-splice state.
+    pub(crate) fn observe_projection(
+        &mut self,
+        buffer: &str,
+        projection: &VisibleStreamProjection,
+    ) {
+        self.apply_observation(buffer, projection, &projection.text);
+    }
+
+    fn apply_observation(
+        &mut self,
+        buffer: &str,
+        projection: &VisibleStreamProjection,
+        visible_text: &str,
+    ) {
         #[cfg(test)]
         {
             self.scans = self.scans.saturating_add(1);
         }
+        self.observed = true;
         self.close_tag = None;
-        self.scan_cursor = trimmed_buffer.len();
+        self.nesting_depth = 0;
+        self.scan_cursor = buffer.len();
         self.partial_opening = false;
+        self.quarantined = projection.quarantined;
 
-        if visible_text.is_empty() {
-            if let Some(close_tag) = leading_open_close_tag(trimmed_buffer) {
-                self.close_tag = Some(close_tag);
-            } else {
-                self.partial_opening = starts_with_partial_opening_tag(trimmed_buffer);
-            }
+        if projection.quarantined {
+            return;
+        }
+
+        if let Some((close_tag, depth)) = projection.active_block {
+            self.close_tag = Some(close_tag);
+            self.nesting_depth = depth;
+        } else if visible_text.is_empty() {
+            self.partial_opening = starts_with_partial_opening_tag(buffer);
         }
     }
 
     /// Records an incomplete opening tag without treating it as visible text.
-    pub fn observe_partial(&mut self, trimmed_buffer: &str) {
+    pub fn observe_partial(&mut self, buffer: &str) {
+        self.observed = true;
         self.close_tag = None;
-        self.scan_cursor = trimmed_buffer.len();
+        self.nesting_depth = 0;
+        self.scan_cursor = buffer.len();
         self.partial_opening = true;
+        self.quarantined = false;
+    }
+
+    /// Whether splice passes were exhausted and the stream is fail-closed.
+    #[cfg(test)]
+    pub(crate) fn is_quarantined(&self) -> bool {
+        self.quarantined
     }
 
     /// Number of full-buffer observations made by this tracker.
@@ -176,19 +308,6 @@ pub fn starts_with_partial_opening_tag(text: &str) -> bool {
     })
 }
 
-/// Returns the exact closing tag for an open leading reasoning block.
-fn leading_open_close_tag(text: &str) -> Option<&'static str> {
-    let text = text.trim_start();
-    REASONING_TAGS.iter().find_map(|tag| {
-        if starts_with_wrapped_tag(text, tag, false) && find_wrapped_tag(text, tag, true).is_none()
-        {
-            expected_close_tag(tag)
-        } else {
-            None
-        }
-    })
-}
-
 /// Returns the canonical closing tag paired with one recognized opening tag.
 fn expected_close_tag(tag: &str) -> Option<&'static str> {
     match tag {
@@ -201,12 +320,23 @@ fn expected_close_tag(tag: &str) -> Option<&'static str> {
     }
 }
 
+/// Extracts the bare tag name from a canonical closing tag.
+fn reasoning_tag_name(close_tag: &str) -> &str {
+    close_tag
+        .strip_prefix("</")
+        .and_then(|tag| tag.strip_suffix('>'))
+        .unwrap_or(close_tag)
+}
+
 /// Splits paired and leading unclosed reasoning blocks out of `input`.
 ///
-/// Paired blocks are removed wherever they appear.  An unclosed block is only
-/// treated as reasoning when it starts the message; a literal `thinking` tag in
-/// prose must not consume the rest of the reply.  Both ends of the visible text
-/// are trimmed for a final transcript entry.
+/// Each pass walks the input once from left to right, collecting reasoning
+/// blocks in document order.  Nested occurrences of the active tag increase its
+/// depth, and an opening tag that never closes is kept inside reasoning so it
+/// cannot leak into the visible text.  Removing an inner block can splice the
+/// surrounding bytes into a new reasoning tag, so the scan repeats until no
+/// block is stripped or `MAX_SPLICE_PASSES` is reached.  Both ends of the
+/// visible text are trimmed for a final transcript entry.
 pub fn split_reasoning(input: &str) -> SplitReasoning {
     split_reasoning_with(input, true)
 }
@@ -220,67 +350,273 @@ pub fn split_reasoning_streaming(input: &str) -> SplitReasoning {
     split_reasoning_with(input, false)
 }
 
-fn split_reasoning_with(input: &str, trim_trailing: bool) -> SplitReasoning {
-    let mut text = input.to_owned();
-    let mut reasoning_parts = Vec::new();
+/// Maximum number of splice-removal passes over one accumulated buffer.
+const MAX_SPLICE_PASSES: usize = 8;
 
-    for tag in REASONING_TAGS {
-        text = strip_paired_tag(&text, tag, &mut reasoning_parts);
-        text = strip_leading_unclosed_tag(&text, tag, &mut reasoning_parts);
+/// Whether appending `delta` can complete an opening tag that starts in the
+/// visible tail.
+///
+/// Splice removal can hide bytes between the visible tail and a later delta, so
+/// the raw buffer may not contain the resulting tag contiguously.  Checking the
+/// visible junction keeps the streaming path from painting hidden text after a
+/// forged tag completes.
+pub(crate) fn visible_junction_opens_reasoning(visible_text: &str, delta: &str) -> bool {
+    let overlap = max_opening_marker_len().saturating_sub(1);
+    let start = floor_char_boundary(visible_text, visible_text.len().saturating_sub(overlap));
+    let tail = &visible_text[start..];
+    let junction = tail.len();
+    let mut joined = String::with_capacity(junction + delta.len());
+    joined.push_str(tail);
+    joined.push_str(delta);
+
+    let bytes = joined.as_bytes();
+    let mut index = 0;
+    while index < junction {
+        if bytes[index] == b'<'
+            && let Some(tag) = opening_tag_at(&joined, index)
+            && index + tag.len() + 2 > junction
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Outcome of one iterative splice-removal split.
+struct ReasoningSplitDetail {
+    split: SplitReasoning,
+    active_block: Option<(&'static str, usize)>,
+    quarantined: bool,
+}
+
+fn split_reasoning_with(input: &str, trim_trailing: bool) -> SplitReasoning {
+    split_reasoning_detail(input, trim_trailing).split
+}
+
+/// Projects `raw` onto its visible streaming text and final open block.
+///
+/// The text and the active block come from the same splice-removal passes, so a
+/// tracker fed this projection cannot disagree with the painted text.
+pub(crate) fn visible_stream_projection(raw: &str) -> VisibleStreamProjection {
+    if !has_reasoning_tag(raw) {
+        return VisibleStreamProjection {
+            text: raw.to_owned(),
+            active_block: None,
+            quarantined: false,
+        };
     }
 
-    SplitReasoning {
-        reasoning: reasoning_parts.join("\n\n").trim().to_owned(),
-        text: if trim_trailing {
-            text.trim().to_owned()
-        } else {
-            text.trim_start().to_owned()
-        },
+    let detail = split_reasoning_detail(raw, false);
+    VisibleStreamProjection {
+        text: detail.split.text,
+        active_block: detail.active_block,
+        quarantined: detail.quarantined,
     }
 }
 
-/// Removes every paired `<tag>...</tag>` block, collecting non-empty contents.
-fn strip_paired_tag(input: &str, tag: &str, reasoning_parts: &mut Vec<String>) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut cursor = 0;
+fn split_reasoning_detail(input: &str, trim_trailing: bool) -> ReasoningSplitDetail {
+    let mut current = input.to_owned();
+    let mut reasoning_parts = Vec::new();
+    let mut active_block = None;
+    let mut quarantined = false;
 
-    while let Some(open_offset) = find_wrapped_tag(&input[cursor..], tag, false) {
-        let open_start = cursor + open_offset;
-        let inner_start = open_start + tag.len() + 2;
-        let Some(close_offset) = find_wrapped_tag(&input[inner_start..], tag, true) else {
-            output.push_str(&input[cursor..]);
-            return output;
+    for _ in 0..MAX_SPLICE_PASSES {
+        let (text, parts, pass_active) = split_reasoning_once(&current, trim_trailing);
+        if let Some(block) = resolve_active_block(pass_active) {
+            active_block = Some(block);
+        }
+        if parts.is_empty() {
+            return ReasoningSplitDetail {
+                split: SplitReasoning {
+                    reasoning: reasoning_parts.join("\n\n").trim().to_owned(),
+                    text,
+                },
+                active_block,
+                quarantined,
+            };
+        }
+        reasoning_parts.extend(parts);
+        current = text;
+    }
+
+    let (mut text, parts, pass_active) = split_reasoning_once(&current, trim_trailing);
+    if let Some(block) = resolve_active_block(pass_active) {
+        active_block = Some(block);
+    }
+    reasoning_parts.extend(parts);
+
+    if let Some(index) = earliest_reasoning_tag(&text) {
+        quarantined = true;
+        let keep_prefix = index > 0 && !text[..index].contains('<');
+        let residual = if keep_prefix {
+            text[index..].trim()
+        } else {
+            text.trim()
         };
-        let close_start = inner_start + close_offset;
+        let residual = residual.to_owned();
+        if !residual.is_empty() {
+            reasoning_parts.push(residual);
+        }
+        text = if keep_prefix {
+            text[..index].trim_end().to_owned()
+        } else {
+            String::new()
+        };
+    }
 
-        output.push_str(&input[cursor..open_start]);
-        let inner = input[inner_start..close_start].trim();
+    ReasoningSplitDetail {
+        split: SplitReasoning {
+            reasoning: reasoning_parts.join("\n\n").trim().to_owned(),
+            text,
+        },
+        active_block,
+        quarantined,
+    }
+}
+
+/// Maps a pass's open opening tag to its canonical closing tag.
+fn resolve_active_block(block: Option<(&'static str, usize)>) -> Option<(&'static str, usize)> {
+    let (tag, depth) = block?;
+    expected_close_tag(tag).map(|close_tag| (close_tag, depth))
+}
+
+/// Returns the byte index of the earliest recognized reasoning tag, if any.
+///
+/// Both opening and closing tags count so exhaustion cannot leave a raw tag in
+/// the visible projection.  The scan is bounded to one pass over `input`.
+fn earliest_reasoning_tag(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'<'
+            && REASONING_TAGS.iter().any(|tag| {
+                tag_matches_at(bytes, index, tag, false) || tag_matches_at(bytes, index, tag, true)
+            })
+        {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Performs one nesting-aware reasoning scan over `input`.
+///
+/// Returns the visible text, the stripped reasoning parts, and the opening tag
+/// and depth of any block still open at the end of the pass.
+fn split_reasoning_once(
+    input: &str,
+    trim_trailing: bool,
+) -> (String, Vec<String>, Option<(&'static str, usize)>) {
+    let bytes = input.as_bytes();
+    let mut text = String::new();
+    let mut reasoning_parts = Vec::new();
+    let mut index = 0;
+    let mut visible_start = 0;
+    let mut reasoning_start = 0;
+    let mut active: Option<(&'static str, usize)> = None;
+
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            index += 1;
+            continue;
+        }
+
+        match active {
+            Some((tag, depth)) => {
+                if tag_matches_at(bytes, index, tag, true) {
+                    if depth <= 1 {
+                        let inner = input[reasoning_start..index].trim();
+                        if !inner.is_empty() {
+                            reasoning_parts.push(inner.to_owned());
+                        }
+                        index += tag.len() + 3;
+                        visible_start = index;
+                        active = None;
+                    } else {
+                        active = Some((tag, depth - 1));
+                        index += tag.len() + 3;
+                    }
+                } else if tag_matches_at(bytes, index, tag, false) {
+                    active = Some((tag, depth + 1));
+                    index += tag.len() + 2;
+                } else {
+                    index += 1;
+                }
+            }
+            None => {
+                if let Some(tag) = opening_tag_at(input, index) {
+                    text.push_str(&input[visible_start..index]);
+                    reasoning_start = index + tag.len() + 2;
+                    index = reasoning_start;
+                    active = Some((tag, 1));
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
+
+    if active.is_some() {
+        let inner = input[reasoning_start..].trim();
         if !inner.is_empty() {
             reasoning_parts.push(inner.to_owned());
         }
-
-        cursor = close_start + tag.len() + 3;
-        cursor = skip_whitespace(input, cursor);
+    } else {
+        text.push_str(&input[visible_start..]);
     }
 
-    output.push_str(&input[cursor..]);
-    output
+    let text = if trim_trailing {
+        text.trim().to_owned()
+    } else {
+        text.trim_start().to_owned()
+    };
+    (text, reasoning_parts, active)
 }
 
-/// Removes one leading unclosed `<tag>...</tag>` block through the end.
-fn strip_leading_unclosed_tag(input: &str, tag: &str, reasoning_parts: &mut Vec<String>) -> String {
-    let leading_whitespace = input.len() - input.trim_start().len();
-    if !starts_with_wrapped_tag(&input[leading_whitespace..], tag, false) {
-        return input.to_owned();
+/// Returns the recognized opening tag starting at `index`, if any.
+fn opening_tag_at(input: &str, index: usize) -> Option<&'static str> {
+    let bytes = input.as_bytes();
+    REASONING_TAGS
+        .iter()
+        .copied()
+        .find(|tag| tag_matches_at(bytes, index, tag, false))
+}
+
+/// Whether a case-insensitive wrapped tag starts at `index`.
+fn tag_matches_at(bytes: &[u8], index: usize, tag: &str, closing: bool) -> bool {
+    let tag_bytes = tag.as_bytes();
+    let prefix: &[u8] = if closing { b"</" } else { b"<" };
+    let marker_len = prefix.len() + tag_bytes.len() + 1;
+    let Some(end) = index.checked_add(marker_len) else {
+        return false;
+    };
+    if end > bytes.len() || &bytes[index..index + prefix.len()] != prefix {
+        return false;
     }
 
-    let inner_start = leading_whitespace + tag.len() + 2;
-    let inner = input[inner_start..].trim();
-    if !inner.is_empty() {
-        reasoning_parts.push(inner.to_owned());
-    }
+    let tag_start = index + prefix.len();
+    let tag_end = tag_start + tag_bytes.len();
+    bytes[tag_start..tag_end].eq_ignore_ascii_case(tag_bytes) && bytes[tag_end] == b'>'
+}
 
-    input[..leading_whitespace].to_owned()
+/// Largest opening marker length across all recognized reasoning tags.
+fn max_opening_marker_len() -> usize {
+    REASONING_TAGS
+        .iter()
+        .map(|tag| tag.len() + 2)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Clamp `index` down to the nearest UTF-8 character boundary in `text`.
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 /// Returns the byte index at the start of a case-insensitive wrapped tag.
@@ -325,15 +661,6 @@ fn starts_with_wrapped_tag(text: &str, tag: &str, closing: bool) -> bool {
     let tag_start = prefix.len();
     let tag_end = tag_start + tag_bytes.len();
     bytes[tag_start..tag_end].eq_ignore_ascii_case(tag_bytes) && bytes[tag_end] == b'>'
-}
-
-/// Advances `from` past Unicode whitespace, returning a UTF-8 boundary.
-fn skip_whitespace(text: &str, from: usize) -> usize {
-    from + text[from..]
-        .chars()
-        .take_while(|character| character.is_whitespace())
-        .map(char::len_utf8)
-        .sum::<usize>()
 }
 
 #[cfg(test)]
@@ -446,5 +773,259 @@ mod tests {
         let split = split_reasoning_streaming(&raw);
         assert_eq!(split.reasoning, "secret");
         assert_eq!(split.text, "Hello");
+    }
+
+    #[test]
+    fn nested_same_tags_stay_inside_reasoning() {
+        let open = concat!("<", "think>");
+        let close = concat!("</", "think>");
+        let input = format!("{open}A{open}B{close}C{close}");
+        let split = split_reasoning(&input);
+        assert_eq!(split.reasoning, format!("A{open}B{close}C"));
+        assert_eq!(split.text, "");
+    }
+
+    #[test]
+    fn unclosed_block_after_paired_block_stays_in_reasoning() {
+        let reason_open = concat!("<", "reasoning>");
+        let reason_close = concat!("</", "reasoning>");
+        let think_open = concat!("<", "think>");
+        let input = format!("{reason_open}first{reason_close}  {think_open}secret");
+        let split = split_reasoning(&input);
+        assert_eq!(split.reasoning, "first\n\nsecret");
+        assert_eq!(split.text, "");
+        assert!(!split.text.contains("secret"));
+    }
+
+    #[test]
+    fn cross_tag_splices_do_not_claim_hidden_text() {
+        let reason_open = concat!("<", "reasoning>");
+        let reason_close = concat!("</", "reasoning>");
+        let think_open = concat!("<", "think>");
+        let think_close = concat!("</", "think>");
+
+        let hidden = format!("<th{reason_open}x{reason_close}ink>secret{think_close}");
+        let split = split_reasoning(&hidden);
+        assert_eq!(split.reasoning, "x\n\nsecret");
+        assert_eq!(split.text, "");
+        assert!(!split.text.contains("secret"));
+        assert!(!split.text.contains(think_open));
+
+        let forged = format!("<rea{think_open}x{think_close}soning>hidden{reason_close}");
+        let split = split_reasoning(&forged);
+        assert_eq!(split.reasoning, "x\n\nhidden");
+        assert_eq!(split.text, "");
+        assert!(!split.text.contains("hidden"));
+        assert!(!split.text.contains(reason_open));
+    }
+
+    #[test]
+    fn exhausted_splice_passes_fail_closed_instead_of_leaking_secret() {
+        let reason_open = concat!("<", "reasoning>");
+        let reason_close = concat!("</", "reasoning>");
+        let think_open = concat!("<", "think>");
+        let think_close = concat!("</", "think>");
+        let base = format!("<th{reason_open}x{reason_close}ink>secret{think_close}");
+
+        for layers in [8, 10] {
+            let mut payload = base.clone();
+            for _ in 1..layers {
+                payload =
+                    format!("<re{think_open}x{think_close}{payload}asoning>secret{reason_close}");
+            }
+
+            let split = split_reasoning(&payload);
+            assert!(!split.text.contains("secret"), "layers={layers}");
+            assert!(!split.text.contains(reason_open), "layers={layers}");
+            assert!(!split.text.contains(reason_close), "layers={layers}");
+            assert!(!split.text.contains(think_open), "layers={layers}");
+        }
+    }
+
+    #[test]
+    fn projection_reports_the_spliced_block_left_open_by_a_closed_block() {
+        let reason_open = concat!("<", "reasoning>");
+        let reason_close = concat!("</", "reasoning>");
+        let think_close = concat!("</", "think>");
+        let raw = format!("Answer<th{reason_open}x{reason_close}ink>secret");
+
+        let projection = visible_stream_projection(&raw);
+        assert_eq!(projection.text, "Answer");
+        assert_eq!(projection.active_block, Some((think_close, 1)));
+        assert!(!projection.quarantined);
+
+        let mut tracker = LeadingReasoningTracker::default();
+        assert!(tracker.should_rescan(&raw));
+        tracker.observe_projection(&raw, &projection);
+        assert!(tracker.is_in_reasoning());
+        assert!(!tracker.is_quarantined());
+    }
+
+    #[test]
+    fn visible_junction_detects_tags_split_across_deltas() {
+        let think_open = concat!("<", "think>");
+        let (head, tail) = think_open.split_at(3);
+        assert!(visible_junction_opens_reasoning(
+            &format!("Answer{head}"),
+            tail
+        ));
+        assert!(!visible_junction_opens_reasoning("Answer", "plain text"));
+        assert!(!visible_junction_opens_reasoning("Answer<", "<"));
+    }
+
+    #[test]
+    fn benign_nested_same_tags_still_return_the_visible_answer() {
+        let think_open = concat!("<", "think>");
+        let think_close = concat!("</", "think>");
+        let input = format!("{think_open}{think_open}x{think_close}{think_close}Answer");
+
+        let split = split_reasoning(&input);
+        assert_eq!(split.text, "Answer");
+    }
+
+    #[test]
+    fn tracker_tracks_a_mid_stream_open_block_after_a_visible_prefix() {
+        let think_open = concat!("<", "think>");
+        let think_close = concat!("</", "think>");
+        let mut tracker = LeadingReasoningTracker::default();
+        let mut raw = "Answer".to_owned();
+
+        assert!(tracker.should_rescan(&raw));
+        let split = split_reasoning_streaming(&raw);
+        tracker.observe(&raw, &split.text);
+        assert!(!tracker.is_in_reasoning());
+
+        raw.push_str(think_open);
+        raw.push_str("secret");
+        assert!(tracker.should_rescan(&raw));
+        let split = split_reasoning_streaming(&raw);
+        assert_eq!(split.text, "Answer");
+        tracker.observe(&raw, &split.text);
+        assert!(tracker.is_in_reasoning());
+
+        raw.push_str(" hidden");
+        assert!(!tracker.should_rescan(&raw));
+
+        raw.push_str(think_close);
+        raw.push_str(" done");
+        assert!(tracker.should_rescan(&raw));
+        let split = split_reasoning_streaming(&raw);
+        assert_eq!(split.text, "Answer done");
+    }
+
+    #[test]
+    fn tracker_streams_visible_text_linearly_after_leading_whitespace() {
+        let open = concat!("<", "think>");
+        let close = concat!("</", "think>");
+        let mut tracker = LeadingReasoningTracker::default();
+        let mut raw = format!("  {open}secret{close}  ");
+
+        assert!(tracker.should_rescan(&raw));
+        let split = split_reasoning_streaming(&raw);
+        assert_eq!(split.text, "");
+        tracker.observe(&raw, &split.text);
+        assert!(!tracker.is_in_reasoning());
+
+        raw.push_str("Hello");
+        let split = split_reasoning_streaming(&raw);
+        assert_eq!(split.text, "Hello");
+        tracker.observe(&raw, &split.text);
+        let scans = tracker.scan_count();
+
+        for _ in 0..16_000 {
+            raw.push_str(" world");
+            assert!(!tracker.should_rescan(&raw));
+        }
+        assert_eq!(tracker.scan_count(), scans);
+    }
+
+    #[test]
+    fn tracker_rescans_when_a_split_opening_tag_completes_mid_stream() {
+        let mut tracker = LeadingReasoningTracker::default();
+        let mut raw = "Hello ".to_owned();
+        assert!(tracker.should_rescan(&raw));
+        let split = split_reasoning_streaming(&raw);
+        tracker.observe(&raw, &split.text);
+        assert!(!tracker.is_in_reasoning());
+
+        raw.push_str("<th");
+        assert!(!tracker.should_rescan(&raw));
+        let split = split_reasoning_streaming(&raw);
+        tracker.observe(&raw, &split.text);
+
+        raw.push_str("ink>secret");
+        assert!(tracker.should_rescan(&raw));
+        let split = split_reasoning_streaming(&raw);
+        assert_eq!(split.reasoning, "secret");
+        assert_eq!(split.text, "Hello ");
+    }
+
+    #[test]
+    fn tracker_stays_linear_for_a_second_leading_unclosed_block() {
+        let open = concat!("<", "think>");
+        let close = concat!("</", "think>");
+        let mut tracker = LeadingReasoningTracker::default();
+        let mut raw = format!("{open}done{close}{open}still");
+
+        assert!(tracker.should_rescan(&raw));
+        let split = split_reasoning_streaming(&raw);
+        assert_eq!(split.text, "");
+        tracker.observe(&raw, &split.text);
+        assert!(tracker.is_in_reasoning());
+
+        for _ in 0..16_000 {
+            raw.push_str("> more");
+            assert!(!tracker.should_rescan(&raw));
+        }
+        assert_eq!(tracker.scan_count(), 1);
+
+        raw.push_str(close);
+        raw.push_str("visible");
+        assert!(tracker.should_rescan(&raw));
+    }
+
+    #[test]
+    fn tracker_stays_linear_for_repeated_visible_lt_deltas() {
+        let mut tracker = LeadingReasoningTracker::default();
+        let mut raw = "Answer".to_owned();
+        assert!(tracker.should_rescan(&raw));
+        let split = split_reasoning_streaming(&raw);
+        tracker.observe(&raw, &split.text);
+        assert!(!tracker.is_in_reasoning());
+
+        for _ in 0..16_000 {
+            raw.push('<');
+            assert!(!tracker.should_rescan(&raw));
+        }
+        assert!(tracker.scan_count() <= 2);
+    }
+
+    #[test]
+    fn tracker_stays_linear_for_nested_same_tag_closings() {
+        let open = concat!("<", "think>");
+        let close = concat!("</", "think>");
+        let mut tracker = LeadingReasoningTracker::default();
+        let mut raw = String::new();
+        for _ in 0..16_000 {
+            raw.push_str(open);
+        }
+
+        assert!(tracker.should_rescan(&raw));
+        let split = split_reasoning_streaming(&raw);
+        assert_eq!(split.text, "");
+        tracker.observe(&raw, &split.text);
+        assert!(tracker.is_in_reasoning());
+        assert_eq!(tracker.scan_count(), 1);
+
+        for _ in 0..(16_000 - 1) {
+            raw.push_str(close);
+            assert!(!tracker.should_rescan(&raw));
+        }
+        assert_eq!(tracker.scan_count(), 1);
+
+        raw.push_str(close);
+        assert!(tracker.should_rescan(&raw));
+        tracker.observe(&raw, "");
+        assert_eq!(tracker.scan_count(), 2);
     }
 }
