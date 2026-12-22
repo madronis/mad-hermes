@@ -870,6 +870,18 @@ fn find_script_request(
     Ok(request.clone())
 }
 
+/// Canonical workspace root used as the exec-approval grant identity.
+///
+/// [`ExecApprovalRequest`] requires the exact `std::fs::canonicalize` result, so
+/// the pinned policy root is canonicalized again here: on Windows the policy
+/// stores the plain drive form (`C:\...`) while grant identities and every
+/// external caller use the raw canonical spelling (`\\?\C:\...`), and both must
+/// be byte-identical for a grant to be found again.
+fn canonical_workspace_root(ctx: &ToolContext) -> PathBuf {
+    let root = ctx.path_policy.root();
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
 fn prune_grants(inner: &mut GrantStoreInner, now: Instant) {
     let ttl = inner.ttl;
     inner
@@ -2033,7 +2045,7 @@ impl Tool for BrowserExecTool {
         let env_preview = redacted_env_preview(&prepared_invocation.environment, &ctx.secrets);
         let request = ExecApprovalRequest::new(
             ctx.session_id.as_str(),
-            ctx.path_policy.root(),
+            canonical_workspace_root(ctx),
             script.sha256(),
             &prepared_invocation.invocation_sha256,
             call_id,
@@ -2078,16 +2090,17 @@ impl Tool for BrowserExecTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         validate_exec_args(&args)?;
         let call_id = authoritative_call_id(ctx)?;
+        let workspace_root = canonical_workspace_root(ctx);
         let approved_request = self.approvals.peek_script_request(
             ctx.session_id.as_str(),
-            ctx.path_policy.root(),
+            &workspace_root,
             call_id,
         )?;
         let prepared_invocation =
             prepare_exec_invocation(&args, ctx, &approved_request.script_sha256)?;
         let grant = self.approvals.consume_script_matching(
             ctx.session_id.as_str(),
-            ctx.path_policy.root(),
+            &workspace_root,
             call_id,
             &prepared_invocation.invocation_sha256,
         )?;

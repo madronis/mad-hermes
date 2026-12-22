@@ -65,7 +65,7 @@ pub use outbound_safety::{
     DEFAULT_MAX_UPLOAD_SCAN_BYTES, MAX_UPLOAD_SCAN_CAP_BYTES, OutboundPathDenial,
     OutboundSafetyPolicy, OutboundUploadScanner, ScannedFileIdentity, UploadScanOutcome,
     VerifiedUploadPayload, check_raw_path, is_blocked_device_path, is_project_env_basename,
-    is_pseudo_filesystem_write_path,
+    is_pseudo_filesystem_write_path, strip_windows_verbatim_drive,
 };
 pub use pairing::{
     DEFAULT_LOCKOUT_BASE_SECS, DEFAULT_LOCKOUT_MAX_SECS, DEFAULT_MAX_ATTEMPTS, DEFAULT_TTL_SECS,
@@ -1063,13 +1063,17 @@ mod tests {
         std::fs::create_dir(root.path().join("sub")).unwrap();
         std::fs::write(root.path().join("notes.txt"), "x").unwrap();
         let policy = PathPolicy::new(root.path()).unwrap();
+        // The pinned root keeps the plain drive form: on Windows the raw
+        // canonicalization is `\\?\C:\...`, which is rewritten to `C:\...`.
+        let canonical_root =
+            strip_windows_verbatim_drive(&std::fs::canonicalize(root.path()).unwrap());
+        assert_eq!(policy.root(), canonical_root.as_path());
 
         let direct = policy.check_read(Path::new("notes.txt")).unwrap();
-        assert_eq!(direct, root.path().join("notes.txt"));
+        assert_eq!(direct, canonical_root.join("notes.txt"));
         let dotted = policy.check_read(Path::new("sub/../notes.txt")).unwrap();
         assert_eq!(dotted, direct);
         assert!(policy.check_read(Path::new("missing.txt")).is_err());
-        assert_eq!(policy.root(), &std::fs::canonicalize(root.path()).unwrap());
     }
 
     #[cfg(unix)]

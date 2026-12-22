@@ -166,6 +166,12 @@ pub struct OutboundSafetyPolicy {
 
 impl OutboundSafetyPolicy {
     /// Build a policy from explicit operator homes and Hermes profile homes.
+    ///
+    /// Configured roots are lexically normalized and any exact Windows
+    /// local-drive verbatim prefix is removed, so a root that came from
+    /// `std::fs::canonicalize` (`\\?\C:\Users\runner`) still matches the plain
+    /// drive form (`C:\Users\runner`) that resolved candidates and raw caller
+    /// paths use.
     pub fn new<H, R>(homes: H, hermes_roots: R) -> Self
     where
         H: IntoIterator,
@@ -177,12 +183,12 @@ impl OutboundSafetyPolicy {
             homes: homes
                 .into_iter()
                 .map(Into::into)
-                .map(|path| lexical_normalize(&path))
+                .map(|path| lexical_normalize(&strip_windows_verbatim_drive(&path)))
                 .collect(),
             hermes_roots: hermes_roots
                 .into_iter()
                 .map(Into::into)
-                .map(|path| lexical_normalize(&path))
+                .map(|path| lexical_normalize(&strip_windows_verbatim_drive(&path)))
                 .collect(),
         }
     }
@@ -246,6 +252,7 @@ impl OutboundSafetyPolicy {
 
         let resolved =
             std::fs::canonicalize(&normalized).map_err(|error| upload_metadata_error(&error))?;
+        let resolved = strip_windows_verbatim_drive(&resolved);
         Self::check_candidate(&resolved, &self.homes, &self.hermes_roots)?;
         let canonical_homes = canonical_roots(&self.homes)?;
         let canonical_hermes_roots = canonical_roots(&self.hermes_roots)?;
@@ -400,6 +407,88 @@ pub fn check_raw_path(path: &Path) -> Result<(), OutboundPathDenial> {
     validate_raw_path(path)
 }
 
+/// Byte length of the `\\?\` verbatim namespace introducer that is removed.
+const VERBATIM_NAMESPACE_LEN: usize = 4;
+
+/// Rewrite an exact Windows local-drive verbatim path to its plain drive form.
+///
+/// Windows `std::fs::canonicalize` returns verbatim paths such as
+/// `\\?\C:\Users\runner\workspace`. [`check_raw_path`] refuses every `\\`-rooted
+/// spelling because verbatim and NT namespaces must never be honoured from
+/// caller-supplied input, so internal canonicalization results are rewritten to
+/// `C:\...` before they are compared with operator homes, Hermes roots, and
+/// configured workspace roots.
+///
+/// Only the exact local-drive form is rewritten: the `\\?\` introducer followed
+/// by one ASCII drive letter, a `:`, and a `\`. UNC (`\\?\UNC\...`),
+/// `GLOBALROOT`, device (`\\.\...`), NT (`\??\...`), server (`\\host\share`),
+/// drive-relative (`\\?\C:relative`), forward-slash (`//?/C:/...`), and Unix
+/// paths are returned unchanged.
+///
+/// This helper never weakens raw-path validation: it is applied only to trusted
+/// internal results, never to the path a caller supplied.
+///
+/// The function is compiled on every platform so its accepted and rejected
+/// spellings are covered by unit tests everywhere, and it never touches the
+/// filesystem.
+#[must_use]
+pub fn strip_windows_verbatim_drive(path: &Path) -> PathBuf {
+    if !is_verbatim_drive_prefix(path.as_os_str().as_encoded_bytes()) {
+        return path.to_path_buf();
+    }
+    strip_encoded_prefix(path, VERBATIM_NAMESPACE_LEN).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Whether `encoded` starts with the exact `\\?\<drive>:\` prefix.
+///
+/// The compared bytes are ASCII, so the check is identical for the raw bytes
+/// (`Unix`) and the WTF-8 encoding (`Windows`) reported by
+/// `OsStr::as_encoded_bytes`. The trailing separator is required, so
+/// drive-relative (`\\?\C:foo`) and non-drive (`\\?\UNC\`, `\\?\GLOBALROOT\`)
+/// namespaces never match.
+fn is_verbatim_drive_prefix(encoded: &[u8]) -> bool {
+    encoded.starts_with(b"\\\\?\\")
+        && encoded
+            .get(VERBATIM_NAMESPACE_LEN)
+            .is_some_and(u8::is_ascii_alphabetic)
+        && encoded.get(VERBATIM_NAMESPACE_LEN + 1) == Some(&b':')
+        && encoded.get(VERBATIM_NAMESPACE_LEN + 2) == Some(&b'\\')
+}
+
+/// Return `path` without its first `prefix_len` platform-encoded bytes.
+///
+/// The caller has already verified that those bytes are the pure-ASCII verbatim
+/// introducer, so no encoding context is lost by dropping them.
+#[cfg(unix)]
+fn strip_encoded_prefix(path: &Path, prefix_len: usize) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    path.as_os_str()
+        .as_encoded_bytes()
+        .get(prefix_len..)
+        .map(|stripped| PathBuf::from(OsStr::from_bytes(stripped)))
+}
+
+/// Return `path` without its first `prefix_len` platform-encoded code units.
+///
+/// The caller has already verified that those units are the pure-ASCII verbatim
+/// introducer, so `prefix_len` encoded bytes are exactly `prefix_len` UTF-16
+/// code units.
+#[cfg(windows)]
+fn strip_encoded_prefix(path: &Path, prefix_len: usize) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let remaining: Vec<u16> = path.as_os_str().encode_wide().skip(prefix_len).collect();
+    Some(PathBuf::from(OsString::from_wide(&remaining)))
+}
+
+/// No Windows-compatible encoding exists on this platform, so nothing is
+/// rewritten.
+#[cfg(not(any(unix, windows)))]
+fn strip_encoded_prefix(_path: &Path, _prefix_len: usize) -> Option<PathBuf> {
+    None
+}
+
 fn validate_raw_path(path: &Path) -> Result<(), OutboundPathDenial> {
     let mut normalized = path.as_os_str().as_encoded_bytes().to_vec();
     if normalized.is_empty() {
@@ -492,12 +581,18 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     normalized
 }
 
+/// Canonicalize the deepest existing ancestor of `normalized` and reattach the
+/// missing tail.
+///
+/// The canonical result has any exact Windows local-drive verbatim prefix
+/// removed so it compares cleanly against configured homes and Hermes roots.
 fn resolve_through_existing_ancestor(normalized: &Path) -> Result<PathBuf, OutboundPathDenial> {
     let mut ancestor = normalized.to_path_buf();
     let mut missing: Vec<OsString> = Vec::new();
     loop {
         match std::fs::canonicalize(&ancestor) {
-            Ok(mut resolved) => {
+            Ok(resolved) => {
+                let mut resolved = strip_windows_verbatim_drive(&resolved);
                 for component in missing.iter().rev() {
                     resolved.push(component);
                 }
@@ -525,7 +620,7 @@ fn canonical_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, OutboundPathDenial
     let mut canonical = Vec::with_capacity(roots.len());
     for root in roots {
         match std::fs::canonicalize(root) {
-            Ok(path) => canonical.push(path),
+            Ok(path) => canonical.push(strip_windows_verbatim_drive(&path)),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 canonical.push(resolve_through_existing_ancestor(root)?);
             }
@@ -1458,6 +1553,89 @@ mod tests {
 
     fn assert_denied(result: &Result<PathBuf, OutboundPathDenial>, expected: OutboundPathDenial) {
         assert_eq!(result, &Err(expected));
+    }
+
+    #[test]
+    fn exact_verbatim_local_drive_prefixes_are_stripped() {
+        for (verbatim, expected) in [
+            (
+                r"\\?\C:\Users\runner\workspace\note.txt",
+                r"C:\Users\runner\workspace\note.txt",
+            ),
+            (r"\\?\D:\", "D:\\"),
+            (r"\\?\z:\deep\nested\file.txt", r"z:\deep\nested\file.txt"),
+            (r"\\?\C:\trailing\", "C:\\trailing\\"),
+        ] {
+            assert_eq!(
+                strip_windows_verbatim_drive(Path::new(verbatim)),
+                PathBuf::from(expected),
+                "{verbatim}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_drive_namespaces_and_malformed_spellings_are_never_stripped() {
+        for unchanged in [
+            r"\\?\UNC\server\share\file",
+            r"\\?\UNC\server\share",
+            r"\\?\GLOBALROOT\Device\Harddisk0",
+            r"\\.\PhysicalDrive0",
+            r"\??\C:\secret.txt",
+            r"\\host\share",
+            r"\\host\share\file.txt",
+            "//?/C:/secret.txt",
+            "//./PhysicalDrive0",
+            r"\\?\C:relative",
+            r"\\?\C:",
+            r"\\?\1:\path",
+            r"\\?",
+            r"\\?\",
+            "/tmp/workspace/note.txt",
+            r"C:\Users\runner\workspace\note.txt",
+            "relative/note.txt",
+            "",
+        ] {
+            assert_eq!(
+                strip_windows_verbatim_drive(Path::new(unchanged)),
+                PathBuf::from(unchanged),
+                "{unchanged}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_supplied_verbatim_paths_are_still_rejected_by_every_entry_point() {
+        let fixture = Fixture::new();
+        let verbatim = Path::new(r"\\?\C:\secret.txt");
+        assert_eq!(
+            check_raw_path(verbatim),
+            Err(OutboundPathDenial::InvalidPath)
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(verbatim),
+            OutboundPathDenial::InvalidPath,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_upload(verbatim),
+            OutboundPathDenial::InvalidPath,
+        );
+        assert_denied(
+            &fixture.policy.check_read_path(verbatim),
+            OutboundPathDenial::InvalidPath,
+        );
+        assert_denied(
+            &fixture.policy.check_write_path(verbatim),
+            OutboundPathDenial::InvalidPath,
+        );
+    }
+
+    #[test]
+    fn verbatim_policy_roots_match_identical_clean_roots() {
+        let verbatim =
+            OutboundSafetyPolicy::new([r"\\?\C:\Users\runner"], [r"\\?\C:\Users\runner\.hermes"]);
+        let clean = OutboundSafetyPolicy::new([r"C:\Users\runner"], [r"C:\Users\runner\.hermes"]);
+        assert_eq!(verbatim, clean);
     }
 
     #[test]

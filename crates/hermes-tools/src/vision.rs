@@ -15,7 +15,9 @@ use hermes_core::{
     MAX_VIDEO_BYTES, Message, SecretScope, VideoInput,
 };
 use hermes_providers::{ChatRequest, LlmProvider};
-use hermes_security::{OutboundPathDenial, Redactor, SsrfPolicy, check_raw_path};
+use hermes_security::{
+    OutboundPathDenial, Redactor, SsrfPolicy, check_raw_path, strip_windows_verbatim_drive,
+};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{Client, Response, redirect::Policy};
 use serde_json::{Value, json};
@@ -440,7 +442,7 @@ fn read_local_video(path: &Path, ctx: &ToolContext) -> HermesResult<VideoInput> 
     let anchored = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        ctx.workspace_root.join(path)
+        strip_windows_verbatim_drive(&ctx.workspace_root).join(path)
     };
     let safety = file_safety_policy_for(&ctx.workspace_root, &ctx.hermes_home)
         .map_err(video_file_safety_error)?;
@@ -697,7 +699,7 @@ fn read_local_image(path: &Path, ctx: &ToolContext) -> HermesResult<ImageInput> 
     let anchored = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        ctx.workspace_root.join(path)
+        strip_windows_verbatim_drive(&ctx.workspace_root).join(path)
     };
     let safety =
         file_safety_policy_for(&ctx.workspace_root, &ctx.hermes_home).map_err(file_safety_error)?;

@@ -16,7 +16,10 @@ use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 
 use hermes_core::{HermesError, HermesHome, HermesResult};
-use hermes_security::{OutboundPathDenial, OutboundSafetyPolicy, PathPolicy, check_raw_path};
+use hermes_security::{
+    OutboundPathDenial, OutboundSafetyPolicy, PathPolicy, check_raw_path,
+    strip_windows_verbatim_drive,
+};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
@@ -80,12 +83,22 @@ const MAX_DISCOVERED_HERMES_PROFILES: usize = 256;
 /// authoritative active profile home, its base Hermes home, the workspace-local
 /// `.hermes` tree, the configured `HERMES_HOME`, the default `$HOME/.hermes`,
 /// and every direct sibling profile discovered under those roots.
+///
+/// Every configured root is reduced to its plain drive form first: a
+/// workspace root that came from `std::fs::canonicalize` on Windows
+/// (`\\?\C:\Users\...\workspace`) must be spelled like the resolved paths the
+/// policy checks against it (`C:\Users\...\workspace`), or the home-credential
+/// and Hermes-store containment checks would silently stop matching.
 pub(crate) fn file_safety_policy_for(
     workspace_root: &Path,
     hermes_home: &HermesHome,
 ) -> Result<OutboundSafetyPolicy, OutboundPathDenial> {
-    let home = environment_path("HOME");
-    let configured_hermes_home = environment_path("HERMES_HOME");
+    let normalized_root = strip_windows_verbatim_drive(workspace_root);
+    let workspace_root = normalized_root.as_path();
+    let hermes_root = strip_windows_verbatim_drive(hermes_home.root());
+    let home = environment_path("HOME").map(|path| strip_windows_verbatim_drive(&path));
+    let configured_hermes_home =
+        environment_path("HERMES_HOME").map(|path| strip_windows_verbatim_drive(&path));
     let default_hermes_home = home.as_ref().map(|path| path.join(".hermes"));
 
     let mut homes = vec![workspace_root.to_path_buf()];
@@ -94,7 +107,7 @@ pub(crate) fn file_safety_policy_for(
     }
 
     let mut hermes_roots = Vec::new();
-    push_unique_hermes_root(&mut hermes_roots, workspace_root.join(".hermes"));
+    push_unique_hermes_root(&mut hermes_roots, &workspace_root.join(".hermes"));
     let workspace_is_hermes_home = workspace_root
         .file_name()
         .is_some_and(|name| name == OsStr::new(".hermes"))
@@ -106,26 +119,26 @@ pub(crate) fn file_safety_policy_for(
             .as_ref()
             .is_some_and(|root| root.as_path() == workspace_root);
     if workspace_is_hermes_home {
-        push_unique_hermes_root(&mut hermes_roots, workspace_root.to_path_buf());
+        push_unique_hermes_root(&mut hermes_roots, workspace_root);
     }
-    push_unique_hermes_root(&mut hermes_roots, hermes_home.root().to_path_buf());
-    if let Some(base_root) = parent_hermes_base_root(hermes_home.root()) {
-        push_unique_hermes_root(&mut hermes_roots, base_root);
+    push_unique_hermes_root(&mut hermes_roots, &hermes_root);
+    if let Some(base_root) = parent_hermes_base_root(&hermes_root) {
+        push_unique_hermes_root(&mut hermes_roots, &base_root);
     }
     if let Some(root) = configured_hermes_home.as_ref() {
-        push_unique_hermes_root(&mut hermes_roots, root.clone());
+        push_unique_hermes_root(&mut hermes_roots, root);
         if let Some(base_root) = parent_hermes_base_root(root) {
-            push_unique_hermes_root(&mut hermes_roots, base_root);
+            push_unique_hermes_root(&mut hermes_roots, &base_root);
         }
     }
     if let Some(root) = default_hermes_home.as_ref() {
-        push_unique_hermes_root(&mut hermes_roots, root.clone());
+        push_unique_hermes_root(&mut hermes_roots, root);
     }
 
     let discovery_roots = hermes_roots.clone();
     for root in discovery_roots {
         for profile in discover_direct_profiles(&root)? {
-            push_unique_hermes_root(&mut hermes_roots, profile);
+            push_unique_hermes_root(&mut hermes_roots, &profile);
         }
     }
 
@@ -138,7 +151,8 @@ fn environment_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn push_unique_hermes_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) {
+fn push_unique_hermes_root(roots: &mut Vec<PathBuf>, candidate: &Path) {
+    let candidate = strip_windows_verbatim_drive(candidate);
     if !roots.iter().any(|root| root == &candidate) {
         roots.push(candidate);
     }
@@ -200,6 +214,14 @@ fn discover_direct_profiles(root: &Path) -> Result<Vec<PathBuf>, OutboundPathDen
     Ok(profiles)
 }
 
+/// Anchor a caller-supplied path against the workspace root.
+///
+/// The raw spelling is validated first and unconditionally, so a verbatim or
+/// device path such as `\\?\C:\secret.txt` is refused even though it is
+/// absolute. Only then is a relative path joined to the root, which is reduced
+/// to its plain drive form so a Windows workspace root that came from
+/// `std::fs::canonicalize` (`\\?\C:\...\workspace`) anchors to
+/// `C:\...\workspace\note.txt` instead of a spelling every path guard rejects.
 fn anchor_requested_path(
     workspace_root: &Path,
     requested: &Path,
@@ -208,7 +230,7 @@ fn anchor_requested_path(
     if requested.is_absolute() {
         return Ok(requested.to_path_buf());
     }
-    Ok(workspace_root.join(requested))
+    Ok(strip_windows_verbatim_drive(workspace_root).join(requested))
 }
 
 fn file_safety_error(denial: OutboundPathDenial) -> HermesError {
@@ -1061,6 +1083,10 @@ impl Tool for SearchFilesTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         let pattern = patch_or_query_string(&args, "pattern", "query")?;
         let requested_path = optional_string(&args, "path", ".")?;
+        // Apply the same unconditional raw-path gate as the other filesystem
+        // tools: verbatim, NT-namespace, device, and control-character
+        // spellings are refused before the blocking walk starts.
+        check_raw_path(Path::new(&requested_path)).map_err(file_safety_error)?;
         let target = match optional_string(&args, "target", "content")?.as_str() {
             "content" => SearchTarget::Content,
             "files" => SearchTarget::Files,
@@ -1600,6 +1626,77 @@ mod tests {
             max_delegation_depth: 2,
             subagent_runner: None,
         }
+    }
+
+    #[test]
+    fn anchored_paths_strip_windows_verbatim_workspace_roots() {
+        let anchored = anchor_requested_path(
+            Path::new(r"\\?\C:\Users\runner\workspace"),
+            Path::new("note.txt"),
+        )
+        .unwrap();
+        // `Path::join` uses the host separator, so compare the rendered form.
+        assert_eq!(
+            anchored.to_string_lossy().replace('\\', "/"),
+            "C:/Users/runner/workspace/note.txt"
+        );
+
+        let plain_root = Path::new("/tmp/workspace");
+        assert_eq!(
+            anchor_requested_path(plain_root, Path::new("note.txt")).unwrap(),
+            plain_root.join("note.txt")
+        );
+    }
+
+    #[test]
+    fn anchored_paths_still_reject_user_supplied_verbatim_paths() {
+        for (root, requested) in [
+            (
+                Path::new(r"\\?\C:\Users\runner\workspace"),
+                Path::new(r"\\?\C:\secret.txt"),
+            ),
+            (Path::new("."), Path::new(r"\\.\PhysicalDrive0")),
+            (Path::new("."), Path::new(r"\??\C:\secret.txt")),
+        ] {
+            assert_eq!(
+                anchor_requested_path(root, requested),
+                Err(OutboundPathDenial::InvalidPath),
+                "{}",
+                requested.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_filesystem_tool_rejects_user_supplied_verbatim_paths() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let verbatim = r"\\?\C:\secret.txt";
+        let errors = [
+            ReadFileTool::new()
+                .execute(json!({"path": verbatim}), &ctx)
+                .await
+                .unwrap_err(),
+            WriteFileTool::new()
+                .execute(json!({"path": verbatim, "content": "payload"}), &ctx)
+                .await
+                .unwrap_err(),
+            PatchFileTool::new()
+                .execute(
+                    json!({"path": verbatim, "old_text": "a", "new_text": "b"}),
+                    &ctx,
+                )
+                .await
+                .unwrap_err(),
+            SearchFilesTool::new()
+                .execute(json!({"pattern": "needle", "path": verbatim}), &ctx)
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert!(matches!(&error, HermesError::Security(_)), "{error:?}");
+        }
+        assert!(!directory.path().join("secret.txt").exists());
     }
 
     #[tokio::test]

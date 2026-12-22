@@ -50,6 +50,7 @@ use rustix::io::Errno;
 use hermes_core::{HermesError, HermesResult};
 
 use crate::SecurityViolation;
+use crate::outbound_safety::strip_windows_verbatim_drive;
 
 /// Maximum directory nesting depth visited by [`PathPolicy::walk_files_read`].
 const MAX_WALK_DEPTH: usize = 256;
@@ -174,7 +175,11 @@ impl PathPolicy {
     ///
     /// The root is canonicalized once and, on Unix, opened as a pinned directory
     /// descriptor so later descriptor-relative operations cannot be escaped even
-    /// if ancestor directories or the root path are renamed.
+    /// if ancestor directories or the root path are renamed. Any exact Windows
+    /// local-drive verbatim prefix added by `std::fs::canonicalize` (`\\?\C:\...`)
+    /// is removed, so [`PathPolicy::root`], [`PathPolicy::check_read`], and
+    /// [`PathPolicy::check_write`] report the plain `C:\...` drive form that
+    /// other path guards compare against.
     pub fn new(root: impl Into<PathBuf>) -> HermesResult<Self> {
         let raw = root.into();
         let canonical = std::fs::canonicalize(&raw).map_err(|err| {
@@ -183,6 +188,7 @@ impl PathPolicy {
                 raw.display()
             ))
         })?;
+        let canonical = strip_windows_verbatim_drive(&canonical);
         #[cfg(unix)]
         {
             let root_dir = openat(
@@ -233,6 +239,7 @@ impl PathPolicy {
                 resolved.display()
             ))
         })?;
+        let canonical = strip_windows_verbatim_drive(&canonical);
         self.ensure_inside_root(&canonical)
     }
 
@@ -268,6 +275,7 @@ impl PathPolicy {
                     resolved.display()
                 ))
             })?;
+            let canonical = strip_windows_verbatim_drive(&canonical);
             return self.ensure_inside_root(&canonical);
         }
 
@@ -290,6 +298,7 @@ impl PathPolicy {
                 anchor.display()
             ))
         })?;
+        let canonical_anchor = strip_windows_verbatim_drive(&canonical_anchor);
         let mut probe = self.ensure_inside_root(&canonical_anchor)?;
         let tail = resolved.strip_prefix(anchor).map_err(|err| {
             SecurityViolation::PathEscape(format!(
@@ -1550,19 +1559,25 @@ impl PathPolicy {
     }
 
     /// Reject `candidate` unless it lies inside the canonical root.
+    ///
+    /// Both sides are compared in the plain drive form, so a candidate that
+    /// `std::fs::canonicalize` returned as `\\?\C:\...` is still recognized as
+    /// confined to a root stored as `C:\...` (and vice versa).
     fn ensure_inside_root(&self, candidate: &Path) -> HermesResult<PathBuf> {
-        if candidate.starts_with(&self.root) {
-            return Ok(candidate.to_path_buf());
+        let candidate = strip_windows_verbatim_drive(candidate);
+        let root = strip_windows_verbatim_drive(&self.root);
+        if candidate.starts_with(&root) {
+            return Ok(candidate);
         }
         tracing::warn!(
-            root = %self.root.display(),
+            root = %root.display(),
             target = %candidate.display(),
             "path escapes workspace root"
         );
         Err(SecurityViolation::PathEscape(format!(
             "path '{}' escapes workspace root '{}'",
             candidate.display(),
-            self.root.display()
+            root.display()
         ))
         .into())
     }
