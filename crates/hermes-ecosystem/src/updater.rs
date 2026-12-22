@@ -6,10 +6,12 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_core::{HermesError, HermesResult, ensure_private_dir};
 use hermes_security::{PathPolicy, Redactor, SsrfPolicy};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use url::Url;
 
 use crate::support::{
     DEFAULT_HTTP_TIMEOUT_SECS, atomic_write_private, enforce_https_download,
@@ -30,6 +32,24 @@ const ED25519_PUBLIC_KEY_BYTES: usize = 32;
 
 /// Exact length of an Ed25519 signature in bytes.
 const ED25519_SIGNATURE_BYTES: usize = 64;
+
+/// Maximum byte length of a parsed semantic version string.
+const MAX_SEMVER_BYTES: usize = 128;
+
+/// Maximum number of dot-separated pre-release identifiers.
+const MAX_SEMVER_PRERELEASE_IDENTIFIERS: usize = 16;
+
+/// Maximum number of dot-separated build identifiers.
+const MAX_SEMVER_BUILD_IDENTIFIERS: usize = 16;
+
+/// Maximum characters of an untrusted string echoed into an error message.
+const MAX_ERROR_EXCERPT_CHARS: usize = 64;
+
+/// Maximum byte length of a staged artifact file name.
+const MAX_STAGED_FILE_NAME_BYTES: usize = 255;
+
+/// Maximum number of assets accepted in a release manifest document.
+const MAX_RELEASE_ASSETS: usize = 1024;
 
 /// One dot-separated SemVer 2.0 pre-release identifier.
 ///
@@ -100,8 +120,14 @@ impl SemVer {
     /// missing or extra segments, whitespace, signs, empty pre-release
     /// or build identifiers (`1.2.3-`, `1.2.3-rc..1`), and invalid
     /// pre-release characters. Both single-identifier (`1.2.3-rc1`) and
-    /// dotted (`1.2.3-rc.1`) pre-releases are valid SemVer 2.0.
+    /// dotted (`1.2.3-rc.1`) pre-releases are valid SemVer 2.0. The
+    /// raw string is bounded to `MAX_SEMVER_BYTES` and the
+    /// pre-release/build identifier counts to
+    /// `MAX_SEMVER_PRERELEASE_IDENTIFIERS`/`MAX_SEMVER_BUILD_IDENTIFIERS`.
     pub fn parse(raw: &str) -> HermesResult<Self> {
+        if raw.len() > MAX_SEMVER_BYTES {
+            return Err(invalid_semver(raw));
+        }
         let (core, build) = match raw.split_once('+') {
             Some((core, build)) => (core, Some(validate_build(build, raw)?)),
             None => (raw, None),
@@ -150,7 +176,7 @@ fn parse_triple(triple: &str, full: &str) -> HermesResult<(u64, u64, u64)> {
 /// each identifier is validated separately.
 fn parse_prerelease(pre_release: &str, full: &str) -> HermesResult<Vec<PrereleaseIdentifier>> {
     let identifiers: Vec<&str> = pre_release.split('.').collect();
-    if identifiers.is_empty() {
+    if identifiers.is_empty() || identifiers.len() > MAX_SEMVER_PRERELEASE_IDENTIFIERS {
         return Err(invalid_semver(full));
     }
     identifiers
@@ -183,17 +209,21 @@ fn parse_prerelease_identifier(identifier: &str, full: &str) -> HermesResult<Pre
 }
 
 /// Validates a dot-separated build metadata segment: at least one
-/// non-empty `[0-9A-Za-z-]` identifier. Leading zeros are allowed per
-/// SemVer 2.0 and build metadata is ignored for precedence.
+/// non-empty `[0-9A-Za-z-]` identifier, with no more than
+/// [`MAX_SEMVER_BUILD_IDENTIFIERS`] identifiers. Leading zeros are
+/// allowed per SemVer 2.0 and build metadata is ignored for
+/// precedence.
 fn validate_build(build: &str, full: &str) -> HermesResult<String> {
-    if build.is_empty()
-        || !build.split('.').all(|identifier| {
-            !identifier.is_empty()
-                && identifier
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-    {
+    let mut identifiers = 0;
+    let all_valid = build.split('.').all(|identifier| {
+        identifiers += 1;
+        identifiers <= MAX_SEMVER_BUILD_IDENTIFIERS
+            && !identifier.is_empty()
+            && identifier
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    });
+    if build.is_empty() || !all_valid {
         return Err(invalid_semver(full));
     }
     Ok(build.to_owned())
@@ -211,8 +241,32 @@ fn parse_semver_component(segment: &str, full: &str) -> HermesResult<u64> {
 
 fn invalid_semver(raw: &str) -> HermesError {
     HermesError::Validation(format!(
-        "invalid semantic version '{raw}': expected major.minor.patch with an optional pre-release"
+        "invalid semantic version '{}': expected major.minor.patch with an optional pre-release",
+        safe_excerpt(raw)
     ))
+}
+
+/// Bound and sanitize an untrusted string for inclusion in an error
+/// message: ASCII control characters are replaced, and the excerpt is
+/// truncated to [`MAX_ERROR_EXCERPT_CHARS`] characters.
+fn safe_excerpt(value: &str) -> String {
+    let mut excerpt = String::new();
+    let mut truncated = false;
+    for (position, character) in value.chars().enumerate() {
+        if position == MAX_ERROR_EXCERPT_CHARS {
+            truncated = true;
+            break;
+        }
+        if character.is_control() {
+            excerpt.push('\u{fffd}');
+        } else {
+            excerpt.push(character);
+        }
+    }
+    if truncated {
+        excerpt.push_str("...");
+    }
+    excerpt
 }
 
 /// SemVer 2.0 precedence for pre-release identifier lists: a missing
@@ -337,7 +391,8 @@ impl<'de> Deserialize<'de> for SemVer {
 }
 
 /// Release metadata published at the update manifest endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReleaseManifest {
     /// Strict semantic version of this release.
     pub version: SemVer,
@@ -352,6 +407,45 @@ pub struct ReleaseManifest {
     /// [`canonical_signing_payload`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_ed25519: Option<String>,
+    /// Rust target triple this release artifact is built for
+    /// (e.g. `x86_64-unknown-linux-gnu`); a signed manifest cannot be
+    /// replayed for a different target because the field is covered by
+    /// [`canonical_signing_payload`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Optional expiration of this manifest in Unix epoch seconds; once
+    /// the current time passes it, the manifest fails closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+impl fmt::Debug for ReleaseManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReleaseManifest")
+            .field("version", &self.version)
+            .field("sha256", &self.sha256)
+            .field("download_url", &redact_url_for_debug(&self.download_url))
+            .field("notes", &safe_excerpt(&self.notes))
+            .field("signature_ed25519", &self.signature_ed25519)
+            .field("target", &self.target)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Render a URL for `Debug` output with userinfo, query, and fragment
+/// removed; unparseable values fall back to the shared text redactor.
+fn redact_url_for_debug(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => Redactor::redact_text(raw, None),
+    }
 }
 
 /// Maximum number of lines accepted in a `SHA256SUMS` release manifest.
@@ -381,39 +475,117 @@ impl ReleaseManifest {
         let sums = parse_sha256_sums(raw_sums)?;
         let version = SemVer::parse_tag(tag)?;
         let archive = release_archive_name(&version, target)?;
-        Self::from_release_assets(&version, tag, &archive, &sums, releases_base)
+        Self::from_release_assets(&version, tag, &archive, target, &sums, releases_base)
+    }
+
+    /// Build a signed [`ReleaseManifest`] from a `SHA256SUMS` document:
+    /// [`Self::from_sha256_sums`] with an attached hex-encoded Ed25519
+    /// signature, so callers can keep signature verification required.
+    ///
+    /// The signature must be computed over
+    /// [`canonical_signing_payload`] of the resulting manifest; a
+    /// malformed signature hex string fails closed.
+    pub fn from_sha256_sums_signed(
+        raw_sums: &str,
+        tag: &str,
+        target: &str,
+        releases_base: &str,
+        signature_hex: &str,
+    ) -> HermesResult<Self> {
+        Self::from_sha256_sums(raw_sums, tag, target, releases_base)?
+            .with_signature_ed25519(signature_hex)
+    }
+
+    /// Attach a hex-encoded Ed25519 signature to this manifest, failing
+    /// closed unless the signature is exactly 128 hexadecimal characters.
+    pub fn with_signature_ed25519(mut self, signature_hex: &str) -> HermesResult<Self> {
+        parse_fixed_hex::<ED25519_SIGNATURE_BYTES>(
+            signature_hex,
+            "release manifest Ed25519 signature",
+        )?;
+        self.signature_ed25519 = Some(signature_hex.to_ascii_lowercase());
+        Ok(self)
     }
 
     /// Shared fail-closed construction from resolved archive metadata:
-    /// the archive must be listed, its digest must normalize, and the
-    /// constructed download URL must be HTTPS.
+    /// the archive must be listed, its digest must normalize, the
+    /// releases base must be a strictly validated HTTPS origin, and the
+    /// constructed download URL must pass the same validation.
     fn from_release_assets(
         version: &SemVer,
         tag: &str,
         archive: &str,
+        target: &str,
         sums: &BTreeMap<String, String>,
         releases_base: &str,
     ) -> HermesResult<Self> {
         let sha256 = sums.get(archive).ok_or_else(|| {
-            HermesError::Security(format!("release manifest does not list '{archive}'"))
+            HermesError::Security(format!(
+                "release manifest does not list '{}'",
+                safe_excerpt(archive)
+            ))
         })?;
         let sha256 = normalize_sha256_hex(sha256)?;
+        validate_release_base(releases_base)?;
         let base = releases_base.trim().trim_end_matches('/');
-        if base.is_empty() {
-            return Err(HermesError::Validation(
-                "the releases base URL must not be empty".to_owned(),
-            ));
-        }
         let download_url = format!("{base}/{tag}/{archive}");
-        enforce_https_download(&download_url, true)?;
+        SsrfPolicy::validate_url(&download_url, false)?;
         Ok(Self {
             version: version.clone(),
             sha256,
             download_url,
             notes: String::new(),
             signature_ed25519: None,
+            target: Some(target.to_owned()),
+            expires_at: None,
         })
     }
+}
+
+/// Validate a releases base URL before any download URL is formatted
+/// from it: it must parse, be HTTPS (loopback HTTP is still refused by
+/// the strict SSRF pass below), carry no username, password, query, or
+/// fragment, and pass the no-private-address SSRF policy.
+fn validate_release_base(releases_base: &str) -> HermesResult<()> {
+    let base = releases_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(HermesError::Validation(
+            "the releases base URL must not be empty".to_owned(),
+        ));
+    }
+    let parsed = Url::parse(base).map_err(|error| {
+        HermesError::Validation(format!(
+            "invalid releases base URL '{}': {error}",
+            safe_excerpt(base)
+        ))
+    })?;
+    enforce_https_download(base, true)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(HermesError::Security(
+            "releases base URL must not embed username or password credentials".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(HermesError::Security(
+            "releases base URL must not carry a query or fragment".to_owned(),
+        ));
+    }
+    SsrfPolicy::validate_url(base, false)?;
+    Ok(())
+}
+
+/// Whether an asset file name is unsafe for embedding in download URLs
+/// or staged paths: empty, `.`/`..`, path separators, drive-colons,
+/// NUL, or any ASCII control character.
+fn is_unsafe_asset_name(name: &str) -> bool {
+    name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+        || name.bytes().any(|byte| byte.is_ascii_control())
 }
 
 /// Parse a `SHA256SUMS` release manifest — the exact format the release
@@ -421,13 +593,19 @@ impl ReleaseManifest {
 /// optional `*` binary-mode marker before the file name (as written by
 /// `shasum`).
 ///
-/// Fails closed on malformed manifests: lines without exactly two
+/// Fails closed on malformed manifests: documents above
+/// [`DEFAULT_MAX_MANIFEST_BYTES`], lines without exactly two
 /// whitespace-separated fields, digests that are not 64 hexadecimal
-/// characters, duplicate file names, unsafe file names (`/`, `\`, `.`,
-/// `..`), blank-only documents, and oversized lines or documents are
-/// all rejected. Blank lines are tolerated. Digests are returned
-/// normalized to lowercase, keyed by file name.
+/// characters, duplicate file names, unsafe file names (`/`, `\`, `:`,
+/// `.`, `..`, NUL, ASCII control characters), and oversized lines or
+/// documents are all rejected. Blank lines are tolerated. Digests are
+/// returned normalized to lowercase, keyed by file name.
 pub fn parse_sha256_sums(raw: &str) -> HermesResult<BTreeMap<String, String>> {
+    if raw.len() > DEFAULT_MAX_MANIFEST_BYTES {
+        return Err(HermesError::Security(format!(
+            "SHA256SUMS manifest exceeds {DEFAULT_MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
     let mut entries = BTreeMap::new();
     for (index, line) in raw.lines().enumerate() {
         let line_number = index.saturating_add(1);
@@ -451,14 +629,10 @@ pub fn parse_sha256_sums(raw: &str) -> HermesResult<BTreeMap<String, String>> {
             )));
         };
         let name = name.strip_prefix('*').unwrap_or(name);
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains('/')
-            || name.contains('\\')
-        {
+        if is_unsafe_asset_name(name) {
             return Err(HermesError::Security(format!(
-                "SHA256SUMS entry '{name}' has an unsafe file name"
+                "SHA256SUMS entry '{}' has an unsafe file name",
+                safe_excerpt(name)
             )));
         }
         let digest = normalize_sha256_hex(digest)?;
@@ -507,10 +681,17 @@ pub struct ReleaseManifestDocument {
 
 impl ReleaseManifestDocument {
     /// Parse a `RELEASE-MANIFEST.json` document, failing closed on
-    /// malformed JSON, unknown fields, an empty tag or commit, an empty
-    /// asset set, invalid SHA-256 digests, and unsafe or duplicate asset
-    /// names.
+    /// documents above [`DEFAULT_MAX_MANIFEST_BYTES`], malformed JSON,
+    /// unknown fields, an empty tag or commit, a tag that is not a
+    /// strict version tag, a commit that is not 7..=64 ASCII hex
+    /// characters, an empty or oversized asset set, invalid SHA-256
+    /// digests, and unsafe or duplicate asset names.
     pub fn parse(raw: &[u8]) -> HermesResult<Self> {
+        if raw.len() > DEFAULT_MAX_MANIFEST_BYTES {
+            return Err(HermesError::Security(format!(
+                "release manifest document exceeds {DEFAULT_MAX_MANIFEST_BYTES} bytes"
+            )));
+        }
         let document: Self = serde_json::from_slice(raw).map_err(|error| {
             HermesError::Security(format!("malformed release manifest document: {error}"))
         })?;
@@ -519,29 +700,31 @@ impl ReleaseManifestDocument {
                 "release manifest document has an empty tag or commit".to_owned(),
             ));
         }
+        SemVer::parse_tag(&document.tag)?;
+        validate_commit_sha(&document.commit_sha)?;
         if document.assets.is_empty() {
             return Err(HermesError::Security(
                 "release manifest document lists no assets".to_owned(),
             ));
         }
+        if document.assets.len() > MAX_RELEASE_ASSETS {
+            return Err(HermesError::Security(format!(
+                "release manifest document exceeds {MAX_RELEASE_ASSETS} assets"
+            )));
+        }
         let mut names = BTreeSet::new();
         for asset in &document.assets {
-            if asset.name.is_empty()
-                || asset.name == "."
-                || asset.name == ".."
-                || asset.name.contains('/')
-                || asset.name.contains('\\')
-            {
+            if is_unsafe_asset_name(&asset.name) {
                 return Err(HermesError::Security(format!(
                     "release manifest document asset '{}' has an unsafe file name",
-                    asset.name
+                    safe_excerpt(&asset.name)
                 )));
             }
             normalize_sha256_hex(&asset.sha256)?;
             if !names.insert(asset.name.as_str()) {
                 return Err(HermesError::Security(format!(
                     "release manifest document lists '{}' more than once",
-                    asset.name
+                    safe_excerpt(&asset.name)
                 )));
             }
         }
@@ -563,8 +746,40 @@ impl ReleaseManifestDocument {
             .iter()
             .map(|asset| (asset.name.clone(), asset.sha256.clone()))
             .collect();
-        ReleaseManifest::from_release_assets(&version, &self.tag, &archive, &sums, releases_base)
+        ReleaseManifest::from_release_assets(
+            &version,
+            &self.tag,
+            &archive,
+            target,
+            &sums,
+            releases_base,
+        )
     }
+
+    /// Build a signed [`ReleaseManifest`] for one target from this
+    /// document, attaching a hex-encoded Ed25519 signature so callers
+    /// can keep signature verification required. Fails closed on a
+    /// malformed signature hex string.
+    pub fn release_manifest_signed(
+        &self,
+        target: &str,
+        releases_base: &str,
+        signature_hex: &str,
+    ) -> HermesResult<ReleaseManifest> {
+        self.release_manifest(target, releases_base)?
+            .with_signature_ed25519(signature_hex)
+    }
+}
+
+/// Validate a release commit: 7..=64 ASCII hexadecimal characters.
+fn validate_commit_sha(commit: &str) -> HermesResult<()> {
+    let length = commit.len();
+    if !(7..=64).contains(&length) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(HermesError::Security(
+            "release manifest document has an invalid commit_sha".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validates a Rust target triple for embedding in a release asset
@@ -578,7 +793,8 @@ fn validate_release_target(target: &str) -> HermesResult<()> {
         || target.contains("..")
     {
         return Err(HermesError::Validation(format!(
-            "invalid release target '{target}'"
+            "invalid release target '{}'",
+            safe_excerpt(target)
         )));
     }
     Ok(())
@@ -601,6 +817,23 @@ pub fn release_archive_name(version: &SemVer, target: &str) -> HermesResult<Stri
         "tar.gz"
     };
     Ok(format!("hermes-{version}-{target}.{extension}"))
+}
+
+/// Render `version` for a staged file name: the `major.minor.patch`
+/// triple plus the optional dotted pre-release, with build metadata
+/// excluded so the name stays bounded and filesystem-safe.
+fn stage_file_label(version: &SemVer) -> String {
+    let mut label = format!("{}.{}.{}", version.major, version.minor, version.patch);
+    if !version.pre_release.is_empty() {
+        label.push('-');
+        for (position, identifier) in version.pre_release.iter().enumerate() {
+            if position > 0 {
+                label.push('.');
+            }
+            label.push_str(&identifier.render());
+        }
+    }
+    label
 }
 
 /// Trust outcome for a release manifest evaluated by [`UpdateChecker::verify_manifest`].
@@ -628,19 +861,32 @@ fn push_length_prefixed(payload: &mut Vec<u8>, field: &[u8]) {
 /// 2. the canonical `major.minor.patch` version string, prefixed by its 8-byte big-endian length;
 /// 3. the exact `download_url` UTF-8 bytes, prefixed by their 8-byte big-endian length;
 /// 4. the normalized lowercase 64-character hex `sha256` digest, prefixed by its 8-byte
-///    big-endian length.
+///    big-endian length;
+/// 5. the `target` triple, prefixed by its 8-byte big-endian length (empty when absent);
+/// 6. the `expires_at` epoch seconds in decimal, prefixed by their 8-byte big-endian
+///    length (empty when absent).
 ///
 /// Release notes, signatures, and unrelated metadata are intentionally excluded so the
-/// three security-critical fields are bound together under a dedicated domain tag.
-pub fn canonical_signing_payload(manifest: &ReleaseManifest) -> Vec<u8> {
+/// security-critical fields are bound together under a dedicated domain tag. The `target`
+/// and `expires_at` fields are always present in the payload (empty when absent on the
+/// manifest), so stripping or altering either one on a signed manifest invalidates the
+/// signature: a manifest signed for one target cannot be replayed for another, and a
+/// signed expiration cannot be removed or extended.
+pub fn canonical_signing_payload(manifest: &ReleaseManifest) -> HermesResult<Vec<u8>> {
     let version = manifest.version.to_string();
-    let sha256 = manifest.sha256.trim().to_ascii_lowercase();
+    let sha256 = normalize_sha256_hex(&manifest.sha256)?;
+    let target = manifest.target.as_deref().unwrap_or_default();
+    let expires_at = manifest
+        .expires_at
+        .map_or_default(|seconds| seconds.to_string());
     let mut payload = Vec::new();
     payload.extend_from_slice(MANIFEST_SIGNING_DOMAIN);
     push_length_prefixed(&mut payload, version.as_bytes());
     push_length_prefixed(&mut payload, manifest.download_url.as_bytes());
     push_length_prefixed(&mut payload, sha256.as_bytes());
-    payload
+    push_length_prefixed(&mut payload, target.as_bytes());
+    push_length_prefixed(&mut payload, expires_at.as_bytes());
+    Ok(payload)
 }
 
 /// Decode exactly `N` bytes from a strict, fixed-length hexadecimal string.
@@ -684,7 +930,7 @@ pub fn verify_manifest_signature(
         signature_hex,
         "release manifest Ed25519 signature",
     )?;
-    let payload = canonical_signing_payload(manifest);
+    let payload = canonical_signing_payload(manifest)?;
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key.as_slice())
         .verify(payload.as_slice(), signature.as_slice())
         .map_err(|_| {
@@ -717,6 +963,14 @@ pub enum UpdateDecision {
         /// Currently installed version.
         current: SemVer,
         /// Lower candidate version rejected by the downgrade guard.
+        candidate: SemVer,
+    },
+    /// The candidate is a pre-release that would otherwise be offered, but automatic
+    /// pre-release upgrades are disabled for this checker.
+    SkippedPrerelease {
+        /// Currently installed version.
+        current: SemVer,
+        /// Pre-release candidate withheld by the pre-release guard.
         candidate: SemVer,
     },
     /// The downloaded artifact's SHA-256 digest did not match the release manifest.
@@ -752,7 +1006,7 @@ pub enum StageOutcome {
 
 /// SSRF-guarded release update checker with strict downgrade protection and digest verification.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UpdateChecker {
     current_version: SemVer,
     manifest_url: String,
@@ -764,16 +1018,56 @@ pub struct UpdateChecker {
     timeout_secs: u64,
     trusted_public_key: Option<[u8; ED25519_PUBLIC_KEY_BYTES]>,
     require_signature: bool,
+    expected_target: Option<String>,
+    allowed_download_hosts: Option<Vec<String>>,
+    allow_prerelease: bool,
+}
+
+impl fmt::Debug for UpdateChecker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateChecker")
+            .field("current_version", &self.current_version)
+            .field("manifest_url", &redact_url_for_debug(&self.manifest_url))
+            .field("allow_downgrade", &self.allow_downgrade)
+            .field("allow_private", &self.allow_private)
+            .field("require_https_downloads", &self.require_https_downloads)
+            .field("max_manifest_bytes", &self.max_manifest_bytes)
+            .field("max_artifact_bytes", &self.max_artifact_bytes)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("trusted_public_key", &self.trusted_public_key)
+            .field("require_signature", &self.require_signature)
+            .field("expected_target", &self.expected_target)
+            .field("allowed_download_hosts", &self.allowed_download_hosts)
+            .field("allow_prerelease", &self.allow_prerelease)
+            .finish()
+    }
+}
+
+/// Release target triple of the platform running this binary, matching
+/// the asset naming of the release packager (e.g.
+/// `x86_64-unknown-linux-gnu`).
+pub fn current_release_target() -> String {
+    let arch = std::env::consts::ARCH;
+    match std::env::consts::OS {
+        "linux" => format!("{arch}-unknown-linux-gnu"),
+        "macos" => format!("{arch}-apple-darwin"),
+        "windows" => format!("{arch}-pc-windows-msvc"),
+        other => format!("{arch}-{other}"),
+    }
 }
 
 impl UpdateChecker {
     /// Construct an update checker anchored at `current_version` and `manifest_url`.
     ///
     /// Defaults to `allow_downgrade = false`, `require_https_downloads = true`,
-    /// `require_signature = true`, and strict public-only SSRF validation. Callers must
-    /// explicitly use [`Self::with_require_signature`] with `false` to accept unsigned manifests.
+    /// `require_signature = true`, strict public-only SSRF validation, no expected
+    /// target, no download-host pinning beyond the `manifest_url` origin, and
+    /// pre-release upgrades permitted only when `current_version` is itself a
+    /// pre-release. Callers must explicitly use [`Self::with_require_signature`]
+    /// with `false` to accept unsigned manifests.
     pub fn new(current_version: SemVer, manifest_url: impl Into<String>) -> Self {
         Self {
+            allow_prerelease: !current_version.pre_release.is_empty(),
             current_version,
             manifest_url: manifest_url.into(),
             allow_downgrade: false,
@@ -784,6 +1078,8 @@ impl UpdateChecker {
             timeout_secs: DEFAULT_HTTP_TIMEOUT_SECS,
             trusted_public_key: None,
             require_signature: true,
+            expected_target: None,
+            allowed_download_hosts: None,
         }
     }
 
@@ -830,6 +1126,38 @@ impl UpdateChecker {
         self
     }
 
+    /// Require every verified manifest to declare exactly this release
+    /// target triple, failing closed on a missing or mismatched target.
+    ///
+    /// Use [`current_release_target`] to pin manifests to the platform
+    /// running this binary.
+    pub fn with_expected_target(mut self, target: impl Into<String>) -> Self {
+        self.expected_target = Some(target.into());
+        self
+    }
+
+    /// Explicitly allow download hosts in addition to the `manifest_url`
+    /// origin (e.g. a CDN), so pinned downloads are not limited to the
+    /// manifest host.
+    pub fn with_allowed_download_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_download_hosts = Some(hosts.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Explicitly allow or forbid offering pre-release versions as updates.
+    ///
+    /// Pre-release upgrades are permitted by default only when the current
+    /// version is itself a pre-release; a stable install never auto-upgrades
+    /// to a pre-release unless this is called with `true`.
+    pub const fn with_allow_prerelease(mut self, allow: bool) -> Self {
+        self.allow_prerelease = allow;
+        self
+    }
+
     /// Return the currently installed semantic version.
     pub fn current_version(&self) -> SemVer {
         self.current_version.clone()
@@ -838,6 +1166,16 @@ impl UpdateChecker {
     /// Return whether downgrades are currently permitted.
     pub const fn allow_downgrade(&self) -> bool {
         self.allow_downgrade
+    }
+
+    /// Return whether pre-release versions are offered as updates.
+    pub const fn allow_prerelease(&self) -> bool {
+        self.allow_prerelease
+    }
+
+    /// Return the release target every verified manifest must declare.
+    pub fn expected_target(&self) -> Option<&str> {
+        self.expected_target.as_deref()
     }
 
     /// Return whether a trusted Ed25519 public key is configured.
@@ -861,13 +1199,55 @@ impl UpdateChecker {
         Ok(())
     }
 
-    /// Apply the configured trust policy to `manifest`.
+    /// Apply the configured trust policy to `manifest` at the current time.
     ///
     /// A configured trusted key always verifies `manifest.signature_ed25519`, even after
     /// [`Self::with_require_signature`] is called with `false`. Without a configured key, a manifest
     /// is accepted as [`SignatureStatus::Unsigned`] only when signatures are not required.
+    /// Independently of the signature outcome, the manifest digest must normalize, a declared
+    /// target must match [`Self::expected_target`], and a declared `expires_at` in the past
+    /// fails closed.
     pub fn verify_manifest(&self, manifest: &ReleaseManifest) -> HermesResult<SignatureStatus> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| {
+            HermesError::Security(
+                "system clock precedes the unix epoch; refusing to evaluate manifest expiration"
+                    .to_owned(),
+            )
+        })?;
+        self.verify_manifest_at(manifest, now.as_secs())
+    }
+
+    /// Deterministic variant of [`Self::verify_manifest`] evaluated at
+    /// `now_epoch_secs`: the manifest fails closed when its `expires_at`
+    /// is set and strictly before `now_epoch_secs`.
+    pub fn verify_manifest_at(
+        &self,
+        manifest: &ReleaseManifest,
+        now_epoch_secs: u64,
+    ) -> HermesResult<SignatureStatus> {
         self.ensure_signature_configuration()?;
+        normalize_sha256_hex(&manifest.sha256)?;
+        if let Some(target) = manifest.target.as_deref() {
+            validate_release_target(target)?;
+        }
+        if let Some(expected) = self.expected_target.as_deref()
+            && manifest.target.as_deref() != Some(expected)
+        {
+            let declared = match manifest.target.as_deref() {
+                Some(target) => format!("'{}'", safe_excerpt(target)),
+                None => "none".to_owned(),
+            };
+            return Err(HermesError::Security(format!(
+                "release manifest declares target {declared} instead of the expected '{expected}'"
+            )));
+        }
+        if let Some(expires_at) = manifest.expires_at
+            && now_epoch_secs > expires_at
+        {
+            return Err(HermesError::Security(format!(
+                "release manifest expired at {expires_at} (current time {now_epoch_secs})"
+            )));
+        }
         if let Some(public_key) = self.trusted_public_key.as_ref() {
             verify_manifest_signature(manifest, public_key)?;
             Ok(SignatureStatus::Verified)
@@ -876,15 +1256,67 @@ impl UpdateChecker {
         }
     }
 
-    /// Pure version-comparison policy implementing the downgrade guard.
+    /// Pin `manifest.download_url` to the configured download origins.
+    ///
+    /// When the checker is anchored at a non-empty `manifest_url`, or explicit hosts
+    /// were configured with [`Self::with_allowed_download_hosts`], the download host
+    /// must match one of them, so a manifest cannot redirect downloads to an
+    /// unrelated origin. No pinning is enforced when no origin policy is configured.
+    fn ensure_download_host_pinned(&self, manifest: &ReleaseManifest) -> HermesResult<()> {
+        let mut allowed_hosts: Vec<String> =
+            self.allowed_download_hosts.clone().unwrap_or_default();
+        let manifest_url = self.manifest_url.trim();
+        if !manifest_url.is_empty() {
+            let origin = Url::parse(manifest_url).map_err(|error| {
+                HermesError::Validation(format!("invalid manifest URL: {error}"))
+            })?;
+            let host = origin.host_str().ok_or_else(|| {
+                HermesError::Validation("manifest URL has no host component".to_owned())
+            })?;
+            allowed_hosts.push(host.to_owned());
+        }
+        if allowed_hosts.is_empty() {
+            return Ok(());
+        }
+        let download = Url::parse(&manifest.download_url)
+            .map_err(|error| HermesError::Validation(format!("invalid download URL: {error}")))?;
+        let download_host = download.host_str().ok_or_else(|| {
+            HermesError::Security("download URL has no host component".to_owned())
+        })?;
+        if allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(download_host))
+        {
+            Ok(())
+        } else {
+            Err(HermesError::Security(format!(
+                "refusing download from host '{download_host}' outside the allowed origins"
+            )))
+        }
+    }
+
+    /// Pure version-comparison policy implementing the downgrade and
+    /// pre-release guards.
     ///
     /// This method intentionally does not evaluate signatures; call [`Self::verify_manifest`]
-    /// before approving a manifest.
+    /// before approving a manifest. A pre-release candidate is withheld as
+    /// [`UpdateDecision::SkippedPrerelease`] whenever [`Self::allow_prerelease`] is disabled and
+    /// the candidate would otherwise be offered (an upgrade or an explicitly allowed
+    /// downgrade); a pre-release below the current version remains a
+    /// [`UpdateDecision::BlockedDowngrade`].
     pub fn evaluate_manifest(&self, manifest: &ReleaseManifest) -> UpdateDecision {
         if manifest.version == self.current_version {
             UpdateDecision::UpToDate {
                 current: self.current_version.clone(),
                 latest: manifest.version.clone(),
+            }
+        } else if (manifest.version > self.current_version || self.allow_downgrade)
+            && !self.allow_prerelease
+            && !manifest.version.pre_release.is_empty()
+        {
+            UpdateDecision::SkippedPrerelease {
+                current: self.current_version.clone(),
+                candidate: manifest.version.clone(),
             }
         } else if manifest.version > self.current_version || self.allow_downgrade {
             UpdateDecision::Available {
@@ -924,6 +1356,7 @@ impl UpdateChecker {
         let signature_status = self.verify_manifest(&manifest)?;
         enforce_https_download(&manifest.download_url, self.require_https_downloads)?;
         let _ = SsrfPolicy::validate_url(&manifest.download_url, self.allow_private)?;
+        self.ensure_download_host_pinned(&manifest)?;
         Ok((signature_status, self.evaluate_manifest(&manifest)))
     }
 
@@ -933,23 +1366,27 @@ impl UpdateChecker {
         Ok(decision)
     }
 
-    /// Verify the manifest signature, then download a candidate release artifact, enforce the
-    /// downgrade guard, verify its SHA-256 digest in constant time, and atomically stage the
-    /// verified binary inside `staging_dir`.
+    /// Verify the manifest signature, target binding, and expiration, then pin the
+    /// download origin, download a candidate release artifact, enforce the downgrade
+    /// and pre-release guards, verify its SHA-256 digest in constant time, and
+    /// atomically stage the verified binary inside `staging_dir`.
     ///
     /// Signature verification happens before version evaluation, any network request, or any
     /// disk write, so an unsigned or tampered manifest is rejected before the artifact is
-    /// fetched. Writes nothing to disk when signature verification fails, the downgrade guard
-    /// triggers, or the digest mismatches.
+    /// fetched. Writes nothing to disk when signature verification fails, the downgrade or
+    /// pre-release guard triggers, or the digest mismatches.
     pub async fn stage_update(
         &self,
         manifest: &ReleaseManifest,
         staging_dir: &Path,
     ) -> HermesResult<StageOutcome> {
         self.verify_manifest(manifest)?;
+        self.ensure_download_host_pinned(manifest)?;
         let decision = self.evaluate_manifest(manifest);
         match decision {
-            UpdateDecision::BlockedDowngrade { .. } | UpdateDecision::UpToDate { .. } => {
+            UpdateDecision::BlockedDowngrade { .. }
+            | UpdateDecision::UpToDate { .. }
+            | UpdateDecision::SkippedPrerelease { .. } => {
                 return Ok(StageOutcome::Decision(decision));
             }
             UpdateDecision::Available { .. } | UpdateDecision::DigestMismatch { .. } => {}
@@ -975,7 +1412,14 @@ impl UpdateChecker {
 
         ensure_private_dir(staging_dir)?;
         let policy = PathPolicy::new(staging_dir)?;
-        let file_name = format!("hermes-{}.bin", manifest.version);
+        // Build metadata is excluded from the staged file name so it stays
+        // bounded and free of `+` characters regardless of tag formatting.
+        let file_name = format!("hermes-{}.bin", stage_file_label(&manifest.version));
+        if file_name.len() > MAX_STAGED_FILE_NAME_BYTES {
+            return Err(HermesError::Validation(format!(
+                "staged file name exceeds {MAX_STAGED_FILE_NAME_BYTES} bytes"
+            )));
+        }
         let staged_path = policy.check_write(Path::new(&file_name))?;
         atomic_write_private(&staged_path, &artifact_bytes)?;
 
@@ -1026,7 +1470,7 @@ mod tests {
     }
 
     fn sign_manifest(manifest: &mut ReleaseManifest, keypair: &Ed25519KeyPair) {
-        let signature = keypair.sign(&canonical_signing_payload(manifest));
+        let signature = keypair.sign(&canonical_signing_payload(manifest).unwrap());
         manifest.signature_ed25519 = Some(hex::encode(signature.as_ref()));
     }
 
@@ -1037,6 +1481,8 @@ mod tests {
             download_url: download_url.into(),
             notes: "Signed release fixtures".to_owned(),
             signature_ed25519: None,
+            target: None,
+            expires_at: None,
         }
     }
 
@@ -1083,13 +1529,17 @@ mod tests {
             download_url: "https://releases.example.invalid/hermes-1.2.3".to_owned(),
             notes: "ignored metadata".to_owned(),
             signature_ed25519: None,
+            target: None,
+            expires_at: None,
         };
-        let payload = canonical_signing_payload(&manifest);
+        let payload = canonical_signing_payload(&manifest).unwrap();
         let lowercase_sha = "ab".repeat(32);
         let fields = [
             "1.2.3",
             "https://releases.example.invalid/hermes-1.2.3",
             lowercase_sha.as_str(),
+            "",
+            "",
         ];
         let mut expected = MANIFEST_SIGNING_DOMAIN.to_vec();
         for field in fields {
@@ -1101,11 +1551,51 @@ mod tests {
 
         let mut changed_notes = manifest.clone();
         changed_notes.notes = "different metadata".to_owned();
-        assert_eq!(canonical_signing_payload(&changed_notes), payload);
+        assert_eq!(canonical_signing_payload(&changed_notes).unwrap(), payload);
 
-        let mut changed_signature = manifest;
+        let mut changed_signature = manifest.clone();
         changed_signature.signature_ed25519 = Some("00".repeat(ED25519_SIGNATURE_BYTES));
-        assert_eq!(canonical_signing_payload(&changed_signature), payload);
+        assert_eq!(
+            canonical_signing_payload(&changed_signature).unwrap(),
+            payload
+        );
+
+        // Binding a target or an expiration changes the signed payload, so
+        // neither can be stripped from or altered on a signed manifest.
+        let mut with_target = manifest.clone();
+        with_target.target = Some("x86_64-unknown-linux-gnu".to_owned());
+        assert_ne!(canonical_signing_payload(&with_target).unwrap(), payload);
+        let replayed = {
+            let mut other_target = with_target.clone();
+            other_target.target = Some("aarch64-apple-darwin".to_owned());
+            canonical_signing_payload(&other_target).unwrap()
+        };
+        assert_ne!(canonical_signing_payload(&with_target).unwrap(), replayed);
+
+        let mut with_expiry = manifest;
+        with_expiry.expires_at = Some(1_700_000_000);
+        let expected_expiry = "1700000000";
+        let mut expiry_payload = MANIFEST_SIGNING_DOMAIN.to_vec();
+        for field in ["1.2.3", "https://releases.example.invalid/hermes-1.2.3"] {
+            expiry_payload.extend_from_slice(&u64::try_from(field.len()).unwrap().to_be_bytes());
+            expiry_payload.extend_from_slice(field.as_bytes());
+        }
+        expiry_payload
+            .extend_from_slice(&u64::try_from(lowercase_sha.len()).unwrap().to_be_bytes());
+        expiry_payload.extend_from_slice(lowercase_sha.as_bytes());
+        expiry_payload.extend_from_slice(&u64::try_from(0_usize).unwrap().to_be_bytes());
+        expiry_payload
+            .extend_from_slice(&u64::try_from(expected_expiry.len()).unwrap().to_be_bytes());
+        expiry_payload.extend_from_slice(expected_expiry.as_bytes());
+        assert_eq!(
+            canonical_signing_payload(&with_expiry).unwrap(),
+            expiry_payload
+        );
+
+        // A malformed digest fails payload construction entirely.
+        let mut bad_digest = with_expiry;
+        bad_digest.sha256 = "z".repeat(64);
+        assert!(canonical_signing_payload(&bad_digest).is_err());
     }
 
     #[test]
@@ -1113,18 +1603,29 @@ mod tests {
         let manifest = sample_manifest("https://releases.example.invalid/hermes-9.9.9");
         let value = serde_json::to_value(&manifest).unwrap();
         assert!(value.get("signature_ed25519").is_none());
+        assert!(value.get("target").is_none());
+        assert!(value.get("expires_at").is_none());
         let decoded: ReleaseManifest = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, manifest);
 
         let mut signed = manifest;
         signed.signature_ed25519 = Some("00".repeat(ED25519_SIGNATURE_BYTES));
+        signed.target = Some("x86_64-unknown-linux-gnu".to_owned());
+        signed.expires_at = Some(1_700_000_000);
         let value = serde_json::to_value(&signed).unwrap();
         assert_eq!(
             value["signature_ed25519"].as_str(),
             signed.signature_ed25519.as_deref()
         );
+        assert_eq!(value["target"].as_str(), signed.target.as_deref());
+        assert_eq!(value["expires_at"].as_u64(), signed.expires_at);
         let decoded: ReleaseManifest = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, signed);
+
+        // Unknown fields are rejected.
+        let mut extra = serde_json::to_value(&signed).unwrap();
+        extra["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ReleaseManifest>(extra).is_err());
     }
 
     #[test]
@@ -1356,6 +1857,8 @@ mod tests {
             download_url: format!("{base}/artifact.bin"),
             notes: "Signed release".to_owned(),
             signature_ed25519: None,
+            target: None,
+            expires_at: None,
         };
         sign_manifest(&mut manifest, &keypair);
 
@@ -1424,6 +1927,8 @@ mod tests {
             download_url: format!("{base}/artifact.bin"),
             notes: "Signed release".to_owned(),
             signature_ed25519: None,
+            target: None,
+            expires_at: None,
         };
         sign_manifest(&mut signed, &keypair);
 
@@ -1527,13 +2032,12 @@ mod tests {
             download_url: format!("{base}/artifact.bin"),
             notes: "Unsigned release".to_owned(),
             signature_ed25519: None,
+            target: None,
+            expires_at: None,
         };
-        let checker = UpdateChecker::new(
-            SemVer::new(1, 0, 0),
-            "https://releases.example.invalid/release.json",
-        )
-        .with_allow_private(true)
-        .with_require_signature(false);
+        let checker = UpdateChecker::new(SemVer::new(1, 0, 0), format!("{base}/release.json"))
+            .with_allow_private(true)
+            .with_require_signature(false);
         assert!(!checker.require_signature());
         assert_eq!(
             checker.verify_manifest(&manifest).unwrap(),
@@ -1564,13 +2068,12 @@ mod tests {
             download_url: format!("{base}/artifact.bin"),
             notes: "Tampered digest".to_owned(),
             signature_ed25519: None,
+            target: None,
+            expires_at: None,
         };
-        let checker = UpdateChecker::new(
-            SemVer::new(1, 0, 0),
-            "https://releases.example.invalid/release.json",
-        )
-        .with_allow_private(true)
-        .with_require_signature(false);
+        let checker = UpdateChecker::new(SemVer::new(1, 0, 0), format!("{base}/release.json"))
+            .with_allow_private(true)
+            .with_require_signature(false);
         let dir = tempdir().unwrap();
         let outcome = checker
             .stage_update(&manifest, &dir.path().join("stage"))
@@ -1828,6 +2331,8 @@ mod tests {
             manifest.download_url,
             "https://github.com/madronis/mad-hermes/releases/download/v0.1.0/hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
         );
+        assert_eq!(manifest.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+        assert_eq!(manifest.expires_at, None);
 
         // A missing target entry fails closed.
         let missing = ReleaseManifest::from_sha256_sums(
@@ -1846,6 +2351,33 @@ mod tests {
             "http://releases.example.invalid",
         );
         assert!(matches!(insecure.unwrap_err(), HermesError::Security(_)));
+
+        // Credential-bearing, query-carrying, fragment-carrying, and
+        // SSRF-rejected releases bases fail closed before the download
+        // URL is even formatted.
+        for base in [
+            "https://user:token@releases.example.invalid",
+            "https://releases.example.invalid?mirror=1",
+            "https://releases.example.invalid#section",
+            "https://127.0.0.1:8443/releases",
+            "https://169.254.169.254/releases",
+            "not a url",
+            "   ",
+        ] {
+            let error = ReleaseManifest::from_sha256_sums(
+                &sums,
+                "v0.1.0",
+                "x86_64-unknown-linux-gnu",
+                base,
+            );
+            assert!(
+                matches!(
+                    error,
+                    Err(HermesError::Security(_) | HermesError::Validation(_))
+                ),
+                "expected base '{base}' to be rejected"
+            );
+        }
 
         // An invalid digest fails closed at parse time.
         let invalid_digest = format!("{}  {archive}\n", "z".repeat(64));
@@ -1872,7 +2404,7 @@ mod tests {
         let archive = "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz";
         let digest = "a".repeat(64);
         let document = format!(
-            "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"abc123\",\"source_date_epoch\":42,\"assets\":[{{\"name\":\"{archive}\",\"sha256\":\"{digest}\",\"bytes\":123}}]}}\n"
+            "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"abc1234\",\"source_date_epoch\":42,\"assets\":[{{\"name\":\"{archive}\",\"sha256\":\"{digest}\",\"bytes\":123}}]}}\n"
         );
         let parsed = ReleaseManifestDocument::parse(document.as_bytes()).unwrap();
         assert_eq!(parsed.tag, "v0.1.0");
@@ -1885,6 +2417,7 @@ mod tests {
             .unwrap();
         assert_eq!(manifest.sha256, digest);
         assert_eq!(manifest.version, SemVer::new(0, 1, 0));
+        assert_eq!(manifest.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
 
         // A target the document does not list fails closed.
         let missing =
@@ -1908,11 +2441,26 @@ mod tests {
             ),
             "{\"tag\":\"v0.1.0\",\"commit_sha\":\"a\",\"source_date_epoch\":0,\"assets\":[]}"
                 .to_owned(),
+            // A tag that is not a strict version tag is rejected.
+            "{\"tag\":\"release\",\"commit_sha\":\"abc1234\",\"source_date_epoch\":0,\"assets\":[{asset}]}"
+                .to_owned(),
+            // A commit that is not 7..=64 hex characters is rejected.
+            "{\"tag\":\"v0.1.0\",\"commit_sha\":\"abc123\",\"source_date_epoch\":0,\"assets\":[{asset}]}"
+                .to_owned(),
+            format!(
+                "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"{}\",\"source_date_epoch\":0,\"assets\":[{asset}]}}",
+                "a".repeat(65)
+            ),
+            "{\"tag\":\"v0.1.0\",\"commit_sha\":\"xyz\",\"source_date_epoch\":0,\"assets\":[{asset}]}"
+                .to_owned(),
             // Invalid digests, unsafe names, and duplicates are rejected.
             "{\"tag\":\"v0.1.0\",\"commit_sha\":\"a\",\"source_date_epoch\":0,\"assets\":[{\"name\":\"x\",\"sha256\":\"zz\",\"bytes\":1}]}"
                 .to_owned(),
             format!(
                 "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"a\",\"source_date_epoch\":0,\"assets\":[{{\"name\":\"a/b\",\"sha256\":\"{digest}\",\"bytes\":1}}]}}"
+            ),
+            format!(
+                "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"a\",\"source_date_epoch\":0,\"assets\":[{{\"name\":\"a:b\",\"sha256\":\"{digest}\",\"bytes\":1}}]}}"
             ),
             format!(
                 "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"a\",\"source_date_epoch\":0,\"assets\":[{asset},{asset}]}}"
@@ -1924,5 +2472,592 @@ mod tests {
                 "{raw}: {error:?}"
             );
         }
+
+        // An oversized document is rejected before deserialization.
+        let oversized = vec![b' '; DEFAULT_MAX_MANIFEST_BYTES + 1];
+        let error = ReleaseManifestDocument::parse(&oversized).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error:?}");
+
+        // A document with more than the asset cap is rejected.
+        let mut too_many_assets = String::from(
+            "{\"tag\":\"v0.1.0\",\"commit_sha\":\"abc1234\",\"source_date_epoch\":0,\"assets\":[",
+        );
+        for index in 0..=(MAX_RELEASE_ASSETS + 1) {
+            if index > 0 {
+                too_many_assets.push(',');
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut too_many_assets,
+                format_args!("{{\"name\":\"asset-{index}\",\"sha256\":\"{digest}\",\"bytes\":1}}"),
+            );
+        }
+        too_many_assets.push_str("]}");
+        let error = ReleaseManifestDocument::parse(too_many_assets.as_bytes()).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error:?}");
+
+        // A 64-character commit remains valid at the upper bound.
+        let long_commit = format!(
+            "{{\"tag\":\"v0.1.0\",\"commit_sha\":\"{}\",\"source_date_epoch\":0,\"assets\":[{asset}]}}",
+            "f".repeat(64)
+        );
+        assert!(ReleaseManifestDocument::parse(long_commit.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn expected_target_binding_fails_closed() {
+        let checker = UpdateChecker::new(
+            SemVer::new(1, 0, 0),
+            "https://releases.example.invalid/release.json",
+        )
+        .with_require_signature(false)
+        .with_expected_target("x86_64-unknown-linux-gnu");
+        assert_eq!(checker.expected_target(), Some("x86_64-unknown-linux-gnu"));
+
+        let mut manifest = sample_manifest("https://releases.example.invalid/hermes-9.9.9");
+        manifest.target = Some("x86_64-unknown-linux-gnu".to_owned());
+        assert_eq!(
+            checker.verify_manifest(&manifest).unwrap(),
+            SignatureStatus::Unsigned
+        );
+
+        // A missing or mismatched target fails closed.
+        let missing = sample_manifest("https://releases.example.invalid/hermes-9.9.9");
+        let error = checker.verify_manifest(&missing).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message)
+                if message.contains("instead of the expected") && message.contains("none")),
+            "{error:?}"
+        );
+        let mut mismatched = manifest.clone();
+        mismatched.target = Some("aarch64-apple-darwin".to_owned());
+        let error = checker.verify_manifest(&mismatched).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message)
+                if message.contains("aarch64-apple-darwin")),
+            "{error:?}"
+        );
+
+        // A malformed declared target is rejected even without an expectation.
+        let unbound = UpdateChecker::new(
+            SemVer::new(1, 0, 0),
+            "https://releases.example.invalid/release.json",
+        )
+        .with_require_signature(false);
+        let mut malformed = sample_manifest("https://releases.example.invalid/hermes-9.9.9");
+        malformed.target = Some("../evil".to_owned());
+        assert!(matches!(
+            unbound.verify_manifest(&malformed).unwrap_err(),
+            HermesError::Validation(_)
+        ));
+
+        // A signed manifest cannot be replayed for a different target: the
+        // signature breaks and the policy check rejects the mismatch.
+        let keypair = test_keypair();
+        let public_key = public_key_bytes(&keypair);
+        let mut signed = manifest;
+        sign_manifest(&mut signed, &keypair);
+        let mut replayed = signed.clone();
+        replayed.target = Some("aarch64-apple-darwin".to_owned());
+        assert!(matches!(
+            verify_manifest_signature(&replayed, &public_key).unwrap_err(),
+            HermesError::Security(_)
+        ));
+        let strict = UpdateChecker::new(
+            SemVer::new(1, 0, 0),
+            "https://releases.example.invalid/release.json",
+        )
+        .with_trusted_public_key(public_key)
+        .with_expected_target("x86_64-unknown-linux-gnu");
+        let error = strict.verify_manifest(&replayed).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message)
+                if message.contains("instead of the expected")),
+            "{error:?}"
+        );
+        assert_eq!(
+            strict.verify_manifest(&signed).unwrap(),
+            SignatureStatus::Verified
+        );
+    }
+
+    #[test]
+    fn signed_release_constructors_attach_verifiable_signatures() {
+        let keypair = test_keypair();
+        let public_key = public_key_bytes(&keypair);
+        let archive_digest = "a".repeat(64);
+        let archive = "hermes-0.1.0-x86_64-unknown-linux-gnu.tar.gz";
+        let sums = format!("{archive_digest}  {archive}\n");
+        let base = "https://releases.example.invalid";
+
+        let unsigned =
+            ReleaseManifest::from_sha256_sums(&sums, "v0.1.0", "x86_64-unknown-linux-gnu", base)
+                .unwrap();
+        let signature = hex::encode(
+            keypair
+                .sign(&canonical_signing_payload(&unsigned).unwrap())
+                .as_ref(),
+        );
+        let signed = ReleaseManifest::from_sha256_sums_signed(
+            &sums,
+            "v0.1.0",
+            "x86_64-unknown-linux-gnu",
+            base,
+            &signature,
+        )
+        .unwrap();
+        assert_eq!(
+            signed.signature_ed25519.as_deref(),
+            Some(signature.as_str())
+        );
+
+        // The signed constructor feeds a checker that keeps signatures required.
+        let checker = UpdateChecker::new(SemVer::new(0, 0, 9), format!("{base}/release.json"))
+            .with_expected_target("x86_64-unknown-linux-gnu")
+            .with_trusted_public_key(public_key);
+        assert_eq!(
+            checker.verify_manifest(&signed).unwrap(),
+            SignatureStatus::Verified
+        );
+        assert!(matches!(
+            checker.evaluate_manifest(&signed),
+            UpdateDecision::Available { .. }
+        ));
+
+        // Malformed signature hex strings fail closed at construction.
+        let invalid_hex = "z".repeat(ED25519_SIGNATURE_BYTES * 2);
+        let too_long_hex = "0".repeat(130);
+        for malformed in ["", "00", invalid_hex.as_str(), too_long_hex.as_str()] {
+            assert!(
+                ReleaseManifest::from_sha256_sums_signed(
+                    &sums,
+                    "v0.1.0",
+                    "x86_64-unknown-linux-gnu",
+                    base,
+                    malformed
+                )
+                .is_err(),
+                "expected signature '{malformed}' to be rejected"
+            );
+        }
+
+        // The document constructor attaches signatures the same way, and
+        // uppercase hex is normalized.
+        let document = ReleaseManifestDocument {
+            tag: "v0.1.0".to_owned(),
+            commit_sha: "abc1234".to_owned(),
+            source_date_epoch: 0,
+            assets: vec![ReleaseAssetRecord {
+                name: archive.to_owned(),
+                sha256: archive_digest,
+                bytes: 12,
+            }],
+        };
+        let plain = document
+            .release_manifest("x86_64-unknown-linux-gnu", base)
+            .unwrap();
+        let signature = hex::encode(
+            keypair
+                .sign(&canonical_signing_payload(&plain).unwrap())
+                .as_ref(),
+        );
+        let signed = document
+            .release_manifest_signed("x86_64-unknown-linux-gnu", base, &signature)
+            .unwrap();
+        assert_eq!(
+            checker.verify_manifest(&signed).unwrap(),
+            SignatureStatus::Verified
+        );
+        let normalized = document
+            .release_manifest_signed(
+                "x86_64-unknown-linux-gnu",
+                base,
+                &signature.to_ascii_uppercase(),
+            )
+            .unwrap();
+        assert_eq!(
+            normalized.signature_ed25519.as_deref(),
+            Some(signature.as_str())
+        );
+    }
+
+    #[test]
+    fn manifest_expiration_fails_closed_deterministically() {
+        let checker = UpdateChecker::new(
+            SemVer::new(1, 0, 0),
+            "https://releases.example.invalid/release.json",
+        )
+        .with_require_signature(false);
+        let mut manifest = sample_manifest("https://releases.example.invalid/hermes-9.9.9");
+        manifest.expires_at = Some(1_000);
+
+        // The boundary instant is still valid; anything strictly after it fails.
+        assert_eq!(
+            checker.verify_manifest_at(&manifest, 999).unwrap(),
+            SignatureStatus::Unsigned
+        );
+        assert_eq!(
+            checker.verify_manifest_at(&manifest, 1_000).unwrap(),
+            SignatureStatus::Unsigned
+        );
+        let error = checker.verify_manifest_at(&manifest, 1_001).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("expired")),
+            "{error:?}"
+        );
+
+        // The real-clock path fails closed for a long-expired manifest.
+        assert!(checker.verify_manifest(&manifest).is_err());
+
+        // A manifest without an expiration remains valid.
+        let mut unexpired = sample_manifest("https://releases.example.invalid/hermes-9.9.9");
+        unexpired.expires_at = None;
+        assert_eq!(
+            checker.verify_manifest_at(&unexpired, 1_001).unwrap(),
+            SignatureStatus::Unsigned
+        );
+
+        // The expiration is bound into the signed payload.
+        let keypair = test_keypair();
+        let public_key = public_key_bytes(&keypair);
+        let mut signed = manifest.clone();
+        sign_manifest(&mut signed, &keypair);
+        let verifying = UpdateChecker::new(
+            SemVer::new(1, 0, 0),
+            "https://releases.example.invalid/release.json",
+        )
+        .with_trusted_public_key(public_key);
+        assert_eq!(
+            verifying.verify_manifest_at(&signed, 500).unwrap(),
+            SignatureStatus::Verified
+        );
+        let mut extended = signed.clone();
+        extended.expires_at = Some(2_000);
+        assert!(matches!(
+            verify_manifest_signature(&extended, &public_key).unwrap_err(),
+            HermesError::Security(_)
+        ));
+        let mut stripped = signed;
+        stripped.expires_at = None;
+        assert!(matches!(
+            verify_manifest_signature(&stripped, &public_key).unwrap_err(),
+            HermesError::Security(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn expired_manifest_fails_before_staging_or_download() {
+        let artifact_bytes = b"hermes-release-binary-9.9.9".to_vec();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let base = serve_counting_artifact(Arc::clone(&downloads), artifact_bytes).await;
+        let mut manifest = sample_manifest(format!("{base}/artifact.bin"));
+        manifest.expires_at = Some(1);
+        let checker = UpdateChecker::new(SemVer::new(1, 0, 0), format!("{base}/release.json"))
+            .with_allow_private(true)
+            .with_require_signature(false);
+        let dir = tempdir().unwrap();
+        let error = checker
+            .stage_update(&manifest, &dir.path().join("stage"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("expired")),
+            "{error:?}"
+        );
+        assert_eq!(downloads.load(Ordering::SeqCst), 0);
+        assert!(!dir.path().join("stage").exists());
+    }
+
+    #[tokio::test]
+    async fn download_host_pinning_restricts_download_origins() {
+        let artifact_bytes = b"hermes-release-binary-9.9.9".to_vec();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let base = serve_counting_artifact(Arc::clone(&downloads), artifact_bytes.clone()).await;
+        let mut manifest = sample_manifest(format!("{base}/artifact.bin"));
+        manifest.sha256 = Redactor::sha256_hex(&artifact_bytes);
+
+        // Anchored at a different manifest origin, the loopback download is refused.
+        let checker = UpdateChecker::new(
+            SemVer::new(1, 0, 0),
+            "https://manifests.example.invalid/release.json",
+        )
+        .with_allow_private(true)
+        .with_require_signature(false);
+        let dir = tempdir().unwrap();
+        let error = checker
+            .stage_update(&manifest, &dir.path().join("stage"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message)
+                if message.contains("outside the allowed origins")),
+            "{error:?}"
+        );
+        assert_eq!(downloads.load(Ordering::SeqCst), 0);
+        assert!(!dir.path().join("stage").exists());
+
+        // Explicitly allowed download hosts unblock the staging.
+        let pinned = checker.with_allowed_download_hosts(["127.0.0.1"]);
+        let outcome = pinned
+            .stage_update(&manifest, &dir.path().join("stage"))
+            .await
+            .unwrap();
+        let StageOutcome::Staged(staged) = outcome else {
+            panic!("expected a staged update");
+        };
+        assert_eq!(std::fs::read(&staged.staged_path).unwrap(), artifact_bytes);
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn check_path_enforces_download_host_pinning() {
+        let manifest = sample_manifest("https://downloads.example.invalid/hermes-9.9.9.bin");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/release.json",
+            get(move || {
+                let manifest = manifest.clone();
+                async move { Json(manifest) }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // The manifest origin does not match the advertised download host.
+        let checker = UpdateChecker::new(SemVer::new(1, 0, 0), format!("{base}/release.json"))
+            .with_allow_private(true)
+            .with_require_signature(false);
+        let error = checker.check().await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message)
+                if message.contains("outside the allowed origins")),
+            "{error:?}"
+        );
+
+        // Allowing the download host restores the available decision.
+        let pinned = checker.with_allowed_download_hosts(["downloads.example.invalid"]);
+        assert!(matches!(
+            pinned.check().await.unwrap(),
+            UpdateDecision::Available { .. }
+        ));
+    }
+
+    #[test]
+    fn prerelease_guard_withholds_prerelease_upgrades_from_stable_installs() {
+        let stable = UpdateChecker::new(
+            SemVer::parse("0.1.0").unwrap(),
+            "https://releases.example.invalid/release.json",
+        )
+        .with_require_signature(false);
+        assert!(!stable.allow_prerelease());
+        let mut candidate = sample_manifest("https://releases.example.invalid/hermes-0.2.0-rc.1");
+        candidate.version = SemVer::parse("0.2.0-rc.1").unwrap();
+        match stable.evaluate_manifest(&candidate) {
+            UpdateDecision::SkippedPrerelease { current, candidate } => {
+                assert_eq!(current.to_string(), "0.1.0");
+                assert_eq!(candidate.to_string(), "0.2.0-rc.1");
+            }
+            other => panic!("expected a skipped pre-release, got {other:?}"),
+        }
+
+        // An explicit opt-in offers the pre-release.
+        let allowing = stable.clone().with_allow_prerelease(true);
+        assert!(allowing.allow_prerelease());
+        assert!(matches!(
+            allowing.evaluate_manifest(&candidate),
+            UpdateDecision::Available { .. }
+        ));
+
+        // A pre-release install tracks the pre-release channel by default.
+        let tracking = UpdateChecker::new(
+            SemVer::parse("0.1.0-rc.1").unwrap(),
+            "https://releases.example.invalid/release.json",
+        )
+        .with_require_signature(false);
+        assert!(tracking.allow_prerelease());
+        let mut next_rc = sample_manifest("https://releases.example.invalid/hermes-0.1.0-rc.2");
+        next_rc.version = SemVer::parse("0.1.0-rc.2").unwrap();
+        assert!(matches!(
+            tracking.evaluate_manifest(&next_rc),
+            UpdateDecision::Available { .. }
+        ));
+
+        // Final releases are never withheld by the pre-release guard.
+        let mut final_release = sample_manifest("https://releases.example.invalid/hermes-0.2.0");
+        final_release.version = SemVer::new(0, 2, 0);
+        assert!(matches!(
+            stable.evaluate_manifest(&final_release),
+            UpdateDecision::Available { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn skipped_prerelease_stages_nothing_and_downloads_nothing() {
+        let artifact_bytes = b"hermes-release-binary-9.9.9-rc.1".to_vec();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let base = serve_counting_artifact(Arc::clone(&downloads), artifact_bytes).await;
+        let mut manifest = sample_manifest(format!("{base}/artifact.bin"));
+        manifest.version = SemVer::parse("9.9.9-rc.1").unwrap();
+        let checker = UpdateChecker::new(SemVer::new(1, 0, 0), format!("{base}/release.json"))
+            .with_allow_private(true)
+            .with_require_signature(false);
+        let dir = tempdir().unwrap();
+        let outcome = checker
+            .stage_update(&manifest, &dir.path().join("stage"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                StageOutcome::Decision(UpdateDecision::SkippedPrerelease { .. })
+            ),
+            "expected a skipped pre-release decision, got {outcome:?}"
+        );
+        assert_eq!(downloads.load(Ordering::SeqCst), 0);
+        assert!(!dir.path().join("stage").exists());
+    }
+
+    #[test]
+    fn semver_parse_bounds_length_and_identifier_counts() {
+        // The overall raw string is bounded to 128 bytes.
+        let long_valid = format!("1.2.3-{}", "a".repeat(122));
+        assert_eq!(SemVer::parse(&long_valid).unwrap().to_string(), long_valid);
+        let long_invalid = format!("1.2.3-{}", "a".repeat(123));
+        assert!(SemVer::parse(&long_invalid).is_err());
+
+        // Pre-release identifier counts are bounded to 16.
+        let sixteen = format!("1.2.3-{}a", "a.".repeat(15));
+        assert!(SemVer::parse(&sixteen).is_ok());
+        let seventeen = format!("1.2.3-{}a", "a.".repeat(16));
+        assert!(SemVer::parse(&seventeen).is_err());
+
+        // Build identifier counts are bounded to 16.
+        let build_sixteen = format!("1.2.3+{}a", "a.".repeat(15));
+        assert!(SemVer::parse(&build_sixteen).is_ok());
+        let build_seventeen = format!("1.2.3+{}a", "a.".repeat(16));
+        assert!(SemVer::parse(&build_seventeen).is_err());
+
+        // Rejected versions are echoed only as bounded, sanitized excerpts.
+        let message = SemVer::parse(&long_invalid).unwrap_err().to_string();
+        assert!(!message.contains(&"a".repeat(100)), "{message}");
+        let message = SemVer::parse("1.2.3-a\u{1}b").unwrap_err().to_string();
+        assert!(!message.contains('\u{1}'), "{message}");
+        assert!(message.contains('\u{fffd}'), "{message}");
+    }
+
+    #[tokio::test]
+    async fn stage_update_strips_build_metadata_from_staged_file_name() {
+        let artifact_bytes = b"hermes-release-binary-9.9.9".to_vec();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let base = serve_counting_artifact(Arc::clone(&downloads), artifact_bytes.clone()).await;
+        let checker = UpdateChecker::new(SemVer::new(1, 0, 0), format!("{base}/release.json"))
+            .with_allow_private(true)
+            .with_allow_prerelease(true)
+            .with_require_signature(false);
+
+        let dir = tempdir().unwrap();
+        let mut manifest = sample_manifest(format!("{base}/artifact.bin"));
+        manifest.version = SemVer::parse("9.9.9-rc.2+build.97").unwrap();
+        manifest.sha256 = Redactor::sha256_hex(&artifact_bytes);
+        let outcome = checker
+            .stage_update(&manifest, &dir.path().join("stage"))
+            .await
+            .unwrap();
+        let StageOutcome::Staged(staged) = outcome else {
+            panic!("expected a staged update");
+        };
+        assert_eq!(
+            staged
+                .staged_path
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("hermes-9.9.9-rc.2.bin")
+        );
+
+        let mut plain = sample_manifest(format!("{base}/artifact.bin"));
+        plain.version = SemVer::parse("9.9.9+build.5").unwrap();
+        plain.sha256 = Redactor::sha256_hex(&artifact_bytes);
+        let outcome = checker
+            .stage_update(&plain, &dir.path().join("plain"))
+            .await
+            .unwrap();
+        let StageOutcome::Staged(staged) = outcome else {
+            panic!("expected a staged update");
+        };
+        assert_eq!(
+            staged
+                .staged_path
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("hermes-9.9.9.bin")
+        );
+        assert_eq!(downloads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn sha256_sums_parser_rejects_oversized_documents_upfront() {
+        // A document above the manifest byte cap is refused before any
+        // line is scanned, distinct from the per-line and per-document
+        // line limits.
+        let oversized = "\n".repeat(DEFAULT_MAX_MANIFEST_BYTES + 1);
+        let error = parse_sha256_sums(&oversized).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message)
+                if message.contains("262144") && message.contains("bytes")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn asset_names_reject_colons_nuls_and_control_characters() {
+        let digest = "a".repeat(64);
+        for name in ["a:b", "a\u{0}b", "a\u{1}b", "a\u{7f}b"] {
+            let raw = format!("{digest}  {name}\n");
+            let error = parse_sha256_sums(&raw).unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+                "{name:?}: {error:?}"
+            );
+
+            let document = serde_json::to_string(&serde_json::json!({
+                "tag": "v0.1.0",
+                "commit_sha": "abc1234",
+                "source_date_epoch": 0,
+                "assets": [{ "name": name, "sha256": digest, "bytes": 1 }]
+            }))
+            .unwrap();
+            let error = ReleaseManifestDocument::parse(document.as_bytes()).unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+                "{name:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_debug_redacts_urls_and_bounds_notes() {
+        let mut manifest = sample_manifest(
+            "https://user:secret-token@releases.example.invalid/hermes-9.9.9?api_key=q-7731#frag",
+        );
+        manifest.notes = "n".repeat(200);
+        let rendered = format!("{manifest:?}");
+        assert!(rendered.contains("releases.example.invalid"), "{rendered}");
+        assert!(!rendered.contains("secret-token"), "{rendered}");
+        assert!(!rendered.contains("api_key"), "{rendered}");
+        assert!(!rendered.contains("q-7731"), "{rendered}");
+        assert!(rendered.contains("..."), "{rendered}");
+        assert!(!rendered.contains(&"n".repeat(100)), "{rendered}");
+
+        let checker = UpdateChecker::new(
+            SemVer::new(1, 0, 0),
+            "https://ci:token@manifests.example.invalid/release.json?token=t-7731",
+        )
+        .with_require_signature(false);
+        let rendered = format!("{checker:?}");
+        assert!(rendered.contains("manifests.example.invalid"), "{rendered}");
+        assert!(!rendered.contains("ci:token"), "{rendered}");
+        assert!(!rendered.contains("t-7731"), "{rendered}");
+        assert!(rendered.contains("allow_prerelease"), "{rendered}");
     }
 }

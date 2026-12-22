@@ -13,7 +13,8 @@ use hermes_ecosystem::{
     ImportOptions, KanbanColumn, KanbanPriority, KanbanStore, OAuthClient, OAuthConfig,
     PluginGuard, PluginManager, ReleaseManifest, SemVer, SignatureStatus, SkillAuditVerdict,
     SkillHubEntry, SkillSecurityScanner, SkillsHubClient, UpdateChecker, UpdateDecision,
-    WorktreeManager, clear_tokens, load_tokens, parse_ed25519_public_key_hex,
+    WorktreeManager, clear_tokens, current_release_target, load_tokens,
+    parse_ed25519_public_key_hex,
 };
 use hermes_gateway::PlatformAdapter;
 use hermes_media::{
@@ -961,7 +962,8 @@ pub(crate) async fn run_update(
             let mut checker = UpdateChecker::new(current.clone(), url)
                 .with_allow_downgrade(*allow_downgrade)
                 .with_require_https_downloads(require_https)
-                .with_require_signature(require_sig);
+                .with_require_signature(require_sig)
+                .with_expected_target(current_release_target());
             if let Some(raw_key) = signing_key {
                 checker = checker.with_trusted_public_key(parse_ed25519_public_key_hex(raw_key)?);
             }
@@ -1034,6 +1036,10 @@ pub(crate) async fn run_update(
                             audit_one_line(&candidate.to_string())
                         ))
                     }
+                    UpdateDecision::SkippedPrerelease { current, candidate } => printer.line(&format!(
+                        "Skipped pre-release {} (current {current}); pre-release updates are not offered by default.",
+                        audit_one_line(&candidate.to_string())
+                    )),
                     UpdateDecision::DigestMismatch { expected, actual } => printer.line(&format!(
                         "Update rejected: digest mismatch (expected {}, got {}).",
                         audit_one_line(expected),
@@ -2648,6 +2654,7 @@ mod tests {
                 "sha256": "a".repeat(64),
                 "download_url": "https://releases.example.invalid/um-update-sentinel-value-7731/hermes?api_key=um-query-token-9931",
                 "notes": "release notes",
+                "target": hermes_ecosystem::current_release_target(),
             })
             .to_string(),
         )

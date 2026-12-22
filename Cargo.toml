@@ -153,4 +153,6 @@ hermes-tui.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+hex.workspace = true
+ring.workspace = true
 tempfile.workspace = true

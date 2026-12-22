@@ -801,6 +801,8 @@ dependencies = [
  "hermes-terminal",
  "hermes-tools",
  "hermes-tui",
+ "hex",
+ "ring",
  "secrecy",
  "serde",
  "serde_json",

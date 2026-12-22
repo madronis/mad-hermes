@@ -46,8 +46,8 @@ pub use skills_hub::{
 };
 pub use updater::{
     MANIFEST_SIGNING_DOMAIN, ReleaseManifest, SemVer, SignatureStatus, StageOutcome, StagedUpdate,
-    UpdateChecker, UpdateDecision, canonical_signing_payload, parse_ed25519_public_key_hex,
-    verify_manifest_signature,
+    UpdateChecker, UpdateDecision, canonical_signing_payload, current_release_target,
+    parse_ed25519_public_key_hex, verify_manifest_signature,
 };
 pub use worktree::{
     WorktreeInfo, WorktreeManager, git_toplevel, resolve_folder_owner, resolve_main_checkout,
@@ -1519,6 +1519,8 @@ mod tests {
                     download_url: "http://192.0.2.10/hermes.bin".to_owned(),
                     notes: String::new(),
                     signature_ed25519: None,
+                    target: None,
+                    expires_at: None,
                 })
             }),
         ))
@@ -1560,6 +1562,8 @@ mod tests {
                     download_url: "https://example.invalid/hermes.bin".to_owned(),
                     notes: String::new(),
                     signature_ed25519: None,
+                    target: None,
+                    expires_at: None,
                 })
             }),
         ))
@@ -1569,6 +1573,7 @@ mod tests {
                 .with_allow_private(true)
                 .with_require_https_downloads(true)
                 .with_require_signature(false)
+                .with_allowed_download_hosts(["example.invalid"])
                 .check()
                 .await
                 .unwrap();
@@ -1590,6 +1595,8 @@ mod tests {
             download_url: format!("{base}/hermes-0.2.0.bin"),
             notes: "Performance improvements".to_owned(),
             signature_ed25519: None,
+            target: None,
+            expires_at: None,
         };
         let app = Router::new().route(
             "/release.json",
@@ -1671,6 +1678,8 @@ mod tests {
             download_url: format!("{base}/hermes.bin"),
             notes: String::new(),
             signature_ed25519: None,
+            target: None,
+            expires_at: None,
         };
         let stage_ok = checker
             .download_and_stage(&good_manifest, &dir.path().join("good-stage"))
@@ -1689,6 +1698,8 @@ mod tests {
             download_url: format!("{base}/hermes.bin"),
             notes: String::new(),
             signature_ed25519: None,
+            target: None,
+            expires_at: None,
         };
         let bad_dir = dir.path().join("bad-stage");
         let stage_bad = checker
@@ -1718,6 +1729,8 @@ mod tests {
             download_url: format!("{base}/hermes.bin"),
             notes: String::new(),
             signature_ed25519: None,
+            target: None,
+            expires_at: None,
         };
         let dir = tempdir().unwrap();
         let err = checker

@@ -1592,6 +1592,7 @@ mod cli_tests {
     #[tokio::test]
     async fn update_check_evaluates_local_manifest_and_blocks_downgrade_and_ssrf() {
         let home = tempdir().unwrap();
+        let target = hermes_ecosystem::current_release_target();
         let newer = home.path().join("manifest-newer.json");
         std::fs::write(
             &newer,
@@ -1599,7 +1600,8 @@ mod cli_tests {
                 "version": "1.0.0",
                 "sha256": "a".repeat(64),
                 "download_url": "https://releases.example.invalid/hermes-1.0.0",
-                "notes": "Next major release"
+                "notes": "Next major release",
+                "target": target
             })
             .to_string(),
         )
@@ -1626,7 +1628,8 @@ mod cli_tests {
                 "version": "0.0.1",
                 "sha256": "b".repeat(64),
                 "download_url": "https://releases.example.invalid/hermes-0.0.1",
-                "notes": "Old release"
+                "notes": "Old release",
+                "target": target
             })
             .to_string(),
         )
@@ -1661,28 +1664,55 @@ mod cli_tests {
         assert!(matches!(ssrf, hermes_core::HermesError::Security(_)));
     }
 
+    const TEST_SIGNING_SEED: [u8; 32] = [0x42; 32];
     const TEST_SIGNING_KEY: &str =
         "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
-    const TEST_SIGNATURE: &str = "3b25d2326dfafa9faa84ace97d9890332a647e5503ae03a474b96a87426b97f1f9cc6793465a5f0ac4b936ced303945b57471d86f5e7821a54fccf286d9e4d0a";
     const TEST_DOWNLOAD_URL: &str = "https://releases.example.invalid/hermes-9.9.9";
+
+    fn test_signing_keypair() -> (ring::signature::Ed25519KeyPair, String) {
+        use ring::signature::KeyPair as _;
+
+        let key_pair =
+            ring::signature::Ed25519KeyPair::from_seed_unchecked(&TEST_SIGNING_SEED).unwrap();
+        let public_hex = hex::encode(key_pair.public_key().as_ref());
+        (key_pair, public_hex)
+    }
 
     fn unsigned_update_manifest() -> Value {
         serde_json::json!({
             "version": "9.9.9",
             "sha256": "a".repeat(64),
             "download_url": TEST_DOWNLOAD_URL,
-            "notes": "Unsigned test release"
+            "notes": "Unsigned test release",
+            "target": hermes_ecosystem::current_release_target()
         })
     }
 
-    fn signed_update_manifest() -> Value {
-        serde_json::json!({
-            "version": "9.9.9",
-            "sha256": "a".repeat(64),
-            "download_url": TEST_DOWNLOAD_URL,
-            "notes": "Signed test release",
-            "signature_ed25519": TEST_SIGNATURE
-        })
+    fn signed_update_manifest() -> (Value, String) {
+        let (key_pair, public_hex) = test_signing_keypair();
+        let target = hermes_ecosystem::current_release_target();
+        let manifest = hermes_ecosystem::ReleaseManifest {
+            version: hermes_ecosystem::SemVer::new(9, 9, 9),
+            sha256: "a".repeat(64),
+            download_url: TEST_DOWNLOAD_URL.to_owned(),
+            notes: "Signed test release".to_owned(),
+            signature_ed25519: None,
+            target: Some(target.clone()),
+            expires_at: None,
+        };
+        let payload = hermes_ecosystem::canonical_signing_payload(&manifest).unwrap();
+        let signature = hex::encode(key_pair.sign(&payload).as_ref());
+        (
+            serde_json::json!({
+                "version": "9.9.9",
+                "sha256": "a".repeat(64),
+                "download_url": TEST_DOWNLOAD_URL,
+                "notes": "Signed test release",
+                "target": target,
+                "signature_ed25519": signature
+            }),
+            public_hex,
+        )
     }
 
     fn write_update_manifest(home: &TempDir, name: &str, manifest: &Value) -> std::path::PathBuf {
@@ -1777,7 +1807,8 @@ mod cli_tests {
     #[tokio::test]
     async fn update_check_verifies_signed_local_manifest() {
         let home = tempdir().unwrap();
-        let path = write_update_manifest(&home, "signed.json", &signed_update_manifest());
+        let (signed_manifest, public_key) = signed_update_manifest();
+        let path = write_update_manifest(&home, "signed.json", &signed_manifest);
         let path = path.to_str().unwrap();
 
         let report = decoded(
@@ -1789,7 +1820,7 @@ mod cli_tests {
                     "--manifest-file",
                     path,
                     "--signing-key",
-                    TEST_SIGNING_KEY,
+                    &public_key,
                 ],
             )
             .await,
@@ -1805,7 +1836,7 @@ mod cli_tests {
                 "--manifest-file",
                 path,
                 "--signing-key",
-                TEST_SIGNING_KEY,
+                &public_key,
             ],
         )
         .await;
@@ -1815,7 +1846,7 @@ mod cli_tests {
     #[tokio::test]
     async fn update_check_rejects_tampered_signed_local_manifest() {
         let home = tempdir().unwrap();
-        let mut manifest = signed_update_manifest();
+        let (mut manifest, public_key) = signed_update_manifest();
         manifest["version"] = serde_json::json!("9.9.8");
         let path = write_update_manifest(&home, "tampered.json", &manifest);
         let error = invoke_result(
@@ -1826,7 +1857,7 @@ mod cli_tests {
                 "--manifest-file",
                 path.to_str().unwrap(),
                 "--signing-key",
-                TEST_SIGNING_KEY,
+                &public_key,
             ],
         )
         .await
@@ -1834,6 +1865,26 @@ mod cli_tests {
         assert!(
             matches!(&error, hermes_core::HermesError::Security(_)),
             "{error}"
+        );
+
+        let mut wrong_target = unsigned_update_manifest();
+        wrong_target["target"] = serde_json::json!("unknown-arch-wrong-os");
+        let wrong_path = write_update_manifest(&home, "wrong-target.json", &wrong_target);
+        let target_error = invoke_result(
+            &home,
+            &[
+                "update",
+                "check",
+                "--allow-unsigned",
+                "--manifest-file",
+                wrong_path.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&target_error, hermes_core::HermesError::Security(_)),
+            "{target_error}"
         );
     }
 
@@ -1866,7 +1917,8 @@ mod cli_tests {
     #[tokio::test]
     async fn update_check_rejects_malformed_signing_key() {
         let home = tempdir().unwrap();
-        let path = write_update_manifest(&home, "signed.json", &signed_update_manifest());
+        let (signed_manifest, _) = signed_update_manifest();
+        let path = write_update_manifest(&home, "signed.json", &signed_manifest);
         let error = invoke_result(
             &home,
             &[
