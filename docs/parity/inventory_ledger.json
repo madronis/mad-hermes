@@ -1095,11 +1095,12 @@
         "plugins/platforms/whatsapp_cloud/adapter.py"
       ],
       "rust_crate": "hermes-gateway",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "PlatformOutbox bounds pending deliveries, attempts, per-send time, and response bytes with backoff and redaction; WhatsAppCloudOutTransport and LineMessagingOutTransport wrap the verified platform clients, and transports_roundtrip.rs verifies delivery, retry, fail-fast, redaction, and full-queue rejection in hermes-gateway. Live gateway server and cron wiring remain follow-up.",
+      "entrypoint": "hermes gateway serve; POST /api/platforms/outbox; cron delivery pump",
+      "disposition": "verified_binary",
+      "reason": "PlatformOutbox bounds pending deliveries, attempts, per-send time, and response bytes with backoff, graceful drain, and redaction; WhatsAppCloudOutTransport and LineMessagingOutTransport back the authenticated POST /api/platforms/outbox route and the live gateway cron delivery pump with loopback TCP E2E coverage in platform_outbox_live.rs.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/platform_outbox_live.rs",
         "crates/hermes-gateway/tests/transports_roundtrip.rs",
         "hermes-gateway::transports::tests"
       ]
@@ -1389,10 +1390,12 @@
       "disposition": "diverged",
       "reason": "DingTalk, Feishu, WeCom, Weixin, QQ, and Home Assistant PlatformAdapters are implemented and unit-tested in hermes-platforms and each is now mounted as a gateway_relay webhook route (POST /webhooks/{dingtalk,feishu,wecom,weixin,qq,home_assistant}) with live TCP E2E coverage; Home Assistant classifies all events as shared group chats keyed per entity, while native vendor handshakes and streaming transports remain tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [
+        "extended_platforms_contract.json",
         "platform_media_markers_contract.json"
       ],
       "test_targets": [
         "crates/hermes-gateway/tests/platform_webhooks.rs",
+        "crates/hermes-platforms/tests/parity_golden_extended_platforms.rs",
         "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
         "hermes-platforms::dingtalk::tests",
         "hermes-platforms::feishu::tests",
@@ -1417,10 +1420,12 @@
       "disposition": "diverged",
       "reason": "Signal, Google Chat, LINE, and BlueBubbles PlatformAdapters are implemented and unit-tested in hermes-platforms and each has a mounted webhook route (POST /webhooks/{signal,google_chat,line,bluebubbles}): Signal is core routed, while Google Chat, LINE, and BlueBubbles are gateway_relay routes with live TCP E2E coverage; native signal-cli SSE and vendor handshakes/streaming transports remain tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [
+        "extended_platforms_contract.json",
         "platform_media_markers_contract.json"
       ],
       "test_targets": [
         "crates/hermes-gateway/tests/platform_webhooks.rs",
+        "crates/hermes-platforms/tests/parity_golden_extended_platforms.rs",
         "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
         "hermes-platforms::bluebubbles::tests",
         "hermes-platforms::google_chat::tests",
@@ -1443,10 +1448,12 @@
       "disposition": "diverged",
       "reason": "SMS, Email, IRC, and SimpleX PlatformAdapters are implemented and unit-tested in hermes-platforms and each is mounted as a gateway_relay webhook route (POST /webhooks/{sms,email,irc,simplex}) with live TCP E2E coverage; the Email route fails closed with HTTP 403 unless EMAIL_TRUST_FROM_HEADER=true is explicitly opted in, and native Twilio form/HMAC-SHA1 and vendor streaming transports remain tracked follow-up work rather than claimed native parity.",
       "golden_fixtures": [
+        "extended_platforms_contract.json",
         "platform_media_markers_contract.json"
       ],
       "test_targets": [
         "crates/hermes-gateway/tests/platform_webhooks.rs",
+        "crates/hermes-platforms/tests/parity_golden_extended_platforms.rs",
         "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
         "hermes-platforms::email::tests",
         "hermes-platforms::irc::tests",
@@ -1466,12 +1473,14 @@
         "plugins/platforms/whatsapp_cloud/adapter.py"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "PlatformRegistry describes the 23 mounted platforms in canonical order with exact slugs, webhook paths, transport tiers, capabilities, parity and runtime defaults, aliases, and separate ingress-secret and outbound-config key sets; lookup and JSON serialization are bounded and deterministic, but gateway routing and CLI inspection do not consume the catalog yet.",
+      "entrypoint": "hermes gateway platforms; GET /api/platforms",
+      "disposition": "verified_binary",
+      "reason": "PlatformRegistry describes all 23 mounted platforms in canonical order with exact slugs, webhook paths, transport tiers, capabilities, parity and runtime defaults, aliases, and separate ingress-secret and outbound-config key sets; the catalog drives hermes gateway platforms and authenticated GET /api/platforms with live configured, inbound-ready, and outbound transport status.",
       "golden_fixtures": [],
       "test_targets": [
-        "hermes-platforms::registry::tests"
+        "crates/hermes-gateway/tests/platform_outbox_live.rs",
+        "hermes-platforms::registry::tests",
+        "hermes::commands_extra::tests"
       ]
     },
     {
