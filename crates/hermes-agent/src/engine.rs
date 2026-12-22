@@ -5145,8 +5145,11 @@ fn finish_subagent_callback(
     secrets: &SecretScope,
 ) -> HermesResult<String> {
     if !outcome.ok {
-        let summary = Redactor::redact_text(&outcome.summary, Some(secrets));
-        return Err(HermesError::Tool(summary));
+        let summary = outcome.summary_with_checks();
+        return Err(HermesError::Tool(Redactor::redact_text(
+            &summary,
+            Some(secrets),
+        )));
     }
     if structured_output_requested {
         let structured_output = outcome
@@ -5154,7 +5157,10 @@ fn finish_subagent_callback(
             .ok_or_else(|| HermesError::Tool("structured subagent output is missing".to_owned()))?;
         return serialize_structured_output(structured_output, secrets);
     }
-    Ok(Redactor::redact_text(&outcome.summary, Some(secrets)))
+    // The checks the child ran are rendered after its summary so the parent can
+    // rely on a passed, current check instead of running it again.
+    let summary = outcome.summary_with_checks();
+    Ok(Redactor::redact_text(&summary, Some(secrets)))
 }
 
 fn serialize_structured_output(
@@ -8546,6 +8552,7 @@ mod tests {
             usage: TokenUsage::default(),
             ok: false,
             structured_output: None,
+            checks: None,
         };
         let error =
             super::finish_subagent_callback(outcome, false, &SecretScope::in_memory()).unwrap_err();
@@ -8565,6 +8572,7 @@ mod tests {
             usage: TokenUsage::default(),
             ok: true,
             structured_output: None,
+            checks: None,
         };
 
         let output = super::finish_subagent_callback(outcome, false, &secrets).unwrap();

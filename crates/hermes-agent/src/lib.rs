@@ -16,6 +16,7 @@ pub mod interceptor;
 pub mod observer;
 pub mod plan;
 pub mod prompt;
+pub mod receipts;
 pub mod stream_fence;
 pub mod trajectory;
 pub mod turn_policy;
@@ -49,6 +50,12 @@ pub use interceptor::{
 pub use observer::{NoopTurnObserver, TurnEndInfo, TurnObserver, TurnStartInfo};
 pub use plan::{PLAN_MODE_SYSTEM_NOTE, PlanMode, PlanModeInterceptor};
 pub use prompt::{DEFAULT_SKILL_INDEX_LIMIT, build_system_prompt, render_system_prompt};
+pub use receipts::{
+    CHECK_RECEIPT_NOTE, CheckReceipt, CheckReceiptStatus, CheckTranscriptCall, CheckTranscriptRow,
+    MAX_CHECK_RECEIPT_FILES, MAX_CHECK_RECEIPT_PATH_CHARS, MAX_CHECK_RECEIPTS,
+    SharedWorkspaceEntry, SubagentChecksSummary, build_receipts, build_receipts_from_messages,
+    mark_shared_workspace,
+};
 pub use stream_fence::{
     DroppedCallbackEntry, MAX_DELIVERED_COMMENTARY_TEXTS, MAX_DROPPED_CALLBACK_AUDIT,
     MAX_DROPPED_CALLBACK_COUNT, SharedStreamDeliveryFence, StreamCallback, StreamDeliveryFence,

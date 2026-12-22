@@ -23,6 +23,7 @@ use tokio::task::JoinSet;
 
 use crate::compressor::format_child_brief;
 use crate::engine::AIAgent;
+use crate::receipts::{self, SharedWorkspaceEntry, SubagentChecksSummary};
 
 /// Maximum number of subagent tasks accepted by one parallel delegation batch.
 pub const MAX_PARALLEL_SUBAGENTS: usize = 8;
@@ -151,6 +152,38 @@ pub struct SubagentOutcome {
     /// secret scope; the `Debug` implementation renders only `"<redacted>"` so
     /// logging an outcome cannot leak the raw structured payload.
     pub structured_output: Option<Value>,
+    /// Checks the child actually ran, read from its own tool results rather than
+    /// its summary, together with the files it changed.
+    ///
+    /// `None` when the child ran no check and changed no file, or when receipts
+    /// could not be extracted. Extraction is best effort and never fails a
+    /// delegation.
+    pub checks: Option<SubagentChecksSummary>,
+}
+
+impl SubagentOutcome {
+    /// The bounded summary followed by one line per check the child ran.
+    ///
+    /// Used to render a child's result for its parent: a check line states the
+    /// verdict, the exit status, the command, the working directory and the last
+    /// verdict line, so the parent can rely on a passed, current check instead of
+    /// running it again.
+    #[must_use]
+    pub fn summary_with_checks(&self) -> String {
+        let Some(checks) = self.checks.as_ref() else {
+            return self.summary.clone();
+        };
+        let lines = checks.render_lines();
+        if lines.is_empty() {
+            return self.summary.clone();
+        }
+        let mut text = self.summary.clone();
+        for line in lines {
+            text.push('\n');
+            text.push_str(&line);
+        }
+        text
+    }
 }
 
 impl fmt::Debug for SubagentOutcome {
@@ -165,6 +198,7 @@ impl fmt::Debug for SubagentOutcome {
                 "structured_output",
                 &self.structured_output.as_ref().map(|_| "<redacted>"),
             )
+            .field("checks", &self.checks)
             .finish()
     }
 }
@@ -844,6 +878,11 @@ pub async fn run_subagents_parallel(
 /// capacity checks, lineage, cancellation propagation, and child evidence. The
 /// semaphore bounds scheduling, while results are restored to input order.
 ///
+/// Each outcome carries the checks its child actually ran. Because the children
+/// of one batch share the parent's workspace, no check of a batch of two or more
+/// is reported as current: only a lone subagent's checks still describe the tree
+/// the parent receives.
+///
 /// # Errors
 ///
 /// Returns an outer error when the batch is empty or oversized, the depth cap
@@ -921,7 +960,36 @@ pub async fn run_subagents_parallel_with_secrets(
         });
         task_indices.insert(abort_handle.id(), index);
     }
-    Ok(collect_subagent_tasks(tasks, &task_indices, result_count).await)
+    let mut results = collect_subagent_tasks(tasks, &task_indices, result_count).await;
+    mark_shared_workspace_batch(&mut results);
+    Ok(results)
+}
+
+/// Drop `current` from every check of a batch that shares the parent workspace.
+///
+/// A batch reports its children together, so two or more that share the parent's
+/// workspace cannot claim a check judged the files as all of them left them.
+/// Subagents given their own isolated worktree keep their checks current, and a
+/// batch of one leaves them current too.
+fn mark_shared_workspace_batch(results: &mut [HermesResult<SubagentOutcome>]) {
+    let mut entries: Vec<SharedWorkspaceEntry<'_>> = Vec::with_capacity(results.len());
+    for result in results.iter_mut() {
+        match result {
+            Ok(outcome) => entries.push(SharedWorkspaceEntry {
+                // This port runs every subagent in the parent's workspace: it has
+                // no per-subagent worktree to isolate a sibling's edits.
+                own_worktree: false,
+                checks: outcome.checks.as_mut(),
+            }),
+            // A child that failed or timed out may still have edited the shared
+            // workspace, so it counts as a sibling even without receipts.
+            Err(_) => entries.push(SharedWorkspaceEntry {
+                own_worktree: false,
+                checks: None,
+            }),
+        }
+    }
+    receipts::mark_shared_workspace(&mut entries);
 }
 
 /// Join every child task and restore result slots without panicking on task failure.
@@ -1125,6 +1193,11 @@ where
         Err(error) => Err((error, TokenUsage::default())),
     };
 
+    // Best effort: receipts describe what the child actually ran, read from its
+    // persisted tool results rather than its summary. Extraction never changes a
+    // delegation's outcome.
+    let checks = collect_subagent_checks(agent, &child_session_id);
+
     let stopped = parent_delivery_revoked(agent, &parent_session_id, &cancel, &token);
     match result {
         Ok((outcome, structured_output)) => {
@@ -1163,6 +1236,7 @@ where
                 usage: outcome.usage,
                 ok: true,
                 structured_output,
+                checks,
             })
         }
         Err((error, usage)) => {
@@ -1202,6 +1276,7 @@ where
                 usage,
                 ok: false,
                 structured_output: None,
+                checks,
             })
         }
     }
@@ -1368,6 +1443,18 @@ fn format_subagent_summary(text: &str, secrets: Option<&SecretScope>) -> String 
     truncate_head_tail(&redacted, MAX_SUMMARY_CHARS)
 }
 
+/// Extract the checks a child ran from its persisted transcript.
+///
+/// Best effort and fail-safe: a transcript that cannot be read, or a payload
+/// receipts cannot parse, yields no receipts rather than failing the delegation.
+fn collect_subagent_checks(
+    agent: &AIAgent,
+    child_session_id: &SessionId,
+) -> Option<SubagentChecksSummary> {
+    let messages = agent.store_handle().load_messages(child_session_id).ok()?;
+    receipts::build_receipts_from_messages(&messages, 0)
+}
+
 /// Bound and sanitize a generated child-session title.
 fn bounded_title(role: &str) -> String {
     let role = sanitize_brief_role(role);
@@ -1391,7 +1478,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use hermes_providers::types::{ChatRequest, ChatResponse, ChunkSender, LlmProvider};
     use hermes_skills::SkillManager;
@@ -2374,6 +2461,7 @@ mod tests {
                         usage: TokenUsage::default(),
                         ok: true,
                         structured_output: None,
+                        checks: None,
                     }),
                 )
             });
@@ -2464,6 +2552,7 @@ mod tests {
                 "note": secret,
                 "nested": {"api_key": "ak-plain-value"},
             })),
+            checks: None,
         };
         let rendered = format!("{outcome:?}");
         assert!(rendered.contains("SubagentOutcome"));
@@ -2478,6 +2567,145 @@ mod tests {
             ..outcome
         };
         assert!(format!("{without_output:?}").contains("structured_output: None"));
+    }
+
+    /// One assistant tool-call turn plus the tool result that answered it.
+    fn tool_turn(id: &str, name: &str, arguments: Value, output: &str) -> Vec<Message> {
+        let mut assistant = Message::assistant(
+            "running checks",
+            None,
+            vec![hermes_core::ToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                arguments,
+            }],
+        );
+        assistant.ensure_uid();
+        let mut result = Message::tool_result(id, name, output);
+        result.ensure_uid();
+        vec![assistant, result]
+    }
+
+    fn passing_checks() -> SubagentChecksSummary {
+        crate::receipts::build_receipts_from_messages(
+            &tool_turn(
+                "call-1",
+                "terminal",
+                json!({ "command": "cargo test" }),
+                "test result: ok. 3 passed; 0 failed",
+            ),
+            0,
+        )
+        .expect("a passing check")
+    }
+
+    fn outcome_with(checks: Option<SubagentChecksSummary>) -> SubagentOutcome {
+        SubagentOutcome {
+            child_session_id: SessionId("batch-child".to_owned()),
+            summary: "done".to_owned(),
+            usage: TokenUsage::default(),
+            ok: true,
+            structured_output: None,
+            checks,
+        }
+    }
+
+    #[test]
+    fn subagent_outcome_renders_receipts_extracted_from_tool_results() {
+        let mut messages = tool_turn(
+            "call-1",
+            "terminal",
+            json!({ "command": "cd /w/repo && cargo test -q" }),
+            "test result: ok. 3 passed; 0 failed",
+        );
+        messages.extend(tool_turn(
+            "call-2",
+            "write_file",
+            json!({ "path": "/w/repo/src/a.py", "content": "x" }),
+            "wrote 1 bytes to /w/repo/src/a.py",
+        ));
+        let checks = crate::receipts::build_receipts_from_messages(&messages, 0)
+            .expect("receipts from the child transcript");
+        assert_eq!(checks.runs.len(), 1);
+        assert_eq!(
+            checks.runs[0].status,
+            crate::receipts::CheckReceiptStatus::Passed
+        );
+        assert!(
+            !checks.runs[0].current,
+            "a later write makes the check stale"
+        );
+        assert_eq!(checks.files_changed, vec!["/w/repo/src/a.py"]);
+
+        let outcome = outcome_with(Some(checks));
+        let rendered = outcome.summary_with_checks();
+        assert!(rendered.starts_with("done\n"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "[passed, STALE (files changed after it)] exit 0: `cargo test -q` (in /w/repo) \
+                 -> test result: ok. 3 passed; 0 failed"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Files it changed (1): /w/repo/src/a.py"),
+            "{rendered}"
+        );
+        assert_eq!(outcome_with(None).summary_with_checks(), "done");
+    }
+
+    #[test]
+    fn parallel_batch_marks_shared_workspace_checks_stale() {
+        let mut batch = vec![
+            Ok(outcome_with(Some(passing_checks()))),
+            Ok(outcome_with(Some(passing_checks()))),
+        ];
+        mark_shared_workspace_batch(&mut batch);
+        for result in &batch {
+            let checks = result
+                .as_ref()
+                .expect("a completed child")
+                .checks
+                .as_ref()
+                .expect("receipts");
+            assert!(checks.sibling_edits);
+            assert!(!checks.runs[0].current);
+        }
+        assert!(
+            batch[0]
+                .as_ref()
+                .expect("a completed child")
+                .summary_with_checks()
+                .contains("STALE (other subagents worked in the same workspace)")
+        );
+
+        // A lone subagent keeps its checks current.
+        let mut alone = vec![Ok(outcome_with(Some(passing_checks())))];
+        mark_shared_workspace_batch(&mut alone);
+        let checks = alone[0]
+            .as_ref()
+            .expect("a completed child")
+            .checks
+            .as_ref()
+            .expect("receipts");
+        assert!(!checks.sibling_edits);
+        assert!(checks.runs[0].current);
+
+        // A sibling that failed or timed out may still have edited the shared
+        // workspace, so it counts even without receipts of its own.
+        let mut mixed = vec![
+            Ok(outcome_with(Some(passing_checks()))),
+            Err(HermesError::Cancelled("parent stopped".to_owned())),
+        ];
+        mark_shared_workspace_batch(&mut mixed);
+        let checks = mixed[0]
+            .as_ref()
+            .expect("a completed child")
+            .checks
+            .as_ref()
+            .expect("receipts");
+        assert!(checks.sibling_edits);
+        assert!(!checks.runs[0].current);
     }
 
     #[test]
