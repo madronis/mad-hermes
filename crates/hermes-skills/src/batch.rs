@@ -13,24 +13,27 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::PathPolicy;
 
-use crate::catalog::{self, CatalogClaim, DIST_SWAP_DIR};
+use crate::catalog::{self, CatalogClaim, DIST_SWAP_DIR, MARKER_FILE};
 use crate::error::SkillError;
 use crate::frontmatter::{self, SkillFrontmatter};
 use crate::registry::{
-    DEFAULT_CATEGORY_DIR, FILE_CACHE_MAX_DOCUMENT_BYTES, SKILL_FILE, STAGING_COUNTER,
-    STAGING_DIR_PREFIX, SkillManager, SkillRecord, SkillSource, category_dir_name, effective_root,
+    DEFAULT_CATEGORY_DIR, FILE_CACHE_MAX_DOCUMENT_BYTES, MAX_INSTALL_DEPTH, MAX_INSTALL_FILE_BYTES,
+    MAX_INSTALL_FILES, MAX_INSTALL_TOTAL_BYTES, SKILL_FILE, STAGING_COUNTER, STAGING_DIR_PREFIX,
+    SkillManager, SkillRecord, SkillSource, category_dir_name, effective_root, read_bounded_file,
 };
 
 /// Maximum number of operations accepted in one batch.
 const MAX_BATCH_OPS: usize = 20;
+
+/// Maximum number of files and directories retained in one rollback snapshot.
+const MAX_SNAPSHOT_ENTRIES: usize = MAX_INSTALL_FILES * 4;
 
 /// One operation in an atomic skill batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,13 +214,25 @@ struct OpPlan {
 }
 
 #[derive(Debug, Clone)]
+struct LinkedFileSnapshot {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    expected: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 struct TargetSnapshot {
     directory: PathBuf,
     snapshot: Option<PathBuf>,
     pre_existed: bool,
-    external: Option<(PathBuf, Vec<u8>)>,
+    external: Option<LinkedFileSnapshot>,
     existed: bool,
 }
+
+type CapturedSnapshots = (
+    BTreeMap<PathBuf, TargetSnapshot>,
+    BTreeMap<PathBuf, CatalogClaim>,
+);
 
 #[derive(Debug, Clone)]
 struct AppliedOp {
@@ -240,59 +255,146 @@ impl SkillManager {
     /// resolved directories; aliases that share one directory restore once.
     #[must_use]
     pub fn apply_batch(&self, operations: &[SkillBatchOp]) -> SkillBatchOutcome {
+        let _write_guard = self.write_lock();
         if let Err((index, message)) = validate_operations(operations) {
             return SkillBatchOutcome::before_apply(index, message);
         }
-        let plans = match operations
-            .iter()
-            .enumerate()
-            .map(|(index, operation)| {
-                self.plan_operation(operation)
-                    .map_err(|error| (index, error))
-            })
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(plans) => plans,
-            Err((index, error)) => {
-                return SkillBatchOutcome::before_apply(
-                    Some(index),
-                    format!(
-                        "operations[{index}] ({} on '{}') failed: {error}",
-                        operations[index].action.as_str(),
-                        operations[index].name
-                    ),
-                );
+        let mut pending_creates = BTreeMap::new();
+        let mut plans = Vec::with_capacity(operations.len());
+        for (index, operation) in operations.iter().enumerate() {
+            match self.plan_operation(operation, &pending_creates) {
+                Ok(plan) => {
+                    if operation.action == SkillBatchAction::Create {
+                        register_pending_create(&mut pending_creates, operation, &plan);
+                    }
+                    plans.push(plan);
+                }
+                Err(error) => {
+                    return SkillBatchOutcome::before_apply(
+                        Some(index),
+                        format!(
+                            "operations[{index}] ({} on '{}') failed: {error}",
+                            operation.action.as_str(),
+                            operation.name
+                        ),
+                    );
+                }
             }
-        };
+        }
         let skills_root = self.skills_root().to_path_buf();
         let snapshot_root = match allocate_staging_dir(&skills_root, "batch") {
             Ok(path) => path,
             Err(error) => return SkillBatchOutcome::before_apply(None, error.to_string()),
         };
+        let (mut snapshots, claims) =
+            match Self::capture_snapshots(&skills_root, &snapshot_root, &plans) {
+                Ok(captured) => captured,
+                Err(outcome) => return outcome,
+            };
+
+        let mut applied = Vec::new();
+        for (index, (operation, plan)) in operations.iter().zip(&plans).enumerate() {
+            let failure = match self.apply_one(operation, plan, &skills_root) {
+                Ok((file_path, skill_document)) => {
+                    let wrote_skill_md = operation.action == SkillBatchAction::Patch
+                        && file_path.as_deref().is_none_or(|path| path == SKILL_FILE);
+                    applied.push(AppliedOp {
+                        target: plan.canonical.clone(),
+                        result: SkillBatchApplied {
+                            name: operation.name.clone(),
+                            action: operation.action,
+                            file_path,
+                            success: true,
+                        },
+                    });
+                    if wrote_skill_md
+                        && let (Some(document), Some(linked)) = (
+                            skill_document,
+                            snapshots
+                                .get_mut(&plan.canonical)
+                                .and_then(|snapshot| snapshot.external.as_mut()),
+                        )
+                    {
+                        linked.expected = document;
+                    }
+                    None
+                }
+                Err(error) => Some(error),
+            };
+            if let Some(error) = failure {
+                let rollback = rollback_batch_locked(self, &snapshots, &applied, &claims);
+                if !rollback.preserve_snapshots {
+                    let _ = remove_confined_tree(&skills_root, &snapshot_root);
+                }
+                return SkillBatchOutcome {
+                    success: false,
+                    operations_applied: applied.len(),
+                    results: applied.iter().map(|entry| entry.result.clone()).collect(),
+                    failed_index: Some(index),
+                    error: Some(format!(
+                        "operations[{index}] ({} on '{}') failed: {error} — batch aborted, {}.",
+                        operation.action.as_str(),
+                        operation.name,
+                        rollback.note
+                    )),
+                    rollback_note: Some(rollback.note),
+                    rollback_failed: rollback.failed,
+                };
+            }
+        }
+        let _ = remove_confined_tree(&skills_root, &snapshot_root);
+        SkillBatchOutcome {
+            success: true,
+            operations_applied: applied.len(),
+            results: applied.into_iter().map(|entry| entry.result).collect(),
+            failed_index: None,
+            error: None,
+            rollback_note: None,
+            rollback_failed: false,
+        }
+    }
+
+    fn capture_snapshots(
+        skills_root: &Path,
+        snapshot_root: &Path,
+        plans: &[OpPlan],
+    ) -> Result<CapturedSnapshots, SkillBatchOutcome> {
         let mut snapshots = BTreeMap::new();
         let mut claims = BTreeMap::new();
-        for plan in &plans {
+        for plan in plans {
             if snapshots.contains_key(&plan.canonical) {
                 continue;
             }
             let snapshot = if plan.existing {
                 let path = snapshot_root.join(format!("snapshot-{}", snapshots.len()));
-                if let Err(error) = copy_tree(&plan.directory, &path) {
-                    let _ = remove_confined_tree(&skills_root, &snapshot_root);
-                    return SkillBatchOutcome::before_apply(
+                if let Err(error) = copy_tree(skills_root, &plan.directory, &path) {
+                    let _ = remove_confined_tree(skills_root, snapshot_root);
+                    return Err(SkillBatchOutcome::before_apply(
                         None,
                         format!(
                             "Could not snapshot '{}' for atomic batch: {error}",
                             plan.directory.display()
                         ),
-                    );
+                    ));
                 }
                 Some(path)
             } else {
                 None
             };
             let external = if plan.existing {
-                external_skill_md(&plan.directory)
+                match external_skill_md(skills_root, &plan.directory) {
+                    Ok(external) => external,
+                    Err(error) => {
+                        let _ = remove_confined_tree(skills_root, snapshot_root);
+                        return Err(SkillBatchOutcome::before_apply(
+                            None,
+                            format!(
+                                "Could not snapshot '{}' for atomic batch: {error}",
+                                plan.directory.join(SKILL_FILE).display()
+                            ),
+                        ));
+                    }
+                }
             } else {
                 None
             };
@@ -308,54 +410,14 @@ impl SkillManager {
                 },
             );
         }
-
-        let mut applied = Vec::new();
-        for (index, (operation, plan)) in operations.iter().zip(&plans).enumerate() {
-            match self.apply_one(operation, plan, &skills_root) {
-                Ok(file_path) => applied.push(AppliedOp {
-                    target: plan.canonical.clone(),
-                    result: SkillBatchApplied {
-                        name: operation.name.clone(),
-                        action: operation.action,
-                        file_path,
-                        success: true,
-                    },
-                }),
-                Err(error) => {
-                    let rollback = rollback_batch(self, &snapshots, &applied, &claims);
-                    if !rollback.preserve_snapshots {
-                        let _ = remove_confined_tree(&skills_root, &snapshot_root);
-                    }
-                    return SkillBatchOutcome {
-                        success: false,
-                        operations_applied: applied.len(),
-                        results: applied.iter().map(|entry| entry.result.clone()).collect(),
-                        failed_index: Some(index),
-                        error: Some(format!(
-                            "operations[{index}] ({} on '{}') failed: {error} — batch aborted, {}.",
-                            operation.action.as_str(),
-                            operation.name,
-                            rollback.note
-                        )),
-                        rollback_note: Some(rollback.note),
-                        rollback_failed: rollback.failed,
-                    };
-                }
-            }
-        }
-        let _ = remove_confined_tree(&skills_root, &snapshot_root);
-        SkillBatchOutcome {
-            success: true,
-            operations_applied: applied.len(),
-            results: applied.into_iter().map(|entry| entry.result).collect(),
-            failed_index: None,
-            error: None,
-            rollback_note: None,
-            rollback_failed: false,
-        }
+        Ok((snapshots, claims))
     }
 
-    fn plan_operation(&self, operation: &SkillBatchOp) -> HermesResult<OpPlan> {
+    fn plan_operation(
+        &self,
+        operation: &SkillBatchOp,
+        pending_creates: &BTreeMap<String, OpPlan>,
+    ) -> HermesResult<OpPlan> {
         if operation.action == SkillBatchAction::Create {
             let raw = operation.content.as_deref().ok_or_else(|| {
                 HermesError::Validation("content is required for 'create'".to_owned())
@@ -375,10 +437,16 @@ impl SkillManager {
                 fm.category = Some(category.to_owned());
             }
             let category = category_dir_name(&fm)?;
-            // A create always targets the writable user-home root computed
-            // from its own category and name. Never reuse a discovered
-            // bundled/project skill directory for planning or rollback.
             let directory = self.skills_root().join(category).join(&fm.name);
+            if pending_creates
+                .values()
+                .any(|planned| planned.directory == directory)
+            {
+                return Err(HermesError::from(SkillError::Conflict(format!(
+                    "skill '{}' is already created earlier in this batch",
+                    fm.name
+                ))));
+            }
             let existing = directory.exists();
             if existing {
                 return Err(HermesError::from(SkillError::Conflict(format!(
@@ -387,9 +455,7 @@ impl SkillManager {
                     directory.join(SKILL_FILE).display()
                 ))));
             }
-            if let Some(record) = self.find_batch_skill(&fm.name)?
-                && record.source == SkillSource::UserHome
-            {
+            if let Some(record) = self.find_batch_skill(&fm.name)? {
                 return Err(HermesError::from(SkillError::Conflict(format!(
                     "skill '{}' already exists at {}",
                     fm.name,
@@ -404,9 +470,14 @@ impl SkillManager {
                 create_data: Some((fm, parsed.body)),
             })
         } else {
+            if let Some(planned) = pending_create(pending_creates, &operation.name) {
+                let mut plan = planned.clone();
+                plan.create_data = None;
+                return Ok(plan);
+            }
             let record = self.find_batch_skill(&operation.name)?.ok_or_else(|| {
                 HermesError::from(SkillError::NotFound(format!(
-                    "skill '{}' not found",
+                    "skill '{}' not found in the writable user skills root",
                     operation.name
                 )))
             })?;
@@ -425,7 +496,11 @@ impl SkillManager {
     }
 
     fn find_batch_skill(&self, name: &str) -> HermesResult<Option<SkillRecord>> {
-        let records = self.discover()?;
+        let records = self
+            .discover()?
+            .into_iter()
+            .filter(|record| record.source == SkillSource::UserHome)
+            .collect::<Vec<_>>();
         if let (Some(category), leaf) = split_qualified(name)
             && let Some(record) = records.iter().find(|record| {
                 record.name == leaf
@@ -448,7 +523,7 @@ impl SkillManager {
         operation: &SkillBatchOp,
         plan: &OpPlan,
         skills_root: &Path,
-    ) -> HermesResult<Option<String>> {
+    ) -> HermesResult<(Option<String>, Option<Vec<u8>>)> {
         match operation.action {
             SkillBatchAction::Create => {
                 let (fm, body) = plan.create_data.as_ref().ok_or_else(|| {
@@ -459,13 +534,16 @@ impl SkillManager {
                     std::slice::from_ref(&plan.directory),
                     Some(operation.name.as_str()),
                 )?;
-                self.create(fm, body)?;
-                Ok(None)
+                self.create_locked(fm, body)?;
+                Ok((None, None))
             }
             SkillBatchAction::Patch => {
-                let (target, normalized) = operation_target(plan, operation.file_path.as_deref())?;
-                refuse_targets(skills_root, plan, &target)?;
-                let raw = read_document(&target)?;
+                let action = SkillBatchAction::Patch;
+                let file_path = operation.file_path.as_deref();
+                let (target, normalized) = operation_target(plan, action, file_path)?;
+                let policy = PathPolicy::new(effective_root(skills_root))?;
+                let resolved = resolve_operation_target(&policy, plan, action, file_path, &target)?;
+                refuse_targets(skills_root, plan, &resolved, None)?;
                 let old_text = operation.old_text.as_deref().ok_or_else(|| {
                     HermesError::Validation("old_text is required for 'patch'".to_owned())
                 })?;
@@ -477,47 +555,118 @@ impl SkillManager {
                 let new_text = operation.new_text.as_deref().ok_or_else(|| {
                     HermesError::Validation("new_text is required for 'patch'".to_owned())
                 })?;
-                let occurrences = raw.matches(old_text).count();
-                if occurrences == 0 {
-                    return Err(HermesError::from(SkillError::NotFound(format!(
-                        "patch target text not found in skill '{}'",
-                        operation.name
-                    ))));
-                }
-                if occurrences > 1 {
-                    return Err(HermesError::from(SkillError::Conflict(format!(
-                        "patch target text is ambiguous: {occurrences} occurrences in skill '{}'",
-                        operation.name
-                    ))));
-                }
-                let patched = raw.replacen(old_text, new_text, 1);
-                if target.file_name() == Some(OsStr::new(SKILL_FILE)) {
-                    frontmatter::validate_ingested_document(&patched)?;
-                    let parsed = frontmatter::parse_skill_markdown(&patched)?;
-                    frontmatter::validate_ingested_frontmatter(&parsed.frontmatter)?;
-                }
-                write_document(skills_root, &target, patched.as_bytes())?;
-                Ok(normalized)
+                let is_skill_md = target == plan.directory.join(SKILL_FILE);
+                let mut patched_document = None;
+                write_document(
+                    skills_root,
+                    plan,
+                    action,
+                    file_path,
+                    &target,
+                    |resolved, bytes| {
+                        let raw = std::str::from_utf8(bytes).map_err(|_| {
+                            HermesError::from(SkillError::Validation(
+                                "skill document is not valid UTF-8".to_owned(),
+                            ))
+                        })?;
+                        let occurrences = raw.matches(old_text).count();
+                        if occurrences == 0 {
+                            return Err(HermesError::from(SkillError::NotFound(format!(
+                                "patch target text not found in skill '{}'",
+                                operation.name
+                            ))));
+                        }
+                        if occurrences > 1 {
+                            return Err(HermesError::from(SkillError::Conflict(format!(
+                                "patch target text is ambiguous: {occurrences} occurrences in skill '{}'",
+                                operation.name
+                            ))));
+                        }
+                        let patched = raw.replacen(old_text, new_text, 1);
+                        if is_skill_md {
+                            frontmatter::validate_ingested_document(&patched)?;
+                            let parsed = frontmatter::parse_skill_markdown(&patched)?;
+                            frontmatter::validate_ingested_frontmatter(&parsed.frontmatter)?;
+                            let directory_name = plan.directory.file_name().ok_or_else(|| {
+                                HermesError::from(SkillError::NotFound(format!(
+                                    "skill directory '{}' has no name",
+                                    plan.directory.display()
+                                )))
+                            })?;
+                            if directory_name != OsStr::new(&parsed.frontmatter.name) {
+                                return Err(HermesError::Validation(format!(
+                                    "patch must not rename skill '{}' to '{}'",
+                                    directory_name.to_string_lossy(),
+                                    parsed.frontmatter.name
+                                )));
+                            }
+                            refuse_targets(
+                                skills_root,
+                                plan,
+                                resolved,
+                                Some(parsed.frontmatter.name.as_str()),
+                            )?;
+                        }
+                        patched_document = Some(patched.as_bytes().to_vec());
+                        Ok(patched.into_bytes())
+                    },
+                )?;
+                Ok((normalized, patched_document))
             }
             SkillBatchAction::WriteFile => {
-                let (target, normalized) = operation_target(plan, operation.file_path.as_deref())?;
-                refuse_targets(skills_root, plan, &target)?;
+                let action = SkillBatchAction::WriteFile;
+                let file_path = operation.file_path.as_deref();
+                let (target, normalized) = operation_target(plan, action, file_path)?;
+                let policy = PathPolicy::new(effective_root(skills_root))?;
+                let resolved = resolve_operation_target(&policy, plan, action, file_path, &target)?;
+                refuse_targets(skills_root, plan, &resolved, None)?;
                 let bytes = operation.file_content.as_deref().ok_or_else(|| {
                     HermesError::Validation("file_content is required for 'write_file'".to_owned())
                 })?;
-                let policy = PathPolicy::new(effective_root(skills_root))?;
                 policy.write_atomic(&target, bytes.as_bytes(), true)?;
-                Ok(normalized)
+                Ok((normalized, None))
             }
             SkillBatchAction::RemoveFile => {
-                let (target, normalized) = operation_target(plan, operation.file_path.as_deref())?;
-                refuse_targets(skills_root, plan, &target)?;
+                let action = SkillBatchAction::RemoveFile;
+                let file_path = operation.file_path.as_deref();
+                let (target, normalized) = operation_target(plan, action, file_path)?;
                 let policy = PathPolicy::new(effective_root(skills_root))?;
+                let resolved = resolve_operation_target(&policy, plan, action, file_path, &target)?;
+                refuse_targets(skills_root, plan, &resolved, None)?;
                 let _ = policy.check_write(&target)?;
                 fs::remove_file(&target)?;
-                Ok(normalized)
+                Ok((normalized, None))
             }
         }
+    }
+}
+
+fn pending_create<'a>(pending: &'a BTreeMap<String, OpPlan>, name: &str) -> Option<&'a OpPlan> {
+    let (category, leaf) = split_qualified(name);
+    if category.is_some() {
+        pending.get(name)
+    } else {
+        pending.get(name).or_else(|| pending.get(leaf))
+    }
+}
+
+fn register_pending_create(
+    pending: &mut BTreeMap<String, OpPlan>,
+    operation: &SkillBatchOp,
+    plan: &OpPlan,
+) {
+    pending.insert(operation.name.clone(), plan.clone());
+    let Some((frontmatter, _)) = plan.create_data.as_ref() else {
+        return;
+    };
+    pending.insert(frontmatter.name.clone(), plan.clone());
+    if let Some(category) = plan
+        .directory
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(OsStr::to_str)
+    {
+        pending.insert(format!("{category}/{}", frontmatter.name), plan.clone());
     }
 }
 
@@ -597,6 +746,7 @@ fn split_qualified(name: &str) -> (Option<&str>, &str) {
 
 fn operation_target(
     plan: &OpPlan,
+    action: SkillBatchAction,
     file_path: Option<&str>,
 ) -> HermesResult<(PathBuf, Option<String>)> {
     let Some(raw) = file_path else {
@@ -625,6 +775,28 @@ fn operation_target(
             "skill file path must name a file".to_owned(),
         )));
     }
+    if file_name_matches(&relative, MARKER_FILE) {
+        return Err(HermesError::from(SkillError::Security(format!(
+            "catalog ownership markers cannot be changed by skill batches: {raw}"
+        ))));
+    }
+    if relative == Path::new(SKILL_FILE)
+        && matches!(
+            action,
+            SkillBatchAction::WriteFile | SkillBatchAction::RemoveFile
+        )
+    {
+        return Err(HermesError::Validation(format!(
+            "{SKILL_FILE} must be changed with 'patch' and cannot be removed"
+        )));
+    }
+    if file_name_matches(&relative, SKILL_FILE)
+        && (relative != Path::new(SKILL_FILE) || action != SkillBatchAction::Patch)
+    {
+        return Err(HermesError::from(SkillError::Security(format!(
+            "skill documents cannot be changed through supporting file paths: {raw}"
+        ))));
+    }
     let normalized = relative
         .components()
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
@@ -633,37 +805,89 @@ fn operation_target(
     Ok((plan.directory.join(relative), Some(normalized)))
 }
 
-fn refuse_targets(skills_root: &Path, plan: &OpPlan, target: &Path) -> HermesResult<()> {
+fn file_name_matches(path: &Path, expected: &str) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(OsStr::new(expected)))
+}
+
+fn resolve_operation_target(
+    policy: &PathPolicy,
+    plan: &OpPlan,
+    action: SkillBatchAction,
+    file_path: Option<&str>,
+    target: &Path,
+) -> HermesResult<PathBuf> {
+    let resolved = match fs::symlink_metadata(target) {
+        Ok(_) => policy.check_read(target)?,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && action == SkillBatchAction::WriteFile =>
+        {
+            policy.check_write(target)?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => policy.check_read(target)?,
+        Err(error) => return Err(error.into()),
+    };
+    let canonical_skill_md = policy.check_read(&plan.directory.join(SKILL_FILE))?;
+    refuse_resolved_operation_target(
+        plan,
+        action,
+        file_path,
+        target,
+        &resolved,
+        &canonical_skill_md,
+    )?;
+    Ok(resolved)
+}
+
+fn refuse_resolved_operation_target(
+    plan: &OpPlan,
+    action: SkillBatchAction,
+    file_path: Option<&str>,
+    target: &Path,
+    resolved: &Path,
+    canonical_skill_md: &Path,
+) -> HermesResult<()> {
+    if file_name_matches(resolved, MARKER_FILE) {
+        return Err(HermesError::from(SkillError::Security(format!(
+            "catalog ownership markers cannot be changed by skill batches: {}",
+            target.display()
+        ))));
+    }
+    let direct_skill_patch =
+        action == SkillBatchAction::Patch && target == plan.directory.join(SKILL_FILE);
+    if file_path.is_some()
+        && !direct_skill_patch
+        && (file_name_matches(resolved, SKILL_FILE) || resolved == canonical_skill_md)
+    {
+        return Err(HermesError::from(SkillError::Security(format!(
+            "skill documents cannot be changed through supporting file paths: {}",
+            target.display()
+        ))));
+    }
+    Ok(())
+}
+
+fn refuse_targets(
+    skills_root: &Path,
+    plan: &OpPlan,
+    target: &Path,
+    name: Option<&str>,
+) -> HermesResult<()> {
     catalog::refuse(
         skills_root,
         &[plan.directory.clone(), target.to_path_buf()],
-        None,
+        name,
     )?;
     Ok(())
 }
 
-fn read_document(path: &Path) -> HermesResult<String> {
-    let metadata = fs::metadata(path)?;
-    if !metadata.is_file() {
-        return Err(HermesError::from(SkillError::Security(format!(
-            "refusing to read non-regular skill file: {}",
-            path.display()
-        ))));
-    }
-    if metadata.len() > FILE_CACHE_MAX_DOCUMENT_BYTES {
-        return Err(HermesError::from(SkillError::Validation(format!(
-            "skill document exceeds the {FILE_CACHE_MAX_DOCUMENT_BYTES}-byte limit"
-        ))));
-    }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(FILE_CACHE_MAX_DOCUMENT_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > FILE_CACHE_MAX_DOCUMENT_BYTES {
-        return Err(HermesError::from(SkillError::Validation(format!(
-            "skill document exceeds the {FILE_CACHE_MAX_DOCUMENT_BYTES}-byte limit"
-        ))));
-    }
+#[cfg(all(test, unix))]
+fn read_document(skills_root: &Path, path: &Path) -> HermesResult<String> {
+    let policy = PathPolicy::new(effective_root(skills_root))?;
+    let resolved = policy.check_read(path)?;
+    let file = policy.open_read(&resolved)?;
+    let bytes = read_bounded_file(&file, path, FILE_CACHE_MAX_DOCUMENT_BYTES)?;
     String::from_utf8(bytes).map_err(|_| {
         HermesError::from(SkillError::Validation(
             "skill document is not valid UTF-8".to_owned(),
@@ -671,28 +895,35 @@ fn read_document(path: &Path) -> HermesResult<String> {
     })
 }
 
-fn write_document(skills_root: &Path, target: &Path, bytes: &[u8]) -> HermesResult<()> {
-    let symlink =
-        fs::symlink_metadata(target).is_ok_and(|metadata| metadata.file_type().is_symlink());
-    if symlink {
-        let real = fs::canonicalize(target)?;
-        let metadata = fs::metadata(&real)?;
-        if !metadata.is_file() {
-            return Err(HermesError::from(SkillError::Security(format!(
-                "refusing to write through non-regular symlink target: {}",
-                real.display()
-            ))));
-        }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&real)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        return Ok(());
-    }
+fn write_document<F>(
+    skills_root: &Path,
+    plan: &OpPlan,
+    action: SkillBatchAction,
+    file_path: Option<&str>,
+    target: &Path,
+    transform: F,
+) -> HermesResult<()>
+where
+    F: FnOnce(&Path, &[u8]) -> HermesResult<Vec<u8>>,
+{
     let policy = PathPolicy::new(effective_root(skills_root))?;
-    policy.write_atomic(target, bytes, false)?;
+    let resolved = resolve_operation_target(&policy, plan, action, file_path, target)?;
+    let canonical_skill_md = policy.check_read(&plan.directory.join(SKILL_FILE))?;
+    let _ = policy.update_file_atomic_bounded(
+        &resolved,
+        FILE_CACHE_MAX_DOCUMENT_BYTES,
+        |resolved, current| {
+            refuse_resolved_operation_target(
+                plan,
+                action,
+                file_path,
+                target,
+                resolved,
+                &canonical_skill_md,
+            )?;
+            transform(resolved, current)
+        },
+    )?;
     Ok(())
 }
 
@@ -724,55 +955,185 @@ fn allocate_staging_dir(parent: &Path, label: &str) -> HermesResult<PathBuf> {
     )))
 }
 
-fn copy_tree(source: &Path, destination: &Path) -> HermesResult<()> {
-    fs::create_dir_all(destination)?;
-    let mut entries = fs::read_dir(source)?.collect::<Result<Vec<_>, _>>()?;
+#[derive(Debug, Default)]
+struct CopyState {
+    entries: usize,
+    files: usize,
+    total_bytes: u64,
+}
+
+fn copy_tree(skills_root: &Path, source: &Path, destination: &Path) -> HermesResult<()> {
+    let policy = PathPolicy::new(effective_root(skills_root))?;
+    let resolved_source = policy.check_read(source)?;
+    if !fs::metadata(&resolved_source)?.is_dir() {
+        return Err(HermesError::from(SkillError::Security(format!(
+            "skill snapshot source is not a directory: {}",
+            source.display()
+        ))));
+    }
+    let destination = policy.check_write(destination)?;
+    fs::create_dir_all(&destination)?;
+    copy_tree_inner(
+        &policy,
+        &resolved_source,
+        &destination,
+        0,
+        &mut CopyState::default(),
+    )
+}
+
+fn copy_tree_inner(
+    policy: &PathPolicy,
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    state: &mut CopyState,
+) -> HermesResult<()> {
+    if depth > MAX_INSTALL_DEPTH {
+        return Err(copy_limit_error(source, "maximum directory depth"));
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        if depth.saturating_add(1) > MAX_INSTALL_DEPTH {
+            return Err(copy_limit_error(&entry.path(), "maximum directory depth"));
+        }
+        if state.entries >= MAX_SNAPSHOT_ENTRIES {
+            return Err(copy_limit_error(
+                &entry.path(),
+                "maximum directory entry count",
+            ));
+        }
+        state.entries = state.entries.saturating_add(1);
+        entries.push(entry);
+    }
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
         let file_type = entry.file_type()?;
-        let target = destination.join(entry.file_name());
+        let target = policy.check_write(&destination.join(entry.file_name()))?;
         if file_type.is_symlink() {
-            copy_symlink(&entry.path(), &target)?;
+            copy_symlink(policy, &entry.path(), &target)?;
         } else if file_type.is_dir() {
-            copy_tree(&entry.path(), &target)?;
+            fs::create_dir(&target)?;
+            copy_tree_inner(policy, &entry.path(), &target, depth + 1, state)?;
         } else if file_type.is_file() {
-            fs::copy(entry.path(), target)?;
+            if state.files >= MAX_INSTALL_FILES {
+                return Err(copy_limit_error(&entry.path(), "maximum file count"));
+            }
+            state.files = state.files.saturating_add(1);
+            let file = policy.open_read(&entry.path())?;
+            let metadata = file.metadata()?;
+            if metadata.len() > MAX_INSTALL_FILE_BYTES {
+                return Err(copy_limit_error(&entry.path(), "maximum file size"));
+            }
+            if state.total_bytes.saturating_add(metadata.len()) > MAX_INSTALL_TOTAL_BYTES {
+                return Err(copy_limit_error(&entry.path(), "maximum total byte count"));
+            }
+            let bytes = read_bounded_file(&file, &entry.path(), MAX_INSTALL_FILE_BYTES)?;
+            state.total_bytes = state
+                .total_bytes
+                .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            if state.total_bytes > MAX_INSTALL_TOTAL_BYTES {
+                return Err(copy_limit_error(&entry.path(), "maximum total byte count"));
+            }
+            policy.write_atomic(&target, &bytes, true)?;
+            fs::set_permissions(&target, metadata.permissions())?;
+        } else {
+            return Err(HermesError::from(SkillError::Security(format!(
+                "refusing to snapshot non-regular skill entry: {}",
+                entry.path().display()
+            ))));
         }
     }
     Ok(())
 }
 
+fn copy_limit_error(path: &Path, limit: &str) -> HermesError {
+    HermesError::from(SkillError::Validation(format!(
+        "skill snapshot exceeds the {limit}: {}",
+        path.display()
+    )))
+}
+
 #[cfg(unix)]
-fn copy_symlink(source: &Path, destination: &Path) -> HermesResult<()> {
-    std::os::unix::fs::symlink(fs::read_link(source)?, destination)?;
+fn copy_symlink(policy: &PathPolicy, source: &Path, destination: &Path) -> HermesResult<()> {
+    let link_target = fs::read_link(source)?;
+    let resolved_target = if link_target.is_absolute() {
+        link_target.clone()
+    } else {
+        source
+            .parent()
+            .ok_or_else(|| {
+                HermesError::from(SkillError::Security(format!(
+                    "skill symlink has no parent: {}",
+                    source.display()
+                )))
+            })?
+            .join(&link_target)
+    };
+    let _ = policy.check_read(&resolved_target)?;
+    std::os::unix::fs::symlink(link_target, destination)?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn copy_symlink(source: &Path, destination: &Path) -> HermesResult<()> {
-    fs::copy(source, destination)?;
-    Ok(())
+fn copy_symlink(policy: &PathPolicy, source: &Path, destination: &Path) -> HermesResult<()> {
+    let _ = (policy, source, destination);
+    Err(HermesError::from(SkillError::Security(
+        "refusing to copy symbolic links on this platform".to_owned(),
+    )))
 }
 
-fn external_skill_md(directory: &Path) -> Option<(PathBuf, Vec<u8>)> {
+fn external_skill_md(
+    skills_root: &Path,
+    directory: &Path,
+) -> HermesResult<Option<LinkedFileSnapshot>> {
     let link = directory.join(SKILL_FILE);
-    let metadata = fs::symlink_metadata(&link).ok()?;
+    let metadata = match fs::symlink_metadata(&link) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     if !metadata.file_type().is_symlink() {
-        return None;
+        return Ok(None);
     }
-    let real = fs::canonicalize(&link).ok()?;
-    let real_directory = fs::canonicalize(directory).ok()?;
-    if !real.is_file() || real.starts_with(&real_directory) {
-        return None;
+    let policy = PathPolicy::new(effective_root(skills_root))?;
+    let real = policy.check_read(&link)?;
+    let real_directory = policy.check_read(directory)?;
+    let file = policy.open_read(&real)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(HermesError::from(SkillError::Security(format!(
+            "refusing to snapshot non-regular linked skill document: {}",
+            real.display()
+        ))));
     }
-    let bytes = fs::read(&real).ok()?;
-    Some((real, bytes))
+    if real.starts_with(real_directory) {
+        return Ok(None);
+    }
+    let bytes = read_bounded_file(&file, &real, FILE_CACHE_MAX_DOCUMENT_BYTES)?;
+    Ok(Some(LinkedFileSnapshot {
+        path: real,
+        expected: bytes.clone(),
+        bytes,
+    }))
 }
 
-fn restore_external_bytes(real: &Path, bytes: &[u8]) -> HermesResult<()> {
-    if !fs::read(real).is_ok_and(|current| current == bytes) {
-        fs::write(real, bytes)?;
-    }
+fn restore_external_bytes(skills_root: &Path, snapshot: &LinkedFileSnapshot) -> HermesResult<()> {
+    let policy = PathPolicy::new(effective_root(skills_root))?;
+    let _ = policy.update_file_atomic_bounded(
+        &snapshot.path,
+        FILE_CACHE_MAX_DOCUMENT_BYTES,
+        |_, current| {
+            if current != snapshot.expected {
+                return Err(HermesError::from(SkillError::Conflict(format!(
+                    "linked skill document was replaced or modified during the batch: {}",
+                    snapshot.path.display()
+                ))));
+            }
+            Ok(snapshot.bytes.clone())
+        },
+    )?;
     Ok(())
 }
 
@@ -785,7 +1146,7 @@ fn confined(policy: &PathPolicy, path: &Path) -> HermesResult<()> {
 /// `parent_root`. Snapshot staging roots are removed with this helper so every
 /// rename and removal in a batch goes through [`PathPolicy`] confinement.
 fn remove_confined_tree(parent_root: &Path, directory: &Path) -> HermesResult<()> {
-    let policy = PathPolicy::new(parent_root)?;
+    let policy = PathPolicy::new(effective_root(parent_root))?;
     let metadata = fs::symlink_metadata(directory)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(HermesError::from(SkillError::Security(format!(
@@ -809,7 +1170,7 @@ fn restore_existing(
     directory: &Path,
     claim: &CatalogClaim,
     snapshot: &Path,
-    external: Option<(&Path, &[u8])>,
+    external: Option<&LinkedFileSnapshot>,
 ) -> HermesResult<bool> {
     let policy = PathPolicy::new(effective_root(skills_root))?;
     let target = if fs::symlink_metadata(directory)
@@ -831,7 +1192,10 @@ fn restore_existing(
     fs::create_dir(&swap)?;
     let aside = swap.join("previous");
     let staged = swap.join("staged");
-    copy_tree(snapshot, &staged)?;
+    if let Err(error) = copy_tree(skills_root, snapshot, &staged) {
+        let _ = policy.remove_dir_recursive(&holder);
+        return Err(error);
+    }
     confined(&policy, &holder)?;
     confined(&policy, &staged)?;
     let mut published = false;
@@ -842,31 +1206,65 @@ fn restore_existing(
         confined(&policy, &target)?;
         confined(&policy, &aside)?;
         fs::rename(&target, &aside)?;
-        // The provider may have swapped the directory between the check above
-        // and our rename. Re-verify what we actually moved aside before it is
-        // ever deleted, and put a replacement back when it does not match.
         if catalog::changed_after_move(skills_root, &aside, claim) {
-            let _ = fs::rename(&aside, &target);
-            return Ok(false);
+            return match fs::rename(&aside, &target) {
+                Ok(()) => Ok(false),
+                Err(error) => Err(rollback_preserved_error(
+                    format!(
+                        "catalog provider changed the skill; restoring its directory failed: {error}"
+                    ),
+                    &holder,
+                )),
+            };
         }
-        match fs::rename(&staged, &target) {
-            Ok(()) => {
-                published = true;
-                if let Some((real, bytes)) = external {
-                    restore_external_bytes(real, bytes)?;
-                }
-                Ok(true)
-            }
-            Err(error) => {
-                let _ = fs::rename(&aside, &target);
-                Err(error.into())
-            }
+        if let Err(error) = fs::rename(&staged, &target) {
+            return match fs::rename(&aside, &target) {
+                Ok(()) => Err(error.into()),
+                Err(restore_error) => Err(rollback_preserved_error(
+                    format!(
+                        "failed to publish rollback: {error}; restoring the previous directory failed: {restore_error}"
+                    ),
+                    &holder,
+                )),
+            };
         }
+        if let Some(snapshot) = external
+            && let Err(error) = restore_external_bytes(skills_root, snapshot)
+        {
+            let failed = swap.join("failed");
+            if let Err(move_error) = fs::rename(&target, &failed) {
+                return Err(rollback_preserved_error(
+                    format!(
+                        "linked document restoration failed: {error}; moving the incomplete rollback aside failed: {move_error}"
+                    ),
+                    &holder,
+                ));
+            }
+            if let Err(restore_error) = fs::rename(&aside, &target) {
+                return Err(rollback_preserved_error(
+                    format!(
+                        "linked document restoration failed: {error}; restoring the previous directory failed: {restore_error}"
+                    ),
+                    &holder,
+                ));
+            }
+            return Err(error);
+        }
+        published = true;
+        Ok(true)
     })();
     if published || !aside.exists() {
         let _ = policy.remove_dir_recursive(&holder);
     }
     result
+}
+
+fn rollback_preserved_error(context: impl std::fmt::Display, holder: &Path) -> HermesError {
+    std::io::Error::other(format!(
+        "{context}; recovery files remain at '{}'",
+        holder.display()
+    ))
+    .into()
 }
 
 fn remove_created(
@@ -876,13 +1274,13 @@ fn remove_created(
     pre_existed: bool,
     written: &[PathBuf],
 ) -> HermesResult<bool> {
-    if fs::symlink_metadata(directory).is_err() {
-        return Ok(true);
+    match fs::symlink_metadata(directory) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
     }
     let policy = PathPolicy::new(effective_root(skills_root))?;
     confined(&policy, directory)?;
-    // Re-verify under the manager write lock immediately before removal so a
-    // provider replacement is never deleted along with the created skill.
     if catalog::changed(claim, directory) {
         return Ok(false);
     }
@@ -895,26 +1293,28 @@ fn remove_created(
     relatives.extend(written.iter().cloned());
     for relative in relatives {
         let target = directory.join(&relative);
-        if fs::symlink_metadata(&target).is_err() {
-            continue;
+        match fs::symlink_metadata(&target) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
         }
         confined(&policy, &target)?;
-        let _ = fs::remove_file(&target);
+        fs::remove_file(&target)?;
         let mut parent = target.parent();
         while let Some(candidate) = parent {
             if candidate == directory || !candidate.starts_with(directory) {
                 break;
             }
-            if fs::symlink_metadata(candidate).is_ok() {
-                confined(&policy, candidate)?;
-                let _ = fs::remove_dir(candidate);
+            match fs::symlink_metadata(candidate) {
+                Ok(_) => {
+                    confined(&policy, candidate)?;
+                    fs::remove_dir(candidate)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
             parent = candidate.parent();
         }
-    }
-    if fs::symlink_metadata(directory).is_ok() {
-        confined(&policy, directory)?;
-        let _ = fs::remove_dir(directory);
     }
     Ok(true)
 }
@@ -938,10 +1338,7 @@ fn rollback_target(
                     .is_none_or(|path| path == SKILL_FILE)
         });
         let external = if wrote_skill_md {
-            snapshot
-                .external
-                .as_ref()
-                .map(|(real, bytes)| (real.as_path(), bytes.as_slice()))
+            snapshot.external.as_ref()
         } else {
             None
         };
@@ -967,6 +1364,7 @@ fn rollback_target(
     }
 }
 
+#[cfg(test)]
 fn rollback_batch(
     manager: &SkillManager,
     snapshots: &BTreeMap<PathBuf, TargetSnapshot>,
@@ -974,6 +1372,15 @@ fn rollback_batch(
     claims: &BTreeMap<PathBuf, CatalogClaim>,
 ) -> RollbackReport {
     let _write_guard = manager.write_lock();
+    rollback_batch_locked(manager, snapshots, applied, claims)
+}
+
+fn rollback_batch_locked(
+    manager: &SkillManager,
+    snapshots: &BTreeMap<PathBuf, TargetSnapshot>,
+    applied: &[AppliedOp],
+    claims: &BTreeMap<PathBuf, CatalogClaim>,
+) -> RollbackReport {
     let skills_root = manager.skills_root();
     let mut by_target: BTreeMap<PathBuf, Vec<&AppliedOp>> = BTreeMap::new();
     for entry in applied {
@@ -1157,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_skip_preserves_the_advertised_snapshot_on_disk() {
+    fn batch_rejects_marker_edits_and_rolls_back_earlier_changes() {
         let (_directory, manager) = empty_manager();
         let skills_root = manager.skills_root().to_path_buf();
         let skill = skills_root.join("custom/managed");
@@ -1168,34 +1575,23 @@ mod tests {
             )
         };
         fs::write(skill.join(catalog::MARKER_FILE), marker("allow")).unwrap();
-        write_skill(&skills_root.join("custom/alpha"), "alpha", "Alpha body");
+        let original = fs::read(skill.join(SKILL_FILE)).unwrap();
 
         let outcome = manager.apply_batch(&[
             SkillBatchOp::patch("managed", "Original", "Changed"),
             SkillBatchOp::write_file("managed", catalog::MARKER_FILE, marker("refuse")),
-            SkillBatchOp::patch("alpha", "absent text", "replacement"),
         ]);
 
         assert!(!outcome.success, "{outcome:?}");
-        assert_eq!(outcome.operations_applied, 2, "{outcome:?}");
-        assert_eq!(outcome.failed_index, Some(2), "{outcome:?}");
-        assert!(outcome.rollback_failed, "{outcome:?}");
-        let note = outcome.rollback_note.as_deref().unwrap();
-        assert!(note.contains("ROLLBACK SKIPPED"), "{note}");
-        let prefix = "snapshot preserved at '";
-        let start = note.find(prefix).unwrap() + prefix.len();
-        let end = note[start..].find('\'').unwrap() + start;
-        let preserved = PathBuf::from(&note[start..end]);
-        assert!(
-            preserved.join(SKILL_FILE).is_file(),
-            "advertised snapshot '{}' must still exist on disk",
-            preserved.display()
-        );
+        assert_eq!(outcome.operations_applied, 1, "{outcome:?}");
+        assert_eq!(outcome.failed_index, Some(1), "{outcome:?}");
+        assert!(!outcome.rollback_failed, "{outcome:?}");
+        assert_eq!(fs::read(skill.join(SKILL_FILE)).unwrap(), original);
         assert_eq!(
             fs::read_to_string(skill.join(catalog::MARKER_FILE)).unwrap(),
-            marker("refuse"),
-            "the replacement marker must survive the preserved rollback"
+            marker("allow")
         );
+        assert_eq!(staging_entries(&skills_root), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -1319,9 +1715,8 @@ mod tests {
         let skills_root = manager.skills_root().to_path_buf();
         let skill = skills_root.join("custom/managed");
         write_skill(&skill, "managed", "Original");
-        let snapshot_root = tempdir().unwrap();
-        let snapshot = snapshot_root.path().join("snapshot");
-        copy_tree(&skill, &snapshot).unwrap();
+        let snapshot = skills_root.join(".rollback-test-snapshot");
+        copy_tree(&skills_root, &skill, &snapshot).unwrap();
         let claim = catalog::claim(&skill);
 
         fs::write(
@@ -1377,9 +1772,8 @@ mod tests {
         let skills_root = manager.skills_root().to_path_buf();
         let skill = skills_root.join("custom/managed");
         write_skill(&skill, "managed", "Original");
-        let snapshot_root = tempdir().unwrap();
-        let snapshot = snapshot_root.path().join("snapshot");
-        copy_tree(&skill, &snapshot).unwrap();
+        let snapshot = skills_root.join(".rollback-test-snapshot");
+        copy_tree(&skills_root, &skill, &snapshot).unwrap();
         let claim = catalog::claim(&skill);
 
         fs::remove_dir_all(&skill).unwrap();
@@ -1423,6 +1817,580 @@ mod tests {
                 .ends_with("Replacement\n")
         );
         assert_eq!(staging_entries(&skills_root), Vec::<PathBuf>::new());
+    }
+
+    fn test_plan(directory: &Path) -> OpPlan {
+        OpPlan {
+            directory: directory.to_path_buf(),
+            canonical: catalog::canonical_lenient(directory),
+            existing: true,
+            create_data: None,
+        }
+    }
+
+    #[test]
+    fn operation_target_rejects_protected_files_for_supporting_file_actions() {
+        let directory = tempdir().unwrap();
+        let skill = directory.path().join("custom/skill");
+        fs::create_dir_all(&skill).unwrap();
+        let plan = test_plan(&skill);
+        let actions = [
+            SkillBatchAction::Patch,
+            SkillBatchAction::WriteFile,
+            SkillBatchAction::RemoveFile,
+        ];
+        for action in actions {
+            for path in [
+                MARKER_FILE,
+                ".HERMES-CATALOG.JSON",
+                "./.hermes-catalog.json",
+                "././.hermes-catalog.json",
+                "references/.hermes-catalog.json",
+                "references/.Hermes-Catalog.Json",
+            ] {
+                assert!(
+                    operation_target(&plan, action, Some(path)).is_err(),
+                    "accepted {path} for {}",
+                    action.as_str()
+                );
+            }
+            for path in ["skill.md", "Skill.md", "references/SKILL.md"] {
+                assert!(
+                    operation_target(&plan, action, Some(path)).is_err(),
+                    "accepted {path} for {}",
+                    action.as_str()
+                );
+            }
+        }
+
+        for action in [SkillBatchAction::WriteFile, SkillBatchAction::RemoveFile] {
+            for path in [SKILL_FILE, "./SKILL.md"] {
+                assert!(
+                    operation_target(&plan, action, Some(path)).is_err(),
+                    "accepted {path} for {}",
+                    action.as_str()
+                );
+            }
+        }
+        let (target, normalized) =
+            operation_target(&plan, SkillBatchAction::Patch, Some("./SKILL.md")).unwrap();
+        assert_eq!(target, skill.join(SKILL_FILE));
+        assert_eq!(normalized.as_deref(), Some(SKILL_FILE));
+        assert!(
+            operation_target(
+                &plan,
+                SkillBatchAction::WriteFile,
+                Some("references/notes.md")
+            )
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_rejects_patch_through_catalog_marker_alias() {
+        let (_directory, manager) = empty_manager();
+        let skill = manager.skills_root().join("custom/managed");
+        write_skill(&skill, "managed", "Original");
+        let marker = skill.join(MARKER_FILE);
+        fs::write(&marker, "original marker\n").unwrap();
+        std::os::unix::fs::symlink(MARKER_FILE, skill.join("config.json")).unwrap();
+        let mut operation = SkillBatchOp::patch("managed", "original", "replacement");
+        operation.file_path = Some("config.json".to_owned());
+
+        let outcome = manager.apply_batch(&[operation]);
+
+        assert!(!outcome.success, "{outcome:?}");
+        assert_eq!(outcome.failed_index, Some(0), "{outcome:?}");
+        assert_eq!(outcome.operations_applied, 0, "{outcome:?}");
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("catalog ownership markers")),
+            "{outcome:?}"
+        );
+        assert_eq!(fs::read_to_string(marker).unwrap(), "original marker\n");
+        assert_eq!(
+            staging_entries(manager.skills_root()),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_rejects_patch_through_skill_document_alias() {
+        let (_directory, manager) = empty_manager();
+        let skill = manager.skills_root().join("custom/managed");
+        write_skill(&skill, "managed", "Original");
+        let original = fs::read(skill.join(SKILL_FILE)).unwrap();
+        std::os::unix::fs::symlink(SKILL_FILE, skill.join("alias.md")).unwrap();
+        let mut operation = SkillBatchOp::patch("managed", "name: managed", "name: renamed");
+        operation.file_path = Some("alias.md".to_owned());
+
+        let outcome = manager.apply_batch(&[operation]);
+
+        assert!(!outcome.success, "{outcome:?}");
+        assert_eq!(outcome.failed_index, Some(0), "{outcome:?}");
+        assert_eq!(outcome.operations_applied, 0, "{outcome:?}");
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("skill documents")),
+            "{outcome:?}"
+        );
+        assert_eq!(fs::read(skill.join(SKILL_FILE)).unwrap(), original);
+        assert_eq!(
+            staging_entries(manager.skills_root()),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn batch_qualified_name_does_not_use_unqualified_pending_create() {
+        let (_directory, manager) = empty_manager();
+        let created = manager.skills_root().join("custom/foo");
+
+        let outcome = manager.apply_batch(&[
+            SkillBatchOp::create(
+                "custom/foo",
+                "---\nname: foo\ndescription: fixture\n---\nBody\n",
+            ),
+            SkillBatchOp::write_file("other/foo", "notes.txt", "other"),
+        ]);
+
+        assert!(!outcome.success, "{outcome:?}");
+        assert_eq!(outcome.failed_index, Some(1), "{outcome:?}");
+        assert_eq!(outcome.operations_applied, 0, "{outcome:?}");
+        assert!(!created.exists(), "{outcome:?}");
+        assert!(outcome.rollback_note.is_none(), "{outcome:?}");
+        assert_eq!(
+            staging_entries(manager.skills_root()),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn batch_rejects_read_only_sources_before_mutation() {
+        let home_dir = tempdir().unwrap();
+        let bundled = tempdir().unwrap();
+        let skill = bundled.path().join("custom/readonly");
+        write_skill(&skill, "readonly", "Read-only body");
+        fs::write(skill.join("notes.txt"), "original notes").unwrap();
+        let original = fs::read(skill.join(SKILL_FILE)).unwrap();
+        let home = HermesHome::new(home_dir.path(), "default").unwrap();
+        let manager = SkillManager::new(
+            &home,
+            vec![(SkillSource::Bundled, bundled.path().to_path_buf())],
+        );
+
+        for operation in [
+            SkillBatchOp::patch("readonly", "Read-only", "Changed"),
+            SkillBatchOp::write_file("readonly", "notes.txt", "Changed"),
+            SkillBatchOp::remove_file("readonly", "notes.txt"),
+        ] {
+            let outcome = manager.apply_batch(std::slice::from_ref(&operation));
+            assert!(!outcome.success, "{outcome:?}");
+            assert_eq!(outcome.operations_applied, 0, "{outcome:?}");
+            assert!(
+                outcome
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("writable user skills root")),
+                "{outcome:?}"
+            );
+            assert_eq!(fs::read(skill.join(SKILL_FILE)).unwrap(), original);
+            assert_eq!(
+                fs::read_to_string(skill.join("notes.txt")).unwrap(),
+                "original notes"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_create_then_write_and_patch_resolves_the_pending_user_skill() {
+        let home_dir = tempdir().unwrap();
+        let bundled = tempdir().unwrap();
+        let bundled_skill = bundled.path().join("custom/foo");
+        write_skill(&bundled_skill, "foo", "Bundled body");
+        let bundled_before = fs::read(bundled_skill.join(SKILL_FILE)).unwrap();
+        let home = HermesHome::new(home_dir.path(), "default").unwrap();
+        let manager = SkillManager::new(
+            &home,
+            vec![(SkillSource::Bundled, bundled.path().to_path_buf())],
+        );
+
+        let outcome = manager.apply_batch(&[
+            SkillBatchOp::create(
+                "foo",
+                "---\nname: foo\ndescription: fixture\n---\nOld body\n",
+            ),
+            SkillBatchOp::write_file("foo", "references/new.md", "new reference"),
+            SkillBatchOp::patch("custom/foo", "Old body", "New body"),
+        ]);
+
+        assert!(outcome.success, "{outcome:?}");
+        assert_eq!(outcome.operations_applied, 3, "{outcome:?}");
+        let user_skill = manager.skills_root().join("custom/foo");
+        assert!(
+            fs::read_to_string(user_skill.join(SKILL_FILE))
+                .unwrap()
+                .ends_with("New body\n")
+        );
+        assert_eq!(
+            fs::read_to_string(user_skill.join("references/new.md")).unwrap(),
+            "new reference"
+        );
+        assert_eq!(
+            fs::read(bundled_skill.join(SKILL_FILE)).unwrap(),
+            bundled_before
+        );
+    }
+
+    #[test]
+    fn apply_batch_waits_for_the_manager_write_lock() {
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        let skill = skills_root.join("custom/alpha");
+        write_skill(&skill, "alpha", "Original");
+        let guard = manager.write_lock();
+        let worker_manager = manager.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let outcome =
+                worker_manager.apply_batch(&[SkillBatchOp::patch("alpha", "Original", "Changed")]);
+            sender.send(outcome.success).unwrap();
+            outcome
+        });
+
+        let early = receiver.recv_timeout(std::time::Duration::from_millis(100));
+        drop(guard);
+        let outcome = worker.join().unwrap();
+
+        assert!(early.is_err(), "batch completed while the lock was held");
+        assert!(outcome.success, "{outcome:?}");
+        assert!(
+            fs::read_to_string(skill.join(SKILL_FILE))
+                .unwrap()
+                .ends_with("Changed\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_skill_document_update_and_rollback_stay_inside_the_root() {
+        let directory = tempdir().unwrap();
+        let skills_root = directory.path().join("skills");
+        let shared = skills_root.join("shared/document.md");
+        fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        fs::write(&shared, "original linked document\n").unwrap();
+        let original = fs::read(&shared).unwrap();
+        let skill = skills_root.join("custom/linked");
+        fs::create_dir_all(&skill).unwrap();
+        std::os::unix::fs::symlink(&shared, skill.join(SKILL_FILE)).unwrap();
+        let snapshot = skills_root.join(".linked-snapshot");
+        copy_tree(&skills_root, &skill, &snapshot).unwrap();
+        let claim = catalog::claim(&skill);
+        let mut linked = external_skill_md(&skills_root, &skill).unwrap().unwrap();
+        let plan = test_plan(&skill);
+
+        write_document(
+            &skills_root,
+            &plan,
+            SkillBatchAction::Patch,
+            None,
+            &skill.join(SKILL_FILE),
+            |_, _| Ok(b"updated document\n".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&shared).unwrap(), b"updated document\n");
+        linked.expected = b"updated document\n".to_vec();
+        assert!(restore_existing(&skills_root, &skill, &claim, &snapshot, Some(&linked)).unwrap());
+
+        assert_eq!(fs::read(&shared).unwrap(), original);
+        assert!(
+            fs::symlink_metadata(skill.join(SKILL_FILE))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(staging_entries(&skills_root), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_document_reads_refuse_external_targets_and_enforce_the_size_limit() {
+        let directory = tempdir().unwrap();
+        let skills_root = directory.path().join("skills");
+        let skill = skills_root.join("custom/linked");
+        fs::create_dir_all(&skill).unwrap();
+        let outside = tempdir().unwrap();
+        let external = outside.path().join("document.md");
+        fs::write(&external, "unchanged").unwrap();
+        std::os::unix::fs::symlink(&external, skill.join(SKILL_FILE)).unwrap();
+        let plan = test_plan(&skill);
+
+        assert!(external_skill_md(&skills_root, &skill).is_err());
+        assert!(read_document(&skills_root, &skill.join(SKILL_FILE)).is_err());
+        assert!(
+            write_document(
+                &skills_root,
+                &plan,
+                SkillBatchAction::Patch,
+                None,
+                &skill.join(SKILL_FILE),
+                |_, _| Ok(b"replacement".to_vec()),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&external).unwrap(), "unchanged");
+
+        fs::remove_file(skill.join(SKILL_FILE)).unwrap();
+        let internal = skills_root.join("shared/large.md");
+        fs::create_dir_all(internal.parent().unwrap()).unwrap();
+        let max_bytes = usize::try_from(FILE_CACHE_MAX_DOCUMENT_BYTES).unwrap();
+        fs::write(&internal, vec![b'x'; max_bytes + 1]).unwrap();
+        std::os::unix::fs::symlink(&internal, skill.join(SKILL_FILE)).unwrap();
+        assert!(external_skill_md(&skills_root, &skill).is_err());
+        assert!(read_document(&skills_root, &skill.join(SKILL_FILE)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_file_replacement_restores_the_previous_directory_without_overwriting() {
+        let directory = tempdir().unwrap();
+        let skills_root = directory.path().join("skills");
+        let shared = skills_root.join("shared/document.md");
+        fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        fs::write(&shared, "original linked document\n").unwrap();
+        let skill = skills_root.join("custom/linked");
+        fs::create_dir_all(skill.join("references")).unwrap();
+        fs::write(skill.join("references/original.txt"), "original").unwrap();
+        std::os::unix::fs::symlink(&shared, skill.join(SKILL_FILE)).unwrap();
+        let snapshot = skills_root.join(".identity-snapshot");
+        copy_tree(&skills_root, &skill, &snapshot).unwrap();
+        let claim = catalog::claim(&skill);
+        let mut linked = external_skill_md(&skills_root, &skill).unwrap().unwrap();
+        let plan = test_plan(&skill);
+        write_document(
+            &skills_root,
+            &plan,
+            SkillBatchAction::Patch,
+            None,
+            &skill.join(SKILL_FILE),
+            |_, _| Ok(b"updated document\n".to_vec()),
+        )
+        .unwrap();
+        linked.expected = b"updated document\n".to_vec();
+
+        fs::remove_file(&shared).unwrap();
+        fs::write(&shared, "provider replacement\n").unwrap();
+        let error =
+            restore_existing(&skills_root, &skill, &claim, &snapshot, Some(&linked)).unwrap_err();
+
+        assert!(error.to_string().contains("replaced"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&shared).unwrap(),
+            "provider replacement\n"
+        );
+        assert_eq!(
+            fs::read_to_string(skill.join("references/original.txt")).unwrap(),
+            "original"
+        );
+        assert!(
+            fs::symlink_metadata(skill.join(SKILL_FILE))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(staging_entries(&skills_root), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn snapshot_copy_enforces_depth_entry_file_and_byte_limits() {
+        let depth = tempdir().unwrap();
+        let source = depth.path().join("source");
+        let deep = (0..=MAX_INSTALL_DEPTH).fold(source.clone(), |path, index| {
+            path.join(format!("level-{index}"))
+        });
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("file.txt"), "depth").unwrap();
+        let error = copy_tree(depth.path(), &source, &depth.path().join("snapshot")).unwrap_err();
+        assert!(
+            error.to_string().contains("maximum directory depth"),
+            "{error}"
+        );
+
+        let entries = tempdir().unwrap();
+        let source = entries.path().join("source");
+        fs::create_dir(&source).unwrap();
+        for index in 0..=MAX_SNAPSHOT_ENTRIES {
+            fs::create_dir(source.join(format!("entry-{index:04}"))).unwrap();
+        }
+        let error =
+            copy_tree(entries.path(), &source, &entries.path().join("snapshot")).unwrap_err();
+        assert!(
+            error.to_string().contains("maximum directory entry count"),
+            "{error}"
+        );
+
+        let files = tempdir().unwrap();
+        let source = files.path().join("source");
+        fs::create_dir(&source).unwrap();
+        for index in 0..=MAX_INSTALL_FILES {
+            fs::write(source.join(format!("file-{index:03}.txt")), "file").unwrap();
+        }
+        let error = copy_tree(files.path(), &source, &files.path().join("snapshot")).unwrap_err();
+        assert!(error.to_string().contains("maximum file count"), "{error}");
+
+        let file_bytes = tempdir().unwrap();
+        let source = file_bytes.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let max_file = usize::try_from(MAX_INSTALL_FILE_BYTES).unwrap();
+        fs::write(source.join("large.bin"), vec![b'x'; max_file + 1]).unwrap();
+        let error = copy_tree(
+            file_bytes.path(),
+            &source,
+            &file_bytes.path().join("snapshot"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("maximum file size"), "{error}");
+
+        let total_bytes = tempdir().unwrap();
+        let source = total_bytes.path().join("source");
+        fs::create_dir(&source).unwrap();
+        for index in 0..9 {
+            fs::write(
+                source.join(format!("large-{index}.bin")),
+                vec![b'x'; max_file],
+            )
+            .unwrap();
+        }
+        let error = copy_tree(
+            total_bytes.path(),
+            &source,
+            &total_bytes.path().join("snapshot"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("maximum total byte count"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_copy_rejects_links_that_resolve_outside_the_root() {
+        let directory = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "unchanged").unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir(&source).unwrap();
+        std::os::unix::fs::symlink(&victim, source.join("linked.txt")).unwrap();
+
+        let error = copy_tree(
+            directory.path(),
+            &source,
+            &directory.path().join("snapshot"),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert_eq!(fs::read_to_string(victim).unwrap(), "unchanged");
+    }
+
+    #[test]
+    fn recovery_error_includes_the_preserved_directory() {
+        let directory = tempdir().unwrap();
+        let holder = directory.path().join("recovery-holder");
+        let error = rollback_preserved_error("both rename attempts failed".to_owned(), &holder);
+        assert!(
+            error.to_string().contains(&holder.display().to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn remove_created_preserves_a_preexisting_directory_and_reports_removal_errors() {
+        let directory = tempdir().unwrap();
+        let skills_root = directory.path().join("skills");
+        let skill = skills_root.join("custom/created");
+        fs::create_dir_all(&skill).unwrap();
+        let claim = catalog::claim(&skill);
+        write_skill(&skill, "created", "Created document");
+        fs::create_dir_all(skill.join("references")).unwrap();
+        fs::write(skill.join("references/new.md"), "new").unwrap();
+
+        assert!(
+            remove_created(
+                &skills_root,
+                &skill,
+                &claim,
+                true,
+                &[PathBuf::from("references/new.md")]
+            )
+            .unwrap()
+        );
+        assert!(skill.is_dir());
+        assert!(!skill.join(SKILL_FILE).exists());
+        assert!(!skill.join("references").exists());
+
+        write_skill(&skill, "created", "Created again");
+        fs::create_dir_all(skill.join("references/not-a-file")).unwrap();
+        let error = remove_created(
+            &skills_root,
+            &skill,
+            &claim,
+            true,
+            &[PathBuf::from("references/not-a-file")],
+        )
+        .unwrap_err();
+        assert!(matches!(error, HermesError::Io(_)), "{error}");
+        assert!(skill.is_dir());
+        assert!(skill.join("references/not-a-file").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_cleanup_uses_the_effective_root() {
+        let directory = tempdir().unwrap();
+        let actual = directory.path().join("actual-skills");
+        let alias = directory.path().join("skills-alias");
+        let staging = actual.join(".install-staging-cleanup");
+        fs::create_dir_all(&staging).unwrap();
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+
+        remove_confined_tree(&alias, &staging).unwrap();
+
+        assert!(!staging.exists());
+        assert!(actual.is_dir());
+    }
+
+    #[test]
+    fn batch_patch_rejects_frontmatter_renames_without_modifying_the_document() {
+        let (_directory, manager) = empty_manager();
+        let skill = manager.skills_root().join("custom/managed");
+        write_skill(&skill, "managed", "Original");
+        let original = fs::read(skill.join(SKILL_FILE)).unwrap();
+
+        let outcome = manager.apply_batch(&[SkillBatchOp::patch(
+            "managed",
+            "name: managed",
+            "name: renamed",
+        )]);
+
+        assert!(!outcome.success, "{outcome:?}");
+        assert_eq!(outcome.operations_applied, 0, "{outcome:?}");
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("must not rename")),
+            "{outcome:?}"
+        );
+        assert_eq!(fs::read(skill.join(SKILL_FILE)).unwrap(), original);
     }
 
     #[test]

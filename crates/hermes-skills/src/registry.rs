@@ -812,6 +812,15 @@ impl SkillManager {
     ///
     /// Returns a [`HermesError`] on validation failure, conflict, or refusal.
     pub fn create(&self, fm: &SkillFrontmatter, body: &str) -> HermesResult<SkillRecord> {
+        let _write_guard = self.write_lock();
+        self.create_locked(fm, body)
+    }
+
+    pub(crate) fn create_locked(
+        &self,
+        fm: &SkillFrontmatter,
+        body: &str,
+    ) -> HermesResult<SkillRecord> {
         let rendered = frontmatter::render_skill_markdown(fm, body)?;
         frontmatter::validate_ingested_document(&rendered)?;
         let parsed = frontmatter::parse_skill_markdown(&rendered)?;
@@ -823,7 +832,6 @@ impl SkillManager {
             .join(&fm.name)
             .join(SKILL_FILE);
         {
-            let _write_guard = self.write_lock();
             ensure_private_dir(&self.home_skills_dir)?;
             let home_root = effective_root(&self.home_skills_dir);
             let target = home_root.join(&category).join(&fm.name).join(SKILL_FILE);
@@ -1516,7 +1524,7 @@ fn create_staging_dir(
     )))
 }
 
-fn read_bounded_file(file: &File, path: &Path, max_bytes: u64) -> HermesResult<Vec<u8>> {
+pub(crate) fn read_bounded_file(file: &File, path: &Path, max_bytes: u64) -> HermesResult<Vec<u8>> {
     let metadata = file.metadata()?;
     read_bounded_file_with_metadata(file, &metadata, path, max_bytes)
 }

@@ -9,7 +9,8 @@
 //! directory identity used for that comparison.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -126,16 +127,35 @@ struct DirectoryIdentity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DirectoryIdentity {
     canonical: PathBuf,
-    modified: Option<std::time::SystemTime>,
 }
 
 /// Capture the marker bytes and directory identity that a provider changes when
 /// it installs, updates, or uninstalls a managed skill.
 #[must_use]
 pub fn claim(directory: &Path) -> CatalogClaim {
-    let marker = fs::read(directory.join(MARKER_FILE)).ok();
+    let marker = read_claim_marker(&directory.join(MARKER_FILE));
     let identity = directory_identity(directory);
     CatalogClaim { marker, identity }
+}
+
+fn read_claim_marker(path: &Path) -> Option<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MARKER_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_MARKER_BYTES {
+        return None;
+    }
+    Some(bytes)
 }
 
 /// Whether a provider changed the directory since `before` was captured.
@@ -177,7 +197,7 @@ pub fn changed_after_move(skills_root: &Path, moved_dir: &Path, claim: &CatalogC
 /// ignoring the directory path that a non-Unix rename necessarily changes.
 #[cfg(any(test, not(unix)))]
 fn marker_changed_after_move(claim: &CatalogClaim, moved_dir: &Path) -> bool {
-    fs::read(moved_dir.join(MARKER_FILE)).ok() != claim.marker
+    read_claim_marker(&moved_dir.join(MARKER_FILE)) != claim.marker
 }
 
 fn directory_identity(directory: &Path) -> Option<DirectoryIdentity> {
@@ -197,7 +217,6 @@ fn directory_identity(directory: &Path) -> Option<DirectoryIdentity> {
     {
         Some(DirectoryIdentity {
             canonical: canonical_lenient(directory),
-            modified: metadata.modified().ok(),
         })
     }
 }
@@ -266,7 +285,7 @@ fn walk_index(
     limits: WalkLimits,
 ) -> Result<(), SkillError> {
     if depth > MAX_WALK_DEPTH {
-        return Ok(());
+        return Err(walk_limit_error());
     }
     if state.entries >= limits.max_entries {
         return Err(walk_limit_error());
@@ -338,10 +357,9 @@ fn excluded_dir(name: &str) -> bool {
 
 /// The marker path when `directory` is a catalog-managed skill root.
 ///
-/// A marker only counts at a skill root: a regular `SKILL.md` must sit beside
-/// it, the directory must not be the skills root itself, and no ancestor
-/// between it and the root may be another skill. Markers nested in a skill's
-/// own `templates/` tree therefore claim nothing.
+/// A marker only counts at a skill root with a regular `SKILL.md` beside it,
+/// and the directory must not be the skills root itself. Markers nested in a
+/// skill's own `templates/` tree therefore claim nothing.
 #[must_use]
 pub fn marker_file(skills_root: &Path, directory: &Path) -> Option<PathBuf> {
     if !fs::metadata(directory.join(SKILL_FILE)).is_ok_and(|metadata| metadata.is_file()) {
@@ -351,14 +369,6 @@ pub fn marker_file(skills_root: &Path, directory: &Path) -> Option<PathBuf> {
     let directory_key = canonical_lenient(directory);
     if directory_key == root {
         return None;
-    }
-    for parent in directory_key.ancestors().skip(1) {
-        if parent == root || !parent.starts_with(&root) {
-            break;
-        }
-        if fs::metadata(parent.join(SKILL_FILE)).is_ok_and(|metadata| metadata.is_file()) {
-            return None;
-        }
     }
     let marker = directory.join(MARKER_FILE);
     match fs::symlink_metadata(&marker) {
@@ -383,8 +393,21 @@ fn read_marker(path: &Path) -> Result<CatalogMarker, String> {
     if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
         return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
     }
-    let raw = fs::read(path)
+    let file = File::open(path)
         .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
+    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
+        return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_MARKER_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_MARKER_BYTES {
+        return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
+    }
     let bytes = raw
         .strip_prefix(&b"\xEF\xBB\xBF"[..])
         .unwrap_or(raw.as_slice());
@@ -392,13 +415,17 @@ fn read_marker(path: &Path) -> Result<CatalogMarker, String> {
         .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
     let wire: CatalogMarkerWire = serde_json::from_str(text)
         .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
-    if wire.schema_version != 1 || wire.plugin_id.is_empty() {
+    if wire.schema_version != 1 || invalid_marker_field(&wire.plugin_id) {
         return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
     }
-    let Some((source, _)) = wire.identifier.split_once(':') else {
+    let Some((source, skill_name)) = wire.identifier.split_once(':') else {
         return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
     };
-    if source.is_empty() || wire.source != source {
+    if source.is_empty()
+        || skill_name.is_empty()
+        || wire.source != source
+        || invalid_marker_field(&wire.source)
+    {
         return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
     }
     let local_edits = match wire.local_edits.as_deref() {
@@ -414,6 +441,13 @@ fn read_marker(path: &Path) -> Result<CatalogMarker, String> {
         source: wire.source,
         local_edits,
     })
+}
+
+fn invalid_marker_field(value: &str) -> bool {
+    value.is_empty()
+        || value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
 }
 
 /// Refuse a local write that overlaps or collides with a provider-managed skill.
@@ -461,7 +495,14 @@ pub fn refuse(
                 || resolved.starts_with(target.as_path())
                 || target.starts_with(&resolved)
         });
-        let clash = target_name.is_some_and(|candidate| Some(candidate) == directory.file_name());
+        let clash = !overlaps
+            && target_name.is_some_and(|candidate| {
+                directory.file_name().is_some_and(|managed| {
+                    candidate
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(managed.to_string_lossy().as_ref())
+                })
+            });
         if !overlaps && !clash {
             continue;
         }
@@ -703,6 +744,149 @@ mod tests {
                 && dir_entries_error.to_string().contains("safety bounds"),
             "{dir_entries_error}"
         );
+    }
+
+    #[test]
+    fn ownership_walk_fails_closed_at_excess_depth_without_visiting_the_directory() {
+        let directory = tempdir().unwrap();
+        let mut state = WalkState {
+            visited: BTreeSet::new(),
+            entries: 0,
+            matches: Vec::new(),
+        };
+
+        let error = walk_index(
+            directory.path(),
+            MAX_WALK_DEPTH + 1,
+            &mut state,
+            WALK_LIMITS,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("safety bounds"), "{error}");
+        assert!(state.visited.is_empty());
+    }
+
+    #[test]
+    fn ancestor_skill_document_does_not_disarm_nested_marker_protection() {
+        let home = tempdir().unwrap();
+        let skills_root = home.path().join("skills");
+        let category = skills_root.join("category");
+        let managed = category.join("managed");
+        write_skill(&category, "category", "Category document");
+        write_skill(&managed, "managed", "Managed document");
+        fs::write(managed.join(MARKER_FILE), marker("refuse")).unwrap();
+
+        assert_eq!(
+            marker_file(&skills_root, &managed),
+            Some(managed.join(MARKER_FILE))
+        );
+        let error = refuse(&skills_root, &[managed.join(SKILL_FILE)], None).unwrap_err();
+        assert!(
+            error.to_string().contains("refuses local writes"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn claim_uses_bounded_regular_marker_files_only() {
+        let directory = tempdir().unwrap();
+        let marker_path = directory.path().join(MARKER_FILE);
+        fs::write(&marker_path, marker("allow")).unwrap();
+        assert_eq!(
+            read_claim_marker(&marker_path),
+            Some(marker("allow").into_bytes())
+        );
+
+        let max_bytes = usize::try_from(MAX_MARKER_BYTES).unwrap();
+        fs::write(&marker_path, vec![b'x'; max_bytes + 1]).unwrap();
+        assert_eq!(read_claim_marker(&marker_path), None);
+        assert_eq!(claim(directory.path()).marker, None);
+
+        fs::remove_file(&marker_path).unwrap();
+        fs::create_dir(&marker_path).unwrap();
+        assert_eq!(read_claim_marker(&marker_path), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claim_does_not_follow_linked_markers() {
+        let directory = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("marker"), marker("allow")).unwrap();
+        symlink(
+            outside.path().join("marker"),
+            directory.path().join(MARKER_FILE),
+        )
+        .unwrap();
+
+        assert_eq!(read_claim_marker(&directory.path().join(MARKER_FILE)), None);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn directory_claim_ignores_changes_to_nested_file_timestamps() {
+        let directory = tempdir().unwrap();
+        let skill = directory.path().join("managed");
+        write_skill(&skill, "managed", "Original");
+        let before = claim(&skill);
+
+        fs::write(skill.join("notes.txt"), "local edit").unwrap();
+
+        assert!(!changed(&before, &skill));
+    }
+
+    #[test]
+    fn managed_name_clashes_ignore_ascii_case_but_exclude_the_target_itself() {
+        let home = tempdir().unwrap();
+        let skills_root = home.path().join("skills");
+        let managed = skills_root.join("custom/Managed");
+        let other = skills_root.join("other/local");
+        write_skill(&managed, "managed", "Managed document");
+        write_skill(&other, "local", "Local document");
+        fs::write(managed.join(MARKER_FILE), marker("allow")).unwrap();
+
+        let error = refuse(&skills_root, &[other.join(SKILL_FILE)], Some("managed")).unwrap_err();
+        assert!(
+            error.to_string().contains("refuses local writes"),
+            "{error}"
+        );
+        assert!(
+            refuse(&skills_root, &[managed.join(SKILL_FILE)], Some("MANAGED")).is_ok(),
+            "editing the same managed skill under an allow policy must remain valid"
+        );
+    }
+
+    #[test]
+    fn marker_validation_rejects_empty_skill_names_and_invalid_field_characters() {
+        let directory = tempdir().unwrap();
+        let marker_path = directory.path().join(MARKER_FILE);
+        let valid = || {
+            serde_json::json!({
+                "schema_version": 1,
+                "plugin_id": "fixture",
+                "identifier": "fixture:managed",
+                "source": "fixture",
+                "local_edits": "allow"
+            })
+        };
+        let invalid = [
+            serde_json::json!({"identifier": "fixture:"}),
+            serde_json::json!({"plugin_id": "bad plugin"}),
+            serde_json::json!({"plugin_id": "bad\nplugin"}),
+            serde_json::json!({"identifier": "bad source:managed", "source": "bad source"}),
+            serde_json::json!({"identifier": "bad\nsource:managed", "source": "bad\nsource"}),
+        ];
+
+        for changes in invalid {
+            let mut value = valid();
+            let object = value.as_object_mut().unwrap();
+            for (key, replacement) in changes.as_object().unwrap() {
+                object.insert(key.clone(), replacement.clone());
+            }
+            fs::write(&marker_path, serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(read_marker(&marker_path).is_err(), "accepted {value}");
+        }
     }
 
     #[test]
