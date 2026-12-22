@@ -68,12 +68,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(all(unix, not(target_os = "linux")))]
+use rustix::fs::fstat;
 #[cfg(unix)]
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType as RustixFileType, Mode, OFlags, fchmod, openat, statat,
+    AtFlags, CWD, Dir, FileType as RustixFileType, Mode, OFlags, chmodat, fchmod, openat, statat,
 };
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 
@@ -846,6 +850,106 @@ impl Drop for ScratchGuard {
 /// reports what it could not clear.
 const MAX_CLEANUP_ENTRIES: usize = 65_536;
 
+/// Open `parent/name` as a directory without following a final symlink and
+/// restore owner-only `0700` permissions through the returned descriptor.
+///
+/// The fast path opens the directory for reading, which requires the caller
+/// to already hold read and search permission. That is not true for a
+/// directory a snippet chmod'ed to `0o000`: on a non-root runner `openat`
+/// fails with `EACCES` before `fchmod` could repair it. The recovery path
+/// therefore pins the exact directory inode without requiring any permission
+/// on the directory itself, restores `0700`, and only then reopens it for
+/// reading:
+///
+/// - Linux opens the directory with `O_PATH | O_DIRECTORY | O_NOFOLLOW`,
+///   which succeeds on a `0o000` directory while still rejecting files and
+///   symlinks atomically at `parent/name`. It then changes the pinned inode
+///   through the stable `/proc/self/fd/<fd>` magic link with
+///   `chmodat(CWD, ..., AtFlags::empty())` (`AT_SYMLINK_NOFOLLOW` is not
+///   supported for `chmodat` on Linux) and reopens that same link for
+///   reading. The `O_PATH` descriptor stays alive across both calls, so its
+///   fd number cannot be recycled while `/proc` is being resolved.
+/// - Other Unix platforms verify `parent/name` is a directory with
+///   `statat(..., AT_SYMLINK_NOFOLLOW)`, call
+///   `chmodat(..., AT_SYMLINK_NOFOLLOW)` (supported and symlink-refusing
+///   there), reopen with `O_NOFOLLOW | O_DIRECTORY`, and require the
+///   reopened descriptor's `(st_dev, st_ino)` to match the inspected entry
+///   before returning it.
+#[cfg(unix)]
+fn open_dir_and_restore_owner_perms(
+    parent: BorrowedFd<'_>,
+    name: impl rustix::path::Arg + Copy,
+) -> Option<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let owner_mode = Mode::from_raw_mode(0o700);
+    if let Ok(fd) = openat(parent, name, flags, Mode::empty()) {
+        let _ = fchmod(&fd, owner_mode);
+        Some(fd)
+    } else {
+        open_unreadable_dir_and_restore_owner_perms(parent, name, owner_mode)
+    }
+}
+
+/// Linux recovery path for [`open_dir_and_restore_owner_perms`]: pin the
+/// directory with `O_PATH`, restore `0700` through `/proc/self/fd`, then
+/// reopen it for reading while the pinned descriptor is still alive.
+#[cfg(target_os = "linux")]
+fn open_unreadable_dir_and_restore_owner_perms(
+    parent: BorrowedFd<'_>,
+    name: impl rustix::path::Arg + Copy,
+    owner_mode: Mode,
+) -> Option<OwnedFd> {
+    let pinned = openat(
+        parent,
+        name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let raw_fd = pinned.as_raw_fd();
+    let proc_path = format!("/proc/self/fd/{raw_fd}");
+    chmodat(CWD, proc_path.as_str(), owner_mode, AtFlags::empty()).ok()?;
+    let fd = openat(
+        CWD,
+        proc_path.as_str(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let _ = fchmod(&fd, owner_mode);
+    Some(fd)
+}
+
+/// Non-Linux Unix recovery path for [`open_dir_and_restore_owner_perms`]:
+/// verify the entry is a real directory, chmod it without following
+/// symlinks, reopen it without following symlinks, and require the reopened
+/// descriptor to resolve to the exact inode that was inspected.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_unreadable_dir_and_restore_owner_perms(
+    parent: BorrowedFd<'_>,
+    name: impl rustix::path::Arg + Copy,
+    owner_mode: Mode,
+) -> Option<OwnedFd> {
+    let before = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    if RustixFileType::from_raw_mode(before.st_mode) != RustixFileType::Directory {
+        return None;
+    }
+    chmodat(parent, name, owner_mode, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    let fd = openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let after = fstat(&fd).ok()?;
+    if before.st_dev != after.st_dev || before.st_ino != after.st_ino {
+        return None;
+    }
+    let _ = fchmod(&fd, owner_mode);
+    Some(fd)
+}
+
 /// Restore owner-only `0700` permissions on `root` and every nested
 /// subdirectory so a snippet that revoked permissions on a directory it
 /// created cannot permanently orphan the scratch tree.
@@ -860,8 +964,9 @@ const MAX_CLEANUP_ENTRIES: usize = 65_536;
 /// `statat(..., AT_SYMLINK_NOFOLLOW)`, so symlinks are never followed or
 /// traversed. Every yielded entry (file, symlink, or subdirectory) counts
 /// against [`MAX_CLEANUP_ENTRIES`], bounding wide flat directories too. A
-/// parent is always restored before its children are read, so traversal
-/// stays possible all the way down.
+/// parent is always restored before it is queued and before its children
+/// are read, so traversal stays possible all the way down even when a
+/// snippet revoked `0o000` on every level.
 ///
 /// No-op on non-Unix platforms where directory permission bits do not gate
 /// directory traversal and removal.
@@ -877,11 +982,9 @@ fn restore_owner_permissions_no_follow_bounded(root: &Path, max_entries: usize) 
     if max_entries == 0 || root.as_os_str().as_encoded_bytes().ends_with(b"/") {
         return 0;
     }
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let Ok(root_fd) = openat(CWD, root, flags, Mode::empty()) else {
+    let Some(root_fd) = open_dir_and_restore_owner_perms(CWD, root) else {
         return 0;
     };
-    let _ = fchmod(&root_fd, Mode::from_raw_mode(0o700));
 
     let mut worklist: Vec<OwnedFd> = vec![root_fd];
     let mut visited = 1_usize;
@@ -908,10 +1011,9 @@ fn restore_owner_permissions_no_follow_bounded(root: &Path, max_entries: usize) 
             if RustixFileType::from_raw_mode(metadata.st_mode) != RustixFileType::Directory {
                 continue;
             }
-            let Ok(child_fd) = openat(&directory, name, flags, Mode::empty()) else {
+            let Some(child_fd) = open_dir_and_restore_owner_perms(directory.as_fd(), name) else {
                 continue;
             };
-            let _ = fchmod(&child_fd, Mode::from_raw_mode(0o700));
             worklist.push(child_fd);
         }
     }

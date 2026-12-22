@@ -1456,20 +1456,27 @@ async fn drain_pipe_task(
 }
 
 async fn run_git(inv: &GitInvocation<'_>, label: &str) -> HermesResult<Vec<u8>> {
-    let (bytes, exceeded) = run_git_capped(inv, label, MAX_GIT_OUTPUT_BYTES).await?;
-    if exceeded {
-        return Err(HermesError::Tool(format!(
-            "git {label} stdout exceeded limit ({MAX_GIT_OUTPUT_BYTES} bytes)"
-        )));
-    }
-    Ok(bytes)
+    let mut command = build_git_command(inv);
+    run_git_output(&mut command, label, MAX_GIT_OUTPUT_BYTES).await
 }
 
 async fn run_git_large_output(inv: &GitInvocation<'_>, label: &str) -> HermesResult<Vec<u8>> {
-    let (bytes, exceeded) = run_git_capped(inv, label, MAX_LS_FILES_OUTPUT_BYTES).await?;
+    let mut command = build_git_command(inv);
+    run_git_output(&mut command, label, MAX_LS_FILES_OUTPUT_BYTES).await
+}
+
+/// Run one bounded subprocess whose stdout/stderr are captured with the same
+/// git semantics used by [`run_git`] and [`run_git_large_output`], rejecting
+/// output that exceeds `maximum` bytes.
+async fn run_git_output(
+    command: &mut Command,
+    label: &str,
+    maximum: usize,
+) -> HermesResult<Vec<u8>> {
+    let (bytes, exceeded) = run_command_capped(command, label, maximum).await?;
     if exceeded {
         return Err(HermesError::Tool(format!(
-            "git {label} stdout exceeded limit ({MAX_LS_FILES_OUTPUT_BYTES} bytes)"
+            "git {label} stdout exceeded limit ({maximum} bytes)"
         )));
     }
     Ok(bytes)
@@ -1480,7 +1487,18 @@ async fn run_git_capped(
     label: &str,
     maximum: usize,
 ) -> HermesResult<(Vec<u8>, bool)> {
-    let mut child = build_git_command(inv).spawn().map_err(|error| {
+    let mut command = build_git_command(inv);
+    run_command_capped(&mut command, label, maximum).await
+}
+
+/// Shared bounded subprocess runner used by git invocations and by tests that
+/// need identical stdout caps without writing a fake executable to disk.
+async fn run_command_capped(
+    command: &mut Command,
+    label: &str,
+    maximum: usize,
+) -> HermesResult<(Vec<u8>, bool)> {
+    let mut child = command.spawn().map_err(|error| {
         HermesError::Tool(format!("failed executing git {label}: {}", error.kind()))
     })?;
     let mut pg_guard = ProcessGroupGuard::new(child.id());
@@ -2675,23 +2693,36 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn large_git_listing_output_exceeds_legacy_cap_without_truncation() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir().unwrap();
-        let fake_git = temp.path().join("fake-git");
-        fs::write(&fake_git, "#!/bin/sh\nprintf '%*s' 300000 '' | tr ' ' x\n").unwrap();
-        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
-        let invocation = GitInvocation {
-            binary: &fake_git,
-            shadow_dir: temp.path(),
-            workspace: Some(temp.path()),
-            cwd: temp.path(),
-            index_file: None,
-            args: Vec::new(),
+        // `build_git_command` injects git global options ahead of `inv.args`,
+        // so a shell cannot be driven through `GitInvocation`. Exercise the
+        // same capped runner directly with `/bin/sh`: no executable is ever
+        // written to disk, so a concurrent fork cannot inherit a writable
+        // descriptor to the program image and make exec fail with ETXTBSY.
+        let shell_command = || {
+            let mut command = Command::new(Path::new("/bin/sh"));
+            command
+                .args(["-c", "printf '%*s' 300000 '' | tr ' ' x"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .process_group(0);
+            command
         };
 
-        assert!(run_git(&invocation, "listing").await.is_err());
-        let output = run_git_large_output(&invocation, "listing").await.unwrap();
+        let mut command = shell_command();
+        let error = run_git_output(&mut command, "listing", MAX_GIT_OUTPUT_BYTES)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Tool(message) if message.contains("exceeded limit")),
+            "{error}"
+        );
+
+        let mut command = shell_command();
+        let output = run_git_output(&mut command, "listing", MAX_LS_FILES_OUTPUT_BYTES)
+            .await
+            .unwrap();
         assert!(output.len() > MAX_GIT_OUTPUT_BYTES);
         assert_eq!(output.len(), 300_000);
         assert!(output.len() < MAX_LS_FILES_OUTPUT_BYTES);

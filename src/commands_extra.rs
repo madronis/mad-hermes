@@ -2102,11 +2102,13 @@ pub(crate) fn load_delivery_ledger(path: &Path) -> HermesResult<(DeliveryLedger,
 mod tests {
     use super::{
         Cli, EvalCommand, HermesError, Printer, SecretScope, SkillHubEntry, UpdateCommand,
-        audit_one_line, count_assets, format_gateway_url, import_fragment, inspect_msgraph,
-        inspect_whatsapp, run_eval, run_gateway_platforms, run_update, skills_hub_client,
-        skills_hub_entry_line, skills_hub_search_value, update_signature_policy,
-        validate_manifest_download_url, validate_worktree_ref, web_bundle_available,
+        audit_one_line, format_gateway_url, import_fragment, inspect_msgraph, inspect_whatsapp,
+        run_eval, run_gateway_platforms, run_update, skills_hub_client, skills_hub_entry_line,
+        skills_hub_search_value, update_signature_policy, validate_manifest_download_url,
+        validate_worktree_ref,
     };
+    #[cfg(unix)]
+    use super::{count_assets, web_bundle_available};
     use crate::Command;
     use clap::Parser as _;
     use serde_json::Value;

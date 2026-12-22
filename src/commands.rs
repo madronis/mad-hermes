@@ -401,7 +401,10 @@ struct TempKernelDir {
 impl TempKernelDir {
     fn new() -> HermesResult<Self> {
         let base = std::env::temp_dir();
+        #[cfg(unix)]
         let mut builder = std::fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -7100,6 +7103,9 @@ mod cli_parity_tests {
         const RAW_CMD: &str = "/opt/private-mcp-bin-771";
         const RAW_URL: &str = "https://mcp.example.com/v1/secret-path-441";
         let (dir, home, _store) = seed_test_profile();
+        // `home` is only inspected inside the Unix-only permission assertion.
+        #[cfg(not(unix))]
+        let _ = &home;
 
         // Add stdio server with hyphenated args; confirm output hides command/args and saves 0600.
         let mut out = Vec::new();
@@ -7342,6 +7348,9 @@ mod cli_parity_tests {
     #[tokio::test]
     async fn mcp_add_rejects_bad_env_names_and_symlinks() {
         let (dir, home, _store) = seed_test_profile();
+        // `home` is only used by the Unix-only symlink assertion below.
+        #[cfg(not(unix))]
+        let _ = &home;
         let bad_cases: &[&[&str]] = &[
             &[
                 "mcp",
@@ -7722,8 +7731,8 @@ mod cli_parity_tests {
     }
 
     #[cfg(not(unix))]
-    #[tokio::test]
-    async fn backup_create_fails_closed_on_non_unix_without_writing_bundle() {
+    #[test]
+    fn backup_create_fails_closed_on_non_unix_without_writing_bundle() {
         let (dir, home, _store) = seed_test_profile();
         fs::write(home.root().join("config.yaml"), "model: gpt-5\n").unwrap();
         let out_dir = tempfile::tempdir().unwrap();
@@ -7742,7 +7751,6 @@ mod cli_parity_tests {
             &bundle_path,
             &mut Printer::new(&mut buf, false),
         )
-        .await
         .unwrap_err();
         assert!(
             matches!(err, HermesError::Security(_) | HermesError::Io(_)),

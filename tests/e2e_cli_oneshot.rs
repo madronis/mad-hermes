@@ -51,6 +51,7 @@ enum MockBehavior {
     /// Fail every request with HTTP 500.
     InternalServerError,
     /// Request one long-running terminal command, then answer with a reply.
+    #[cfg(unix)]
     TerminalToolCall {
         command: &'static str,
         reply: &'static str,
@@ -97,11 +98,27 @@ impl Drop for MockLlm {
     }
 }
 
+/// Build the fixed assistant reply used for non-tool-call turns.
+fn reply_response(reply: &'static str) -> Response {
+    Json(json!({
+        "id": "chatcmpl-e2e-cli",
+        "object": "chat.completion",
+        "model": "local-model",
+        "choices": [{"index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": reply}}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+    }))
+    .into_response()
+}
+
 async fn mock_chat_completions(
     State((requests, bearer, behavior)): State<MockState>,
     headers: HeaderMap,
 ) -> Response {
     let request_index = requests.fetch_add(1, Ordering::SeqCst);
+    // The request index only distinguishes the Unix-only terminal tool call.
+    #[cfg(not(unix))]
+    let _ = request_index;
     if let Some(value) = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -110,6 +127,7 @@ async fn mock_chat_completions(
         *guard = value.to_owned();
     }
     match behavior {
+        #[cfg(unix)]
         MockBehavior::TerminalToolCall { command, .. } if request_index == 0 => Json(json!({
             "id": "chatcmpl-e2e-cli-tool",
             "object": "chat.completion",
@@ -130,15 +148,12 @@ async fn mock_chat_completions(
             "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
         }))
         .into_response(),
-        MockBehavior::Reply(reply) | MockBehavior::TerminalToolCall { reply, .. } => Json(json!({
-            "id": "chatcmpl-e2e-cli",
-            "object": "chat.completion",
-            "model": "local-model",
-            "choices": [{"index": 0, "finish_reason": "stop",
-                "message": {"role": "assistant", "content": reply}}],
-            "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
-        }))
-        .into_response(),
+        #[cfg(unix)]
+        MockBehavior::Reply(reply) | MockBehavior::TerminalToolCall { reply, .. } => {
+            reply_response(reply)
+        }
+        #[cfg(not(unix))]
+        MockBehavior::Reply(reply) => reply_response(reply),
         MockBehavior::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -217,6 +232,7 @@ fn write_config(home: &Path, llm_port: u16) -> TestResult<()> {
 }
 
 /// Point the profile at a loopback endpoint with terminal execution enabled.
+#[cfg(unix)]
 fn write_terminal_config(home: &Path, llm_port: u16) -> TestResult<()> {
     let config = format!(
         "provider: local\nmodel: local-model\nbase_url: \"http://127.0.0.1:{llm_port}/v1\"\n\
