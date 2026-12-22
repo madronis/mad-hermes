@@ -43,6 +43,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use zeroize::Zeroizing;
 
 use crate::app::{
     AgentJobExecutor, AgentRuntime, Environment, build_full_native_registry, canonical_workspace,
@@ -3597,32 +3598,103 @@ fn build_gateway_slack_socket_inner(
     Ok(Some(Arc::new(runner)))
 }
 
-/// Validate the effective gateway bind and authentication policy.
+/// Filename of the auto-provisioned loopback gateway bearer token.
+const GATEWAY_TOKEN_FILENAME: &str = "gateway.token";
+/// Maximum accepted size of the persisted gateway token.
+const GATEWAY_TOKEN_MAX_BYTES: u64 = 4 * 1024;
+
+fn read_gateway_token_file(path: &Path) -> HermesResult<Option<Zeroizing<String>>> {
+    let Some((file, _metadata)) = hermes_core::open_regular_nofollow(path, "gateway token", false)?
+    else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    let mut raw = String::new();
+    let read = file
+        .take(GATEWAY_TOKEN_MAX_BYTES + 1)
+        .read_to_string(&mut raw)?;
+    if read as u64 > GATEWAY_TOKEN_MAX_BYTES {
+        return Err(HermesError::Security(
+            "gateway token file exceeds its size limit".to_owned(),
+        ));
+    }
+    let token = raw.trim();
+    if token.is_empty() || token.chars().any(char::is_control) {
+        return Err(HermesError::Security(
+            "gateway token file is empty or malformed".to_owned(),
+        ));
+    }
+    Ok(Some(Zeroizing::new(token.to_owned())))
+}
+
+fn create_gateway_token_file(path: &Path, token: &str) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(token.as_bytes())?;
+    file.sync_all()
+}
+
+/// Reuse the persisted gateway token, or create a new private one on first
+/// start. An explicitly configured bearer token always wins.
+fn load_or_create_gateway_token(
+    home: &Path,
+    configured: Option<Zeroizing<String>>,
+) -> HermesResult<Zeroizing<String>> {
+    if let Some(token) = configured.filter(|value| !value.trim().is_empty()) {
+        return Ok(token);
+    }
+    hermes_core::ensure_private_dir(home)?;
+    let path = home.join(GATEWAY_TOKEN_FILENAME);
+    if let Some(token) = read_gateway_token_file(&path)? {
+        return Ok(token);
+    }
+    let token = Zeroizing::new(format!(
+        "{}{}",
+        SessionId::generate().0.replace('-', ""),
+        SessionId::generate().0.replace('-', "")
+    ));
+    match create_gateway_token_file(&path, token.as_str()) {
+        Ok(()) => Ok(token),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => read_gateway_token_file(&path)?
+            .ok_or_else(|| {
+                HermesError::Security("gateway token disappeared while provisioning".to_owned())
+            }),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Validate the effective gateway bind address.
 ///
-/// This mirrors the runtime guard and runs before any profile directory is
-/// created or database is opened, so an unwritable home still fails closed on
-/// the bind policy first.
-fn validate_gateway_bind_auth(config: &GatewayConfig, secrets: &SecretScope) -> HermesResult<()> {
-    let address = config.bind.parse::<std::net::IpAddr>().map_err(|error| {
-        HermesError::Config(format!(
-            "invalid gateway bind address '{}': {error}",
-            config.bind
-        ))
-    })?;
-    if address.is_loopback() {
-        return Ok(());
-    }
-    let bearer_configured = secrets
-        .get("HERMES_GATEWAY_BEARER_TOKEN")
-        .is_some_and(|value| !value.trim().is_empty());
-    let explicitly_allowed =
-        std::env::var("HERMES_GATEWAY_ALLOW_UNAUTHENTICATED").is_ok_and(|value| value == "1");
-    if bearer_configured || explicitly_allowed {
-        return Ok(());
-    }
-    Err(HermesError::Security(format!(
-        "refusing unauthenticated non-loopback gateway bind on {address}; configure a bearer token or set HERMES_GATEWAY_ALLOW_UNAUTHENTICATED=1"
-    )))
+/// Authentication is mandatory for every served gateway: [`serve_gateway_loaded`]
+/// provisions a private `gateway.token` before listening, so a non-loopback bind
+/// no longer needs an unauthenticated escape hatch. The address is still parsed
+/// here before any profile directory is created or database is opened.
+fn validate_gateway_bind_auth(config: &GatewayConfig) -> HermesResult<()> {
+    config
+        .bind
+        .parse::<std::net::IpAddr>()
+        .map(|_| ())
+        .map_err(|error| {
+            HermesError::Config(format!(
+                "invalid gateway bind address '{}': {error}",
+                config.bind
+            ))
+        })
 }
 
 /// Start the shared HTTP/WebSocket/Webhook gateway and cron scheduler until Ctrl+C.
@@ -3658,7 +3730,7 @@ fn resolve_gateway_listen_config(
         config.port = port;
     }
     config_port_is_valid(config.port)?;
-    validate_gateway_bind_auth(&config, secrets)?;
+    validate_gateway_bind_auth(&config)?;
     Ok(config)
 }
 
@@ -3719,6 +3791,12 @@ async fn serve_gateway_loaded(
         &controls,
     )?;
     drop(pairing_secret);
+    // Every served gateway requires authentication. A configured bearer token
+    // wins; otherwise reuse or create the private per-profile token file.
+    let bearer_token = load_or_create_gateway_token(
+        environment.home.root(),
+        environment.secrets.get("HERMES_GATEWAY_BEARER_TOKEN"),
+    )?;
     let state = Arc::new(GatewayState {
         agent: Arc::clone(&runtime.agent),
         store: Arc::clone(&runtime.store),
@@ -3726,7 +3804,7 @@ async fn serve_gateway_loaded(
         coordinator,
         controls,
         pairing: Arc::clone(&pairing),
-        bearer_token: environment.secrets.get("HERMES_GATEWAY_BEARER_TOKEN"),
+        bearer_token: Some(bearer_token),
         webhook_secret: environment.secrets.get("HERMES_GATEWAY_WEBHOOK_SECRET"),
         whatsapp_app_secret: environment.secrets.get("WHATSAPP_APP_SECRET"),
         whatsapp_verify_token: environment.secrets.get("WHATSAPP_VERIFY_TOKEN"),
@@ -8231,5 +8309,42 @@ mod wave34_security_tests {
             &secrets,
         );
         assert_eq!(slot.unwrap().to_string(), "protocol error: first failure");
+    }
+
+    #[test]
+    fn wave42d1_gateway_token_is_private_reused_and_config_wins() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let first = load_or_create_gateway_token(&home, None).unwrap();
+        assert_eq!(first.len(), 64);
+        let token_path = home.join(GATEWAY_TOKEN_FILENAME);
+        assert_eq!(std::fs::read(&token_path).unwrap(), first.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&token_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let second = load_or_create_gateway_token(&home, None).unwrap();
+        assert_eq!(*second, *first);
+        std::fs::write(&token_path, format!("{}\n", first.as_str())).unwrap();
+        let reused = load_or_create_gateway_token(&home, None).unwrap();
+        assert_eq!(*reused, *first);
+
+        let explicit_home = directory.path().join("explicit-home");
+        let explicit = load_or_create_gateway_token(
+            &explicit_home,
+            Some(Zeroizing::new("configured-token".to_owned())),
+        )
+        .unwrap();
+        assert_eq!(explicit.as_str(), "configured-token");
+        assert!(!explicit_home.join(GATEWAY_TOKEN_FILENAME).exists());
+
+        std::fs::write(&token_path, b"bad\0token").unwrap();
+        assert!(matches!(
+            load_or_create_gateway_token(&home, None),
+            Err(HermesError::Security(_))
+        ));
     }
 }

@@ -202,7 +202,10 @@ async fn create_response(
     };
     let immediate_control = matches!(
         crate::server::control_action(&prompt),
-        ControlAction::Stop | ControlAction::Approve(_) | ControlAction::ApproveAll(_)
+        ControlAction::Stop
+            | ControlAction::Approve(_)
+            | ControlAction::ApproveAll(_)
+            | ControlAction::Approvals(_)
     );
     let turn_permit = if immediate_control {
         None
@@ -227,13 +230,16 @@ async fn create_response(
     let response_id = format!("resp_{response_uuid}");
     let created_at = OffsetDateTime::now_utc();
     let _turn_permit = turn_permit;
-    let output = match crate::server::run_controlled_turn_with_broker(
+    let approval_context =
+        crate::server::http_turn_approval_context(&state, &headers, immediate_control);
+    let output = match crate::server::run_controlled_turn_with_broker_and_context(
         Arc::clone(&state.agent),
         Arc::clone(&state.controls),
         state.approval_broker.clone(),
         session_id.clone(),
         prompt,
         None,
+        approval_context,
     )
     .await
     {

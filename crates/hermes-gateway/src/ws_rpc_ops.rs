@@ -644,6 +644,9 @@ pub(super) async fn dispatch_write(
     state: &Arc<RuntimeState>,
     conn_id: u64,
 ) -> Option<RpcResult> {
+    if let Err(refusal) = state.check_ws_write_allowed(method) {
+        return Some(Err((refusal.ws_code(), refusal.ws_reason().to_owned())));
+    }
     match method {
         "process.kill" => Some(process_kill(state, conn_id, object)),
         "process.stop" => Some(process_stop(state, conn_id, object)),

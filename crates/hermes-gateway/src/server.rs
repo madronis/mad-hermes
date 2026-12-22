@@ -42,7 +42,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -187,6 +187,24 @@ const MAX_SESSION_TITLE_BYTES: usize = 1024;
 #[cfg(test)]
 pub(crate) type WsReadHook = dyn Fn(&str) + Send + Sync + 'static;
 
+/// The authenticated caller and turn that own a parked approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApprovalTurnBinding {
+    pub(crate) principal: String,
+    pub(crate) turn_id: String,
+}
+
+impl ApprovalTurnBinding {
+    fn allows(&self, principal: Option<&str>, turn_id: Option<&str>) -> bool {
+        principal.is_some_and(|principal| principal == self.principal)
+            && turn_id.is_some_and(|turn_id| turn_id == self.turn_id)
+    }
+
+    fn principal_allows(&self, principal: Option<&str>) -> bool {
+        principal.is_some_and(|principal| principal == self.principal)
+    }
+}
+
 struct BrokerEntry {
     entry_id: u64,
     session_id: String,
@@ -195,12 +213,25 @@ struct BrokerEntry {
     allow_session: bool,
     audience: String,
     audience_policy: ApprovalAudience,
+    binding: Option<ApprovalTurnBinding>,
     sender: oneshot::Sender<ApprovalChoice>,
 }
 
 impl BrokerEntry {
     fn settled(&self, requested: ApprovalChoice) -> ApprovalChoice {
         requested.settled_for(self.allow_always, self.allow_session)
+    }
+
+    fn binding_allows(&self, principal: Option<&str>, turn_id: Option<&str>) -> bool {
+        self.binding
+            .as_ref()
+            .is_none_or(|binding| binding.allows(principal, turn_id))
+    }
+
+    fn binding_principal_allows(&self, principal: Option<&str>) -> bool {
+        self.binding
+            .as_ref()
+            .is_none_or(|binding| binding.principal_allows(principal))
     }
 }
 
@@ -244,9 +275,32 @@ struct BrokerInner {
     pending: HashMap<String, BrokerEntry>,
     /// Call-ID aliases keyed by `"<session_id>\0<call_id>"`.
     aliases: HashMap<String, String>,
+    /// Authenticated caller and turn currently owning each session.
+    turn_bindings: HashMap<String, ApprovalTurnBinding>,
 }
 
 impl BrokerInner {
+    fn binding_allows_entry(
+        &self,
+        entry: &BrokerEntry,
+        principal: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> bool {
+        if turn_id.is_some() {
+            return entry.binding_allows(principal, turn_id);
+        }
+        if !entry.binding_principal_allows(principal) {
+            return false;
+        }
+        match entry.binding.as_ref() {
+            Some(binding) => self
+                .turn_bindings
+                .get(&entry.session_id)
+                .is_some_and(|current| current.turn_id == binding.turn_id),
+            None => true,
+        }
+    }
+
     fn prune_closed_pending(&mut self) {
         let mut removed = std::collections::HashSet::new();
         self.pending.retain(|key, entry| {
@@ -386,6 +440,83 @@ impl GatewayApprovalBroker {
         }
     }
 
+    /// Bind subsequent approvals raised in `session_id` to one authenticated
+    /// principal and turn. A new turn supersedes the previous binding.
+    pub(crate) fn bind_turn(
+        &self,
+        session_id: &str,
+        principal: impl Into<String>,
+        turn_id: impl Into<String>,
+    ) {
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.turn_bindings.insert(
+            session_id.to_owned(),
+            ApprovalTurnBinding {
+                principal: principal.into(),
+                turn_id: turn_id.into(),
+            },
+        );
+    }
+
+    /// Drop one turn binding only when it still belongs to `turn_id`.
+    pub(crate) fn clear_turn_binding(&self, session_id: &str, turn_id: &str) {
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if inner
+            .turn_bindings
+            .get(session_id)
+            .is_some_and(|binding| binding.turn_id == turn_id)
+        {
+            inner.turn_bindings.remove(session_id);
+        }
+    }
+
+    /// Return the current binding for one session.
+    pub(crate) fn turn_binding(&self, session_id: &str) -> Option<ApprovalTurnBinding> {
+        let inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.turn_bindings.get(session_id).cloned()
+    }
+
+    /// Resolve the current turn ID for a principal already bound to a session.
+    pub(crate) fn turn_id_for_principal(
+        &self,
+        session_id: &str,
+        principal: &str,
+    ) -> Option<String> {
+        self.turn_binding(session_id)
+            .filter(|binding| binding.principal == principal)
+            .map(|binding| binding.turn_id)
+    }
+
+    /// Drop every pending approval and turn binding for a deleted session.
+    pub(crate) fn clear_session(&self, session_id: &str) -> bool {
+        let entries = {
+            let mut inner = match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            inner.turn_bindings.remove(session_id);
+            inner
+                .keys_for_session(session_id)
+                .into_iter()
+                .filter_map(|key| inner.remove_entry(&key))
+                .collect::<Vec<_>>()
+        };
+        let mut denied_any = false;
+        for entry in entries {
+            denied_any |= entry.sender.send(ApprovalChoice::Deny).is_ok();
+        }
+        denied_any
+    }
+
     /// Register a pending approval channel under `approval_id`.
     ///
     /// The legacy helper has no transport session context, so the identifier
@@ -477,6 +608,7 @@ impl GatewayApprovalBroker {
                 allow_session,
                 audience: audience.into(),
                 audience_policy,
+                binding: None,
                 sender,
             },
         );
@@ -591,11 +723,9 @@ impl GatewayApprovalBroker {
             let ambiguous = candidates.len() > 1;
             if candidates.len() == 1 {
                 let key = candidates.remove(0);
-                if inner
-                    .pending
-                    .get(&key)
-                    .is_some_and(|entry| !entry.audience_policy.actor_allowed(None))
-                {
+                if inner.pending.get(&key).is_some_and(|entry| {
+                    !entry.audience_policy.actor_allowed(None) || !entry.binding_allows(None, None)
+                }) {
                     (None, None, false)
                 } else if let Some(entry) = inner.remove_entry(&key) {
                     let session_id = entry.session_id.clone();
@@ -640,6 +770,20 @@ impl GatewayApprovalBroker {
         &self,
         approval_id: &str,
         choice: ApprovalChoice,
+        allow_session: F,
+    ) -> Result<bool, (i64, String)>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.respond_if_allowed_bound(approval_id, choice, None, None, allow_session)
+    }
+
+    pub(crate) fn respond_if_allowed_bound<F>(
+        &self,
+        approval_id: &str,
+        choice: ApprovalChoice,
+        principal: Option<&str>,
+        explicit_turn: Option<&str>,
         mut allow_session: F,
     ) -> Result<bool, (i64, String)>
     where
@@ -691,11 +835,20 @@ impl GatewayApprovalBroker {
             let ambiguous = candidates.len() > 1;
             if candidates.len() == 1 {
                 let key = candidates.remove(0);
-                if inner
-                    .pending
-                    .get(&key)
-                    .is_some_and(|entry| !entry.audience_policy.actor_allowed(None))
-                {
+                let blocked = inner.pending.get(&key).is_some_and(|entry| {
+                    let resolved_turn = explicit_turn.or_else(|| {
+                        principal.and_then(|p| {
+                            inner
+                                .turn_bindings
+                                .get(&entry.session_id)
+                                .filter(|binding| binding.principal == p)
+                                .map(|binding| binding.turn_id.as_str())
+                        })
+                    });
+                    !entry.audience_policy.actor_allowed(None)
+                        || !entry.binding_allows(principal, resolved_turn)
+                });
+                if blocked {
                     (None, None, false)
                 } else if let Some(entry) = inner.remove_entry(&key) {
                     let session_id = entry.session_id.clone();
@@ -772,6 +925,43 @@ impl GatewayApprovalBroker {
         choice: ApprovalChoice,
         actor_id: Option<&str>,
     ) -> ApprovalResponse<ApprovalChoice> {
+        self.respond_for_session_settled_scoped(
+            session_id,
+            approval_id,
+            choice,
+            actor_id,
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn respond_for_session_settled_bound(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        choice: ApprovalChoice,
+        principal: &str,
+        turn_id: &str,
+    ) -> ApprovalResponse<ApprovalChoice> {
+        self.respond_for_session_settled_scoped(
+            session_id,
+            approval_id,
+            choice,
+            None,
+            Some(principal),
+            Some(turn_id),
+        )
+    }
+
+    fn respond_for_session_settled_scoped(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        choice: ApprovalChoice,
+        actor_id: Option<&str>,
+        principal: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> ApprovalResponse<ApprovalChoice> {
         let safe_session = sanitize_audit_identifier(session_id);
         let safe_approval = sanitize_audit_identifier(approval_id);
         if session_id.is_empty()
@@ -818,15 +1008,21 @@ impl GatewayApprovalBroker {
                     .get(&target)
                     .is_some_and(|entry| entry.session_id == session_id);
                 if matches_session {
-                    if inner
+                    let allowed_actor = inner
                         .pending
                         .get(&target)
-                        .is_some_and(|entry| !entry.audience_policy.actor_allowed(actor_id))
-                    {
+                        .is_some_and(|entry| entry.audience_policy.actor_allowed(actor_id));
+                    let allowed_binding = inner
+                        .pending
+                        .get(&target)
+                        .is_some_and(|entry| entry.binding_allows(principal, turn_id));
+                    if !allowed_actor {
                         actor_denied = true;
                         None
-                    } else {
+                    } else if allowed_binding {
                         inner.remove_entry(&target)
+                    } else {
+                        None
                     }
                 } else {
                     if !inner.pending.contains_key(&target) {
@@ -896,6 +1092,44 @@ impl GatewayApprovalBroker {
         choice: ApprovalChoice,
         actor_id: Option<&str>,
     ) -> ApprovalResponse<ApprovalChoice> {
+        self.respond_for_sessions_matching_settled_scoped(
+            matches,
+            approval_id,
+            choice,
+            actor_id,
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn respond_for_sessions_matching_settled_bound_by_actor<F: Fn(&str) -> bool>(
+        &self,
+        matches: F,
+        approval_id: &str,
+        choice: ApprovalChoice,
+        actor_id: Option<&str>,
+        principal: &str,
+        turn_id: Option<&str>,
+    ) -> ApprovalResponse<ApprovalChoice> {
+        self.respond_for_sessions_matching_settled_scoped(
+            matches,
+            approval_id,
+            choice,
+            actor_id,
+            Some(principal),
+            turn_id,
+        )
+    }
+
+    fn respond_for_sessions_matching_settled_scoped<F: Fn(&str) -> bool>(
+        &self,
+        matches: F,
+        approval_id: &str,
+        choice: ApprovalChoice,
+        actor_id: Option<&str>,
+        principal: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> ApprovalResponse<ApprovalChoice> {
         let safe_approval = sanitize_audit_identifier(approval_id);
         if approval_id.is_empty()
             || approval_id.eq_ignore_ascii_case("current")
@@ -920,7 +1154,11 @@ impl GatewayApprovalBroker {
             let mut candidates: Vec<String> = inner
                 .pending
                 .iter()
-                .filter(|(_, entry)| matches(&entry.session_id) && entry.approval_id == approval_id)
+                .filter(|(_, entry)| {
+                    matches(&entry.session_id)
+                        && entry.approval_id == approval_id
+                        && inner.binding_allows_entry(entry, principal, turn_id)
+                })
                 .map(|(key, _)| key.clone())
                 .collect();
             if candidates.is_empty() {
@@ -928,10 +1166,10 @@ impl GatewayApprovalBroker {
                     let (alias_session, alias_call) = split_scoped_approval_key(alias);
                     if alias_call == approval_id
                         && matches(alias_session)
-                        && inner
-                            .pending
-                            .get(target)
-                            .is_some_and(|entry| matches(&entry.session_id))
+                        && inner.pending.get(target).is_some_and(|entry| {
+                            matches(&entry.session_id)
+                                && inner.binding_allows_entry(entry, principal, turn_id)
+                        })
                     {
                         candidates.push(target.clone());
                     }
@@ -1043,7 +1281,12 @@ impl GatewayApprovalBroker {
             let mut targets: Vec<String> = inner
                 .alias_targets_for_call(call_id)
                 .into_iter()
-                .filter(|target| inner.pending.contains_key(target))
+                .filter(|target| {
+                    inner
+                        .pending
+                        .get(target)
+                        .is_some_and(|entry| entry.binding_allows(None, None))
+                })
                 .collect();
             targets.dedup();
             let ambiguous = targets.len() > 1;
@@ -1191,15 +1434,18 @@ impl GatewayApprovalBroker {
                     };
                 restricted_approvers.sort();
                 restricted_approvers.dedup();
-                (
-                    entry.entry_id,
-                    json!({
-                        "approval_id": entry.approval_id,
-                        "session_id": entry.session_id,
-                        "call_id": call_id,
-                        "restricted_approvers": restricted_approvers,
-                    }),
-                )
+                let mut summary = serde_json::Map::new();
+                summary.insert("approval_id".to_owned(), json!(entry.approval_id));
+                summary.insert("session_id".to_owned(), json!(entry.session_id));
+                summary.insert("call_id".to_owned(), json!(call_id));
+                if let Some(binding) = entry.binding.as_ref() {
+                    summary.insert("turn_id".to_owned(), json!(binding.turn_id));
+                }
+                summary.insert(
+                    "restricted_approvers".to_owned(),
+                    json!(restricted_approvers),
+                );
+                (entry.entry_id, Value::Object(summary))
             })
             .collect::<Vec<_>>();
         summaries.sort_by_key(|(entry_id, _)| *entry_id);
@@ -1257,6 +1503,33 @@ impl GatewayApprovalBroker {
         choice: ApprovalChoice,
         actor_id: Option<&str>,
     ) -> ApprovalResponse<Vec<ApprovalChoice>> {
+        self.respond_all_for_session_scoped(session_id, choice, actor_id, None, None)
+    }
+
+    pub(crate) fn respond_all_for_session_bound(
+        &self,
+        session_id: &str,
+        choice: ApprovalChoice,
+        principal: &str,
+        turn_id: &str,
+    ) -> ApprovalResponse<Vec<ApprovalChoice>> {
+        self.respond_all_for_session_scoped(
+            session_id,
+            choice,
+            None,
+            Some(principal),
+            Some(turn_id),
+        )
+    }
+
+    fn respond_all_for_session_scoped(
+        &self,
+        session_id: &str,
+        choice: ApprovalChoice,
+        actor_id: Option<&str>,
+        principal: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> ApprovalResponse<Vec<ApprovalChoice>> {
         let entries = {
             let mut inner = match self.inner.lock() {
                 Ok(guard) => guard,
@@ -1270,6 +1543,14 @@ impl GatewayApprovalBroker {
                     .is_some_and(|entry| !entry.audience_policy.actor_allowed(actor_id))
             }) {
                 return ApprovalResponse::ActorDenied;
+            }
+            if keys.iter().any(|key| {
+                inner
+                    .pending
+                    .get(key)
+                    .is_some_and(|entry| !entry.binding_allows(principal, turn_id))
+            }) {
+                return ApprovalResponse::NotFound;
             }
             keys.into_iter()
                 .filter_map(|key| inner.remove_entry(&key))
@@ -1310,6 +1591,26 @@ impl GatewayApprovalBroker {
         choice: ApprovalChoice,
         actor_id: Option<&str>,
     ) -> ApprovalResponse<Vec<ApprovalChoice>> {
+        self.respond_all_for_sessions_matching_scoped(matches, choice, actor_id, None)
+    }
+
+    pub(crate) fn respond_all_for_sessions_matching_bound_by_actor<F: Fn(&str) -> bool>(
+        &self,
+        matches: F,
+        choice: ApprovalChoice,
+        actor_id: Option<&str>,
+        principal: &str,
+    ) -> ApprovalResponse<Vec<ApprovalChoice>> {
+        self.respond_all_for_sessions_matching_scoped(matches, choice, actor_id, Some(principal))
+    }
+
+    fn respond_all_for_sessions_matching_scoped<F: Fn(&str) -> bool>(
+        &self,
+        matches: F,
+        choice: ApprovalChoice,
+        actor_id: Option<&str>,
+        principal: Option<&str>,
+    ) -> ApprovalResponse<Vec<ApprovalChoice>> {
         let entries = {
             let mut inner = match self.inner.lock() {
                 Ok(guard) => guard,
@@ -1330,6 +1631,14 @@ impl GatewayApprovalBroker {
                     .is_some_and(|entry| !entry.audience_policy.actor_allowed(actor_id))
             }) {
                 return ApprovalResponse::ActorDenied;
+            }
+            if keys.iter().any(|(_, key)| {
+                inner
+                    .pending
+                    .get(key)
+                    .is_some_and(|entry| !inner.binding_allows_entry(entry, principal, None))
+            }) {
+                return ApprovalResponse::NotFound;
             }
             keys.into_iter()
                 .filter_map(|(_, key)| inner.remove_entry(&key))
@@ -1376,6 +1685,7 @@ impl GatewayApprovalBroker {
                 );
                 return Ok(ApprovalChoice::Deny);
             }
+            let binding = inner.turn_bindings.get(&session_id).cloned();
             inner.pending.insert(
                 key.clone(),
                 BrokerEntry {
@@ -1386,6 +1696,7 @@ impl GatewayApprovalBroker {
                     allow_session,
                     audience,
                     audience_policy,
+                    binding,
                     sender,
                 },
             );
@@ -1411,6 +1722,191 @@ impl ApprovalHandler for GatewayApprovalBroker {
     async fn approve(&self, request: ApprovalRequest) -> HermesResult<ApprovalChoice> {
         self.park(request).await
     }
+}
+
+/// Maximum completed turn snapshots retained for reconnect replay.
+const MAX_COMPLETED_SESSION_TURNS: usize = 256;
+/// Maximum bytes of one completed turn answer retained for reconnect replay.
+const MAX_SESSION_TURN_RESULT_BYTES: usize = 256 * 1024;
+
+/// Final outcome retained for one session-owned turn.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SessionTurnCompleted {
+    pub(crate) turn_id: String,
+    pub(crate) content: String,
+    pub(crate) usage: TokenUsage,
+    pub(crate) error: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) interrupted: bool,
+}
+
+/// One event observed by every live subscriber of a session-owned turn.
+#[derive(Debug, Clone)]
+pub(crate) enum SessionTurnEvent {
+    Agent(AgentEvent),
+    Upstream { event: &'static str, payload: Value },
+    Completed(SessionTurnCompleted),
+}
+
+struct ActiveSessionTurn {
+    turn_id: String,
+    mode: WsTurnMode,
+    events: broadcast::Sender<SessionTurnEvent>,
+}
+
+/// A reconnectable view of the active or most recently completed turn.
+pub(crate) struct SessionTurnSubscription {
+    pub(crate) turn_id: String,
+    pub(crate) mode: WsTurnMode,
+    pub(crate) events: broadcast::Receiver<SessionTurnEvent>,
+    pub(crate) completed: Option<SessionTurnCompleted>,
+}
+
+#[derive(Default)]
+struct SessionTurnHubInner {
+    active: HashMap<String, ActiveSessionTurn>,
+    completed: HashMap<String, SessionTurnCompleted>,
+    completed_order: VecDeque<String>,
+}
+
+/// Session-owned turns survive the WebSocket connection that started them.
+#[derive(Default)]
+pub(crate) struct SessionTurnHub {
+    inner: Mutex<SessionTurnHubInner>,
+}
+
+impl SessionTurnHub {
+    fn begin(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        mode: WsTurnMode,
+    ) -> broadcast::Sender<SessionTurnEvent> {
+        let (events, _receiver) = broadcast::channel(TURN_EVENT_CHANNEL_CAPACITY);
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.active.insert(
+            session_id.to_owned(),
+            ActiveSessionTurn {
+                turn_id: turn_id.to_owned(),
+                mode,
+                events: events.clone(),
+            },
+        );
+        events
+    }
+
+    fn publish(&self, session_id: &str, turn_id: &str, event: SessionTurnEvent) {
+        let sender = {
+            let inner = match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            inner
+                .active
+                .get(session_id)
+                .filter(|active| active.turn_id == turn_id)
+                .map(|active| active.events.clone())
+        };
+        if let Some(sender) = sender {
+            let _ = sender.send(event);
+        }
+    }
+
+    fn complete(&self, session_id: &str, completed: SessionTurnCompleted) {
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(sender) = inner
+            .active
+            .get(session_id)
+            .filter(|active| active.turn_id == completed.turn_id)
+            .map(|active| active.events.clone())
+        else {
+            // The session was deleted while the turn was still finishing;
+            // never resurrect its completed snapshot.
+            return;
+        };
+        let _ = sender.send(SessionTurnEvent::Completed(completed.clone()));
+        inner.active.remove(session_id);
+        inner.completed_order.retain(|key| key != session_id);
+        inner.completed.insert(session_id.to_owned(), completed);
+        inner.completed_order.push_back(session_id.to_owned());
+        while inner.completed_order.len() > MAX_COMPLETED_SESSION_TURNS {
+            if let Some(evicted) = inner.completed_order.pop_front() {
+                inner.completed.remove(&evicted);
+            }
+        }
+    }
+
+    fn subscribe(&self, session_id: &str) -> Option<SessionTurnSubscription> {
+        let inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(active) = inner.active.get(session_id) {
+            return Some(SessionTurnSubscription {
+                turn_id: active.turn_id.clone(),
+                mode: active.mode,
+                events: active.events.subscribe(),
+                completed: None,
+            });
+        }
+        let completed = inner.completed.get(session_id).cloned()?;
+        let (sender, receiver) = broadcast::channel(1);
+        drop(sender);
+        Some(SessionTurnSubscription {
+            turn_id: completed.turn_id.clone(),
+            mode: WsTurnMode::Native,
+            events: receiver,
+            completed: Some(completed),
+        })
+    }
+
+    fn active_turn_id(&self, session_id: &str) -> Option<String> {
+        let inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner
+            .active
+            .get(session_id)
+            .map(|active| active.turn_id.clone())
+    }
+
+    fn completed(&self, session_id: &str) -> Option<SessionTurnCompleted> {
+        let inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.completed.get(session_id).cloned()
+    }
+
+    fn remove_session(&self, session_id: &str) {
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.active.remove(session_id);
+        inner.completed.remove(session_id);
+        inner.completed_order.retain(|key| key != session_id);
+    }
+}
+
+fn bounded_turn_result(content: &str) -> String {
+    if content.len() <= MAX_SESSION_TURN_RESULT_BYTES {
+        return content.to_owned();
+    }
+    let mut end = MAX_SESSION_TURN_RESULT_BYTES;
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = content[..end].to_owned();
+    bounded.push_str("\n…[truncated]");
+    bounded
 }
 
 /// Shared state required by every gateway surface.
@@ -1654,6 +2150,10 @@ pub(crate) struct RuntimeState {
     sse_output_capacity: usize,
     stream_send_timeout: Duration,
     pub(crate) strict_session_create: bool,
+    /// Exact extra hostnames (without port) accepted in the HTTP `Host` header.
+    pub(crate) allowed_hosts: Vec<String>,
+    /// Session-owned turn tasks and reconnectable event snapshots.
+    pub(crate) session_turns: Arc<SessionTurnHub>,
     /// WebSocket-transport session ownership, bounded per connection by [`MAX_OWNED_SESSIONS_PER_CONN`].
     /// Single-bearer HTTP/dashboard routes do not carry a WebSocket connection ID.
     active_ws_session_owners: Arc<Mutex<HashMap<String, u64>>>,
@@ -1749,7 +2249,96 @@ impl Drop for WsConnectionState {
     }
 }
 
+/// Deterministic refusal for a gateway write or drain check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GatewayWriteRefusal {
+    ManagedInstall,
+    ManagedStateUnknown,
+    Draining,
+    ShuttingDown,
+}
+
+impl GatewayWriteRefusal {
+    pub(crate) const fn status_code(self) -> StatusCode {
+        match self {
+            Self::ManagedInstall | Self::ManagedStateUnknown => StatusCode::CONFLICT,
+            Self::Draining | Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::ManagedInstall => "installation is managed; write refused",
+            Self::ManagedStateUnknown => "unable to verify managed lock state",
+            Self::Draining => "runtime_draining",
+            Self::ShuttingDown => "Gateway is shutting down",
+        }
+    }
+
+    pub(crate) const fn ws_code(self) -> i64 {
+        match self {
+            Self::ManagedInstall | Self::ManagedStateUnknown => 4002,
+            Self::Draining => 4001,
+            Self::ShuttingDown => 4003,
+        }
+    }
+
+    pub(crate) const fn ws_reason(self) -> &'static str {
+        match self {
+            Self::ManagedInstall | Self::ManagedStateUnknown => "managed_installation",
+            Self::Draining => "runtime_draining",
+            Self::ShuttingDown => "gateway_shutting_down",
+        }
+    }
+
+    pub(crate) fn http_response(self) -> Response {
+        error_response(self.status_code(), self.message())
+    }
+}
+
 impl RuntimeState {
+    /// Resolve the profile home used by managed-installation checks.
+    pub(crate) fn write_guard_home(&self) -> Option<PathBuf> {
+        self.hermes_home.clone().or_else(|| {
+            self.agent
+                .hermes_home()
+                .map(|home| home.root().to_path_buf())
+        })
+    }
+
+    /// Refuse every write while the installation is managed, draining, or
+    /// shutting down. One helper keeps HTTP and WebSocket refusal semantics
+    /// identical.
+    pub(crate) fn check_write_allowed(&self) -> Result<(), GatewayWriteRefusal> {
+        if shutdown_requested(self.shutdown.as_ref()) {
+            return Err(GatewayWriteRefusal::ShuttingDown);
+        }
+        if let Some(home) = self.write_guard_home() {
+            match std::fs::symlink_metadata(home.join(".managed")) {
+                Ok(_) => return Err(GatewayWriteRefusal::ManagedInstall),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(GatewayWriteRefusal::ManagedStateUnknown),
+            }
+        }
+        if self.drain_requested() {
+            return Err(GatewayWriteRefusal::Draining);
+        }
+        Ok(())
+    }
+
+    /// Apply the shared write guard to one WebSocket method. Drain mode keeps
+    /// only `ping` available so probes cannot keep a stopping gateway busy;
+    /// managed-install and shutdown locks apply to mutating methods.
+    pub(crate) fn check_ws_write_allowed(&self, method: &str) -> Result<(), GatewayWriteRefusal> {
+        if method != "ping" && self.drain_requested() {
+            return Err(GatewayWriteRefusal::Draining);
+        }
+        if is_ws_mutating_method(method) {
+            self.check_write_allowed()?;
+        }
+        Ok(())
+    }
+
     fn whatsapp_app_secret(&self) -> Option<Zeroizing<String>> {
         self.whatsapp_app_secret.clone()
     }
@@ -1855,6 +2444,12 @@ pub(crate) trait GatewayAgent: Send + Sync {
         let forked = store.fork_session(source_id, title)?;
         self.transfer_preapproved(source_id, &forked.id);
         Ok(forked)
+    }
+
+    /// Delete a session and evict backend-owned per-session state. Backends
+    /// that do not cache approval grants fall back to the shared store.
+    fn delete_session(&self, store: &StateStore, session_id: &SessionId) -> HermesResult<bool> {
+        store.delete_session(session_id)
     }
 
     /// Carry preapproved-only state to a forked session when supported.
@@ -2195,6 +2790,10 @@ impl GatewayAgent for AIAgent {
         let forked = AIAgent::fork_session(self, source_id, title)?;
         AIAgent::transfer_preapproved(self, source_id, &forked.id);
         Ok(forked)
+    }
+
+    fn delete_session(&self, _store: &StateStore, session_id: &SessionId) -> HermesResult<bool> {
+        AIAgent::delete_session(self, session_id)
     }
 
     async fn execute_turn(
@@ -3036,6 +3635,29 @@ where
     .map_err(|error| HermesError::Storage(format!("storage task failed: {error}")))?
 }
 
+/// Delete one session through the backend so per-session approval grants and
+/// cached audience state are evicted, and fail closed every parked approval.
+pub(crate) async fn delete_session_with_cleanup(
+    state: &Arc<RuntimeState>,
+    session_id: &SessionId,
+) -> HermesResult<bool> {
+    if let Some(broker) = state.approval_broker.as_ref() {
+        let _ = broker.clear_session(session_id.as_str());
+    }
+    state.session_turns.remove_session(session_id.as_str());
+    if let Ok(mut owners) = state.active_ws_session_owners.lock() {
+        owners.remove(session_id.as_str());
+    }
+    let _ = state.controls.cancel(session_id);
+    let agent = Arc::clone(&state.agent);
+    let store = Arc::clone(&state.store);
+    let session = session_id.clone();
+    run_blocking_storage(&state.storage_permits, move || {
+        agent.delete_session(store.as_ref(), &session)
+    })
+    .await
+}
+
 async fn cancel_session_blocking(
     agent: Arc<dyn GatewayAgent>,
     controls: Arc<TurnControls>,
@@ -3076,6 +3698,60 @@ impl Drop for ActiveTurn {
     }
 }
 
+/// Authenticated principal and opaque turn capability for one turn's approvals.
+#[derive(Debug, Clone)]
+pub(crate) struct TurnApprovalContext {
+    pub(crate) principal: String,
+    /// Explicit turn capability for control requests; empty means "resolve the
+    /// caller's current bound turn" (WebSocket and Telegram control surfaces).
+    pub(crate) turn_id: String,
+}
+
+struct ApprovalTurnBindingGuard {
+    broker: Arc<GatewayApprovalBroker>,
+    session_id: String,
+    turn_id: String,
+}
+
+impl Drop for ApprovalTurnBindingGuard {
+    fn drop(&mut self) {
+        self.broker
+            .clear_turn_binding(&self.session_id, &self.turn_id);
+    }
+}
+
+fn bind_turn_approvals(
+    broker: Option<&Arc<GatewayApprovalBroker>>,
+    session_id: &SessionId,
+    context: Option<&TurnApprovalContext>,
+) -> Option<ApprovalTurnBindingGuard> {
+    let (broker, context) = (broker?, context?);
+    if context.turn_id.is_empty() {
+        return None;
+    }
+    broker.bind_turn(
+        session_id.as_str(),
+        context.principal.clone(),
+        context.turn_id.clone(),
+    );
+    Some(ApprovalTurnBindingGuard {
+        broker: Arc::clone(broker),
+        session_id: session_id.as_str().to_owned(),
+        turn_id: context.turn_id.clone(),
+    })
+}
+
+fn current_bound_turn_id(
+    broker: &GatewayApprovalBroker,
+    session_id: &SessionId,
+    context: &TurnApprovalContext,
+) -> Option<String> {
+    if !context.turn_id.is_empty() {
+        return Some(context.turn_id.clone());
+    }
+    broker.turn_id_for_principal(session_id.as_str(), &context.principal)
+}
+
 /// Execute a turn with both ingress and execution-layer control interception.
 #[cfg(test)]
 pub(crate) async fn run_controlled_turn(
@@ -3085,17 +3761,21 @@ pub(crate) async fn run_controlled_turn(
     prompt: String,
     events: Option<EventSender>,
 ) -> HermesResult<TurnOutput> {
-    run_controlled_turn_inner(agent, controls, None, session_id, prompt, events, None).await
+    run_controlled_turn_inner(
+        agent, controls, None, session_id, prompt, events, None, None,
+    )
+    .await
 }
 
-/// Execute a turn with explicit approval-broker forwarding for Layer-2 control commands.
-pub(crate) async fn run_controlled_turn_with_broker(
+/// Execute a turn with an authenticated principal/turn bound to its approvals.
+pub(crate) async fn run_controlled_turn_with_broker_and_context(
     agent: Arc<dyn GatewayAgent>,
     controls: Arc<TurnControls>,
     approval_broker: Option<Arc<GatewayApprovalBroker>>,
     session_id: SessionId,
     prompt: String,
     events: Option<EventSender>,
+    approval_context: TurnApprovalContext,
 ) -> HermesResult<TurnOutput> {
     run_controlled_turn_inner(
         agent,
@@ -3105,6 +3785,7 @@ pub(crate) async fn run_controlled_turn_with_broker(
         prompt,
         events,
         None,
+        Some(approval_context),
     )
     .await
 }
@@ -3127,6 +3808,7 @@ pub(crate) async fn run_controlled_turn_prebooked(
         prompt,
         events,
         Some(prebooked),
+        None,
     )
     .await
 }
@@ -3148,10 +3830,35 @@ pub(crate) async fn run_controlled_turn_prebooked_with_broker(
         prompt,
         events,
         Some(prebooked),
+        None,
     )
     .await
 }
 
+pub(crate) async fn run_controlled_turn_prebooked_with_broker_and_context(
+    agent: Arc<dyn GatewayAgent>,
+    controls: Arc<TurnControls>,
+    approval_broker: Option<Arc<GatewayApprovalBroker>>,
+    session_id: SessionId,
+    prompt: String,
+    events: Option<EventSender>,
+    prebooked: (watch::Receiver<bool>, ActiveTurn),
+    approval_context: TurnApprovalContext,
+) -> HermesResult<TurnOutput> {
+    run_controlled_turn_inner(
+        agent,
+        controls,
+        approval_broker,
+        session_id,
+        prompt,
+        events,
+        Some(prebooked),
+        Some(approval_context),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_controlled_turn_inner(
     agent: Arc<dyn GatewayAgent>,
     controls: Arc<TurnControls>,
@@ -3160,6 +3867,7 @@ async fn run_controlled_turn_inner(
     prompt: String,
     events: Option<EventSender>,
     prebooked: Option<(watch::Receiver<bool>, ActiveTurn)>,
+    approval_context: Option<TurnApprovalContext>,
 ) -> HermesResult<TurnOutput> {
     let guard = TurnTraceGuard::new(session_id.to_string());
     let trace = guard.trace();
@@ -3174,6 +3882,7 @@ async fn run_controlled_turn_inner(
             prompt,
             events,
             prebooked,
+            approval_context,
         ),
     )
     .await
@@ -3188,20 +3897,20 @@ fn approvals_transport_required_output() -> TurnOutput {
     }
 }
 
-async fn run_controlled_turn_traced(
-    agent: Arc<dyn GatewayAgent>,
-    controls: Arc<TurnControls>,
-    approval_broker: Option<Arc<GatewayApprovalBroker>>,
-    session_id: SessionId,
-    prompt: String,
-    events: Option<EventSender>,
-    prebooked: Option<(watch::Receiver<bool>, ActiveTurn)>,
-) -> HermesResult<TurnOutput> {
-    match control_action(&prompt) {
+#[allow(clippy::too_many_arguments)]
+async fn run_control_command(
+    agent: &Arc<dyn GatewayAgent>,
+    controls: &Arc<TurnControls>,
+    approval_broker: Option<&Arc<GatewayApprovalBroker>>,
+    session_id: &SessionId,
+    prompt: &str,
+    approval_context: Option<&TurnApprovalContext>,
+) -> HermesResult<Option<TurnOutput>> {
+    match control_action(prompt) {
         ControlAction::Stop => {
             if let Err(error) = cancel_session_blocking(
-                Arc::clone(&agent),
-                Arc::clone(&controls),
+                Arc::clone(agent),
+                Arc::clone(controls),
                 session_id.clone(),
                 &CONTROL_DB_SEMAPHORE,
             )
@@ -3209,13 +3918,33 @@ async fn run_controlled_turn_traced(
             {
                 tracing::warn!(%error, "session stop could not be made durable");
             }
-            return Err(HermesError::Cancelled(
+            Err(HermesError::Cancelled(
                 "turn stopped by control command".to_owned(),
-            ));
+            ))
         }
         ControlAction::Approve(choice) => {
-            let settled = approval_broker.as_ref().and_then(|broker| {
-                broker.respond_for_session_settled(session_id.as_str(), session_id.as_str(), choice)
+            let settled = approval_broker.and_then(|broker| match approval_context {
+                Some(context) => {
+                    current_bound_turn_id(broker, session_id, context).and_then(|turn_id| {
+                        broker
+                            .respond_for_session_settled_bound(
+                                session_id.as_str(),
+                                session_id.as_str(),
+                                choice,
+                                &context.principal,
+                                &turn_id,
+                            )
+                            .into_settled()
+                    })
+                }
+                None => broker
+                    .respond_for_session_settled_by_actor(
+                        session_id.as_str(),
+                        session_id.as_str(),
+                        choice,
+                        None,
+                    )
+                    .into_settled(),
             });
             let resolved = settled.is_some() || agent.respond_approval(session_id.as_str(), choice);
             let content = if let Some(effective) = settled {
@@ -3228,15 +3957,28 @@ async fn run_controlled_turn_traced(
             } else {
                 "No approval prompt is pending.".to_owned()
             };
-            return Ok(TurnOutput {
+            Ok(Some(TurnOutput {
                 content,
                 usage: TokenUsage::default(),
-            });
+            }))
         }
         ControlAction::ApproveAll(choice) => {
-            let settled = approval_broker.as_ref().map_or_else(Vec::new, |broker| {
-                broker.respond_all_for_session(session_id.as_str(), choice)
-            });
+            let settled =
+                approval_broker.map_or_else(Vec::new, |broker| match approval_context {
+                    Some(context) => current_bound_turn_id(broker, session_id, context)
+                        .map_or_else(Vec::new, |turn_id| {
+                            broker
+                                .respond_all_for_session_bound(
+                                    session_id.as_str(),
+                                    choice,
+                                    &context.principal,
+                                    &turn_id,
+                                )
+                                .into_settled()
+                                .unwrap_or_default()
+                        }),
+                    None => broker.respond_all_for_session(session_id.as_str(), choice),
+                });
             let resolved =
                 !settled.is_empty() || agent.respond_approval(session_id.as_str(), choice);
             let content = if settled.is_empty() {
@@ -3252,13 +3994,37 @@ async fn run_controlled_turn_traced(
                     summarize_approval_choices(&settled)
                 )
             };
-            return Ok(TurnOutput {
+            Ok(Some(TurnOutput {
                 content,
                 usage: TokenUsage::default(),
-            });
+            }))
         }
-        ControlAction::Approvals(_) => return Ok(approvals_transport_required_output()),
-        ControlAction::Pair(_) | ControlAction::None => {}
+        ControlAction::Approvals(_) => Ok(Some(approvals_transport_required_output())),
+        ControlAction::Pair(_) | ControlAction::None => Ok(None),
+    }
+}
+
+async fn run_controlled_turn_traced(
+    agent: Arc<dyn GatewayAgent>,
+    controls: Arc<TurnControls>,
+    approval_broker: Option<Arc<GatewayApprovalBroker>>,
+    session_id: SessionId,
+    prompt: String,
+    events: Option<EventSender>,
+    prebooked: Option<(watch::Receiver<bool>, ActiveTurn)>,
+    approval_context: Option<TurnApprovalContext>,
+) -> HermesResult<TurnOutput> {
+    if let Some(output) = run_control_command(
+        &agent,
+        &controls,
+        approval_broker.as_ref(),
+        &session_id,
+        &prompt,
+        approval_context.as_ref(),
+    )
+    .await?
+    {
+        return Ok(output);
     }
 
     let queued = controls.take_steering(&session_id);
@@ -3279,6 +4045,13 @@ async fn run_controlled_turn_traced(
             "turn cancelled before execution".to_owned(),
         ));
     }
+    // Park every approval raised by this turn under the authenticated caller and
+    // opaque turn capability. The guard clears the binding when the turn ends.
+    let _approval_binding = bind_turn_approvals(
+        approval_broker.as_ref(),
+        &session_id,
+        approval_context.as_ref(),
+    );
     if let Some(trace) = current_turn_trace() {
         trace.admitted();
     }
@@ -3622,6 +4395,8 @@ fn runtime_from_gateway(
         sse_output_capacity: SSE_OUTPUT_CHANNEL_CAPACITY,
         stream_send_timeout: STREAM_SEND_TIMEOUT,
         strict_session_create,
+        allowed_hosts: configured_gateway_allowed_hosts(),
+        session_turns: Arc::new(SessionTurnHub::default()),
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
         #[cfg(test)]
         ws_read_hook: None,
@@ -3696,6 +4471,7 @@ fn router_from_runtime_with_a2a(
 
 fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
     let web_dist_dir = state.web_dist_dir.clone();
+    let guard_state = Arc::clone(&state);
     let v1_routes = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
@@ -3762,6 +4538,18 @@ fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
         .layer(SetResponseHeaderLayer::overriding(
             HeaderName::from_static("referrer-policy"),
             HeaderValue::from_static("no-referrer"),
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&guard_state),
+            gateway_mutation_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&guard_state),
+            gateway_auth_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            guard_state,
+            gateway_host_guard,
         ))
 }
 
@@ -3889,6 +4677,18 @@ pub(crate) fn require_auth(state: &RuntimeState, headers: &HeaderMap) -> Result<
     }
 }
 
+/// Stable principal name for one authenticated transport. Each transport gets
+/// its own namespace; the bearer digest keeps the secret out of audit fields.
+pub(crate) fn authenticated_principal(state: &RuntimeState, transport: &str) -> String {
+    match state.bearer_token.as_ref() {
+        Some(token) => {
+            let digest = Sha256::digest(token.as_bytes());
+            format!("{transport}:{}", &hex::encode(digest)[..32])
+        }
+        None => format!("{transport}:anonymous"),
+    }
+}
+
 pub(crate) fn has_json_content_type(headers: &HeaderMap) -> bool {
     let mut values = headers.get_all(CONTENT_TYPE).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
@@ -3955,48 +4755,106 @@ async fn models(State(state): State<Arc<RuntimeState>>) -> Response {
         .into_response()
 }
 
+fn parse_openai_chat_request(
+    payload: &Bytes,
+    state: &RuntimeState,
+) -> Result<(Value, String, String), Response> {
+    let Ok(request) = serde_json::from_slice::<Value>(payload) else {
+        return Err(error_response_with_secrets(
+            StatusCode::BAD_REQUEST,
+            "Invalid JSON request body",
+            state.secrets(),
+        ));
+    };
+    let validating: Result<crate::protocol::OpenAiChatRequest, _> =
+        serde_json::from_value(request.clone());
+    if validating.is_err() {
+        return Err(error_response_with_secrets(
+            StatusCode::BAD_REQUEST,
+            "Invalid chat completion request",
+            state.secrets(),
+        ));
+    }
+    let raw_model = request.get("model").and_then(Value::as_str);
+    if let Some(model) = raw_model
+        && let Err(message) = validate_model_name(model)
+    {
+        return Err(error_response_with_secrets(
+            StatusCode::BAD_REQUEST,
+            message,
+            state.secrets(),
+        ));
+    }
+    let model = raw_model
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or("hermes")
+        .to_owned();
+    let prompt = openai_prompt(&request).map_err(|message| {
+        error_response_with_secrets(StatusCode::BAD_REQUEST, message, state.secrets())
+    })?;
+    Ok((request, model, prompt))
+}
+
+fn openai_chat_response(
+    response_id: &str,
+    model: &str,
+    output: &TurnOutput,
+    secrets: Option<&SecretScope>,
+) -> Response {
+    let value = openai_response_value(response_id, model, output);
+    match serde_json::from_value::<OpenAiChatResponse>(value) {
+        Ok(response) => (StatusCode::OK, axum::Json(response)).into_response(),
+        Err(_) => error_response_with_secrets(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal serialization error",
+            secrets,
+        ),
+    }
+}
+
+/// Derive the authenticated principal and opaque turn capability for one HTTP
+/// turn. Control requests must present the same `x-hermes-turn-id` capability
+/// as the turn that parked the approval; missing or mismatched capabilities
+/// resolve to a non-matching turn and therefore fail closed.
+pub(crate) fn http_turn_approval_context(
+    state: &RuntimeState,
+    headers: &HeaderMap,
+    immediate_control: bool,
+) -> TurnApprovalContext {
+    let requested_turn_id = headers
+        .get("x-hermes-turn-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+        })
+        .map(str::to_owned);
+    TurnApprovalContext {
+        principal: authenticated_principal(state, "http"),
+        turn_id: if immediate_control {
+            requested_turn_id.unwrap_or_else(|| "missing-control-turn".to_owned())
+        } else {
+            requested_turn_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string())
+        },
+    }
+}
+
 async fn chat_completions(
     State(state): State<Arc<RuntimeState>>,
     headers: HeaderMap,
     payload: Bytes,
 ) -> Response {
+    if let Err(refusal) = state.check_write_allowed() {
+        return refusal.http_response();
+    }
     if shutdown_requested(state.shutdown.as_ref()) {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "Gateway is shutting down");
     }
     if !state.config.enable_openai_api {
         return error_response(StatusCode::NOT_FOUND, "OpenAI API is disabled");
     }
-    let Ok(request) = serde_json::from_slice::<Value>(&payload) else {
-        return error_response_with_secrets(
-            StatusCode::BAD_REQUEST,
-            "Invalid JSON request body",
-            state.secrets(),
-        );
-    };
-    let validating: Result<crate::protocol::OpenAiChatRequest, _> =
-        serde_json::from_value(request.clone());
-    if validating.is_err() {
-        return error_response_with_secrets(
-            StatusCode::BAD_REQUEST,
-            "Invalid chat completion request",
-            state.secrets(),
-        );
-    }
-    let raw_model = request.get("model").and_then(Value::as_str);
-    if let Some(model) = raw_model
-        && let Err(message) = validate_model_name(model)
-    {
-        return error_response_with_secrets(StatusCode::BAD_REQUEST, message, state.secrets());
-    }
-    let model = raw_model
-        .filter(|model| !model.trim().is_empty())
-        .unwrap_or("hermes")
-        .to_owned();
-    let prompt = match openai_prompt(&request) {
-        Ok(prompt) => prompt,
-        Err(message) => {
-            return error_response_with_secrets(StatusCode::BAD_REQUEST, message, state.secrets());
-        }
+    let (request, model, prompt) = match parse_openai_chat_request(&payload, &state) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
     };
     let immediate_control = matches!(
         control_action(&prompt),
@@ -4029,32 +4887,32 @@ async fn chat_completions(
     {
         return hermes_error(&error, state.secrets());
     }
+    let approval_context = http_turn_approval_context(&state, &headers, immediate_control);
     let response_id = format!("chatcmpl-{}", Uuid::new_v4());
     if request.get("stream").and_then(Value::as_bool) == Some(true) {
-        stream_chat(state, session_id, prompt, &model, &response_id, turn_permit)
+        stream_chat(
+            state,
+            session_id,
+            prompt,
+            &model,
+            &response_id,
+            turn_permit,
+            approval_context,
+        )
     } else {
         let _turn_permit = turn_permit;
-        match run_controlled_turn_with_broker(
+        match run_controlled_turn_with_broker_and_context(
             state.agent.clone(),
             state.controls.clone(),
             state.approval_broker.clone(),
             session_id,
             prompt,
             None,
+            approval_context,
         )
         .await
         {
-            Ok(output) => {
-                let value = openai_response_value(&response_id, &model, &output);
-                match serde_json::from_value::<OpenAiChatResponse>(value) {
-                    Ok(response) => (StatusCode::OK, axum::Json(response)).into_response(),
-                    Err(_) => error_response_with_secrets(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Internal serialization error",
-                        state.secrets(),
-                    ),
-                }
-            }
+            Ok(output) => openai_chat_response(&response_id, &model, &output, state.secrets()),
             Err(error) => hermes_error(&error, state.secrets()),
         }
     }
@@ -4118,6 +4976,7 @@ fn stream_chat(
     model: &str,
     response_id: &str,
     turn_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    approval_context: TurnApprovalContext,
 ) -> Response {
     let immediate_control = matches!(
         control_action(&prompt),
@@ -4149,7 +5008,7 @@ fn stream_chat(
         tokio::spawn(async move {
             let _turn_permit = turn_permit;
             let result = if let Some(prebooked) = prebooked {
-                run_controlled_turn_prebooked_with_broker(
+                run_controlled_turn_prebooked_with_broker_and_context(
                     state.agent.clone(),
                     state.controls.clone(),
                     state.approval_broker.clone(),
@@ -4157,16 +5016,18 @@ fn stream_chat(
                     prompt,
                     Some(events_tx),
                     prebooked,
+                    approval_context,
                 )
                 .await
             } else {
-                run_controlled_turn_with_broker(
+                run_controlled_turn_with_broker_and_context(
                     state.agent.clone(),
                     state.controls.clone(),
                     state.approval_broker.clone(),
                     turn_session_id,
                     prompt,
                     Some(events_tx),
+                    approval_context,
                 )
                 .await
             };
@@ -4476,6 +5337,135 @@ pub(crate) fn request_origin_allowed(headers: &HeaderMap, state: &RuntimeState) 
             });
     }
     true
+}
+
+/// Normalize one `Host` value or configured hostname into a bare lowercase
+/// hostname (IPv6 brackets and optional port removed).
+fn normalize_gateway_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|character| matches!(character, '@' | '/' | '?' | '#'))
+    {
+        return None;
+    }
+    let authority = trimmed.parse::<axum::http::uri::Authority>().ok()?;
+    let host = authority.host();
+    if host.is_empty() {
+        return None;
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn configured_gateway_allowed_hosts() -> Vec<String> {
+    std::env::var("HERMES_GATEWAY_ALLOWED_HOSTS")
+        .ok()
+        .map_or_default(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
+fn gateway_allowed_hosts(bind: &str, extra: &[String]) -> HashSet<String> {
+    let mut allowed = HashSet::from([
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "::1".to_owned(),
+    ]);
+    if let Some(bind) = normalize_gateway_host(bind) {
+        allowed.insert(bind);
+    }
+    for host in extra {
+        if let Some(host) = normalize_gateway_host(host) {
+            allowed.insert(host);
+        }
+    }
+    allowed
+}
+
+/// True only for one syntactically valid `Host` whose bare hostname is
+/// explicitly allowed. Missing, duplicate, userinfo-bearing, or foreign hosts
+/// fail closed.
+pub(crate) fn host_header_allowed(
+    headers: &HeaderMap,
+    bind: &str,
+    extra_allowed_hosts: &[String],
+) -> bool {
+    let mut hosts = headers.get_all(axum::http::header::HOST).iter();
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        return false;
+    };
+    let Ok(host) = host.to_str() else {
+        return false;
+    };
+    let Some(host) = normalize_gateway_host(host) else {
+        return false;
+    };
+    gateway_allowed_hosts(bind, extra_allowed_hosts).contains(&host)
+}
+
+async fn gateway_host_guard(
+    State(state): State<Arc<RuntimeState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if host_header_allowed(request.headers(), &state.config.bind, &state.allowed_hosts) {
+        next.run(request).await
+    } else {
+        error_response(StatusCode::FORBIDDEN, "Forbidden host")
+    }
+}
+
+fn gateway_route_requires_bearer_auth(path: &str) -> bool {
+    if path == "/api/ws" || path == "/ws" {
+        // Browser WebSockets authenticate with the first JSON-RPC frame.
+        return false;
+    }
+    path == "/v1" || path.starts_with("/v1/") || path == "/api" || path.starts_with("/api/")
+}
+
+async fn gateway_auth_guard(
+    State(state): State<Arc<RuntimeState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !gateway_route_requires_bearer_auth(request.uri().path()) {
+        return next.run(request).await;
+    }
+    if let Err(response) = require_auth(&state, request.headers()) {
+        return response;
+    }
+    next.run(request).await
+}
+
+/// Reject every HTTP mutation while the shared write guard refuses writes.
+async fn gateway_mutation_guard(
+    State(state): State<Arc<RuntimeState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    let mutation = matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if mutation
+        && (path.starts_with("/api/") || path.starts_with("/v1/"))
+        && let Err(refusal) = state.check_write_allowed()
+    {
+        return refusal.http_response();
+    }
+    next.run(request).await
 }
 
 fn is_valid_json_rpc_id(id: &Value) -> bool {
@@ -4797,9 +5787,49 @@ async fn serve_websocket(
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    // The connection is dead once its read loop has ended and its scoped tasks
+    // are aborted; release session ownership and principal tombstones before
+    // the writer drain timeout, which detached turns can hold open for seconds.
+    drop(connection);
     drop(outgoing_tx);
     let _ = tokio::time::timeout(Duration::from_secs(3), &mut writer_task).await;
     writer_task.abort();
+}
+
+/// Every WebSocket method that mutates durable state, a live turn, a process,
+/// or an approval. `auth` is deliberately excluded: it changes only the
+/// connection's authentication state.
+pub(crate) const WS_MUTATING_METHODS: &[&str] = &[
+    "approval.respond",
+    "cron.manage",
+    "detached.deliver",
+    "mcp.servers.add",
+    "mcp.servers.remove",
+    "mcp.servers.set_api_key",
+    "mcp.servers.test",
+    "process.kill",
+    "process.stop",
+    "prompt.cancel",
+    "prompt.submit",
+    "rollback.restore",
+    "session.close",
+    "session.create",
+    "session.delete",
+    "session.interrupt",
+    "session.resume",
+    "session.steer",
+    "session.title",
+    "skills.manage",
+    "skills.reload",
+    "subagent.interrupt",
+    "subagent.steer",
+    "turn.cancel",
+    "turn.send",
+    "turn.steer",
+];
+
+pub(crate) fn is_ws_mutating_method(method: &str) -> bool {
+    WS_MUTATING_METHODS.contains(&method)
 }
 
 fn is_concurrent_ws_read(value: &Value) -> bool {
@@ -5024,10 +6054,15 @@ fn handle_ws_session_read_request(
                 match state.store.get_session(&session_id) {
                     Ok(metadata) => {
                         let active = state.controls.has_active_turn(&session_id);
+                        let active_turn_id =
+                            state.session_turns.active_turn_id(session_id.as_str());
+                        let last_turn = state.session_turns.completed(session_id.as_str());
                         Ok(json!({
                             "session_id": session_id,
                             "exists": metadata.is_some(),
                             "active": active,
+                            "active_turn_id": active_turn_id,
+                            "last_turn": last_turn,
                             "owned_by_connection": owned_by_connection,
                             "metadata": metadata,
                         }))
@@ -5420,6 +6455,15 @@ async fn handle_ws_request(
         });
     };
     let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
+    if let Err(refusal) = state.check_ws_write_allowed(method) {
+        return Some(ws_rpc_error(
+            response_id,
+            refusal.ws_code(),
+            refusal.ws_reason(),
+            Some(json!({ "reason": refusal.ws_reason() })),
+            state.secrets(),
+        ));
+    }
     if let Err((code, message)) =
         ensure_ws_request_ownership(method, &params, state, connection.conn_id)
     {
@@ -5456,6 +6500,63 @@ async fn handle_ws_request(
             None,
             state.secrets(),
         ));
+    }
+    if matches!(method, "turn.subscribe" | "session.turn.subscribe") {
+        return Some(match required_ws_session(&params) {
+            Ok(session_id) => match connection.claim(&session_id) {
+                Ok(_) => match state.session_turns.subscribe(session_id.as_str()) {
+                    Some(subscription) => {
+                        let turn_id = subscription.turn_id.clone();
+                        if let Some(completed) = subscription.completed.as_ref() {
+                            ws_rpc_result(
+                                response_id,
+                                json!({
+                                    "session_id": session_id,
+                                    "turn_id": turn_id,
+                                    "status": if completed.error.is_some() { "error" } else { "completed" },
+                                    "subscribed": false,
+                                    "response": completed.content,
+                                    "usage": completed.usage,
+                                    "error": completed.error,
+                                }),
+                            )
+                        } else {
+                            spawn_session_turn_subscriber(
+                                state,
+                                outgoing.clone(),
+                                session_id.clone(),
+                                subscription,
+                                true,
+                                tasks,
+                            );
+                            ws_rpc_result(
+                                response_id,
+                                json!({
+                                    "session_id": session_id,
+                                    "turn_id": turn_id,
+                                    "status": "running",
+                                    "subscribed": true,
+                                }),
+                            )
+                        }
+                    }
+                    None => ws_rpc_result(
+                        response_id,
+                        json!({
+                            "session_id": session_id,
+                            "status": "idle",
+                            "subscribed": false,
+                        }),
+                    ),
+                },
+                Err((code, message)) => {
+                    ws_rpc_error(response_id, code, &message, None, state.secrets())
+                }
+            },
+            Err((code, message)) => {
+                ws_rpc_error(response_id, code, &message, None, state.secrets())
+            }
+        });
     }
     if crate::ws_rpc::is_ws_rpc_write_method(method) {
         return crate::ws_rpc::handle_ws_rpc_write(value, state, connection).await;
@@ -5564,29 +6665,21 @@ async fn handle_ws_request(
         "session.delete" => match required_ws_session(&params) {
             Ok(session_id) => match connection.claim(&session_id) {
                 Ok(newly_claimed) => match cancel_ws_turn(state, &session_id).await {
-                    Ok(_) => {
-                        let store = Arc::clone(&state.store);
-                        let stored_session_id = session_id.clone();
-                        match run_blocking_storage(&state.storage_permits, move || {
-                            store.delete_session(&stored_session_id)
-                        })
-                        .await
-                        {
-                            Ok(deleted) => {
-                                connection.release_claim(&session_id);
-                                Ok(json!({
-                                    "session_id": session_id,
-                                    "deleted": deleted,
-                                }))
-                            }
-                            Err(error) => {
-                                if newly_claimed {
-                                    connection.release_claim(&session_id);
-                                }
-                                Err((-32603, sanitize_hermes_error_message(&error)))
-                            }
+                    Ok(_) => match delete_session_with_cleanup(state, &session_id).await {
+                        Ok(deleted) => {
+                            connection.release_claim(&session_id);
+                            Ok(json!({
+                                "session_id": session_id,
+                                "deleted": deleted,
+                            }))
                         }
-                    }
+                        Err(error) => {
+                            if newly_claimed {
+                                connection.release_claim(&session_id);
+                            }
+                            Err((-32603, sanitize_hermes_error_message(&error)))
+                        }
+                    },
                     Err(error) => {
                         if newly_claimed {
                             connection.release_claim(&session_id);
@@ -5813,6 +6906,37 @@ fn parse_detached_delivery_params(
     })
 }
 
+fn settle_ws_bound_approval(
+    state: &RuntimeState,
+    session: &str,
+    approval_id: &str,
+    choice: ApprovalChoice,
+    principal: &str,
+    explicit_turn: Option<&str>,
+) -> bool {
+    state.approval_broker.as_ref().is_some_and(|broker| {
+        let turn_id = explicit_turn
+            .map(str::to_owned)
+            .or_else(|| broker.turn_id_for_principal(session, principal));
+        if let Some(turn_id) = turn_id {
+            return matches!(
+                broker.respond_for_session_settled_bound(
+                    session,
+                    approval_id,
+                    choice,
+                    principal,
+                    &turn_id,
+                ),
+                ApprovalResponse::Settled(_)
+            );
+        }
+        broker
+            .respond_for_session_settled_by_actor(session, approval_id, choice, None)
+            .into_settled()
+            .is_some()
+    })
+}
+
 fn handle_ws_approval_respond(
     params: &Value,
     state: &RuntimeState,
@@ -5851,6 +6975,30 @@ fn handle_ws_approval_respond(
     if raw_approval_id == Some("") {
         return Err((-32602, "approval_id must not be empty".to_owned()));
     }
+    let explicit_turn = params
+        .get("turn_id")
+        .or_else(|| params.get("turnId"))
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|turn| {
+                    !turn.is_empty() && turn.len() <= 128 && !turn.chars().any(char::is_control)
+                })
+                .map(str::to_owned)
+                .ok_or_else(|| (-32602, "turn_id is invalid".to_owned()))
+        })
+        .transpose()?;
+    let principal = format!("ws:{conn_id}");
+    let settle_bound = |session: &str, approval_id: &str| -> bool {
+        settle_ws_bound_approval(
+            state,
+            session,
+            approval_id,
+            choice,
+            &principal,
+            explicit_turn.as_deref(),
+        )
+    };
     let is_current = raw_approval_id.is_none_or(|id| id.eq_ignore_ascii_case("current"));
     if session_id.is_none()
         && !is_current
@@ -5867,29 +7015,30 @@ fn handle_ws_approval_respond(
             };
             return Err((-32602, message.to_owned()));
         };
-        let accepted = state.approval_broker.as_ref().is_some_and(|broker| {
-            broker.respond_for_session(session.as_str(), session.as_str(), choice)
-        }) || state.agent.respond_approval(session.as_str(), choice);
+        let accepted = settle_bound(session.as_str(), session.as_str())
+            || state.agent.respond_approval(session.as_str(), choice);
         return Ok(json!({ "approval_id": session.as_str(), "accepted": accepted }));
     }
     let Some(approval_id) = raw_approval_id else {
         return Err((-32602, "approval_id is required".to_owned()));
     };
-    let accepted =
-        if let Some(session) = session_id {
-            state.approval_broker.as_ref().is_some_and(|broker| {
-                broker.respond_for_session(session.as_str(), approval_id, choice)
-            }) || (approval_id == session.as_str()
+    let accepted = if let Some(session) = session_id {
+        settle_bound(session.as_str(), approval_id)
+            || (approval_id == session.as_str()
                 && state.agent.respond_approval(session.as_str(), choice))
+    } else {
+        (if let Some(broker) = state.approval_broker.as_ref() {
+            broker.respond_if_allowed_bound(
+                approval_id,
+                choice,
+                Some(&principal),
+                explicit_turn.as_deref(),
+                |sid| ensure_ws_session_access(state, conn_id, sid).is_ok(),
+            )?
         } else {
-            (if let Some(broker) = state.approval_broker.as_ref() {
-                broker.respond_if_allowed(approval_id, choice, |sid| {
-                    ensure_ws_session_access(state, conn_id, sid).is_ok()
-                })?
-            } else {
-                false
-            }) || state.agent.respond_approval(approval_id, choice)
-        };
+            false
+        }) || state.agent.respond_approval(approval_id, choice)
+    };
     Ok(json!({ "approval_id": approval_id, "accepted": accepted }))
 }
 
@@ -5897,7 +7046,7 @@ struct WsTurnGuard {
     controls: Arc<TurnControls>,
     session_id: SessionId,
     generation: Option<u64>,
-    forwarder: tokio::task::AbortHandle,
+    forwarder: Option<tokio::task::AbortHandle>,
     _permits: (
         Option<tokio::sync::OwnedSemaphorePermit>,
         Option<tokio::sync::OwnedSemaphorePermit>,
@@ -5914,12 +7063,14 @@ impl Drop for WsTurnGuard {
                 .controls
                 .cancel_generation(&self.session_id, generation);
         }
-        self.forwarder.abort();
+        if let Some(forwarder) = self.forwarder.as_ref() {
+            forwarder.abort();
+        }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WsTurnMode {
+pub(crate) enum WsTurnMode {
     Native,
     PromptSubmit,
 }
@@ -6047,6 +7198,59 @@ async fn spawn_ws_turn(
             }
         }
     };
+    let approval_context = TurnApprovalContext {
+        principal: format!("ws:{principal_id}"),
+        turn_id: if immediate_control {
+            String::new()
+        } else {
+            Uuid::new_v4().simple().to_string()
+        },
+    };
+    if !immediate_control {
+        if mode == WsTurnMode::PromptSubmit {
+            let mut shutdown = state.shutdown.clone();
+            let acknowledgement =
+                ws_rpc_result(response_id.clone(), json!({ "status": "streaming" }));
+            if !send_bounded(
+                outgoing,
+                ws_text(&acknowledgement),
+                &mut shutdown,
+                state.stream_send_timeout,
+            )
+            .await
+            {
+                return None;
+            }
+        }
+        state
+            .session_turns
+            .begin(session_id.as_str(), &approval_context.turn_id, mode);
+        if let Some(subscription) = state.session_turns.subscribe(session_id.as_str()) {
+            spawn_session_turn_subscriber(
+                state,
+                outgoing.clone(),
+                session_id.clone(),
+                subscription,
+                false,
+                tasks,
+            );
+        }
+        spawn_detached_session_turn(
+            Arc::clone(state),
+            // Only `WsTurnMode::Native` delivers its completion over the
+            // initiating connection; a `prompt.submit` detached turn must not
+            // pin the disconnected connection's outgoing channel open.
+            (mode == WsTurnMode::Native).then(|| outgoing.clone()),
+            session_id,
+            prompt,
+            response_id,
+            mode,
+            approval_context,
+            prebooked,
+            permits,
+        );
+        return None;
+    }
     let generation = prebooked.as_ref().map(|(_, active)| active.generation);
     let state = Arc::clone(state);
     let outgoing = outgoing.clone();
@@ -6079,7 +7283,7 @@ async fn spawn_ws_turn(
             controls: Arc::clone(&state.controls),
             session_id: session_id.clone(),
             generation,
-            forwarder: forwarder.abort_handle(),
+            forwarder: Some(forwarder.abort_handle()),
             _permits: permits,
             completed: false,
         };
@@ -6112,7 +7316,7 @@ async fn spawn_ws_turn(
             }
         }
         let result = if let Some(prebooked) = prebooked {
-            run_controlled_turn_prebooked_with_broker(
+            run_controlled_turn_prebooked_with_broker_and_context(
                 state.agent.clone(),
                 state.controls.clone(),
                 state.approval_broker.clone(),
@@ -6120,16 +7324,18 @@ async fn spawn_ws_turn(
                 prompt,
                 Some(events_tx),
                 prebooked,
+                approval_context,
             )
             .await
         } else {
-            run_controlled_turn_with_broker(
+            run_controlled_turn_with_broker_and_context(
                 state.agent.clone(),
                 state.controls.clone(),
                 state.approval_broker.clone(),
                 session_id.clone(),
                 prompt,
                 Some(events_tx),
+                approval_context,
             )
             .await
         };
@@ -6191,6 +7397,455 @@ async fn spawn_ws_turn(
         .await;
     });
     None
+}
+
+struct SessionTurnUpstreamFormatter {
+    redactor: StreamingDeltaRedactor,
+    secrets: Option<SecretScope>,
+}
+
+impl SessionTurnUpstreamFormatter {
+    fn new(secrets: Option<SecretScope>) -> Self {
+        let redactor = StreamingDeltaRedactor::new(secrets.as_ref());
+        Self { redactor, secrets }
+    }
+
+    fn payload(&mut self, event: &AgentEvent) -> Option<(&'static str, Value)> {
+        match event {
+            AgentEvent::TextDelta { delta } => {
+                let text = self.redactor.push(delta, self.secrets.as_ref())?;
+                Some(("message.delta", json!({ "text": text })))
+            }
+            AgentEvent::Status { message, .. } => {
+                let text = Redactor::redact_text(message, self.secrets.as_ref());
+                if text.trim().is_empty() {
+                    return None;
+                }
+                Some(("message.delta", json!({ "text": text })))
+            }
+            AgentEvent::ReplySegmentSealed { .. } => {
+                Some(("message.delta", json!({ "text": Value::Null })))
+            }
+            _ => None,
+        }
+    }
+
+    fn finish(&mut self) -> Option<(&'static str, Value)> {
+        self.redactor
+            .finish(self.secrets.as_ref())
+            .map(|text| ("message.delta", json!({ "text": text })))
+    }
+}
+
+fn upstream_completed_payload(completed: &SessionTurnCompleted) -> Value {
+    if completed.interrupted {
+        return json!({
+            "text": "",
+            "status": "interrupted",
+        });
+    }
+    if let Some(error) = completed.error.as_ref() {
+        return json!({
+            "text": "",
+            "status": "error",
+            "error": error,
+        });
+    }
+    json!({
+        "text": completed.content,
+        "usage": upstream_usage(completed.usage),
+        "status": "complete",
+    })
+}
+
+fn completed_turn_payload(completed: &SessionTurnCompleted) -> Value {
+    let status = if completed.interrupted {
+        "interrupted"
+    } else if completed.error.is_some() {
+        "error"
+    } else {
+        "complete"
+    };
+    json!({
+        "type": "turn_completed",
+        "turn_id": completed.turn_id,
+        "response": completed.content,
+        "usage": completed.usage,
+        "status": status,
+        "error": completed.error,
+    })
+}
+
+async fn send_completed_turn_event(
+    outgoing: &SharedSender,
+    session_id: &SessionId,
+    completed: &SessionTurnCompleted,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+    send_timeout: Duration,
+) {
+    let notification = json!({
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+            "session_id": session_id,
+            "event": completed_turn_payload(completed)
+        }
+    });
+    let _ = send_bounded(outgoing, ws_text(&notification), shutdown, send_timeout).await;
+}
+
+async fn send_subscriber_completed(
+    mode: WsTurnMode,
+    emit_native_completed: bool,
+    upstream: &mut SessionTurnUpstreamFormatter,
+    outgoing: &SharedSender,
+    session_id: &SessionId,
+    completed: &SessionTurnCompleted,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+    send_timeout: Duration,
+) {
+    if mode == WsTurnMode::Native {
+        if emit_native_completed {
+            send_completed_turn_event(outgoing, session_id, completed, shutdown, send_timeout)
+                .await;
+        }
+        return;
+    }
+    if let Some((kind, payload)) = upstream.finish() {
+        let _ = send_upstream_ws_event(outgoing, session_id, kind, payload, shutdown, send_timeout)
+            .await;
+    }
+    let _ = send_upstream_ws_event(
+        outgoing,
+        session_id,
+        "message.complete",
+        upstream_completed_payload(completed),
+        shutdown,
+        send_timeout,
+    )
+    .await;
+}
+
+fn spawn_session_turn_subscriber(
+    state: &RuntimeState,
+    outgoing: SharedSender,
+    session_id: SessionId,
+    subscription: SessionTurnSubscription,
+    emit_native_completed: bool,
+    tasks: &mut JoinSet<()>,
+) {
+    let mut shutdown = state.shutdown.clone();
+    let send_timeout = state.stream_send_timeout;
+    let secrets = state.secrets().cloned();
+    tasks.spawn(async move {
+        let SessionTurnSubscription {
+            turn_id,
+            mode,
+            mut events,
+            completed,
+        } = subscription;
+        let mut upstream = SessionTurnUpstreamFormatter::new(secrets);
+        if let Some(completed) = completed {
+            send_subscriber_completed(
+                mode,
+                true,
+                &mut upstream,
+                &outgoing,
+                &session_id,
+                &completed,
+                &mut shutdown,
+                send_timeout,
+            )
+            .await;
+            return;
+        }
+        let mut reply_stream = crate::stream::ReplySegmentTracker::default();
+        let mut upstream_finished = false;
+        let mut saw_message_start = false;
+        if emit_native_completed && mode == WsTurnMode::PromptSubmit {
+            saw_message_start = true;
+            if !send_upstream_ws_event(
+                &outgoing,
+                &session_id,
+                "message.start",
+                json!({}),
+                &mut shutdown,
+                send_timeout,
+            )
+            .await
+            {
+                return;
+            }
+        }
+        loop {
+            let event = tokio::select! {
+                () = wait_for_optional_shutdown(&mut shutdown), if shutdown.is_some() => break,
+                event = events.recv() => event,
+            };
+            let Ok(event) = event else {
+                break;
+            };
+            match event {
+                SessionTurnEvent::Agent(event) => {
+                    if mode == WsTurnMode::Native {
+                        let payload = ws_agent_event_payload(&event, &mut reply_stream);
+                        let notification = json!({
+                            "jsonrpc": "2.0",
+                            "method": "event",
+                            "params": {
+                                "session_id": session_id,
+                                "turn_id": turn_id,
+                                "event": payload
+                            }
+                        });
+                        if !send_bounded(
+                            &outgoing,
+                            ws_text(&notification),
+                            &mut shutdown,
+                            send_timeout,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    } else if let Some((kind, payload)) = upstream.payload(&event)
+                        && !send_upstream_ws_event(
+                            &outgoing,
+                            &session_id,
+                            kind,
+                            payload,
+                            &mut shutdown,
+                            send_timeout,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                }
+                SessionTurnEvent::Upstream { event, payload } => {
+                    if event == "message.start" {
+                        if saw_message_start {
+                            continue;
+                        }
+                        saw_message_start = true;
+                    }
+                    if !send_upstream_ws_event(
+                        &outgoing,
+                        &session_id,
+                        event,
+                        payload,
+                        &mut shutdown,
+                        send_timeout,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                SessionTurnEvent::Completed(completed) => {
+                    upstream_finished = true;
+                    send_subscriber_completed(
+                        mode,
+                        emit_native_completed,
+                        &mut upstream,
+                        &outgoing,
+                        &session_id,
+                        &completed,
+                        &mut shutdown,
+                        send_timeout,
+                    )
+                    .await;
+                    break;
+                }
+            }
+        }
+        if !upstream_finished
+            && mode == WsTurnMode::PromptSubmit
+            && let Some((kind, payload)) = upstream.finish()
+        {
+            let _ = send_upstream_ws_event(
+                &outgoing,
+                &session_id,
+                kind,
+                payload,
+                &mut shutdown,
+                send_timeout,
+            )
+            .await;
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_detached_session_turn(
+    state: Arc<RuntimeState>,
+    outgoing: Option<SharedSender>,
+    session_id: SessionId,
+    prompt: String,
+    response_id: Value,
+    mode: WsTurnMode,
+    approval_context: TurnApprovalContext,
+    prebooked: Option<(watch::Receiver<bool>, ActiveTurn)>,
+    permits: (
+        Option<tokio::sync::OwnedSemaphorePermit>,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    ),
+) {
+    let turn_id = approval_context.turn_id.clone();
+    tokio::spawn(async move {
+        let generation = prebooked.as_ref().map(|(_, active)| active.generation);
+        let (events_tx, mut events_rx) = mpsc::channel::<AgentEvent>(TURN_EVENT_CHANNEL_CAPACITY);
+        let publisher = {
+            let hub = Arc::clone(&state.session_turns);
+            let publisher_session = session_id.clone();
+            let publisher_turn = turn_id.clone();
+            let broker = state.approval_broker.clone();
+            tokio::spawn(async move {
+                while let Some(event) = events_rx.recv().await {
+                    if let AgentEvent::ApprovalRequested { ref call_id, .. } = event
+                        && let Some(broker) = broker.as_ref()
+                    {
+                        broker.associate_call_id(publisher_session.as_str(), call_id.clone());
+                    }
+                    hub.publish(
+                        publisher_session.as_str(),
+                        &publisher_turn,
+                        SessionTurnEvent::Agent(event),
+                    );
+                }
+            })
+        };
+        let mut guard = WsTurnGuard {
+            controls: Arc::clone(&state.controls),
+            session_id: session_id.clone(),
+            generation,
+            forwarder: None,
+            _permits: permits,
+            completed: false,
+        };
+        let mut shutdown = state.shutdown.clone();
+        if mode == WsTurnMode::PromptSubmit {
+            state.session_turns.publish(
+                session_id.as_str(),
+                &turn_id,
+                SessionTurnEvent::Upstream {
+                    event: "message.start",
+                    payload: json!({}),
+                },
+            );
+        }
+        let result = if let Some(prebooked) = prebooked {
+            run_controlled_turn_prebooked_with_broker_and_context(
+                state.agent.clone(),
+                state.controls.clone(),
+                state.approval_broker.clone(),
+                session_id.clone(),
+                prompt,
+                Some(events_tx),
+                prebooked,
+                approval_context,
+            )
+            .await
+        } else {
+            run_controlled_turn_with_broker_and_context(
+                state.agent.clone(),
+                state.controls.clone(),
+                state.approval_broker.clone(),
+                session_id.clone(),
+                prompt,
+                Some(events_tx),
+                approval_context,
+            )
+            .await
+        };
+        guard.completed = true;
+        drop(guard);
+        let _ = publisher.await;
+        let completed = match &result {
+            Ok(output) => SessionTurnCompleted {
+                turn_id: turn_id.clone(),
+                content: bounded_turn_result(&Redactor::redact_text(
+                    &output.content,
+                    state.secrets(),
+                )),
+                usage: output.usage,
+                error: None,
+                interrupted: false,
+            },
+            Err(HermesError::Cancelled(_)) => SessionTurnCompleted {
+                turn_id: turn_id.clone(),
+                content: String::new(),
+                usage: TokenUsage::default(),
+                error: Some("interrupted".to_owned()),
+                interrupted: true,
+            },
+            Err(error) => SessionTurnCompleted {
+                turn_id: turn_id.clone(),
+                content: String::new(),
+                usage: TokenUsage::default(),
+                error: Some(Redactor::redact_text(
+                    &sanitize_hermes_error_message(error),
+                    state.secrets(),
+                )),
+                interrupted: false,
+            },
+        };
+        if mode == WsTurnMode::Native
+            && let Some(outgoing) = outgoing.as_ref()
+        {
+            deliver_detached_turn_completion(
+                &state,
+                outgoing,
+                &session_id,
+                &response_id,
+                &result,
+                &completed,
+                &mut shutdown,
+            )
+            .await;
+        }
+        state.session_turns.complete(session_id.as_str(), completed);
+    });
+}
+
+/// Delivers the final `turn.send`/`turn.steer` response for a detached
+/// `WsTurnMode::Native` turn to the connection that started it. Upstream
+/// (`prompt.submit`) completions are published through the session turn hub
+/// instead, so they never take this path.
+async fn deliver_detached_turn_completion(
+    state: &RuntimeState,
+    outgoing: &SharedSender,
+    session_id: &SessionId,
+    response_id: &Value,
+    result: &HermesResult<TurnOutput>,
+    completed: &SessionTurnCompleted,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+) {
+    let response = match result {
+        Ok(output) => ws_rpc_result(
+            response_id.clone(),
+            json!({
+                "session_id": session_id,
+                "turn_id": completed.turn_id,
+                "response": output.content,
+                "usage": output.usage
+            }),
+        ),
+        Err(error) => ws_rpc_error(
+            response_id.clone(),
+            -32603,
+            &sanitize_hermes_error_message(error),
+            None,
+            state.secrets(),
+        ),
+    };
+    let _ = send_bounded(
+        outgoing,
+        ws_text(&response),
+        shutdown,
+        state.stream_send_timeout,
+    )
+    .await;
 }
 
 fn upstream_usage(usage: TokenUsage) -> Value {
@@ -6381,7 +8036,7 @@ impl StreamingDeltaRedactor {
         (!redacted.is_empty()).then_some(redacted)
     }
 
-    fn finish(mut self, secrets: Option<&SecretScope>) -> Option<String> {
+    fn finish(&mut self, secrets: Option<&SecretScope>) -> Option<String> {
         let pending = std::mem::take(&mut self.pending);
         if pending.is_empty() {
             None
@@ -6822,6 +8477,36 @@ pub(crate) fn spawn_ws_event_forwarder(
     ));
 }
 
+fn ws_agent_event_payload(
+    event: &AgentEvent,
+    reply_stream: &mut crate::stream::ReplySegmentTracker,
+) -> Value {
+    match event {
+        AgentEvent::TextDelta { delta } => {
+            let streamed = reply_stream.record_delta(delta);
+            json!({
+                "type": "text_delta",
+                "delta": delta,
+                "segment": streamed.segment,
+                "offset": streamed.offset
+            })
+        }
+        AgentEvent::ReplySegmentSealed { next_segment, .. } => reply_stream
+            .seal_before_follow_up(*next_segment)
+            .map_or_else(
+                || json!(event),
+                |sealed| {
+                    json!({
+                        "type": "reply_segment_sealed",
+                        "sealed_segment": sealed.sealed_segment,
+                        "next_segment": sealed.next_segment
+                    })
+                },
+            ),
+        _ => json!(event),
+    }
+}
+
 fn spawn_ws_event_forwarder_inner(
     mut events: mpsc::Receiver<AgentEvent>,
     outgoing: &SharedSender,
@@ -6843,30 +8528,7 @@ fn spawn_ws_event_forwarder_inner(
             {
                 broker.associate_call_id(session_id.as_str(), call_id.clone());
             }
-            let event_payload = match &event {
-                AgentEvent::TextDelta { delta } => {
-                    let streamed = reply_stream.record_delta(delta);
-                    json!({
-                        "type": "text_delta",
-                        "delta": delta,
-                        "segment": streamed.segment,
-                        "offset": streamed.offset
-                    })
-                }
-                AgentEvent::ReplySegmentSealed { next_segment, .. } => reply_stream
-                    .seal_before_follow_up(*next_segment)
-                    .map_or_else(
-                        || json!(&event),
-                        |sealed| {
-                            json!({
-                                "type": "reply_segment_sealed",
-                                "sealed_segment": sealed.sealed_segment,
-                                "next_segment": sealed.next_segment
-                            })
-                        },
-                    ),
-                _ => json!(&event),
-            };
+            let event_payload = ws_agent_event_payload(&event, &mut reply_stream);
             let notification = json!({
                 "jsonrpc": "2.0",
                 "method": "event",
@@ -10111,6 +11773,7 @@ pub(crate) struct TestRouterOptions {
     pub(crate) sse_output_capacity: usize,
     pub(crate) stream_send_timeout: Duration,
     pub(crate) strict_session_create: bool,
+    pub(crate) allowed_hosts: Vec<String>,
     pub(crate) shutdown: Option<watch::Receiver<bool>>,
     pub(crate) ws_read_hook: Option<Arc<WsReadHook>>,
 }
@@ -10149,6 +11812,7 @@ impl Default for TestRouterOptions {
             sse_output_capacity: SSE_OUTPUT_CHANNEL_CAPACITY,
             stream_send_timeout: STREAM_SEND_TIMEOUT,
             strict_session_create: false,
+            allowed_hosts: Vec::new(),
             shutdown: None,
             ws_read_hook: None,
         }
@@ -10325,6 +11989,8 @@ fn build_runtime_for_test_with_options(
         sse_output_capacity: options.sse_output_capacity,
         stream_send_timeout: options.stream_send_timeout,
         strict_session_create: options.strict_session_create,
+        allowed_hosts: options.allowed_hosts,
+        session_turns: Arc::new(SessionTurnHub::default()),
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
         ws_read_hook: options.ws_read_hook,
     }))
@@ -10404,6 +12070,8 @@ pub(crate) async fn serve_for_test(
         sse_output_capacity: SSE_OUTPUT_CHANNEL_CAPACITY,
         stream_send_timeout: STREAM_SEND_TIMEOUT,
         strict_session_create: false,
+        allowed_hosts: Vec::new(),
+        session_turns: Arc::new(SessionTurnHub::default()),
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
         ws_read_hook: None,
     });
@@ -11463,6 +13131,7 @@ mod security_hardening_tests {
             max_ws_connections_total: 2,
             max_ws_connections_preauth: 1,
             ws_auth_timeout: Duration::from_secs(5),
+            allowed_hosts: vec!["hermes.example".to_owned()],
             ..TestRouterOptions::default()
         })
         .await;
@@ -11684,6 +13353,7 @@ mod security_hardening_tests {
                 Some(Arc::clone(&broker)),
                 SessionId(spoofed.to_owned()),
                 "/approve".to_owned(),
+                None,
                 None,
                 None,
             )
@@ -14631,6 +16301,746 @@ mod security_hardening_tests {
             assert_eq!(ping["result"]["pong"], true, "{name}: {ping}");
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn w42d1_gateway_requires_auth_and_rejects_foreign_host() {
+        let (addr, server) = spawn_test_router(TestRouterOptions {
+            bearer_token: Some(Zeroizing::new("wave42-secret".to_owned())),
+            allowed_hosts: vec!["dashboard.example".to_owned()],
+            ..TestRouterOptions::default()
+        })
+        .await;
+
+        for path in ["/v1/models", "/api/status"] {
+            let response = raw_http(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 401"), "{path}: {response}");
+        }
+
+        let foreign_host = raw_http(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: attacker.example\r\nAuthorization: Bearer wave42-secret\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(foreign_host.starts_with("HTTP/1.1 403"), "{foreign_host}");
+
+        let foreign_health = raw_http(
+            addr,
+            "GET /healthz HTTP/1.1\r\nHost: attacker.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            foreign_health.starts_with("HTTP/1.1 403"),
+            "{foreign_health}"
+        );
+
+        let allowed = raw_http(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: dashboard.example\r\nAuthorization: Bearer wave42-secret\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+        server.abort();
+    }
+
+    fn write_managed_marker(home: &std::path::Path) {
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::write(home.join(".managed"), b"").unwrap();
+    }
+
+    fn test_runtime_with_home(home: &std::path::Path) -> Arc<RuntimeState> {
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"wave42-d4-pairing").unwrap()));
+        build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            pairing,
+            TestRouterOptions {
+                hermes_home: Some(home.to_path_buf()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    async fn spawn_router_for_home(
+        home: &std::path::Path,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"wave42-d4-http").unwrap()));
+        let (router, _store, _controls) = build_router_for_test_with_options(
+            Arc::new(NoopAgent),
+            pairing,
+            TestRouterOptions {
+                hermes_home: Some(home.to_path_buf()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn w42d4_managed_and_drain_states_reject_every_mutating_method() {
+        let managed = tempfile::tempdir().unwrap();
+        write_managed_marker(managed.path());
+        let managed_state = test_runtime_with_home(managed.path());
+        for method in WS_MUTATING_METHODS {
+            let refusal = managed_state.check_ws_write_allowed(method).unwrap_err();
+            assert_eq!(
+                refusal,
+                GatewayWriteRefusal::ManagedInstall,
+                "managed install allowed {method}"
+            );
+        }
+        assert!(managed_state.check_ws_write_allowed("health").is_ok());
+        let managed_http = chat_completions(
+            State(Arc::clone(&managed_state)),
+            HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+        )
+        .await;
+        assert_eq!(managed_http.status(), StatusCode::CONFLICT);
+        let (managed_addr, managed_server) = spawn_router_for_home(managed.path()).await;
+        let (managed_job_status, _) =
+            raw_http_post(managed_addr, "/api/jobs/wave42-job/run", "", &[]).await;
+        assert_eq!(managed_job_status, 409);
+        managed_server.abort();
+
+        let draining = tempfile::tempdir().unwrap();
+        crate::drain_control::write_drain_request(draining.path(), "wave42-test", true).unwrap();
+        let draining_state = test_runtime_with_home(draining.path());
+        for method in WS_MUTATING_METHODS {
+            let refusal = draining_state.check_ws_write_allowed(method).unwrap_err();
+            assert_eq!(
+                refusal,
+                GatewayWriteRefusal::Draining,
+                "drain allowed {method}"
+            );
+            assert_ne!(refusal.ws_reason(), "");
+        }
+        let draining_http = chat_completions(
+            State(Arc::clone(&draining_state)),
+            HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+        )
+        .await;
+        assert_eq!(draining_http.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let (draining_addr, draining_server) = spawn_router_for_home(draining.path()).await;
+        let (draining_job_status, draining_job_body) =
+            raw_http_post(draining_addr, "/api/jobs/wave42-job/run", "", &[]).await;
+        assert_eq!(draining_job_status, 503);
+        assert!(
+            draining_job_body.contains("draining"),
+            "{draining_job_body}"
+        );
+        draining_server.abort();
+    }
+
+    struct DetachedTurnAgent {
+        store: Arc<StateStore>,
+        started: tokio::sync::mpsc::UnboundedSender<String>,
+        release: Arc<tokio::sync::Notify>,
+        answer: String,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for DetachedTurnAgent {
+        async fn execute_turn(
+            &self,
+            session_id: &SessionId,
+            prompt: &str,
+            events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            let _ = self.started.send(prompt.to_owned());
+            if let Some(events) = events {
+                let _ = events
+                    .send(AgentEvent::TextDelta {
+                        delta: "partial".to_owned(),
+                    })
+                    .await;
+            }
+            self.release.notified().await;
+            self.store.append_message(
+                session_id,
+                &Message::assistant(self.answer.clone(), None, Vec::new()),
+            )?;
+            Ok(TurnOutput {
+                content: self.answer.clone(),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn w42d2_ws_disconnect_does_not_cancel_session_owned_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let answer = "detached turn completed".to_owned();
+        let agent = Arc::new(DetachedTurnAgent {
+            store: Arc::clone(&store),
+            started: started_tx,
+            release: Arc::clone(&release),
+            answer: answer.clone(),
+        });
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"wave42-d2-pairing").unwrap()));
+        let (router, router_store, _controls) = build_router_for_test_with_options(
+            agent,
+            pairing,
+            TestRouterOptions {
+                store: Some(Arc::clone(&store)),
+                hermes_home: Some(home.path().to_path_buf()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (mut first, head, _pending) = ws_handshake(addr, &addr.to_string(), "").await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "turn.send",
+            "params": {"session_id": "detached-session", "prompt": "slow tool"}
+        });
+        ws_send_masked_text(&mut first, &request.to_string()).await;
+        let prompt = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prompt, "slow tool");
+        drop(first);
+        release.notify_one();
+
+        let session = SessionId("detached-session".to_owned());
+        let persisted = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let messages = router_store.load_messages(&session).unwrap();
+                if messages.iter().any(|message| message.content == answer) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(persisted.is_ok(), "turn was cancelled by the disconnect");
+
+        let mut reconnected = None;
+        for attempt in 0..40 {
+            let (mut socket, reconnect_head, mut reconnect_pending) =
+                ws_handshake(addr, &addr.to_string(), "").await;
+            assert!(
+                reconnect_head.starts_with("HTTP/1.1 101"),
+                "{reconnect_head}"
+            );
+            let reply = ws_rpc_call(
+                &mut socket,
+                &mut reconnect_pending,
+                2,
+                "turn.subscribe",
+                json!({"session_id": "detached-session"}),
+            )
+            .await;
+            if reply["result"]["status"] == "completed" {
+                assert_eq!(reply["result"]["response"], answer.as_str());
+                let history = ws_rpc_call(
+                    &mut socket,
+                    &mut reconnect_pending,
+                    3,
+                    "session.history",
+                    json!({"session_id": "detached-session"}),
+                )
+                .await;
+                assert!(
+                    history["result"].to_string().contains(answer.as_str()),
+                    "{history}"
+                );
+                reconnected = Some(reply);
+                break;
+            }
+            drop(socket);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert!(attempt < 39, "reconnect never observed completed turn");
+        }
+        assert!(reconnected.is_some());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn w42d2_active_prompt_submit_reconnect_emits_message_start_before_complete() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let answer = "prompt submit reconnect answer".to_owned();
+        let agent = Arc::new(DetachedTurnAgent {
+            store: Arc::clone(&store),
+            started: started_tx,
+            release: Arc::clone(&release),
+            answer: answer.clone(),
+        });
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"wave42-d2-prompt").unwrap()));
+        let (router, _router_store, _controls) = build_router_for_test_with_options(
+            agent,
+            pairing,
+            TestRouterOptions {
+                store: Some(Arc::clone(&store)),
+                hermes_home: Some(home.path().to_path_buf()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (mut first, head, _pending) = ws_handshake(addr, &addr.to_string(), "").await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "prompt.submit",
+            "params": {"session_id": "prompt-reconnect-session", "text": "slow upstream turn"}
+        });
+        ws_send_masked_text(&mut first, &request.to_string()).await;
+        let prompt = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prompt, "slow upstream turn");
+        drop(first);
+
+        let (mut second, mut reconnect_pending) = {
+            let mut subscribed = None;
+            for attempt in 0..40 {
+                let (mut socket, reconnect_head, mut pending) =
+                    ws_handshake(addr, &addr.to_string(), "").await;
+                assert!(
+                    reconnect_head.starts_with("HTTP/1.1 101"),
+                    "{reconnect_head}"
+                );
+                let reply = ws_rpc_call(
+                    &mut socket,
+                    &mut pending,
+                    2,
+                    "turn.subscribe",
+                    json!({"session_id": "prompt-reconnect-session"}),
+                )
+                .await;
+                if reply["result"]["subscribed"] == true {
+                    subscribed = Some((socket, pending));
+                    break;
+                }
+                drop(socket);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                assert!(attempt < 39, "reconnect never subscribed: {reply}");
+            }
+            subscribed.unwrap()
+        };
+
+        release.notify_one();
+
+        let mut observed_events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let raw = ws_read_text(&mut second, &mut reconnect_pending)
+                    .await
+                    .unwrap();
+                let frame: Value = serde_json::from_str(&raw).unwrap();
+                if frame.get("method").and_then(Value::as_str) == Some("event")
+                    && let Some(event_name) = frame.pointer("/params/type").and_then(Value::as_str)
+                {
+                    observed_events.push(event_name.to_owned());
+                    if event_name == "message.complete" {
+                        assert_eq!(
+                            frame.pointer("/params/payload/status"),
+                            Some(&json!("complete"))
+                        );
+                        assert_eq!(
+                            frame.pointer("/params/payload/text"),
+                            Some(&json!(answer.as_str()))
+                        );
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            observed_events.first().map(String::as_str),
+            Some("message.start"),
+            "reconnect must receive message.start first: {observed_events:?}"
+        );
+        assert_eq!(
+            observed_events
+                .iter()
+                .filter(|name| name.as_str() == "message.start")
+                .count(),
+            1,
+            "duplicate message.start observed: {observed_events:?}"
+        );
+        assert_eq!(
+            observed_events.last().map(String::as_str),
+            Some("message.complete"),
+            "reconnect must end with message.complete: {observed_events:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn w42d3_responses_api_binds_approval_to_turn_capability() {
+        struct ApprovalParkingAgent {
+            broker: Arc<GatewayApprovalBroker>,
+        }
+
+        #[async_trait]
+        impl GatewayAgent for ApprovalParkingAgent {
+            async fn execute_turn(
+                &self,
+                session_id: &SessionId,
+                _prompt: &str,
+                _events: Option<EventSender>,
+                _cancel: watch::Receiver<bool>,
+            ) -> HermesResult<TurnOutput> {
+                let choice = self
+                    .broker
+                    .request_approval(ApprovalRequest::new(
+                        session_id.clone(),
+                        "shell".to_owned(),
+                        json!({"command": "true"}),
+                        "responses approval test".to_owned(),
+                        hermes_security::approval::RiskLevel::High,
+                    ))
+                    .await?;
+                Ok(TurnOutput {
+                    content: format!("approved:{choice:?}"),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let agent = Arc::new(ApprovalParkingAgent {
+            broker: Arc::clone(&broker),
+        });
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"wave42-d3-resp").unwrap()));
+        let bearer = "wave42-d3-responses-secret";
+        let runtime = build_runtime_for_test_with_options(
+            agent,
+            pairing,
+            TestRouterOptions {
+                bearer_token: Some(Zeroizing::new(bearer.to_owned())),
+                hermes_home: Some(home.path().to_path_buf()),
+                approval_broker: Some(Arc::clone(&broker)),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let expected_principal = authenticated_principal(&runtime, "http");
+        let router = router_from_runtime(Arc::clone(&runtime));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let session = "resp-session";
+        let turn_cap = "resp-turn-capability";
+        let auth_header = format!("Bearer {bearer}");
+        let start_headers = vec![
+            ("authorization", auth_header.clone()),
+            ("x-hermes-turn-id", turn_cap.to_owned()),
+        ];
+        let start_body = json!({
+            "model": "hermes",
+            "input": "run gated step",
+            "session_id": session,
+        })
+        .to_string();
+        let response_task = tokio::spawn(async move {
+            raw_http_post(addr, "/v1/responses", &start_body, &start_headers).await
+        });
+
+        let (parked_session, approval_id, parked_turn) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let summaries = broker.pending_summary(|_| true);
+                    if let Some(first) = summaries.first() {
+                        let sid = first["session_id"].as_str().unwrap().to_owned();
+                        let aid = first["approval_id"].as_str().unwrap().to_owned();
+                        let tid = first["turn_id"].as_str().unwrap().to_owned();
+                        return (sid, aid, tid);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(parked_session, session);
+        assert_eq!(parked_turn, turn_cap);
+        assert_eq!(
+            broker.turn_binding(session),
+            Some(ApprovalTurnBinding {
+                principal: expected_principal.clone(),
+                turn_id: turn_cap.to_owned(),
+            }),
+            "parked approval must be bound to the authenticated HTTP principal and turn capability"
+        );
+
+        // Supported HTTP control grammar is `/approve [once|session|always]`;
+        // this session has exactly one parked prompt (`approval_id`).
+        let control_body = |input: &str| {
+            json!({
+                "model": "hermes",
+                "input": input,
+                "session_id": session,
+            })
+            .to_string()
+        };
+
+        // Missing turn capability: the control call must not settle the approval.
+        let body = control_body("/approve");
+        let (status, body) = raw_http_post(
+            addr,
+            "/v1/responses",
+            &body,
+            &[("authorization", auth_header.clone())],
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("No approval prompt is pending."), "{body}");
+        assert_eq!(
+            broker.pending_count(),
+            1,
+            "unbound control settled {approval_id}"
+        );
+        assert!(
+            !response_task.is_finished(),
+            "original turn was settled without a turn capability"
+        );
+
+        // Wrong turn capability: the control call must also fail closed.
+        let body = control_body("/approve");
+        let (status, body) = raw_http_post(
+            addr,
+            "/v1/responses",
+            &body,
+            &[
+                ("authorization", auth_header.clone()),
+                ("x-hermes-turn-id", "resp-wrong-turn-capability".to_owned()),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("No approval prompt is pending."), "{body}");
+        assert_eq!(
+            broker.pending_count(),
+            1,
+            "mismatched control settled {approval_id}"
+        );
+        assert!(
+            !response_task.is_finished(),
+            "original turn was settled by a wrong turn capability"
+        );
+
+        // Matching capability: the HTTP control call settles the parked approval.
+        let body = control_body("/approve");
+        let (status, body) = raw_http_post(
+            addr,
+            "/v1/responses",
+            &body,
+            &[
+                ("authorization", auth_header),
+                ("x-hermes-turn-id", turn_cap.to_owned()),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains("Approval decision recorded: approved once."),
+            "{body}"
+        );
+        assert_eq!(
+            broker.pending_count(),
+            0,
+            "matching control left {approval_id} pending"
+        );
+
+        let (status, body) = tokio::time::timeout(Duration::from_secs(2), response_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("approved:ApproveOnce"), "{body}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn w42d3a_http_approval_requires_principal_and_turn_capability() {
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let session_id = SessionId("victim-session".to_owned());
+        broker.bind_turn(session_id.as_str(), "http:owner", "owner-turn");
+        let parked = {
+            let broker = Arc::clone(&broker);
+            let session_id = session_id.clone();
+            tokio::spawn(async move {
+                broker
+                    .request_approval(ApprovalRequest::new(
+                        session_id,
+                        "shell".to_owned(),
+                        json!({"command": "true"}),
+                        "test approval".to_owned(),
+                        hermes_security::approval::RiskLevel::High,
+                    ))
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while broker.pending_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let controls = Arc::new(TurnControls::default());
+        let denied = run_controlled_turn_traced(
+            Arc::new(NoopAgent),
+            Arc::clone(&controls),
+            Some(Arc::clone(&broker)),
+            session_id.clone(),
+            "/approve".to_owned(),
+            None,
+            None,
+            Some(TurnApprovalContext {
+                principal: "http:attacker".to_owned(),
+                turn_id: "guessed-turn".to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied.content, "No approval prompt is pending.");
+        assert!(!parked.is_finished());
+        assert_eq!(broker.pending_count(), 1);
+
+        let accepted = run_controlled_turn_traced(
+            Arc::new(NoopAgent),
+            controls,
+            Some(Arc::clone(&broker)),
+            session_id,
+            "/approve".to_owned(),
+            None,
+            None,
+            Some(TurnApprovalContext {
+                principal: "http:owner".to_owned(),
+                turn_id: "owner-turn".to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(accepted.content.contains("Approval decision recorded"));
+        assert_eq!(parked.await.unwrap().unwrap(), ApprovalChoice::ApproveOnce);
+    }
+
+    struct DeleteRecordingAgent {
+        store: Arc<StateStore>,
+        deleted: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for DeleteRecordingAgent {
+        async fn execute_turn(
+            &self,
+            session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: session_id.as_str().to_owned(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        fn delete_session(&self, store: &StateStore, session_id: &SessionId) -> HermesResult<bool> {
+            self.deleted.store(true, Ordering::Release);
+            let _ = &self.store;
+            store.delete_session(session_id)
+        }
+    }
+
+    #[tokio::test]
+    async fn w42d3c_session_deletion_clears_broker_and_session_turn_state() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let deleted = Arc::new(AtomicBool::new(false));
+        let agent = Arc::new(DeleteRecordingAgent {
+            store: Arc::clone(&store),
+            deleted: Arc::clone(&deleted),
+        });
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"wave42-d3-pairing").unwrap()));
+        let runtime = build_runtime_for_test_with_options(
+            agent,
+            pairing,
+            TestRouterOptions {
+                store: Some(Arc::clone(&store)),
+                hermes_home: Some(home.path().to_path_buf()),
+                approval_broker: Some(Arc::clone(&broker)),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let session = SessionId("deletion-session".to_owned());
+        ensure_session_for_agent(&runtime, &session, "test", "hermes")
+            .await
+            .unwrap();
+        let _pending = broker.register_scoped("delete-me", session.as_str(), true, true, "");
+        broker.bind_turn(session.as_str(), "http:owner", "delete-turn");
+        runtime
+            .session_turns
+            .begin(session.as_str(), "delete-turn", WsTurnMode::Native);
+        assert!(
+            runtime
+                .session_turns
+                .active_turn_id(session.as_str())
+                .is_some()
+        );
+
+        let removed = delete_session_with_cleanup(&runtime, &session)
+            .await
+            .unwrap();
+        assert!(removed);
+        assert!(deleted.load(Ordering::Acquire));
+        assert_eq!(broker.pending_count(), 0);
+        assert!(
+            runtime
+                .session_turns
+                .active_turn_id(session.as_str())
+                .is_none()
+        );
+        assert!(store.get_session(&session).unwrap().is_none());
     }
 }
 

@@ -1790,6 +1790,15 @@ pub(crate) async fn handle_ws_rpc_write(
         return None;
     }
     let id = response_id(value);
+    if let Err(refusal) = state.check_ws_write_allowed(method) {
+        return Some(ws_rpc_error(
+            id,
+            refusal.ws_code(),
+            refusal.ws_reason(),
+            Some(serde_json::json!({ "reason": refusal.ws_reason() })),
+            state.secrets(),
+        ));
+    }
     let empty_params = json!({});
     let params = value.get("params").unwrap_or(&empty_params);
     let result = async {

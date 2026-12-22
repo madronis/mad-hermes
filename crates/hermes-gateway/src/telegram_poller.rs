@@ -37,8 +37,8 @@ use crate::adapters::{
 use crate::guard::{SessionTurnCoordinator, parse_approval_callback_data};
 use crate::media_upload::{OutboundMediaGuard, PreparedOutboundUpload};
 use crate::server::{
-    ActiveTurn, GatewayAgent, GatewayApprovalBroker, TurnControls, approvals_command_reply,
-    cancel_session, run_controlled_turn_prebooked_with_broker,
+    ActiveTurn, GatewayAgent, GatewayApprovalBroker, TurnApprovalContext, TurnControls,
+    approvals_command_reply, cancel_session, run_controlled_turn_prebooked_with_broker_and_context,
 };
 use crate::slash_access::{
     AccountUsageView, account_usage_view, is_private_chat, private_account_only_pointer,
@@ -2413,13 +2413,16 @@ impl TelegramPoller {
             query.data.as_deref().and_then(parse_approval_callback_data)
         {
             let safe_approval = crate::server::sanitize_audit_identifier(request_id);
+            let principal = telegram_approval_principal(message.chat.id);
             let response = self
                 .approval_broker
-                .respond_for_sessions_matching_settled_by_actor(
+                .respond_for_sessions_matching_settled_bound_by_actor(
                     |sid| session_belongs_to_telegram_chat(sid, message.chat.id),
                     request_id,
                     choice,
                     Some(actor_id.as_str()),
+                    &principal,
+                    None,
                 );
             match response {
                 crate::server::ApprovalResponse::Settled(effective) => {
@@ -2599,17 +2602,6 @@ impl TelegramPoller {
             return Ok(());
         };
         let session_id = self.turn_session_id(message, sender.id);
-        let mut audience = message
-            .chat
-            .chat_type
-            .as_deref()
-            .map_or_default(ApprovalAudience::for_chat_type);
-        audience = audience.with_requester(sender.id.to_string(), None);
-        self.agent.set_approval_audience(&session_id, audience);
-        let _audience_guard = ApprovalAudienceGuard {
-            agent: Arc::clone(&self.agent),
-            session_id: session_id.clone(),
-        };
         let thread = message.message_thread_id;
         if let Some((operator, argument)) = self.command_for_text(text) {
             match operator {
@@ -2680,6 +2672,20 @@ impl TelegramPoller {
             .await?
         else {
             return Ok(());
+        };
+        // Pin the audience only for the turn that will raise approvals. An
+        // unrelated operator command must never replace or clear the running
+        // turn's approver allowlist.
+        let audience = message
+            .chat
+            .chat_type
+            .as_deref()
+            .map_or_default(ApprovalAudience::for_chat_type)
+            .with_requester(sender.id.to_string(), None);
+        self.agent.set_approval_audience(&session_id, audience);
+        let _audience_guard = ApprovalAudienceGuard {
+            agent: Arc::clone(&self.agent),
+            session_id: session_id.clone(),
         };
         self.run_agent_turn(
             &session_id,
@@ -3084,17 +3090,18 @@ impl TelegramPoller {
         let chat = session_chat_id(session_id)?;
         let preapproved_report = self.agent.disable_preapproved(session_id);
         let cancel_result = cancel_session(&self.agent, &self.controls, session_id);
-        let _ = self.approval_broker.deny_for_session(session_id.as_str());
+        let _ = self.approval_broker.clear_session(session_id.as_str());
         if let Some(coordinator) = &self.coordinator {
             let _ = coordinator.stop(session_id.as_str());
         }
-        let _ = cancel_result?;
         let chat_mutex = self.chat_lock(chat);
         let _guard = chat_mutex.lock().await;
         if let Some(coordinator) = &self.coordinator {
             let _ = coordinator.new_session(session_id.as_str());
         }
-        let _ = self.store.delete_session(session_id)?;
+        let delete_result = self.agent.delete_session(&self.store, session_id);
+        let _ = cancel_result?;
+        let _ = delete_result?;
         self.agent
             .create_session(session_id, TELEGRAM_PLATFORM)
             .await?;
@@ -3537,12 +3544,14 @@ impl TelegramPoller {
                 }
             };
             let actor_id = sender.id.to_string();
+            let principal = telegram_approval_principal(message.chat.id);
             let response = self
                 .approval_broker
-                .respond_all_for_sessions_matching_by_actor(
+                .respond_all_for_sessions_matching_bound_by_actor(
                     |sid| session_belongs_to_telegram_chat(sid, message.chat.id),
                     choice,
                     Some(actor_id.as_str()),
+                    &principal,
                 );
             let settled = match response {
                 crate::server::ApprovalResponse::Settled(settled) => settled,
@@ -3629,13 +3638,16 @@ impl TelegramPoller {
                 .await;
         }
         let actor_id = sender.id.to_string();
+        let principal = telegram_approval_principal(message.chat.id);
         let response = self
             .approval_broker
-            .respond_for_sessions_matching_settled_by_actor(
+            .respond_for_sessions_matching_settled_bound_by_actor(
                 |sid| session_belongs_to_telegram_chat(sid, message.chat.id),
                 approval_id,
                 choice,
                 Some(actor_id.as_str()),
+                &principal,
+                None,
             );
         let settled = match response {
             crate::server::ApprovalResponse::Settled(effective) => {
@@ -3910,6 +3922,26 @@ impl TelegramPoller {
         }
     }
 
+    fn build_draft_streamer(
+        &self,
+        chat_id: &str,
+        message_thread_id: Option<i64>,
+    ) -> Option<TelegramDraftStreamer> {
+        if !self.config.streaming_drafts {
+            return None;
+        }
+        match TelegramDraftStreamer::new(chat_id, message_thread_id) {
+            Ok(streamer) => Some(streamer),
+            Err(error) => {
+                tracing::warn!(
+                    error = %format_safe_log_error(&error),
+                    "failed to initialize Telegram draft streamer; falling back"
+                );
+                None
+            }
+        }
+    }
+
     async fn run_agent_turn(
         &self,
         session_id: &SessionId,
@@ -3930,9 +3962,9 @@ impl TelegramPoller {
             cancel_check: coord_cancel_check,
         } = self.begin_coordinator_turn(session_id, turn_generation)?;
         let mut finished_draft: Option<TelegramDraftStreamer> = None;
-        let result = if *prebooked.0.borrow()
-            || coord_cancel_check.as_ref().is_some_and(|rx| *rx.borrow())
-        {
+        let cancelled =
+            || *prebooked.0.borrow() || coord_cancel_check.as_ref().is_some_and(|rx| *rx.borrow());
+        let result = if cancelled() {
             Err(HermesError::Cancelled(
                 "turn cancelled before execution".to_owned(),
             ))
@@ -3945,25 +3977,12 @@ impl TelegramPoller {
                 .adapter
                 .send_chat_action_in_thread(chat_id, "typing", message_thread_id)
                 .await;
-            if *prebooked.0.borrow() || coord_cancel_check.as_ref().is_some_and(|rx| *rx.borrow()) {
+            if cancelled() {
                 Err(HermesError::Cancelled(
                     "turn cancelled before execution".to_owned(),
                 ))
             } else {
-                let initial_draft = if self.config.streaming_drafts {
-                    match TelegramDraftStreamer::new(chat_id, message_thread_id) {
-                        Ok(streamer) => Some(streamer),
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %format_safe_log_error(&error),
-                                "failed to initialize Telegram draft streamer; falling back"
-                            );
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
+                let initial_draft = self.build_draft_streamer(chat_id, message_thread_id);
                 let (events_tx, events_rx) =
                     mpsc::channel(crate::server::TURN_EVENT_CHANNEL_CAPACITY);
                 let event_task = AbortOnDrop::new(tokio::spawn(forward_telegram_events(
@@ -3975,7 +3994,11 @@ impl TelegramPoller {
                     events_rx,
                     initial_draft,
                 )));
-                let outcome = run_controlled_turn_prebooked_with_broker(
+                let approval_context = TurnApprovalContext {
+                    principal: telegram_approval_principal(chat),
+                    turn_id: SessionId::generate().0,
+                };
+                let outcome = run_controlled_turn_prebooked_with_broker_and_context(
                     Arc::clone(&self.agent),
                     Arc::clone(&self.controls),
                     Some(Arc::clone(&self.approval_broker)),
@@ -3983,6 +4006,7 @@ impl TelegramPoller {
                     text.to_owned(),
                     Some(events_tx),
                     prebooked,
+                    approval_context,
                 )
                 .await;
                 // The channel closes only after every TextDelta was forwarded,
@@ -4517,6 +4541,11 @@ fn approval_command_id(call_id: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+/// Stable authenticated principal shared by every member of one Telegram chat.
+fn telegram_approval_principal(chat_id: i64) -> String {
+    format!("telegram:{chat_id}")
 }
 
 /// Acknowledgement naming the tier a decision actually settled at.
@@ -11540,5 +11569,64 @@ mod tests {
                 chat_type: Some("dm".to_owned()),
             })
         );
+    }
+
+    struct AudienceRecordingAgent {
+        audiences: Arc<Mutex<HashMap<String, ApprovalAudience>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl GatewayAgent for AudienceRecordingAgent {
+        async fn execute_turn(
+            &self,
+            session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<crate::server::EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<crate::server::TurnOutput> {
+            Ok(crate::server::TurnOutput {
+                content: session_id.as_str().to_owned(),
+                usage: hermes_core::TokenUsage::default(),
+            })
+        }
+
+        fn set_approval_audience(&self, session_id: &SessionId, audience: ApprovalAudience) {
+            self.audiences
+                .lock()
+                .unwrap()
+                .insert(session_id.as_str().to_owned(), audience);
+        }
+
+        fn clear_approval_audience(&self, session_id: &SessionId) {
+            self.audiences.lock().unwrap().remove(session_id.as_str());
+        }
+    }
+
+    #[tokio::test]
+    async fn w42d3b_unrelated_group_command_preserves_active_turn_audience() {
+        let agent = Arc::new(AudienceRecordingAgent {
+            audiences: Arc::new(Mutex::new(HashMap::new())),
+        });
+        let mut fixture = Fixture::with_agent("111,222", "-100", agent.clone()).await;
+        Arc::get_mut(&mut fixture.poller)
+            .unwrap()
+            .config
+            .private_only = false;
+        let update = group_update(1, 222, -100, "/status");
+        let session_id = fixture
+            .poller
+            .turn_session_id(update.message.as_ref().unwrap(), 222);
+        agent.set_approval_audience(
+            &session_id,
+            ApprovalAudience::for_chat_type("supergroup").with_requester("111", None),
+        );
+
+        fixture.poller.process_update(&update).await.unwrap();
+
+        let audiences = agent.audiences.lock().unwrap();
+        let preserved = audiences
+            .get(session_id.as_str())
+            .expect("unrelated group command cleared the active turn audience");
+        assert_eq!(preserved.requester_id.as_deref(), Some("111"));
     }
 }

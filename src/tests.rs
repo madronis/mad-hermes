@@ -3771,18 +3771,24 @@ mod r5_remediation_tests {
         .await;
 
         // Wait for the live ApprovalRequested event carrying `call-live-approval`.
-        let call_id = timeout(Duration::from_secs(3), async {
+        let (call_id, turn_id) = timeout(Duration::from_secs(3), async {
             loop {
                 let frame = ws.next_json().await;
                 if frame.get("method").and_then(Value::as_str) == Some("event")
                     && frame.pointer("/params/event/type").and_then(Value::as_str)
                         == Some("approval_requested")
                 {
-                    return frame
+                    let call_id = frame
                         .pointer("/params/event/call_id")
                         .and_then(Value::as_str)
                         .unwrap()
                         .to_owned();
+                    let turn_id = frame
+                        .pointer("/params/turn_id")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_owned();
+                    return (call_id, turn_id);
                 }
             }
         })
@@ -3804,7 +3810,7 @@ mod r5_remediation_tests {
             "jsonrpc": "2.0",
             "id": 4,
             "method": "approval.respond",
-            "params": { "approval_id": call_id, "choice": "approve_once" }
+            "params": { "approval_id": call_id, "turn_id": turn_id, "choice": "approve_once" }
         }))
         .await;
 

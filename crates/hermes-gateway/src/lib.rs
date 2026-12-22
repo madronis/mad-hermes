@@ -3883,7 +3883,20 @@ mod tests {
         let b_ok = ws_responses(&mut client_b, &[10]).await;
         assert_eq!(b_ok[0]["result"]["response"], "completed: ok-b1");
 
-        // Disconnecting client_a cancels park-a1 cleanly and drops its permits.
+        // Disconnecting client_a preserves session-owned turns; cancelling via
+        // session.interrupt from the owning client releases park-a1 cleanly.
+        client_a
+            .send_text(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "session.interrupt",
+                    "params": { "session_id": "sess-a1" }
+                })
+                .to_string(),
+            )
+            .await;
+        let _ = ws_responses(&mut client_a, &[11]).await;
         drop(client_a);
         assert_eq!(
             timeout(Duration::from_secs(2), dropped_rx.recv())

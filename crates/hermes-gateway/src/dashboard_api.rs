@@ -633,27 +633,14 @@ fn validate_memory_tags(raw_tags: Vec<String>) -> Result<Vec<String>, Response> 
     Ok(tags)
 }
 
-async fn enforce_managed_write(state: &RuntimeState) -> Result<(), Response> {
-    let Some(hermes_home) = state.hermes_home.clone() else {
-        return Err(crate::server::error_response(
-            StatusCode::CONFLICT,
-            "unable to verify managed lock state",
-        ));
-    };
-    match crate::server::run_blocking_storage(&state.storage_permits, move || {
-        let pinned_env_keys = HashSet::new();
-        Ok(check_managed_write_allowed(
-            &hermes_home,
-            &pinned_env_keys,
-            None,
-        ))
-    })
-    .await
-    {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err((status, message))) => Err(crate::server::error_response(status, message)),
-        Err(error) => Err(store_failure(&error)),
+fn enforce_managed_write(state: &RuntimeState) -> Result<(), Response> {
+    if state.hermes_home.is_none() {
+        return Err(crate::server::GatewayWriteRefusal::ManagedStateUnknown.http_response());
     }
+    if let Err(refusal) = state.check_write_allowed() {
+        return Err(refusal.http_response());
+    }
+    Ok(())
 }
 
 fn store_failure(error: &HermesError) -> Response {
@@ -919,7 +906,7 @@ async fn set_session_model(
         Ok(session_id) => session_id,
         Err(response) => return response,
     };
-    if let Err(response) = enforce_managed_write(&state).await {
+    if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
     let Ok(request) = serde_json::from_slice::<SetSessionModelRequest>(&body) else {
@@ -971,7 +958,7 @@ async fn deliver_detached_result(
         Ok(session_id) => session_id,
         Err(response) => return response,
     };
-    if let Err(response) = enforce_managed_write(&state).await {
+    if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
     let Ok(request) = serde_json::from_slice::<DeliverDetachedResultRequest>(&body) else {
@@ -1043,7 +1030,7 @@ async fn prepare_session_action(
         ));
     }
     let session_id = parse_session_id(id)?;
-    enforce_managed_write(state).await?;
+    enforce_managed_write(state)?;
     let Ok(turn_permit) = Arc::clone(&state.turn_permits).try_acquire_owned() else {
         return Err(crate::server::error_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1631,14 +1618,10 @@ async fn delete_session(
         Ok(session_id) => session_id,
         Err(response) => return response,
     };
-    if let Err(response) = enforce_managed_write(&state).await {
+    if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
-    let store = Arc::clone(&state.store);
-    let deleted = crate::server::run_blocking_storage(&state.storage_permits, move || {
-        store.delete_session(&session_id)
-    })
-    .await;
+    let deleted = crate::server::delete_session_with_cleanup(&state, &session_id).await;
     match deleted {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => crate::server::error_response(StatusCode::NOT_FOUND, "Session not found"),
@@ -1704,7 +1687,7 @@ async fn fork_session(
         Ok(source_id) => source_id,
         Err(response) => return response,
     };
-    if let Err(response) = enforce_managed_write(&state).await {
+    if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
     let title = if body.is_empty() {
@@ -1762,7 +1745,7 @@ async fn list_jobs(State(state): State<Arc<RuntimeState>>) -> Response {
 }
 
 async fn create_job(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
-    if let Err(response) = enforce_managed_write(&state).await {
+    if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
     let Ok(request) = serde_json::from_slice::<CreateJobRequest>(&body) else {
@@ -1802,7 +1785,7 @@ async fn delete_job(
     if let Err(response) = validate_job_id(&id) {
         return response;
     }
-    if let Err(response) = enforce_managed_write(&state).await {
+    if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
     let cron = Arc::clone(&state.cron);
@@ -1970,7 +1953,7 @@ async fn search_memory(
 }
 
 async fn upsert_memory(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
-    if let Err(response) = enforce_managed_write(&state).await {
+    if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
     let Ok(request) = serde_json::from_slice::<UpsertMemoryRequest>(&body) else {
@@ -2032,7 +2015,7 @@ async fn delete_memory(
         Ok(key) => key,
         Err(response) => return response,
     };
-    if let Err(response) = enforce_managed_write(&state).await {
+    if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
     let store = Arc::clone(&state.store);
@@ -2084,7 +2067,7 @@ async fn set_job_enabled(state: Arc<RuntimeState>, id: String, enabled: bool) ->
     if let Err(response) = validate_job_id(&id) {
         return response;
     }
-    if let Err(response) = enforce_managed_write(&state).await {
+    if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
     let cron = Arc::clone(&state.cron);
@@ -2112,7 +2095,7 @@ async fn run_job(
     if let Err(response) = validate_job_id(&id) {
         return response;
     }
-    if let Err(response) = enforce_managed_write(&state).await {
+    if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
     let Ok(_turn_permit) = Arc::clone(&state.turn_permits).try_acquire_owned() else {
@@ -2825,11 +2808,17 @@ mod files_api {
         Ok(profiles)
     }
 
-    /// Enforce the managed-installation write lock for one files mutation.
+    /// Enforce the shared managed/drain write guard for one files mutation.
     async fn enforce_files_write_guard(
         state: &RuntimeState,
         workspace_root: &Path,
     ) -> Result<(), FilesFailure> {
+        if let Err(refusal) = state.check_write_allowed() {
+            return Err(FilesFailure::Status(
+                refusal.status_code(),
+                refusal.message(),
+            ));
+        }
         let hermes_home = state.hermes_home.clone().or_else(|| {
             state
                 .agent
