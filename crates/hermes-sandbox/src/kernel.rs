@@ -1426,6 +1426,7 @@ mod tests {
     #[cfg(unix)]
     struct CwdRestore(PathBuf);
 
+    #[cfg(unix)]
     impl Drop for CwdRestore {
         fn drop(&mut self) {
             if let Err(err) = std::env::set_current_dir(&self.0)

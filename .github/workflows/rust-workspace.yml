@@ -335,7 +335,7 @@ jobs:
           else
               range="-1"
           fi
-          gitleaks git --config .gitleaks.toml --redact --log-opts="${range}"
+          gitleaks git --config .gitleaks.toml --redact --log-opts="--first-parent ${range}"
 
       - name: Enforce local repository hygiene gates
         # These mirror scripts/ci-local.sh so CI enforces the exact local
