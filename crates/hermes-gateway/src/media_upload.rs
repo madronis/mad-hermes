@@ -13,6 +13,7 @@
 //! scripts, and HTML/SVG/XML markup are refused instead of being downgraded to
 //! a document upload.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -201,6 +202,23 @@ impl PinnedMediaAttachment {
 /// Reject every filesystem error without disclosing canonical host paths.
 fn pinned_media_open_error() -> HermesError {
     HermesError::Security("pinned media attachment could not be opened safely".to_owned())
+}
+
+/// Re-apply the active policy to a pinned canonical path before using its bytes.
+fn validate_pinned_path_policy(
+    canonical_path: &Path,
+    policy: &OutboundSafetyPolicy,
+) -> HermesResult<()> {
+    let read_path = policy
+        .check_read_path(canonical_path)
+        .map_err(|_| pinned_media_open_error())?;
+    let outbound_path = policy
+        .check_outbound_upload(&read_path)
+        .map_err(|_| pinned_media_open_error())?;
+    if outbound_path != canonical_path {
+        return Err(pinned_media_open_error());
+    }
+    Ok(())
 }
 
 /// Locate an absolute attachment below the canonical form of `trusted_root`.
@@ -436,38 +454,91 @@ const REJECTED_BINARY_PREFIXES: [&[u8]; 11] = [
 ];
 
 /// Active markup fragments rejected case-insensitively anywhere in a payload.
-const FORBIDDEN_MARKUP: [&[u8]; 21] = [
+const FORBIDDEN_MARKUP: [&[u8]; 6] = [
     b"<!doctype",
-    b"<html",
-    b"<head",
-    b"<body",
-    b"<script",
-    b"<svg",
-    b"<xml",
     b"<?xml",
-    b"<iframe",
-    b"<object",
-    b"<embed",
-    b"<img",
-    b"<math",
-    b"<style",
-    b"<link",
-    b"<meta",
-    b"<form",
+    b"<!--",
     b"javascript:",
     b"vbscript:",
     b"data:text/html",
-    b"<base",
+];
+
+/// HTML tag names rejected when they open a real tag or a bare fragment.
+///
+/// Each name is matched after `<` only when the next byte is a tag boundary,
+/// so `<baseline>` is ordinary text while `<base href=...>` is markup.
+const FORBIDDEN_TAG_NAMES: &[&[u8]] = &[
+    b"html",
+    b"head",
+    b"body",
+    b"script",
+    b"svg",
+    b"xml",
+    b"iframe",
+    b"object",
+    b"embed",
+    b"img",
+    b"math",
+    b"style",
+    b"link",
+    b"meta",
+    b"form",
+    b"base",
+    b"details",
+    b"video",
+    b"audio",
+    b"source",
+    b"marquee",
+    b"template",
+    b"noscript",
+    b"applet",
+    b"input",
+    b"button",
+    b"textarea",
+    b"select",
+    b"title",
 ];
 
 /// Inline HTML event handlers rejected when followed by optional whitespace and `=`.
-const HTML_EVENT_HANDLERS: [&[u8]; 34] = [
+///
+/// These names are unambiguous browser handlers, so they are refused even in a
+/// bare fragment without a surrounding tag.
+const KNOWN_HTML_EVENT_HANDLERS: &[&[u8]] = &[
     b"onabort",
+    b"onafterprint",
+    b"onanimationcancel",
+    b"onanimationend",
+    b"onanimationiteration",
+    b"onanimationstart",
+    b"onauxclick",
+    b"onbeforecopy",
+    b"onbeforecut",
+    b"onbeforeinput",
+    b"onbeforematch",
+    b"onbeforepaste",
+    b"onbeforeprint",
+    b"onbeforetoggle",
+    b"onbeforeunload",
     b"onblur",
+    b"oncancel",
+    b"oncanplay",
+    b"oncanplaythrough",
     b"onchange",
     b"onclick",
+    b"onclose",
+    b"oncompositionend",
+    b"oncompositionstart",
+    b"oncompositionupdate",
+    b"oncontextlost",
     b"oncontextmenu",
+    b"oncontextrestored",
+    b"oncopy",
+    b"oncuechange",
+    b"oncut",
     b"ondblclick",
+    b"ondevicemotion",
+    b"ondeviceorientation",
+    b"ondeviceorientationabsolute",
     b"ondrag",
     b"ondragend",
     b"ondragenter",
@@ -475,14 +546,34 @@ const HTML_EVENT_HANDLERS: [&[u8]; 34] = [
     b"ondragover",
     b"ondragstart",
     b"ondrop",
+    b"ondurationchange",
+    b"onemptied",
+    b"onended",
     b"onerror",
     b"onfocus",
+    b"onfocusin",
+    b"onfocusout",
+    b"onformdata",
+    b"onfreeze",
+    b"onfullscreenchange",
+    b"onfullscreenerror",
+    b"ongamepadconnected",
+    b"ongamepaddisconnected",
+    b"ongotpointercapture",
+    b"onhashchange",
     b"oninput",
     b"oninvalid",
     b"onkeydown",
     b"onkeypress",
     b"onkeyup",
+    b"onlanguagechange",
     b"onload",
+    b"onloadeddata",
+    b"onloadedmetadata",
+    b"onloadstart",
+    b"onlostpointercapture",
+    b"onmessage",
+    b"onmessageerror",
     b"onmousedown",
     b"onmouseenter",
     b"onmouseleave",
@@ -490,18 +581,72 @@ const HTML_EVENT_HANDLERS: [&[u8]; 34] = [
     b"onmouseout",
     b"onmouseover",
     b"onmouseup",
+    b"onmousewheel",
+    b"onoffline",
+    b"ononline",
+    b"onpagehide",
+    b"onpagereveal",
+    b"onpageshow",
+    b"onpageswap",
+    b"onpaste",
+    b"onpause",
+    b"onplay",
+    b"onplaying",
+    b"onpointercancel",
+    b"onpointerdown",
+    b"onpointerenter",
+    b"onpointerleave",
+    b"onpointermove",
+    b"onpointerout",
+    b"onpointerover",
+    b"onpointerrawupdate",
+    b"onpointerup",
+    b"onpopstate",
+    b"onprogress",
+    b"onratechange",
+    b"onreadystatechange",
+    b"onrejectionhandled",
     b"onreset",
+    b"onresize",
+    b"onresume",
     b"onscroll",
+    b"onscrollend",
+    b"onsecuritypolicyviolation",
+    b"onseeked",
+    b"onseeking",
     b"onselect",
+    b"onslotchange",
+    b"onstalled",
+    b"onstorage",
     b"onsubmit",
+    b"onsuspend",
+    b"ontimeupdate",
+    b"ontoggle",
+    b"ontouchcancel",
+    b"ontouchend",
+    b"ontouchmove",
     b"ontouchstart",
+    b"ontransitioncancel",
+    b"ontransitionend",
+    b"ontransitionrun",
+    b"ontransitionstart",
+    b"onunhandledrejection",
+    b"onunload",
+    b"onvisibilitychange",
+    b"onvolumechange",
+    b"onwaiting",
+    b"onwebkitanimationend",
+    b"onwebkitanimationiteration",
+    b"onwebkitanimationstart",
+    b"onwebkittransitionend",
     b"onwheel",
 ];
 
 /// Filename extensions that can be opened as active web or script content.
-const ACTIVE_SCRIPT_EXTENSIONS: [&str; 18] = [
+const ACTIVE_SCRIPT_EXTENSIONS: [&str; 31] = [
     "html", "htm", "xhtml", "svg", "xml", "js", "mjs", "cjs", "sh", "bash", "zsh", "ps1", "bat",
-    "cmd", "exe", "dll", "so", "dylib",
+    "cmd", "exe", "dll", "so", "dylib", "py", "vbs", "hta", "wsf", "shtml", "mht", "mhtml", "jar",
+    "msi", "scr", "php", "jsp", "aspx",
 ];
 
 /// Media class carried by one Telegram Bot API upload call.
@@ -836,9 +981,11 @@ pub fn prepare_telegram_outbound_upload(
 
 /// Prepare one already-pinned attachment without reopening its source path.
 ///
-/// The exact bytes and digest established by [`validate_pinned_media_copy`]
-/// are checked again locally, scanned against the supplied secret scope, and
-/// classified before they can be encoded for transport.
+/// The pinned canonical path is checked again against both the read and
+/// outbound policy rules, then the exact bytes and digest established by
+/// [`validate_pinned_media_copy`] are checked locally, scanned against the
+/// supplied secret scope, and classified before they can be encoded for
+/// transport.
 pub fn prepare_outbound_upload_from_pinned(
     pinned: PinnedMediaAttachment,
     policy: &OutboundSafetyPolicy,
@@ -871,6 +1018,7 @@ fn prepare_outbound_upload_from_pinned_scoped(
             max_bytes,
         }));
     }
+    validate_pinned_path_policy(&pinned.canonical_path, policy)?;
     let scanner = OutboundUploadScanner::with_max_bytes(policy, Some(secrets), max_bytes)?;
     if let Err(rule) = scanner.scan_bytes(pinned.bytes()) {
         return Err(if rule == "payload_too_large" {
@@ -974,7 +1122,7 @@ pub fn classify_telegram_media(bytes: &[u8]) -> HermesResult<(TelegramMediaKind,
     classify_telegram_media_with_filename(bytes, None)
 }
 
-/// Classify verified bytes, applying active-content filename checks to text.
+/// Classify verified bytes, refusing active filename extensions before sniffing.
 pub fn classify_telegram_media_with_filename(
     bytes: &[u8],
     file_name: Option<&str>,
@@ -982,6 +1130,11 @@ pub fn classify_telegram_media_with_filename(
     if bytes.is_empty() {
         return Err(HermesError::Validation(
             "outbound media attachment must not be empty".to_owned(),
+        ));
+    }
+    if has_active_script_extension(file_name) {
+        return Err(HermesError::Security(
+            "outbound media attachment has an active script or markup filename".to_owned(),
         ));
     }
 
@@ -1002,7 +1155,9 @@ pub fn classify_telegram_media_with_filename(
     if FORBIDDEN_MARKUP
         .iter()
         .any(|markup| contains_ascii_ignore_case(trimmed, markup))
+        || contains_forbidden_tag(trimmed)
         || contains_html_event_handler(trimmed)
+        || contains_encoded_active_scheme(trimmed)
     {
         return Err(HermesError::Security(
             "outbound media attachment contains active HTML, SVG, or XML content".to_owned(),
@@ -1046,10 +1201,7 @@ pub fn classify_telegram_media_with_filename(
     if bytes.starts_with(b"PK\x03\x04") {
         return Ok((TelegramMediaKind::Document, "application/zip"));
     }
-    if !bytes.contains(&0)
-        && std::str::from_utf8(bytes).is_ok()
-        && !has_active_script_extension(file_name)
-    {
+    if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
         return Ok((TelegramMediaKind::Document, "text/plain"));
     }
     Err(HermesError::Security(
@@ -1071,29 +1223,410 @@ fn trim_leading_bom_and_whitespace(bytes: &[u8]) -> &[u8] {
     &bytes[start..]
 }
 
-/// Whether any inline HTML event handler is followed by optional whitespace and `=`.
-fn contains_html_event_handler(bytes: &[u8]) -> bool {
-    for handler in HTML_EVENT_HANDLERS {
-        if bytes.len() < handler.len() {
+/// Whether any forbidden tag name opens a real HTML tag.
+fn contains_forbidden_tag(bytes: &[u8]) -> bool {
+    FORBIDDEN_TAG_NAMES
+        .iter()
+        .any(|name| contains_forbidden_tag_name(bytes, name))
+}
+
+/// Whether `<name` opens a tag instead of an inert Rust generic type argument.
+fn contains_forbidden_tag_name(bytes: &[u8], name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let open_len = name.len().saturating_add(1);
+    if bytes.len() < open_len {
+        return false;
+    }
+    for start in 0..=bytes.len().saturating_sub(open_len) {
+        let Some(candidate) = bytes.get(start..start.saturating_add(open_len)) else {
+            continue;
+        };
+        let Some(tag) = candidate.get(1..) else {
+            continue;
+        };
+        if candidate.first() != Some(&b'<') || !tag.eq_ignore_ascii_case(name) {
             continue;
         }
-        for start in 0..=bytes.len().saturating_sub(handler.len()) {
-            let Some(candidate) = bytes.get(start..start.saturating_add(handler.len())) else {
-                continue;
-            };
-            if !candidate.eq_ignore_ascii_case(handler) {
-                continue;
+        let after_name = start.saturating_add(open_len);
+        if !is_html_tag_boundary(bytes.get(after_name).copied()) {
+            continue;
+        }
+        if is_inert_rust_generic_argument(bytes, start, after_name, name) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Whether `byte` terminates an HTML tag name.
+fn is_html_tag_boundary(byte: Option<u8>) -> bool {
+    match byte {
+        None => true,
+        Some(byte) => matches!(
+            byte,
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C | b'>' | b'/'
+        ),
+    }
+}
+
+/// Whether `<Base>` or `<Input>` is a Rust generic argument rather than a tag.
+///
+/// The exemption is limited to the two attribute-less void elements that cannot
+/// run code with zero attributes. It also requires UpperCamelCase spelling, an
+/// identifier byte immediately before `<`, and an immediate `>` after the name,
+/// so any attribute or content turns the fragment back into rejected markup.
+fn is_inert_rust_generic_argument(
+    bytes: &[u8],
+    open: usize,
+    after_name: usize,
+    name: &[u8],
+) -> bool {
+    if !name.eq_ignore_ascii_case(b"base") && !name.eq_ignore_ascii_case(b"input") {
+        return false;
+    }
+    let Some(first) = bytes.get(open.saturating_add(1)) else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    let preceded_by_identifier = open
+        .checked_sub(1)
+        .and_then(|index| bytes.get(index))
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+    preceded_by_identifier && bytes.get(after_name) == Some(&b'>')
+}
+
+/// Exact WHATWG HTML5 tag-attribute states for the most recent start tag.
+///
+/// The states mirror the tokenizer states that parse a start tag before any
+/// element is created, so quoted `>` never closes a tag and unquoted values
+/// treat `=`, `"`, and `'` as ordinary bytes.
+#[derive(Debug, Clone, Copy, Default)]
+enum HtmlTagState {
+    /// Not inside any open HTML start tag.
+    #[default]
+    Outside,
+    /// Reading the tag name after `<`.
+    TagName,
+    /// Before an attribute name, after tag whitespace or `/`.
+    BeforeAttrName,
+    /// Reading an attribute name.
+    AttrName,
+    /// After an attribute name and before `=` or the next attribute.
+    AfterAttrName,
+    /// After `=` and before an attribute value.
+    BeforeAttrValue,
+    /// Inside a double-quoted attribute value.
+    AttrValueDoubleQuoted,
+    /// Inside a single-quoted attribute value.
+    AttrValueSingleQuoted,
+    /// Inside an unquoted attribute value.
+    AttrValueUnquoted,
+}
+
+/// Tag-attribute state for the most recent HTML start tag.
+#[derive(Debug, Default)]
+struct HtmlTagScanState {
+    state: HtmlTagState,
+    generic_handler: bool,
+}
+
+impl HtmlTagScanState {
+    /// Advance one byte and report whether the tag closed with a generic handler.
+    fn advance(&mut self, bytes: &[u8], cursor: usize, starts_tag: bool) -> bool {
+        let Some(byte) = bytes.get(cursor).copied() else {
+            return false;
+        };
+        match self.state {
+            HtmlTagState::Outside => {
+                if byte == b'<' && starts_tag {
+                    self.state = HtmlTagState::TagName;
+                    self.generic_handler = false;
+                }
             }
-            let mut cursor = start.saturating_add(handler.len());
-            while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-                cursor = cursor.saturating_add(1);
+            HtmlTagState::TagName => {
+                if is_html_attribute_whitespace(byte) || byte == b'/' {
+                    self.state = HtmlTagState::BeforeAttrName;
+                } else if byte == b'>' {
+                    return self.close_tag();
+                }
             }
-            if bytes.get(cursor) == Some(&b'=') {
-                return true;
+            HtmlTagState::BeforeAttrName => {
+                if byte == b'>' {
+                    return self.close_tag();
+                }
+                if !is_html_attribute_whitespace(byte) && byte != b'/' {
+                    self.state = HtmlTagState::AttrName;
+                    self.check_generic_handler(bytes, cursor);
+                }
             }
+            HtmlTagState::AttrName => {
+                if is_html_attribute_whitespace(byte) {
+                    self.state = HtmlTagState::AfterAttrName;
+                } else if byte == b'=' {
+                    self.state = HtmlTagState::BeforeAttrValue;
+                } else if byte == b'/' {
+                    self.state = HtmlTagState::BeforeAttrName;
+                } else if byte == b'>' {
+                    return self.close_tag();
+                }
+            }
+            HtmlTagState::AfterAttrName => {
+                if byte == b'=' {
+                    self.state = HtmlTagState::BeforeAttrValue;
+                } else if byte == b'/' {
+                    self.state = HtmlTagState::BeforeAttrName;
+                } else if byte == b'>' {
+                    return self.close_tag();
+                } else if !is_html_attribute_whitespace(byte) {
+                    self.state = HtmlTagState::AttrName;
+                    self.check_generic_handler(bytes, cursor);
+                }
+            }
+            HtmlTagState::BeforeAttrValue => {
+                if byte == b'"' {
+                    self.state = HtmlTagState::AttrValueDoubleQuoted;
+                } else if byte == b'\'' {
+                    self.state = HtmlTagState::AttrValueSingleQuoted;
+                } else if byte == b'>' {
+                    return self.close_tag();
+                } else if !is_html_attribute_whitespace(byte) {
+                    self.state = HtmlTagState::AttrValueUnquoted;
+                }
+            }
+            HtmlTagState::AttrValueDoubleQuoted => {
+                if byte == b'"' {
+                    self.state = HtmlTagState::BeforeAttrName;
+                }
+            }
+            HtmlTagState::AttrValueSingleQuoted => {
+                if byte == b'\'' {
+                    self.state = HtmlTagState::BeforeAttrName;
+                }
+            }
+            HtmlTagState::AttrValueUnquoted => {
+                if byte == b'>' {
+                    return self.close_tag();
+                }
+                if is_html_attribute_whitespace(byte) {
+                    self.state = HtmlTagState::BeforeAttrName;
+                }
+            }
+        }
+        false
+    }
+
+    /// Close the tag and report whether a generic handler was recorded for it.
+    fn close_tag(&mut self) -> bool {
+        self.state = HtmlTagState::Outside;
+        std::mem::take(&mut self.generic_handler)
+    }
+
+    /// Record a generic handler that starts at the first byte of an attribute name.
+    fn check_generic_handler(&mut self, bytes: &[u8], cursor: usize) {
+        if event_handler_name_at(bytes, cursor).is_some() {
+            self.generic_handler = true;
+        }
+    }
+}
+
+/// Whether `byte` is HTML5 ASCII whitespace between tag attributes.
+fn is_html_attribute_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+}
+
+/// Whether any inline HTML event handler is followed by optional whitespace and `=`.
+///
+/// The scan follows the WHATWG HTML5 tag-attribute states, so a `>` inside a
+/// quoted value never ends the tag, `=` and quotes inside an unquoted value are
+/// ordinary bytes, and a quote after an unquoted value does not open a new
+/// quoted value. A generic `on...=` handler is rejected only when it begins an
+/// attribute name in an open tag that later closes with `>`; a start tag
+/// discarded at end of input never creates an element. Known browser handlers
+/// stay rejected even in quoted or unclosed input.
+fn contains_html_event_handler(bytes: &[u8]) -> bool {
+    let mut tag = HtmlTagScanState::default();
+    for cursor in 0..bytes.len() {
+        let Some(byte) = bytes.get(cursor).copied() else {
+            continue;
+        };
+        let starts_tag = byte == b'<' && starts_html_tag(bytes, cursor.saturating_add(1));
+        if tag.advance(bytes, cursor, starts_tag) {
+            return true;
+        }
+        let Some(name) = event_handler_name_at(bytes, cursor) else {
+            continue;
+        };
+        let previous = cursor.checked_sub(1).and_then(|index| bytes.get(index));
+        let known_boundary =
+            previous.is_none_or(|previous| !previous.is_ascii_alphanumeric() && *previous != b'_');
+        if is_known_event_handler_name(name) && known_boundary {
+            return true;
         }
     }
     false
+}
+
+/// Whether `name` is one of the unambiguous browser event handlers.
+fn is_known_event_handler_name(name: &[u8]) -> bool {
+    KNOWN_HTML_EVENT_HANDLERS
+        .iter()
+        .any(|handler| handler.eq_ignore_ascii_case(name))
+}
+
+/// Return the `on...` attribute name when followed by optional whitespace and `=`.
+fn event_handler_name_at(bytes: &[u8], start: usize) -> Option<&[u8]> {
+    let prefix = bytes.get(start..start.checked_add(2)?)?;
+    if !prefix.eq_ignore_ascii_case(b"on") {
+        return None;
+    }
+    let mut cursor = start.checked_add(2)?;
+    let mut name_bytes = 0_usize;
+    while let Some(byte) = bytes.get(cursor) {
+        if !byte.is_ascii_alphabetic() || name_bytes == 32 {
+            break;
+        }
+        name_bytes = name_bytes.saturating_add(1);
+        cursor = cursor.saturating_add(1);
+    }
+    if name_bytes < 2 {
+        return None;
+    }
+    let name_end = cursor;
+    while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+        cursor = cursor.saturating_add(1);
+    }
+    if bytes.get(cursor) != Some(&b'=') {
+        return None;
+    }
+    bytes.get(start..name_end)
+}
+
+/// Whether the byte after `<` starts an HTML tag rather than a comparison.
+fn starts_html_tag(bytes: &[u8], cursor: usize) -> bool {
+    bytes
+        .get(cursor)
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(*byte, b'/' | b'!' | b'?'))
+}
+
+/// Whether literal or encoded ASCII controls hide an active URL scheme.
+fn contains_encoded_active_scheme(bytes: &[u8]) -> bool {
+    const ACTIVE_URL_SCHEMES: [&[u8]; 3] = [b"javascript:", b"vbscript:", b"data:text/html"];
+    let canonical = canonicalize_active_scheme_candidates(bytes);
+    ACTIVE_URL_SCHEMES
+        .iter()
+        .any(|scheme| contains_ascii_ignore_case(canonical.as_ref(), scheme))
+}
+
+/// Placeholder kept for a decoded character reference outside ASCII.
+///
+/// It cannot match a byte of an ASCII URL scheme, so a non-ASCII reference keeps
+/// `java&#19968;script:` from collapsing into `javascript:`.
+const NON_ASCII_REFERENCE_PLACEHOLDER: u8 = 0xFF;
+
+/// Decode character references and drop ASCII controls that URL parsers ignore.
+///
+/// Browsers remove ASCII tab, LF, and CR before parsing a URL and tolerate other
+/// C0 controls in a scheme candidate. The pass runs for every payload, not only
+/// payloads that contain `&`, so literal whitespace cannot split a scheme.
+/// Non-ASCII references keep a placeholder byte instead of vanishing, so they
+/// cannot rejoin the bytes around them into an active scheme.
+fn canonicalize_active_scheme_candidates(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if !bytes
+        .iter()
+        .any(|byte| *byte == b'&' || byte.is_ascii_control())
+    {
+        return Cow::Borrowed(bytes);
+    }
+    let mut canonical = Vec::with_capacity(bytes.len());
+    let mut cursor = 0_usize;
+    while let Some(byte) = bytes.get(cursor) {
+        if *byte == b'&' {
+            if let Some((value, next)) = parse_html_character_reference(bytes, cursor) {
+                if value > 0x7F {
+                    canonical.push(NON_ASCII_REFERENCE_PLACEHOLDER);
+                } else if let Ok(ascii) = u8::try_from(value)
+                    && !ascii.is_ascii_control()
+                {
+                    canonical.push(ascii);
+                }
+                cursor = next;
+                continue;
+            }
+            canonical.push(b'&');
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        if !byte.is_ascii_control() {
+            canonical.push(*byte);
+        }
+        cursor = cursor.saturating_add(1);
+    }
+    Cow::Owned(canonical)
+}
+
+/// Parse one numeric or supported named character reference.
+///
+/// Numeric references skip any number of leading zeroes before the significant
+/// digit cap, matching HTML5's arbitrary-length references without overflow.
+fn parse_html_character_reference(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut cursor = start.checked_add(1)?;
+    if bytes.get(cursor) == Some(&b'#') {
+        cursor = cursor.checked_add(1)?;
+        let radix = match bytes.get(cursor) {
+            Some(byte) if matches!(*byte, b'x' | b'X') => {
+                cursor = cursor.checked_add(1)?;
+                16_u32
+            }
+            _ => 10_u32,
+        };
+        let significant_limit = if radix == 16 { 6_usize } else { 7_usize };
+        let mut saw_zero = false;
+        while bytes.get(cursor) == Some(&b'0') {
+            saw_zero = true;
+            cursor = cursor.checked_add(1)?;
+        }
+        let mut value = 0_u32;
+        let mut digits = 0_usize;
+        while let Some(byte) = bytes.get(cursor) {
+            if *byte == b';' {
+                return (digits > 0 || saw_zero).then_some((value, cursor.saturating_add(1)));
+            }
+            let digit = match (*byte, radix) {
+                (b'0'..=b'9', 10 | 16) => u32::from((*byte).saturating_sub(b'0')),
+                (b'a'..=b'f', 16) => u32::from((*byte).saturating_sub(b'a')).saturating_add(10),
+                (b'A'..=b'F', 16) => u32::from((*byte).saturating_sub(b'A')).saturating_add(10),
+                _ => return (digits > 0 || saw_zero).then_some((value, cursor)),
+            };
+            if digits >= significant_limit {
+                value = u32::MAX;
+            } else {
+                value = value.saturating_mul(radix).saturating_add(digit);
+                digits = digits.saturating_add(1);
+            }
+            cursor = cursor.saturating_add(1);
+        }
+        return (digits > 0 || saw_zero).then_some((value, cursor));
+    }
+    for (name, value) in [
+        (b"colon".as_slice(), b':'),
+        (b"tab".as_slice(), b'\t'),
+        (b"newline".as_slice(), b'\n'),
+    ] {
+        let end = cursor.checked_add(name.len())?;
+        if bytes
+            .get(cursor..end)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
+            && bytes.get(end) == Some(&b';')
+        {
+            return Some((u32::from(value), end.saturating_add(1)));
+        }
+    }
+    None
 }
 
 /// Whether a filename carries an active web or script extension.
@@ -1143,13 +1676,15 @@ fn is_opus_ogg(bytes: &[u8]) -> bool {
     payload.len() >= packet_len && payload.starts_with(b"OpusHead")
 }
 
-/// Whether `bytes` begins with a raw MPEG audio frame header.
+/// Whether `bytes` begins with a complete, valid MPEG audio frame header.
 fn is_mpeg_audio_frame(bytes: &[u8]) -> bool {
-    bytes.len() >= 2
+    bytes.len() >= 4
         && bytes[0] == 0xFF
         && (bytes[1] & 0xE0) == 0xE0
         && (bytes[1] & 0x18) != 0x08
         && (bytes[1] & 0x06) != 0
+        && !matches!(bytes[2] & 0xF0, 0x00 | 0xF0)
+        && (bytes[2] & 0x0C) != 0x0C
 }
 
 /// Whether `bytes` is an ISO base media file carrying an M4A audio brand.
@@ -1234,7 +1769,7 @@ pub struct MultipartBody {
 
 /// Encode one multipart body with an injected, deterministic boundary.
 ///
-/// The boundary is validated against RFC 2046 `bchars` before use, every field
+/// The boundary is validated as a safe HTTP token before use, every field
 /// name must be a non-empty token, every field value is refused when it carries
 /// CR, LF, or NUL, and the attachment payload is refused when it already
 /// contains the boundary so a caller cannot smuggle extra parts.
@@ -1320,29 +1855,12 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-/// Validate one multipart boundary against the RFC 2046 `bcharsnospace` subset.
+/// Validate one boundary against the safe HTTP token character subset.
 fn validate_boundary(boundary: &str) -> HermesResult<()> {
     let valid = !boundary.is_empty()
         && boundary.len() <= MAX_BOUNDARY_CHARS
-        && !boundary.ends_with(' ')
         && boundary.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'\''
-                        | b'('
-                        | b')'
-                        | b'+'
-                        | b'_'
-                        | b','
-                        | b'-'
-                        | b'.'
-                        | b'/'
-                        | b':'
-                        | b'='
-                        | b'?'
-                        | b' '
-                )
+            byte.is_ascii_alphanumeric() || matches!(byte, b'\'' | b'.' | b'_' | b'+' | b'-')
         });
     if valid {
         Ok(())
@@ -1480,6 +1998,10 @@ mod tests {
             (TelegramMediaKind::Document, "application/pdf")
         );
         assert_eq!(
+            classify_telegram_media(&[0xFF, 0xFB, 0x90, 0x64]).unwrap(),
+            (TelegramMediaKind::Audio, "audio/mpeg")
+        );
+        assert_eq!(
             classify_telegram_media(b"synthetic plain text").unwrap(),
             (TelegramMediaKind::Document, "text/plain")
         );
@@ -1499,6 +2021,9 @@ mod tests {
         assert!(classify_telegram_media(b"click <a onclick = \"x()\">here</a>").is_err());
         assert!(classify_telegram_media(b"fetch(\"JAVASCRIPT:alert(1)\")").is_err());
         assert!(classify_telegram_media(b"data:text/html,<h1>x</h1>").is_err());
+        assert!(classify_telegram_media(b"<base>").is_err());
+        assert!(classify_telegram_media(b"<base href=\"https://example.invalid/\">").is_err());
+        assert!(classify_telegram_media(b"<title>plain</title>").is_err());
         let mut polyglot = png_bytes();
         polyglot.extend_from_slice(b"<script>alert(1)</script>");
         assert!(classify_telegram_media(&polyglot).is_err());
@@ -1516,6 +2041,300 @@ mod tests {
                 .unwrap(),
             (TelegramMediaKind::Document, "text/plain")
         );
+    }
+
+    #[test]
+    fn classify_rejects_active_extensions_before_magic_byte_matching() {
+        for extension in ACTIVE_SCRIPT_EXTENSIONS {
+            let file_name = format!("PAYLOAD.{} .", extension.to_ascii_uppercase());
+            assert!(
+                classify_telegram_media_with_filename(b"synthetic plain text", Some(&file_name))
+                    .is_err(),
+                "{file_name}"
+            );
+        }
+
+        let gif = b"GIF89a-synthetic-polyglot";
+        let pdf = b"%PDF-1.7 synthetic polyglot";
+        let zip = b"PK\x03\x04synthetic-polyglot";
+        let mpeg = [0xFF_u8, 0xFB, 0x90, 0x64];
+        for (bytes, file_name) in [
+            (gif.as_slice(), "payload.exe"),
+            (pdf.as_slice(), "xss.html"),
+            (zip.as_slice(), "evil.svg"),
+            (mpeg.as_slice(), "payload.py"),
+        ] {
+            assert!(classify_telegram_media(bytes).is_ok(), "{file_name}");
+            assert!(
+                classify_telegram_media_with_filename(bytes, Some(file_name)).is_err(),
+                "{file_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_rejects_generic_event_handlers_and_encoded_schemes() {
+        for payload in [
+            b"<details open ontoggle=alert(1)>".as_slice(),
+            b"<video src=x oncanplay=alert(1)>",
+            b"<x ontoggle=alert(1)>",
+            b"<x oncanplay=alert(1)>",
+            b"<x onpointerenter=alert(1)>",
+            b"<x onfrobnicate=alert(1)>",
+            b"<x/onload=alert(1)>",
+            b"<x\"onfocus=alert(1)>",
+            b"<x'onblur = alert(1)>",
+            b"plain text ONTOGGLE = alert(1)",
+            b"onerror=alert(1)",
+            b"onload = alert(1)",
+            b"<a href=\"&#106;avascript:alert(1)\">x</a>",
+            b"<a href=\"&#106avascript:alert(1)\">x</a>",
+            b"<a href=\"&#x6A;avascript:alert(1)\">x</a>",
+            b"<a href=\"java&#115;cript&#58;alert(1)\">x</a>",
+            b"<a href=\"javascript&colon;alert(1)\">x</a>",
+            b"<a href=\"java&Tab;script&colon;alert(1)\">x</a>",
+            b"<a href=\"java&#x0A;script&#58;alert(1)\">x</a>",
+            b"<a href=\"vb&#x73;cript:alert(1)\">x</a>",
+            b"<a href=\"data&#58;text/html,<h1>x</h1>\">x</a>",
+        ] {
+            assert!(
+                classify_telegram_media(payload).is_err(),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_rejects_overlong_numeric_character_references() {
+        for payload in [
+            b"<a href=\"&#000000106;avascript&colon;alert(1)\">x</a>".as_slice(),
+            b"<a href=\"&#x0000006a;avascript:alert(1)\">x</a>",
+            b"<a href=\"&#X0000006A;avascript&colon;alert(1)\">x</a>",
+            b"<a href=\"&#000000000000106;avascript:alert(1)\">x</a>",
+            b"&#000000000000000000000000106;avascript:alert(1)",
+        ] {
+            assert!(
+                classify_telegram_media(payload).is_err(),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_rejects_literal_ascii_controls_in_active_schemes() {
+        for payload in [
+            b"<a href=\"java\nscript:alert(1)\">x</a>".as_slice(),
+            b"<a href=\"java\tscript:alert(1)\">x</a>",
+            b"<a href=\"java\r\nscript:alert(1)\">x</a>",
+            b"<a href=\"vb\nscript:alert(1)\">x</a>",
+            b"<a href=\"data:\ntext/html,<h1>x</h1>\">x</a>",
+            b"<a href=\"java\x01script:alert(1)\">x</a>",
+            b"java\nscript:alert(1)",
+            b"data:\r\ntext/html,<h1>x</h1>",
+        ] {
+            assert!(
+                classify_telegram_media(payload).is_err(),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_rejects_handlers_after_quoted_angle_brackets() {
+        for payload in [
+            b"<div foo=\">\" onscrollsnapchange=alert(1)></div>".as_slice(),
+            b"<div foo='>' onscrollsnapchange=alert(1)></div>",
+            b"<div a='\"' foo=\">\" onscrollsnapchange=alert(1)></div>",
+        ] {
+            assert!(
+                classify_telegram_media(payload).is_err(),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+        for payload in [
+            b"<div data-query=\"a>b\">plain</div>".as_slice(),
+            b"<div title='>' data-note=\"a>b\">plain</div>",
+            b"a > b and c < d stay prose",
+        ] {
+            assert_eq!(
+                classify_telegram_media(payload).unwrap(),
+                (TelegramMediaKind::Document, "text/plain"),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_rejects_handlers_after_unquoted_attribute_values() {
+        for payload in [
+            b"<div foo=x=\" onscrollsnapchange=alert(1)></div>".as_slice(),
+            b"<div foo=x=' onscrollsnapchange=alert(1)></div>",
+            b"<div foo=\"a\"onscrollsnapchange=alert(1)></div>",
+            b"<div a=\"\"b=\">\" onscrollsnapchange=alert(1)></div>",
+            b"<div foo=\">\" onscrollsnapchange=alert(1)></div>",
+            b"<div foo=\"<bar\" onscrollsnapchange=alert(1)></div>",
+            b"<a <b onscrollsnapchange=alert(1)>",
+            b"<img src=x onerror=alert(1)>",
+            b"<x onerror=alert(1)",
+        ] {
+            assert!(
+                classify_telegram_media(payload).is_err(),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_rejects_active_tags_behind_identifier_prefixes() {
+        for payload in [
+            b"x<style>body{display:none}</style>".as_slice(),
+            b"x<script>alert(1)</script>",
+            b"x<svg><circle/></svg>",
+            b"x<iframe>",
+            b"x<object>",
+            b"x<embed>",
+            b"x<math><mi>x</mi></math>",
+            b"x<applet>",
+            b"x<form>",
+            b"x<meta>",
+            b"x<link>",
+            b"<base href=\"https://evil.example\">",
+            b"<input onfocus=alert(1)>",
+            b"Vec<Base href=\"https://evil.example\">",
+            b"Box<Source>",
+            b"Vec<Title>",
+            b"std::vec::Vec<Html>",
+        ] {
+            assert!(
+                classify_telegram_media(payload).is_err(),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+        for payload in [
+            b"Vec<Base>".as_slice(),
+            b"Option<Input>",
+            b"Result<Vec<Base>, Option<Input>>",
+        ] {
+            assert_eq!(
+                classify_telegram_media(payload).unwrap(),
+                (TelegramMediaKind::Document, "text/plain"),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_rejects_unknown_handlers_only_in_closed_tags() {
+        for payload in [
+            b"fn f(a: bool, b: bool) { if a<b { let once = true; } }".as_slice(),
+            b"if left<right { let online = true; }",
+            b"while low<high { count = count + 1; }",
+        ] {
+            assert_eq!(
+                classify_telegram_media(payload).unwrap(),
+                (TelegramMediaKind::Document, "text/plain"),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+        for payload in [
+            b"<div foo=\">\" onscrollsnapchange=alert(1)></div>".as_slice(),
+            b"<div onscrollsnapchange=alert(1)>",
+            b"<img onerror=alert(1)",
+            b"<x onerror=alert(1)",
+            b"<x onfrobnicate=alert(1)>",
+        ] {
+            assert!(
+                classify_telegram_media(payload).is_err(),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_preserves_non_ascii_references_in_scheme_candidates() {
+        for payload in [
+            b"java&#19968;script: plain text".as_slice(),
+            b"java&#x4E00;script: plain text",
+            b"caf&#233; and java&#x1F600;script: are prose",
+        ] {
+            assert_eq!(
+                classify_telegram_media(payload).unwrap(),
+                (TelegramMediaKind::Document, "text/plain"),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+        for payload in [
+            b"<a href=\"jav&#97;script:alert(1)\">x</a>".as_slice(),
+            b"java&#0;script:alert(1)",
+            b"java&#127;script:alert(1)",
+            b"<a href=\"java&#115;cript&#58;alert(1)\">x</a>",
+        ] {
+            assert!(
+                classify_telegram_media(payload).is_err(),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_accepts_benign_plain_text_and_code() {
+        for payload in [
+            b"a < b".as_slice(),
+            b"1 < 2",
+            b"Vec<T>",
+            b"Vec<Base>",
+            b"Option<Input>",
+            b"Box<Dynamic>",
+            b"Vec<Element>",
+            b"Result<Option<Base>>",
+            b"std::vec::Vec<Widget>",
+            b"<baseline>plain baseline text</baseline>",
+            b"fn less<T: Ord>(a: T, b: T) -> bool { a < b }",
+            b"fn f() { let online = true; }",
+            b"numeric tail &#000000000000000000000000000000000000; stays text",
+            b"prose without markup, attributes, or schemes",
+            b"log line: status=ok duration=12ms",
+            b"markdown\n\n- item\n- `Vec<T>`\n- 1 < 2",
+        ] {
+            assert_eq!(
+                classify_telegram_media(payload).unwrap(),
+                (TelegramMediaKind::Document, "text/plain"),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_requires_a_complete_valid_mpeg_audio_header() {
+        let valid = [0xFF_u8, 0xFB, 0x90, 0x64];
+        assert_eq!(
+            classify_telegram_media(&valid).unwrap(),
+            (TelegramMediaKind::Audio, "audio/mpeg")
+        );
+        let invalid: [&[u8]; 6] = [
+            &[0xFF, 0xFB],
+            &[0xFF, 0xFB, 0x00, 0x00],
+            &[0xFF, 0xFB, 0xF0, 0x00],
+            &[0xFF, 0xEA, 0x90, 0x00],
+            &[0xFF, 0xF8, 0x90, 0x00],
+            &[0xFF, 0xFB, 0x9C, 0x00],
+        ];
+        for invalid in invalid {
+            assert!(classify_telegram_media(invalid).is_err(), "{invalid:02X?}");
+        }
     }
 
     #[test]
@@ -1671,6 +2490,25 @@ mod tests {
         let newline = encode_telegram_multipart_with_boundary(&fields, "photo", &upload, "a\r\nb");
         assert!(newline.is_err());
 
+        let safe =
+            encode_telegram_multipart_with_boundary(&fields, "photo", &upload, "Safe'._+-123")
+                .unwrap();
+        assert_eq!(
+            safe.content_type,
+            "multipart/form-data; boundary=Safe'._+-123"
+        );
+
+        for boundary in [
+            "part 1", "part=1", "part/1", "part(1)", "part)1", "part<1", "part>1", "part@1",
+            "part,1", "part;1", "part:1", "part\\1", "part[1]", "part]1", "part?1", "part\t1",
+        ] {
+            assert!(
+                encode_telegram_multipart_with_boundary(&fields, "photo", &upload, boundary)
+                    .is_err(),
+                "{boundary:?}"
+            );
+        }
+
         let mut collision = png_bytes();
         collision.extend_from_slice(b"synthetic-boundary");
         let collision_path = workspace.join("collision.png");
@@ -1825,9 +2663,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prepare_pinned_upload_accepts_an_unchanged_allowed_path() {
+        let (directory, _policy, _secrets, _workspace) = fixture();
+        let home = directory.path().join("home");
+        let allowed_root = home.join("uploads");
+        std::fs::create_dir_all(&allowed_root).unwrap();
+        let path = allowed_root.join("pinned.txt");
+        std::fs::write(&path, b"allowed pinned bytes").unwrap();
+        let policy = OutboundSafetyPolicy::new([home], [directory.path().join("home/.hermes")]);
+        let pinned =
+            validate_pinned_media_copy_with_policy(&path, &allowed_root, &policy, 1_024).unwrap();
+        let guard = OutboundMediaGuard::new(policy, Arc::new(SecretScope::in_memory()), None);
+        let upload = guard.prepare_pinned_upload(pinned).unwrap();
+        assert_eq!(upload.bytes(), b"allowed pinned bytes");
+        assert_eq!(upload.filename(), "pinned.txt");
+    }
+
+    #[test]
+    fn prepare_pinned_upload_rechecks_the_guard_policy() {
+        let (directory, _policy, secrets, _workspace) = fixture();
+        let home = directory.path().join("home");
+        let permissive_root = home.join(".ssh");
+        std::fs::create_dir_all(&permissive_root).unwrap();
+        let path = permissive_root.join("pinned.txt");
+        std::fs::write(&path, b"permissively pinned benign bytes").unwrap();
+        let permissive =
+            OutboundSafetyPolicy::new([permissive_root.clone()], std::iter::empty::<PathBuf>());
+        let pinned =
+            validate_pinned_media_copy_with_policy(&path, &permissive_root, &permissive, 1_024)
+                .unwrap();
+
+        let restricted = OutboundSafetyPolicy::new([home.clone()], [home.join(".hermes")]);
+        let guard =
+            OutboundMediaGuard::new(restricted.clone(), Arc::new(SecretScope::in_memory()), None);
+        let error = guard.prepare_pinned_upload(pinned.clone()).unwrap_err();
+        let rendered = error.to_string();
+        assert!(!rendered.contains("pinned.txt"), "{rendered}");
+        assert!(
+            !rendered.contains(&home.display().to_string()),
+            "{rendered}"
+        );
+        assert!(prepare_outbound_upload_from_pinned(pinned, &restricted, &secrets, 1_024).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
-    fn pinned_media_preparation_survives_source_delete_and_relink() {
+    fn pinned_media_preparation_rejects_source_delete_and_relink() {
         let (_directory, policy, secrets, workspace) = fixture();
         let source = workspace.join("mounted.txt");
         let original = b"originally pinned benign bytes";
@@ -1842,14 +2724,21 @@ mod tests {
         std::fs::write(&replacement, b"replacement bytes must not be uploaded").unwrap();
         std::fs::remove_file(&source).unwrap();
         std::os::unix::fs::symlink(&replacement, &source).unwrap();
-        let upload = prepare_outbound_upload_from_pinned(pinned, &policy, &secrets, 1_024).unwrap();
-        assert_eq!(upload.bytes(), original);
-        assert_eq!(upload.filename(), "mounted.txt");
+        assert_eq!(pinned.read_pinned_bytes(), original);
+        assert!(pinned.verify_digest());
+        let error =
+            prepare_outbound_upload_from_pinned(pinned, &policy, &secrets, 1_024).unwrap_err();
+        let rendered = error.to_string();
+        assert!(!rendered.contains("mounted.txt"), "{rendered}");
+        assert!(
+            !rendered.contains(&workspace.display().to_string()),
+            "{rendered}"
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn pinned_media_preparation_survives_parent_directory_swap() {
+    fn pinned_media_preparation_rejects_parent_directory_swap() {
         let (directory, policy, secrets, workspace) = fixture();
         let out = workspace.join("out");
         std::fs::create_dir_all(&out).unwrap();
@@ -1859,23 +2748,24 @@ mod tests {
         let pinned =
             validate_pinned_media_copy_with_policy(&source, &workspace, &policy, 1_024).unwrap();
 
-        // A process inside a sandbox can replace the bind-mounted directory
-        // while the final reply is still being delivered. The pinned bytes,
-        // not whatever now sits at the approved path, must be uploaded.
+        // Replacing an approved directory changes what the canonical path now
+        // resolves to, so preparation must fail closed even though the pinned
+        // bytes remain immutable and available to the caller.
         let elsewhere = directory.path().join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("report.txt"), b"not-for-delivery").unwrap();
         std::fs::rename(&out, workspace.join("out.old")).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &out).unwrap();
 
-        let upload = prepare_outbound_upload_from_pinned(pinned, &policy, &secrets, 1_024).unwrap();
-        assert_eq!(upload.bytes(), original);
-        assert_eq!(upload.filename(), "report.txt");
-        assert_ne!(
-            upload.bytes(),
-            std::fs::read(elsewhere.join("report.txt"))
-                .unwrap()
-                .as_slice()
+        assert_eq!(pinned.read_pinned_bytes(), original);
+        assert!(pinned.verify_digest());
+        let error =
+            prepare_outbound_upload_from_pinned(pinned, &policy, &secrets, 1_024).unwrap_err();
+        let rendered = error.to_string();
+        assert!(!rendered.contains("report.txt"), "{rendered}");
+        assert!(
+            !rendered.contains(&workspace.display().to_string()),
+            "{rendered}"
         );
     }
 

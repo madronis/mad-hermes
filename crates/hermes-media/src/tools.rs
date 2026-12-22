@@ -125,11 +125,19 @@ fn required_string(args: &Value, key: &str) -> HermesResult<String> {
 }
 
 /// Read an optional string argument.
+///
+/// A missing key or JSON null means omitted. Any other present value must be
+/// a non-blank string: a blank or non-string value is refused with a
+/// validation error rather than read as omitted, so an explicit argument can
+/// never silently turn the request into a different job (for example a blank
+/// `image_url` billing a text-to-video job instead of image-to-video).
 fn optional_string(args: &Value, key: &str) -> HermesResult<Option<String>> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value.trim().to_owned())),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.trim().to_owned())),
+        Some(Value::String(_)) => Err(invalid_arguments(format!(
+            "'{key}' must be a non-empty string"
+        ))),
         Some(_) => Err(invalid_arguments(format!("'{key}' must be a string"))),
     }
 }
@@ -1096,6 +1104,41 @@ mod tests {
         assert!(truncated.is_char_boundary(truncated.len()));
     }
 
+    #[test]
+    fn optional_string_refuses_present_blank_and_non_string_values() {
+        // Absent and null both mean omitted.
+        assert_eq!(optional_string(&json!({}), "voice").unwrap(), None);
+        assert_eq!(
+            optional_string(&json!({"voice": null}), "voice").unwrap(),
+            None
+        );
+
+        // A present blank is refused, not read as omitted.
+        for blank in ["", " ", "\t\n "] {
+            let error = optional_string(&json!({"voice": blank}), "voice").unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("'voice' must be a non-empty string"),
+                "{blank}: {error}"
+            );
+        }
+
+        // A present non-string is refused rather than coerced.
+        for malformed in [json!(7), json!(true), json!([]), json!({}), json!(1.5)] {
+            let error = optional_string(&json!({"voice": malformed}), "voice").unwrap_err();
+            assert!(
+                error.to_string().contains("'voice' must be a string"),
+                "{malformed}: {error}"
+            );
+        }
+
+        assert_eq!(
+            optional_string(&json!({"voice": "  alloy "}), "voice").unwrap(),
+            Some("alloy".to_owned())
+        );
+    }
+
     #[tokio::test]
     async fn image_generation_tool_redacts_and_truncates_revised_prompt() {
         use axum::Router;
@@ -1209,6 +1252,92 @@ mod tests {
         }
         assert!(validate_speed(0.25).is_ok());
         assert!(validate_speed(4.0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn media_tools_refuse_blank_optional_strings_before_secret_resolution() {
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        // No provider API key is configured: an argument set that passed
+        // validation would fail next at secret resolution, so an argument
+        // validation error proves the refusal happens first.
+        let secrets = SecretScope::in_memory();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let wav = crate::audio::build_wav_pcm16(&[0, 1, 2, 3], 16_000, 1).unwrap();
+        std::fs::write(directory.path().join("voice.wav"), wav).unwrap();
+
+        let speak = SpeakTool::new();
+        let speak_cases = [
+            (
+                "voice",
+                json!({"text": "hello", "path": "out.mp3", "voice": " "}),
+            ),
+            (
+                "model",
+                json!({"text": "hello", "path": "out.mp3", "model": ""}),
+            ),
+            (
+                "format",
+                json!({"text": "hello", "path": "out.mp3", "format": " "}),
+            ),
+            (
+                "instructions",
+                json!({"text": "hello", "path": "out.mp3", "instructions": ""}),
+            ),
+        ];
+        for (field, args) in speak_cases {
+            let error = speak.run(args, &context).await.unwrap_err();
+            assert!(matches!(&error, HermesError::Tool(_)), "{field}: {error:?}");
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
+
+        let transcribe = TranscribeTool::new();
+        let transcribe_cases = [
+            ("model", json!({"path": "voice.wav", "model": " "})),
+            ("language", json!({"path": "voice.wav", "language": ""})),
+            ("prompt", json!({"path": "voice.wav", "prompt": " "})),
+            ("format", json!({"path": "voice.wav", "format": ""})),
+        ];
+        for (field, args) in transcribe_cases {
+            let error = transcribe.run(args, &context).await.unwrap_err();
+            assert!(matches!(&error, HermesError::Tool(_)), "{field}: {error:?}");
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
+
+        let image = ImageGenerationTool::new();
+        let image_cases = [
+            (
+                "model",
+                json!({"prompt": "a cat", "path": "cat.png", "model": " "}),
+            ),
+            (
+                "size",
+                json!({"prompt": "a cat", "path": "cat.png", "size": ""}),
+            ),
+            (
+                "quality",
+                json!({"prompt": "a cat", "path": "cat.png", "quality": " "}),
+            ),
+        ];
+        for (field, args) in image_cases {
+            let error = image.run(args, &context).await.unwrap_err();
+            assert!(matches!(&error, HermesError::Tool(_)), "{field}: {error:?}");
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
+
+        let video = VideoGenerationTool::new();
+        let video_cases = [
+            ("model", json!({"prompt": "a dog", "model": " "})),
+            (
+                "aspect_ratio",
+                json!({"prompt": "a dog", "aspect_ratio": ""}),
+            ),
+        ];
+        for (field, args) in video_cases {
+            let error = video.run(args, &context).await.unwrap_err();
+            assert!(matches!(&error, HermesError::Tool(_)), "{field}: {error:?}");
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
     }
 
     #[test]
@@ -1347,6 +1476,162 @@ mod tests {
                 "{url}: {error:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn video_generation_refuses_a_blank_start_image_before_billing_a_text_job() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::routing::post;
+
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let counter = submissions.clone();
+        let app = Router::new().route(
+            "/fal-ai/veo3",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "request_id": "never-submitted",
+                        "status_url": "https://status.example.invalid/status",
+                        "response_url": "https://status.example.invalid/result"
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("FAL_KEY", "tool-fal-test-key").unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = VideoGenerationTool::new().with_base_url(format!("http://{addr}"), true);
+
+        // A present but blank or malformed start image is a lost start frame:
+        // refused with a validation error, never dropped into a billed
+        // text-to-video submission.
+        let cases = [
+            (json!(""), "must be a non-empty string"),
+            (json!("   "), "must be a non-empty string"),
+            (json!(" \n\t "), "must be a non-empty string"),
+            (json!(123), "must be a string"),
+            (json!(true), "must be a string"),
+            (json!([]), "must be a string"),
+            (json!({}), "must be a string"),
+        ];
+        for (bad, expected) in cases {
+            let error = tool
+                .run(json!({"prompt": "a dog", "image_url": bad}), &context)
+                .await
+                .unwrap_err();
+            assert!(matches!(&error, HermesError::Tool(_)), "{bad}: {error:?}");
+            let message = error.to_string();
+            assert!(
+                message.contains("image_url") && message.contains(expected),
+                "{bad}: {message}"
+            );
+        }
+        assert_eq!(submissions.load(Ordering::SeqCst), 0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn video_generation_only_an_omitted_start_image_means_text_to_video() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        use axum::Router;
+        use axum::routing::{get, post};
+
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let submit_base = base.clone();
+        let status_base = base.clone();
+        let recorder = bodies.clone();
+        let app = Router::new()
+            .route(
+                "/fal-ai/veo3",
+                post(move |body: axum::Json<Value>| {
+                    let recorder = recorder.clone();
+                    let submit_base = submit_base.clone();
+                    async move {
+                        recorder.lock().unwrap().push(body.0);
+                        axum::Json(json!({
+                            "request_id": "video-start-image",
+                            "status_url": format!("{submit_base}/status"),
+                            "response_url": format!("{submit_base}/result")
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/status",
+                get(move || {
+                    let status_base = status_base.clone();
+                    async move {
+                        axum::Json(json!({
+                            "status": "COMPLETED",
+                            "video": {"url": format!("{status_base}/clip.mp4")}
+                        }))
+                    }
+                }),
+            );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("FAL_KEY", "tool-fal-test-key").unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = VideoGenerationTool::new()
+            .with_base_url(&base, true)
+            .with_poll_config(PollConfig {
+                max_attempts: 2,
+                interval: std::time::Duration::from_millis(1),
+            });
+
+        // Absent and null both mean text-to-video: the submitted job carries
+        // no image_url at all.
+        for args in [
+            json!({"prompt": "a dog"}),
+            json!({"prompt": "a dog", "image_url": null}),
+        ] {
+            let result = tool.run(args, &context).await.unwrap();
+            assert!(!result.is_error, "{}", result.output);
+        }
+        // A real start image keeps its job: trimmed and submitted as image_url.
+        let result = tool
+            .run(
+                json!({"prompt": "a dog", "image_url": format!(" {base}/reference.png ")}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.output);
+        handle.abort();
+
+        let submitted = bodies.lock().unwrap();
+        assert_eq!(submitted.len(), 3);
+        for body in &submitted[..2] {
+            assert!(body.get("image_url").is_none(), "{body}");
+            assert_eq!(body["prompt"], "a dog");
+        }
+        assert_eq!(
+            submitted[2]["image_url"],
+            json!(format!("{base}/reference.png"))
+        );
     }
 
     #[test]

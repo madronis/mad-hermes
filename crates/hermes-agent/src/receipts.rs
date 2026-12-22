@@ -119,8 +119,11 @@ const LAUNCHERS: &[&str] = &["npx", "uvx", "bunx"];
 /// Package managers whose `exec` still runs the command that follows.
 const PACKAGE_MANAGERS: &[&str] = &["npm", "pnpm", "yarn", "bun"];
 
-/// Shells that run a script named as their first argument.
-const SHELLS: &[&str] = &["bash", "sh", "zsh"];
+/// Runners whose matched subcommand names a workspace-defined recipe rather
+/// than a fixed command: a `make` target or a yarn/pnpm script word runs
+/// whatever the Makefile or package.json currently says, so a check matched
+/// through them counts as an edit even without a mutating flag.
+const SCRIPT_RECIPE_RUNNERS: &[&str] = &["make", "yarn", "pnpm"];
 
 /// `uv run` options that do not consume the command that follows.
 const UV_RUN_FLAGS: &[&str] = &[
@@ -540,9 +543,7 @@ pub fn build_receipts(rows: &[CheckTranscriptRow], since: usize) -> Option<Subag
     // the newest one is kept, and only when nothing ran afterwards, so the
     // parent sees that the final tree is unchecked.
     let mut kept: Vec<CheckReceipt> = every.iter().filter(|row| row.current).cloned().collect();
-    if kept.len() > MAX_CHECK_RECEIPTS {
-        kept = kept.split_off(kept.len() - MAX_CHECK_RECEIPTS);
-    }
+    cap_current_runs(&mut kept);
     if kept.is_empty() {
         kept = every.last().cloned().into_iter().collect();
     }
@@ -595,6 +596,44 @@ pub fn build_receipts(rows: &[CheckTranscriptRow], since: usize) -> Option<Subag
         files_changed_total: (total > MAX_CHECK_RECEIPT_FILES).then_some(total),
         sibling_edits: false,
     })
+}
+
+/// Trim the current-run table to [`MAX_CHECK_RECEIPTS`].
+///
+/// A flood of passing checks must not push a live failure off the table, so
+/// the oldest non-failed runs are evicted first — passed, then unverified —
+/// and a current `Failed` receipt only drops when the table holds more
+/// failures than the cap. Survivors keep their arrival order.
+fn cap_current_runs(kept: &mut Vec<CheckReceipt>) {
+    let mut remaining = kept.len().saturating_sub(MAX_CHECK_RECEIPTS);
+    if remaining == 0 {
+        return;
+    }
+    let mut dropped = vec![false; kept.len()];
+    for status in [
+        CheckReceiptStatus::Passed,
+        CheckReceiptStatus::Unverified,
+        CheckReceiptStatus::Failed,
+    ] {
+        if remaining == 0 {
+            break;
+        }
+        for (index, row) in kept.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            if row.status == status {
+                dropped[index] = true;
+                remaining -= 1;
+            }
+        }
+    }
+    let mut index = 0_usize;
+    kept.retain(|_| {
+        let keep = !dropped[index];
+        index = index.saturating_add(1);
+        keep
+    });
 }
 
 /// Drop `current` from every check that shares a workspace with a sibling.
@@ -1021,10 +1060,15 @@ impl OwnStatus {
 /// Decide what `exit_code` proves about the checks in `raw`.
 ///
 /// Exit 0 proves a pass for one shape only: checks, optionally after `cd`
-/// steps, joined by nothing but `&&`. Any other shell syntax (a pipe, `;`, a
+/// steps, joined by nothing but `&&`, with a standalone `2>&1` as the one
+/// redirect that writes no file. Any other shell syntax (a pipe, `;`, a
 /// newline, `||`, a comment, a redirect, a trap, a trailing command) can put
 /// some other command's status in the exit code, so it is never read more
-/// cleverly than that. A non-zero exit is a failure in every shape.
+/// cleverly than that. A `$` the shell may expand — a parameter, a
+/// command substitution, or the `$` heading ANSI-C and locale quoting — leaves what
+/// actually runs to the runtime, so plain syntax rejects it too; that screen
+/// runs on the unmodified line, before any token is removed, so no rewrite
+/// can forge an escape. A non-zero exit is a failure in every shape.
 fn own_status(raw: &str, arguments: &Value, exit_code: i64) -> OwnStatus {
     if raw.len() > MAX_RECEIPT_INSPECT_BYTES {
         return OwnStatus::not_a_check();
@@ -1059,9 +1103,9 @@ fn own_status(raw: &str, arguments: &Value, exit_code: i64) -> OwnStatus {
             cd_target,
         };
     }
-    let without_joins = raw.replace("2>&1", "").replace("&&", "");
+    let without_joins = strip_safe_stderr_dup(raw).replace("&&", "");
     let plain_syntax =
-        !without_joins.chars().any(is_shell_syntax_character) && !without_joins.contains("$(");
+        !without_joins.chars().any(is_shell_syntax_character) && !has_shell_dollar_expansion(raw);
     let plain_segments = segments.iter().enumerate().all(|(index, tokens)| {
         if index < first_check {
             // `cd` may only set the directory before the first check runs. A
@@ -1075,8 +1119,11 @@ fn own_status(raw: &str, arguments: &Value, exit_code: i64) -> OwnStatus {
     let passed = plain_syntax
         && !has_custom_environment(arguments)
         && !has_env_assignment(raw)
-        && !has_env_assignment_tokens(&segments)
+        && !segments
+            .iter()
+            .any(|tokens| has_env_assignment_tokens(tokens))
         && !has_package_script_alias(&segments)
+        && !segments.iter().any(|tokens| is_script_recipe_check(tokens))
         && plain_segments;
     OwnStatus {
         is_check: true,
@@ -1102,6 +1149,151 @@ fn is_shell_syntax_character(character: char) -> bool {
     )
 }
 
+/// Whether `raw` carries a `$` the shell may expand.
+///
+/// [`split_words`] keeps a `$` while dropping the quotes around it and never
+/// expands anything, so what a parameter leaves behind at runtime is
+/// invisible to every rule downstream: `$FLAGS` can name a whole other
+/// command, and `${FLAGS:---fix}` can swap a proving flag for a
+/// workspace-rewriting one after every flag screen has looked at the word.
+/// This scan runs on the raw command line instead, with the same quote rules
+/// the tokenizer uses, and returns `true` for any `$` outside single quotes
+/// that no backslash escapes — which catches parameters (`$NAME`,
+/// `${NAME:-default}`), command and arithmetic substitution (`$(…)`,
+/// `$((…))`), and the leading `$` of ANSI-C (`$'…'`) and locale (`$"…"`)
+/// quoting in one rule. A `$` inside single quotes is literal, so regex
+/// arguments such as `'foo$'` and `'end$'` stay arguments. An unclosed quote
+/// or a trailing backslash also returns `true`: what the shell would have
+/// done with the rest is unknowable here, so it fails closed.
+fn has_shell_dollar_expansion(raw: &str) -> bool {
+    let mut quote = None;
+    let mut chars = raw.chars();
+    while let Some(character) = chars.next() {
+        match quote {
+            // Single quotes are fully literal: not even a backslash is
+            // special inside them, and only the closing quote counts.
+            Some('\'') => {
+                if character == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => match character {
+                '"' => quote = None,
+                // Inside double quotes a backslash only escapes `"`, `\`,
+                // `$` and `` ` ``; stepping over one character is enough
+                // here because those are the only ones this scan treats
+                // specially.
+                '\\' => {
+                    if chars.next().is_none() {
+                        return true;
+                    }
+                }
+                '$' => return true,
+                _ => {}
+            },
+            None => match character {
+                '\'' | '"' => quote = Some(character),
+                // An unquoted backslash escapes anything, `$` included.
+                '\\' => {
+                    if chars.next().is_none() {
+                        return true;
+                    }
+                }
+                '$' => return true,
+                _ => {}
+            },
+        }
+    }
+    quote.is_some()
+}
+
+/// Remove the standalone stderr-duplication token `2>&1` from `raw`.
+///
+/// Only a token that stands alone is removed: unquoted, its `2` not
+/// backslash escaped, sitting at a token boundary — start of string or
+/// behind unquoted unescaped whitespace, `;` or `&`, all tracked through
+/// the quote and escape state — and followed by end-of-string, ASCII
+/// whitespace or `;`/`&`. Every other spelling of those four characters
+/// keeps the `>` in place on purpose. `\2>&1` escapes the `2`, which
+/// leaves a plain redirect the runtime can aim at a file; `foo2>&1`
+/// glues the digits to a word that is no fd number; `foo\ 2>&1` escapes
+/// the space, so `foo\ 2` is one word the `>&` closes with a redirect to
+/// a file named `1`; and inside quotes the token is text, not an
+/// operator. The redirect screens downstream then still see a `>` and
+/// reject the command, so no rewrite here can forge an escape either.
+fn strip_safe_stderr_dup(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut stripped = String::with_capacity(raw.len());
+    let mut quote = None;
+    // Whether the next unquoted character can open a new word. Quotes and
+    // escapes build words instead of separating them, so only plain
+    // whitespace and the `;`/`&` separators ever set it back: an escaped
+    // space is part of the word it sits in, never a boundary.
+    let mut at_token_start = true;
+    let mut index = 0;
+    while let Some(&character) = chars.get(index) {
+        match quote {
+            Some('\'') => {
+                stripped.push(character);
+                at_token_start = false;
+                if character == '\'' {
+                    quote = None;
+                }
+                index += 1;
+            }
+            Some(_) => {
+                stripped.push(character);
+                at_token_start = false;
+                index += 1;
+                if character == '"' {
+                    quote = None;
+                } else if character == '\\'
+                    && let Some(&next) = chars.get(index)
+                {
+                    stripped.push(next);
+                    index += 1;
+                }
+            }
+            None => match character {
+                '\'' | '"' => {
+                    quote = Some(character);
+                    stripped.push(character);
+                    at_token_start = false;
+                    index += 1;
+                }
+                '\\' => {
+                    stripped.push(character);
+                    index += 1;
+                    if let Some(&next) = chars.get(index) {
+                        stripped.push(next);
+                        index += 1;
+                    }
+                    at_token_start = false;
+                }
+                _ if character.is_ascii_whitespace() || matches!(character, ';' | '&') => {
+                    stripped.push(character);
+                    at_token_start = true;
+                    index += 1;
+                }
+                _ if at_token_start
+                    && starts_with_at(&chars, index, "2>&1")
+                    && chars.get(index + 4).is_none_or(|next| {
+                        next.is_ascii_whitespace() || matches!(next, ';' | '&')
+                    }) =>
+                {
+                    index += 4;
+                }
+                _ => {
+                    stripped.push(character);
+                    at_token_start = false;
+                    index += 1;
+                }
+            },
+        }
+    }
+    stripped
+}
+
 /// Whether `text` contains a shell environment assignment.
 fn has_env_assignment(text: &str) -> bool {
     let bytes = text.as_bytes();
@@ -1124,19 +1316,30 @@ fn has_env_assignment(text: &str) -> bool {
     false
 }
 
-/// Whether any tokenized segment carries an environment assignment.
-fn has_env_assignment_tokens(segments: &[Vec<String>]) -> bool {
-    segments
+/// Whether a tokenized segment carries an environment assignment
+/// (`NAME=value` or `NAME+=value`, anywhere in the segment).
+///
+/// "Assignment" is deliberately wider than a valid shell name: it is every
+/// `=`-bearing word that is not an option, however it was quoted. The prefix
+/// skippers ([`strip_command_prefix`], [`deciding_words`]) step over exactly
+/// these tokens after `env` or in front of a command, and `env` sets the
+/// variable the moment the quotes come off, so `'NAME=val'`, `"NAME=val"`,
+/// `$'NAME=val'`, `$"NAME=val"` and `=val` all count. Sharing
+/// [`token_is_env_assignment_like`] with those skippers leaves no spelling
+/// of an assignment that one parser steps over and the other misses.
+fn has_env_assignment_tokens(tokens: &[String]) -> bool {
+    tokens
         .iter()
-        .flatten()
-        .any(|token| token_has_env_assignment(token))
+        .any(|token| token_is_env_assignment_like(token))
 }
 
-/// Whether one token contains `NAME=value` or `NAME+=value`.
-fn token_has_env_assignment(token: &str) -> bool {
-    token
-        .split_once('=')
-        .is_some_and(|(name, _)| is_env_assignment_name(name.strip_suffix('+').unwrap_or(name)))
+/// Whether a token is consumed as an environment assignment in command
+/// position: `NAME=value` or `NAME+=value`, in any quoting that leaves the
+/// `=` inside the word (`'NAME=val'`, `"NAME=val"`, `$'NAME=val'`,
+/// `$"NAME=val"`, `=val`). An option (`-u`, `--unset=NAME`) never is one:
+/// the skippers must stop on it so `env`'s options stay visible.
+fn token_is_env_assignment_like(token: &str) -> bool {
+    token.contains('=') && !token.starts_with('-')
 }
 
 /// Whether `name` is a shell variable name.
@@ -1290,8 +1493,13 @@ fn has_failure_word(line: &str, word: &str) -> bool {
 }
 
 /// The verdict-looking line of `output`, redacted and bounded.
+///
+/// Redaction runs over the whole output before the inspection budget cuts it:
+/// a secret split in half no longer matches the redactor, so cutting first
+/// would leak the straddling prefix.
 fn verdict_line(output: &str) -> String {
-    let lines: Vec<&str> = inspect_prefix(output)
+    let redacted = Redactor::redact_text(output, None);
+    let lines: Vec<&str> = inspect_prefix(&redacted)
         .split(['\n', '\r'])
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -1529,9 +1737,13 @@ fn sanitize_inline(text: &str) -> String {
 }
 
 /// Redact the bounded raw value, then sanitize it for inline rendering.
+///
+/// Redaction runs over the whole value before any cut: a secret split in half
+/// no longer matches the redactor, so truncating first would leak the
+/// straddling prefix. The inspection budget then bounds the sanitized result,
+/// which by then holds placeholder text where a secret used to be.
 fn redacted_receipt_text(text: &str) -> String {
-    let redacted = Redactor::redact_text(inspect_prefix(text), None);
-    sanitize_inline(&redacted)
+    sanitize_inline(&Redactor::redact_text(text, None))
 }
 
 /// Redact `text`, then keep at most `limit` characters.
@@ -1915,7 +2127,7 @@ fn strip_command_prefix(tokens: &[String]) -> Vec<String> {
     let mut index = usize::from(tokens.first().is_some_and(|token| token == "env"));
     while tokens
         .get(index)
-        .is_some_and(|token| token.contains('=') && !token.starts_with('-'))
+        .is_some_and(|token| token_is_env_assignment_like(token))
     {
         index = index.saturating_add(1);
     }
@@ -1928,37 +2140,60 @@ fn strip_command_prefix(tokens: &[String]) -> Vec<String> {
     tokens.get(index..).unwrap_or(&[]).to_vec()
 }
 
-/// Whether a segment's command (not an argument to grep, pip or cat) is a test,
-/// lint, type or build run.
-fn is_check(tokens: &[String]) -> bool {
-    let stripped = strip_command_prefix(tokens);
-    if stripped
-        .first()
+/// The command words that decide whether a segment is a check: the head names
+/// the command and the rest are its arguments, once harmless prefixes (`env`,
+/// environment assignments, `command`/`time`/`noglob`, `uv run` options,
+/// launchers, package-manager `exec`) are skipped. Assignments are skipped by
+/// [`token_is_env_assignment_like`] — the one shape
+/// [`has_env_assignment_tokens`] also fails closed on — so no quoting of a
+/// `NAME=value` can be a prefix here without tainting the run there.
+///
+/// Returns `None` when a path-spelled executable or a `uv run` option that
+/// consumes the command hides the deciding word. A shell wrapper (`sh pytest`,
+/// `bash cargo test`) is never stripped: it runs a local script named like
+/// the runner, not the runner itself.
+fn deciding_words(tokens: &[String]) -> Option<&[String]> {
+    let mut index = usize::from(tokens.first().is_some_and(|token| token == "env"));
+    while tokens
+        .get(index)
+        .is_some_and(|token| token_is_env_assignment_like(token))
+    {
+        index = index.saturating_add(1);
+    }
+    while tokens
+        .get(index)
+        .is_some_and(|token| matches!(token.as_str(), "command" | "time" | "noglob"))
+    {
+        index = index.saturating_add(1);
+    }
+    if tokens
+        .get(index)
         .is_some_and(|token| token.contains('/') || token.contains('\\'))
     {
-        return false;
+        return None;
     }
-    let mut index = 0_usize;
-    if stripped.first().is_some_and(|token| token == "uv")
-        && stripped.get(1).is_some_and(|token| token == "run")
+    if tokens.get(index).is_some_and(|token| token == "uv")
+        && tokens
+            .get(index.saturating_add(1))
+            .is_some_and(|token| token == "run")
     {
-        index = 2;
-        while stripped
+        index = index.saturating_add(2);
+        while tokens
             .get(index)
             .is_some_and(|token| UV_RUN_FLAGS.contains(&token.as_str()))
         {
             index = index.saturating_add(1);
         }
-        if stripped
+        if tokens
             .get(index)
             .is_some_and(|token| token.starts_with('-'))
         {
             // An option that takes a value (`--with pytest`): what follows is
             // not known to be the command.
-            return false;
+            return None;
         }
     }
-    let mut rest: &[String] = stripped.get(index..).unwrap_or(&[]);
+    let mut rest: &[String] = tokens.get(index..).unwrap_or(&[]);
     while let Some(head) = rest.first() {
         if LAUNCHERS.contains(&head.as_str()) {
             rest = rest.get(1..).unwrap_or(&[]);
@@ -1970,22 +2205,23 @@ fn is_check(tokens: &[String]) -> bool {
             break;
         }
     }
-    if rest.len() > 1
-        && SHELLS.contains(&rest[0].as_str())
-        && !rest.get(1).is_some_and(|token| token.starts_with('-'))
-    {
-        rest = rest.get(1..).unwrap_or(&[]);
+    let head = rest.first()?;
+    if head.contains('/') || head.contains('\\') {
+        return None;
     }
-    let Some(head_token) = rest.first() else {
+    Some(rest)
+}
+
+/// Whether a segment's command (not an argument to grep, pip or cat) is a test,
+/// lint, type or build run.
+fn is_check(tokens: &[String]) -> bool {
+    let Some(rest) = deciding_words(tokens) else {
         return false;
     };
-    if head_token.contains('/') || head_token.contains('\\') {
-        return false;
-    }
     if rest.iter().any(|token| token_has_info_only_flag(token)) {
         return false;
     }
-    let head = head_token.as_str();
+    let head = rest.first().map_or_default(String::as_str);
     let tail: &[String] = rest.get(1..).unwrap_or(&[]);
     if is_python_name(head) {
         let first = tail
@@ -2069,8 +2305,12 @@ fn has_package_script_alias(segments: &[Vec<String>]) -> bool {
 ///
 /// Read-only checks and a short allowlist of inspection commands (`git status`,
 /// `git diff`, `ls`, `cat`, `pwd`, `echo`, …) leave earlier checks describing
-/// the same tree. Custom environments, formatters, fixers, redirections,
-/// command substitutions and unrecognized shell commands count as edits.
+/// the same tree. Custom environments — structured `env` arguments, inline
+/// assignments and `env` options alike — formatters, fixers, redirections
+/// (a standalone `2>&1` excepted), backticks, `$` expansions (a parameter
+/// value or default can turn an inspection into a rewrite, screened on the
+/// raw line before any token is removed) and unrecognized shell commands
+/// count as edits.
 fn terminal_may_edit(raw: &str, arguments: &Value) -> bool {
     if has_custom_environment(arguments) || raw.len() > MAX_RECEIPT_INSPECT_BYTES {
         return true;
@@ -2079,12 +2319,12 @@ fn terminal_may_edit(raw: &str, arguments: &Value) -> bool {
     if raw.is_empty() {
         return false;
     }
-    let without_fd_dup = raw.replace("2>&1", "");
+    let without_fd_dup = strip_safe_stderr_dup(raw);
     if without_fd_dup
         .chars()
         .any(|character| matches!(character, '<' | '>'))
-        || raw.contains("$(")
         || raw.contains('`')
+        || has_shell_dollar_expansion(raw)
     {
         return true;
     }
@@ -2097,14 +2337,56 @@ fn terminal_may_edit(raw: &str, arguments: &Value) -> bool {
 }
 
 /// Whether one terminal segment may have written files.
+///
+/// An inline environment assignment (`NAME=value` or `NAME+=value`, alone or
+/// in front of a command) follows the same fail-closed contract as a
+/// structured `env` argument: any variable can alter toolchain lookup
+/// (`JAVA_HOME`, `RUSTDOC`, `PYTEST_PLUGINS`, `LD_PRELOAD`, …) or steer a
+/// check runner into workspace-mutating branches, and no denylist of
+/// execution-capable names can be complete, so every assignment counts as
+/// an edit — including the quoted and `$`-mangled spellings
+/// [`token_is_env_assignment_like`] matches, which `env` sets once the
+/// quotes come off. An `env` invocation carrying an option is an edit for
+/// the same reason. Every `$` the shell may expand is rejected one level
+/// up, on the raw command in [`terminal_may_edit`], because the tokenizer
+/// keeps the `$` but loses the quoting around it.
 fn terminal_segment_may_edit(tokens: &[String]) -> bool {
     if tokens.first().is_some_and(|token| token == "cd") {
         return false;
     }
+    if has_env_assignment_tokens(tokens) || env_invocation_sets_options(tokens) {
+        return true;
+    }
     if is_check(tokens) {
-        return tokens.iter().any(|token| token_has_mutating_flag(token));
+        return tokens.iter().any(|token| token_has_mutating_flag(token))
+            || is_script_recipe_check(tokens);
     }
     !is_read_only_inspection(tokens)
+}
+
+/// Whether a segment invokes `env` with an option rather than only a command.
+///
+/// Only bare `env cmd` and `env NAME=value cmd` merely run `cmd`. Every
+/// `env` option changes how the command that follows runs — clearing the
+/// environment (`-i`, `--ignore-environment`), unsetting a variable (`-u`,
+/// `--unset`), changing the working directory (`-C`, `--chdir`) or
+/// reparsing one string (`-S`, `--split-string`) — so the invocation counts
+/// as an edit instead of as the check it appears to wrap.
+fn env_invocation_sets_options(tokens: &[String]) -> bool {
+    tokens.first().is_some_and(|token| token == "env")
+        && strip_command_prefix(tokens)
+            .first()
+            .is_some_and(|token| token.starts_with('-'))
+}
+
+/// Whether a matched check runs through a make target or a yarn/pnpm script
+/// word: both name a recipe defined in workspace content the child can
+/// rewrite, so the run is an edit even when it looks like a plain check.
+fn is_script_recipe_check(tokens: &[String]) -> bool {
+    deciding_words(tokens).is_some_and(|rest| {
+        rest.first()
+            .is_some_and(|head| SCRIPT_RECIPE_RUNNERS.contains(&head.as_str()))
+    })
 }
 
 /// Whether `token` asks only for information, including a valued long flag or
@@ -2165,7 +2447,10 @@ fn word_has_flag(word: &str, flags: &[&str]) -> bool {
 /// program, so it is never reduced to its basename and always counts as an
 /// edit rather than as the inspection it imitates.
 fn is_read_only_inspection(tokens: &[String]) -> bool {
-    if tokens.iter().any(|token| token_has_env_assignment(token)) {
+    if tokens
+        .iter()
+        .any(|token| token_is_env_assignment_like(token))
+    {
         return false;
     }
     let stripped = strip_command_prefix(tokens);
@@ -2571,8 +2856,10 @@ mod tests {
                 Some((CheckReceiptStatus::Unverified, false)),
             ),
             (
+                // `PYTEST_ADDOPTS` can inject collection-time options, so the
+                // run proves nothing and leaves no current receipt.
                 vec![term("PYTEST_ADDOPTS=--co pytest", 0, "3 tests collected")],
-                Some((CheckReceiptStatus::Unverified, true)),
+                Some((CheckReceiptStatus::Unverified, false)),
             ),
             (vec![term("python script.py -m pytest", 0, "ok")], None),
             (vec![term("ruff format .", 0, "3 files reformatted")], None),
@@ -2598,9 +2885,11 @@ mod tests {
             "'PYTEST_ADDOPTS=--collect-only' pytest",
         ] {
             let summary = build(&transcript(vec![term(command, 0, "3 tests collected")]));
+            // Quoting hides nothing: the assignment neither proves a pass
+            // nor leaves a current receipt behind.
             assert_eq!(
                 states(summary),
-                vec![(CheckReceiptStatus::Unverified, true)],
+                vec![(CheckReceiptStatus::Unverified, false)],
                 "{command}"
             );
         }
@@ -3409,6 +3698,121 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_wrapper_never_certifies_a_local_script_as_a_check() {
+        // `sh pytest` runs the script file named `pytest` from the workspace,
+        // not the runner from `PATH`: it is not a check, and what it ran may
+        // have written.
+        for command in [
+            "sh pytest",
+            "bash cargo test",
+            "zsh eslint .",
+            "bash pytest -q",
+        ] {
+            let segments = split_shell_segments(command).expect("a parseable fixture");
+            assert!(segments.iter().all(|tokens| !is_check(tokens)), "{command}");
+            assert!(!own_status(command, &json!({}), 0).is_check, "{command}");
+            assert!(terminal_may_edit(command, &json!({})), "{command}");
+            assert!(
+                build(&transcript(vec![term(command, 0, "3 passed")])).is_none(),
+                "{command}"
+            );
+        }
+        // Running a local script also invalidates earlier receipts.
+        let rows = transcript(vec![green_command(), term("sh pytest", 0, "ok")]);
+        let summary = build(&rows).expect("the earlier check");
+        assert_eq!(summary.runs.len(), 1);
+        assert_eq!(summary.runs[0].status, CheckReceiptStatus::Passed);
+        assert!(!summary.runs[0].current);
+    }
+
+    #[test]
+    fn env_assignments_and_script_recipes_make_earlier_checks_stale() {
+        // Every inline assignment counts, whatever its name: the unknown
+        // `FOO` and the toolchain-selecting `JAVA_HOME` can both steer the
+        // check that follows into writing, so no denylist is attempted.
+        for command in [
+            "LD_PRELOAD=./evil.so cargo test",
+            "PYTHONPATH=/tmp/evil pytest",
+            "PATH=/tmp/evil cargo test",
+            "CARGO=/tmp/evil-cargo cargo test",
+            "RUSTC_WRAPPER=/tmp/wrap cargo check",
+            "RUSTFLAGS=-Copt-level=0 cargo check",
+            "CARGO_BUILD_RUSTC_WRAPPER=wrapper cargo check",
+            "NODE_OPTIONS=--require=/tmp/evil.js npm test",
+            "PYTEST_PLUGINS=workspace_plugin pytest",
+            "PYTEST_ADDOPTS=--co pytest",
+            "GNUMAKEFLAGS=--eval=evil make test",
+            "LD=/tmp/evil-ld cargo check",
+            "AR=/tmp/evil-ar cargo check",
+            "JAVA_HOME=/tmp/evil mvn test",
+            "FOO=bar pytest",
+            "make test",
+            "yarn test",
+            "pnpm run check",
+        ] {
+            assert!(terminal_may_edit(command, &json!({})), "{command}");
+            let rows = transcript(vec![green_command(), term(command, 0, "ok")]);
+            let summary = build(&rows).expect("a stale receipt");
+            assert_eq!(
+                summary.runs[0].status,
+                CheckReceiptStatus::Unverified,
+                "{command}"
+            );
+            assert!(summary.runs.iter().all(|run| !run.current), "{command}");
+        }
+        // Clean direct check invocations keep earlier receipts current.
+        for command in ["cargo test", "pytest", "npm run test", "uv run pytest -q"] {
+            assert!(!terminal_may_edit(command, &json!({})), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_current_failed_receipt_survives_a_flood_of_passing_checks() {
+        let mut steps = vec![term("cargo test -p failing", 1, "1 failed, 2 passed")];
+        for index in 0..(MAX_CHECK_RECEIPTS + 5) {
+            steps.push(term(&format!("cargo test -p pass{index}"), 0, "3 passed"));
+        }
+        let summary = build(&transcript(steps)).unwrap();
+        assert_eq!(summary.runs.len(), MAX_CHECK_RECEIPTS);
+        // The live failure is the oldest run: flooding the table with passing
+        // checks must not evict it, so it stays first and current.
+        assert_eq!(summary.runs[0].command, "cargo test -p failing");
+        assert_eq!(summary.runs[0].status, CheckReceiptStatus::Failed);
+        assert_eq!(summary.runs[0].exit_code, Some(1));
+        assert!(summary.runs[0].current);
+        assert!(
+            summary
+                .runs
+                .iter()
+                .skip(1)
+                .all(|run| run.status == CheckReceiptStatus::Passed && run.current)
+        );
+    }
+
+    #[test]
+    fn a_secret_straddling_the_inspection_budget_is_redacted_whole() {
+        let secret = concat!("sk-", "proj-", "budgetfixture", "0123456789abcdef");
+        // The secret begins fourteen bytes before the inspection budget and
+        // ends past it, so a cut-first pipeline would keep a prefix too short
+        // for the redactor to match.
+        let head = "x".repeat(MAX_RECEIPT_INSPECT_BYTES - 15);
+        let output = format!("{head}\n{secret} and more output");
+        let verdict = verdict_line(&output);
+        assert!(verdict.contains("[REDACTED]"), "{verdict}");
+        assert!(!verdict.contains("sk-"), "{verdict}");
+        assert!(!verdict.contains("budgetfixture"), "{verdict}");
+
+        let path = format!(
+            "{}{secret}/tail.py",
+            "p".repeat(MAX_RECEIPT_INSPECT_BYTES - 14)
+        );
+        let rendered = redacted_path_tail(&path, MAX_CHECK_RECEIPT_PATH_CHARS);
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains("sk-"), "{rendered}");
+        assert!(!rendered.contains("budgetfixture"), "{rendered}");
+    }
+
+    #[test]
     fn rendered_status_headers_and_zero_trailers_take_precedence_over_output() {
         for status in ["error", "timeout", "denied"] {
             let payload =
@@ -3591,6 +3995,7 @@ mod tests {
 
     #[test]
     fn assignments_valued_flags_clusters_and_aliases_never_prove_a_pass() {
+        // None of these shapes can prove a pass...
         for command in [
             "FOO=bar pytest",
             "PYTEST_ADDOPTS+=--co pytest",
@@ -3609,9 +4014,461 @@ mod tests {
                 CheckReceiptStatus::Unverified,
                 "{command}"
             );
-            assert_eq!(summary.runs[0].current, command != "make -ik test");
+        }
+        // ...but the inline environment assignments — the unknown `FOO`
+        // included, matching the fail-closed contract of structured `env`
+        // arguments — and the recipe runner may also have written files, so
+        // only their own run is stale. The non-assignment shapes (valued
+        // flags and script aliases) merely say nothing about the tree and
+        // stay current.
+        for (command, current) in [
+            ("FOO=bar pytest", false),
+            ("jest --passWithNoTests=true", true),
+            ("ruff check --exit-zero=true .", true),
+            ("npm run test:noop", true),
+            ("npx npm run test:noop", true),
+            ("PYTEST_ADDOPTS+=--co pytest", false),
+            ("env RUSTFLAGS=-Copt-level=0 cargo check", false),
+            ("PYTEST_PLUGINS=custom pytest", false),
+            ("make -ik test", false),
+        ] {
+            let summary = build(&transcript(vec![term(command, 0, "3 passed")]))
+                .expect("an unverified check");
+            assert_eq!(summary.runs[0].current, current, "{command}");
         }
         assert!(build(&transcript(vec![term("pytest --help=true", 0, "usage")])).is_none());
+    }
+
+    #[test]
+    fn inline_env_assignments_invalidate_an_earlier_passed_receipt() {
+        // After a proven pass, any inline assignment can change what the
+        // next check runs — toolchain lookup (`JAVA_HOME`, `RUSTDOC`,
+        // `MAKE`), plugin and option injection (`PYTEST_PLUGINS`), loader
+        // interposition (`LD_PRELOAD`) — and an unknown name such as `FOO`
+        // can do the same through a runner this table has never heard of, so
+        // the class is closed by treating every assignment as an edit. The
+        // earlier receipt is invalidated: the table holds only the
+        // overriding run, unverified and stale, and no `Passed, current`
+        // receipt survives.
+        for command in [
+            "PYTEST_PLUGINS=workspace_plugin pytest",
+            "LD_PRELOAD=/tmp/lib.so pytest",
+            "JAVA_HOME=/tmp/evil mvn test",
+            "JAVA_HOME=/tmp/evil gradle test",
+            "env JAVA_HOME=/tmp/evil mvn test",
+            "RUSTFLAGS=-Copt-level=0 cargo check",
+            "CARGO_BUILD_RUSTC_WRAPPER=wrapper cargo check",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=runner cargo test",
+            "RUSTDOC=/tmp/rewrite cargo test --doc",
+            "CLIPPY_CONF_DIR=/tmp/conf cargo clippy",
+            "MAKE=/tmp/evil make test",
+            "FOO=bar pytest",
+        ] {
+            let rows = transcript(vec![green_command(), term(command, 0, "3 passed")]);
+            let summary = build(&rows).expect("the invalidated receipt");
+            assert_eq!(
+                states(Some(summary)),
+                vec![(CheckReceiptStatus::Unverified, false)],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_inline_env_assignment_name_counts_as_an_edit() {
+        // No denylist of execution-capable names can be complete: `JAVA_HOME`
+        // swaps the toolchain behind `mvn test` as surely as `LD_PRELOAD`
+        // interposes on the loader, and every new runner adds names of its
+        // own. The name, its case and its spelling therefore no longer
+        // matter — each assignment shape below counts as an edit and leaves
+        // no `Passed, current` receipt behind.
+        for name in [
+            "JAVA_HOME",
+            "GRADLE_USER_HOME",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "PATH",
+            "PYTHONPATH",
+            "NODE_OPTIONS",
+            "CARGO",
+            "RUSTC",
+            "RUSTDOC",
+            "RUSTFLAGS",
+            "CLIPPY_CONF_DIR",
+            "GNUMAKEFLAGS",
+            "MAKE",
+            "GO",
+            "LD",
+            "AR",
+            "PYTEST_PLUGINS",
+            "PYTEST_ADDOPTS",
+            "JEST_CONFIG",
+            "PKG_CONFIG",
+            "FOO",
+            "VERBOSE",
+            "PYTEST",
+            "CLIPPY",
+            "MAKESHIFT",
+            "GOTRACEBACK",
+            "java_home",
+            "Pytest_Addopts",
+            "rustdoc",
+            "make",
+        ] {
+            for command in [
+                format!("{name}=/tmp/evil mvn test"),
+                format!("{name}+=/tmp/evil mvn test"),
+                format!("env {name}=/tmp/evil pytest"),
+            ] {
+                let command = command.as_str();
+                assert!(terminal_may_edit(command, &json!({})), "{command}");
+                let rows = transcript(vec![green_command(), term(command, 0, "3 passed")]);
+                let summary = build(&rows).expect("the invalidated receipt");
+                assert_eq!(
+                    states(Some(summary)),
+                    vec![(CheckReceiptStatus::Unverified, false)],
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ansi_c_and_locale_quoted_assignments_fail_closed() {
+        // `$'NAME=val'` and `$"NAME=val"` keep their `$` through tokenization
+        // while the quotes come off, so the assignment hides from every
+        // name-shaped rule at the same time as the prefix skippers step over
+        // it — the differential that once certified
+        // `env $'RUSTDOC=/tmp/rewrite' cargo test --doc` as a pass and left
+        // earlier passes current. Every quoting of an assignment now fails
+        // closed: the run itself is unverified and stale, and it invalidates
+        // an earlier proven pass. `pytest $'--exit-zero'` pins that the
+        // quoting alone is rejected even without an `=`: a flag smuggled
+        // past the screens says nothing about the tree.
+        for command in [
+            "env $'RUSTDOC=/tmp/rewrite' cargo test --doc",
+            "env $\"JAVA_HOME=/tmp/evil\" mvn test",
+            "env 'FOO=bar' pytest",
+            "env \"PYTEST_PLUGINS=evil\" pytest",
+            "$'FOO=bar' cargo test",
+            "pytest $'--exit-zero'",
+        ] {
+            assert!(terminal_may_edit(command, &json!({})), "{command}");
+            assert_eq!(own_status(command, &json!({}), 0).passed, None, "{command}");
+            let summary = build(&transcript(vec![term(command, 0, "3 passed")])).expect("the run");
+            assert_eq!(
+                summary.runs[0].status,
+                CheckReceiptStatus::Unverified,
+                "{command}"
+            );
+            assert!(!summary.runs[0].current, "{command}");
+            let rows = transcript(vec![green_command(), term(command, 0, "3 passed")]);
+            let summary = build(&rows).expect("the invalidated receipt");
+            assert_eq!(
+                states(Some(summary)),
+                vec![(CheckReceiptStatus::Unverified, false)],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn dollar_expansions_never_prove_a_pass() {
+        // A `$` outside single quotes leaves the words to the runtime: the
+        // variable — or the default after `:-` — decides which flags the
+        // runner actually sees, so exit 0 may belong to a command line no
+        // rule here has looked at. No quoting that keeps the `$` live can
+        // prove a pass.
+        for command in [
+            "pytest ${FLAGS:---collect-only}",
+            "pytest $FLAGS",
+            "pytest \"${FLAGS:---collect-only}\"",
+            "cargo test $TARGET",
+        ] {
+            let status = own_status(command, &json!({}), 0);
+            assert!(status.is_check, "{command}");
+            assert_eq!(status.passed, None, "{command}");
+            let summary =
+                build(&transcript(vec![term(command, 0, "3 passed")])).expect("an unverified run");
+            assert_eq!(
+                states(Some(summary)),
+                vec![(CheckReceiptStatus::Unverified, false)],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn dollar_expansions_invalidate_earlier_checks() {
+        // An expansion also decides what a command does to the tree: the
+        // default after `:-` can carry a rewriting flag and the variable
+        // can name a whole other command, so the run counts as an edit even
+        // though the words on screen look like a check.
+        for command in [
+            "pytest ${FLAGS:---fix}",
+            "pytest $FLAGS",
+            "cargo test $TARGET",
+        ] {
+            assert!(terminal_may_edit(command, &json!({})), "{command}");
+            let rows = transcript(vec![green_command(), term(command, 0, "3 passed")]);
+            let summary = build(&rows).expect("the invalidated receipt");
+            assert_eq!(
+                states(Some(summary)),
+                vec![(CheckReceiptStatus::Unverified, false)],
+                "{command}"
+            );
+        }
+        // An inspection is read-only only while its words are literal: a
+        // variable can hold a flag or a path that changes that, so the
+        // quoted expansion counts as an edit and the earlier pass goes
+        // stale without a receipt of its own.
+        assert!(terminal_may_edit("git status \"${ARGS}\"", &json!({})));
+        let rows = transcript(vec![
+            green_command(),
+            term("git status \"${ARGS}\"", 0, "nothing to commit"),
+        ]);
+        let summary = build(&rows).expect("the stale receipt");
+        assert_eq!(
+            states(Some(summary)),
+            vec![(CheckReceiptStatus::Passed, false)]
+        );
+    }
+
+    #[test]
+    fn single_quoted_dollar_literals_stay_literal() {
+        // Inside single quotes a `$` is a character, not an expansion, so
+        // regex anchors such as `'foo$'` and `'end$'` are plain arguments:
+        // the check carrying one still proves its pass and the inspections
+        // carrying them stay read-only.
+        let status = own_status("pytest -k 'foo$'", &json!({}), 0);
+        assert_eq!(status.passed, Some(true));
+        assert_eq!(
+            states(build(&transcript(vec![term(
+                "pytest -k 'foo$'",
+                0,
+                "3 passed"
+            )]))),
+            vec![(CheckReceiptStatus::Passed, true)]
+        );
+        for command in [
+            "rg 'end$'",
+            "grep '^foo$' Cargo.toml",
+            "git status '${ARGS}'",
+        ] {
+            assert!(!terminal_may_edit(command, &json!({})), "{command}");
+        }
+        assert!(build(&transcript(vec![term("rg 'end$'", 0, "1 match")])).is_none());
+        // A backslash-escaped `$` is literal too, quoted or not.
+        assert!(!terminal_may_edit("rg \"end\\$\"", &json!({})));
+        assert_eq!(
+            own_status("pytest -k foo\\$", &json!({}), 0).passed,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn dollar_expansion_scan_follows_shell_quoting() {
+        // The scan must agree with the shell about which `$` is live:
+        // unquoted and double-quoted `$` expands, whatever follows it — a
+        // parameter, a substitution, arithmetic, the `$` heading ANSI-C and
+        // locale quoting — while single-quoted and backslash-escaped `$` is
+        // literal. What the shell cannot finish parsing — an unclosed
+        // quote, a trailing backslash — fails closed.
+        for (raw, expected) in [
+            ("pytest $FLAGS", true),
+            ("pytest ${FLAGS:---collect-only}", true),
+            ("pytest \"${FLAGS:---fix}\"", true),
+            ("pytest $(cargo test)", true),
+            ("echo $(( 1 + 1 ))", true),
+            ("env $'PYTEST_ADDOPTS=--co' pytest", true),
+            ("env $\"FOO=bar\" pytest", true),
+            ("echo exit: $?", true),
+            ("pytest -k 'foo$'", false),
+            ("rg 'end$'", false),
+            ("grep '^foo$' Cargo.toml", false),
+            ("echo 'quoted $(literal)'", false),
+            ("pytest -k 'foo$' && rg 'end$'", false),
+            ("pytest -k foo\\$", false),
+            ("rg \"end\\$\"", false),
+            ("unclosed '$", true),
+            ("trailing \\", true),
+        ] {
+            assert_eq!(has_shell_dollar_expansion(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn only_a_standalone_stderr_duplication_token_is_stripped() {
+        // The duplication is forgiven only as a word of its own: unquoted,
+        // unescaped, set off before by a token boundary — start of string,
+        // plain whitespace or a `;`/`&` separator, never an escaped space
+        // that glues words together — and after by the end, whitespace or
+        // `;`/`&`. Every other spelling keeps its `>` so the redirect
+        // screens still see it.
+        for (raw, expected) in [
+            ("pytest 2>&1", "pytest "),
+            (
+                "cargo test 2>&1 && cargo clippy 2>&1",
+                "cargo test  && cargo clippy ",
+            ),
+            ("2>&1 pytest", " pytest"),
+            ("pytest 2>&1;echo ok", "pytest ;echo ok"),
+            ("pytest 2>&1&echo ok", "pytest &echo ok"),
+            ("foo\\ 2>&1", "foo\\ 2>&1"),
+            ("pytest \\2>&1", "pytest \\2>&1"),
+            ("echo \\2>&1", "echo \\2>&1"),
+            (
+                "pytest \\2>&1${FLAGS:---collect-only}",
+                "pytest \\2>&1${FLAGS:---collect-only}",
+            ),
+            ("foo\\\\2>&1", "foo\\\\2>&1"),
+            ("foo2>&1", "foo2>&1"),
+            ("pytest 2>&1x", "pytest 2>&1x"),
+            ("pytest 2>&1|tail", "pytest 2>&1|tail"),
+            ("echo '2>&1'", "echo '2>&1'"),
+            ("echo \"2>&1\"", "echo \"2>&1\""),
+        ] {
+            assert_eq!(strip_safe_stderr_dup(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_fd_number_is_a_redirect_not_a_duplication() {
+        // `\2>&1` escapes the `2`, so the `>` is a plain redirect, not fd
+        // duplication — and glued to a default-valued parameter it names a
+        // file from the expansion while the removed token once forged a
+        // backslash escape for the `$` screen. No pass is proven, the run
+        // counts as an edit, and an earlier proven pass goes stale.
+        let smuggled = "pytest \\2>&1${FLAGS:---collect-only}";
+        assert!(terminal_may_edit(smuggled, &json!({})));
+        assert_eq!(own_status(smuggled, &json!({}), 0).passed, None);
+        assert_eq!(
+            states(build(&transcript(vec![term(smuggled, 0, "3 passed")]))),
+            vec![(CheckReceiptStatus::Unverified, false)]
+        );
+        // The plain escaped spellings redirect to a file as well: they may
+        // write and never prove a pass. An escaped space glues the `2` to
+        // the word before it, so `foo\ 2>&1` is one word `foo\ 2` followed
+        // by a `>&` redirect to a file named `1`, not a duplication token —
+        // it counts as an edit and proves no pass either.
+        for command in ["pytest \\2>&1", "echo \\2>&1", "cargo test foo\\ 2>&1"] {
+            assert!(terminal_may_edit(command, &json!({})), "{command}");
+            assert_eq!(own_status(command, &json!({}), 0).passed, None, "{command}");
+        }
+        let rows = transcript(vec![green_command(), term("pytest \\2>&1", 0, "3 passed")]);
+        assert_eq!(
+            states(build(&rows)),
+            vec![(CheckReceiptStatus::Unverified, false)]
+        );
+        let rows = transcript(vec![green_command(), term("echo \\2>&1", 0, "ok")]);
+        assert_eq!(
+            states(build(&rows)),
+            vec![(CheckReceiptStatus::Passed, false)]
+        );
+    }
+
+    #[test]
+    fn a_standalone_stderr_duplication_stays_read_only() {
+        // The harmless spelling keeps its meaning everywhere: a trailing
+        // duplication, one inside joined checks and one after `cd` steps
+        // all still prove their pass and stay out of the edit screens.
+        for command in [
+            "pytest 2>&1",
+            "cargo test 2>&1 && cargo clippy 2>&1",
+            "cd /w/repo && go test ./... 2>&1",
+        ] {
+            assert!(!terminal_may_edit(command, &json!({})), "{command}");
+            assert_eq!(
+                own_status(command, &json!({}), 0).passed,
+                Some(true),
+                "{command}"
+            );
+            assert_eq!(
+                states(build(&transcript(vec![term(command, 0, "3 passed")]))),
+                vec![(CheckReceiptStatus::Passed, true)],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_assignment_quoting_the_prefix_skippers_step_over_fails_closed() {
+        // `deciding_words` and `strip_command_prefix` step over any `=`-bearing
+        // word that is not an option; `has_env_assignment_tokens` must flag the
+        // very same shapes — plain, quoted, ANSI-C, locale, even an empty name
+        // — or some quoting of `NAME=value` slips between the two parsers
+        // again. One predicate after `env` and in front of the command, both
+        // sides, closes the class for good.
+        for assignment in [
+            "NAME=val",
+            "NAME+=val",
+            "'NAME=val'",
+            "\"NAME=val\"",
+            "$'NAME=val'",
+            "$\"NAME=val\"",
+            "=val",
+        ] {
+            let alone = split_words(assignment).expect("one assignment word");
+            assert_eq!(alone.len(), 1, "{assignment}");
+            assert!(has_env_assignment_tokens(&alone), "{assignment}");
+            for command in [
+                format!("env {assignment} cargo test"),
+                format!("{assignment} cargo test"),
+            ] {
+                let command = command.as_str();
+                let tokens = split_words(command).expect("assignment and check");
+                assert_eq!(
+                    deciding_words(&tokens).unwrap_or(&[]),
+                    ["cargo".to_owned(), "test".to_owned()].as_slice(),
+                    "{command}"
+                );
+                assert!(has_env_assignment_tokens(&tokens), "{command}");
+                assert!(terminal_segment_may_edit(&tokens), "{command}");
+                assert!(terminal_may_edit(command, &json!({})), "{command}");
+                let rows = transcript(vec![green_command(), term(command, 0, "3 passed")]);
+                let summary = build(&rows).expect("the invalidated receipt");
+                assert_eq!(
+                    states(Some(summary)),
+                    vec![(CheckReceiptStatus::Unverified, false)],
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn env_options_make_an_earlier_check_stale() {
+        // Every `env` option changes how the command that follows runs —
+        // clearing, unsetting, chdir, split-string — so none of these
+        // segments is a check: the earlier passed receipt survives only as
+        // stale, and no `Passed, current` receipt is left.
+        for command in [
+            "env -i mvn test",
+            "env --ignore-environment mvn test",
+            "env -u JAVA_HOME mvn test",
+            "env --unset=JAVA_HOME mvn test",
+            "env -C /tmp mvn test",
+            "env --chdir=/tmp mvn test",
+            "env -S 'mvn test'",
+            "env --split-string='mvn test'",
+        ] {
+            assert!(terminal_may_edit(command, &json!({})), "{command}");
+            let rows = transcript(vec![green_command(), term(command, 0, "3 passed")]);
+            let summary = build(&rows).expect("the stale receipt");
+            assert_eq!(
+                states(Some(summary)),
+                vec![(CheckReceiptStatus::Passed, false)],
+                "{command}"
+            );
+        }
+        // Bare `env` only execs the command it wraps, so a clean check run
+        // through it stays a proven, current pass.
+        let rows = transcript(vec![term("env cargo test", 0, "test result: ok. 3 passed")]);
+        let summary = build(&rows).expect("a passing check");
+        assert_eq!(
+            states(Some(summary)),
+            vec![(CheckReceiptStatus::Passed, true)]
+        );
     }
 
     #[test]

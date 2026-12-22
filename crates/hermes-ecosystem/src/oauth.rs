@@ -157,16 +157,83 @@ fn cimd_url_has_traversal(raw: &str) -> bool {
     let authority_end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
     let path = &remainder[authority_end..];
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    path.split('/').any(|segment| {
-        let normalized = segment.to_ascii_lowercase().replace("%2e", ".");
-        matches!(normalized.as_str(), "." | "..")
-            || normalized.contains("%2f")
-            || normalized.contains("%5c")
+    let mut decoded = path.as_bytes().to_vec();
+    for _ in 0..=MAX_CIMD_DECODE_ROUNDS {
+        if cimd_path_bytes_have_traversal(&decoded) {
+            return true;
+        }
+        let Some(next) = percent_decode_once(&decoded) else {
+            return true;
+        };
+        if next == decoded {
+            return false;
+        }
+        decoded = next;
+    }
+    true
+}
+
+fn cimd_path_bytes_have_traversal(path: &[u8]) -> bool {
+    path.split(|byte| *byte == b'/').any(|segment| {
+        let lowercase = segment.to_ascii_lowercase();
+        is_dot_segment(&lowercase) || contains_encoded_path_separator(&lowercase)
     })
+}
+
+fn is_dot_segment(segment: &[u8]) -> bool {
+    (segment.len() == 1 && segment[0] == b'.')
+        || (segment.len() == 2 && segment[0] == b'.' && segment[1] == b'.')
+}
+
+fn contains_encoded_path_separator(segment: &[u8]) -> bool {
+    segment.windows(3).any(|window| {
+        window[0] == b'%'
+            && (window[1..].eq_ignore_ascii_case(b"2f") || window[1..].eq_ignore_ascii_case(b"5c"))
+    })
+}
+
+fn percent_decode_once(input: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] != b'%' {
+            decoded.push(input[index]);
+            index += 1;
+            continue;
+        }
+        let high = hex_value(*input.get(index + 1)?)?;
+        let low = hex_value(*input.get(index + 2)?)?;
+        decoded.push((high << 4) | low);
+        index += 3;
+    }
+    Some(decoded)
+}
+
+const fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// PKCE code challenge method (always SHA-256 per RFC 7636).
 pub const PKCE_METHOD_S256: &str = "S256";
+
+/// Query parameters that the authorization endpoint reserves for the client request.
+const RESERVED_AUTHORIZE_QUERY_PARAMS: &[&str] = &[
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "scope",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+];
+
+/// Maximum percent-decoding rounds applied to CIMD path segments.
+const MAX_CIMD_DECODE_ROUNDS: usize = 3;
 
 /// Default expiration leeway in seconds when checking whether a token should be refreshed.
 pub const DEFAULT_EXPIRY_LEEWAY_SECS: i64 = 30;
@@ -188,6 +255,9 @@ const MAX_DEVICE_FLOW_EXPIRES_IN_SECS: u64 = 3_600;
 
 /// Maximum delay between device-flow token requests.
 const MAX_DEVICE_POLL_INTERVAL_SECS: u64 = 60;
+
+/// Minimum positive delay between device-flow token requests.
+const MIN_DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Maximum characters in device verification URLs.
 const MAX_VERIFICATION_URI_CHARS: usize = 2_048;
@@ -221,9 +291,9 @@ impl fmt::Debug for PkceChallenge {
 impl PkceChallenge {
     /// Generate a cryptographically random 32-byte PKCE verifier and its S256 challenge.
     pub fn generate() -> Self {
-        let mut entropy = [0_u8; 32];
-        rand::rng().fill_bytes(&mut entropy);
-        let verifier = URL_SAFE_NO_PAD.encode(entropy);
+        let mut entropy = Zeroizing::new([0_u8; 32]);
+        rand::rng().fill_bytes(&mut entropy[..]);
+        let verifier = URL_SAFE_NO_PAD.encode(&entropy[..]);
         let challenge = compute_s256_challenge(&verifier);
         Self {
             verifier: Zeroizing::new(verifier),
@@ -234,9 +304,10 @@ impl PkceChallenge {
 
     /// Construct a PKCE challenge from an explicit verifier string (validated per RFC 7636 §4.1).
     pub fn from_verifier(verifier: impl Into<String>) -> HermesResult<Self> {
-        let verifier = verifier.into();
+        let mut verifier = verifier.into();
         let len = verifier.len();
         if !(43..=128).contains(&len) {
+            verifier.zeroize();
             return Err(HermesError::Validation(format!(
                 "PKCE verifier length must be 43..=128 bytes, got {len}"
             )));
@@ -245,6 +316,7 @@ impl PkceChallenge {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
         {
+            verifier.zeroize();
             return Err(HermesError::Validation(
                 "PKCE verifier contains characters outside RFC 7636 unreserved set".to_owned(),
             ));
@@ -314,6 +386,7 @@ impl OAuthConfig {
             ));
         }
         validate_oauth_endpoint(&self.authorize_url, "authorize_url", allow_private, false)?;
+        reject_reserved_authorize_query(&self.authorize_url)?;
         validate_oauth_endpoint(&self.token_url, "token_url", allow_private, false)?;
         if let Some(device_url) = self.device_authorization_url.as_deref() {
             validate_oauth_endpoint(device_url, "device_authorization_url", allow_private, false)?;
@@ -333,6 +406,7 @@ fn validate_oauth_endpoint(
 ) -> HermesResult<()> {
     let parsed = Url::parse(raw)
         .map_err(|_| HermesError::Security(format!("OAuth {field} is not a valid absolute URL")))?;
+    validate_oauth_url_parts(&parsed, field)?;
     let loopback = is_loopback_url(&parsed);
     let allow_private_target = allow_private || (rfc8252_loopback && loopback);
     let url = SsrfPolicy::validate_url(raw, allow_private_target)
@@ -344,6 +418,69 @@ fn validate_oauth_endpoint(
         )));
     }
     Ok(())
+}
+
+fn validate_oauth_url_parts(url: &Url, field: &str) -> HermesResult<()> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(HermesError::Security(format!(
+            "OAuth {field} must not embed credentials"
+        )));
+    }
+    if url.fragment().is_some() {
+        return Err(HermesError::Security(format!(
+            "OAuth {field} must not contain a URL fragment"
+        )));
+    }
+    Ok(())
+}
+
+fn reject_reserved_authorize_query(raw: &str) -> HermesResult<()> {
+    let url = Url::parse(raw)
+        .map_err(|_| HermesError::Security("OAuth authorize_url is not a valid URL".to_owned()))?;
+    reject_reserved_authorize_query_url(&url)
+}
+
+fn reject_reserved_authorize_query_url(url: &Url) -> HermesResult<()> {
+    let Some(query) = url.query() else {
+        return Ok(());
+    };
+    let mut decoded = query.as_bytes().to_vec();
+    for _ in 0..=MAX_CIMD_DECODE_ROUNDS {
+        if query_bytes_contain_reserved_parameter(&decoded) {
+            return Err(HermesError::Security(
+                "OAuth authorize_url must not contain reserved query parameters".to_owned(),
+            ));
+        }
+        let Some(next) = percent_decode_once(&decoded) else {
+            return Err(HermesError::Security(
+                "OAuth authorize_url query contains malformed percent-encoding".to_owned(),
+            ));
+        };
+        if next == decoded {
+            return Ok(());
+        }
+        decoded = next;
+    }
+    Err(HermesError::Security(
+        "OAuth authorize_url query is encoded too many times".to_owned(),
+    ))
+}
+
+fn query_bytes_contain_reserved_parameter(query: &[u8]) -> bool {
+    query
+        .split(|byte| matches!(*byte, b'&' | b';'))
+        .any(|pair| {
+            let name = pair.split(|byte| *byte == b'=').next().unwrap_or_default();
+            let Ok(decoded_name) = std::str::from_utf8(name) else {
+                return true;
+            };
+            if decoded_name.chars().any(char::is_control) {
+                return true;
+            }
+            RESERVED_AUTHORIZE_QUERY_PARAMS
+                .iter()
+                .any(|reserved| decoded_name.eq_ignore_ascii_case(reserved))
+        })
 }
 
 fn is_loopback_url(url: &Url) -> bool {
@@ -534,8 +671,13 @@ impl OAuthClient {
     }
 
     /// Build a PKCE S256 authorization URL with a fresh random CSRF `state` token.
+    ///
+    /// A provider URL that already carries a reserved OAuth query parameter is
+    /// refused before any client-controlled parameter is appended.
     pub fn build_authorize_request(&self) -> HermesResult<AuthorizationRequest> {
         let mut url = SsrfPolicy::validate_url(&self.config.authorize_url, self.allow_private)?;
+        validate_oauth_url_parts(&url, "authorize_url")?;
+        reject_reserved_authorize_query_url(&url)?;
         let pkce = PkceChallenge::generate();
         let state = generate_csrf_state();
 
@@ -683,12 +825,10 @@ impl OAuthClient {
         }
 
         let max_poll_interval = Duration::from_secs(MAX_DEVICE_POLL_INTERVAL_SECS);
-        let mut interval = poll_interval_override
-            .unwrap_or_else(|| Duration::from_secs(device.interval.max(1)))
-            .min(max_poll_interval);
+        let mut interval = effective_device_poll_interval(device.interval, poll_interval_override);
         let slow_down_step = poll_interval_override.map_or_else(
             || Duration::from_secs(DEVICE_SLOW_DOWN_INCREMENT_SECS),
-            |base| base.max(Duration::from_millis(1)),
+            |base| base.max(MIN_DEVICE_POLL_INTERVAL),
         );
         let device_lifetime =
             Duration::from_secs(device.expires_in.clamp(1, MAX_DEVICE_FLOW_EXPIRES_IN_SECS));
@@ -914,40 +1054,191 @@ async fn wait_for_device_poll(
     await_with_oauth_cancellation(cancel, tokio::time::sleep(interval.min(remaining))).await
 }
 
+fn effective_device_poll_interval(
+    device_interval_secs: u64,
+    override_interval: Option<Duration>,
+) -> Duration {
+    override_interval
+        .unwrap_or_else(|| Duration::from_secs(device_interval_secs.max(1)))
+        .clamp(
+            MIN_DEVICE_POLL_INTERVAL,
+            Duration::from_secs(MAX_DEVICE_POLL_INTERVAL_SECS),
+        )
+}
+
 /// Persist an [`OAuthTokenSet`] under provider-namespaced keys inside [`SecretScope`].
+///
+/// Every key and value is validated before the first mutation. Materialized token values
+/// and snapshots stay in [`Zeroizing<String>`] storage, and any unexpected write failure
+/// restores the previous bundle. Rollback failures are appended rather than discarded.
 pub fn persist_tokens(
     provider: &str,
     tokens: &OAuthTokenSet,
     scope: &mut SecretScope,
 ) -> HermesResult<()> {
+    persist_tokens_with_setter(provider, tokens, scope, |scope, key, value| {
+        scope.set(key, value)
+    })
+}
+
+fn persist_tokens_with_setter<F>(
+    provider: &str,
+    tokens: &OAuthTokenSet,
+    scope: &mut SecretScope,
+    mut set_token: F,
+) -> HermesResult<()>
+where
+    F: FnMut(&mut SecretScope, &str, &str) -> HermesResult<()>,
+{
     let prefix = provider_env_prefix(provider)?;
-    scope.set(
-        &format!("{prefix}_ACCESS_TOKEN"),
-        tokens.access_token.as_str(),
-    )?;
-    scope.set(&format!("{prefix}_TOKEN_TYPE"), &tokens.token_type)?;
-    if let Some(refresh) = tokens.refresh_token.as_ref() {
-        scope.set(&format!("{prefix}_REFRESH_TOKEN"), refresh.as_str())?;
-    } else {
-        scope.remove(&format!("{prefix}_REFRESH_TOKEN"));
+    let expires_at = tokens
+        .expires_at
+        .map(|expires_at| {
+            expires_at
+                .format(&Rfc3339)
+                .map(|value| value.replacen('Z', "+00:00", 1))
+                .map_err(|error| {
+                    HermesError::Config(format!("OAuth expiry timestamp is out of range: {error}"))
+                })
+        })
+        .transpose()?;
+    let updates: [(String, Option<Zeroizing<String>>); 5] = [
+        (
+            format!("{prefix}_ACCESS_TOKEN"),
+            Some(Zeroizing::new(tokens.access_token.as_str().to_owned())),
+        ),
+        (
+            format!("{prefix}_TOKEN_TYPE"),
+            Some(Zeroizing::new(tokens.token_type.clone())),
+        ),
+        (
+            format!("{prefix}_REFRESH_TOKEN"),
+            tokens
+                .refresh_token
+                .as_ref()
+                .map(|refresh| Zeroizing::new(refresh.as_str().to_owned())),
+        ),
+        (
+            format!("{prefix}_SCOPE"),
+            tokens
+                .scope
+                .as_ref()
+                .map(|scope| Zeroizing::new(scope.clone())),
+        ),
+        (
+            format!("{prefix}_EXPIRES_AT"),
+            expires_at.map(Zeroizing::new),
+        ),
+    ];
+
+    for (key, value) in &updates {
+        validate_token_storage_key(key)?;
+        if let Some(value) = value.as_ref() {
+            validate_token_storage_value(key, value.as_str())?;
+        }
     }
-    if let Some(granted_scope) = tokens.scope.as_deref() {
-        scope.set(&format!("{prefix}_SCOPE"), granted_scope)?;
-    } else {
-        scope.remove(&format!("{prefix}_SCOPE"));
-    }
-    if let Some(expires_at) = tokens.expires_at {
-        let expires_at = expires_at.format(&Rfc3339).map_err(|error| {
-            HermesError::Config(format!("OAuth expiry timestamp is out of range: {error}"))
-        })?;
-        scope.set(
-            &format!("{prefix}_EXPIRES_AT"),
-            expires_at.replacen('Z', "+00:00", 1),
-        )?;
-    } else {
-        scope.remove(&format!("{prefix}_EXPIRES_AT"));
+
+    let snapshot: Vec<TokenScopeSnapshot> = updates
+        .iter()
+        .map(|(key, _)| TokenScopeSnapshot {
+            key: key.clone(),
+            value: scope.get_respecting_empty(key),
+        })
+        .collect();
+
+    for (key, value) in &updates {
+        let result = if let Some(value) = value.as_ref() {
+            set_token(scope, key.as_str(), value.as_str())
+        } else {
+            scope.remove(key.as_str());
+            Ok(())
+        };
+        if let Err(error) = result {
+            let rollback_errors = restore_token_scope(scope, &snapshot);
+            return Err(append_rollback_errors(error, &rollback_errors));
+        }
     }
     Ok(())
+}
+
+struct TokenScopeSnapshot {
+    key: String,
+    value: Option<Zeroizing<String>>,
+}
+
+fn validate_token_storage_key(key: &str) -> HermesResult<()> {
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err(HermesError::Config(format!(
+            "invalid OAuth token storage key '{key}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_token_storage_value(key: &str, value: &str) -> HermesResult<()> {
+    if value.contains('\0') {
+        return Err(HermesError::Validation(format!(
+            "OAuth token value for '{key}' must not contain NUL bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn restore_token_scope(
+    scope: &mut SecretScope,
+    snapshot: &[TokenScopeSnapshot],
+) -> Vec<HermesError> {
+    let mut errors = Vec::new();
+    for entry in snapshot {
+        match entry.value.as_ref() {
+            Some(value) => {
+                if let Err(error) = scope.set(entry.key.as_str(), value.as_str()) {
+                    errors.push(error);
+                }
+            }
+            None => {
+                // `SecretScope::remove` is infallible; only restoration writes can fail.
+                let _ = scope.remove(entry.key.as_str());
+            }
+        }
+    }
+    errors
+}
+
+fn append_rollback_errors(error: HermesError, rollback_errors: &[HermesError]) -> HermesError {
+    if rollback_errors.is_empty() {
+        return error;
+    }
+    let details = rollback_errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let suffix = format!("; token persistence rollback failed: {details}");
+    match error {
+        HermesError::Config(message) => HermesError::Config(format!("{message}{suffix}")),
+        HermesError::Io(source) => HermesError::Io(std::io::Error::new(
+            source.kind(),
+            format!("{source}{suffix}"),
+        )),
+        HermesError::Serialization(message) => {
+            HermesError::Serialization(format!("{message}{suffix}"))
+        }
+        HermesError::NotFound(message) => HermesError::NotFound(format!("{message}{suffix}")),
+        HermesError::Security(message) => HermesError::Security(format!("{message}{suffix}")),
+        HermesError::Provider(message) => HermesError::Provider(format!("{message}{suffix}")),
+        HermesError::Tool(message) => HermesError::Tool(format!("{message}{suffix}")),
+        HermesError::Storage(message) => HermesError::Storage(format!("{message}{suffix}")),
+        HermesError::Conflict(message) => HermesError::Conflict(format!("{message}{suffix}")),
+        HermesError::Protocol(message) => HermesError::Protocol(format!("{message}{suffix}")),
+        HermesError::Validation(message) => HermesError::Validation(format!("{message}{suffix}")),
+        HermesError::Cancelled(message) => HermesError::Cancelled(format!("{message}{suffix}")),
+        HermesError::Timeout(message) => HermesError::Timeout(format!("{message}{suffix}")),
+    }
 }
 
 /// Load a provider's [`OAuthTokenSet`] from [`SecretScope`], returning `None` if absent.
@@ -1114,9 +1405,9 @@ fn validate_verification_uri(raw: &str, field: &str, allow_private: bool) -> Her
 }
 
 fn generate_csrf_state() -> String {
-    let mut bytes = [0_u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
+    let mut bytes = Zeroizing::new([0_u8; 32]);
+    rand::rng().fill_bytes(&mut bytes[..]);
+    URL_SAFE_NO_PAD.encode(&bytes[..])
 }
 
 fn validate_provider_name(provider: &str) -> HermesResult<()> {
@@ -1257,6 +1548,9 @@ mod tests {
             "https://client.example.com/oauth/%2e%2e/client-metadata.json",
             "https://client.example.com/oauth/.%2e/client-metadata.json",
             "https://client.example.com/oauth/%2E%2E/client-metadata.json",
+            "https://client.example.com/oauth/%252e%252e/client-metadata.json",
+            "https://client.example.com/oauth/%252E%252E/client-metadata.json",
+            "https://client.example.com/oauth/%252e%252e%252fclient-metadata.json",
             " https://client.example.com/oauth/client-metadata.json",
             "https://client.example.com/oauth/client-metadata.json ",
             "https://client.example.com/oauth/client-metadata\\json",
@@ -1523,5 +1817,365 @@ mod tests {
             parse_oauth_error(reqwest::StatusCode::BAD_REQUEST, blank_body, &["", " \t"])
                 .to_string();
         assert!(blank_message.contains("plain message"), "{blank_message}");
+    }
+
+    #[test]
+    fn pkce_and_csrf_generation_use_fresh_unreserved_entropy() {
+        let first = PkceChallenge::generate();
+        let second = PkceChallenge::generate();
+        assert_eq!(first.verifier().len(), 43);
+        assert_eq!(first.method(), PKCE_METHOD_S256);
+        assert_ne!(first.verifier(), second.verifier());
+        assert_eq!(first.challenge(), compute_s256_challenge(first.verifier()));
+        assert!(
+            first
+                .verifier()
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'-' | b'.' | b'_' | b'~'))
+        );
+
+        let first_state = generate_csrf_state();
+        let second_state = generate_csrf_state();
+        assert_eq!(first_state.len(), 43);
+        assert_ne!(first_state, second_state);
+        assert!(
+            PkceChallenge::from_verifier("too-short").is_err(),
+            "short verifier was accepted"
+        );
+        assert!(
+            PkceChallenge::from_verifier("v".repeat(43)).is_ok(),
+            "valid verifier was rejected"
+        );
+    }
+
+    #[test]
+    fn cimd_traversal_check_decodes_repeated_percent_escaping() {
+        for rejected in [
+            "https://client.example.com/oauth/%252e%252e/client-metadata.json",
+            "https://client.example.com/oauth/%252E%252E/client-metadata.json",
+            "https://client.example.com/oauth/a%252f..%252fclient-metadata.json",
+            "https://client.example.com/oauth/%252e%252e%252fclient-metadata.json",
+            "https://client.example.com/oauth/%2e%2e/client-metadata.json",
+            "https://client.example.com/oauth/%zz/client-metadata.json",
+        ] {
+            assert!(
+                cimd_url_has_traversal(rejected),
+                "{rejected:?} must be rejected as traversal"
+            );
+        }
+        for accepted in [
+            "https://client.example.com/oauth/client-metadata.json",
+            "https://client.example.com/oauth/%2520/client-metadata.json",
+            "https://client.example.com/oauth/client%2520metadata.json",
+        ] {
+            assert!(
+                !cimd_url_has_traversal(accepted),
+                "{accepted:?} must not be rejected as traversal"
+            );
+        }
+    }
+
+    #[test]
+    fn oauth_endpoints_reject_userinfo_and_fragments() {
+        for raw in [
+            "https://user:pass@issuer.example/authorize",
+            "https://issuer.example/authorize#fragment",
+            "https://user@issuer.example/authorize",
+        ] {
+            assert!(
+                validate_oauth_endpoint(raw, "authorize_url", false, false).is_err(),
+                "{raw:?} passed endpoint validation"
+            );
+        }
+
+        let mut config = public_oauth_config();
+        config.redirect_uri = Some("https://issuer.example/callback#fragment".to_owned());
+        assert!(config.validate(false).is_err());
+        config.redirect_uri = Some("https://user:pass@issuer.example/callback".to_owned());
+        assert!(config.validate(false).is_err());
+    }
+
+    #[test]
+    fn authorize_request_rejects_prepopulated_reserved_query_parameters() {
+        for reserved in RESERVED_AUTHORIZE_QUERY_PARAMS {
+            for raw in [
+                format!("https://issuer.example/authorize?{reserved}=attacker"),
+                format!(
+                    "https://issuer.example/authorize?{}=attacker",
+                    reserved.to_ascii_uppercase()
+                ),
+            ] {
+                let mut config = public_oauth_config();
+                config.authorize_url = raw;
+                assert!(
+                    config.validate(false).is_err(),
+                    "config accepted reserved parameter {reserved}"
+                );
+            }
+        }
+
+        for raw in [
+            "https://issuer.example/authorize?%73tate=attacker",
+            "https://issuer.example/authorize?%73tate=attacker&junk=%zz",
+            "https://issuer.example/authorize?%72edirect_uri=https://evil.example&x=%zz",
+            "https://issuer.example/authorize?tenant=acme;response_type=token",
+            "https://issuer.example/authorize?Code_Challenge_Method=plain",
+        ] {
+            let mut config = public_oauth_config();
+            config.authorize_url = raw.to_owned();
+            let client = OAuthClient {
+                config,
+                allow_private: false,
+                timeout_secs: crate::support::DEFAULT_HTTP_TIMEOUT_SECS,
+            };
+            assert!(
+                matches!(
+                    client.build_authorize_request(),
+                    Err(HermesError::Security(_))
+                ),
+                "{raw:?} was accepted"
+            );
+        }
+
+        let mut config = public_oauth_config();
+        config.authorize_url = "https://issuer.example/authorize?tenant=acme".to_owned();
+        let client = OAuthClient {
+            config,
+            allow_private: false,
+            timeout_secs: crate::support::DEFAULT_HTTP_TIMEOUT_SECS,
+        };
+        let request = client.build_authorize_request().unwrap();
+        let pairs: Vec<(String, String)> = request
+            .url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        assert!(
+            pairs
+                .iter()
+                .any(|(key, value)| key.as_str() == "tenant" && value.as_str() == "acme")
+        );
+        assert!(pairs.iter().any(|(key, _)| key.as_str() == "response_type"));
+        assert!(
+            pairs
+                .iter()
+                .any(|(key, _)| key.as_str() == "code_challenge")
+        );
+    }
+
+    #[test]
+    fn malformed_authorize_query_percent_encoding_fails_closed() {
+        for raw in [
+            "https://issuer.example/authorize?%73tate=attacker&junk=%zz",
+            "https://issuer.example/authorize?%72edirect_uri=https://evil.example&x=%zz",
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            assert!(
+                matches!(
+                    reject_reserved_authorize_query_url(&parsed),
+                    Err(HermesError::Security(_))
+                ),
+                "{raw:?} bypassed reserved-parameter validation"
+            );
+
+            let mut config = public_oauth_config();
+            config.authorize_url = raw.to_owned();
+            assert!(
+                config.validate(false).is_err(),
+                "{raw:?} passed configuration validation"
+            );
+        }
+    }
+
+    #[test]
+    fn device_poll_interval_has_a_positive_floor() {
+        assert_eq!(
+            effective_device_poll_interval(0, Some(Duration::ZERO)),
+            MIN_DEVICE_POLL_INTERVAL
+        );
+        assert_eq!(
+            effective_device_poll_interval(0, None),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            effective_device_poll_interval(5, Some(Duration::from_millis(5))),
+            Duration::from_millis(5)
+        );
+        assert_eq!(
+            effective_device_poll_interval(u64::MAX, None),
+            Duration::from_secs(MAX_DEVICE_POLL_INTERVAL_SECS)
+        );
+    }
+
+    #[tokio::test]
+    async fn device_poll_zero_override_does_not_busy_loop() {
+        async fn pending() -> impl IntoResponse {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "authorization_pending"})),
+            )
+        }
+
+        let app = Router::new().route("/token", post(pending));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let config = OAuthConfig {
+            provider: "zero-interval".to_owned(),
+            authorize_url: format!("{base}/authorize"),
+            token_url: format!("{base}/token"),
+            device_authorization_url: Some(format!("{base}/device")),
+            client_id: "hermes-test".to_owned(),
+            scopes: Vec::new(),
+            redirect_uri: None,
+        };
+        let client = OAuthClient::new_with_allow_private(config, true).unwrap();
+        let device = DeviceCodeResponse {
+            device_code: Zeroizing::new("device-secret".to_owned()),
+            user_code: "ABCD-1234".to_owned(),
+            verification_uri: "https://verify.example/device".to_owned(),
+            verification_uri_complete: None,
+            expires_in: 60,
+            interval: 0,
+        };
+
+        let started = std::time::Instant::now();
+        let error = client
+            .poll_device_token(&device, 3, Some(Duration::ZERO))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Timeout(_)), "{error:?}");
+        assert!(
+            started.elapsed() >= MIN_DEVICE_POLL_INTERVAL,
+            "zero poll interval did not sleep"
+        );
+    }
+
+    #[test]
+    fn persist_tokens_is_atomic_and_clears_stale_keys() {
+        let mut scope = SecretScope::in_memory();
+        let expires_at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let original = OAuthTokenSet {
+            access_token: Zeroizing::new("old-access".to_owned()),
+            refresh_token: Some(Zeroizing::new("old-refresh".to_owned())),
+            token_type: "Bearer".to_owned(),
+            scope: Some("old-scope".to_owned()),
+            expires_at: Some(expires_at),
+        };
+        persist_tokens("atomic", &original, &mut scope).unwrap();
+
+        let poisoned = OAuthTokenSet {
+            access_token: Zeroizing::new("new-access".to_owned()),
+            refresh_token: Some(Zeroizing::new("new-refresh".to_owned())),
+            token_type: "Bearer\0evil".to_owned(),
+            scope: Some("new-scope".to_owned()),
+            expires_at: None,
+        };
+        assert!(persist_tokens("atomic", &poisoned, &mut scope).is_err());
+        assert_eq!(
+            scope
+                .get("HERMES_OAUTH_ATOMIC_ACCESS_TOKEN")
+                .unwrap()
+                .as_str(),
+            "old-access"
+        );
+        assert_eq!(load_tokens("atomic", &scope).unwrap(), Some(original));
+
+        let cleared = OAuthTokenSet {
+            access_token: Zeroizing::new("fresh-access".to_owned()),
+            refresh_token: None,
+            token_type: "Bearer".to_owned(),
+            scope: None,
+            expires_at: None,
+        };
+        persist_tokens("atomic", &cleared, &mut scope).unwrap();
+        assert_eq!(load_tokens("atomic", &scope).unwrap(), Some(cleared));
+        assert!(scope.get("HERMES_OAUTH_ATOMIC_REFRESH_TOKEN").is_none());
+        assert!(scope.get("HERMES_OAUTH_ATOMIC_SCOPE").is_none());
+        assert!(scope.get("HERMES_OAUTH_ATOMIC_EXPIRES_AT").is_none());
+    }
+
+    #[test]
+    fn persist_tokens_rolls_back_a_mid_sequence_failure() {
+        let mut scope = SecretScope::in_memory();
+        let expires_at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let original = OAuthTokenSet {
+            access_token: Zeroizing::new("old-access".to_owned()),
+            refresh_token: Some(Zeroizing::new("old-refresh".to_owned())),
+            token_type: "Bearer".to_owned(),
+            scope: Some("old-scope".to_owned()),
+            expires_at: Some(expires_at),
+        };
+        persist_tokens("rollback", &original, &mut scope).unwrap();
+
+        let replacement = OAuthTokenSet {
+            access_token: Zeroizing::new("new-access".to_owned()),
+            refresh_token: Some(Zeroizing::new("new-refresh".to_owned())),
+            token_type: "Bearer".to_owned(),
+            scope: Some("new-scope".to_owned()),
+            expires_at: None,
+        };
+        let mut set_calls = 0_usize;
+        let error = persist_tokens_with_setter(
+            "rollback",
+            &replacement,
+            &mut scope,
+            |scope, key, value| {
+                set_calls = set_calls.saturating_add(1);
+                if set_calls == 2 {
+                    return Err(HermesError::Tool(
+                        "injected mid-sequence token write failure".to_owned(),
+                    ));
+                }
+                scope.set(key, value)
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("mid-sequence"), "{error:?}");
+        assert_eq!(set_calls, 2);
+        assert_eq!(load_tokens("rollback", &scope).unwrap(), Some(original));
+    }
+
+    #[test]
+    fn rollback_failures_are_collected_and_included_in_the_primary_error() {
+        let mut scope = SecretScope::in_memory();
+        let snapshot = [
+            TokenScopeSnapshot {
+                key: "VALID_ROLLBACK_KEY".to_owned(),
+                value: Some(Zeroizing::new("restored-value".to_owned())),
+            },
+            TokenScopeSnapshot {
+                key: "INVALID KEY".to_owned(),
+                value: Some(Zeroizing::new("cannot-restore".to_owned())),
+            },
+        ];
+        let rollback_errors = restore_token_scope(&mut scope, &snapshot);
+        assert_eq!(rollback_errors.len(), 1, "{rollback_errors:?}");
+        assert!(
+            scope
+                .get("VALID_ROLLBACK_KEY")
+                .is_some_and(|value| value.as_str() == "restored-value")
+        );
+
+        let error = append_rollback_errors(
+            HermesError::Tool("primary token write failed".to_owned()),
+            &rollback_errors,
+        );
+        let message = error.to_string();
+        assert!(message.contains("primary token write failed"), "{message}");
+        // `SecretScope::set` rejects the malformed snapshot key at the scope layer, so the
+        // collected rollback detail is its key rule rather than the OAuth-specific one.
+        assert!(
+            message.contains("secret key must match [A-Za-z_][A-Za-z0-9_]*"),
+            "{message}"
+        );
+        assert!(
+            message.contains("token persistence rollback failed"),
+            "{message}"
+        );
     }
 }

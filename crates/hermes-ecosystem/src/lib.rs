@@ -1392,6 +1392,9 @@ mod tests {
         }
     }
 
+    // Worktree create/remove require Unix descriptor-pinned installs and
+    // removals; other platforms fail closed by design.
+    #[cfg(unix)]
     #[tokio::test]
     async fn worktree_live_git_repo_create_list_archive_diff_and_remove() {
         let dir = tempdir().unwrap();
@@ -1436,6 +1439,7 @@ mod tests {
         assert!(!after.iter().any(|item| item.branch == "agent/task-1"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn worktree_live_git_repo_prune_and_gc_reconciles_registry() {
         let dir = tempdir().unwrap();
@@ -2219,6 +2223,11 @@ mod tests {
             configured.get("GIT_CONFIG_NOSYSTEM"),
             Some(&Some("1".to_owned()))
         );
+        assert_eq!(
+            configured.get("GIT_ATTR_NOSYSTEM"),
+            Some(&Some("1".to_owned()))
+        );
+        assert!(configured.contains_key("GIT_ATTR_SOURCE"));
         let allowed_keys = [
             "PATH",
             "HOME",
@@ -2229,6 +2238,8 @@ mod tests {
             "GIT_TERMINAL_PROMPT",
             "GIT_CONFIG_NOSYSTEM",
             "GIT_CONFIG_GLOBAL",
+            "GIT_ATTR_NOSYSTEM",
+            "GIT_ATTR_SOURCE",
         ];
         for key in configured.keys() {
             assert!(

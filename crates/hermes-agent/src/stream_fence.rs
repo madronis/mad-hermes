@@ -301,20 +301,24 @@ impl StreamDeliveryFence {
     /// Supersession is checked before any state mutation: a late native
     /// reasoning delta from a superseded attempt must never set
     /// `native_reasoning_streamed` and silence the active writer's inline
-    /// `<think>` forwarding. For the active writer, a non-inline delta sets
+    /// `<think>` forwarding. For the active writer, an empty delta is no output at
+    /// all and is suppressed before any state changes; a non-inline delta sets
     /// `native_reasoning_streamed`; an inline delta is suppressed once native
     /// reasoning has streamed. First output is recorded for native deltas and
     /// for inline deltas only when a reasoning callback is present.
     pub fn try_emit_reasoning_delta(
         &mut self,
         token: StreamWriterToken,
-        _text: &str,
+        text: &str,
         inline: bool,
         has_reasoning_callback: bool,
     ) -> StreamEmitDecision {
         if self.is_superseded(token) {
             self.note_dropped(StreamCallback::ReasoningDelta, token);
             return StreamEmitDecision::DroppedSuperseded;
+        }
+        if text.is_empty() {
+            return StreamEmitDecision::Suppressed;
         }
         if inline && self.native_reasoning_streamed {
             return StreamEmitDecision::Suppressed;
@@ -356,7 +360,7 @@ impl StreamDeliveryFence {
         let Some(visible) = visible_commentary(text) else {
             return StreamEmitDecision::Suppressed;
         };
-        let normalized = normalize_interim_text(visible);
+        let normalized = commentary_dedup_key(visible);
         if self.delivered_commentary.contains(&normalized) {
             return StreamEmitDecision::Suppressed;
         }
@@ -381,7 +385,7 @@ impl StreamDeliveryFence {
         let Some(visible) = visible_commentary(text) else {
             return false;
         };
-        let normalized = normalize_interim_text(visible);
+        let normalized = commentary_dedup_key(visible);
         if !self.delivered_commentary.contains(&normalized) {
             if self.delivered_commentary.len() >= MAX_DELIVERED_COMMENTARY_TEXTS {
                 let _ = self.delivered_commentary.pop_front();
@@ -637,6 +641,32 @@ impl SharedStreamDeliveryFence {
     }
 }
 
+/// Maximum bytes of one normalized commentary dedup key.
+///
+/// Bounds both the per-entry allocation of the turn-scoped commentary queue
+/// and the cost of comparing against it; two commentaries that agree up to
+/// the cap dedup together, which at worst suppresses a repeat of the same
+/// opening text.
+const MAX_DELIVERED_COMMENTARY_KEY_BYTES: usize = 4 * 1024;
+
+/// Bounded normalized key for turn-scoped commentary dedup.
+///
+/// Collapses whitespace over a byte-bounded prefix of the visible text, so
+/// one hostile oversized commentary cannot grow the dedup queue's per-entry
+/// allocation or comparison cost without bound.
+fn commentary_dedup_key(text: &str) -> String {
+    let bounded = if text.len() <= MAX_DELIVERED_COMMENTARY_KEY_BYTES {
+        text
+    } else {
+        let mut end = MAX_DELIVERED_COMMENTARY_KEY_BYTES;
+        while !text.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        text.get(..end).unwrap_or_default()
+    };
+    normalize_interim_text(bounded)
+}
+
 fn normalize_interim_text(text: &str) -> String {
     let mut normalized = String::new();
     for word in text.split_whitespace() {
@@ -655,9 +685,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        DroppedCallbackEntry, MAX_DROPPED_CALLBACK_AUDIT, MAX_DROPPED_CALLBACK_COUNT,
-        SharedStreamDeliveryFence, StreamCallback, StreamDeliveryFence, StreamEmitDecision,
-        StreamOutputKind, StreamWriterToken, visible_commentary,
+        DroppedCallbackEntry, MAX_DELIVERED_COMMENTARY_KEY_BYTES, MAX_DROPPED_CALLBACK_AUDIT,
+        MAX_DROPPED_CALLBACK_COUNT, SharedStreamDeliveryFence, StreamCallback, StreamDeliveryFence,
+        StreamEmitDecision, StreamOutputKind, StreamWriterToken, commentary_dedup_key,
+        visible_commentary,
     };
 
     fn claimed_fence() -> (StreamDeliveryFence, StreamWriterToken) {
@@ -775,6 +806,39 @@ mod tests {
         );
         assert_eq!(fence.first_output_kind(), None);
         assert_eq!(fence.dropped_callbacks(), 1);
+    }
+
+    #[test]
+    fn empty_reasoning_deltas_never_mutate_delivery_state() {
+        let (mut fence, token) = claimed_fence();
+        for inline in [false, true] {
+            assert_eq!(
+                fence.try_emit_reasoning_delta(token, "", inline, true),
+                StreamEmitDecision::Suppressed
+            );
+            assert!(!fence.native_reasoning_streamed());
+            assert_eq!(fence.first_output_kind(), None);
+        }
+        // An empty native delta must not silence later inline reasoning.
+        assert_eq!(
+            fence.try_emit_reasoning_delta(token, "inline", true, true),
+            StreamEmitDecision::Deliver
+        );
+        assert!(!fence.native_reasoning_streamed());
+        assert_eq!(fence.first_output_kind(), Some(StreamOutputKind::Reasoning));
+        assert_eq!(fence.dropped_callbacks(), 0);
+
+        // An empty delta does not consume the first-output stamp.
+        let (mut fence, token) = claimed_fence();
+        assert_eq!(
+            fence.try_emit_reasoning_delta(token, "", false, true),
+            StreamEmitDecision::Suppressed
+        );
+        assert_eq!(
+            fence.try_emit_content_delta(token, "answer"),
+            StreamEmitDecision::Deliver
+        );
+        assert_eq!(fence.first_output_kind(), Some(StreamOutputKind::Content));
     }
 
     #[test]
@@ -1051,6 +1115,49 @@ mod tests {
             StreamEmitDecision::Suppressed
         );
         assert_eq!(fence.dropped_callbacks(), 0);
+    }
+
+    #[test]
+    fn commentary_dedup_keys_are_bounded_prefixes() {
+        assert_eq!(
+            commentary_dedup_key("  Checking\t\ntests   now.  "),
+            "Checking tests now."
+        );
+        let oversized = format!(
+            "{} tail",
+            "w".repeat(MAX_DELIVERED_COMMENTARY_KEY_BYTES * 2)
+        );
+        let key = commentary_dedup_key(&oversized);
+        assert_eq!(key.len(), MAX_DELIVERED_COMMENTARY_KEY_BYTES);
+        assert!(key.chars().all(|character| character == 'w'));
+        // The byte cap lands on a UTF-8 character boundary, never mid-char.
+        let unicode = "€".repeat(MAX_DELIVERED_COMMENTARY_KEY_BYTES);
+        let key = commentary_dedup_key(&unicode);
+        assert!(key.len() <= MAX_DELIVERED_COMMENTARY_KEY_BYTES);
+        assert_eq!(key.chars().count(), MAX_DELIVERED_COMMENTARY_KEY_BYTES / 3);
+    }
+
+    #[test]
+    fn oversized_commentary_dedups_by_its_bounded_key() {
+        let (mut fence, token) = claimed_fence();
+        // Past the key cap the texts differ, but their bounded keys agree, so
+        // the repeat is suppressed instead of buffering the full text.
+        let first = format!(
+            "{} tail one",
+            "x".repeat(MAX_DELIVERED_COMMENTARY_KEY_BYTES + 64)
+        );
+        let second = format!(
+            "{} tail two",
+            "x".repeat(MAX_DELIVERED_COMMENTARY_KEY_BYTES + 64)
+        );
+        assert_eq!(
+            deliver_commentary(&mut fence, token, &first, true),
+            StreamEmitDecision::Deliver
+        );
+        assert_eq!(
+            fence.try_emit_codex_commentary(token, &second, true),
+            StreamEmitDecision::Suppressed
+        );
     }
 
     #[test]

@@ -39,6 +39,15 @@ const READ_FILE_MAX_BYTES: usize = 64 * 1024;
 /// Maximum bytes scanned to count lines and collect one `read_file` page.
 const MAX_READ_SCAN_BYTES: usize = 16 * 1024 * 1024;
 
+/// Bytes buffered per fill when counting whole chunks before a deep page.
+const READ_SKIP_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Leading bytes of a chunk probed for line density before a full count.
+const READ_SKIP_PROBE_BYTES: usize = 4096;
+
+/// Newlines the density probe must find before a chunk is counted in bulk.
+const READ_SKIP_PROBE_MIN_NEWLINES: usize = 8;
+
 /// Maximum bytes retained from one physical line.
 const MAX_READ_LINE_BYTES: usize = 64 * 1024;
 
@@ -506,7 +515,10 @@ struct LineRead {
     consumed: usize,
 }
 
-/// Stream a confined file line-by-line under scan, line, and output bounds.
+/// Page a confined file under scan, line, and output bounds.
+///
+/// Whole chunks before a deep page are counted in bulk first; the page itself
+/// is then streamed line by line.
 fn read_file_page(
     file: File,
     resolved: &Path,
@@ -519,7 +531,13 @@ fn read_file_page(
             resolved.display()
         )));
     }
-    let mut reader = BufReader::new(file);
+    let mut reader = if offset > 1 {
+        // A page past the first line counts leading chunks in bulk, which
+        // pays for a large fill buffer; a head page keeps the small default.
+        BufReader::with_capacity(READ_SKIP_CHUNK_BYTES, file)
+    } else {
+        BufReader::new(file)
+    };
     let mut line = Vec::new();
     let mut output = String::new();
     let mut lines_returned = 0_usize;
@@ -529,6 +547,8 @@ fn read_file_page(
     let mut collected_end = offset.saturating_sub(1);
     let requested_end = offset.saturating_add(limit).saturating_sub(1);
     let mut bytes_scanned = 0_usize;
+
+    skip_dense_chunks_before_page(&mut reader, offset, &mut total_lines, &mut bytes_scanned)?;
 
     loop {
         if bytes_scanned >= MAX_READ_SCAN_BYTES {
@@ -592,6 +612,75 @@ fn read_file_page(
         limit_truncated,
         scan_truncated,
     })
+}
+
+/// Count whole chunks that end before a deep page instead of walking their lines.
+///
+/// A page deep in a large file would otherwise pay one bounded line read per
+/// earlier line, and none of those lines is ever printed. A chunk is skipped
+/// only when a density probe passes (newlines in its first
+/// [`READ_SKIP_PROBE_BYTES`] bytes) and every line it completes, including a
+/// line spanning its end, is before `offset`: its newlines are then tallied
+/// in bulk and its bytes consumed without materializing any line. Sparse
+/// chunks, and the chunk holding the page start, keep the per-line walk,
+/// which is cheaper for them. `total_lines` and `bytes_scanned` advance
+/// exactly as that walk would, including the file's final unterminated line,
+/// so the page, the counts, and the scan bound stay byte-identical.
+fn skip_dense_chunks_before_page<R: BufRead>(
+    reader: &mut R,
+    offset: usize,
+    total_lines: &mut usize,
+    bytes_scanned: &mut usize,
+) -> std::io::Result<()> {
+    let mut partial_tail = false;
+    // The line being scanned is `*total_lines + 1`; while it is still before
+    // the page, leading chunks may be counted in bulk.
+    while *total_lines + 1 < offset {
+        if *bytes_scanned >= MAX_READ_SCAN_BYTES {
+            if reader.fill_buf()?.is_empty() {
+                break;
+            }
+            // The scan bound was reached with bytes left; the per-line loop
+            // marks the page scan-truncated from here.
+            return Ok(());
+        }
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let allowed = chunk.len().min(MAX_READ_SCAN_BYTES - *bytes_scanned);
+        let view = &chunk[..allowed];
+        let probe = view.len().min(READ_SKIP_PROBE_BYTES);
+        if count_newlines(&view[..probe]) >= READ_SKIP_PROBE_MIN_NEWLINES {
+            let newlines = count_newlines(view);
+            if *total_lines + 1 + newlines < offset {
+                let ends_with_newline = view.ends_with(b"\n");
+                reader.consume(allowed);
+                *bytes_scanned = bytes_scanned.saturating_add(allowed);
+                *total_lines = total_lines.saturating_add(newlines);
+                partial_tail = !ends_with_newline;
+                continue;
+            }
+        }
+        break;
+    }
+    if partial_tail && reader.fill_buf()?.is_empty() {
+        // The skipped tail is the file's final unterminated line: the
+        // per-line walk can no longer see its bytes, so count it here.
+        *total_lines = total_lines.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Number of `\n` bytes in `bytes`.
+fn count_newlines(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    for &byte in bytes {
+        if byte == b'\n' {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Read one line with a hard per-line byte cap and a hard scan-byte cap.
@@ -2223,6 +2312,383 @@ mod tests {
         assert_eq!(last_page.metadata["lines_returned"], 6);
         assert_eq!(last_page.metadata["total_lines"], 3_000);
         assert!(last_page.metadata["next_offset"].is_null());
+    }
+
+    #[test]
+    fn leading_dense_chunks_are_counted_in_bulk_without_walking_lines() {
+        // 2048 two-byte lines delivered in 512-byte fills: a page at line 1537
+        // bulk-counts the five leading chunks (256 lines each), stopping at
+        // the chunk that holds the page start.
+        let data = b"x\n".repeat(2_048);
+        let mut reader = BufReader::with_capacity(512, std::io::Cursor::new(&data));
+        let mut total_lines = 0;
+        let mut bytes_scanned = 0;
+        skip_dense_chunks_before_page(&mut reader, 1_537, &mut total_lines, &mut bytes_scanned)
+            .unwrap();
+        assert_eq!((total_lines, bytes_scanned), (1_280, 2_560));
+
+        // The per-line walk resumes exactly on a line boundary and still
+        // reaches the file's end.
+        let mut line = Vec::new();
+        let mut walked = 0;
+        loop {
+            let read =
+                read_line_bounded(&mut reader, &mut line, MAX_READ_LINE_BYTES, usize::MAX).unwrap();
+            if read.status == LineStatus::Eof {
+                break;
+            }
+            assert_eq!(read.status, LineStatus::Complete);
+            assert_eq!(line_text(&line), "x");
+            walked += 1;
+        }
+        assert_eq!(walked, 2_048 - 1_280);
+
+        // A head page never enters the bulk path.
+        let mut reader = BufReader::with_capacity(512, std::io::Cursor::new(&data));
+        let mut total_lines = 0;
+        let mut bytes_scanned = 0;
+        skip_dense_chunks_before_page(&mut reader, 1, &mut total_lines, &mut bytes_scanned)
+            .unwrap();
+        assert_eq!((total_lines, bytes_scanned), (0, 0));
+    }
+
+    #[test]
+    fn sparse_chunks_stay_on_the_per_line_walk() {
+        // The density probe reads no newline in its window, so nothing is
+        // consumed in bulk: long records keep the cheaper per-line walk.
+        let mut data = Vec::new();
+        for _ in 0..8 {
+            data.extend(std::iter::repeat_n(b'a', 8_191));
+            data.push(b'\n');
+        }
+        data.extend_from_slice(b"answer");
+        let mut reader = BufReader::with_capacity(4_096, std::io::Cursor::new(&data));
+        let mut total_lines = 0;
+        let mut bytes_scanned = 0;
+        skip_dense_chunks_before_page(&mut reader, 9, &mut total_lines, &mut bytes_scanned)
+            .unwrap();
+        assert_eq!((total_lines, bytes_scanned), (0, 0));
+    }
+
+    #[test]
+    fn a_skip_that_consumes_the_files_tail_counts_its_final_line() {
+        // The whole dense file is before the page and ends unterminated: the
+        // bulk count must still report the final line the walk can no longer
+        // read.
+        let mut data = b"x\n".repeat(100);
+        data.extend_from_slice(b"tail");
+        let mut reader = BufReader::with_capacity(4_096, std::io::Cursor::new(&data));
+        let mut total_lines = 0;
+        let mut bytes_scanned = 0;
+        skip_dense_chunks_before_page(&mut reader, 500, &mut total_lines, &mut bytes_scanned)
+            .unwrap();
+        assert_eq!((total_lines, bytes_scanned), (101, 204));
+    }
+
+    #[test]
+    fn the_scan_bound_still_caps_a_bulk_count() {
+        // Only the bytes left under the scan bound may be counted in bulk; the
+        // per-line loop then reports the page scan-truncated from there.
+        let data = b"x\n".repeat(600);
+        let mut reader = BufReader::with_capacity(1_024, std::io::Cursor::new(&data));
+        let mut total_lines = 0;
+        let mut bytes_scanned = MAX_READ_SCAN_BYTES - 512;
+        skip_dense_chunks_before_page(&mut reader, 10_000, &mut total_lines, &mut bytes_scanned)
+            .unwrap();
+        assert_eq!(bytes_scanned, MAX_READ_SCAN_BYTES);
+        assert_eq!(total_lines, 256);
+
+        // A final unterminated line that ends exactly at the bound is still
+        // counted, as the per-line walk would count it.
+        let mut data = b"x\n".repeat(300);
+        data.extend_from_slice(b"tail");
+        let mut reader = BufReader::with_capacity(4_096, std::io::Cursor::new(&data));
+        let mut total_lines = 0;
+        let mut bytes_scanned = MAX_READ_SCAN_BYTES - 604;
+        skip_dense_chunks_before_page(&mut reader, 10_000, &mut total_lines, &mut bytes_scanned)
+            .unwrap();
+        assert_eq!(bytes_scanned, MAX_READ_SCAN_BYTES);
+        assert_eq!(total_lines, 301);
+    }
+
+    /// Independent line-addressed oracle over short lines: the exact page the
+    /// per-line contract prints, plus the counts and next offset.
+    struct ReferencePage {
+        output: String,
+        lines_returned: usize,
+        total_lines: usize,
+        next_offset: Option<usize>,
+        truncated: bool,
+    }
+
+    fn reference_page(content: &[u8], offset: usize, limit: usize) -> ReferencePage {
+        let mut lines: Vec<&[u8]> = Vec::new();
+        let mut start = 0;
+        for (index, byte) in content.iter().enumerate() {
+            if *byte == b'\n' {
+                lines.push(&content[start..index]);
+                start = index + 1;
+            }
+        }
+        if start < content.len() {
+            lines.push(&content[start..]);
+        }
+        let total = lines.len();
+        let mut output = String::new();
+        let mut lines_returned = 0;
+        let mut collected_end = offset.saturating_sub(1);
+        for number in offset..=offset.saturating_add(limit).saturating_sub(1) {
+            if number <= total {
+                let rendered = format!("{number}\t{}", String::from_utf8_lossy(lines[number - 1]));
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(&rendered);
+                lines_returned += 1;
+                collected_end = number;
+            }
+        }
+        ReferencePage {
+            output,
+            lines_returned,
+            total_lines: total,
+            next_offset: (total > collected_end).then_some(collected_end + 1),
+            truncated: total > collected_end,
+        }
+    }
+
+    async fn assert_tool_page_matches_reference(
+        ctx: &ToolContext,
+        file_name: &str,
+        content: &[u8],
+        offset: usize,
+        limit: usize,
+    ) {
+        let result = ReadFileTool::new()
+            .execute(
+                json!({"path": file_name, "offset": offset, "limit": limit}),
+                ctx,
+            )
+            .await
+            .unwrap();
+        let reference = reference_page(content, offset, limit);
+        assert_eq!(
+            result.output, reference.output,
+            "output at offset {offset} limit {limit}"
+        );
+        assert_eq!(
+            result.metadata["lines_returned"],
+            json!(reference.lines_returned),
+            "lines_returned at offset {offset} limit {limit}"
+        );
+        assert_eq!(
+            result.metadata["total_lines"],
+            json!(reference.total_lines),
+            "total_lines at offset {offset} limit {limit}"
+        );
+        assert_eq!(
+            result.metadata["next_offset"],
+            json!(reference.next_offset),
+            "next_offset at offset {offset} limit {limit}"
+        );
+        assert_eq!(
+            result.metadata["truncated"],
+            json!(reference.truncated),
+            "truncated at offset {offset} limit {limit}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deep_pages_in_dense_files_match_the_line_addressed_reference() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        // 3 MiB of two-byte lines plus an unterminated tail: a deep page
+        // bulk-counts the whole chunks before it and must still page, count,
+        // and page on exactly as walking every line would.
+        let mut short = b"x\n".repeat(3 * READ_SKIP_CHUNK_BYTES / 2);
+        short.extend_from_slice(b"tail");
+        std::fs::write(directory.path().join("short.txt"), &short).unwrap();
+
+        let edge = READ_SKIP_CHUNK_BYTES / 2; // lines per one-byte-pair chunk
+        let total = 3 * edge + 1;
+        for offset in [
+            1,
+            2,
+            edge - 1,
+            edge,
+            edge + 1,
+            edge + 2,
+            2 * edge - 1,
+            2 * edge,
+            2 * edge + 1,
+            edge + 7,
+            3 * edge,
+            total,
+            total + 1,
+            5_000_000,
+        ] {
+            for limit in [1, 3, 10] {
+                assert_tool_page_matches_reference(&ctx, "short.txt", &short, offset, limit).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_straddling_a_chunk_edge_keeps_whole_pages_exact() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        // Empty lines fill the first chunk so the short line "abc" straddles
+        // the chunk edge with its newline on the far side. A page at or before
+        // that line must not skip the chunk; a page after it may, and the
+        // straddled line's content is then simply never printed.
+        let mut straddled = vec![b'\n'; READ_SKIP_CHUNK_BYTES - 3];
+        straddled.extend_from_slice(b"abc\n");
+        straddled.extend_from_slice(b"\n\n\n\n\n\n\n\n\n");
+        straddled.push(b'z');
+        std::fs::write(directory.path().join("straddled.txt"), &straddled).unwrap();
+
+        let edge = READ_SKIP_CHUNK_BYTES - 3; // empty lines before "abc"
+        for offset in [
+            edge - 1,
+            edge,
+            edge + 1,
+            edge + 2,
+            edge + 3,
+            edge + 7,
+            edge + 10,
+            edge + 11,
+            edge + 12,
+            edge + 100,
+        ] {
+            for limit in [1, 3] {
+                assert_tool_page_matches_reference(
+                    &ctx,
+                    "straddled.txt",
+                    &straddled,
+                    offset,
+                    limit,
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sparse_records_still_page_exactly_without_a_bulk_count() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        // 8 KiB records defeat the density probe, so a deep page walks every
+        // line; the page and the counts must be unchanged.
+        let mut sparse = Vec::new();
+        for _ in 0..256 {
+            sparse.extend(std::iter::repeat_n(b'a', 8_191));
+            sparse.push(b'\n');
+        }
+        sparse.extend_from_slice(b"answer");
+        std::fs::write(directory.path().join("sparse.txt"), &sparse).unwrap();
+
+        let result = ReadFileTool::new()
+            .execute(
+                json!({"path": "sparse.txt", "offset": 257, "limit": 1}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.output, "257\tanswer");
+        assert_eq!(result.metadata["total_lines"], 257);
+        assert!(result.metadata["next_offset"].is_null());
+
+        for offset in [1, 2, 255, 256, 257, 258, 1_000] {
+            for limit in [1, 3] {
+                assert_tool_page_matches_reference(&ctx, "sparse.txt", &sparse, offset, limit)
+                    .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deep_page_after_an_overlong_line_spanning_chunks_stays_exact() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        // Dense short lines end the first chunk mid-line inside one huge
+        // overlong line that spans three chunks. A page after it may skip the
+        // first chunk; a page at it must not.
+        let mut spanning = b"x\n".repeat(READ_SKIP_CHUNK_BYTES / 2 - 1);
+        spanning.extend(std::iter::repeat_n(b'Z', 2 * READ_SKIP_CHUNK_BYTES + 2));
+        spanning.push(b'\n');
+        spanning.extend_from_slice(b"after\n");
+        std::fs::write(directory.path().join("spanning.txt"), &spanning).unwrap();
+
+        let overlong_line = READ_SKIP_CHUNK_BYTES / 2;
+        assert_eq!(overlong_line, 524_288);
+
+        // A page at the overlong line itself: the per-line clamp keeps the
+        // first 64 KiB of it, and the output bound truncates the single
+        // rendered line to the exact byte.
+        let result = ReadFileTool::new()
+            .execute(
+                json!({"path": "spanning.txt", "offset": overlong_line, "limit": 2}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let expected = format!("{overlong_line}\t{}", "Z".repeat(READ_FILE_MAX_BYTES - 7));
+        assert_eq!(result.output, expected);
+        assert_eq!(result.metadata["lines_returned"], 1);
+        assert_eq!(result.metadata["total_lines"], json!(overlong_line + 1));
+        assert_eq!(result.metadata["truncated"], true);
+
+        // A page after the overlong line skips the dense chunk before it and
+        // still prints the following line whole.
+        let result = ReadFileTool::new()
+            .execute(
+                json!({"path": "spanning.txt", "offset": overlong_line + 1, "limit": 2}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.output, format!("{}\tafter", overlong_line + 1));
+        assert_eq!(result.metadata["lines_returned"], 1);
+        assert_eq!(result.metadata["total_lines"], json!(overlong_line + 1));
+        assert!(result.metadata["next_offset"].is_null());
+
+        // Pages around both boundaries match the reference.
+        for offset in [overlong_line + 2, overlong_line + 3, 1, 2] {
+            for limit in [1, 3] {
+                assert_tool_page_matches_reference(&ctx, "spanning.txt", &spanning, offset, limit)
+                    .await;
+            }
+        }
+        assert_tool_page_matches_reference(&ctx, "spanning.txt", &spanning, overlong_line - 1, 1)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_deep_page_past_the_scan_bound_bulk_counts_to_the_bound() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        // Two bytes over a full scan bound of two-byte lines: a page past
+        // every line bulk-counts to the bound and reports the scan truncation
+        // exactly where the per-line walk would stop.
+        let bounded = b"x\n".repeat(MAX_READ_SCAN_BYTES / 2 + 1);
+        std::fs::write(directory.path().join("bounded.txt"), &bounded).unwrap();
+
+        let result = ReadFileTool::new()
+            .execute(
+                json!({"path": "bounded.txt", "offset": 20_000_000, "limit": 5}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.output, "");
+        assert_eq!(result.metadata["lines_returned"], 0);
+        assert_eq!(
+            result.metadata["total_lines"],
+            json!(MAX_READ_SCAN_BYTES / 2)
+        );
+        assert_eq!(result.metadata["scan_truncated"], true);
+        assert_eq!(result.metadata["file_truncated"], true);
+        assert_eq!(result.metadata["truncated"], true);
     }
 
     #[tokio::test]

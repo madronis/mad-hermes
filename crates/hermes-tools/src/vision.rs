@@ -1389,6 +1389,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blank_or_malformed_media_sources_are_refused_not_read_as_omitted() {
+        // A blank or non-string media argument is a lost input: it must be
+        // refused before any fetch or provider call, never silently read as
+        // "not given", which would analyze or bill a different job.
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context(directory.path());
+        for bad in [
+            json!(""),
+            json!("  \n"),
+            json!("\t "),
+            json!(null),
+            json!(7),
+            json!(true),
+            json!(["clip.mp4"]),
+            json!({"url": "clip.mp4"}),
+        ] {
+            let error = VisionAnalyzeTool::new()
+                .execute(json!({"image_url": bad, "question": "Inspect"}), &ctx)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "{bad}: {error}"
+            );
+            assert!(error.to_string().contains("image_url"), "{bad}: {error}");
+
+            let error = VideoAnalyzeTool::new()
+                .execute(json!({"video_url": bad, "question": "Inspect"}), &ctx)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "{bad}: {error}"
+            );
+            assert!(error.to_string().contains("video_url"), "{bad}: {error}");
+        }
+
+        // A present, non-blank source is used trimmed, never read as omitted:
+        // both tools resolve it and only then report the missing provider.
+        std::fs::write(directory.path().join("clip.mp4"), MP4_BYTES).unwrap();
+        let offline = VideoAnalyzeTool::new()
+            .execute(
+                json!({"video_url": "  clip.mp4  ", "question": "Inspect"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(offline.is_error);
+        assert!(
+            offline.metadata["error"]
+                .as_str()
+                .unwrap()
+                .contains("not configured")
+        );
+        let offline = VisionAnalyzeTool::new()
+            .execute(
+                json!({
+                    "image_url": "  data:image/png;base64,iVBORw0KGgo=  ",
+                    "question": "Inspect"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(offline.is_error);
+        assert!(
+            offline.metadata["error"]
+                .as_str()
+                .unwrap()
+                .contains("not configured")
+        );
+    }
+
+    #[tokio::test]
     async fn video_tool_offline_execution_returns_a_structured_error() {
         let directory = tempfile::tempdir().unwrap();
         let ctx = context(directory.path());
