@@ -43,6 +43,16 @@ pub const OUTBOX_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum number of response bytes accepted from an upstream provider.
 pub const MAX_OUTBOUND_RESPONSE_BYTES: usize = 64 * 1024;
 
+/// Maximum bytes of message text retained per outbound payload (256 KiB).
+///
+/// Larger text is truncated on a UTF-8 character boundary at construction so a
+/// single oversized message cannot pin an unbounded amount of memory in the
+/// bounded outbox channel.
+const MAX_OUTBOUND_MESSAGE_BYTES: usize = 256 * 1024;
+
+/// Drain budget for [`PlatformOutbox::shutdown`].
+const OUTBOX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Backoff base in milliseconds; doubles each retry.
 const BACKOFF_BASE_MS: u64 = 100;
 
@@ -62,6 +72,10 @@ pub struct OutboundPlatformMessage {
     thread_id: Option<String>,
     /// Message text, redacted before transmission by the outbox worker.
     text: String,
+    /// Whether the raw message text exceeded `MAX_OUTBOUND_MESSAGE_BYTES` in
+    /// [`Self::new`], so the outbox worker must trim a trailing
+    /// `scope.max_secret_len()` window after scoped redaction.
+    text_truncated: bool,
     /// Client-supplied idempotency key for duplicate detection.
     idempotency_key: String,
 }
@@ -73,12 +87,15 @@ impl OutboundPlatformMessage {
         destination: impl Into<String>,
         text: impl Into<String>,
     ) -> Self {
+        let raw_text = text.into();
+        let text_truncated = raw_text.len() > MAX_OUTBOUND_MESSAGE_BYTES;
         Self {
             platform: platform.into(),
             destination: destination.into(),
             reply_token: None,
             thread_id: None,
-            text: text.into(),
+            text: truncate_utf8(raw_text, MAX_OUTBOUND_MESSAGE_BYTES),
+            text_truncated,
             idempotency_key: Uuid::new_v4().to_string(),
         }
     }
@@ -128,6 +145,7 @@ impl OutboundPlatformMessage {
 
 impl std::fmt::Debug for OutboundPlatformMessage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text_summary = format!("<redacted len={}>", self.text.len());
         formatter
             .debug_struct("OutboundPlatformMessage")
             .field("platform", &self.platform)
@@ -137,7 +155,8 @@ impl std::fmt::Debug for OutboundPlatformMessage {
                 &self.reply_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("thread_id", &self.thread_id)
-            .field("text", &self.text)
+            .field("text", &text_summary)
+            .field("text_truncated", &self.text_truncated)
             .field("idempotency_key", &self.idempotency_key)
             .finish()
     }
@@ -181,6 +200,13 @@ pub struct OutboundError {
     retryable: bool,
     /// Bounded, credential-scrubbed error message.
     message: String,
+    /// Wider pre-scoped buffer (up to `MAX_OUTBOUND_MESSAGE_BYTES`) so the
+    /// outbox worker can apply `SecretScope` redaction before capping at
+    /// `MAX_OUTBOUND_RESPONSE_BYTES` without bisecting a secret at 64 KiB.
+    raw_scrubbed: String,
+    /// Whether the input exceeded `MAX_OUTBOUND_MESSAGE_BYTES` prior to scoped
+    /// redaction.
+    raw_truncated: bool,
 }
 
 impl OutboundError {
@@ -189,12 +215,27 @@ impl OutboundError {
     /// A 4xx status other than 408 and 429 is permanently non-retryable
     /// regardless of the `retryable` argument, so a misbehaving transport
     /// cannot force client errors into the retry loop.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn new(status: Option<u16>, retryable: bool, message: String) -> Self {
+        let generic = Redactor::redact_text(&message, None);
+        let raw_truncated = generic.len() > MAX_OUTBOUND_MESSAGE_BYTES;
+        let raw_scrubbed = truncate_utf8(generic, MAX_OUTBOUND_MESSAGE_BYTES);
+        let bounded = truncate_utf8(raw_scrubbed.clone(), MAX_OUTBOUND_RESPONSE_BYTES);
         Self {
             status,
             retryable: retryable && !is_permanent_client_status(status),
-            message,
+            message: bounded,
+            raw_scrubbed,
+            raw_truncated,
         }
+    }
+
+    /// Render the error message after applying `scope` redaction before
+    /// truncating to `MAX_OUTBOUND_RESPONSE_BYTES`.
+    fn scoped_message(&self, scope: &SecretScope) -> String {
+        let candidate = trim_truncated_tail(&self.raw_scrubbed, self.raw_truncated, scope);
+        let scrubbed = Redactor::redact_text(candidate, Some(scope));
+        truncate_utf8(scrubbed, MAX_OUTBOUND_RESPONSE_BYTES)
     }
 
     /// HTTP status, when available.
@@ -350,9 +391,9 @@ impl PlatformOutbox {
         }
     }
 
-    /// Drain remaining items and join the worker, with a five-second budget.
+    /// Drain remaining items and join the worker within the shutdown budget.
     pub async fn shutdown(self) {
-        let _ = self.shutdown_with_timeout(Duration::from_secs(5)).await;
+        let _ = self.shutdown_with_timeout(OUTBOX_SHUTDOWN_TIMEOUT).await;
     }
 
     /// Drain remaining items and join the worker within `timeout`.
@@ -379,9 +420,15 @@ impl PlatformOutbox {
     /// Background worker: redact, deliver, retry on transient errors.
     async fn run_worker(mut receiver: mpsc::Receiver<OutboundEnvelope>, scope: SecretScope) {
         while let Some(envelope) = receiver.recv().await {
-            let redacted_text = Redactor::redact_text(envelope.message.text(), Some(&scope));
+            let candidate = trim_truncated_tail(
+                envelope.message.text(),
+                envelope.message.text_truncated,
+                &scope,
+            );
+            let redacted_text = Redactor::redact_text(candidate, Some(&scope));
             let mut redacted_message = envelope.message.clone();
-            redacted_message.text = redacted_text;
+            redacted_message.text = truncate_utf8(redacted_text, MAX_OUTBOUND_MESSAGE_BYTES);
+            redacted_message.text_truncated = false;
 
             let mut receipt = OutboundDeliveryReceipt::Failed {
                 status: None,
@@ -412,9 +459,10 @@ impl PlatformOutbox {
                         break;
                     }
                     Ok(Err(error)) => {
+                        let safe_message = error.scoped_message(&scope);
                         receipt = OutboundDeliveryReceipt::Failed {
                             status: error.status(),
-                            message: error.message().to_owned(),
+                            message: safe_message,
                             attempts: attempt + 1,
                         };
                         if !error.is_retryable() || attempt + 1 >= MAX_OUTBOX_ATTEMPTS {
@@ -577,6 +625,36 @@ impl OutboundTransport for LineMessagingOutTransport {
 /// matched case-insensitively.
 const HTTP_STATUS_MARKERS: [&str; 2] = ["http", "status"];
 
+/// Truncate `text` to at most `max_bytes` bytes without splitting a UTF-8
+/// character, returning it unchanged when it already fits.
+fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
+}
+
+/// Trim the final `scope.max_secret_len()` bytes from an already-truncated
+/// pre-redaction string on a UTF-8 boundary so a secret straddling the cap
+/// cannot survive even when earlier scoped redactions expand the text.
+fn trim_truncated_tail<'a>(text: &'a str, truncated: bool, scope: &SecretScope) -> &'a str {
+    if !truncated {
+        return text;
+    }
+    let max_secret = scope.max_secret_len();
+    if max_secret == 0 {
+        return text;
+    }
+    let safe_end = text.len().saturating_sub(max_secret);
+    let end = text.floor_char_boundary(safe_end);
+    &text[..end]
+}
+
 /// Extract the HTTP status (if present) and bounded message from a
 /// [`HermesError`].
 ///
@@ -584,11 +662,13 @@ const HTTP_STATUS_MARKERS: [&str; 2] = ["http", "status"];
 /// HTTP {status} {reason}: {preview}"`, where `{status} {reason}` is the
 /// `reqwest::StatusCode` display (for example `401 Unauthorized`). This
 /// helper scans for a three-digit code in `100..=599` following an `HTTP` or
-/// `status` marker and keeps the trailing text as the bounded detail. When no
-/// code is found, the full (already-redacted) message is used and `status`
-/// is `None`.
+/// `status` marker and keeps the trailing text as the bounded detail. The
+/// rendered error is passed through [`Redactor::redact_text`] first so a
+/// credential echoed by a provider never reaches [`OutboundError::message`].
+/// When no code is found, the full (already-redacted) message is used and
+/// `status` is `None`.
 fn extract_http_status_and_message(error: &HermesError) -> (Option<u16>, String) {
-    let message = error.to_string();
+    let message = Redactor::redact_text(&error.to_string(), None);
     match find_http_status(&message) {
         Some((status, detail)) => (Some(status), detail),
         None => (None, message),
@@ -1132,5 +1212,284 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "aborted worker must drop its in-flight delivery future"
         );
+    }
+
+    #[test]
+    fn outbound_message_debug_never_leaks_text_secret() {
+        let msg = OutboundPlatformMessage::new(
+            "test",
+            "dest",
+            "value is super-secret-value and token=supersecretvalue123",
+        )
+        .with_reply_token("s3cr3t");
+        let debug = format!("{msg:?}");
+        assert!(!debug.contains("super-secret-value"), "{debug}");
+        assert!(!debug.contains("supersecretvalue123"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains("<redacted len="), "{debug}");
+    }
+
+    #[test]
+    fn extract_http_status_and_message_scrubs_secrets() {
+        let error = HermesError::Provider(
+            "line returned HTTP 401 Unauthorized: token=supersecretvalue123".to_owned(),
+        );
+        let (status, message) = extract_http_status_and_message(&error);
+        assert_eq!(status, Some(401));
+        assert!(!message.contains("supersecretvalue123"), "{message}");
+        assert!(message.contains("[REDACTED]"), "{message}");
+    }
+
+    #[test]
+    fn oversized_message_text_is_truncated_on_a_char_boundary() {
+        let ascii = "a".repeat(MAX_OUTBOUND_MESSAGE_BYTES + 32);
+        let msg = OutboundPlatformMessage::new("test", "dest", ascii);
+        assert_eq!(msg.text().len(), MAX_OUTBOUND_MESSAGE_BYTES);
+
+        let multibyte = "\u{20ac}".repeat(MAX_OUTBOUND_MESSAGE_BYTES / 3 + 10);
+        let msg = OutboundPlatformMessage::new("test", "dest", multibyte);
+        assert!(msg.text().len() <= MAX_OUTBOUND_MESSAGE_BYTES);
+        assert!(msg.text().chars().all(|ch| ch == '\u{20ac}'));
+    }
+
+    #[tokio::test]
+    async fn outbox_worker_redacts_scoped_secret_and_caps_custom_transport_error() {
+        struct OpaqueErrorTransport {
+            payload: String,
+        }
+
+        #[async_trait]
+        impl OutboundTransport for OpaqueErrorTransport {
+            fn platform(&self) -> &'static str {
+                "test"
+            }
+
+            async fn deliver(
+                &self,
+                _msg: OutboundPlatformMessage,
+            ) -> Result<Option<String>, OutboundError> {
+                Err(OutboundError::new(Some(400), false, self.payload.clone()))
+            }
+        }
+
+        let opaque_val = "opaque-scoped-val-99887766";
+        let secret_prefix = &opaque_val[..10];
+        let mut scope = SecretScope::in_memory();
+        scope.set("HERMES_TEST_OPAQUE", opaque_val).unwrap();
+        let outbox = PlatformOutbox::new(scope);
+
+        // Case 1: secret before padding.
+        let leading_payload = format!(
+            "upstream failed with {opaque_val} {}",
+            "x".repeat(MAX_OUTBOUND_RESPONSE_BYTES + 128)
+        );
+        let transport: Arc<dyn OutboundTransport> = Arc::new(OpaqueErrorTransport {
+            payload: leading_payload,
+        });
+        let mut rx = outbox
+            .try_enqueue(
+                OutboundPlatformMessage::new("test", "dest", "hello"),
+                transport,
+            )
+            .unwrap();
+        match rx.recv().await.unwrap() {
+            OutboundDeliveryReceipt::Failed {
+                status, message, ..
+            } => {
+                assert_eq!(status, Some(400));
+                assert!(!message.contains(opaque_val), "{message}");
+                assert!(message.contains("[REDACTED]"), "{message}");
+                assert!(message.len() <= MAX_OUTBOUND_RESPONSE_BYTES);
+            }
+            other => panic!("expected Failed receipt, got {other:?}"),
+        }
+
+        // Case 2: secret straddling the 64 KiB response boundary must not leak a prefix.
+        let straddle_64k = format!(
+            "{}{opaque_val} tail",
+            "x".repeat(MAX_OUTBOUND_RESPONSE_BYTES - 8)
+        );
+        let transport: Arc<dyn OutboundTransport> = Arc::new(OpaqueErrorTransport {
+            payload: straddle_64k,
+        });
+        let mut rx = outbox
+            .try_enqueue(
+                OutboundPlatformMessage::new("test", "dest", "hello"),
+                transport,
+            )
+            .unwrap();
+        match rx.recv().await.unwrap() {
+            OutboundDeliveryReceipt::Failed { message, .. } => {
+                assert!(!message.contains(secret_prefix), "leaked 64KiB prefix");
+                assert!(message.len() <= MAX_OUTBOUND_RESPONSE_BYTES);
+            }
+            other => panic!("expected Failed receipt, got {other:?}"),
+        }
+
+        // Case 3: secret straddling the 256 KiB outer cap must not leak a prefix either.
+        let straddle_256k = format!(
+            "{}{opaque_val} tail",
+            "x".repeat(MAX_OUTBOUND_MESSAGE_BYTES - 8)
+        );
+        let transport: Arc<dyn OutboundTransport> = Arc::new(OpaqueErrorTransport {
+            payload: straddle_256k,
+        });
+        let mut rx = outbox
+            .try_enqueue(
+                OutboundPlatformMessage::new("test", "dest", "hello"),
+                transport,
+            )
+            .unwrap();
+        match rx.recv().await.unwrap() {
+            OutboundDeliveryReceipt::Failed { message, .. } => {
+                assert!(!message.contains(secret_prefix), "leaked 256KiB prefix");
+                assert!(message.len() <= MAX_OUTBOUND_RESPONSE_BYTES);
+            }
+            other => panic!("expected Failed receipt, got {other:?}"),
+        }
+
+        outbox.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn outbox_worker_does_not_leak_scoped_secret_prefix_straddling_message_cap() {
+        use std::sync::Mutex;
+
+        struct CapturingTransport {
+            delivered: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl OutboundTransport for CapturingTransport {
+            fn platform(&self) -> &'static str {
+                "test"
+            }
+
+            async fn deliver(
+                &self,
+                msg: OutboundPlatformMessage,
+            ) -> Result<Option<String>, OutboundError> {
+                self.delivered.lock().unwrap().push(msg.text().to_owned());
+                Ok(Some("ok-id".to_owned()))
+            }
+        }
+
+        let opaque_val = "opaque-msg-cap-val-44556677";
+        let secret_prefix = &opaque_val[..10];
+        let mut scope = SecretScope::in_memory();
+        scope.set("HERMES_TEST_MSG_OPAQUE", opaque_val).unwrap();
+        let outbox = PlatformOutbox::new(scope);
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let transport: Arc<dyn OutboundTransport> = Arc::new(CapturingTransport {
+            delivered: Arc::clone(&delivered),
+        });
+
+        let straddling = format!(
+            "{}{opaque_val} suffix",
+            "a".repeat(MAX_OUTBOUND_MESSAGE_BYTES - 8)
+        );
+        let mut rx = outbox
+            .try_enqueue(
+                OutboundPlatformMessage::new("test", "dest", straddling),
+                transport,
+            )
+            .unwrap();
+        let receipt = rx.recv().await.unwrap();
+        outbox.shutdown().await;
+
+        assert!(matches!(receipt, OutboundDeliveryReceipt::Sent { .. }));
+        let sent = delivered.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            !sent[0].contains(secret_prefix),
+            "straddling scoped secret prefix leaked at 256 KiB cap"
+        );
+        assert!(sent[0].len() <= MAX_OUTBOUND_MESSAGE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn outbox_and_error_pre_trim_straddling_secret_under_expanding_redaction() {
+        use std::sync::Mutex;
+
+        struct CapturingTransport {
+            delivered: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl OutboundTransport for CapturingTransport {
+            fn platform(&self) -> &'static str {
+                "test"
+            }
+
+            async fn deliver(
+                &self,
+                msg: OutboundPlatformMessage,
+            ) -> Result<Option<String>, OutboundError> {
+                self.delivered.lock().unwrap().push(msg.text().to_owned());
+                Ok(Some("ok-id".to_owned()))
+            }
+        }
+
+        let short_secret = "abcdef";
+        let prefix_marker = format!("PREFIXMARKER{}", "7".repeat(167));
+        assert_eq!(prefix_marker.len(), 179);
+        let long_secret = format!("{prefix_marker}{}Z", short_secret.repeat(120));
+        assert_eq!(long_secret.len(), 900);
+        let bulk_secret = format!("BULK{}", "9".repeat(496));
+        assert_eq!(bulk_secret.len(), 500);
+
+        let mut scope = SecretScope::in_memory();
+        scope.set("HERMES_TEST_SHORT_EXP", short_secret).unwrap();
+        scope
+            .set("HERMES_TEST_LONG_STRADDLE", &long_secret)
+            .unwrap();
+        scope.set("HERMES_TEST_BULK_SHRINK", &bulk_secret).unwrap();
+
+        // 1. OutboundPlatformMessage straddling 256 KiB with expanding redaction in the tail.
+        let outbox = PlatformOutbox::new(scope.clone());
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let transport: Arc<dyn OutboundTransport> = Arc::new(CapturingTransport {
+            delivered: Arc::clone(&delivered),
+        });
+        let msg_payload = format!(
+            "{}{long_secret}",
+            "x".repeat(MAX_OUTBOUND_MESSAGE_BYTES - 899)
+        );
+        assert_eq!(msg_payload.len(), MAX_OUTBOUND_MESSAGE_BYTES + 1);
+        let mut rx = outbox
+            .try_enqueue(
+                OutboundPlatformMessage::new("test", "dest", msg_payload),
+                transport,
+            )
+            .unwrap();
+        let receipt = rx.recv().await.unwrap();
+        outbox.shutdown().await;
+        assert!(matches!(receipt, OutboundDeliveryReceipt::Sent { .. }));
+        let sent = delivered.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            !sent[0].contains("PREFIXMARKER"),
+            "expanding redaction allowed straddling secret prefix to survive 256 KiB cap"
+        );
+        assert!(sent[0].len() <= MAX_OUTBOUND_MESSAGE_BYTES);
+
+        // 2. OutboundError::scoped_message where leading bulk redactions shrink the output
+        // well below 64 KiB so a post-redaction trim would have exposed PREFIXMARKER.
+        let bulk_prefix_len = MAX_OUTBOUND_MESSAGE_BYTES - 899;
+        let bulk_reps = bulk_prefix_len / bulk_secret.len();
+        let bulk_rem = bulk_prefix_len % bulk_secret.len();
+        let err_payload = format!(
+            "{}{}{long_secret}",
+            bulk_secret.repeat(bulk_reps),
+            "y".repeat(bulk_rem),
+        );
+        assert_eq!(err_payload.len(), MAX_OUTBOUND_MESSAGE_BYTES + 1);
+        let err = OutboundError::new(Some(500), true, err_payload);
+        let rendered = err.scoped_message(&scope);
+        assert!(
+            !rendered.contains("PREFIXMARKER"),
+            "expanding redaction allowed straddling secret prefix to survive OutboundError cap"
+        );
+        assert!(rendered.len() <= MAX_OUTBOUND_RESPONSE_BYTES);
     }
 }

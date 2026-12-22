@@ -33,14 +33,26 @@ const BLOCKED_DEVICE_PATHS: &[&str] = &[
     "/dev/random",
     "/dev/urandom",
     "/dev/full",
+    "/dev/mem",
+    "/dev/kmem",
+    "/dev/port",
+    "/dev/kmsg",
     "/dev/stdin",
     "/dev/tty",
     "/dev/console",
     "/dev/stdout",
     "/dev/stderr",
+    "/dev/fd",
     "/dev/fd/0",
     "/dev/fd/1",
     "/dev/fd/2",
+];
+
+/// `/dev` child names that are always blocked; entries ending in `*` are
+/// ASCII prefix matches (e.g. `tty*` covers `/dev/tty0` and `/dev/ttyUSB0`).
+const BLOCKED_DEV_CHILD_PREFIXES: &[&str] = &[
+    "pts", "tty*", "fd", "mem", "kmem", "port", "kmsg", "sd*", "nvme*", "vd*", "hd*", "loop*",
+    "mapper", "zero", "random", "urandom", "full", "stdin", "stdout", "stderr",
 ];
 
 /// Suffixes of `/proc` process-inspection files that leak process memory or fds.
@@ -61,6 +73,12 @@ const BLOCKED_PROC_SUFFIXES: &[&str] = &[
     "mem",
     "auxv",
     "pagemap",
+    "syscall",
+    "stack",
+    "io",
+    "kcore",
+    "keys",
+    "kallsyms",
 ];
 
 /// Case-insensitive project dotenv basenames whose contents may hold credentials.
@@ -247,7 +265,9 @@ impl OutboundSafetyPolicy {
     /// profile credential stores, and project dotenv basenames are refused. The
     /// raw path is checked before resolution so a device or process file is
     /// never opened merely to classify it, then the resolved path is checked
-    /// against both the supplied and the canonicalized roots.
+    /// against both the supplied and the canonicalized roots. On Unix an
+    /// existing resolved char device, block device, FIFO, or socket is refused
+    /// as well, closing symlink routes such as `/dev/stdin` to `/dev/pts/N`.
     pub fn check_read_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         if is_blocked_device_path(raw_path) {
@@ -259,6 +279,10 @@ impl OutboundSafetyPolicy {
 
         let resolved = resolve_through_existing_ancestor(&normalized)?;
         check_read_candidate(&resolved, &self.homes, &self.hermes_roots)?;
+        #[cfg(unix)]
+        if is_special_read_target(&resolved) {
+            return Err(OutboundPathDenial::BlockedDevicePath);
+        }
         let canonical_homes = canonical_roots(&self.homes)?;
         let canonical_hermes_roots = canonical_roots(&self.hermes_roots)?;
         check_read_candidate(&resolved, &canonical_homes, &canonical_hermes_roots)?;
@@ -519,13 +543,34 @@ fn upload_metadata_error(error: &std::io::Error) -> OutboundPathDenial {
     }
 }
 
+/// Whether an existing Unix read target is a special (non-regular) file.
+///
+/// Directories are intentionally allowed: callers use `check_read_path` while
+/// listing workspace entries. Char devices, block devices, FIFOs, and sockets
+/// are refused because reading them can block, drain a terminal, or expose
+/// kernel state.
+#[cfg(unix)]
+fn is_special_read_target(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+
+    std::fs::metadata(path).is_ok_and(|metadata| {
+        let file_type = metadata.file_type();
+        file_type.is_char_device()
+            || file_type.is_block_device()
+            || file_type.is_fifo()
+            || file_type.is_socket()
+    })
+}
+
 /// Whether `path` names a blocked device or process pseudo-file.
 ///
-/// The path is reduced to a collapsed POSIX absolute form first. `/proc` prefix
-/// and suffix components are matched after Unicode case folding, so a
-/// differently-cased spelling cannot evade the process-file guard. `/dev/null`
-/// is deliberately allowed because it is a benign discard sink rather than an
-/// infinite or process-state source.
+/// The path is reduced to a collapsed POSIX absolute form first, then matched
+/// component by component after ASCII case folding, so a differently-cased
+/// spelling cannot evade the device or process-file guard. Device families
+/// (`/dev/pts/*`, `/dev/tty*`, `/dev/fd/*`, block devices, ...), all of
+/// `/sys`, and the sensitive `/proc` process-inspection files are refused.
+/// `/dev/null` is deliberately allowed because it is a benign discard sink
+/// rather than an infinite or process-state source.
 #[must_use]
 pub fn is_blocked_device_path(path: &Path) -> bool {
     let Some(normalized) = normalize_posix_absolute(path) else {
@@ -537,14 +582,53 @@ pub fn is_blocked_device_path(path: &Path) -> bool {
     {
         return true;
     }
-    let under_proc = normalized.starts_with(Path::new("/proc"))
-        || path_equals_or_is_under_folded(&normalized, "/proc");
-    if !under_proc || normalized == Path::new("/proc") {
+    let components: Vec<String> = normal_components(&normalized)
+        .into_iter()
+        .map(fold_component)
+        .collect();
+    match components.first().map(String::as_str) {
+        Some("dev") => components
+            .get(1)
+            .is_some_and(|child| is_blocked_dev_child(child.as_str())),
+        Some("sys") => true,
+        Some("proc") => proc_components_blocked(&normalized, &components),
+        _ => false,
+    }
+}
+
+/// Whether `child` is a `/dev` entry (or family prefix) that is always blocked.
+fn is_blocked_dev_child(child: &str) -> bool {
+    BLOCKED_DEV_CHILD_PREFIXES
+        .iter()
+        .any(|blocked| match blocked.strip_suffix('*') {
+            Some(prefix) => child.starts_with(prefix),
+            None => child == *blocked,
+        })
+}
+
+/// Whether a `/proc` path names fd, network, or process-inspection state.
+fn proc_components_blocked(normalized: &Path, components: &[String]) -> bool {
+    if components.len() < 2 {
         return false;
+    }
+    if components
+        .iter()
+        .any(|component| component.as_str() == "fd")
+    {
+        return true;
+    }
+    if components
+        .get(1)
+        .is_some_and(|component| component.as_str() == "net")
+        || components
+            .get(2)
+            .is_some_and(|component| component.as_str() == "net")
+    {
+        return true;
     }
     BLOCKED_PROC_SUFFIXES
         .iter()
-        .any(|suffix| path_ends_with_folded(&normalized, suffix))
+        .any(|suffix| path_ends_with_folded(normalized, suffix))
 }
 
 /// Whether `path` is an absolute POSIX pseudo-filesystem write target.
@@ -2271,5 +2355,109 @@ mod tests {
                 rule: "scoped_secret_match"
             })
         );
+    }
+
+    #[test]
+    fn extended_device_proc_and_sys_paths_are_blocked() {
+        for path in [
+            "/dev/pts/0",
+            "/dev/pts/12",
+            "/dev/tty0",
+            "/dev/ttyUSB0",
+            "/dev/fd/3",
+            "/dev/mem",
+            "/dev/kmem",
+            "/dev/port",
+            "/dev/kmsg",
+            "/dev/sda",
+            "/dev/nvme0n1",
+            "/dev/vda",
+            "/dev/hda",
+            "/dev/loop0",
+            "/dev/mapper/crypt",
+            "/dev/stdin",
+            "/proc/kcore",
+            "/proc/keys",
+            "/proc/kallsyms",
+            "/proc/net/tcp",
+            "/proc/self/fd/3",
+            "/proc/self/syscall",
+            "/proc/self/stack",
+            "/proc/self/io",
+            "/sys/kernel/notes",
+        ] {
+            assert!(is_blocked_device_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/dev/null",
+            "/dev/shm/note",
+            "/proc/self/status",
+            "/proc/self/mountinfo",
+        ] {
+            assert!(!is_blocked_device_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_read_path_blocks_devices_proc_sys_and_stdin_symlink() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let fixture = Fixture::new();
+        for path in [
+            "/dev/pts/0",
+            "/dev/tty0",
+            "/dev/fd/3",
+            "/proc/kcore",
+            "/proc/self/fd/3",
+            "/sys/kernel/notes",
+        ] {
+            assert_denied(
+                &fixture.policy.check_read_path(Path::new(path)),
+                OutboundPathDenial::BlockedDevicePath,
+            );
+        }
+
+        if Path::new("/dev/stdin").exists() {
+            let link = fixture.workspace.join("stdin-link.txt");
+            symlink("/dev/stdin", &link).unwrap();
+            let denied = fixture.policy.check_read_path(&link);
+            assert!(
+                denied.is_err(),
+                "symlink to /dev/stdin must be refused: {denied:?}"
+            );
+        }
+
+        let fifo = fixture.workspace.join("read-stream.fifo");
+        if Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            assert_denied(
+                &fixture.policy.check_read_path(&fifo),
+                OutboundPathDenial::BlockedDevicePath,
+            );
+        }
+
+        let ordinary = fixture.workspace.join("ordinary-read.txt");
+        write_file(&ordinary);
+        assert!(fixture.policy.check_read_path(&ordinary).is_ok());
+    }
+
+    #[test]
+    fn proc_per_process_net_paths_are_blocked() {
+        for path in [
+            "/proc/net/tcp",
+            "/proc/self/net/tcp",
+            "/proc/thread-self/net/route",
+            "/proc/1234/net/tcp6",
+        ] {
+            assert!(
+                is_blocked_device_path(Path::new(path)),
+                "expected {path} to be blocked"
+            );
+        }
     }
 }
