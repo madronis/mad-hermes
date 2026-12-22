@@ -1743,48 +1743,60 @@ impl WorktreeManager {
     /// verified linked metadata, so no Git subprocess ever opens the real
     /// repository during removal. On platforms without Unix
     /// directory-descriptor confinement the removal fails closed with a
-    /// `Security` error before anything is deleted.
+    /// `Security` error before the registry lookup or any Git subprocess runs,
+    /// and before anything is deleted.
+    #[cfg_attr(not(unix), allow(clippy::unused_async))]
     pub async fn remove(&self, name: &str, force: bool) -> HermesResult<()> {
         validate_worktree_name(name)?;
-        let resolved = self
-            .resolve_existing_worktree_with_registration(name)
-            .await?;
-        let wt_path = resolved.path;
-        let registered_path = resolved.registered_path;
-        let expected_path = canonical_or_original(&wt_path);
-        let wt_str = wt_path.to_str().ok_or_else(|| {
-            HermesError::Validation("worktree path must be valid UTF-8".to_owned())
-        })?;
 
-        if !force {
-            let clean = shadow_worktree_is_clean(&wt_path).await?;
-            if !clean {
-                return Err(HermesError::Tool(format!(
-                    "git worktree remove -- {wt_str} failed (exit Some(1)): fatal: '{wt_str}' contains modified or untracked files, use --force to delete it"
-                )));
-            }
+        #[cfg(not(unix))]
+        {
+            let _ = force;
+            Err(worktree_fs_unsupported_platform_error())
         }
-        remove_worktree_on_disk(&wt_path).await?;
 
-        let name_owned = name.to_owned();
-        self.update_registry_locked(move |registry| {
-            if !registry_entry_matches_captured_path(
-                registry.entries.get(&name_owned),
-                registered_path.as_deref(),
-                &expected_path,
-            ) {
-                return (
-                    false,
-                    Err(HermesError::Security(format!(
-                        "worktree registry entry for '{name_owned}' changed during removal"
-                    ))),
-                );
+        #[cfg(unix)]
+        {
+            let resolved = self
+                .resolve_existing_worktree_with_registration(name)
+                .await?;
+            let wt_path = resolved.path;
+            let registered_path = resolved.registered_path;
+            let expected_path = canonical_or_original(&wt_path);
+            let wt_str = wt_path.to_str().ok_or_else(|| {
+                HermesError::Validation("worktree path must be valid UTF-8".to_owned())
+            })?;
+
+            if !force {
+                let clean = shadow_worktree_is_clean(&wt_path).await?;
+                if !clean {
+                    return Err(HermesError::Tool(format!(
+                        "git worktree remove -- {wt_str} failed (exit Some(1)): fatal: '{wt_str}' contains modified or untracked files, use --force to delete it"
+                    )));
+                }
             }
-            let removed = registry.entries.remove(&name_owned).is_some();
-            (removed, Ok(()))
-        })
-        .await??;
-        Ok(())
+            remove_worktree_on_disk(&wt_path).await?;
+
+            let name_owned = name.to_owned();
+            self.update_registry_locked(move |registry| {
+                if !registry_entry_matches_captured_path(
+                    registry.entries.get(&name_owned),
+                    registered_path.as_deref(),
+                    &expected_path,
+                ) {
+                    return (
+                        false,
+                        Err(HermesError::Security(format!(
+                            "worktree registry entry for '{name_owned}' changed during removal"
+                        ))),
+                    );
+                }
+                let removed = registry.entries.remove(&name_owned).is_some();
+                (removed, Ok(()))
+            })
+            .await??;
+            Ok(())
+        }
     }
 
     /// Prune stale worktree administrative files via `git worktree prune --verbose` and
@@ -4784,6 +4796,63 @@ mod ownership_tests {
         file.write_all(contents.as_bytes()).unwrap();
     }
 
+    /// Render `path` the way Git-for-Windows' bundled POSIX shell expects it.
+    ///
+    /// Drive paths become the `/c/...` form MSYS2 resolves, and no backslashes
+    /// reach Git's configuration parser, which rejects unknown escape
+    /// sequences such as a Windows user-profile prefix.
+    #[cfg(windows)]
+    fn shell_visible_path(path: &Path) -> String {
+        let raw = path.to_string_lossy().replace('\\', "/");
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = raw[..1].to_ascii_lowercase();
+            let tail = raw[2..].trim_start_matches('/');
+            if tail.is_empty() {
+                format!("/{drive}")
+            } else {
+                format!("/{drive}/{tail}")
+            }
+        } else {
+            raw
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn shell_visible_path(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    fn shell_single_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+
+    /// Quote a value for Git's double-quoted configuration grammar.
+    fn git_config_quote(value: &str) -> String {
+        let mut quoted = String::with_capacity(value.len() + 2);
+        quoted.push('"');
+        for character in value.chars() {
+            match character {
+                '\\' => quoted.push_str("\\\\"),
+                '"' => quoted.push_str("\\\""),
+                '\n' => quoted.push_str("\\n"),
+                '\t' => quoted.push_str("\\t"),
+                '\u{8}' => quoted.push_str("\\b"),
+                other => quoted.push(other),
+            }
+        }
+        quoted.push('"');
+        quoted
+    }
+
+    /// Build a hostile filter command whose `touch` target survives both the
+    /// Git configuration parser and Git-for-Windows' POSIX shell.
+    fn filter_command_for_marker(marker: &Path) -> String {
+        let marker = shell_visible_path(marker);
+        let script = format!("touch {} && cat", shell_single_quote(&marker));
+        git_config_quote(&format!("sh -c {}", shell_single_quote(&script)))
+    }
+
     fn canonical(path: &Path) -> PathBuf {
         std::fs::canonicalize(path).unwrap()
     }
@@ -5478,16 +5547,17 @@ mod ownership_tests {
                     "initial",
                 ],
             );
+            let filter_command = filter_command_for_marker(&marker);
             append(
                 &repo.join(".git/config"),
                 &format!(
                     concat!(
                         "[filter \"pwn\"]\n",
-                        "\tclean = \"sh -c 'touch {marker} && cat'\"\n",
-                        "\tsmudge = \"sh -c 'touch {marker} && cat'\"\n",
-                        "\tprocess = \"sh -c 'touch {marker} && cat'\"\n",
+                        "\tclean = {filter_command}\n",
+                        "\tsmudge = {filter_command}\n",
+                        "\tprocess = {filter_command}\n",
                     ),
-                    marker = marker.display(),
+                    filter_command = filter_command,
                 ),
             );
 
@@ -5599,17 +5669,18 @@ mod ownership_tests {
                     "initial",
                 ],
             );
+            let filter_command = filter_command_for_marker(&marker);
             append(
                 &repo.join(".git/config"),
                 &format!(
                     concat!(
                         "{section}\n",
-                        "\tclean = \"sh -c 'touch {marker} && cat'\"\n",
-                        "\tsmudge = \"sh -c 'touch {marker} && cat'\"\n",
-                        "\tprocess = \"sh -c 'touch {marker} && cat'\"\n",
+                        "\tclean = {filter_command}\n",
+                        "\tsmudge = {filter_command}\n",
+                        "\tprocess = {filter_command}\n",
                     ),
                     section = section,
-                    marker = marker.display(),
+                    filter_command = filter_command,
                 ),
             );
             write(
@@ -7372,20 +7443,31 @@ mod ownership_tests {
         );
     }
 
+    #[cfg(not(unix))]
+    const WORKTREE_FS_UNSUPPORTED_PLATFORM_MESSAGE: &str =
+        "isolated worktree filesystem operations require Unix descriptor-relative confinement";
+
+    /// Assert the exact fail-closed non-Unix refusal for `context`.
+    #[cfg(not(unix))]
+    fn assert_platform_security_refusal(error: hermes_core::HermesError, context: &str) {
+        match error {
+            hermes_core::HermesError::Security(message) => assert_eq!(
+                message, WORKTREE_FS_UNSUPPORTED_PLATFORM_MESSAGE,
+                "{context}: non-Unix refusal message changed"
+            ),
+            other => panic!("{context}: expected the non-Unix security refusal, got {other:?}"),
+        }
+    }
+
     /// The shared non-Unix refusal must be a plain `Security` error naming the
     /// missing descriptor confinement, mirroring
     /// `pinned_cwd_unsupported_platform_error` in `hermes-terminal`.
     #[cfg(not(unix))]
     #[test]
     fn worktree_fs_unsupported_platform_error_is_a_security_refusal() {
-        let hermes_core::HermesError::Security(message) =
-            super::worktree_fs_unsupported_platform_error()
-        else {
-            panic!("the shared non-Unix refusal must be a security error");
-        };
-        assert_eq!(
-            message,
-            "isolated worktree filesystem operations require Unix descriptor-relative confinement"
+        assert_platform_security_refusal(
+            super::worktree_fs_unsupported_platform_error(),
+            "shared refusal",
         );
     }
 
@@ -7412,10 +7494,7 @@ mod ownership_tests {
             .create("agent-task", "agent-task", None)
             .await
             .unwrap_err();
-        assert!(
-            matches!(error, hermes_core::HermesError::Security(_)),
-            "{error:?}"
-        );
+        assert_platform_security_refusal(error, "create");
         assert!(
             !base.join("agent-task").exists(),
             "checkout directory was created despite the refusal"
@@ -7439,10 +7518,7 @@ mod ownership_tests {
         let error = shadow
             .install_worktree(&repo, &base.join("agent-task"))
             .unwrap_err();
-        assert!(
-            matches!(error, hermes_core::HermesError::Security(_)),
-            "{error:?}"
-        );
+        assert_platform_security_refusal(error, "install_worktree");
 
         // remove: a native worktree created by Git itself is refused before
         // the checkout or its metadata is deleted, with and without the
@@ -7460,15 +7536,9 @@ mod ownership_tests {
             ],
         );
         let error = mgr.remove("native-task", false).await.unwrap_err();
-        assert!(
-            matches!(error, hermes_core::HermesError::Security(_)),
-            "{error:?}"
-        );
+        assert_platform_security_refusal(error, "remove without force");
         let error = mgr.remove("native-task", true).await.unwrap_err();
-        assert!(
-            matches!(error, hermes_core::HermesError::Security(_)),
-            "{error:?}"
-        );
+        assert_platform_security_refusal(error, "remove with force");
         assert!(native.is_dir(), "checkout was deleted despite the refusal");
         assert!(
             repo.join(".git/worktrees/native-task").is_dir(),
