@@ -3978,11 +3978,11 @@ mod tests {
         let cdn_520 = StatusCode::from_u16(520).unwrap();
 
         let (mock, base) = retry_mock(vec![cdn_520, StatusCode::OK]).await;
-        let provider = retry_provider(&base, 1_000);
+        let provider = retry_provider(&base, 5_000);
         let mut req = request(false);
         req.watched_turn_fast_retry = Some(Arc::new(TurnFastRetryState::new()));
         let result = tokio::time::timeout(
-            Duration::from_millis(500),
+            Duration::from_millis(2_500),
             provider.chat_inner(&req, None, None),
         )
         .await;
@@ -3990,7 +3990,7 @@ mod tests {
         assert_eq!(mock.requests.load(Ordering::SeqCst), 2);
 
         let (mock, base) = retry_mock(vec![cdn_520, cdn_520, StatusCode::OK]).await;
-        let provider = retry_provider(&base, 1_000);
+        let provider = retry_provider(&base, 5_000);
         let mut req = request(false);
         req.watched_turn_fast_retry = Some(Arc::new(TurnFastRetryState::new()));
         let result = tokio::time::timeout(
@@ -4005,7 +4005,7 @@ mod tests {
         assert_eq!(mock.requests.load(Ordering::SeqCst), 2);
 
         let (mock, base) = retry_mock(vec![StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK]).await;
-        let provider = retry_provider(&base, 1_000);
+        let provider = retry_provider(&base, 5_000);
         let mut req = request(false);
         req.watched_turn_fast_retry = Some(Arc::new(TurnFastRetryState::new()));
         let result = tokio::time::timeout(

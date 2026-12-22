@@ -84,6 +84,7 @@ const PROC_CGROUP_MAX_READ_BYTES: usize = 8 * 1024;
 const MEMORY_MAX_FILE_READ_BYTES: usize = 256;
 
 /// Read bound for one `oom_score_adj` file: a number in `-1000..=1000`.
+#[cfg(target_os = "linux")]
 const OOM_SCORE_FILE_READ_BYTES: usize = 256;
 
 /// How long a systemd-run availability verdict stays trusted before the next
