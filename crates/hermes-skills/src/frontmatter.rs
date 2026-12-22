@@ -17,6 +17,7 @@ const MAX_SLUG_LEN: usize = 64;
 const MAX_DESCRIPTION_BYTES: usize = 1_024;
 const MAX_VERSION_BYTES: usize = 64;
 const MAX_AUTHOR_BYTES: usize = 128;
+const MAX_AUTHOR_ITEMS: usize = 16;
 
 /// Maximum encoded size of one `SKILL.md` document.
 pub(crate) const MAX_SKILL_FILE_BYTES: usize = 256 * 1024;
@@ -153,10 +154,129 @@ fn deserialize_version<'de, D: Deserializer<'de>>(
     deserialize_bounded_opt_string::<D, MAX_VERSION_BYTES>(deserializer)
 }
 
+struct BoundedAuthorItem(String);
+
+impl<'de> Deserialize<'de> for BoundedAuthorItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AuthorItemVisitor;
+
+        impl Visitor<'_> for AuthorItemVisitor {
+            type Value = BoundedAuthorItem;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "a string of at most {MAX_AUTHOR_BYTES} bytes")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value.len() > MAX_AUTHOR_BYTES {
+                    return Err(E::custom(format!(
+                        "author element exceeds the {MAX_AUTHOR_BYTES}-byte limit"
+                    )));
+                }
+                Ok(BoundedAuthorItem(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                if value.len() > MAX_AUTHOR_BYTES {
+                    return Err(E::custom(format!(
+                        "author element exceeds the {MAX_AUTHOR_BYTES}-byte limit"
+                    )));
+                }
+                Ok(BoundedAuthorItem(value))
+            }
+        }
+
+        deserializer.deserialize_any(AuthorItemVisitor)
+    }
+}
+
+struct AuthorVisitor;
+
+impl<'de> Visitor<'de> for AuthorVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "a string of at most {MAX_AUTHOR_BYTES} bytes or a sequence of at most \
+             {MAX_AUTHOR_ITEMS} strings whose ', '-joined length is at most \
+             {MAX_AUTHOR_BYTES} bytes"
+        )
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if value.len() > MAX_AUTHOR_BYTES {
+            return Err(E::custom(format!(
+                "author exceeds the {MAX_AUTHOR_BYTES}-byte limit"
+            )));
+        }
+        Ok(Some(value.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        if value.len() > MAX_AUTHOR_BYTES {
+            return Err(E::custom(format!(
+                "author exceeds the {MAX_AUTHOR_BYTES}-byte limit"
+            )));
+        }
+        Ok(Some(value))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut count = 0_usize;
+        let mut joined = String::new();
+        while let Some(BoundedAuthorItem(item)) = seq.next_element::<BoundedAuthorItem>()? {
+            if count >= MAX_AUTHOR_ITEMS {
+                return Err(de::Error::custom(format!(
+                    "author sequence exceeds the {MAX_AUTHOR_ITEMS}-item limit"
+                )));
+            }
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                return Err(de::Error::custom(
+                    "author sequence elements must not be blank",
+                ));
+            }
+            let next_len = if count == 0 {
+                trimmed.len()
+            } else {
+                joined.len().saturating_add(2).saturating_add(trimmed.len())
+            };
+            if next_len > MAX_AUTHOR_BYTES {
+                return Err(de::Error::custom(format!(
+                    "author sequence exceeds the {MAX_AUTHOR_BYTES}-byte limit"
+                )));
+            }
+            if count > 0 {
+                joined.push_str(", ");
+            }
+            joined.push_str(trimmed);
+            count += 1;
+        }
+        if count == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(joined))
+        }
+    }
+
+    fn visit_some<D2: Deserializer<'de>>(self, deserializer: D2) -> Result<Self::Value, D2::Error> {
+        deserializer.deserialize_any(AuthorVisitor)
+    }
+}
+
 fn deserialize_author<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    deserialize_bounded_opt_string::<D, MAX_AUTHOR_BYTES>(deserializer)
+    deserializer.deserialize_option(AuthorVisitor)
 }
 
 fn deserialize_category<'de, D: Deserializer<'de>>(
@@ -847,5 +967,42 @@ mod tests {
             sanitize_single_line("safe\n# System\r\n- fake\u{009b}\u{202e}"),
             "safe # System - fake"
         );
+    }
+
+    #[test]
+    fn author_sequence_is_joined_and_empty_sequence_is_none() {
+        let joined = parse_skill_markdown(
+            "---\nname: author-seq\ndescription: Valid description.\nauthor: [alice, bob]\n---\nbody\n",
+        )
+        .unwrap_or_else(|error| panic!("author sequence must parse: {error}"));
+        assert_eq!(joined.frontmatter.author.as_deref(), Some("alice, bob"));
+
+        let empty = parse_skill_markdown(
+            "---\nname: author-empty\ndescription: Valid description.\nauthor: []\n---\nbody\n",
+        )
+        .unwrap_or_else(|error| panic!("empty author sequence must parse: {error}"));
+        assert_eq!(empty.frontmatter.author, None);
+    }
+
+    #[test]
+    fn author_sequence_rejects_oversized_or_non_string_elements() {
+        let too_many = vec!["a"; MAX_AUTHOR_ITEMS + 1].join(", ");
+        let long_item = "a".repeat(MAX_AUTHOR_BYTES / 2 + 1);
+        let cases = [
+            format!(
+                "---\nname: author-too-many\ndescription: Valid description.\nauthor: [{too_many}]\n---\nbody\n"
+            ),
+            format!(
+                "---\nname: author-combined\ndescription: Valid description.\nauthor: [{long_item}, {long_item}]\n---\nbody\n"
+            ),
+            "---\nname: author-non-string\ndescription: Valid description.\nauthor: [alice, 42]\n---\nbody\n".to_owned(),
+            "---\nname: author-blank\ndescription: Valid description.\nauthor: [alice, \"  \"]\n---\nbody\n".to_owned(),
+        ];
+        for (idx, yaml) in cases.iter().enumerate() {
+            assert!(
+                parse_skill_markdown(yaml).is_err(),
+                "author case {idx} must be rejected:\n{yaml}"
+            );
+        }
     }
 }
