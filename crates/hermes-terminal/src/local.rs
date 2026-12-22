@@ -3340,6 +3340,9 @@ mod tests {
 
     #[test]
     fn resolve_spawn_cwd_without_descriptor_keeps_unpinned_path_fallback() {
+        #[cfg(windows)]
+        let path = Path::new(r"C:\resolve-spawn-cwd-unpinned-probe");
+        #[cfg(not(windows))]
         let path = Path::new("/resolve-spawn-cwd-unpinned-probe");
         let Some(resolved) =
             resolve_spawn_cwd(Some(path), None).expect("unpinned resolution must not fail")

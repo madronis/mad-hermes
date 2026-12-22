@@ -3798,9 +3798,12 @@ wait"#;
 
     #[test]
     fn is_bindable_interpreter_dir_rejects_sensitive_and_session_paths() {
-        let directory = tempdir().unwrap();
-        let session_dir = directory.path().join(SCRATCH_DIR_NAME).join("session-id");
-        let allowed = directory.path().join("tools-bin");
+        #[cfg(not(windows))]
+        let workspace = Path::new("/opt/hermes-sandbox-test");
+        #[cfg(windows)]
+        let workspace = Path::new(r"C:\opt\hermes-sandbox-test");
+        let session_dir = workspace.join(SCRATCH_DIR_NAME).join("session-id");
+        let allowed = workspace.join("tools-bin");
 
         // Sensitive host trees are never bindable, at any depth.
         for refused in [
@@ -3829,20 +3832,26 @@ wait"#;
             );
         }
         // A component-wise near miss of a sensitive root stays bindable.
+        #[cfg(not(windows))]
         assert!(is_bindable_interpreter_dir(
             Path::new("/etc-alternatives"),
+            &session_dir
+        ));
+        #[cfg(windows)]
+        assert!(is_bindable_interpreter_dir(
+            Path::new(r"C:\etc-alternatives"),
             &session_dir
         ));
 
         // The session directory, everything beneath it, and every ancestor
         // (scratch root, workspace root, workspace parents) are refused.
         let session_child = session_dir.join("bin");
-        let scratch = directory.path().join(SCRATCH_DIR_NAME);
+        let scratch = workspace.join(SCRATCH_DIR_NAME);
         for refused in [
             session_dir.as_path(),
             session_child.as_path(),
             scratch.as_path(),
-            directory.path(),
+            workspace,
             Path::new("/"),
         ] {
             assert!(
