@@ -1,4 +1,5 @@
 //! Live credential sources used for one bounded retry after HTTP 401.
+#![forbid(unsafe_code)]
 
 use std::ffi::OsString;
 use std::fmt;
@@ -17,6 +18,15 @@ use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use crate::types::ProviderError;
+
+/// Bounds concurrent blocking credential reads across all reload sources.
+///
+/// A cancelled 401 retry cannot abort an in-flight blocking read, so unbounded
+/// `spawn_blocking` calls on a stalled file or secret store could exhaust
+/// Tokio's blocking pool. The permit is moved into the blocking closure and is
+/// therefore held until the read actually returns, not merely until the caller
+/// stops awaiting it.
+static RELOAD_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
 
 /// Asynchronous source of the current credential for one provider profile.
 ///
@@ -84,12 +94,19 @@ impl CredentialReload for FileCredentialReload {
     async fn reload(&self) -> HermesResult<Option<Zeroizing<String>>> {
         let path = self.path.clone();
         let key = self.key.clone();
-        tokio::task::spawn_blocking(move || read_file_backed_secret(&path, &key))
+        let permit = RELOAD_SEMAPHORE
+            .acquire()
             .await
-            .map_err(|error| {
-                HermesError::Provider(format!("credential reload worker failed: {error}"))
-            })?
-            .map(Some)
+            .map_err(|_| HermesError::Provider("credential reload semaphore closed".to_owned()))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            read_file_backed_secret(&path, &key)
+        })
+        .await
+        .map_err(|error| {
+            HermesError::Provider(format!("credential reload worker failed: {error}"))
+        })?
+        .map(Some)
     }
 }
 
@@ -115,11 +132,18 @@ impl CredentialReload for SecretStoreCredentialReload {
     async fn reload(&self) -> HermesResult<Option<Zeroizing<String>>> {
         let store = self.store.clone();
         let key = self.key.clone();
-        tokio::task::spawn_blocking(move || store.get(&key))
+        let permit = RELOAD_SEMAPHORE
+            .acquire()
             .await
-            .map_err(|error| {
-                HermesError::Provider(format!("credential reload worker failed: {error}"))
-            })?
+            .map_err(|_| HermesError::Provider("credential reload semaphore closed".to_owned()))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.get(&key)
+        })
+        .await
+        .map_err(|error| {
+            HermesError::Provider(format!("credential reload worker failed: {error}"))
+        })?
     }
 }
 
@@ -185,7 +209,14 @@ pub(crate) async fn reload_rotated_credential(
     };
     ensure_not_cancelled(cancel)?;
     Ok(fresh.filter(|value| {
-        !value.is_empty() && !Redactor::constant_time_eq(value.as_bytes(), rejected.as_bytes())
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed != value.as_str() {
+            return false;
+        }
+        if trimmed.chars().any(char::is_control) {
+            return false;
+        }
+        !Redactor::constant_time_eq(trimmed.as_bytes(), rejected.trim().as_bytes())
     }))
 }
 
@@ -231,5 +262,102 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+    }
+
+    #[derive(Debug)]
+    struct WhitespaceReload;
+
+    #[async_trait]
+    impl CredentialReload for WhitespaceReload {
+        async fn reload(&self) -> HermesResult<Option<Zeroizing<String>>> {
+            Ok(Some(Zeroizing::new(" \t\r\n ".to_owned())))
+        }
+    }
+
+    #[tokio::test]
+    async fn whitespace_only_rotated_credential_is_rejected() {
+        let reload: Arc<dyn CredentialReload> = Arc::new(WhitespaceReload);
+        let rejected = Zeroizing::new("rejected-test-credential".to_owned());
+
+        let fresh = reload_rotated_credential(Some(&reload), Some(&rejected), None)
+            .await
+            .unwrap();
+
+        assert!(fresh.is_none());
+    }
+
+    #[derive(Debug)]
+    struct FixedReload(&'static str);
+
+    #[async_trait]
+    impl CredentialReload for FixedReload {
+        async fn reload(&self) -> HermesResult<Option<Zeroizing<String>>> {
+            Ok(Some(Zeroizing::new(self.0.to_owned())))
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_rotated_credentials_are_rejected() {
+        let rejected = Zeroizing::new("rejected-test-credential".to_owned());
+        for value in [
+            " rejected-test-credential",
+            "rejected-test-credential ",
+            "rejected-test-credential\n",
+            "rejected-test-credential\r",
+            "fresh\ntoken",
+            "fresh\rtoken",
+            "fresh\ttoken",
+            "fresh\0token",
+            "fresh token ",
+        ] {
+            let reload: Arc<dyn CredentialReload> = Arc::new(FixedReload(value));
+            let fresh = reload_rotated_credential(Some(&reload), Some(&rejected), None)
+                .await
+                .unwrap();
+            assert!(fresh.is_none(), "{value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trimmed_rejected_credential_is_not_a_fresh_rotation() {
+        let reload: Arc<dyn CredentialReload> = Arc::new(FixedReload("rejected-test-credential "));
+        let rejected = Zeroizing::new(" rejected-test-credential".to_owned());
+
+        let fresh = reload_rotated_credential(Some(&reload), Some(&rejected), None)
+            .await
+            .unwrap();
+
+        assert!(fresh.is_none());
+    }
+
+    #[tokio::test]
+    async fn clean_rotated_credential_is_accepted() {
+        let reload: Arc<dyn CredentialReload> = Arc::new(FixedReload("fresh-test-credential"));
+        let rejected = Zeroizing::new("rejected-test-credential".to_owned());
+
+        let fresh = reload_rotated_credential(Some(&reload), Some(&rejected), None)
+            .await
+            .unwrap()
+            .expect("clean rotated credential");
+
+        assert_eq!(fresh.as_str(), "fresh-test-credential");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_reload_refuses_symlinked_secret_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target-secret");
+        std::fs::write(&target, "rotated-test-credential\n").unwrap();
+        let link = directory.path().join("linked-secret");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let reload = FileCredentialReload::new(link, "OPENAI_API_KEY").unwrap();
+        let result = reload.reload().await;
+        let Err(error) = result else {
+            panic!("symlinked secret file must be refused");
+        };
+
+        assert!(error.to_string().contains("symlink"), "{error}");
     }
 }

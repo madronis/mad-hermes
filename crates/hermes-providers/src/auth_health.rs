@@ -4,16 +4,18 @@
 //! Anthropic, and Nous Portal: normalized wire snapshots, a pure state-machine
 //! evaluator built on injected inspection/refresh/probe operations, and a
 //! revision-guarded store that serializes manual refreshes per
-//! `(home, provider)` slot. No network I/O is performed here; callers provide
-//! an [`OAuthHealthBackend`] and deterministic timestamps.
+//! `(home, provider, profile)` slot. No network I/O is performed here; callers
+//! provide an [`OAuthHealthBackend`] and deterministic timestamps.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use hermes_security::Redactor;
+use hermes_core::{HermesError, HermesResult};
+use hermes_security::{Redactor, SsrfPolicy};
 use serde::{Deserialize, Serialize};
+use url::{Host, Url};
 use zeroize::Zeroizing;
 
 /// Providers whose OAuth grant health is tracked by the status surface.
@@ -22,7 +24,24 @@ pub const WATCHED_OAUTH_PROVIDERS: &[&str] = &["openai-codex", "anthropic", "nou
 /// Maximum number of Unicode scalar values retained in a health detail.
 pub const MAX_DETAIL_CHARS: usize = 240;
 
-/// Maximum number of `(home, provider)` slots retained by a store.
+/// Maximum number of raw bytes inspected before a detail is redacted.
+///
+/// Provider error bodies are attacker-influenced and can be arbitrarily large.
+/// Capping the raw input on a UTF-8 boundary before whitespace collapsing and
+/// redaction keeps multi-megabyte bodies from causing unbounded CPU/allocation
+/// work.
+pub const MAX_RAW_DETAIL_BYTES: usize = 8192;
+
+/// Maximum number of bytes accepted verbatim for a home key or normalized
+/// profile key.
+///
+/// Callers supply both values, so bounding them prevents an unbounded key from
+/// growing the slot cache indefinitely. Longer values are replaced by a
+/// collision-free SHA-256 digest instead of being truncated, so two distinct
+/// identifiers that share a prefix can never share a slot.
+pub const MAX_SLOT_KEY_BYTES: usize = 256;
+
+/// Maximum number of `(home, provider, profile)` slots retained by a store.
 ///
 /// The cap keeps arbitrary caller-supplied home keys from growing the cache
 /// without bound. When the cap is reached, the oldest idle slot is evicted;
@@ -137,6 +156,8 @@ pub struct RefreshedCredential {
     access_token: Zeroizing<String>,
     /// Optional provider base URL associated with the token.
     pub base_url: Option<String>,
+    /// Whether a constructor rejected an unsafe non-empty base URL.
+    base_url_rejected: bool,
 }
 
 impl RefreshedCredential {
@@ -146,27 +167,34 @@ impl RefreshedCredential {
         Self {
             access_token: Zeroizing::new(access_token.into()),
             base_url: None,
+            base_url_rejected: false,
         }
     }
 
     /// Create a credential from a token and optional base URL.
+    ///
+    /// An empty base URL is dropped. A non-empty base URL that is not a valid
+    /// `https://` endpoint without embedded credentials marks the credential as
+    /// unusable so an attacker-controlled URL can never receive the token.
     #[must_use]
     pub fn from_parts(access_token: impl Into<String>, base_url: Option<String>) -> Self {
-        let base_url = base_url
-            .map(|url| url.trim().to_owned())
-            .filter(|url| !url.is_empty());
+        let (base_url, base_url_rejected) = normalize_refreshed_base_url(base_url);
         Self {
             access_token: Zeroizing::new(access_token.into()),
             base_url,
+            base_url_rejected,
         }
     }
 
-    /// Attach a provider base URL, dropping an empty value.
+    /// Attach a provider base URL, dropping an empty or unsafe value.
+    ///
+    /// Unsafe values mark the credential as unusable, matching
+    /// [`RefreshedCredential::from_parts`].
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        let base_url = base_url.into();
-        let trimmed = base_url.trim();
-        self.base_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        let (base_url, base_url_rejected) = normalize_refreshed_base_url(Some(base_url.into()));
+        self.base_url = base_url;
+        self.base_url_rejected = base_url_rejected;
         self
     }
 
@@ -188,24 +216,117 @@ impl RefreshedCredential {
         self.base_url.as_deref()
     }
 
-    /// Trim the token and base URL, returning `None` when the token is empty.
+    /// Trim the token and base URL, returning `None` when the token is empty or
+    /// the credential carries an unsafe base URL.
+    ///
+    /// The base URL is revalidated here as well as in the constructors because
+    /// its field is public and can be assigned directly. `verify_and_restore`
+    /// only probes after this method succeeds, so a rejected URL can never
+    /// receive the refreshed bearer token.
     fn into_usable(self) -> Option<Self> {
         let Self {
             access_token,
             base_url,
+            base_url_rejected,
         } = self;
         let access_token = access_token.trim();
         if access_token.is_empty() {
             return None;
         }
-        let base_url = base_url
-            .map(|url| url.trim().to_owned())
-            .filter(|url| !url.is_empty());
+        let (base_url, rejected_now) = normalize_refreshed_base_url(base_url);
+        if base_url_rejected || rejected_now {
+            return None;
+        }
         Some(Self {
             access_token: Zeroizing::new(access_token.to_owned()),
             base_url,
+            base_url_rejected: false,
         })
     }
+}
+
+/// Normalize and validate an optional refreshed-credential base URL.
+///
+/// Returns `(url, rejected)`. Empty values become `(None, false)`; unsafe
+/// non-empty values become `(None, true)` so callers can treat the whole
+/// credential as unusable.
+fn normalize_refreshed_base_url(base_url: Option<String>) -> (Option<String>, bool) {
+    let Some(raw) = base_url else {
+        return (None, false);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, false);
+    }
+    match validate_refreshed_base_url(trimmed) {
+        Some(url) => (Some(url), false),
+        None => (None, true),
+    }
+}
+
+/// Validate a refreshed credential's base URL against the strict OAuth probe
+/// contract.
+///
+/// Only hierarchical `https://` URLs without embedded userinfo, IP literals,
+/// control characters, or non-standard ports are accepted. Plaintext HTTP
+/// (including loopback) is refused because the refreshed bearer token must
+/// never travel in clear text.
+fn validate_refreshed_base_url(raw: &str) -> Option<String> {
+    validate_oauth_probe_url(raw).ok().map(|_| raw.to_owned())
+}
+
+/// Validate a URL that will receive an OAuth bearer token during an active
+/// provider probe.
+///
+/// This is the strict, statically checkable half of the probe SSRF contract (see
+/// [`OAuthHealthBackend::probe`]): the URL must be `https://`, must be accepted
+/// by [`SsrfPolicy::validate_url`], must use a DNS hostname rather than an IP
+/// literal, must not embed userinfo, must not contain control characters, and
+/// must not target a non-standard port. DNS resolution and address pinning are
+/// deliberately left to the caller, which must use
+/// [`SsrfPolicy::resolve_and_validate_url`] immediately before connecting.
+pub fn validate_oauth_probe_url(raw: &str) -> HermesResult<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HermesError::Validation(
+            "OAuth probe URL must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(HermesError::Validation(
+            "OAuth probe URL must not contain control characters".to_owned(),
+        ));
+    }
+
+    let url = SsrfPolicy::validate_url(trimmed, false)?;
+
+    if url.scheme() != "https" {
+        return Err(HermesError::Validation(
+            "OAuth probe URL must use https://".to_owned(),
+        ));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(HermesError::Validation(
+            "OAuth probe URL must include a host".to_owned(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(HermesError::Validation(
+            "OAuth probe URL must not embed username or password credentials".to_owned(),
+        ));
+    }
+    if matches!(url.host(), Some(Host::Ipv4(_) | Host::Ipv6(_))) {
+        return Err(HermesError::Validation(
+            "OAuth probe URL must use a DNS hostname, not an IP literal".to_owned(),
+        ));
+    }
+    if url.port().is_some_and(|port| port != 443) {
+        return Err(HermesError::Validation(
+            "OAuth probe URL must not use a non-standard port".to_owned(),
+        ));
+    }
+
+    Ok(url)
 }
 
 impl fmt::Debug for RefreshedCredential {
@@ -223,6 +344,7 @@ impl fmt::Debug for RefreshedCredential {
             .debug_struct("RefreshedCredential")
             .field("access_token", &"[REDACTED]")
             .field("base_url", &base_url)
+            .field("base_url_rejected", &self.base_url_rejected)
             .finish()
     }
 }
@@ -344,6 +466,21 @@ pub trait OAuthHealthBackend {
     /// Actively verify a refreshed credential with the provider.
     ///
     /// Backends without an active probe return [`ProbeOutcome::Unknown`].
+    ///
+    /// # SSRF contract
+    ///
+    /// A probe sends the bearer token, so implementations MUST treat
+    /// [`RefreshedCredential::base_url`] as untrusted (the credentials
+    /// constructor rejects unsafe values, but the field is public):
+    ///
+    /// - validate it with [`validate_oauth_probe_url`] before use;
+    /// - resolve it with [`SsrfPolicy::resolve_and_validate_url`] and connect
+    ///   only to the returned addresses, pinning DNS for the request so a
+    ///   rebinding lookup cannot redirect the token (the crate's
+    ///   `build_pinned_client` helper implements this pinning);
+    /// - disable automatic redirects, for example with
+    ///   `reqwest::redirect::Policy::none()`, so a redirect cannot forward the
+    ///   token to a different host.
     fn probe(&self, _provider: &str, _credential: &RefreshedCredential) -> ProbeOutcome {
         ProbeOutcome::Unknown("active credential probe is not implemented".to_owned())
     }
@@ -378,8 +515,12 @@ pub fn evaluate_provider_auth_health<B: OAuthHealthBackend + ?Sized>(
         Ok(grant) => grant,
         Err(AuthEvalError::Terminal(message)) => LocalGrantState::Terminal(message),
         Err(AuthEvalError::Transient(message)) => {
+            // Upstream contract: transient inspection failures are suppressed
+            // as healthy unless the caller explicitly asks to raise them.
             return if raise_on_transient {
-                Err(AuthEvalError::Transient(message))
+                Err(AuthEvalError::Transient(normalize_transient_message(
+                    &message,
+                )))
             } else {
                 Ok(make(AuthHealthStatus::Healthy, None, ""))
             };
@@ -397,31 +538,40 @@ pub fn evaluate_provider_auth_health<B: OAuthHealthBackend + ?Sized>(
         LocalGrantState::NeedsRefresh if !attempt_refresh => {
             Ok(make(AuthHealthStatus::Healthy, None, ""))
         }
-        LocalGrantState::NeedsRefresh => match backend.refresh(&provider, false) {
-            Ok(Some(credential)) if !credential.access_token().trim().is_empty() => {
-                Ok(make(AuthHealthStatus::Healthy, None, ""))
-            }
-            Ok(None | Some(_)) => {
-                let label = provider_label_for(&provider);
-                Ok(make(
+        LocalGrantState::NeedsRefresh => {
+            let label = provider_label_for(&provider);
+            match backend.refresh(&provider, false) {
+                Ok(Some(credential)) => match credential.into_usable() {
+                    Some(_) => Ok(make(AuthHealthStatus::Healthy, None, "")),
+                    None => Ok(make(
+                        AuthHealthStatus::Stale,
+                        Some(StaleReason::ExpiredNoRefresh),
+                        &format!("{label} OAuth token could not be refreshed."),
+                    )),
+                },
+                Ok(None) => Ok(make(
                     AuthHealthStatus::Stale,
                     Some(StaleReason::ExpiredNoRefresh),
                     &format!("{label} OAuth token could not be refreshed."),
-                ))
-            }
-            Err(AuthEvalError::Terminal(message)) => Ok(make(
-                AuthHealthStatus::Stale,
-                Some(StaleReason::RefreshRejected),
-                &message,
-            )),
-            Err(AuthEvalError::Transient(message)) => {
-                if raise_on_transient {
-                    Err(AuthEvalError::Transient(message))
-                } else {
-                    Ok(make(AuthHealthStatus::Healthy, None, ""))
+                )),
+                Err(AuthEvalError::Terminal(message)) => Ok(make(
+                    AuthHealthStatus::Stale,
+                    Some(StaleReason::RefreshRejected),
+                    &message,
+                )),
+                Err(AuthEvalError::Transient(message)) => {
+                    // Upstream contract: transient refresh failures are suppressed
+                    // as healthy unless the caller explicitly asks to raise them.
+                    if raise_on_transient {
+                        Err(AuthEvalError::Transient(normalize_transient_message(
+                            &message,
+                        )))
+                    } else {
+                        Ok(make(AuthHealthStatus::Healthy, None, ""))
+                    }
                 }
             }
-        },
+        }
     }
 }
 
@@ -504,9 +654,11 @@ pub fn verify_and_restore_provider_auth<B: OAuthHealthBackend + ?Sized>(
     }
 }
 
+type SlotKey = (String, String, Option<String>);
+
 #[derive(Debug, Default)]
 struct StoreInner {
-    slots: HashMap<(String, String), HealthSlot>,
+    slots: HashMap<SlotKey, HealthSlot>,
     tick: u64,
 }
 
@@ -514,7 +666,7 @@ impl StoreInner {
     /// Ensure a slot exists for `key`, evicting the oldest idle slot when the
     /// cache is at capacity. Returns `false` when the cap is reached and every
     /// slot is currently locked, so the caller fails closed without inserting.
-    fn ensure_slot(&mut self, key: &(String, String)) -> bool {
+    fn ensure_slot(&mut self, key: &SlotKey) -> bool {
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
         if let Some(slot) = self.slots.get_mut(key) {
@@ -558,12 +710,15 @@ struct HealthSlot {
     verify_lock: Arc<Mutex<()>>,
 }
 
-/// Thread-safe health cache with per-`(home, provider)` refresh serialization.
+/// Thread-safe health cache with per-`(home, provider, profile)` refresh
+/// serialization.
 ///
 /// Each slot tracks a monotonic revision and the revision that last completed a
 /// verified manual refresh. A refresh captures the slot revision before probing
 /// and commits only when that revision is still current, so a late probe result
 /// cannot overwrite a newer live rejection or a newer successful sign-in.
+/// The named profile is part of the slot key, so `None`, `Some("work")`, and
+/// `Some("personal")` accounts never share state.
 #[derive(Debug, Default)]
 pub struct ProviderAuthHealthStore {
     inner: Mutex<StoreInner>,
@@ -587,8 +742,9 @@ impl ProviderAuthHealthStore {
         now_secs: f64,
     ) -> Vec<ProviderAuthHealth> {
         let mut snapshot = Vec::with_capacity(WATCHED_OAUTH_PROVIDERS.len());
+        let profile_key = normalize_profile(profile);
         for provider in WATCHED_OAUTH_PROVIDERS {
-            let key = (home_key.to_owned(), provider.to_string());
+            let key = slot_key(home_key, provider, profile_key.as_deref());
             let cached = {
                 let state = lock_or_recover(&self.inner);
                 state.slots.get(&key).and_then(|slot| slot.health.clone())
@@ -597,7 +753,12 @@ impl ProviderAuthHealthStore {
                 cached
             } else {
                 let Ok(evaluated) = evaluate_provider_auth_health(
-                    backend, provider, false, profile, false, now_secs,
+                    backend,
+                    provider,
+                    false,
+                    profile_key.as_deref(),
+                    false,
+                    now_secs,
                 ) else {
                     continue;
                 };
@@ -687,8 +848,8 @@ impl ProviderAuthHealthStore {
         )
     }
 
-    /// Serialize a manual refresh for `(home_key, provider)`, then commit the
-    /// result against the revision captured before the probe.
+    /// Serialize a manual refresh for `(home_key, provider, profile)`, then
+    /// commit the result against the revision captured before the probe.
     pub fn refresh_and_restore<B: OAuthHealthBackend + ?Sized>(
         &self,
         backend: &B,
@@ -709,13 +870,13 @@ impl ProviderAuthHealthStore {
             );
             return AuthHealthCommit::rejected(None, health);
         }
-        let key = (home_key.to_owned(), provider.clone());
+        let key = slot_key(home_key, &provider, profile);
         let verify_lock = {
             let mut state = lock_or_recover(&self.inner);
             if !state.ensure_slot(&key) {
                 return AuthHealthCommit::rejected(
                     None,
-                    capacity_unavailable_health(&provider, now_secs),
+                    capacity_unavailable_health(&provider, profile, now_secs),
                 );
             }
             state
@@ -726,11 +887,11 @@ impl ProviderAuthHealthStore {
         let Some(verify_lock) = verify_lock else {
             return AuthHealthCommit::rejected(
                 None,
-                capacity_unavailable_health(&provider, now_secs),
+                capacity_unavailable_health(&provider, profile, now_secs),
             );
         };
         let _guard = lock_or_recover(&verify_lock);
-        let expected_revision = self.revision(home_key, &provider);
+        let expected_revision = self.revision_for_profile(home_key, &provider, profile);
         let health = verify_and_restore_provider_auth(backend, &provider, profile, now_secs);
         self.commit_if_current_revision(home_key, &provider, expected_revision, health)
     }
@@ -749,26 +910,63 @@ impl ProviderAuthHealthStore {
             .health
     }
 
-    /// Return the current committed health for one `(home, provider)` slot.
+    /// Return the current committed health for the default-profile
+    /// `(home, provider)` slot.
     #[must_use]
     pub fn current_health(&self, home_key: &str, provider: &str) -> Option<ProviderAuthHealth> {
-        let key = (home_key.to_owned(), normalize_provider(provider));
+        self.current_health_for_profile(home_key, provider, None)
+    }
+
+    /// Return the current committed health for a profile-scoped slot.
+    #[must_use]
+    pub fn current_health_for_profile(
+        &self,
+        home_key: &str,
+        provider: &str,
+        profile: Option<&str>,
+    ) -> Option<ProviderAuthHealth> {
+        let key = slot_key(home_key, provider, profile);
         let state = lock_or_recover(&self.inner);
         state.slots.get(&key).and_then(|slot| slot.health.clone())
     }
 
-    /// Return the monotonic revision for one `(home, provider)` slot.
+    /// Return the monotonic revision for the default-profile
+    /// `(home, provider)` slot.
     #[must_use]
     pub fn revision(&self, home_key: &str, provider: &str) -> u64 {
-        let key = (home_key.to_owned(), normalize_provider(provider));
+        self.revision_for_profile(home_key, provider, None)
+    }
+
+    /// Return the monotonic revision for a profile-scoped slot.
+    #[must_use]
+    pub fn revision_for_profile(
+        &self,
+        home_key: &str,
+        provider: &str,
+        profile: Option<&str>,
+    ) -> u64 {
+        let key = slot_key(home_key, provider, profile);
         let state = lock_or_recover(&self.inner);
         state.slots.get(&key).map_or(0, |slot| slot.revision)
     }
 
-    /// Return the last verified manual-refresh revision for one slot.
+    /// Return the last verified manual-refresh revision for the default-profile
+    /// slot.
     #[must_use]
     pub fn verified_revision(&self, home_key: &str, provider: &str) -> u64 {
-        let key = (home_key.to_owned(), normalize_provider(provider));
+        self.verified_revision_for_profile(home_key, provider, None)
+    }
+
+    /// Return the last verified manual-refresh revision for a profile-scoped
+    /// slot.
+    #[must_use]
+    pub fn verified_revision_for_profile(
+        &self,
+        home_key: &str,
+        provider: &str,
+        profile: Option<&str>,
+    ) -> u64 {
+        let key = slot_key(home_key, provider, profile);
         let state = lock_or_recover(&self.inner);
         state
             .slots
@@ -789,7 +987,7 @@ impl ProviderAuthHealthStore {
         if !is_watched_provider(&provider) {
             return AuthHealthCommit::rejected(None, health);
         }
-        let key = (home_key.to_owned(), provider);
+        let key = slot_key(home_key, &provider, health.profile.as_deref());
         let new_is_rejection = is_live_401(&health);
         let mut state = lock_or_recover(&self.inner);
         if !state.ensure_slot(&key) {
@@ -856,6 +1054,30 @@ fn normalize_provider(provider: &str) -> String {
     provider.trim().to_ascii_lowercase()
 }
 
+fn slot_key(home_key: &str, provider: &str, profile: Option<&str>) -> SlotKey {
+    (
+        bounded_slot_identifier(home_key),
+        normalize_provider(provider),
+        normalize_profile(profile).map(|profile| bounded_slot_identifier(&profile)),
+    )
+}
+
+/// Normalize a caller-supplied slot identifier into a bounded, collision-free
+/// key.
+///
+/// Short identifiers keep their value behind the `raw:` namespace. Identifiers
+/// longer than [`MAX_SLOT_KEY_BYTES`] are replaced by a full SHA-256 digest in a
+/// separate `sha256:` namespace, so distinct overlong home keys or profiles can
+/// never be truncated into the same slot. The namespace prefixes also prevent a
+/// crafted short identifier from colliding with a hashed one.
+fn bounded_slot_identifier(value: &str) -> String {
+    if value.len() <= MAX_SLOT_KEY_BYTES {
+        format!("raw:{value}")
+    } else {
+        format!("sha256:{}", Redactor::sha256_hex(value.as_bytes()))
+    }
+}
+
 fn is_safe_provider_slug(provider: &str) -> bool {
     let mut bytes = provider.bytes();
     let Some(first) = bytes.next() else {
@@ -865,13 +1087,17 @@ fn is_safe_provider_slug(provider: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-fn capacity_unavailable_health(provider: &str, now_secs: f64) -> ProviderAuthHealth {
+fn capacity_unavailable_health(
+    provider: &str,
+    profile: Option<&str>,
+    now_secs: f64,
+) -> ProviderAuthHealth {
     ProviderAuthHealth::new(
         provider,
         AuthHealthStatus::Stale,
         Some(StaleReason::ProbeUnreachable),
         "auth health store at capacity",
-        None,
+        profile,
         now_secs,
     )
 }
@@ -904,16 +1130,78 @@ fn normalize_profile(profile: Option<&str>) -> Option<String> {
 }
 
 fn normalize_detail(detail: &str) -> Option<String> {
-    let collapsed = collapse_whitespace(detail);
+    let bounded = bound_raw_detail(detail);
+    let collapsed = collapse_whitespace(&bounded);
     if collapsed.is_empty() {
         return None;
     }
     let redacted = Redactor::redact_text(&collapsed, None);
-    let redacted = collapse_whitespace(&redacted);
+    let scrubbed = scrub_pem_material(&redacted);
+    let redacted = collapse_whitespace(&scrubbed);
     if redacted.is_empty() {
         None
     } else {
         Some(truncate_chars(&redacted, MAX_DETAIL_CHARS))
+    }
+}
+
+/// Bound raw provider detail before any redaction or whitespace work.
+///
+/// When the input is longer than [`MAX_RAW_DETAIL_BYTES`] the cap is applied on
+/// a UTF-8 boundary. Any `-----BEGIN ` marker at or before the boundary is
+/// replaced from that point to the end of the slice with `[REDACTED]`, so a
+/// private-key header and its base64 body can never survive a cap that cuts the
+/// block before its footer. Otherwise the slice is trimmed back to the last
+/// whitespace so a partially truncated token is dropped rather than exposed.
+fn bound_raw_detail(detail: &str) -> String {
+    if detail.len() <= MAX_RAW_DETAIL_BYTES {
+        return detail.to_owned();
+    }
+    let mut capped = truncate_utf8_bytes(detail, MAX_RAW_DETAIL_BYTES);
+    if let Some(begin) = find_pem_begin(&capped) {
+        capped.truncate(begin);
+        capped.push_str("[REDACTED]");
+        return capped;
+    }
+    match capped.rfind(char::is_whitespace) {
+        Some(index) => capped.truncate(index),
+        None => capped.clear(),
+    }
+    capped
+}
+
+/// Redact and bound a message returned through [`AuthEvalError::Transient`].
+///
+/// Transient backend errors can quote raw request URLs or tokens, so they are
+/// passed through [`Redactor`] before escaping the evaluator and are capped to
+/// the same character budget as health details.
+fn normalize_transient_message(message: &str) -> String {
+    let bounded = bound_raw_detail(message);
+    let redacted = Redactor::redact_text(&bounded, None);
+    let scrubbed = scrub_pem_material(&redacted);
+    truncate_chars(&scrubbed, MAX_DETAIL_CHARS)
+}
+
+/// Return the byte offset of the first case-insensitive `-----BEGIN ` marker.
+fn find_pem_begin(text: &str) -> Option<usize> {
+    text.to_ascii_lowercase().find("-----begin ")
+}
+
+/// Remove any private-key armor that survived redaction.
+///
+/// [`Redactor`] only replaces a complete PEM/PGP block. An incomplete block (for
+/// example one cut by the raw byte cap) would otherwise leave its header and
+/// base64 prefix visible, so everything from an unterminated begin marker to the
+/// end of the text is collapsed into a single `[REDACTED]` placeholder.
+fn scrub_pem_material(text: &str) -> String {
+    match find_pem_begin(text) {
+        Some(begin) => {
+            let mut scrubbed = String::with_capacity(begin + "[REDACTED]".len());
+            scrubbed.push_str(&text[..begin]);
+            scrubbed.push_str("[REDACTED]");
+            scrubbed
+        }
+        None => text.to_owned(),
     }
 }
 
@@ -926,6 +1214,17 @@ fn collapse_whitespace(text: &str) -> String {
         collapsed.push_str(word);
     }
     collapsed
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -954,7 +1253,10 @@ fn has_active_rejection(active_rejection: bool, health: Option<&ProviderAuthHeal
 }
 
 fn same_transition(left: &ProviderAuthHealth, right: &ProviderAuthHealth) -> bool {
-    left.status == right.status && left.reason == right.reason && left.detail == right.detail
+    left.status == right.status
+        && left.reason == right.reason
+        && left.detail == right.detail
+        && left.profile == right.profile
 }
 
 fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1267,12 +1569,45 @@ mod tests {
     #[test]
     fn refreshed_credential_debug_redacts_token_from_base_url() {
         let secret_val = ["sample", "-val-", "1234567890"].concat();
-        let credential = RefreshedCredential::new(format!("  {secret_val}  ")).with_base_url(
-            format!("https://user:{secret_val}@example.invalid/path?token={secret_val}"),
-        );
+        let base_url = format!("https://api.example.com/v1?token={secret_val}");
+        let credential =
+            RefreshedCredential::new(format!("  {secret_val}  ")).with_base_url(base_url.as_str());
+        assert_eq!(credential.base_url(), Some(base_url.as_str()));
         let debug = format!("{credential:?}");
         assert!(!debug.contains(&secret_val), "{debug}");
         assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
+
+    #[test]
+    fn refreshed_credential_rejects_userinfo_base_urls() {
+        let userinfo = "https://user:pass@api.example.com/v1";
+        let from_parts = RefreshedCredential::from_parts("token", Some(userinfo.to_owned()));
+        assert_eq!(from_parts.base_url(), None);
+        assert_eq!(from_parts.into_usable(), None);
+        assert!(validate_oauth_probe_url(userinfo).is_err());
+
+        let with_base_url = RefreshedCredential::new("token").with_base_url(userinfo);
+        assert_eq!(with_base_url.base_url(), None);
+        assert_eq!(with_base_url.into_usable(), None);
+    }
+
+    #[test]
+    fn oauth_probe_url_validation_is_strict() {
+        for rejected in [
+            "http://api.example.com/v1",
+            "https://8.8.8.8/v1",
+            "https://[2001:4860:4860::8888]/v1",
+            "https://user:pass@api.example.com/v1",
+            "https://api.example.com:8443/v1",
+            "https://api.example.com/\u{7}v1",
+            "https://169.254.169.254/latest/meta-data/",
+        ] {
+            assert!(validate_oauth_probe_url(rejected).is_err(), "{rejected}");
+        }
+
+        let accepted = validate_oauth_probe_url("https://api.example.com/v1?token=x").unwrap();
+        assert_eq!(accepted.host_str(), Some("api.example.com"));
+        assert!(validate_oauth_probe_url("https://api.example.com:443/v1").is_ok());
     }
 
     #[test]
@@ -1971,7 +2306,7 @@ mod tests {
         {
             let mut state = store.inner.lock().expect("store inner");
             for index in 0..MAX_HEALTH_SLOTS {
-                let key = (format!("home-{index}"), "nous".to_owned());
+                let key = (format!("home-{index}"), "nous".to_owned(), None);
                 let slot = HealthSlot::default();
                 pinned.push(Arc::clone(&slot.verify_lock));
                 state.slots.insert(key, slot);
@@ -1997,14 +2332,45 @@ mod tests {
     }
 
     #[test]
+    fn capacity_unavailable_health_preserves_requested_profile() {
+        let store = ProviderAuthHealthStore::new();
+        let backend = FakeBackend::default();
+        let mut pinned = Vec::with_capacity(MAX_HEALTH_SLOTS);
+        {
+            let mut state = store.inner.lock().expect("store inner");
+            for index in 0..MAX_HEALTH_SLOTS {
+                let key = (format!("home-{index}"), "nous".to_owned(), None);
+                let slot = HealthSlot::default();
+                pinned.push(Arc::clone(&slot.verify_lock));
+                state.slots.insert(key, slot);
+            }
+        }
+
+        let commit = store.refresh_and_restore(&backend, "overflow", "nous", Some("work"), 43.0);
+        assert!(!commit.committed);
+        assert!(commit.transition.is_none());
+        assert_eq!(commit.health.status, AuthHealthStatus::Stale);
+        assert_eq!(commit.health.reason, Some(StaleReason::ProbeUnreachable));
+        assert_eq!(
+            commit.health.detail.as_deref(),
+            Some("auth health store at capacity")
+        );
+        assert_eq!(commit.health.profile.as_deref(), Some("work"));
+        assert_eq!(commit.health.checked_at, 43.0);
+        assert_eq!(backend.inspect_calls().len(), 0);
+
+        drop(pinned);
+    }
+
+    #[test]
     fn ensure_slot_does_not_evict_slot_with_cloned_verify_lock() {
         let store = ProviderAuthHealthStore::new();
-        let pinned_key = ("home-pinned".to_owned(), "nous".to_owned());
+        let pinned_key = ("home-pinned".to_owned(), "nous".to_owned(), None);
         let pin;
         {
             let mut state = store.inner.lock().expect("store inner");
             for index in 0..MAX_HEALTH_SLOTS - 1 {
-                let key = (format!("home-{index}"), "nous".to_owned());
+                let key = (format!("home-{index}"), "nous".to_owned(), None);
                 state.slots.insert(key, HealthSlot::default());
             }
             let slot = HealthSlot::default();
@@ -2012,10 +2378,409 @@ mod tests {
             state.slots.insert(pinned_key.clone(), slot);
             assert_eq!(state.slots.len(), MAX_HEALTH_SLOTS);
 
-            assert!(state.ensure_slot(&("home-new".to_owned(), "nous".to_owned())));
+            assert!(state.ensure_slot(&("home-new".to_owned(), "nous".to_owned(), None)));
             assert!(state.slots.contains_key(&pinned_key));
             assert_eq!(state.slots.len(), MAX_HEALTH_SLOTS);
         }
         drop(pin);
+    }
+
+    #[test]
+    fn background_refresh_rejects_unusable_credential_like_manual_restore() {
+        let credential =
+            RefreshedCredential::from_parts("tok", Some("http://169.254.169.254/".to_owned()));
+
+        let background = FakeBackend::default()
+            .with_inspect(Ok(LocalGrantState::NeedsRefresh))
+            .with_refresh(Ok(Some(credential.clone())))
+            .with_probe(ProbeOutcome::Accepted);
+        let health = evaluate(&background, "openai-codex", true, false).unwrap();
+        assert_eq!(health.status, AuthHealthStatus::Stale);
+        assert_eq!(health.reason, Some(StaleReason::ExpiredNoRefresh));
+        assert_eq!(
+            health.detail.as_deref(),
+            Some("Codex OAuth token could not be refreshed.")
+        );
+        assert_eq!(background.probe_calls().len(), 0);
+
+        let manual = FakeBackend::default()
+            .with_inspect(Ok(LocalGrantState::NeedsRefresh))
+            .with_refresh(Ok(Some(credential)))
+            .with_probe(ProbeOutcome::Accepted);
+        let health = verify(&manual, "openai-codex");
+        assert_eq!(health.status, AuthHealthStatus::Stale);
+        assert_eq!(health.reason, Some(StaleReason::MissingTokens));
+        assert_eq!(manual.probe_calls().len(), 0);
+    }
+
+    #[test]
+    fn refreshed_credential_rejects_unsafe_base_urls() {
+        for unsafe_url in [
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+            "https://user:pass@example.com/v1",
+            "http://example.com/v1",
+            "ftp://example.com/v1",
+            "https://169.254.169.254/latest/meta-data/",
+        ] {
+            let from_parts = RefreshedCredential::from_parts("token", Some(unsafe_url.to_owned()));
+            assert_eq!(from_parts.base_url(), None, "{unsafe_url}");
+            assert_eq!(from_parts.into_usable(), None, "{unsafe_url}");
+
+            let with_base_url = RefreshedCredential::new("token").with_base_url(unsafe_url);
+            assert_eq!(with_base_url.base_url(), None, "{unsafe_url}");
+            assert_eq!(with_base_url.into_usable(), None, "{unsafe_url}");
+        }
+
+        let accepted =
+            RefreshedCredential::from_parts("token", Some("https://api.example.com/v1".to_owned()));
+        assert_eq!(accepted.base_url(), Some("https://api.example.com/v1"));
+        assert!(accepted.into_usable().is_some());
+    }
+
+    #[test]
+    fn verify_rejects_unsafe_refreshed_base_url_without_probing() {
+        for unsafe_url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://user:pass@example.com/v1",
+            "http://api.example.com/v1",
+        ] {
+            let backend = FakeBackend::default()
+                .with_inspect(Ok(LocalGrantState::NeedsRefresh))
+                .with_refresh(Ok(Some(RefreshedCredential::from_parts(
+                    "refreshed-token",
+                    Some(unsafe_url.to_owned()),
+                ))))
+                .with_probe(ProbeOutcome::Accepted);
+            let health = verify(&backend, "openai-codex");
+            assert!(backend.probe_calls().is_empty(), "{unsafe_url}");
+            assert_eq!(health.status, AuthHealthStatus::Stale, "{unsafe_url}");
+            assert_eq!(
+                health.reason,
+                Some(StaleReason::MissingTokens),
+                "{unsafe_url}"
+            );
+        }
+
+        let mut direct = RefreshedCredential::new("refreshed-token");
+        direct.base_url = Some("http://169.254.169.254/latest/meta-data/".to_owned());
+        let backend = FakeBackend::default()
+            .with_inspect(Ok(LocalGrantState::NeedsRefresh))
+            .with_refresh(Ok(Some(direct)))
+            .with_probe(ProbeOutcome::Accepted);
+        let health = verify(&backend, "openai-codex");
+        assert_eq!(backend.probe_calls().len(), 0);
+        assert_eq!(health.status, AuthHealthStatus::Stale);
+        assert_eq!(health.reason, Some(StaleReason::MissingTokens));
+    }
+
+    #[test]
+    fn store_isolates_default_work_and_personal_profiles() {
+        let store = ProviderAuthHealthStore::new();
+        let backend = FakeBackend::default();
+
+        let default_snapshot = store.snapshot_all(&backend, "home", None, 1.0);
+        let work_snapshot = store.snapshot_all(&backend, "home", Some("work"), 2.0);
+        let personal_snapshot = store.snapshot_all(&backend, "home", Some("personal"), 3.0);
+        assert_eq!(default_snapshot.len(), WATCHED_OAUTH_PROVIDERS.len());
+        assert_eq!(work_snapshot.len(), WATCHED_OAUTH_PROVIDERS.len());
+        assert_eq!(personal_snapshot.len(), WATCHED_OAUTH_PROVIDERS.len());
+        assert!(
+            default_snapshot
+                .iter()
+                .all(|health| health.profile.is_none())
+        );
+        assert!(
+            work_snapshot
+                .iter()
+                .all(|health| health.profile.as_deref() == Some("work"))
+        );
+        assert!(
+            personal_snapshot
+                .iter()
+                .all(|health| health.profile.as_deref() == Some("personal"))
+        );
+        assert_eq!(
+            backend.inspect_calls().len(),
+            WATCHED_OAUTH_PROVIDERS.len() * 3
+        );
+
+        let work_failure =
+            store.record_causal_failure("home", "anthropic", "work rejected", Some("work"), 4.0);
+        let personal_failure = store.record_causal_failure(
+            "home",
+            "anthropic",
+            "personal rejected",
+            Some("personal"),
+            5.0,
+        );
+        assert!(work_failure.is_some());
+        assert!(personal_failure.is_some());
+
+        assert_eq!(
+            store.revision_for_profile("home", "anthropic", Some("work")),
+            1
+        );
+        assert_eq!(
+            store.revision_for_profile("home", "anthropic", Some("personal")),
+            1
+        );
+        assert_eq!(store.revision_for_profile("home", "anthropic", None), 0);
+        assert_eq!(store.revision("home", "anthropic"), 0);
+        assert_eq!(
+            store.verified_revision_for_profile("home", "anthropic", Some("work")),
+            0
+        );
+
+        let work_health = store
+            .current_health_for_profile("home", "anthropic", Some("work"))
+            .expect("work health");
+        let personal_health = store
+            .current_health_for_profile("home", "anthropic", Some("personal"))
+            .expect("personal health");
+        assert_eq!(work_health.detail.as_deref(), Some("work rejected"));
+        assert_eq!(personal_health.detail.as_deref(), Some("personal rejected"));
+        assert_eq!(
+            store
+                .current_health("home", "anthropic")
+                .expect("default health")
+                .status,
+            AuthHealthStatus::Healthy
+        );
+
+        let default_again = store.snapshot_all(&backend, "home", None, 6.0);
+        assert!(default_again.iter().all(|health| health.profile.is_none()));
+        assert_eq!(
+            default_again
+                .iter()
+                .find(|health| health.provider == "anthropic")
+                .expect("default anthropic")
+                .status,
+            AuthHealthStatus::Healthy
+        );
+    }
+
+    #[test]
+    fn store_hashes_overlong_identifiers_into_collision_free_slots() {
+        let store = ProviderAuthHealthStore::new();
+        let home_prefix = "h".repeat(MAX_SLOT_KEY_BYTES);
+        let home_one = format!("{home_prefix}-one");
+        let home_two = format!("{home_prefix}-two");
+        assert!(home_one.len() > MAX_SLOT_KEY_BYTES);
+        assert!(home_two.len() > MAX_SLOT_KEY_BYTES);
+
+        let first = store.commit_if_current_revision(&home_one, "nous", 0, healthy("nous", 1.0));
+        let second = store.commit_if_current_revision(
+            &home_two,
+            "nous",
+            0,
+            ProviderAuthHealth::new(
+                "nous",
+                AuthHealthStatus::Stale,
+                Some(StaleReason::RefreshRejected),
+                "second home rejected",
+                None,
+                2.0,
+            ),
+        );
+        assert!(first.committed);
+        assert!(second.committed);
+
+        let first_health = store
+            .current_health(&home_one, "nous")
+            .expect("first overlong home");
+        let second_health = store
+            .current_health(&home_two, "nous")
+            .expect("second overlong home");
+        assert_eq!(first_health.status, AuthHealthStatus::Healthy);
+        assert_eq!(second_health.reason, Some(StaleReason::RefreshRejected));
+        assert_ne!(first_health, second_health);
+
+        let profile_prefix = "p".repeat(MAX_SLOT_KEY_BYTES);
+        let profile_one = format!("{profile_prefix}-one");
+        let profile_two = format!("{profile_prefix}-two");
+        assert!(profile_one.len() > MAX_SLOT_KEY_BYTES);
+        assert!(profile_two.len() > MAX_SLOT_KEY_BYTES);
+
+        let work = store.commit_if_current_revision(
+            &home_one,
+            "anthropic",
+            0,
+            ProviderAuthHealth::new(
+                "anthropic",
+                AuthHealthStatus::Healthy,
+                None,
+                "",
+                Some(&profile_one),
+                3.0,
+            ),
+        );
+        let other = store.commit_if_current_revision(
+            &home_one,
+            "anthropic",
+            0,
+            ProviderAuthHealth::new(
+                "anthropic",
+                AuthHealthStatus::Stale,
+                Some(StaleReason::ApiRejected401),
+                "other profile rejected",
+                Some(&profile_two),
+                4.0,
+            ),
+        );
+        assert!(work.committed);
+        assert!(other.committed);
+
+        let work_health = store
+            .current_health_for_profile(&home_one, "anthropic", Some(&profile_one))
+            .expect("first overlong profile");
+        let other_health = store
+            .current_health_for_profile(&home_one, "anthropic", Some(&profile_two))
+            .expect("second overlong profile");
+        assert_eq!(work_health.profile.as_deref(), Some(profile_one.as_str()));
+        assert_eq!(other_health.profile.as_deref(), Some(profile_two.as_str()));
+        assert_eq!(
+            other_health.detail.as_deref(),
+            Some("other profile rejected")
+        );
+        assert_ne!(work_health, other_health);
+
+        let state = store.inner.lock().expect("store inner");
+        assert_eq!(state.slots.len(), 4);
+        let hashed_len = "sha256:".len() + 64;
+        for (home, provider, profile) in state.slots.keys() {
+            assert!(home.starts_with("sha256:"), "{home}");
+            assert_eq!(home.len(), hashed_len, "{home}");
+            match provider.as_str() {
+                "nous" => assert!(profile.is_none(), "{profile:?}"),
+                "anthropic" => {
+                    let profile = profile.as_deref().expect("profile key");
+                    assert!(profile.starts_with("sha256:"), "{profile}");
+                    assert_eq!(profile.len(), hashed_len, "{profile}");
+                }
+                other => panic!("unexpected provider {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_detail_bounds_multi_megabyte_input_and_redacts() {
+        let token = ["sk", "-proj-", "1234567890abcdef1234"].concat();
+        let huge = format!(
+            "rejected Bearer {token} {}",
+            "padding ".repeat(MAX_RAW_DETAIL_BYTES)
+        );
+        assert!(huge.len() > MAX_RAW_DETAIL_BYTES * 8);
+
+        let health = ProviderAuthHealth::new(
+            "openai-codex",
+            AuthHealthStatus::Stale,
+            Some(StaleReason::ApiRejected401),
+            &huge,
+            None,
+            1.0,
+        );
+        let detail = health.detail.expect("bounded detail");
+        assert!(!detail.contains(&token), "{detail}");
+        assert!(detail.contains("[REDACTED]"), "{detail}");
+        assert!(detail.chars().count() <= MAX_DETAIL_CHARS, "{detail}");
+    }
+
+    #[test]
+    fn truncated_private_key_never_leaks_header_or_base64_prefix() {
+        let body_line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo";
+        let body = body_line.repeat(300);
+        assert!(body.len() > MAX_RAW_DETAIL_BYTES + 1_000);
+        let begin_tag = "-----BEGIN";
+        let end_tag = "-----END";
+        let key_kind = "RSA PRIVATE KEY-----";
+        let pem = format!("{begin_tag} {key_kind}\n{body}\n{end_tag} {key_kind}");
+        assert!(pem.len() > 9_000);
+        let leaked_prefix = &body[..64];
+
+        let detail = ProviderAuthHealth::new(
+            "openai-codex",
+            AuthHealthStatus::Stale,
+            Some(StaleReason::ApiRejected401),
+            &pem,
+            None,
+            1.0,
+        )
+        .detail
+        .expect("redacted detail");
+        assert!(!detail.contains("-----BEGIN"), "{detail}");
+        assert!(!detail.contains("RSA PRIVATE KEY"), "{detail}");
+        assert!(!detail.contains(leaked_prefix), "{detail}");
+        assert!(!detail.contains("QUJD"), "{detail}");
+        assert!(detail.contains("[REDACTED]"), "{detail}");
+
+        let prefixed = format!("provider rejected request: {pem}");
+        let detail = ProviderAuthHealth::new(
+            "anthropic",
+            AuthHealthStatus::Stale,
+            Some(StaleReason::ProbeUnreachable),
+            &prefixed,
+            None,
+            2.0,
+        )
+        .detail
+        .expect("redacted prefixed detail");
+        assert!(!detail.contains("-----BEGIN"), "{detail}");
+        assert!(!detail.contains("RSA PRIVATE KEY"), "{detail}");
+        assert!(!detail.contains(leaked_prefix), "{detail}");
+        assert!(!detail.contains("QUJD"), "{detail}");
+        assert!(detail.contains("[REDACTED]"), "{detail}");
+
+        let transient = normalize_transient_message(&pem);
+        assert!(!transient.contains("-----BEGIN"), "{transient}");
+        assert!(!transient.contains("RSA PRIVATE KEY"), "{transient}");
+        assert!(!transient.contains(leaked_prefix), "{transient}");
+        assert!(!transient.contains("QUJD"), "{transient}");
+        assert!(transient.contains("[REDACTED]"), "{transient}");
+
+        let transient = normalize_transient_message(&prefixed);
+        assert!(!transient.contains("-----BEGIN"), "{transient}");
+        assert!(!transient.contains("RSA PRIVATE KEY"), "{transient}");
+        assert!(!transient.contains(leaked_prefix), "{transient}");
+        assert!(!transient.contains("QUJD"), "{transient}");
+        assert!(transient.contains("[REDACTED]"), "{transient}");
+
+        let backend = FakeBackend::default().with_inspect(Err(AuthEvalError::Transient(pem)));
+        let error = evaluate(&backend, "nous", true, true).expect_err("transient private key");
+        let message = error.message();
+        assert!(!message.contains("-----BEGIN"), "{message}");
+        assert!(!message.contains("RSA PRIVATE KEY"), "{message}");
+        assert!(!message.contains(leaked_prefix), "{message}");
+        assert!(!message.contains("QUJD"), "{message}");
+        assert!(message.contains("[REDACTED]"), "{message}");
+    }
+
+    #[test]
+    fn transient_errors_are_redacted_and_bounded() {
+        let token = ["sk", "-proj-", "abcdef1234567890abcdef"].concat();
+        let message = format!(
+            "upstream failed with Bearer {token} {}",
+            "noise ".repeat(MAX_RAW_DETAIL_BYTES)
+        );
+
+        let inspect =
+            FakeBackend::default().with_inspect(Err(AuthEvalError::Transient(message.clone())));
+        let error = evaluate(&inspect, "nous", true, true).expect_err("inspection transient");
+        assert!(!error.message().contains(&token), "{error}");
+        assert!(error.message().contains("[REDACTED]"), "{error}");
+        assert!(
+            error.message().chars().count() <= MAX_DETAIL_CHARS,
+            "{error}"
+        );
+
+        let refresh = FakeBackend::default()
+            .with_inspect(Ok(LocalGrantState::NeedsRefresh))
+            .with_refresh(Err(AuthEvalError::Transient(message)));
+        let error = evaluate(&refresh, "anthropic", true, true).expect_err("refresh transient");
+        assert!(!error.message().contains(&token), "{error}");
+        assert!(error.message().contains("[REDACTED]"), "{error}");
+        assert!(
+            error.message().chars().count() <= MAX_DETAIL_CHARS,
+            "{error}"
+        );
     }
 }
