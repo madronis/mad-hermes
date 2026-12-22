@@ -261,33 +261,46 @@ impl StateStore {
     /// only then is the index considered rebuilt in place from the intact
     /// messages ([`StateStore::repair_fts_index`]) and no sidecar quarantined.
     /// Mixed corruption, an unverifiable finding list, or any damage left
-    /// after the rebuild falls back to the WAL quarantine path. Symlink,
-    /// permission, and generic I/O errors are returned unchanged
-    /// without quarantining anything. Returns `(store, Some(quarantined_path))`
-    /// when the WAL was quarantined, or `(store, None)` when the opened store
-    /// was already healthy or its search index was just rebuilt.
+    /// after the rebuild falls back to the WAL quarantine path. Transient lock
+    /// contention (`SQLITE_BUSY`/`SQLITE_LOCKED`) is returned unchanged and
+    /// never quarantines anything: another connection holding a lock is not
+    /// evidence of damage. Symlink, permission, and generic I/O errors are
+    /// returned unchanged without quarantining anything. Returns
+    /// `(store, Some(quarantined_path))` when the WAL was quarantined, or
+    /// `(store, None)` when the opened store was already healthy or its search
+    /// index was just rebuilt.
     pub fn open_with_wal_quarantine(path: &Path) -> HermesResult<(Self, Option<PathBuf>)> {
         match Self::open(path) {
-            Ok(store) => match store.quick_check() {
+            Ok(store) => Self::verify_open_store(store, path),
+            Err(err) => {
+                if is_sqlite_corruption_error(&err) {
+                    Self::quarantine_and_reopen(path)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// Apply the integrity and quarantine policy to a freshly opened store.
+    ///
+    /// Returns the store healthy or repaired in place, or replaces it through
+    /// the WAL quarantine path when non-FTS corruption remains. Busy and
+    /// locked errors are returned to the caller without dropping the store.
+    fn verify_open_store(store: Self, path: &Path) -> HermesResult<(Self, Option<PathBuf>)> {
+        match store.quick_check() {
+            Ok(true) => Ok((store, None)),
+            Ok(false) => match store.search_index_is_the_only_damage() {
                 Ok(true) => Ok((store, None)),
                 Ok(false) => {
-                    if store.search_index_is_the_only_damage() {
-                        return Ok((store, None));
-                    }
                     drop(store);
                     Self::quarantine_and_reopen(path)
                 }
-                Err(err) => {
-                    if is_sqlite_corruption_error(&err) {
-                        drop(store);
-                        Self::quarantine_and_reopen(path)
-                    } else {
-                        Err(err)
-                    }
-                }
+                Err(error) => Err(error),
             },
             Err(err) => {
                 if is_sqlite_corruption_error(&err) {
+                    drop(store);
                     Self::quarantine_and_reopen(path)
                 } else {
                     Err(err)
@@ -386,11 +399,48 @@ impl StateStore {
     /// commits — or rolls back, leaving the store exactly as it was.
     pub fn repair_fts_index(&self) -> HermesResult<()> {
         let mut connection = self.lock()?;
+        repair_fts_index_conn(&mut connection)
+    }
+
+    /// Rebuild the search index only when it is damaged, returning whether a
+    /// rebuild ran.
+    ///
+    /// The `IMMEDIATE` transaction first verifies that `messages_fts` is still
+    /// this store's own FTS5 virtual table, that its three sync triggers are
+    /// intact, and that FTS5's `integrity-check` command accepts the index. A
+    /// sibling connection may have repaired the index while this caller waited
+    /// for the write lock, so a clean check commits without dropping and
+    /// refilling the index again. Missing index objects, missing or foreign
+    /// triggers, or a failed integrity check run the full
+    /// [`repair_fts_index_in_tx`] rebuild in the same transaction.
+    fn repair_fts_index_if_damaged(&self) -> HermesResult<bool> {
+        let mut connection = self.lock()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .storage()?;
+        if fts_index_objects_are_intact(&transaction)? {
+            match transaction.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')",
+                [],
+            ) {
+                Ok(_) => {
+                    transaction.commit().storage()?;
+                    return Ok(false);
+                }
+                Err(error) if sqlite_error_is_busy_or_locked(&error) => {
+                    return Err(HermesError::Storage(error.to_string()));
+                }
+                Err(error) => {
+                    debug!(
+                        error = %error,
+                        "search index integrity check failed; rebuilding messages_fts"
+                    );
+                }
+            }
+        }
         repair_fts_index_in_tx(&transaction)?;
-        transaction.commit().storage()
+        transaction.commit().storage()?;
+        Ok(true)
     }
 
     /// Rebuild the search index when it is the store's only damage, returning
@@ -400,23 +450,36 @@ impl StateStore {
     /// when every reported finding names this store's own search index and
     /// the finding list was not truncated at [`INTEGRITY_FINDING_CAP`] — the
     /// messages themselves are sound, so quarantining the WAL sidecar cannot
-    /// help and must not discard a healthy store's sidecars. After a successful
-    /// rebuild the repaired database must pass a full single-finding
-    /// `PRAGMA integrity_check(1)` with an `ok` verdict before this returns
-    /// `true`: if any corruption remains, the store falls back to the caller's
-    /// WAL quarantine path instead of being declared healthy. Any other
-    /// finding, a truncated or unreadable check, or a failed rebuild also
-    /// returns `false` so the caller keeps its existing recovery path.
-    fn search_index_is_the_only_damage(&self) -> bool {
-        let findings = {
-            let Ok(connection) = self.lock() else {
-                return false;
-            };
-            match collect_integrity_findings(&connection) {
-                Ok(findings) => findings,
-                Err(_) => return false,
+    /// help and must not discard a healthy store's sidecars. A check that
+    /// reports the single `ok` verdict is already healthy: a sibling
+    /// connection may have repaired the index between the caller's
+    /// `quick_check()` and this full check, so nothing is rebuilt or
+    /// quarantined. The pre-check, repair, and post-check run under one
+    /// connection lock. After a successful rebuild the repaired database must
+    /// pass a full single-finding `PRAGMA integrity_check(1)` with an `ok`
+    /// verdict before this returns `true`: if any corruption remains, the
+    /// store falls back to the caller's WAL quarantine path instead of being
+    /// declared healthy. Any other finding, a truncated check, or a
+    /// non-busy repair refusal returns `false` so the caller keeps its
+    /// existing recovery path. A busy or locked failure of the rebuild's
+    /// `BEGIN IMMEDIATE`, statements, or `COMMIT` is propagated as an error,
+    /// classified by SQLite result code, so a transient sibling lock can
+    /// never trigger a WAL quarantine.
+    fn search_index_is_the_only_damage(&self) -> HermesResult<bool> {
+        let mut connection = self.lock()?;
+        let findings = match collect_integrity_findings_raw(&connection) {
+            Ok(findings) => findings,
+            Err(error) if sqlite_error_is_busy_or_locked(&error) => {
+                return Err(HermesError::Storage(error.to_string()));
             }
+            Err(_) => return Ok(false),
         };
+        // A sibling connection repaired the index after the caller's
+        // `quick_check()`: SQLite reports the single healthy verdict row, so
+        // the store is already healthy and must not be rebuilt or quarantined.
+        if findings.len() == 1 && findings[0].eq_ignore_ascii_case("ok") {
+            return Ok(true);
+        }
         // A list that hit the cap is truncated: SQLite stopped checking
         // once its finding budget was spent, so "only the search index is
         // damaged" is not proven and the WAL quarantine path must decide.
@@ -424,23 +487,26 @@ impl StateStore {
             || findings.len() >= INTEGRITY_FINDING_CAP
             || !findings.iter().all(|finding| is_fts_index_finding(finding))
         {
-            return false;
+            return Ok(false);
         }
-        if self.repair_fts_index().is_err() {
-            return false;
+        match repair_fts_index_conn_raw(&mut connection) {
+            Ok(()) => {}
+            Err(FtsRepairError::Busy(error)) => return Err(error),
+            Err(FtsRepairError::Other(_)) => return Ok(false),
         }
         // Post-repair verification: only a database whose full integrity
         // check comes back "ok" may skip the WAL quarantine. Any remaining
         // corruption — including damage a truncated pre-repair list never
         // reported — sends the store down the quarantine path.
-        let Ok(connection) = self.lock() else {
-            return false;
-        };
-        connection
-            .query_row("PRAGMA integrity_check(1)", [], |row| {
-                row.get::<_, String>(0)
-            })
-            .is_ok_and(|verdict| verdict.eq_ignore_ascii_case("ok"))
+        match connection.query_row("PRAGMA integrity_check(1)", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(verdict) => Ok(verdict.eq_ignore_ascii_case("ok")),
+            Err(error) if sqlite_error_is_busy_or_locked(&error) => {
+                Err(HermesError::Storage(error.to_string()))
+            }
+            Err(_) => Ok(false),
+        }
     }
 
     /// Atomically claim a webhook event, pruning a bounded number of expired
@@ -1955,9 +2021,10 @@ impl StateStore {
     /// punctuation and other operator-looking input cannot produce
     /// a malformed MATCH expression. If no tokens remain, a literal LIKE lookup
     /// is used instead. When SQLite reports corruption scoped to the
-    /// `messages_fts` index itself during the FTS query, the index is rebuilt
-    /// once from the intact messages ([`StateStore::repair_fts_index`]) and
-    /// the query retried before failing.
+    /// `messages_fts` index itself during the FTS query, the index is checked
+    /// under the write lock and rebuilt from the intact messages only when the
+    /// damage remains ([`StateStore::repair_fts_index`]), then the query is
+    /// retried before failing.
     pub fn search_sessions(&self, query: &str, limit: usize) -> HermesResult<Vec<SearchHit>> {
         self.search_sessions_inner(None, query, limit, None)
     }
@@ -2041,15 +2108,17 @@ impl StateStore {
                 Ok(hits) => hits,
                 Err(error) if is_fts_scoped_corruption_error(&error) => {
                     // SQLite scoped the corruption to the `messages_fts` index
-                    // itself, so the stored messages are sound: rebuild the
-                    // index in place and answer from the rebuilt one. One
-                    // repair, one retry — bounded, and scoped to this store's
-                    // own search-index objects.
+                    // itself, so the stored messages are sound. A sibling
+                    // connection may already have rebuilt the index while this
+                    // call waited for the write lock, so check first and only
+                    // rebuild when damage remains. One repair, one retry —
+                    // bounded, and scoped to this store's own search-index
+                    // objects.
                     debug!(
                         error = %error,
-                        "search hit corruption in the FTS index; rebuilding messages_fts"
+                        "search hit corruption in the FTS index; checking messages_fts"
                     );
-                    self.repair_fts_index()?;
+                    self.repair_fts_index_if_damaged()?;
                     let connection = self.lock()?;
                     fts_search_rows(
                         &connection,
@@ -3863,7 +3932,149 @@ fn is_fts_scoped_corruption_error(error: &rusqlite::Error) -> bool {
     error.sqlite_extended_error_code() == Some(rusqlite::ffi::SQLITE_CORRUPT_VTAB)
 }
 
+/// Whether a raw SQLite error is transient lock contention.
+///
+/// Checks the primary result code and, as a fallback, the extended result
+/// code's low byte, so both `SQLITE_BUSY*` and `SQLITE_LOCKED*` variants are
+/// recognized before the error is folded into a [`HermesError`].
+fn sqlite_error_is_busy_or_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    ) || error.sqlite_extended_error_code().is_some_and(|code| {
+        matches!(
+            code & 0xff,
+            rusqlite::ffi::SQLITE_BUSY | rusqlite::ffi::SQLITE_LOCKED
+        )
+    })
+}
+
+/// Whether a storage error was caused by transient lock contention.
+///
+/// [`HermesError::Storage`] carries only SQLite's rendered message, not its
+/// result code, so this boundary recognizes the texts emitted for
+/// `SQLITE_BUSY` and `SQLITE_LOCKED` (including their extended variants).
+/// Used by tests to assert that a propagated lock error still reads as one;
+/// production paths decide on raw result codes through [`FtsRepairError`].
+#[cfg(test)]
+fn is_sqlite_busy_or_locked_error(error: &HermesError) -> bool {
+    const LOCK_MARKERS: [&str; 6] = [
+        "database is locked",
+        "database table is locked",
+        "database schema is locked",
+        "database is busy",
+        "sqlite_busy",
+        "sqlite_locked",
+    ];
+    let HermesError::Storage(message) = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    LOCK_MARKERS.iter().any(|marker| message.contains(*marker))
+}
+
+/// Outcome of a full FTS index rebuild, kept typed so transient lock
+/// contention stays distinguishable from every other failure.
+///
+/// [`HermesError::Storage`] keeps only SQLite's rendered message, so once an
+/// error is folded into it a `COMMIT` that failed with `SQLITE_BUSY` under a
+/// message without lock wording can no longer be told apart from permanent
+/// damage. The rebuild therefore classifies its raw `rusqlite` errors first.
+enum FtsRepairError {
+    /// The rebuild failed on transient lock contention (`SQLITE_BUSY` or
+    /// `SQLITE_LOCKED`, including their extended result codes).
+    Busy(HermesError),
+    /// The rebuild failed for any other reason.
+    Other(HermesError),
+}
+
+impl FtsRepairError {
+    /// Classify a raw `rusqlite` error by SQLite result code before it is
+    /// folded into a [`HermesError`].
+    #[allow(clippy::needless_pass_by_value)]
+    fn from_rusqlite(error: rusqlite::Error) -> Self {
+        let busy = sqlite_error_is_busy_or_locked(&error);
+        let error = HermesError::Storage(error.to_string());
+        if busy {
+            Self::Busy(error)
+        } else {
+            Self::Other(error)
+        }
+    }
+
+    /// Fold the classified failure back into the caller's error taxonomy.
+    fn into_hermes_error(self) -> HermesError {
+        match self {
+            Self::Busy(error) | Self::Other(error) => error,
+        }
+    }
+}
+
+/// Begin an `IMMEDIATE` transaction on `connection` and run the full FTS
+/// rebuild inside it, keeping transient lock contention distinguishable.
+///
+/// The transaction begin, every rebuild statement, and the commit all report
+/// their raw SQLite result codes, so a busy or locked failure is classified
+/// before its code is lost to a rendered message.
+fn repair_fts_index_conn_raw(connection: &mut Connection) -> Result<(), FtsRepairError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(FtsRepairError::from_rusqlite)?;
+    repair_fts_index_in_tx_raw(&transaction)?;
+    transaction.commit().map_err(FtsRepairError::from_rusqlite)
+}
+
+/// Begin an `IMMEDIATE` transaction on `connection` and run the full FTS
+/// rebuild inside it.
+fn repair_fts_index_conn(connection: &mut Connection) -> HermesResult<()> {
+    repair_fts_index_conn_raw(connection).map_err(FtsRepairError::into_hermes_error)
+}
+
+/// Whether `messages_fts` and its three sync triggers are present as this
+/// store's own objects.
+///
+/// Used only to decide whether FTS5's `integrity-check` command can be run
+/// before a rebuild. A missing or foreign object reports `false` so the full
+/// repair admission either rebuilds the index or refuses the squatting
+/// object.
+fn fts_index_objects_are_intact(transaction: &Transaction<'_>) -> HermesResult<bool> {
+    let virtual_table_sql: Option<String> = transaction
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .storage()?;
+    if !virtual_table_sql
+        .as_deref()
+        .is_some_and(is_own_fts5_virtual_table)
+    {
+        return Ok(false);
+    }
+    for trigger in schema::FTS_TRIGGER_NAMES {
+        let Some((object_type, tbl_name, Some(sql))) = sqlite_master_row(transaction, trigger)?
+        else {
+            return Ok(false);
+        };
+        if object_type != "trigger" || tbl_name != "messages" || !is_own_fts_trigger(trigger, &sql)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Rebuild `messages_fts` inside `transaction`, strictly from `messages`.
+///
+/// Non-distinguishing form for callers that only need the rebuild to succeed
+/// or fail.
+fn repair_fts_index_in_tx(transaction: &Transaction<'_>) -> HermesResult<()> {
+    repair_fts_index_in_tx_raw(transaction).map_err(FtsRepairError::into_hermes_error)
+}
+
+/// Rebuild `messages_fts` inside `transaction`, strictly from `messages`,
+/// keeping transient lock contention distinguishable.
 ///
 /// The exact-object admission first refuses any `messages_fts` that is not
 /// this schema's own FTS5 virtual table, so a colliding foreign table is
@@ -3876,8 +4087,9 @@ fn is_fts_scoped_corruption_error(error: &rusqlite::Error) -> bool {
 /// exact-name trigger is this store's own `messages` trigger — any foreign
 /// object squatting on one of those names refuses the whole repair
 /// untouched. Every statement runs in the caller's transaction, so a failure
-/// rolls back and leaves the store exactly as it was.
-fn repair_fts_index_in_tx(transaction: &Transaction<'_>) -> HermesResult<()> {
+/// rolls back and leaves the store exactly as it was; every raw SQLite
+/// result code is classified before it becomes a message.
+fn repair_fts_index_in_tx_raw(transaction: &Transaction<'_>) -> Result<(), FtsRepairError> {
     let virtual_table_sql: Option<String> = transaction
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
@@ -3885,16 +4097,16 @@ fn repair_fts_index_in_tx(transaction: &Transaction<'_>) -> HermesResult<()> {
             |row| row.get(0),
         )
         .optional()
-        .storage()?;
+        .map_err(FtsRepairError::from_rusqlite)?;
     if virtual_table_sql
         .as_deref()
         .is_some_and(|sql| !is_own_fts5_virtual_table(sql))
     {
-        return Err(HermesError::Storage(
+        return Err(FtsRepairError::Other(HermesError::Storage(
             "refusing to rebuild the search index: messages_fts is not this store's FTS5 \
              virtual table"
                 .to_owned(),
-        ));
+        )));
     }
     // Shadow-table admission runs in both virtual-table states, always
     // before any drop is queued: `DROP TABLE messages_fts` removes its five
@@ -3905,14 +4117,14 @@ fn repair_fts_index_in_tx(transaction: &Transaction<'_>) -> HermesResult<()> {
     // those five names — a foreign table, a view, or a different FTS5
     // shadow shape — refuses the repair before a single drop is queued.
     for shadow in schema::FTS5_SHADOW_TABLES {
-        if let Some((object_type, _, sql)) = sqlite_master_row(transaction, shadow)?
+        if let Some((object_type, _, sql)) = sqlite_master_row_raw(transaction, shadow)?
             && (object_type != "table"
                 || !sql.is_some_and(|sql| is_own_fts5_shadow_table(shadow, &sql)))
         {
-            return Err(HermesError::Storage(format!(
+            return Err(FtsRepairError::Other(HermesError::Storage(format!(
                 "refusing to rebuild the search index: {shadow} is not this \
                  store's FTS5 shadow table"
-            )));
+            ))));
         }
     }
     let mut teardown = String::new();
@@ -3931,34 +4143,36 @@ fn repair_fts_index_in_tx(transaction: &Transaction<'_>) -> HermesResult<()> {
     // squatting on one of their exact names must first prove it is this
     // store's own `messages` trigger.
     for trigger in schema::FTS_TRIGGER_NAMES {
-        if let Some((object_type, tbl_name, sql)) = sqlite_master_row(transaction, trigger)?
+        if let Some((object_type, tbl_name, sql)) = sqlite_master_row_raw(transaction, trigger)?
             && (object_type != "trigger"
                 || tbl_name != "messages"
                 || !sql.is_some_and(|sql| is_own_fts_trigger(trigger, &sql)))
         {
-            return Err(HermesError::Storage(format!(
+            return Err(FtsRepairError::Other(HermesError::Storage(format!(
                 "refusing to rebuild the search index: trigger {trigger} is not this \
                  store's messages sync trigger"
-            )));
+            ))));
         }
         teardown.push_str("DROP TRIGGER IF EXISTS ");
         teardown.push_str(trigger);
         teardown.push(';');
     }
-    transaction.execute_batch(&teardown).storage()?;
+    transaction
+        .execute_batch(&teardown)
+        .map_err(FtsRepairError::from_rusqlite)?;
     transaction
         .execute_batch(schema::FTS_VIRTUAL_TABLE_SQL)
-        .storage()?;
+        .map_err(FtsRepairError::from_rusqlite)?;
     transaction
         .execute(
             "INSERT INTO messages_fts(rowid, session_id, content)
              SELECT id, session_id, content FROM messages",
             [],
         )
-        .storage()?;
+        .map_err(FtsRepairError::from_rusqlite)?;
     transaction
         .execute_batch(&schema::fts_triggers_sql())
-        .storage()?;
+        .map_err(FtsRepairError::from_rusqlite)?;
     // Verify the rebuilt index with FTS5's own consistency check and row
     // count parity before anything commits.
     transaction
@@ -3966,17 +4180,17 @@ fn repair_fts_index_in_tx(transaction: &Transaction<'_>) -> HermesResult<()> {
             "INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')",
             [],
         )
-        .storage()?;
+        .map_err(FtsRepairError::from_rusqlite)?;
     let index_rows: i64 = transaction
         .query_row("SELECT COUNT(*) FROM messages_fts", [], |row| row.get(0))
-        .storage()?;
+        .map_err(FtsRepairError::from_rusqlite)?;
     let message_rows: i64 = transaction
         .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
-        .storage()?;
+        .map_err(FtsRepairError::from_rusqlite)?;
     if index_rows != message_rows {
-        return Err(HermesError::Storage(format!(
+        return Err(FtsRepairError::Other(HermesError::Storage(format!(
             "rebuilt search index holds {index_rows} rows for {message_rows} messages"
-        )));
+        ))));
     }
     Ok(())
 }
@@ -3988,6 +4202,15 @@ fn sqlite_master_row(
     transaction: &Transaction<'_>,
     name: &str,
 ) -> HermesResult<Option<(String, String, Option<String>)>> {
+    sqlite_master_row_raw(transaction, name).map_err(FtsRepairError::into_hermes_error)
+}
+
+/// Raw-result form of [`sqlite_master_row`] for the rebuild admission, so a
+/// transient lock on the lookup stays classifiable by SQLite result code.
+fn sqlite_master_row_raw(
+    transaction: &Transaction<'_>,
+    name: &str,
+) -> Result<Option<(String, String, Option<String>)>, FtsRepairError> {
     transaction
         .query_row(
             "SELECT type, tbl_name, sql FROM sqlite_master WHERE name = ?1",
@@ -4001,7 +4224,7 @@ fn sqlite_master_row(
             },
         )
         .optional()
-        .storage()
+        .map_err(FtsRepairError::from_rusqlite)
 }
 
 /// Split a DDL statement into comparison tokens: `(`, `)`, and `,` stand
@@ -4226,16 +4449,20 @@ const INTEGRITY_FINDING_CAP: usize = 1000;
 /// 100-finding default: `["ok"]` for a sound database, one entry per problem
 /// row otherwise. A caller must treat a list whose length hit the cap as
 /// truncated — damage past SQLite's halt point goes unreported.
+#[cfg(test)]
 fn collect_integrity_findings(connection: &Connection) -> HermesResult<Vec<String>> {
-    let mut statement = connection
-        .prepare(&format!("PRAGMA integrity_check({INTEGRITY_FINDING_CAP})"))
-        .storage()?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .storage()?;
+    collect_integrity_findings_raw(connection).storage()
+}
+
+/// Raw-result form of [`collect_integrity_findings`] for callers that must
+/// distinguish a transient lock from corruption by SQLite result code.
+fn collect_integrity_findings_raw(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement =
+        connection.prepare(&format!("PRAGMA integrity_check({INTEGRITY_FINDING_CAP})"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     let mut findings = Vec::new();
     for row in rows {
-        findings.push(row.storage()?);
+        findings.push(row?);
     }
     Ok(findings)
 }
@@ -5451,7 +5678,7 @@ mod tests {
         // check comes back "ok", and the quarantine may be skipped.
         let store = StateStore::open(&database)?;
         assert!(!store.quick_check()?);
-        assert!(store.search_index_is_the_only_damage());
+        assert!(store.search_index_is_the_only_damage()?);
         assert!(store.quick_check()?);
 
         // With fresh non-FTS damage on the same store, the same decision
@@ -5459,7 +5686,256 @@ mod tests {
         // the WAL quarantine path stays in charge.
         orphan_non_fts_pages(&database)?;
         assert!(!store.quick_check()?);
-        assert!(!store.search_index_is_the_only_damage());
+        assert!(!store.search_index_is_the_only_damage()?);
+        Ok(())
+    }
+
+    /// A raw `rusqlite` failure carrying explicit SQLite result codes, built
+    /// the way SQLite reports a failed statement before `rusqlite` folds the
+    /// code into the rendered message.
+    fn raw_sqlite_failure(
+        code: rusqlite::ErrorCode,
+        extended_code: i32,
+        message: &str,
+    ) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code,
+                extended_code,
+            },
+            Some(message.to_owned()),
+        )
+    }
+
+    #[test]
+    fn fts_repair_error_classifies_raw_sqlite_lock_codes_without_message_markers() {
+        // SQLite's commit-time busy message carries neither "locked" nor
+        // "busy", so only the raw result code can classify it.
+        let busy = raw_sqlite_failure(
+            rusqlite::ErrorCode::DatabaseBusy,
+            rusqlite::ffi::SQLITE_BUSY,
+            "cannot commit transaction - SQL statements in progress",
+        );
+        assert!(
+            !is_sqlite_busy_or_locked_error(&HermesError::Storage(busy.to_string())),
+            "the busy message must not match the text markers"
+        );
+        assert!(matches!(
+            FtsRepairError::from_rusqlite(busy),
+            FtsRepairError::Busy(_)
+        ));
+
+        let locked = raw_sqlite_failure(
+            rusqlite::ErrorCode::DatabaseLocked,
+            rusqlite::ffi::SQLITE_LOCKED,
+            "cannot commit transaction - SQL statements in progress",
+        );
+        assert!(matches!(
+            FtsRepairError::from_rusqlite(locked),
+            FtsRepairError::Busy(_)
+        ));
+
+        // A non-lock result code stays a permanent rebuild failure even when
+        // its message happens to read like contention.
+        let refusal = raw_sqlite_failure(
+            rusqlite::ErrorCode::ConstraintViolation,
+            rusqlite::ffi::SQLITE_CONSTRAINT,
+            "database is locked",
+        );
+        assert!(matches!(
+            FtsRepairError::from_rusqlite(refusal),
+            FtsRepairError::Other(_)
+        ));
+    }
+
+    #[test]
+    fn search_index_decision_propagates_a_sibling_write_lock_without_touching_store_files()
+    -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("busy-fts-decision.db");
+        let wal_path = sidecar_path(&database, "-wal");
+        fts_repair_seed(&database, "busy-fts-decision", 12)?;
+        zero_one_fts_leaf_blob(&database)?;
+
+        let store = StateStore::open(&database)?;
+        store
+            .lock()?
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .storage()?;
+
+        let blocker = Connection::open(&database).storage()?;
+        blocker
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .storage()?;
+        blocker.execute_batch("BEGIN IMMEDIATE;").storage()?;
+
+        let database_before = fs::read(&database)?;
+        let wal_before = fs::read(&wal_path)?;
+        let error = match store.search_index_is_the_only_damage() {
+            Ok(repaired) => {
+                return Err(HermesError::Storage(format!(
+                    "expected a busy error, got Ok({repaired})"
+                )));
+            }
+            Err(error) => error,
+        };
+        assert!(is_sqlite_busy_or_locked_error(&error), "{error}");
+        assert_eq!(fs::read(&database)?, database_before);
+        assert_eq!(fs::read(&wal_path)?, wal_before);
+
+        blocker.execute_batch("ROLLBACK;").storage()?;
+        drop(blocker);
+        assert!(!directory.path().read_dir()?.any(|entry| {
+            entry.is_ok_and(|entry| entry.file_name().to_string_lossy().contains(".corrupt."))
+        }));
+        assert_eq!(
+            store
+                .load_messages(&SessionId("busy-fts-decision".to_owned()))?
+                .len(),
+            12
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn open_with_wal_quarantine_recovery_propagates_a_sibling_write_lock_without_quarantining()
+    -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("busy-open-recovery.db");
+        let wal_path = sidecar_path(&database, "-wal");
+        fts_repair_seed(&database, "busy-open-recovery", 12)?;
+        zero_one_fts_leaf_blob(&database)?;
+
+        let store = StateStore::open(&database)?;
+        store
+            .lock()?
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .storage()?;
+
+        let blocker = Connection::open(&database).storage()?;
+        blocker
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .storage()?;
+        blocker.execute_batch("BEGIN IMMEDIATE;").storage()?;
+
+        let database_before = fs::read(&database)?;
+        let wal_before = fs::read(&wal_path)?;
+        let Err(error) = StateStore::verify_open_store(store, &database) else {
+            return Err(HermesError::Storage(
+                "expected a busy error from the recovery path".to_owned(),
+            ));
+        };
+        assert!(is_sqlite_busy_or_locked_error(&error), "{error}");
+        assert_eq!(fs::read(&database)?, database_before);
+        assert_eq!(fs::read(&wal_path)?, wal_before);
+
+        blocker.execute_batch("ROLLBACK;").storage()?;
+        drop(blocker);
+        assert!(!directory.path().read_dir()?.any(|entry| {
+            entry.is_ok_and(|entry| entry.file_name().to_string_lossy().contains(".corrupt."))
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn healthy_integrity_verdict_after_a_sibling_repair_is_accepted_without_quarantine()
+    -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("sibling-repaired-fts.db");
+        let wal_path = sidecar_path(&database, "-wal");
+        fts_repair_seed(&database, "sibling-repaired", 12)?;
+
+        // A healthy store's full integrity check reports the single "ok" row:
+        // that is the already-healthy state, so nothing is rebuilt and no
+        // sidecar may be quarantined.
+        {
+            let store = StateStore::open(&database)?;
+            assert!(store.quick_check()?);
+            assert!(store.search_index_is_the_only_damage()?);
+        }
+
+        // Damage the index, observe the failing quick check, then let a
+        // sibling connection repair it before the decision runs: the full
+        // check reports "ok" even though this connection's earlier quick
+        // check did not, so the decision must accept the store as healthy.
+        zero_one_fts_leaf_blob(&database)?;
+        let store = StateStore::open(&database)?;
+        assert!(!store.quick_check()?);
+        {
+            let sibling = StateStore::open(&database)?;
+            sibling.repair_fts_index()?;
+        }
+        let findings = {
+            let connection = store.lock()?;
+            collect_integrity_findings_raw(&connection).storage()?
+        };
+        assert_eq!(findings, ["ok".to_owned()]);
+
+        let database_before = fs::read(&database)?;
+        let wal_before = fs::read(&wal_path)?;
+        assert!(store.search_index_is_the_only_damage()?);
+        // The healthy verdict short-circuits before any rebuild: the store
+        // files are untouched and nothing is quarantined.
+        assert_eq!(fs::read(&database)?, database_before);
+        assert_eq!(fs::read(&wal_path)?, wal_before);
+
+        let (store, quarantined) = StateStore::verify_open_store(store, &database)?;
+        assert!(quarantined.is_none());
+        assert!(!directory.path().read_dir()?.any(|entry| {
+            entry.is_ok_and(|entry| entry.file_name().to_string_lossy().contains(".corrupt."))
+        }));
+        assert_eq!(
+            store
+                .load_messages(&SessionId("sibling-repaired".to_owned()))?
+                .len(),
+            12
+        );
+        assert_eq!(store.search_sessions("zebra", 100)?.len(), 12);
+        Ok(())
+    }
+
+    #[test]
+    fn repair_fts_index_if_damaged_skips_a_healthy_index_and_repairs_damage_once()
+    -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("conditional-fts-repair.db");
+        fts_repair_seed(&database, "conditional-fts-repair", 12)?;
+        let store = StateStore::open(&database)?;
+
+        // A healthy index is only checked, never dropped or refilled.
+        assert!(!store.repair_fts_index_if_damaged()?);
+        assert_eq!(store.search_sessions("zebra", 100)?.len(), 12);
+
+        // A missing sync trigger makes the index incomplete even while the
+        // inverted index itself still passes FTS5's integrity check.
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch("DROP TRIGGER messages_fts_after_insert;")
+                .storage()?;
+        }
+        assert!(store.repair_fts_index_if_damaged()?);
+        assert!(!store.repair_fts_index_if_damaged()?);
+        let trigger_count: i64 = {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN \
+                     ('messages_fts_after_insert', 'messages_fts_after_delete', \
+                     'messages_fts_after_update')",
+                    [],
+                    |row| row.get(0),
+                )
+                .storage()?
+        };
+        assert_eq!(trigger_count, 3);
+
+        // Corrupted FTS shadow blocks are repaired in place, then the next
+        // call observes the healthy index and skips the rebuild.
+        stomp_fts_shadow_blocks(&database)?;
+        assert!(store.repair_fts_index_if_damaged()?);
+        assert_eq!(store.search_sessions("zebra", 100)?.len(), 12);
+        assert!(!store.repair_fts_index_if_damaged()?);
         Ok(())
     }
 
@@ -5476,7 +5952,7 @@ mod tests {
         // the store healthy and skip the WAL quarantine path.
         let store = StateStore::open(&database)?;
         assert!(!store.quick_check()?);
-        assert!(!store.search_index_is_the_only_damage());
+        assert!(!store.search_index_is_the_only_damage()?);
         drop(store);
 
         // End to end the quarantine path runs (and, with the damage baked
