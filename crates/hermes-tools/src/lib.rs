@@ -5,10 +5,12 @@
 // `McpToolAdapter` can borrow owned strings while static built-ins return literals.
 #![allow(clippy::unnecessary_literal_bound)]
 
+pub mod arg_validation;
 pub mod connector_targets;
 pub mod deferred;
 pub mod exec_tools;
 pub mod fs_tools;
+pub mod http_encoding;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod registry;
@@ -17,10 +19,12 @@ pub mod trait_def;
 pub mod vision;
 pub mod web_tools;
 
+pub use arg_validation::*;
 pub use connector_targets::*;
 pub use deferred::*;
 pub use exec_tools::*;
 pub use fs_tools::*;
+pub use http_encoding::*;
 pub use mcp::*;
 pub use mcp_oauth::*;
 pub use registry::*;

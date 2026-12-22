@@ -6,11 +6,13 @@
 //! Ports the deterministic contract of the upstream connector tools: hosted and
 //! plain-MCP target parsing, `status` filters, secret environment reference
 //! extraction, `mcp-remote` wrapper and URL refusals, literal secret hygiene,
-//! action validation, and the HTTP 401 credential rejection predicate.
+//! environment-name ownership across providers (public and secret), action
+//! validation, and the HTTP 401 credential rejection predicate.
 //! Non-public HTTPS IP literals are refused through
 //! [`hermes_security::ssrf::SsrfPolicy::validate_ip`] so the blocked ranges
 //! stay in lockstep with the shared SSRF policy.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
@@ -679,6 +681,70 @@ fn check_args_hygiene(target: &McpTarget) -> Option<String> {
         }
     }
     None
+}
+
+/// Who reads one environment-variable name, as seen by a plugin declaring env.
+///
+/// `core_declared` holds every uppercased name the runtime itself reads (core
+/// declarations and core provider `env_vars` and `secret_env_vars`); the
+/// per-plugin maps hold the uppercased `env_vars` and `secret_env_vars` of the
+/// providers and platform packages each plugin key ships; builtin provider
+/// API-key names are always foreign.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvOwnership {
+    /// Uppercased names the runtime reads, regardless of the requesting plugin.
+    pub core_declared: BTreeSet<String>,
+    /// Uppercased `env_vars` declared per owning plugin key.
+    pub plugin_env_vars: BTreeMap<String, BTreeSet<String>>,
+    /// Uppercased `secret_env_vars` declared per owning plugin key.
+    pub plugin_secret_vars: BTreeMap<String, BTreeSet<String>>,
+    /// Uppercased API-key names of builtin providers.
+    pub builtin_api_keys: BTreeSet<String>,
+    /// Uppercased suffixes marking a self-configuring name.
+    pub setup_hidden_suffixes: BTreeSet<String>,
+}
+
+/// Whether the runtime, a platform package, or a provider outside `own_plugin`
+/// reads `name`.
+///
+/// Both the public `env_vars` and the `secret_env_vars` of a foreign provider
+/// count as ownership, so a secret-only declaration still routes the name to
+/// its owner. A platform setting known only by its suffix goes with its
+/// prefix's owner: a setup-hidden name whose first token matches a foreign
+/// declaration's prefix is owned elsewhere even though it is not enumerated.
+/// `own_plugin` of `None` means the caller owns no plugin, so every declared
+/// name counts as foreign.
+#[must_use]
+pub fn env_owned_elsewhere(name: &str, own_plugin: Option<&str>, ownership: &EnvOwnership) -> bool {
+    let normalized = name.trim().to_ascii_uppercase();
+    let mut foreign: BTreeSet<&str> = ownership
+        .core_declared
+        .iter()
+        .chain(ownership.builtin_api_keys.iter())
+        .map(String::as_str)
+        .collect();
+    for (owner, declared) in ownership
+        .plugin_env_vars
+        .iter()
+        .chain(&ownership.plugin_secret_vars)
+    {
+        if own_plugin.is_some_and(|own| own == owner.as_str()) {
+            continue;
+        }
+        foreign.extend(declared.iter().map(String::as_str));
+    }
+    if foreign.contains(normalized.as_str()) {
+        return true;
+    }
+    let prefix = match normalized.split_once('_') {
+        Some((token, _)) => format!("{token}_"),
+        None => format!("{normalized}_"),
+    };
+    ownership
+        .setup_hidden_suffixes
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix.as_str()))
+        && foreign.iter().any(|declared| declared.starts_with(&prefix))
 }
 
 /// Validate action/target-kind agreement and per-target install rules.
@@ -1841,6 +1907,103 @@ mod tests {
         assert!(PWSH_ENCODED_FLAG_RE.is_some());
         assert!(SECRET_HEADER_RE.is_some());
         assert!(SECRET_ENV_KEY_RE.is_some());
+    }
+
+    #[test]
+    fn secret_env_vars_count_towards_foreign_ownership() {
+        let ownership = EnvOwnership {
+            plugin_secret_vars: BTreeMap::from([(
+                "rival".to_owned(),
+                BTreeSet::from(["RIVAL_SESSION_KEY".to_owned()]),
+            )]),
+            ..EnvOwnership::default()
+        };
+        assert!(env_owned_elsewhere(
+            "rival_session_key",
+            Some("tunes"),
+            &ownership
+        ));
+        assert!(!env_owned_elsewhere(
+            "rival_session_key",
+            Some("rival"),
+            &ownership
+        ));
+        assert!(env_owned_elsewhere("rival_session_key", None, &ownership));
+        assert!(!env_owned_elsewhere(
+            "tunes_api_key",
+            Some("tunes"),
+            &ownership
+        ));
+    }
+
+    #[test]
+    fn core_and_builtin_api_key_names_are_always_foreign() {
+        let ownership = EnvOwnership {
+            core_declared: BTreeSet::from(["HERMES_TIMEZONE".to_owned()]),
+            builtin_api_keys: BTreeSet::from(["OPENROUTER_API_KEY".to_owned()]),
+            ..EnvOwnership::default()
+        };
+        assert!(env_owned_elsewhere(
+            "hermes_timezone",
+            Some("tunes"),
+            &ownership
+        ));
+        assert!(env_owned_elsewhere(
+            "openrouter_api_key",
+            Some("tunes"),
+            &ownership
+        ));
+        assert!(env_owned_elsewhere("HERMES_TIMEZONE", None, &ownership));
+    }
+
+    #[test]
+    fn setup_hidden_names_follow_their_prefix_owner() {
+        let ownership = EnvOwnership {
+            plugin_env_vars: BTreeMap::from([(
+                "telegram".to_owned(),
+                BTreeSet::from(["TELEGRAM_BOT_TOKEN".to_owned()]),
+            )]),
+            plugin_secret_vars: BTreeMap::from([(
+                "slack".to_owned(),
+                BTreeSet::from(["SLACK_SIGNING_SECRET".to_owned()]),
+            )]),
+            setup_hidden_suffixes: BTreeSet::from(["_HOME_CHANNEL".to_owned()]),
+            ..EnvOwnership::default()
+        };
+        assert!(env_owned_elsewhere(
+            "TELEGRAM_HOME_CHANNEL",
+            Some("slack"),
+            &ownership
+        ));
+        assert!(!env_owned_elsewhere(
+            "slack_home_channel",
+            Some("slack"),
+            &ownership
+        ));
+        assert!(!env_owned_elsewhere(
+            "TELEGRAM_HOME_CHANNEL",
+            Some("telegram"),
+            &ownership
+        ));
+        assert!(!env_owned_elsewhere(
+            "discord_home_channel",
+            Some("slack"),
+            &ownership
+        ));
+        assert!(!env_owned_elsewhere(
+            "telegram_bot_token_format",
+            Some("slack"),
+            &ownership
+        ));
+    }
+
+    #[test]
+    fn env_names_are_normalized_before_matching() {
+        let ownership = EnvOwnership {
+            core_declared: BTreeSet::from(["HERMES_TIMEZONE".to_owned()]),
+            ..EnvOwnership::default()
+        };
+        assert!(env_owned_elsewhere(" hermes_timezone ", None, &ownership));
     }
 
     #[test]

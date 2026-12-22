@@ -11,7 +11,7 @@
 //! part of a [`hermes_core::HermesError`], which keeps provider keys out of logs and
 //! model-visible messages.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use hermes_core::{HermesError, HermesResult};
@@ -241,6 +241,61 @@ fn host_is_loopback(url: &Url) -> bool {
             normalized == "localhost" || normalized.ends_with(".localhost")
         }
         None => false,
+    }
+}
+
+/// Whether one media-proxy host matches the domain-name allowlist.
+///
+/// The allowlist compares domain suffixes, and an IPv6 zone ID is free text, so
+/// the match is fail-closed before any suffix comparison: a host containing
+/// `%` is refused outright (an address literal such as `[::1%.fal.media]`
+/// must not be accepted as a `fal.media` subdomain), and bracketed or bare IP
+/// literals never match a domain entry. An entry `*.example.com` matches
+/// `example.com` and every `.example.com` subdomain; an exact entry matches
+/// only itself. Hosts are compared after trimming, lowercasing, and removing
+/// trailing root dots.
+#[must_use]
+pub fn media_proxy_host_allowed(host: &str, allowed: &[&str]) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.contains('%')
+        || normalized.starts_with('[')
+        || normalized.contains(']')
+        || normalized.parse::<IpAddr>().is_ok()
+    {
+        return false;
+    }
+    allowed.iter().any(|entry| {
+        let entry = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+        if let Some(suffix) = entry.strip_prefix("*.") {
+            return normalized == suffix
+                || normalized
+                    .strip_suffix(suffix)
+                    .is_some_and(|subdomain| subdomain.ends_with('.'));
+        }
+        normalized == entry.trim_start_matches(['*', '.'])
+    })
+}
+
+/// Whether a media-proxy URL may be fetched under the domain-name allowlist.
+///
+/// The URL must parse, use `http`/`https`, carry no embedded credentials, and
+/// its host must pass [`media_proxy_host_allowed`]. This check applies to the
+/// first URL and to every redirect target; anything unparsable fails closed.
+#[must_use]
+pub fn media_proxy_url_allowed(raw_url: &str, allowed: &[&str]) -> bool {
+    let Ok(url) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Domain(domain)) => media_proxy_host_allowed(domain, allowed),
+        Some(Host::Ipv4(_) | Host::Ipv6(_)) | None => false,
     }
 }
 
@@ -655,5 +710,76 @@ mod tests {
         );
         let resolved = resolve_server_url(&loopback, "/v1/queues/item", true).unwrap();
         assert_eq!(resolved.as_str(), "http://127.0.0.1:8080/v1/queues/item");
+    }
+
+    #[test]
+    fn ipv6_zone_id_hosts_never_match_the_media_proxy_allowlist() {
+        let allowed = [
+            "fal.media",
+            "fal.run",
+            "v3.fal.media",
+            "storage.googleapis.com",
+            "*.fal.media",
+            "*.fal.run",
+        ];
+        for address in ["::1", "::ffff:127.0.0.1"] {
+            let literal = format!("http://[{address}%.fal.media]/x.png");
+            assert!(
+                !media_proxy_url_allowed(&literal, &allowed),
+                "zone-ID URL accepted: {literal}"
+            );
+            let host = format!("[{address}%.fal.media]");
+            assert!(
+                !media_proxy_host_allowed(&host, &allowed),
+                "zone-ID host accepted: {host}"
+            );
+        }
+        assert!(!media_proxy_host_allowed("::1%.fal.media", &allowed));
+        assert!(!media_proxy_host_allowed("[::1]", &allowed));
+        assert!(!media_proxy_host_allowed("::1", &allowed));
+        assert!(!media_proxy_host_allowed("127.0.0.1", &allowed));
+        assert!(!media_proxy_host_allowed("::ffff:127.0.0.1", &allowed));
+        assert!(!media_proxy_url_allowed(
+            "http://127.0.0.1:8080/x.png",
+            &allowed
+        ));
+        assert!(!media_proxy_url_allowed(
+            "http://[::1]:8080/x.png",
+            &allowed
+        ));
+    }
+
+    #[test]
+    fn media_proxy_allowlist_matches_domain_names_only() {
+        let allowed = ["fal.media", "storage.googleapis.com", "*.fal.media"];
+        assert!(media_proxy_host_allowed("fal.media", &allowed));
+        assert!(media_proxy_host_allowed("v3.fal.media", &allowed));
+        assert!(media_proxy_host_allowed("V3.FAL.MEDIA.", &allowed));
+        assert!(media_proxy_host_allowed("storage.googleapis.com", &allowed));
+        assert!(!media_proxy_host_allowed("notfal.media", &allowed));
+        assert!(!media_proxy_host_allowed("fal.media.evil.com", &allowed));
+        assert!(!media_proxy_host_allowed("evil.com", &allowed));
+        assert!(media_proxy_url_allowed(
+            "https://queue.fal.media/v1/queues/x?sig=1",
+            &allowed
+        ));
+        assert!(media_proxy_url_allowed(
+            "https://fal.media/media/abc",
+            &allowed
+        ));
+        assert!(!media_proxy_url_allowed(
+            "https://notfal.media/x.png",
+            &allowed
+        ));
+        assert!(!media_proxy_url_allowed(
+            "https://user:pw@v3.fal.media/x.png",
+            &allowed
+        ));
+        assert!(!media_proxy_url_allowed(
+            "ftp://v3.fal.media/x.png",
+            &allowed
+        ));
+        assert!(!media_proxy_url_allowed("not a url", &allowed));
+        assert!(!media_proxy_url_allowed("", &allowed));
     }
 }

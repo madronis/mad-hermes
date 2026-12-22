@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use hermes_core::{Message, Role, STEER_DISPLAY_KIND, ToolCall};
+use hermes_providers::types::{CompletionMetadata, is_normal_stop_finish};
 
 const RETRY_NOTICE: &str = "The Hermes turn failed safely; please retry.";
 pub(crate) const VERIFY_EFFECTS_NOTICE: &str = "This turn did not complete. Some actions may already have run; verify their effects before resending.";
@@ -47,7 +48,8 @@ pub fn has_meaningful_provider_data(provider_data: Option<&serde_json::Value>) -
     }
 }
 
-/// Whether a stopped assistant reply has no content worth accepting or anchoring.
+/// Whether a normally stopped assistant reply (OpenAI `stop` or Anthropic
+/// `end_turn`) has no content worth accepting or anchoring.
 #[must_use]
 pub fn is_blank_stop(
     message: &Message,
@@ -55,7 +57,7 @@ pub fn is_blank_stop(
     provider_data: Option<&serde_json::Value>,
 ) -> bool {
     message.role == Role::Assistant
-        && finish_reason == "stop"
+        && is_normal_stop_finish(finish_reason)
         && message.content.trim().is_empty()
         && message.images.is_empty()
         && message.videos.is_empty()
@@ -65,6 +67,27 @@ pub fn is_blank_stop(
             .as_deref()
             .is_none_or(|reasoning| reasoning.trim().is_empty())
         && !has_meaningful_provider_data(provider_data)
+}
+
+/// Whether a clean stop is only vetoed reasoning and must take the empty ladder.
+///
+/// Signed thinking and Google-marked thoughts are never promoted into the
+/// answer, so a reply containing only that reasoning is as blank as an empty
+/// reply. Tool-call replies remain actionable even when their accompanying
+/// thought is vetoed.
+#[must_use]
+pub fn is_vetoed_reasoning_stop(
+    message: &Message,
+    finish_reason: &str,
+    metadata: CompletionMetadata,
+) -> bool {
+    message.role == Role::Assistant
+        && is_normal_stop_finish(finish_reason)
+        && message.content.trim().is_empty()
+        && message.images.is_empty()
+        && message.videos.is_empty()
+        && message.tool_calls.is_empty()
+        && metadata.reasoning_promotion_veto()
 }
 
 /// How a response with malformed tool arguments may proceed without partial side effects.
@@ -474,6 +497,119 @@ mod tests {
             Some(&json!({"response_id": "response-1"}))
         ));
         assert!(!is_blank_stop(&Message::user(""), "stop", None));
+    }
+
+    #[test]
+    fn anthropic_end_turn_triggers_the_same_blank_and_veto_guards_as_openai_stop() {
+        let blank = Message::assistant(" \n", None, Vec::new());
+        for reason in ["stop", "end_turn", " END_TURN\t"] {
+            assert!(is_normal_stop_finish(reason), "{reason}");
+            assert!(is_blank_stop(&blank, reason, None), "{reason}");
+        }
+
+        let reasoning_only = Message::assistant("", Some("private thought".to_owned()), Vec::new());
+        let google = CompletionMetadata::default().with_google_thought();
+        let signed = CompletionMetadata::default()
+            .with_typed_reasoning(true)
+            .with_signed_thinking(true);
+        for metadata in [google, signed] {
+            assert!(is_vetoed_reasoning_stop(&reasoning_only, "stop", metadata));
+            assert!(is_vetoed_reasoning_stop(
+                &reasoning_only,
+                "end_turn",
+                metadata
+            ));
+        }
+
+        assert!(!is_blank_stop(&blank, "length", None));
+        assert!(!is_vetoed_reasoning_stop(&reasoning_only, "length", google));
+        assert_eq!(
+            hermes_providers::types::promoted_reasoning_answer(
+                &reasoning_only,
+                &CompletionMetadata::default(),
+                "END_Turn",
+                true,
+            ),
+            Some("private thought")
+        );
+    }
+
+    #[test]
+    fn vetoed_google_and_signed_reasoning_take_the_empty_ladder() {
+        let reasoning_only = Message::assistant("", Some("private thought".to_owned()), Vec::new());
+        for metadata in [
+            CompletionMetadata::default().with_google_thought(),
+            CompletionMetadata::default()
+                .with_typed_reasoning(true)
+                .with_signed_thinking(true),
+            CompletionMetadata::default()
+                .with_typed_reasoning(true)
+                .with_signed_thinking(true)
+                .with_separate_reasoning(true),
+        ] {
+            assert!(is_vetoed_reasoning_stop(&reasoning_only, "stop", metadata));
+        }
+
+        assert!(!is_vetoed_reasoning_stop(
+            &reasoning_only,
+            "length",
+            CompletionMetadata::default().with_google_thought()
+        ));
+        assert!(!is_vetoed_reasoning_stop(
+            &Message::assistant("answer", Some("thought".to_owned()), Vec::new()),
+            "stop",
+            CompletionMetadata::default().with_google_thought()
+        ));
+        assert!(!is_vetoed_reasoning_stop(
+            &assistant_call("call-1"),
+            "stop",
+            CompletionMetadata::default().with_google_thought()
+        ));
+    }
+
+    #[test]
+    fn trusted_routes_still_never_promote_vetoed_reasoning() {
+        let reasoning_only = Message::assistant("", Some("private thought".to_owned()), Vec::new());
+        let signed = CompletionMetadata::default()
+            .with_typed_reasoning(true)
+            .with_signed_thinking(true);
+        let google = CompletionMetadata::default().with_google_thought();
+        assert_eq!(
+            hermes_providers::types::promoted_reasoning_answer(
+                &reasoning_only,
+                &signed,
+                "stop",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            hermes_providers::types::promoted_reasoning_answer(
+                &reasoning_only,
+                &google,
+                "stop",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            hermes_providers::types::promoted_reasoning_answer(
+                &reasoning_only,
+                &CompletionMetadata::default(),
+                "stop",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            hermes_providers::types::promoted_reasoning_answer(
+                &reasoning_only,
+                &CompletionMetadata::default(),
+                "stop",
+                true
+            ),
+            Some("private thought")
+        );
     }
 
     fn argument_call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {

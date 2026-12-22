@@ -216,6 +216,98 @@ pub fn audit_plugin_hook_isolation(hook: &str, isolation: PluginHookIsolation) -
     }
 }
 
+/// Maximum byte length of a plugin catalog entry `name` (upstream `NAME_RE` bound).
+const MAX_PLUGIN_CATALOG_NAME_BYTES: usize = 64;
+
+/// File name of the plugin catalog's removal list.
+///
+/// Port of upstream `8cd3384570f` + `c2c9b3fe00c`: a catalog entry lives in
+/// `plugin-catalog/<name>.yaml`, where `<name>` is exactly its `name:` field, not the
+/// repository's name when the two differ. The catalog is looked up by `name` but
+/// linked, listed for delisting and reported by file, so a differing stem points at
+/// the wrong name. `removed.yaml` is not an entry and keeps its name: it is the
+/// removal list.
+pub const PLUGIN_CATALOG_REMOVED_FILE: &str = "removed.yaml";
+
+/// Entry name reserved by [`PLUGIN_CATALOG_REMOVED_FILE`], port of upstream
+/// `c2c9b3fe00c`: an entry named `removed` has no file it could live in — its
+/// prescribed `<name>.yaml` is the removal list — so the name is reserved and cannot
+/// name an entry.
+pub const PLUGIN_CATALOG_RESERVED_ENTRY_NAME: &str = "removed";
+
+/// Whether `file_name` is the catalog's removal list rather than an entry file.
+#[must_use]
+pub fn is_plugin_catalog_removed_file(file_name: &str) -> bool {
+    file_name == PLUGIN_CATALOG_REMOVED_FILE
+}
+
+/// Validate one plugin catalog entry `name` against the upstream catalog grammar
+/// `^[a-z0-9_-]{1,64}$` (`scripts/validate_plugin_catalog.py` `NAME_RE`).
+///
+/// Unlike the installed-plugin slug grammar (`[a-z0-9][a-z0-9_-]{0,63}`), a catalog
+/// name may start with `-` or `_`; the two grammars are pinned separately upstream.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Validation`] when the name is empty, longer than
+/// `MAX_PLUGIN_CATALOG_NAME_BYTES` bytes, or contains characters outside
+/// `[a-z0-9_-]`.
+pub fn validate_plugin_catalog_entry_name(name: &str) -> HermesResult<()> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_PLUGIN_CATALOG_NAME_BYTES {
+        return Err(HermesError::Validation(format!(
+            "plugin catalog entry name '{name}' must be \
+             1..={MAX_PLUGIN_CATALOG_NAME_BYTES} bytes"
+        )));
+    }
+    let grammar_ok = bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_');
+    if !grammar_ok {
+        return Err(HermesError::Validation(format!(
+            "invalid plugin catalog entry name '{name}': must match \
+             [a-z0-9_-]{{1,{MAX_PLUGIN_CATALOG_NAME_BYTES}}}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that a plugin catalog entry's file is named after the entry's `name`.
+///
+/// Port of upstream `8cd3384570f` + `c2c9b3fe00c`: the file must be exactly
+/// `<name>.yaml`, and a mismatch — including one only in case or extension — fails
+/// closed with the file to rename to, because entries are looked up by `name` while
+/// they are linked, listed for delisting and reported by file. `removed.yaml` is the
+/// removal list, not an entry, so [`PLUGIN_CATALOG_RESERVED_ENTRY_NAME`] is reserved:
+/// an entry of that name has no file it could live in, and the error says so instead
+/// of sending the author to that file. A missing or malformed name has its own error.
+///
+/// `file_name` is the entry file's base name (its final path component, including the
+/// `.yaml` extension); a removal-list file is routed by
+/// [`is_plugin_catalog_removed_file`] before this check and never reaches it.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Validation`] when the name is reserved, the name is
+/// malformed, or the file is not exactly `<name>.yaml`.
+pub fn validate_plugin_catalog_entry_file_name(file_name: &str, name: &str) -> HermesResult<()> {
+    if name == PLUGIN_CATALOG_RESERVED_ENTRY_NAME {
+        return Err(HermesError::Validation(format!(
+            "plugin catalog entry name '{PLUGIN_CATALOG_RESERVED_ENTRY_NAME}' is reserved \
+             ({PLUGIN_CATALOG_REMOVED_FILE} is the removal list): the entry needs another name"
+        )));
+    }
+    validate_plugin_catalog_entry_name(name)?;
+    let expected = format!("{name}.yaml");
+    if file_name != expected {
+        return Err(HermesError::Validation(format!(
+            "plugin catalog file name '{file_name}' must match the entry's name: \
+             rename it to '{expected}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Maximum allowed size of one hosted plugin locale catalog file (256 KiB).
 pub const MAX_PLUGIN_LOCALE_FILE_BYTES: usize = 256 * 1024;
 
@@ -571,6 +663,49 @@ pub fn dispatch_hosted_plugin_locale_call(
              boundary: refusing to open '{}' named by a hosted plugin outside its confinement",
             path.display()
         ))),
+    }
+}
+
+/// Lifecycle phase of one hosted plugin load as the plugin host boundary sees it.
+///
+/// Port of upstream `79a792c41a4` ("reject retiring host registrations"): a hosted
+/// plugin's cleanup may keep using its ctx while its unload runs, but a hook, tool or
+/// event subscription it registered then would have stayed in Hermes after the plugin
+/// was gone. A retiring load's registration calls are therefore dropped — answered
+/// with `None`, never an error — while its config, secrets and services keep working
+/// until cleanup ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostedPluginLoadPhase {
+    /// The load is current: its registration calls bind to it.
+    Current,
+    /// The load is only running its cleanup: what it registers would outlive the load,
+    /// whose own registrations are already being released, so its registration calls
+    /// are dropped instead of registered.
+    Retiring,
+}
+
+/// Whether one hosted `ctx` method name is a registration (or event subscription)
+/// whose effects would outlive the plugin load that makes it.
+///
+/// Port of upstream `79a792c41a4`: the plugin host boundary gate matches a
+/// `register_` method prefix or the exact `subscribe` name, case-sensitively; anything
+/// else — `register`, `registered_hook`, `unsubscribe` — is an ordinary call.
+#[must_use]
+pub fn hosted_ctx_method_is_registration(method: &str) -> bool {
+    method.starts_with("register_") || method == "subscribe"
+}
+
+/// Whether a hosted plugin's `ctx` call may be served for a load in `phase`.
+///
+/// Fail-closed half of upstream `79a792c41a4`'s gate: a current load serves every
+/// call, while a retiring load may keep using its ctx — config, secrets and services
+/// keep working until cleanup ends — except that its registration calls are dropped,
+/// so nothing a cleanup registers can outlive the load that is leaving.
+#[must_use]
+pub fn hosted_ctx_call_is_served(method: &str, phase: HostedPluginLoadPhase) -> bool {
+    match phase {
+        HostedPluginLoadPhase::Current => true,
+        HostedPluginLoadPhase::Retiring => !hosted_ctx_method_is_registration(method),
     }
 }
 
@@ -2807,8 +2942,9 @@ mod tests {
     use time::{Duration as TimeDuration, OffsetDateTime};
 
     use super::{
-        DEFAULT_SWEEP_WAIT_TIMEOUT, HERMES_SAFE_MODE_ENV, HostedPluginLocaleCall,
-        LLM_HTTP_RESPONSE_HOOK, LocaleLanguageMetadata, MAX_PLUGIN_ENTRIES, MAX_PLUGIN_FILES,
+        DEFAULT_SWEEP_WAIT_TIMEOUT, HERMES_SAFE_MODE_ENV, HostedPluginLoadPhase,
+        HostedPluginLocaleCall, LLM_HTTP_RESPONSE_HOOK, LocaleLanguageMetadata,
+        MAX_PLUGIN_CATALOG_NAME_BYTES, MAX_PLUGIN_ENTRIES, MAX_PLUGIN_FILES,
         MAX_PLUGIN_LOCALE_ENTRIES, MAX_PLUGIN_LOCALE_FILE_BYTES, MAX_PLUGIN_WALK_DEPTH,
         MAX_SWEEP_WAIT_TIMEOUT, PLUGIN_HOOK_POLICIES, PLUGIN_LOCK_MUTEX_FILENAME,
         PLUGIN_LOCK_SCHEMA_VERSION, PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML,
@@ -2816,9 +2952,12 @@ mod tests {
         PluginLocaleCatalog, PluginLocaleRegistry, PluginLockFile, PluginManager, PluginManifest,
         PluginRegistrationCategory, PluginSweepCoordinator, audit_plugin_hook_isolation,
         copy_directory_confined_with_limits, dispatch_hosted_plugin_locale_call, env_flag_enabled,
-        load_hosted_locale_catalog, load_hosted_locale_dir, load_manifest_from_dir,
-        normalize_plugin_extra_files, plugin_hook_policy, register_hosted_category_plugin,
-        register_hosted_locale_catalog, validate_plugin_hook_registration,
+        hosted_ctx_call_is_served, hosted_ctx_method_is_registration,
+        is_plugin_catalog_removed_file, load_hosted_locale_catalog, load_hosted_locale_dir,
+        load_manifest_from_dir, normalize_plugin_extra_files, plugin_hook_policy,
+        register_hosted_category_plugin, register_hosted_locale_catalog,
+        validate_plugin_catalog_entry_file_name, validate_plugin_catalog_entry_name,
+        validate_plugin_hook_registration,
     };
 
     fn write_plugin_with_capabilities(
@@ -3923,6 +4062,140 @@ mod tests {
         let unknown =
             audit_plugin_hook_isolation("not-a-hook", PluginHookIsolation::InProcess).unwrap_err();
         assert!(matches!(unknown, HermesError::Validation(_)));
+    }
+
+    // -------------------------------------------------------------------------
+    // Plugin catalog entry file-name and reserved-name rules
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn plugin_catalog_entry_names_follow_the_upstream_catalog_grammar() {
+        let longest = "a".repeat(MAX_PLUGIN_CATALOG_NAME_BYTES);
+        let overlong = "a".repeat(MAX_PLUGIN_CATALOG_NAME_BYTES + 1);
+        // The catalog grammar is upstream NAME_RE: [a-z0-9_-]{1,64}, so a name may
+        // start with `-` or `_`, unlike an installed plugin slug.
+        for name in [
+            "a",
+            "loop-brake",
+            "loop_brake",
+            "0-official",
+            "-leading",
+            "_leading",
+            longest.as_str(),
+        ] {
+            assert!(
+                validate_plugin_catalog_entry_name(name).is_ok(),
+                "catalog name {name:?} must be accepted"
+            );
+        }
+        for name in [
+            "",
+            overlong.as_str(),
+            "Loop-Brake",
+            "loop brake",
+            "loop.brake",
+            "removed\n",
+            "pl-ą",
+        ] {
+            assert!(
+                validate_plugin_catalog_entry_name(name).is_err(),
+                "catalog name {name:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_catalog_entry_file_must_be_named_after_the_entry() {
+        // The valid case: the file is exactly `<name>.yaml`.
+        assert!(
+            validate_plugin_catalog_entry_file_name("loop-brake.yaml", "loop-brake").is_ok(),
+            "an entry file named after its entry must pass"
+        );
+
+        // A file that differs from its entry — including only in case, extension, or by
+        // carrying a path — fails closed, and the error names the file to rename to.
+        for file_name in [
+            "hermes-loop-brake.yaml",
+            "Loop-Brake.yaml",
+            "loop-brake.yml",
+            "loop-brake",
+            "plugin-catalog/loop-brake.yaml",
+        ] {
+            let outcome = validate_plugin_catalog_entry_file_name(file_name, "loop-brake");
+            assert!(
+                outcome.is_err(),
+                "'{file_name}' must fail the catalog entry file-name check"
+            );
+            let Err(error) = outcome else {
+                return;
+            };
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains("must match the entry's name"),
+                "{file_name}: {rendered}"
+            );
+            assert!(
+                rendered.contains("rename it to 'loop-brake.yaml'"),
+                "{file_name}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn removed_is_a_reserved_plugin_catalog_entry_name() {
+        // `removed.yaml` is the removal list, so an entry named `removed` has no file it
+        // could live in: whatever file it sits in, the one error says the name is
+        // reserved instead of sending the author to that file.
+        for file_name in ["example-plugin.yaml", "removed.yaml"] {
+            let outcome = validate_plugin_catalog_entry_file_name(file_name, "removed");
+            assert!(
+                outcome.is_err(),
+                "'{file_name}' must not hold an entry named 'removed'"
+            );
+            let Err(error) = outcome else {
+                return;
+            };
+            let rendered = error.to_string();
+            assert!(rendered.contains("reserved"), "{file_name}: {rendered}");
+            assert!(rendered.contains("removal list"), "{file_name}: {rendered}");
+            assert!(
+                !rendered.contains("rename it to"),
+                "{file_name}: {rendered}"
+            );
+        }
+
+        // The removal list itself is not an entry and keeps its name; only that exact
+        // file name routes to it, and only `removed` is reserved.
+        assert!(is_plugin_catalog_removed_file("removed.yaml"));
+        assert!(!is_plugin_catalog_removed_file("removed.yml"));
+        assert!(!is_plugin_catalog_removed_file("Removed.yaml"));
+        assert!(!is_plugin_catalog_removed_file("example-plugin.yaml"));
+        assert!(
+            validate_plugin_catalog_entry_file_name("removal.yaml", "removal").is_ok(),
+            "only 'removed' is a reserved entry name"
+        );
+    }
+
+    #[test]
+    fn malformed_plugin_catalog_entry_names_get_their_own_error() {
+        let overlong = "a".repeat(MAX_PLUGIN_CATALOG_NAME_BYTES + 1);
+        // A missing or malformed name has its own error, never a rename instruction.
+        for name in ["", "Loop-Brake", "loop brake", overlong.as_str()] {
+            let outcome = validate_plugin_catalog_entry_file_name("entry.yaml", name);
+            assert!(
+                outcome.is_err(),
+                "catalog entry name {name:?} must be rejected"
+            );
+            let Err(error) = outcome else {
+                return;
+            };
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains("plugin catalog entry name"),
+                "{name:?}: {rendered}"
+            );
+            assert!(!rendered.contains("rename it to"), "{name:?}: {rendered}");
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -5503,5 +5776,74 @@ mod tests {
         .unwrap();
         assert_eq!(registration.locale_handles, Vec::new());
         assert_eq!(registry.layer("pl", "core").len(), 1);
+    }
+
+    #[test]
+    fn a_retiring_hosted_load_registers_nothing_but_keeps_using_its_ctx() {
+        // A current load serves every `ctx` call, registrations included.
+        for method in [
+            "register_hook",
+            "register_tool",
+            "register_locale",
+            "subscribe",
+            "get_config",
+            "set_config",
+            "state_set",
+        ] {
+            assert!(
+                hosted_ctx_call_is_served(method, HostedPluginLoadPhase::Current),
+                "{method} must be served for a current load"
+            );
+        }
+
+        // A retiring load is only running its cleanup: config, secrets and services
+        // keep working until cleanup ends, but a hook, tool or event subscription it
+        // registered then would stay in Hermes after the plugin was gone, so those
+        // calls are dropped — never registered, never an error.
+        for method in [
+            "register_hook",
+            "register_tool",
+            "register_locale",
+            "register_context_engine",
+            "register_memory_provider",
+            "subscribe",
+        ] {
+            assert!(
+                !hosted_ctx_call_is_served(method, HostedPluginLoadPhase::Retiring),
+                "{method} must be dropped for a retiring load"
+            );
+        }
+        for method in [
+            "get_config",
+            "set_config",
+            "get_secret",
+            "set_secret",
+            "state_set",
+            "service_call",
+        ] {
+            assert!(
+                hosted_ctx_call_is_served(method, HostedPluginLoadPhase::Retiring),
+                "{method} must keep working for a retiring load's cleanup"
+            );
+        }
+
+        // Only an exact `register_` prefix or the exact `subscribe` name is a
+        // registration; lookalikes are ordinary calls.
+        for method in [
+            "",
+            "register",
+            "registered_hook",
+            "Register_hook",
+            "REGISTER_TOOL",
+            "unsubscribe",
+            "subscription",
+        ] {
+            assert!(
+                !hosted_ctx_method_is_registration(method),
+                "{method:?} must not count as a registration"
+            );
+        }
+        assert!(hosted_ctx_method_is_registration("register_"));
+        assert!(hosted_ctx_method_is_registration("subscribe"));
     }
 }

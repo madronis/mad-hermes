@@ -32,10 +32,13 @@ pub use oauth::{
     clear_tokens, is_supported_mcp_cimd_url, load_tokens, persist_tokens,
 };
 pub use plugins::{
-    DEFAULT_SWEEP_WAIT_TIMEOUT, DiscoveredPlugin, HERMES_SAFE_MODE_ENV, LLM_HTTP_RESPONSE_HOOK,
-    MAX_SWEEP_WAIT_TIMEOUT, PLUGIN_HOOK_POLICIES, PluginCapability, PluginGuard,
+    DEFAULT_SWEEP_WAIT_TIMEOUT, DiscoveredPlugin, HERMES_SAFE_MODE_ENV, HostedPluginLoadPhase,
+    LLM_HTTP_RESPONSE_HOOK, MAX_SWEEP_WAIT_TIMEOUT, PLUGIN_CATALOG_REMOVED_FILE,
+    PLUGIN_CATALOG_RESERVED_ENTRY_NAME, PLUGIN_HOOK_POLICIES, PluginCapability, PluginGuard,
     PluginHookIsolation, PluginHookPolicy, PluginLockEntry, PluginLockFile, PluginManager,
-    PluginManifest, PluginSweepCoordinator, audit_plugin_hook_isolation, plugin_hook_policy,
+    PluginManifest, PluginSweepCoordinator, audit_plugin_hook_isolation, hosted_ctx_call_is_served,
+    hosted_ctx_method_is_registration, is_plugin_catalog_removed_file, plugin_hook_policy,
+    validate_plugin_catalog_entry_file_name, validate_plugin_catalog_entry_name,
     validate_plugin_hook_registration,
 };
 pub use secret_store::ExclusiveSecretStoreLoader;

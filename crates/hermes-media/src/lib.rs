@@ -54,7 +54,7 @@ pub use generation::{
     MAX_JOB_METADATA_BYTES, OpenAiImageProvider, PollConfig, VideoGenPoll, VideoGenProvider,
     VideoGenRequest, VideoGenResponse, VideoJobStatus, write_generated_image,
 };
-pub use http::validate_media_endpoint;
+pub use http::{media_proxy_host_allowed, media_proxy_url_allowed, validate_media_endpoint};
 pub use stt::{
     CommandSttProvider, MAX_TRANSCRIPT_BYTES, OpenAiSttProvider, SttProvider, SttRequest,
     SttResponse,

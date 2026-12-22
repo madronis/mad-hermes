@@ -158,6 +158,229 @@ pub struct ChatResponse {
     pub model: String,
 }
 
+/// Internal intake facts that must survive after raw content blocks are decoded.
+///
+/// The normalized [`Message`] has no place for a signature, so a signed thinking
+/// block would otherwise become indistinguishable from ordinary readable
+/// reasoning. These flags retain that distinction until the agent's answer
+/// policy runs. They are never sent to a provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompletionMetadata {
+    /// Bitmask of [`CompletionMetadata`] intake facts.
+    flags: u8,
+}
+
+impl CompletionMetadata {
+    /// Raw content carried a typed thinking/reasoning block.
+    const TYPED_REASONING: u8 = 1 << 0;
+    /// A separate reasoning field survived alongside content.
+    const SEPARATE_REASONING: u8 = 1 << 1;
+    /// A signed or redacted thinking block was present.
+    const SIGNED_THINKING: u8 = 1 << 2;
+    /// The reply contained at least one Google-marked thought block.
+    const GOOGLE_THOUGHT: u8 = 1 << 3;
+    /// A structured refusal replaced the raw content.
+    const REFUSAL_REPLACES_CONTENT: u8 = 1 << 4;
+
+    /// Return whether raw content carried a typed thinking/reasoning block.
+    #[must_use]
+    pub fn typed_reasoning(self) -> bool {
+        self.flags & Self::TYPED_REASONING != 0
+    }
+
+    /// Return whether a separate reasoning field survived alongside content.
+    #[must_use]
+    pub fn separate_reasoning(self) -> bool {
+        self.flags & Self::SEPARATE_REASONING != 0
+    }
+
+    /// Return whether a signed or redacted thinking block was present.
+    #[must_use]
+    pub fn signed_thinking(self) -> bool {
+        self.flags & Self::SIGNED_THINKING != 0
+    }
+
+    /// Return whether the reply contained at least one Google thought block.
+    ///
+    /// This is intake metadata, not a statement that every part of the reply
+    /// was a thought. A mixed thought-plus-answer response keeps its visible
+    /// answer because the transport routes only thought-marked content into
+    /// reasoning.
+    #[must_use]
+    pub fn google_thought(self) -> bool {
+        self.flags & Self::GOOGLE_THOUGHT != 0
+    }
+
+    /// Return whether a structured refusal replaced the raw content.
+    #[must_use]
+    pub fn refusal_replaces_content(self) -> bool {
+        self.flags & Self::REFUSAL_REPLACES_CONTENT != 0
+    }
+
+    /// Return whether this reply must never be promoted from reasoning to answer.
+    ///
+    /// Signed thinking is model-authored summary material whose signature is
+    /// intentionally not replayable as plain text. A Google thought is similarly
+    /// a thought, even on a route that normally accepts reasoning-only answers.
+    #[must_use]
+    pub fn reasoning_promotion_veto(self) -> bool {
+        self.flags & (Self::SIGNED_THINKING | Self::GOOGLE_THOUGHT) != 0
+    }
+
+    /// Return whether reasoning may become the visible answer on this route.
+    #[must_use]
+    pub fn reasoning_promotion_allowed(self, answer_in_reasoning: bool) -> bool {
+        answer_in_reasoning && !self.reasoning_promotion_veto()
+    }
+
+    /// Record that raw content carried a typed reasoning block.
+    pub(crate) fn record_typed_reasoning(&mut self, present: bool) {
+        if present {
+            self.flags |= Self::TYPED_REASONING;
+        }
+    }
+
+    /// Record that a separate reasoning field was present.
+    pub(crate) fn record_separate_reasoning(&mut self, present: bool) {
+        if present {
+            self.flags |= Self::SEPARATE_REASONING;
+        }
+    }
+
+    /// Record that raw content carried a signed thinking block.
+    pub(crate) fn record_signed_thinking(&mut self, present: bool) {
+        if present {
+            self.flags |= Self::SIGNED_THINKING;
+        }
+    }
+
+    /// Record that the reply contained a Google-marked thought block.
+    pub(crate) fn record_google_thought(&mut self) {
+        self.flags |= Self::GOOGLE_THOUGHT;
+    }
+
+    /// Record that a structured refusal replaced the raw content.
+    pub(crate) fn record_refusal_replaces_content(&mut self) {
+        self.flags |= Self::REFUSAL_REPLACES_CONTENT;
+    }
+
+    /// Record every typed-reasoning flag present in a raw content payload.
+    pub(crate) fn record_content_blocks(&mut self, content: &Value) {
+        let flags = crate::reasoning::content_block_flags(content);
+        self.record_typed_reasoning(flags.typed_reasoning);
+        self.record_signed_thinking(flags.signed_thinking);
+    }
+
+    /// Mark this completion as carrying typed reasoning.
+    #[must_use]
+    pub fn with_typed_reasoning(mut self, present: bool) -> Self {
+        self.record_typed_reasoning(present);
+        self
+    }
+
+    /// Mark this completion as carrying a separate reasoning field.
+    #[must_use]
+    pub fn with_separate_reasoning(mut self, present: bool) -> Self {
+        self.record_separate_reasoning(present);
+        self
+    }
+
+    /// Mark this completion as carrying signed thinking.
+    #[must_use]
+    pub fn with_signed_thinking(mut self, present: bool) -> Self {
+        self.record_signed_thinking(present);
+        self
+    }
+
+    /// Mark this completion as containing a Google thought block.
+    #[must_use]
+    pub fn with_google_thought(mut self) -> Self {
+        self.record_google_thought();
+        self
+    }
+
+    /// Mark this completion as one whose content a refusal replaced.
+    #[must_use]
+    pub fn with_refusal_replaces_content(mut self) -> Self {
+        self.record_refusal_replaces_content();
+        self
+    }
+}
+
+/// A provider completion plus the non-serialized intake facts for its reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderCompletion {
+    /// Normalized response returned to existing callers.
+    pub response: ChatResponse,
+    /// Internal reasoning/refusal facts retained through replay.
+    pub metadata: CompletionMetadata,
+}
+
+impl ProviderCompletion {
+    /// Pair a response with empty metadata.
+    #[must_use]
+    pub fn new(response: ChatResponse) -> Self {
+        Self {
+            response,
+            metadata: CompletionMetadata::default(),
+        }
+    }
+
+    /// Pair a response with its intake metadata.
+    #[must_use]
+    pub fn with_metadata(response: ChatResponse, metadata: CompletionMetadata) -> Self {
+        Self { response, metadata }
+    }
+
+    /// Consume the wrapper and return the normalized response.
+    #[must_use]
+    pub fn into_response(self) -> ChatResponse {
+        self.response
+    }
+}
+
+/// Return whether a provider finish reason is a normal clean stop.
+///
+/// OpenAI-compatible providers report `stop`; Anthropic reports `end_turn`.
+/// Both mean the model finished normally, so policy code must accept either
+/// spelling after trimming case and surrounding whitespace.
+#[must_use]
+pub fn is_normal_stop_finish(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "stop" | "end_turn"
+    )
+}
+
+/// Return the reasoning-only answer a trusted route may promote, if any.
+///
+/// This is the final answer gate: a clean stop with no visible content, no tool
+/// calls, and no promotion veto may use readable reasoning when the route
+/// explicitly declares `answer_in_reasoning`. Signed thinking and Google-marked
+/// thoughts never pass, even on a trusted route.
+#[must_use]
+pub fn promoted_reasoning_answer<'a>(
+    message: &'a Message,
+    metadata: &CompletionMetadata,
+    finish_reason: &str,
+    answer_in_reasoning: bool,
+) -> Option<&'a str> {
+    if message.role != hermes_core::Role::Assistant
+        || !is_normal_stop_finish(finish_reason)
+        || !message.images.is_empty()
+        || !message.videos.is_empty()
+        || !message.tool_calls.is_empty()
+        || !message.content.trim().is_empty()
+        || !metadata.reasoning_promotion_allowed(answer_in_reasoning)
+    {
+        return None;
+    }
+    message
+        .reasoning
+        .as_deref()
+        .filter(|reasoning| !reasoning.trim().is_empty())
+}
+
 /// An incremental event emitted while a completion is streaming.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamChunk {
@@ -212,6 +435,36 @@ pub trait LlmProvider: Send + Sync {
         _cancel: tokio::sync::watch::Receiver<bool>,
     ) -> hermes_core::HermesResult<ChatResponse> {
         self.complete(req, stream_tx).await
+    }
+
+    /// Execute an uncancelled completion with intake metadata.
+    ///
+    /// Providers that decode typed reasoning override this hook. Providers
+    /// without such blocks keep the default, which wraps [`Self::complete`].
+    async fn complete_metadata(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+    ) -> hermes_core::HermesResult<ProviderCompletion> {
+        self.complete(req, stream_tx)
+            .await
+            .map(ProviderCompletion::new)
+    }
+
+    /// Execute a completion while retaining non-serialized intake metadata.
+    ///
+    /// Providers that decode typed reasoning override this hook. Providers
+    /// without such blocks keep the default, which wraps
+    /// [`Self::complete_with_cancellation`].
+    async fn complete_with_cancellation_metadata(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> hermes_core::HermesResult<ProviderCompletion> {
+        self.complete_with_cancellation(req, stream_tx, cancel)
+            .await
+            .map(ProviderCompletion::new)
     }
 }
 

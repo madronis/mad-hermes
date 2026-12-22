@@ -27,7 +27,8 @@ use hermes_providers::diagnostics::{
 };
 use hermes_providers::router::ProviderRoute;
 use hermes_providers::types::{
-    ChatRequest, ChatResponse, LlmProvider, MockProvider, StreamChunk, ToolDefinition,
+    ChatRequest, ChatResponse, CompletionMetadata, LlmProvider, MockProvider, ProviderCompletion,
+    StreamChunk, ToolDefinition,
 };
 use hermes_security::approval::{PreapprovedEnableOutcome, PreapprovedRegistry, SkippedReport};
 use hermes_security::{
@@ -207,6 +208,16 @@ impl LlmProvider for ReasoningEffortProvider {
         self.inner.complete(&self.request(request), stream_tx).await
     }
 
+    async fn complete_metadata(
+        &self,
+        request: &ChatRequest,
+        stream_tx: Option<hermes_providers::types::ChunkSender>,
+    ) -> HermesResult<ProviderCompletion> {
+        self.inner
+            .complete_metadata(&self.request(request), stream_tx)
+            .await
+    }
+
     async fn complete_with_cancellation(
         &self,
         request: &ChatRequest,
@@ -215,6 +226,17 @@ impl LlmProvider for ReasoningEffortProvider {
     ) -> HermesResult<ChatResponse> {
         self.inner
             .complete_with_cancellation(&self.request(request), stream_tx, cancel)
+            .await
+    }
+
+    async fn complete_with_cancellation_metadata(
+        &self,
+        request: &ChatRequest,
+        stream_tx: Option<hermes_providers::types::ChunkSender>,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<ProviderCompletion> {
+        self.inner
+            .complete_with_cancellation_metadata(&self.request(request), stream_tx, cancel)
             .await
     }
 }
@@ -2558,7 +2580,7 @@ impl AIAgent {
             }
 
             let completion_cancel = cancel.clone();
-            let response = Self::await_with_cancel(
+            let completion = Self::await_with_cancel(
                 &mut cancel,
                 self.complete(
                     session_id,
@@ -2569,9 +2591,16 @@ impl AIAgent {
                 ),
             )
             .await??;
+            let ProviderCompletion { response, metadata } = completion;
             usage.add_assign(response.usage);
             validate_tool_call_count(response.message.tool_calls.len())?;
-            if crate::turn_policy::is_blank_stop(&response.message, &response.finish_reason, None) {
+            if crate::turn_policy::is_blank_stop(&response.message, &response.finish_reason, None)
+                || crate::turn_policy::is_vetoed_reasoning_stop(
+                    &response.message,
+                    &response.finish_reason,
+                    metadata,
+                )
+            {
                 had_error_recovery = true;
                 if blank_stop_retries >= MAX_BLANK_STOP_RETRIES {
                     self.persist_turn_usage(session_id, session.usage, usage)?;
@@ -2583,7 +2612,7 @@ impl AIAgent {
                 continue;
             }
             blank_stop_retries = 0;
-            let mut assistant = Self::assistant_message(&response.message);
+            let mut assistant = Self::assistant_message(&response.message, metadata);
             for call in &mut assistant.tool_calls {
                 if call
                     .arguments
@@ -2789,7 +2818,7 @@ impl AIAgent {
                     .and_then(|snapshot| resolve_turn_anchor_index(&messages, snapshot));
             }
             let completion_cancel = cancel.clone();
-            let response = Self::await_with_cancel(
+            let completion = Self::await_with_cancel(
                 &mut cancel,
                 self.complete(
                     session_id,
@@ -2800,6 +2829,7 @@ impl AIAgent {
                 ),
             )
             .await??;
+            let ProviderCompletion { response, metadata } = completion;
             iterations = iterations.saturating_add(1);
             usage.add_assign(response.usage);
 
@@ -2810,11 +2840,9 @@ impl AIAgent {
             } else {
                 response.message.content.clone()
             };
-            let mut assistant = Message::assistant(
-                final_response.clone(),
-                response.message.reasoning.clone(),
-                Vec::new(),
-            );
+            let mut assistant = Self::assistant_message(&response.message, metadata);
+            assistant.content.clone_from(&final_response);
+            assistant.tool_calls.clear();
             assistant.ensure_uid();
             self.store.append_message(session_id, &assistant)?;
             messages.push(assistant);
@@ -3739,7 +3767,7 @@ impl AIAgent {
         tools: Vec<ToolDefinition>,
         cancel: watch::Receiver<bool>,
         turn_fast_retry: Option<Arc<TurnFastRetryState>>,
-    ) -> HermesResult<ChatResponse> {
+    ) -> HermesResult<ProviderCompletion> {
         let model = self.current_model();
         let service_tier = self
             .config
@@ -3794,18 +3822,19 @@ impl AIAgent {
         }
         let result = self
             .provider
-            .complete_with_cancellation(&request, Some(sender), cancel)
+            .complete_with_cancellation_metadata(&request, Some(sender), cancel)
             .await;
         if let Err(error) = forwarder.await {
             tracing::warn!(error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())), "stream forwarding task failed");
         }
-        let result = result.and_then(|response| {
-            validate_tool_call_count(response.message.tool_calls.len())?;
-            Ok(response)
+        let result = result.and_then(|completion| {
+            validate_tool_call_count(completion.response.message.tool_calls.len())?;
+            Ok(completion)
         });
 
         let route = ProviderRoute::new(self.provider.name(), request.model.clone());
-        if matches!(&result, Ok(response) if is_refusal_finish(&response.finish_reason)) {
+        if matches!(&result, Ok(completion) if is_refusal_finish(&completion.response.finish_reason))
+        {
             if let Some(tracker) = &provider_turn {
                 if tracker.failure_revision() == failure_revision
                     || tracker.latest_failure().is_none_or(|verdict| {
@@ -3839,11 +3868,26 @@ impl AIAgent {
     }
 
     /// Normalize provider output into an assistant transcript message.
-    fn assistant_message(source: &Message) -> Message {
+    ///
+    /// Typed reasoning is already separated into `reasoning` by the provider.
+    /// Signed thinking must not survive as a plain reasoning field. A Google
+    /// thought marker only records that the reply contained thought blocks:
+    /// the transport routes those blocks into `reasoning`, so `content` is
+    /// genuine visible answer text and a mixed thought-plus-answer reply keeps
+    /// its answer. A Google thought and a separate reasoning field survive
+    /// beside signed blocks because their veto is retained in
+    /// [`CompletionMetadata`] until the answer policy runs.
+    fn assistant_message(source: &Message, metadata: CompletionMetadata) -> Message {
         let mut message = source.clone();
         message.role = Role::Assistant;
         message.tool_call_id = None;
         message.name = None;
+        if metadata.signed_thinking()
+            && !metadata.separate_reasoning()
+            && !metadata.google_thought()
+        {
+            message.reasoning = None;
+        }
         message
     }
 
@@ -6150,7 +6194,10 @@ mod tests {
         ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult, Message, Role,
         STEER_DISPLAY_KIND, SecretScope, SessionId, TokenUsage,
     };
-    use hermes_providers::types::{ChatResponse, LlmProvider, MockProvider};
+    use hermes_providers::types::{
+        ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, MockProvider,
+        ProviderCompletion,
+    };
     use hermes_security::{ToolVerb, connector_tool_requires_once_only, extract_connector_effect};
     use hermes_skills::SkillManager;
     use hermes_storage::StateStore;
@@ -9257,6 +9304,133 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(ToolResult::ok("ok"))
         }
+    }
+
+    struct GoogleThoughtProvider {
+        completion: ProviderCompletion,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for GoogleThoughtProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn name(&self) -> &str {
+            "google-thought-test"
+        }
+
+        async fn complete(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            Ok(self.completion.response.clone())
+        }
+
+        async fn complete_metadata(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ProviderCompletion> {
+            Ok(self.completion.clone())
+        }
+
+        async fn complete_with_cancellation_metadata(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<ProviderCompletion> {
+            Ok(self.completion.clone())
+        }
+    }
+
+    fn google_thought_completion(content: &str, reasoning: &str) -> ProviderCompletion {
+        ProviderCompletion::with_metadata(
+            ChatResponse {
+                message: Message::assistant(content, Some(reasoning.to_owned()), Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: "mock-model".to_owned(),
+            },
+            CompletionMetadata::default().with_google_thought(),
+        )
+    }
+
+    #[tokio::test]
+    async fn mixed_google_thought_and_answer_survives_as_final_and_persisted_content() {
+        let provider: Arc<dyn LlmProvider> = Arc::new(GoogleThoughtProvider {
+            completion: google_thought_completion("answer", "plan"),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider);
+        let session = agent.new_session("google mixed", "test").unwrap();
+
+        let outcome = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.final_response, "answer");
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        let assistant = stored
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .unwrap();
+        assert_eq!(assistant.content, "answer");
+        assert_eq!(assistant.reasoning.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn assistant_history_keeps_reasoning_veto_without_plain_promotion() {
+        let source = Message::assistant("answer", Some("signed plan".to_owned()), Vec::new());
+        let signed = CompletionMetadata::default()
+            .with_typed_reasoning(true)
+            .with_signed_thinking(true);
+        let normalized = AIAgent::assistant_message(&source, signed);
+        assert_eq!(normalized.content, "answer");
+        assert_eq!(normalized.reasoning, None);
+
+        let separate = CompletionMetadata::default()
+            .with_typed_reasoning(true)
+            .with_signed_thinking(true)
+            .with_separate_reasoning(true);
+        let normalized = AIAgent::assistant_message(
+            &Message::assistant("answer", Some("kept notes".to_owned()), Vec::new()),
+            separate,
+        );
+        assert_eq!(normalized.content, "answer");
+        assert_eq!(normalized.reasoning.as_deref(), Some("kept notes"));
+
+        let google = CompletionMetadata::default().with_google_thought();
+        let mixed = AIAgent::assistant_message(
+            &Message::assistant("answer", Some("plan".to_owned()), Vec::new()),
+            google,
+        );
+        assert_eq!(mixed.content, "answer");
+        assert_eq!(mixed.reasoning.as_deref(), Some("plan"));
+        assert!(!crate::turn_policy::is_vetoed_reasoning_stop(
+            &mixed, "stop", google
+        ));
+
+        let thought_only = AIAgent::assistant_message(
+            &Message::assistant("", Some("plan".to_owned()), Vec::new()),
+            google,
+        );
+        assert_eq!(thought_only.content, "");
+        assert_eq!(thought_only.reasoning.as_deref(), Some("plan"));
+        assert!(crate::turn_policy::is_vetoed_reasoning_stop(
+            &thought_only,
+            "stop",
+            google
+        ));
+        assert_eq!(
+            hermes_providers::types::promoted_reasoning_answer(
+                &thought_only,
+                &google,
+                "stop",
+                true
+            ),
+            None
+        );
     }
 
     fn completed_tool_calls(calls: Vec<ToolCall>) -> ChatResponse {

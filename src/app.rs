@@ -1625,7 +1625,9 @@ pub(crate) fn initial_tui_state(
         no_color,
         session.id.clone(),
     );
-    state.session_title.clone_from(&session.title);
+    // The persisted title is untrusted stored text: scrub it against this
+    // profile's registered secrets exactly like live driver notices.
+    state.set_session_title_with_secrets(&session.title, Some(secrets));
     state.usage = session.usage;
     state.show_thinking = config.display.show_thinking;
     state.sessions = store.list_sessions(100, 0)?;
@@ -3401,5 +3403,36 @@ mod tests {
         assert!(super::merge_mcp_servers_json_with_oauth(&mut config, &mut secrets, raw).is_err());
         assert!(!config.mcp_servers.contains_key("docs"));
         assert_eq!(secrets.keys(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn initial_tui_state_scrubs_registered_secrets_from_the_persisted_title() {
+        let root = tempdir().unwrap();
+        let home = HermesHome::new(root.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let secret = "opaque-custom-val-999";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("CUSTOM_STARTUP_TEST_TOKEN", secret).unwrap();
+
+        let mut session = test_session_metadata("scrubbed-title");
+        session.title = format!("chat about {secret} settings");
+        store.create_session(&session).unwrap();
+
+        let state = super::initial_tui_state(
+            &home,
+            &HermesConfig::default(),
+            false,
+            &session,
+            &store,
+            &secrets,
+        )
+        .unwrap();
+        assert!(state.session_title.contains("[REDACTED]"), "{state:?}");
+        assert!(!state.session_title.contains(secret), "{state:?}");
+        assert!(
+            state.session_title.contains("chat about") && state.session_title.contains("settings"),
+            "{state:?}"
+        );
     }
 }

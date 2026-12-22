@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, Message, Role, TokenUsage, ToolCall};
@@ -32,6 +32,9 @@ use crate::{
     read_error_body, resolve_and_pin_provider_client, send_request_with_timeout, send_stream_chunk,
     transport_error, validate_provider_base_url,
 };
+
+/// Hard cap on HTTP sends for one call, including request-scoped key rotation.
+const MAX_TOTAL_REQUEST_ATTEMPTS: usize = 8;
 
 /// A provider implementing OpenAI-compatible `/responses` JSON and SSE protocols.
 #[derive(Debug, Clone)]
@@ -156,6 +159,8 @@ impl OpenAiResponsesProvider {
         if let Some(credential) = active_credential {
             request = request.bearer_auth(credential);
         }
+        let dispatched_at = Instant::now();
+        timing.mark_dispatched_at(dispatched_at);
         let response = send_request_with_timeout(request, |error| {
             transport_error(
                 &format!("OpenAI Responses request failed: {}", error.without_url()),
@@ -198,6 +203,52 @@ impl OpenAiResponsesProvider {
         }
     }
 
+    /// Sends one attempt, racing the provider call against turn cancellation.
+    ///
+    /// Without a cancellation channel this is a plain [`Self::send_once`].
+    /// With one, a `true` flip wins the race and drops the in-flight request
+    /// future, and the attempt fails with [`ProviderError::Cancelled`].
+    async fn send_once_cancellable(
+        &self,
+        model: &str,
+        body: &Value,
+        credential: Option<&str>,
+        stream_tx: Option<ChunkSender>,
+        auth_after_rotation: bool,
+        emitted_any_chunk: &AtomicBool,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<ChatResponse, ProviderError> {
+        let Some(cancel) = cancel else {
+            return self
+                .send_once(
+                    model,
+                    body,
+                    credential,
+                    stream_tx,
+                    auth_after_rotation,
+                    emitted_any_chunk,
+                )
+                .await;
+        };
+        let mut rx = cancel.clone();
+        tokio::select! {
+            biased;
+            Ok(_) = rx.wait_for(|cancelled| *cancelled) => {
+                Err(ProviderError::Cancelled(
+                    "provider turn cancelled during request".to_owned(),
+                ))
+            }
+            result = self.send_once(
+                model,
+                body,
+                credential,
+                stream_tx,
+                auth_after_rotation,
+                emitted_any_chunk,
+            ) => result,
+        }
+    }
+
     async fn chat_inner(
         &self,
         request: &ChatRequest,
@@ -206,15 +257,22 @@ impl OpenAiResponsesProvider {
     ) -> Result<ChatResponse, ProviderError> {
         let body = request_body(request)?;
         let mut attempt = 0_usize;
+        let mut total_attempts = 0_usize;
         let mut immediate_401_retry_used = false;
         let mut rotated_credential = None;
         let mut slept_for_429_cooldown = false;
+        let mut failed_credentials: Vec<zeroize::Zeroizing<String>> = Vec::new();
         let emitted_any_chunk = AtomicBool::new(false);
         loop {
             ensure_not_cancelled(cancel.as_ref())?;
-            let mut credential = rotated_credential
-                .take()
-                .or_else(|| self.pool.next_key_for_endpoint(&self.endpoint));
+            let excluded_keys = failed_credentials
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>();
+            let mut credential = rotated_credential.take().or_else(|| {
+                self.pool
+                    .next_key_for_endpoint_excluding(&self.endpoint, &excluded_keys)
+            });
             if credential.is_none()
                 && slept_for_429_cooldown
                 && let Some(remaining) = self.pool.next_cooldown_remaining(&self.endpoint)
@@ -225,41 +283,27 @@ impl OpenAiResponsesProvider {
                     cancel.as_ref(),
                 )
                 .await?;
-                credential = self.pool.next_key_for_endpoint(&self.endpoint);
+                credential = self
+                    .pool
+                    .next_key_for_endpoint_excluding(&self.endpoint, &excluded_keys);
             }
+            drop(excluded_keys);
             slept_for_429_cooldown = false;
             if credential.is_none() && !self.pool.is_empty() {
                 return Err(exhausted_pool_error(&self.pool, &self.endpoint));
             }
-            let result = if let Some(cancel) = cancel.as_ref() {
-                let mut rx = cancel.clone();
-                tokio::select! {
-                    biased;
-                    Ok(_) = rx.wait_for(|cancelled| *cancelled) => {
-                        return Err(ProviderError::Cancelled(
-                            "provider turn cancelled during request".to_owned(),
-                        ));
-                    }
-                    result = self.send_once(
-                        &request.model,
-                        &body,
-                        credential.as_deref().map(String::as_str),
-                        stream_tx.clone(),
-                        immediate_401_retry_used,
-                        &emitted_any_chunk,
-                    ) => result,
-                }
-            } else {
-                self.send_once(
+            total_attempts = total_attempts.saturating_add(1);
+            let result = self
+                .send_once_cancellable(
                     &request.model,
                     &body,
                     credential.as_deref().map(String::as_str),
                     stream_tx.clone(),
                     immediate_401_retry_used,
                     &emitted_any_chunk,
+                    cancel.as_ref(),
                 )
-                .await
-            };
+                .await;
             let Err(error) = result else {
                 return result;
             };
@@ -284,45 +328,39 @@ impl OpenAiResponsesProvider {
                         provider = %self.name,
                         "retrying HTTP 401 immediately with a rotated credential"
                     );
+                    if let Some(rejected) = credential.as_ref() {
+                        failed_credentials.push(rejected.clone());
+                    }
                     rotated_credential = Some(fresh);
                     continue;
                 }
             }
-            if !is_retryable_status(status.as_u16()) || attempt >= self.retry.max_retries {
-                if self.credential_reload.is_none()
-                    && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                    && let Some(key) = credential.as_deref()
-                {
-                    let reason =
-                        format!("provider rejected credential with HTTP {}", status.as_u16());
-                    let relogin_required = status == StatusCode::UNAUTHORIZED;
-                    let _ = self.pool.mark_dead_by_key(key, &reason, relogin_required);
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                match self.handle_pooled_auth_failure(
+                    status,
+                    error,
+                    credential,
+                    total_attempts,
+                    &mut attempt,
+                    &mut failed_credentials,
+                ) {
+                    AuthFailureAction::Rotate => continue,
+                    AuthFailureAction::Fatal(error) => return Err(error),
                 }
+            }
+            if !is_retryable_status(status.as_u16()) || attempt >= self.retry.max_retries {
                 return Err(error);
             }
             let delay = compute_backoff(&self.retry, attempt);
-            if status == StatusCode::TOO_MANY_REQUESTS
-                && let Some(key) = credential.as_deref()
-            {
-                let long_first_429 = attempt == 0
-                    && error
-                        .retry_after()
-                        .is_some_and(|reset| reset > LIVE_RETRY_WAIT_CAP);
-                if long_first_429 {
-                    if self
-                        .pool
-                        .should_rotate_first_429(key, &self.endpoint, error.retry_after())
-                    {
-                        self.pool
-                            .mark_rate_limited(key, error.retry_after().unwrap_or(delay));
-                    } else {
-                        rotated_credential = credential.clone();
-                    }
-                } else {
-                    self.pool.mark_rate_limited(key, delay);
-                    slept_for_429_cooldown = true;
-                }
-            }
+            self.apply_429_policy(
+                status,
+                &error,
+                credential.as_ref(),
+                attempt,
+                delay,
+                &mut rotated_credential,
+                &mut slept_for_429_cooldown,
+            );
             tracing::warn!(
                 provider = %self.name,
                 status = status.as_u16(),
@@ -334,6 +372,121 @@ impl OpenAiResponsesProvider {
             attempt = attempt.saturating_add(1);
         }
     }
+
+    /// Records an HTTP 401/403 against the pooled credential that served the
+    /// failed attempt and decides how the retry loop must proceed.
+    ///
+    /// A 401 without a credential-reload hook poisons the pooled key so no
+    /// later call selects it again; a 403 is request-scoped (model,
+    /// organization, permission, or policy) far more often than it is a
+    /// revoked key, so the key stays selectable for later requests and is only
+    /// excluded from this request's rotation. When a distinct usable
+    /// credential remains within the request-attempt budget, the loop rotates
+    /// to it immediately (advancing `attempt`); otherwise the authentication
+    /// error is surfaced.
+    fn handle_pooled_auth_failure(
+        &self,
+        status: StatusCode,
+        error: ProviderError,
+        credential: Option<zeroize::Zeroizing<String>>,
+        total_attempts: usize,
+        attempt: &mut usize,
+        failed_credentials: &mut Vec<zeroize::Zeroizing<String>>,
+    ) -> AuthFailureAction {
+        if status == StatusCode::UNAUTHORIZED {
+            if self.credential_reload.is_none()
+                && let Some(key) = credential.as_deref()
+            {
+                let reason = format!("provider rejected credential with HTTP {}", status.as_u16());
+                let _ = self.pool.mark_dead_by_key(key, &reason, true);
+            }
+        } else {
+            tracing::warn!(
+                provider = %self.name,
+                "request-scoped HTTP 403 did not poison the pooled credential"
+            );
+        }
+        if let Some(key) = credential {
+            failed_credentials.push(key);
+        }
+        if status == StatusCode::FORBIDDEN {
+            let excluded_keys = failed_credentials
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>();
+            let can_rotate = total_attempts < MAX_TOTAL_REQUEST_ATTEMPTS
+                && self
+                    .pool
+                    .has_usable_key_for_endpoint_excluding(&self.endpoint, &excluded_keys);
+            if can_rotate {
+                *attempt = attempt.saturating_add(1);
+                tracing::warn!(
+                    provider = %self.name,
+                    status = status.as_u16(),
+                    attempt = *attempt,
+                    "rotating to a distinct credential after a request-scoped HTTP 403"
+                );
+                return AuthFailureAction::Rotate;
+            }
+        }
+        AuthFailureAction::Fatal(error)
+    }
+
+    /// Applies the HTTP 429 credential policy for the throttled attempt before
+    /// the loop's backoff sleep.
+    ///
+    /// A first 429 advertising a reset longer than the live wait cap sidelines
+    /// the failed key for its advertised reset and either lets the pool pick a
+    /// distinct credential on the next selection, or, when no distinct
+    /// credential exists, pins the failed key for the immediate retry. Every
+    /// other 429 marks the credential rate-limited for the computed backoff so
+    /// the next selection prefers a healthy sibling. Attempts that are not
+    /// HTTP 429, or that carry no credential, leave all state untouched.
+    fn apply_429_policy(
+        &self,
+        status: StatusCode,
+        error: &ProviderError,
+        credential: Option<&zeroize::Zeroizing<String>>,
+        attempt: usize,
+        delay: Duration,
+        rotated_credential: &mut Option<zeroize::Zeroizing<String>>,
+        slept_for_429_cooldown: &mut bool,
+    ) {
+        if status != StatusCode::TOO_MANY_REQUESTS {
+            return;
+        }
+        let Some(key) = credential else {
+            return;
+        };
+        let long_first_429 = attempt == 0
+            && error
+                .retry_after()
+                .is_some_and(|reset| reset > LIVE_RETRY_WAIT_CAP);
+        if long_first_429 {
+            if self
+                .pool
+                .should_rotate_first_429(key, &self.endpoint, error.retry_after())
+            {
+                self.pool
+                    .mark_rate_limited(key, error.retry_after().unwrap_or(delay));
+            } else {
+                *rotated_credential = credential.cloned();
+            }
+        } else {
+            self.pool.mark_rate_limited(key, delay);
+            *slept_for_429_cooldown = true;
+        }
+    }
+}
+
+/// How the retry loop proceeds after a pooled-credential HTTP 401/403.
+#[derive(Debug)]
+enum AuthFailureAction {
+    /// Exclude the failed credential and retry immediately with a distinct
+    /// pooled key (request-scoped HTTP 403).
+    Rotate,
+    /// Stop retrying and surface the authentication error to the caller.
+    Fatal(ProviderError),
 }
 
 #[async_trait]
@@ -1392,7 +1545,7 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        mock.keys.lock().unwrap().push(key);
+        mock.keys.lock().unwrap().push(key.clone());
         let status = mock
             .replies
             .lock()
@@ -1400,9 +1553,12 @@ mod tests {
             .pop_front()
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body = if status == StatusCode::OK {
-            RESPONSES_BODY
+            RESPONSES_BODY.to_owned()
+        } else if status == StatusCode::FORBIDDEN {
+            // Echo the credential so tests can prove provider errors redact it.
+            format!("rejected {key}")
         } else {
-            "rejected"
+            "rejected".to_owned()
         };
         (status, [("content-type", "application/json")], body)
     }
@@ -2588,34 +2744,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forbidden_static_credential_is_dead_without_relogin() {
-        let (server, base_url) = mock_responses(vec![StatusCode::FORBIDDEN]).await;
-        let provider = pool_provider(&base_url, &["key-1"]);
+    async fn forbidden_static_credential_rotates_without_poisoning_the_pool() {
+        const FIRST_KEY: &str = "key-1";
+        const SECOND_KEY: &str = "key-2";
+
+        let (server, base_url) =
+            mock_responses(vec![StatusCode::FORBIDDEN, StatusCode::OK, StatusCode::OK]).await;
+        let provider = pool_provider(&base_url, &[FIRST_KEY, SECOND_KEY]);
+
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+        assert_eq!(provider.pool.dead_count(), 0);
+        let summary = provider.pool.summary();
+        assert_eq!(summary.dead, 0);
+        assert_eq!(summary.active, 2);
+
+        // The next request selects the first key again: the 403 only excluded
+        // it for the request that received it.
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+        assert_eq!(provider.pool.dead_count(), 0);
+
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], format!("Bearer {FIRST_KEY}"));
+        assert_eq!(keys[1], format!("Bearer {SECOND_KEY}"));
+        assert_eq!(keys[2], format!("Bearer {FIRST_KEY}"));
+    }
+
+    #[tokio::test]
+    async fn forbidden_errors_do_not_leak_pooled_credentials() {
+        const FIRST_KEY: &str = "key-1";
+        const SECOND_KEY: &str = "key-2";
+
+        let (server, base_url) =
+            mock_responses(vec![StatusCode::FORBIDDEN, StatusCode::FORBIDDEN]).await;
+        let provider = pool_provider(&base_url, &[FIRST_KEY, SECOND_KEY]);
 
         let error = chat(&provider).await.unwrap_err();
         assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
-        assert_eq!(
-            provider.pool.state_of(0, Instant::now()),
-            Some(CredentialState::Dead)
-        );
-        assert!(
-            !provider
-                .pool
-                .last_auth_error_of(0)
-                .unwrap()
-                .relogin_required
-        );
-        assert_eq!(provider.pool.summary().dead, 1);
-
-        let error = chat(&provider).await.unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                ProviderError::Auth(message) if message.contains("disabled or revoked")
-            ),
-            "{error}"
-        );
-        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        let rendered = error.to_string();
+        assert!(!rendered.contains(FIRST_KEY), "{rendered}");
+        assert!(!rendered.contains(SECOND_KEY), "{rendered}");
+        assert_eq!(provider.pool.dead_count(), 0);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

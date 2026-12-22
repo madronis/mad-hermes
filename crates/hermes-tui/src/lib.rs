@@ -597,6 +597,31 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_session_never_keeps_or_inherits_the_old_title() {
+        let mut state = app_state();
+        state.session_title = "old chat".to_owned();
+        let replacement = SessionId("replacement".to_owned());
+
+        state.apply_agent_event(AgentEvent::SessionSwitched {
+            session_id: replacement.clone(),
+            title: "new\u{202E}chat\r\n".to_owned(),
+            usage: TokenUsage::default(),
+        });
+        assert_eq!(state.session_id, replacement);
+        assert_eq!(state.session_title, "newchat");
+        assert!(!state.session_title.contains('\u{202E}'));
+
+        // An empty title for the replacement stays empty; the old session's
+        // cached title is never lent to a different session id.
+        state.apply_agent_event(AgentEvent::SessionSwitched {
+            session_id: SessionId("second-replacement".to_owned()),
+            title: String::new(),
+            usage: TokenUsage::default(),
+        });
+        assert!(state.session_title.is_empty());
+    }
+
+    #[test]
     fn turn_failed_event_clears_busy_and_shows_error_status() {
         let mut state = app_state();
         state.is_busy = true;

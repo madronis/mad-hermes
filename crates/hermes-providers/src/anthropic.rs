@@ -25,8 +25,10 @@ use crate::pool::{
 use crate::prompt_caching::{
     CacheTtl, apply_trailing_message_marker, build_cache_marker, mark_cache_control,
 };
+use crate::reasoning::is_signed_thinking_block;
 use crate::types::{
-    ChatRequest, ChatResponse, ChunkSender, LlmProvider, ProviderError, StreamChunk, ToolChoice,
+    ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, ProviderCompletion,
+    ProviderError, StreamChunk, ToolChoice,
 };
 use crate::{
     MAX_PENDING_TOOL_CALLS, MAX_SSE_ACCUMULATED_BYTES, MAX_SSE_BUFFER_BYTES,
@@ -181,7 +183,7 @@ impl AnthropicProvider {
         stream_tx: Option<ChunkSender>,
         auth_after_rotation: bool,
         pinned_endpoint: &mut Option<(Url, Client)>,
-    ) -> Result<ChatResponse, AttemptFailure> {
+    ) -> Result<ProviderCompletion, AttemptFailure> {
         let timing = ApiAttemptTiming::new(
             "anthropic",
             model,
@@ -217,7 +219,7 @@ impl AnthropicProvider {
         stream_tx: Option<ChunkSender>,
         timing: &ApiAttemptTiming,
         pinned_endpoint: &mut Option<(Url, Client)>,
-    ) -> Result<ChatResponse, AttemptFailure> {
+    ) -> Result<ProviderCompletion, AttemptFailure> {
         let active_credential = credential.filter(|value| !value.is_empty());
         let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
         // The endpoint is resolved and the HTTP client pinned to its addresses
@@ -256,6 +258,7 @@ impl AnthropicProvider {
             request = request.header("x-api-key", credential);
         }
         let request_started = Instant::now();
+        timing.mark_dispatched_at(request_started);
         let response = send_request_with_timeout(request, |error| {
             transport_error(
                 &format!("Anthropic request failed: {}", error.without_url()),
@@ -302,18 +305,66 @@ impl AnthropicProvider {
             });
         }
         if streaming {
-            parse_stream(model, response, stream_tx, active_credential, timing)
+            parse_stream_metadata(model, response, stream_tx, active_credential, timing)
                 .await
                 .map_err(AttemptFailure::from_error)
         } else {
             let value = read_bounded_json(response, "Anthropic", active_credential, timing)
                 .await
                 .map_err(AttemptFailure::from_error)?;
-            let parsed = parse_response(model, &value);
-            if let Ok(response) = &parsed {
-                timing.response_output(response);
+            let parsed = parse_response_metadata(model, &value);
+            if let Ok(completion) = &parsed {
+                timing.response_output(&completion.response);
             }
             parsed.map_err(AttemptFailure::from_error)
+        }
+    }
+
+    /// Sends one attempt, racing the provider call against turn cancellation.
+    ///
+    /// Without a cancellation channel this is a plain [`Self::send_once`].
+    /// With one, a `true` flip wins the race and drops the in-flight request
+    /// future; the returned failure carries no HTTP status, so the retry loop
+    /// surfaces [`ProviderError::Cancelled`] for the attempt instead of
+    /// retrying it.
+    async fn send_once_cancellable(
+        &self,
+        model: &str,
+        body: &Value,
+        credential: Option<&str>,
+        stream_tx: Option<ChunkSender>,
+        auth_after_rotation: bool,
+        pinned_endpoint: &mut Option<(Url, Client)>,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<ProviderCompletion, AttemptFailure> {
+        let Some(cancel) = cancel else {
+            return self
+                .send_once(
+                    model,
+                    body,
+                    credential,
+                    stream_tx,
+                    auth_after_rotation,
+                    pinned_endpoint,
+                )
+                .await;
+        };
+        let mut rx = cancel.clone();
+        tokio::select! {
+            biased;
+            Ok(_) = rx.wait_for(|cancelled| *cancelled) => {
+                Err(AttemptFailure::from_error(ProviderError::Cancelled(
+                    "provider turn cancelled during request".to_owned(),
+                )))
+            }
+            result = self.send_once(
+                model,
+                body,
+                credential,
+                stream_tx,
+                auth_after_rotation,
+                pinned_endpoint,
+            ) => result,
         }
     }
 
@@ -345,18 +396,22 @@ impl AnthropicProvider {
         rotated_credential: &mut Option<zeroize::Zeroizing<String>>,
         slept_for_429_cooldown: &mut bool,
         cooldown_threshold: Duration,
+        excluded_keys: &[&str],
         cancel: Option<&watch::Receiver<bool>>,
     ) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
-        let mut credential = rotated_credential
-            .take()
-            .or_else(|| self.pool.next_key_for_endpoint(&self.endpoint));
+        let mut credential = rotated_credential.take().or_else(|| {
+            self.pool
+                .next_key_for_endpoint_excluding(&self.endpoint, excluded_keys)
+        });
         if credential.is_none()
             && *slept_for_429_cooldown
             && let Some(remaining) = self.pool.next_cooldown_remaining(&self.endpoint)
             && remaining <= cooldown_threshold
         {
             sleep_or_cancel(remaining.saturating_add(Duration::from_millis(1)), cancel).await?;
-            credential = self.pool.next_key_for_endpoint(&self.endpoint);
+            credential = self
+                .pool
+                .next_key_for_endpoint_excluding(&self.endpoint, excluded_keys);
         }
         *slept_for_429_cooldown = false;
         if credential.is_none() && !self.pool.is_empty() {
@@ -371,23 +426,10 @@ impl AnthropicProvider {
         content_type: Option<&str>,
         body: &str,
         attempt: usize,
-        credential: Option<&str>,
     ) -> bool {
         let cdn_error_page = is_cdn_error_page(status.as_u16(), content_type, body);
-        if (is_retryable_status(status.as_u16()) || cdn_error_page)
-            && attempt < self.retry.max_retries
-        {
-            return false;
-        }
-        if self.credential_reload.is_none()
-            && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            && let Some(key) = credential
-        {
-            let reason = format!("provider rejected credential with HTTP {}", status.as_u16());
-            let relogin_required = status == StatusCode::UNAUTHORIZED;
-            let _ = self.pool.mark_dead_by_key(key, &reason, relogin_required);
-        }
-        true
+        !((is_retryable_status(status.as_u16()) || cdn_error_page)
+            && attempt < self.retry.max_retries)
     }
 
     fn retry_delay(
@@ -437,58 +479,169 @@ impl AnthropicProvider {
         backoff
     }
 
+    /// Records an HTTP 401/403 against the pooled credential that served the
+    /// failed attempt and decides how the retry loop must proceed.
+    ///
+    /// A 401 without a credential-reload hook poisons the pooled key so no
+    /// later call selects it again; a 403 is request-scoped (model,
+    /// organization, permission, or policy) far more often than it is a
+    /// revoked key, so the key stays selectable for later requests and is only
+    /// excluded from this request's rotation. When a distinct usable
+    /// credential remains within the live attempt budget, the loop rotates to
+    /// it immediately; otherwise the authentication error is surfaced.
+    fn handle_pooled_auth_failure(
+        &self,
+        status: StatusCode,
+        error: ProviderError,
+        credential: Option<zeroize::Zeroizing<String>>,
+        total_attempts: usize,
+        failed_credentials: &mut Vec<zeroize::Zeroizing<String>>,
+    ) -> AuthFailureAction {
+        if status == StatusCode::UNAUTHORIZED {
+            if self.credential_reload.is_none()
+                && let Some(key) = credential.as_deref()
+            {
+                let reason = format!("provider rejected credential with HTTP {}", status.as_u16());
+                let _ = self.pool.mark_dead_by_key(key, &reason, true);
+            }
+        } else {
+            tracing::warn!(
+                provider = "anthropic",
+                "request-scoped HTTP 403 did not poison the pooled credential"
+            );
+        }
+        if let Some(key) = credential {
+            failed_credentials.push(key);
+        }
+        if status == StatusCode::FORBIDDEN {
+            let excluded_keys = failed_credentials
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>();
+            let can_rotate = total_attempts < MAX_LIVE_RETRY_ATTEMPTS
+                && self
+                    .pool
+                    .has_usable_key_for_endpoint_excluding(&self.endpoint, &excluded_keys);
+            if can_rotate {
+                tracing::warn!(
+                    provider = "anthropic",
+                    status = status.as_u16(),
+                    total_attempts,
+                    "rotating to a distinct credential after a request-scoped HTTP 403"
+                );
+                return AuthFailureAction::Rotate;
+            }
+        }
+        AuthFailureAction::Fatal(error)
+    }
+
+    /// Applies the HTTP 429 credential policy for the throttled attempt.
+    ///
+    /// A first 429 advertising a reset longer than the live wait cap rotates
+    /// to a fresh credential when one exists (sidelining the failed key for
+    /// its advertised reset and advancing `attempt`) and otherwise stops the
+    /// call after sidelining the failed key. Every other 429 marks the
+    /// credential rate-limited for `pool_cooldown` and lets the loop sleep
+    /// `sleep_delay` before retrying. Attempts that are not HTTP 429, or that
+    /// carry no credential, keep the loop's default sleep-and-retry path.
+    fn throttle_action(
+        &self,
+        status: StatusCode,
+        error: ProviderError,
+        credential: Option<&str>,
+        attempt: &mut usize,
+        pool_cooldown: Duration,
+        slept_for_429_cooldown: &mut bool,
+    ) -> ThrottleAction {
+        if status != StatusCode::TOO_MANY_REQUESTS {
+            return ThrottleAction::RetryAfterSleep;
+        }
+        let Some(key) = credential else {
+            return ThrottleAction::RetryAfterSleep;
+        };
+        let long_first_429 = *attempt == 0
+            && error
+                .retry_after()
+                .is_some_and(|reset| reset > LIVE_RETRY_WAIT_CAP);
+        if long_first_429 {
+            let cooldown = error.retry_after().unwrap_or(pool_cooldown);
+            if self
+                .pool
+                .should_rotate_first_429(key, &self.endpoint, error.retry_after())
+            {
+                self.pool.mark_rate_limited(key, cooldown);
+                tracing::warn!(
+                    provider = "anthropic",
+                    status = status.as_u16(),
+                    attempt = *attempt,
+                    cooldown_ms = cooldown.as_millis(),
+                    "rotating to a fresh credential after long HTTP 429"
+                );
+                *attempt = attempt.saturating_add(1);
+                return ThrottleAction::RotateNow;
+            }
+            self.pool.mark_rate_limited(key, cooldown);
+            return ThrottleAction::Fatal(error);
+        }
+        self.pool.mark_rate_limited(key, pool_cooldown);
+        *slept_for_429_cooldown = true;
+        ThrottleAction::RetryAfterSleep
+    }
+
     async fn chat_inner(
         &self,
         request: &ChatRequest,
         stream_tx: Option<ChunkSender>,
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<ChatResponse, ProviderError> {
+        self.chat_inner_metadata(request, stream_tx, cancel)
+            .await
+            .map(ProviderCompletion::into_response)
+    }
+
+    async fn chat_inner_metadata(
+        &self,
+        request: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<ProviderCompletion, ProviderError> {
         let body = request_body_with_ttl(request, self.cache_ttl)?;
         let mut pinned_endpoint: Option<(Url, Client)> = None;
         let mut attempt = 0_usize;
+        let mut total_attempts = 0_usize;
         let mut immediate_401_retry_used = false;
         let mut rotated_credential = None;
         let mut slept_for_429_cooldown = false;
+        let mut failed_credentials: Vec<zeroize::Zeroizing<String>> = Vec::new();
         let retry_window_started = Instant::now();
         loop {
             ensure_not_cancelled(cancel.as_ref())?;
+            let excluded_keys = failed_credentials
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>();
             let credential = self
                 .select_credential(
                     &mut rotated_credential,
                     &mut slept_for_429_cooldown,
                     Duration::from_millis(50),
+                    &excluded_keys,
                     cancel.as_ref(),
                 )
                 .await?;
-            let result = if let Some(cancel) = cancel.as_ref() {
-                let mut rx = cancel.clone();
-                tokio::select! {
-                    biased;
-                    Ok(_) = rx.wait_for(|cancelled| *cancelled) => {
-                        return Err(ProviderError::Cancelled(
-                            "provider turn cancelled during request".to_owned(),
-                        ));
-                    }
-                    result = self.send_once(
-                        &request.model,
-                        &body,
-                        credential.as_deref().map(String::as_str),
-                        stream_tx.clone(),
-                        immediate_401_retry_used,
-                        &mut pinned_endpoint,
-                    ) => result,
-                }
-            } else {
-                self.send_once(
+            drop(excluded_keys);
+            total_attempts = total_attempts.saturating_add(1);
+            let result = self
+                .send_once_cancellable(
                     &request.model,
                     &body,
                     credential.as_deref().map(String::as_str),
                     stream_tx.clone(),
                     immediate_401_retry_used,
                     &mut pinned_endpoint,
+                    cancel.as_ref(),
                 )
-                .await
-            };
+                .await;
             let failure = match result {
                 Ok(response) => return Ok(response),
                 Err(failure) => failure,
@@ -506,17 +659,27 @@ impl AnthropicProvider {
                 )
                 .await?
             {
+                if let Some(rejected) = credential.as_ref() {
+                    failed_credentials.push(rejected.clone());
+                }
                 rotated_credential = Some(fresh);
                 continue;
             }
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                match self.handle_pooled_auth_failure(
+                    status,
+                    error,
+                    credential,
+                    total_attempts,
+                    &mut failed_credentials,
+                ) {
+                    AuthFailureAction::Rotate => continue,
+                    AuthFailureAction::Fatal(error) => return Err(error),
+                }
+            }
             let content_type = failure.content_type.as_deref();
-            let stop_retrying = self.should_stop_retrying(
-                status,
-                content_type,
-                &failure.body,
-                attempt,
-                credential.as_deref().map(String::as_str),
-            );
+            let stop_retrying =
+                self.should_stop_retrying(status, content_type, &failure.body, attempt);
             if stop_retrying || live_retry_budget_exhausted(attempt, retry_window_started) {
                 return Err(error);
             }
@@ -539,35 +702,17 @@ impl AnthropicProvider {
             else {
                 return Err(error);
             };
-            if status == StatusCode::TOO_MANY_REQUESTS
-                && let Some(key) = credential.as_deref()
-            {
-                let long_first_429 = attempt == 0
-                    && error
-                        .retry_after()
-                        .is_some_and(|reset| reset > LIVE_RETRY_WAIT_CAP);
-                if long_first_429 {
-                    let cooldown = error.retry_after().unwrap_or(pool_cooldown);
-                    if self
-                        .pool
-                        .should_rotate_first_429(key, &self.endpoint, error.retry_after())
-                    {
-                        self.pool.mark_rate_limited(key, cooldown);
-                        tracing::warn!(
-                            provider = "anthropic",
-                            status = status.as_u16(),
-                            attempt,
-                            cooldown_ms = cooldown.as_millis(),
-                            "rotating to a fresh credential after long HTTP 429"
-                        );
-                        attempt = attempt.saturating_add(1);
-                        continue;
-                    }
-                    self.pool.mark_rate_limited(key, cooldown);
-                    return Err(error);
-                }
-                self.pool.mark_rate_limited(key, pool_cooldown);
-                slept_for_429_cooldown = true;
+            match self.throttle_action(
+                status,
+                error,
+                credential.as_deref().map(String::as_str),
+                &mut attempt,
+                pool_cooldown,
+                &mut slept_for_429_cooldown,
+            ) {
+                ThrottleAction::RotateNow => continue,
+                ThrottleAction::Fatal(error) => return Err(error),
+                ThrottleAction::RetryAfterSleep => {}
             }
             tracing::warn!(
                 provider = "anthropic",
@@ -580,6 +725,27 @@ impl AnthropicProvider {
             attempt = attempt.saturating_add(1);
         }
     }
+}
+
+/// How the retry loop proceeds after a pooled-credential HTTP 401/403.
+#[derive(Debug)]
+enum AuthFailureAction {
+    /// Exclude the failed credential and retry immediately with a distinct
+    /// pooled key (request-scoped HTTP 403).
+    Rotate,
+    /// Stop retrying and surface the authentication error to the caller.
+    Fatal(ProviderError),
+}
+
+/// How the retry loop proceeds after the HTTP 429 credential policy ran.
+#[derive(Debug)]
+enum ThrottleAction {
+    /// Keep the loop's default path: sleep the planned delay, then retry.
+    RetryAfterSleep,
+    /// Rotate to a fresh credential immediately without sleeping.
+    RotateNow,
+    /// Stop retrying and surface the throttling error to the caller.
+    Fatal(ProviderError),
 }
 
 /// Whether the hard in-call retry budget is exhausted for a call that started
@@ -635,6 +801,17 @@ impl LlmProvider for AnthropicProvider {
             .map_err(Into::into)
     }
 
+    async fn complete_metadata(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+    ) -> HermesResult<ProviderCompletion> {
+        reject_raw_video_parts(req)?;
+        self.chat_inner_metadata(req, stream_tx, None)
+            .await
+            .map_err(Into::into)
+    }
+
     async fn complete_with_cancellation(
         &self,
         req: &ChatRequest,
@@ -643,6 +820,18 @@ impl LlmProvider for AnthropicProvider {
     ) -> HermesResult<ChatResponse> {
         reject_raw_video_parts(req)?;
         self.chat_inner(req, stream_tx, Some(cancel))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn complete_with_cancellation_metadata(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<ProviderCompletion> {
+        reject_raw_video_parts(req)?;
+        self.chat_inner_metadata(req, stream_tx, Some(cancel))
             .await
             .map_err(Into::into)
     }
@@ -1187,7 +1376,15 @@ fn message_body(message: &Message) -> Result<WireMessage, ProviderError> {
     }
 }
 
+#[cfg(test)]
 fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, ProviderError> {
+    parse_response_metadata(default_model, value).map(ProviderCompletion::into_response)
+}
+
+fn parse_response_metadata(
+    default_model: &str,
+    value: &Value,
+) -> Result<ProviderCompletion, ProviderError> {
     let content = value
         .get("content")
         .and_then(Value::as_array)
@@ -1195,6 +1392,7 @@ fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, Pr
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
+    let mut metadata = CompletionMetadata::default();
     for block in content {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
@@ -1202,19 +1400,21 @@ fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, Pr
                     text.push_str(delta);
                 }
             }
-            Some("thinking") => {
-                if let Some(delta) = block.get("thinking").and_then(Value::as_str) {
-                    reasoning.push_str(delta);
-                }
-            }
-            Some("redacted_thinking") => {
-                if let Some(delta) = block
-                    .get("data")
-                    .or_else(|| block.get("thinking"))
+            Some("thinking" | "reasoning") => {
+                metadata.record_typed_reasoning(true);
+                if is_signed_thinking_block(block) {
+                    metadata.record_signed_thinking(true);
+                } else if let Some(delta) = block
+                    .get("thinking")
+                    .or_else(|| block.get("text"))
                     .and_then(Value::as_str)
                 {
                     reasoning.push_str(delta);
                 }
+            }
+            Some("redacted_thinking") => {
+                metadata.record_typed_reasoning(true);
+                metadata.record_signed_thinking(true);
             }
             Some("tool_use") => {
                 if tool_calls.len() >= MAX_PENDING_TOOL_CALLS {
@@ -1239,6 +1439,11 @@ fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, Pr
             _ => {}
         }
     }
+    if metadata.signed_thinking() {
+        // A signed block makes every typed block in this payload unsuitable
+        // for a plain reasoning field: the signature cannot survive the copy.
+        reasoning.clear();
+    }
     let reasoning_opt = if reasoning.is_empty() {
         None
     } else {
@@ -1254,12 +1459,15 @@ fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, Pr
         .and_then(Value::as_str)
         .unwrap_or(default_model)
         .to_owned();
-    Ok(ChatResponse {
-        message: Message::assistant(text, reasoning_opt, tool_calls),
-        usage: parse_anthropic_usage(value.get("usage")),
-        finish_reason,
-        model,
-    })
+    Ok(ProviderCompletion::with_metadata(
+        ChatResponse {
+            message: Message::assistant(text, reasoning_opt, tool_calls),
+            usage: parse_anthropic_usage(value.get("usage")),
+            finish_reason,
+            model,
+        },
+        metadata,
+    ))
 }
 
 fn parse_anthropic_usage(usage: Option<&Value>) -> TokenUsage {
@@ -1307,6 +1515,7 @@ struct BlockState {
     kind: BlockKind,
     closed: bool,
     has_initial_input: bool,
+    signed: bool,
 }
 
 impl BlockState {
@@ -1315,6 +1524,7 @@ impl BlockState {
             kind,
             closed: false,
             has_initial_input: false,
+            signed: false,
         }
     }
 }
@@ -1325,6 +1535,7 @@ struct AnthropicStreamState {
     reasoning: String,
     pending: BTreeMap<u64, PendingToolCall>,
     blocks: BTreeMap<u64, BlockState>,
+    metadata: CompletionMetadata,
     usage: TokenUsage,
     finish_reason: Option<String>,
     model: Option<String>,
@@ -1339,14 +1550,14 @@ struct AnthropicStreamContext<'a> {
     budget: StreamBudget,
 }
 
-async fn parse_stream(
+async fn parse_stream_metadata(
     default_model: &str,
     response: reqwest::Response,
     stream_tx: Option<ChunkSender>,
     credential: Option<&str>,
     timing: &ApiAttemptTiming,
-) -> Result<ChatResponse, ProviderError> {
-    parse_stream_with_limits(
+) -> Result<ProviderCompletion, ProviderError> {
+    parse_stream_with_limits_metadata(
         default_model,
         response,
         stream_tx,
@@ -1358,6 +1569,7 @@ async fn parse_stream(
     .await
 }
 
+#[cfg(test)]
 async fn parse_stream_with_limits(
     default_model: &str,
     response: reqwest::Response,
@@ -1367,6 +1579,28 @@ async fn parse_stream_with_limits(
     max_duration: Duration,
     max_lines: usize,
 ) -> Result<ChatResponse, ProviderError> {
+    parse_stream_with_limits_metadata(
+        default_model,
+        response,
+        stream_tx,
+        credential,
+        timing,
+        max_duration,
+        max_lines,
+    )
+    .await
+    .map(ProviderCompletion::into_response)
+}
+
+async fn parse_stream_with_limits_metadata(
+    default_model: &str,
+    response: reqwest::Response,
+    stream_tx: Option<ChunkSender>,
+    credential: Option<&str>,
+    timing: &ApiAttemptTiming,
+    max_duration: Duration,
+    max_lines: usize,
+) -> Result<ProviderCompletion, ProviderError> {
     let mut bytes = response.bytes_stream();
     let stream_deadline = tokio::time::Instant::now() + max_duration;
     let mut line_count = 0_usize;
@@ -1621,17 +1855,41 @@ async fn handle_content_block_start(
                 emit_chunk(context.sender, context.timing, text, None, false, None).await?;
             }
         }
-        Some("thinking") => {
-            state
-                .blocks
-                .insert(index, BlockState::new(BlockKind::Thinking));
-            if let Some(text) = block.get("thinking").and_then(Value::as_str)
+        Some("thinking" | "reasoning") => {
+            state.metadata.record_typed_reasoning(true);
+            let signed = is_signed_thinking_block(block);
+            if signed {
+                state.metadata.record_signed_thinking(true);
+            }
+            state.blocks.insert(
+                index,
+                BlockState {
+                    signed,
+                    ..BlockState::new(BlockKind::Thinking)
+                },
+            );
+            if !signed
+                && let Some(text) = block
+                    .get("thinking")
+                    .or_else(|| block.get("text"))
+                    .and_then(Value::as_str)
                 && !text.is_empty()
             {
                 context.budget.charge(text.len())?;
                 state.reasoning.push_str(text);
                 emit_chunk(context.sender, context.timing, "", Some(text), false, None).await?;
             }
+        }
+        Some("redacted_thinking") => {
+            state.metadata.record_typed_reasoning(true);
+            state.metadata.record_signed_thinking(true);
+            state.blocks.insert(
+                index,
+                BlockState {
+                    signed: true,
+                    ..BlockState::new(BlockKind::Thinking)
+                },
+            );
         }
         _ => {
             state
@@ -1662,7 +1920,8 @@ async fn handle_content_block_delta(
         }
         Some("thinking_delta") => {
             check_open_delta_block(state, index, BlockKind::Thinking)?;
-            if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+            let signed = state.blocks.get(&index).is_some_and(|block| block.signed);
+            if !signed && let Some(text) = delta.get("thinking").and_then(Value::as_str) {
                 context.budget.charge(text.len())?;
                 state.reasoning.push_str(text);
                 emit_chunk(context.sender, context.timing, "", Some(text), false, None).await?;
@@ -1670,6 +1929,10 @@ async fn handle_content_block_delta(
         }
         Some("signature_delta") => {
             check_open_delta_block(state, index, BlockKind::Thinking)?;
+            state.metadata.record_signed_thinking(true);
+            if let Some(block) = state.blocks.get_mut(&index) {
+                block.signed = true;
+            }
         }
         Some("input_json_delta") => {
             check_open_delta_block(state, index, BlockKind::ToolUse)?;
@@ -1743,7 +2006,8 @@ async fn finish_stream(
     state: AnthropicStreamState,
     sender: Option<&ChunkSender>,
     timing: &ApiAttemptTiming,
-) -> Result<ChatResponse, ProviderError> {
+) -> Result<ProviderCompletion, ProviderError> {
+    let mut state = state;
     if let Some((index, _)) = state.blocks.iter().find(|(_, block)| !block.closed) {
         return Err(protocol_violation(format!(
             "content block {index} was not closed before stream completion"
@@ -1791,17 +2055,30 @@ async fn finish_stream(
         state.finish_reason.as_deref(),
     )
     .await?;
+    let mut metadata = state.metadata;
+    if metadata.signed_thinking() {
+        state.reasoning.clear();
+    }
+    if timing.refusal_reason().is_some()
+        && state.content.trim().is_empty()
+        && !tool_calls.iter().any(|call| !call.name.trim().is_empty())
+    {
+        metadata.record_refusal_replaces_content();
+    }
     let reasoning_opt = if state.reasoning.is_empty() {
         None
     } else {
         Some(state.reasoning)
     };
-    Ok(ChatResponse {
-        message: Message::assistant(state.content, reasoning_opt, tool_calls),
-        usage: state.usage,
-        finish_reason,
-        model: state.model.unwrap_or_else(|| default_model.to_owned()),
-    })
+    Ok(ProviderCompletion::with_metadata(
+        ChatResponse {
+            message: Message::assistant(state.content, reasoning_opt, tool_calls),
+            usage: state.usage,
+            finish_reason,
+            model: state.model.unwrap_or_else(|| default_model.to_owned()),
+        },
+        metadata,
+    ))
 }
 
 fn merge_usage(mut current: TokenUsage, update: TokenUsage) -> TokenUsage {
@@ -1920,7 +2197,7 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        mock.keys.lock().unwrap().push(key);
+        mock.keys.lock().unwrap().push(key.clone());
         let status = mock
             .replies
             .lock()
@@ -1928,9 +2205,12 @@ mod tests {
             .pop_front()
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body = if status == StatusCode::OK {
-            MESSAGE_BODY
+            MESSAGE_BODY.to_owned()
+        } else if status == StatusCode::FORBIDDEN {
+            // Echo the credential so tests can prove provider errors redact it.
+            format!("rejected {key}")
         } else {
-            "rejected"
+            "rejected".to_owned()
         };
         (status, [("content-type", "application/json")], body)
     }
@@ -2807,32 +3087,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forbidden_static_credential_is_dead_without_relogin() {
-        let (server, base_url) = mock_pool(vec![StatusCode::FORBIDDEN]).await;
-        let provider = pool_provider(&base_url, &["key-1"]);
+    async fn forbidden_static_credential_rotates_without_poisoning_the_pool() {
+        const FIRST_KEY: &str = "key-1";
+        const SECOND_KEY: &str = "key-2";
+
+        let (server, base_url) =
+            mock_pool(vec![StatusCode::FORBIDDEN, StatusCode::OK, StatusCode::OK]).await;
+        let provider = pool_provider(&base_url, &[FIRST_KEY, SECOND_KEY]);
+
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+        let summary = provider.pool.summary();
+        assert_eq!(summary.dead, 0);
+        assert_eq!(summary.active, 2);
+
+        // The next request selects the first key again: the 403 only excluded
+        // it for the request that received it.
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+        assert_eq!(provider.pool.dead_count(), 0);
+
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], FIRST_KEY);
+        assert_eq!(keys[1], SECOND_KEY);
+        assert_eq!(keys[2], FIRST_KEY);
+    }
+
+    #[tokio::test]
+    async fn forbidden_errors_do_not_leak_pooled_credentials() {
+        const FIRST_KEY: &str = "key-1";
+        const SECOND_KEY: &str = "key-2";
+
+        let (server, base_url) =
+            mock_pool(vec![StatusCode::FORBIDDEN, StatusCode::FORBIDDEN]).await;
+        let provider = pool_provider(&base_url, &[FIRST_KEY, SECOND_KEY]);
 
         let error = chat(&provider).await.unwrap_err();
         assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
-        let summary = provider.pool.summary();
-        assert_eq!(summary.dead, 1);
-        assert!(!summary.relogin_required);
-        assert!(
-            !provider
-                .pool
-                .last_auth_error_of(0)
-                .unwrap()
-                .relogin_required
-        );
-
-        let error = chat(&provider).await.unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                ProviderError::Auth(message) if message.contains("disabled or revoked")
-            ),
-            "{error}"
-        );
-        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        let rendered = error.to_string();
+        assert!(!rendered.contains(FIRST_KEY), "{rendered}");
+        assert!(!rendered.contains(SECOND_KEY), "{rendered}");
+        assert_eq!(provider.pool.dead_count(), 0);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -3216,7 +3513,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_accepts_signature_delta_on_open_thinking_block() {
+    async fn stream_accepts_signature_delta_without_promoting_signed_thinking() {
         let events = [
             block_start(0, json!({"type": "thinking", "thinking": ""})),
             block_delta(
@@ -3231,7 +3528,8 @@ mod tests {
             json!({"type": "message_stop"}),
         ];
         let response = parse_sse_events(&events, None).await.unwrap();
-        assert_eq!(response.message.reasoning.as_deref(), Some("plan"));
+        assert_eq!(response.message.reasoning, None);
+        assert_eq!(response.message.content, "");
     }
 
     #[derive(Clone)]
@@ -3562,7 +3860,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_response_reads_redacted_thinking_data_with_thinking_fallback() {
+    fn unsigned_thinking_is_separated_before_history_normalization() {
+        let response = json!({
+            "model": "test-model",
+            "content": [
+                {"type": "thinking", "thinking": "private plan"},
+                {"type": "text", "text": "answer"}
+            ],
+            "stop_reason": "end_turn"
+        });
+        let parsed = parse_response_metadata("test-model", &response).unwrap();
+        assert_eq!(parsed.response.message.content, "answer");
+        assert_eq!(
+            parsed.response.message.reasoning.as_deref(),
+            Some("private plan")
+        );
+        assert!(parsed.metadata.typed_reasoning());
+        assert!(!parsed.metadata.signed_thinking());
+        assert!(!parsed.metadata.reasoning_promotion_veto());
+    }
+
+    #[test]
+    fn redacted_and_signed_thinking_blocks_are_vetoed_not_plain_reasoning() {
         let response = json!({
             "model": "test-model",
             "content": [
@@ -3573,12 +3892,12 @@ mod tests {
             ],
             "stop_reason": "end_turn"
         });
-        let parsed = parse_response("test-model", &response).unwrap();
-        assert_eq!(
-            parsed.message.reasoning.as_deref(),
-            Some("visible planopaque-datafallback-thinking")
-        );
-        assert_eq!(parsed.message.content, "answer");
+        let parsed = parse_response_metadata("test-model", &response).unwrap();
+        assert_eq!(parsed.response.message.reasoning, None);
+        assert_eq!(parsed.response.message.content, "answer");
+        assert!(parsed.metadata.typed_reasoning());
+        assert!(parsed.metadata.signed_thinking());
+        assert!(parsed.metadata.reasoning_promotion_veto());
     }
 
     #[tokio::test]

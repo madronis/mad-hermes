@@ -253,6 +253,12 @@ https://github.com/sigstore/cosign/releases or pass
     $zip = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
     try {
         $binaryEntries = 0
+        # Windows file names are case-insensitive: two entries that differ
+        # only in letter case extract to the same path, so the last writer
+        # would silently win. Every member is therefore tracked under its
+        # case-folded name and any case-colliding pair (for example
+        # 'hermes.exe' and 'HERMES.EXE') fails closed.
+        $seenMembers = @{}
         foreach ($entry in $zip.Entries) {
             $member = "$($entry.FullName)" -replace '\\', '/'
             # Every entry's stored Unix mode is inspected before the member
@@ -273,13 +279,18 @@ https://github.com/sigstore/cosign/releases or pass
             if (($entry.ExternalAttributes -band 0x400) -ne 0) {
                 throw "install.ps1: archive '${Archive}' contains a reparse-point member '$($entry.FullName)'"
             }
-            if ($AllowedMembers -contains $member) {
-                if ($member -eq $BinaryName) {
+            $memberKey = $member.ToLowerInvariant()
+            if ($seenMembers.ContainsKey($memberKey)) {
+                throw "install.ps1: archive '${Archive}' contains duplicate members '$($seenMembers[$memberKey])' and '$($entry.FullName)' that collide case-insensitively; Windows paths are case-insensitive, so refusing the ambiguous archive"
+            }
+            $seenMembers[$memberKey] = "$($entry.FullName)"
+            if ($AllowedMembers -ccontains $member) {
+                if ($member -ceq $BinaryName) {
                     $binaryEntries++
                 }
                 continue
             }
-            if ($member -like 'share/hermes/*') {
+            if ($member -clike 'share/hermes/*') {
                 if ($member -match '(^|/)\.\.(/|$)') {
                     throw "install.ps1: archive '${Archive}' contains an unsafe member path '$($entry.FullName)'"
                 }

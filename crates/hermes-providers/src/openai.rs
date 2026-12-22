@@ -14,7 +14,7 @@ use url::Url;
 use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
-use crate::diagnostics::{ApiAttemptTiming, FirstOutputKind};
+use crate::diagnostics::{ApiAttemptTiming, FirstOutputKind, is_refusal_finish};
 use crate::failure::{is_cdn_error_page, should_fast_retry_cdn_error};
 use crate::fast_mode::resolve_service_tier_eligibility;
 use crate::llm_http_response::{LlmHttpResponseObserver, notify_llm_http_response};
@@ -22,9 +22,13 @@ use crate::pool::{
     CredentialPool, LIVE_RETRY_WAIT_CAP, RetryConfig, compute_backoff, is_retryable_status,
     retry_after_delay,
 };
+use crate::reasoning::{
+    coerce_content_text, has_kept_tool_call, merge_reasoning_text, recovered_refusal,
+    strip_refusal_copy, typed_block_reasoning,
+};
 use crate::types::{
-    ChatRequest, ChatResponse, ChunkSender, LlmProvider, ProviderError, StreamChunk, ToolChoice,
-    normalized_reasoning_effort,
+    ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, ProviderCompletion,
+    ProviderError, StreamChunk, ToolChoice, normalized_reasoning_effort,
 };
 use crate::{
     MAX_PENDING_TOOL_CALLS, MAX_SSE_ACCUMULATED_BYTES, MAX_SSE_BUFFER_BYTES,
@@ -213,7 +217,7 @@ impl OpenAiCompatibleProvider {
         stream_tx: Option<ChunkSender>,
         auth_after_rotation: bool,
         resolution: &mut Option<EndpointResolution>,
-    ) -> Result<ChatResponse, AttemptFailure> {
+    ) -> Result<ProviderCompletion, AttemptFailure> {
         let timing = ApiAttemptTiming::new(&self.name, model, streaming);
         let result = self
             .send_once_inner(
@@ -248,7 +252,7 @@ impl OpenAiCompatibleProvider {
         stream_tx: Option<ChunkSender>,
         timing: &ApiAttemptTiming,
         resolution: &mut Option<EndpointResolution>,
-    ) -> Result<ChatResponse, AttemptFailure> {
+    ) -> Result<ProviderCompletion, AttemptFailure> {
         let active_credential = credential.filter(|value| !value.is_empty());
         // Resolve and pin the endpoint with this attempt's own credential,
         // so credential-bearing SSRF, TLS, and host-isolation checks always
@@ -289,6 +293,7 @@ impl OpenAiCompatibleProvider {
             request = request.bearer_auth(credential);
         }
         let request_started = Instant::now();
+        timing.mark_dispatched_at(request_started);
         let response = send_request_with_timeout(request, |error| {
             transport_error(
                 &format!("{} request failed: {}", self.name, error.without_url()),
@@ -335,16 +340,16 @@ impl OpenAiCompatibleProvider {
             });
         }
         if streaming {
-            parse_stream(model, response, stream_tx, active_credential, timing)
+            parse_stream_metadata(model, response, stream_tx, active_credential, timing)
                 .await
                 .map_err(AttemptFailure::from_error)
         } else {
             let value = read_bounded_json(response, "OpenAI", active_credential, timing)
                 .await
                 .map_err(AttemptFailure::from_error)?;
-            let parsed = parse_response(model, &value);
-            if let Ok(response) = &parsed {
-                timing.response_output(response);
+            let parsed = parse_response_metadata(model, &value);
+            if let Ok(completion) = &parsed {
+                timing.response_output(&completion.response);
             }
             if value
                 .pointer("/choices/0/message/refusal")
@@ -435,13 +440,24 @@ impl OpenAiCompatibleProvider {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn chat_inner(
         &self,
         request: &ChatRequest,
         stream_tx: Option<ChunkSender>,
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<ChatResponse, ProviderError> {
+        self.chat_inner_metadata(request, stream_tx, cancel)
+            .await
+            .map(ProviderCompletion::into_response)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn chat_inner_metadata(
+        &self,
+        request: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<ProviderCompletion, ProviderError> {
         let mut body = request_body(request)?;
         apply_service_tier(
             &mut body,
@@ -558,18 +574,28 @@ impl OpenAiCompatibleProvider {
             }
 
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                if let Some(key) = credential.as_deref() {
-                    let reason =
-                        format!("provider rejected credential with HTTP {}", status.as_u16());
-                    if self.credential_reload.is_some() {
-                        self.pool.mark_rate_limited(
-                            key,
-                            auth_rejection_cooldown(advertised_retry_after),
-                        );
-                    } else {
-                        let relogin_required = status == StatusCode::UNAUTHORIZED;
-                        let _ = self.pool.mark_dead_by_key(key, &reason, relogin_required);
+                if status == StatusCode::UNAUTHORIZED {
+                    if let Some(key) = credential.as_deref() {
+                        let reason =
+                            format!("provider rejected credential with HTTP {}", status.as_u16());
+                        if self.credential_reload.is_some() {
+                            self.pool.mark_rate_limited(
+                                key,
+                                auth_rejection_cooldown(advertised_retry_after),
+                            );
+                        } else {
+                            let _ = self.pool.mark_dead_by_key(key, &reason, true);
+                        }
                     }
+                } else {
+                    // A 403 is request-scoped (model, organization, permission,
+                    // or policy) far more often than it is a revoked key. Keep
+                    // the pooled credential selectable for later requests and
+                    // only avoid it within this request's rotation.
+                    tracing::warn!(
+                        provider = %self.name,
+                        "request-scoped HTTP 403 did not poison the pooled credential"
+                    );
                 }
                 if let Some(key) = credential {
                     failed_credentials.push(key);
@@ -712,6 +738,16 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .map_err(Into::into)
     }
 
+    async fn complete_metadata(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+    ) -> HermesResult<ProviderCompletion> {
+        self.chat_inner_metadata(req, stream_tx, None)
+            .await
+            .map_err(Into::into)
+    }
+
     async fn complete_with_cancellation(
         &self,
         req: &ChatRequest,
@@ -719,6 +755,17 @@ impl LlmProvider for OpenAiCompatibleProvider {
         cancel: watch::Receiver<bool>,
     ) -> HermesResult<ChatResponse> {
         self.chat_inner(req, stream_tx, Some(cancel))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn complete_with_cancellation_metadata(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<ProviderCompletion> {
+        self.chat_inner_metadata(req, stream_tx, Some(cancel))
             .await
             .map_err(Into::into)
     }
@@ -941,31 +988,125 @@ fn is_google_thought_delta(obj: &Value) -> bool {
     extra.get("thought") == Some(&Value::Bool(true))
 }
 
-fn route_google_thought(
-    obj: &Value,
-    content: String,
-    reasoning: Option<String>,
-) -> (String, Option<String>) {
-    if !content.is_empty() && is_google_thought_delta(obj) {
-        let mut combined = reasoning.unwrap_or_default();
-        combined.push_str(&content);
-        return (String::new(), Some(combined));
-    }
-    (content, reasoning)
+fn nonblank_refusal(obj: &Value) -> Option<&str> {
+    obj.get("refusal")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
 }
 
+fn content_is_refusal(obj: &Value, content: &str) -> bool {
+    nonblank_refusal(obj).is_some_and(|refusal| refusal.trim() == content.trim())
+}
+
+/// A content payload split into visible answer text and Google thought text.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GoogleContent {
+    content: String,
+    thought: String,
+    thought_marked: bool,
+}
+
+/// Return whether a content part itself carries a Google thought marker.
+fn is_google_thought_part(part: &Value) -> bool {
+    part.get("thought") == Some(&Value::Bool(true)) || is_google_thought_delta(part)
+}
+
+/// Split a content payload into visible answer text and Google thought text.
+///
+/// A message or delta marked as a thought is entirely thought. Otherwise each
+/// text part carrying its own marker is thought and every remaining part is
+/// visible answer text. Both sides are decoded with [`coerce_content_text`],
+/// which preserves part order and skips typed reasoning blocks.
+fn split_google_content(obj: &Value, raw_content: &Value) -> GoogleContent {
+    let whole_thought = is_google_thought_delta(obj);
+    let Some(parts) = raw_content.as_array() else {
+        let text = coerce_content_text(raw_content);
+        return if whole_thought {
+            GoogleContent {
+                content: String::new(),
+                thought: text,
+                thought_marked: true,
+            }
+        } else {
+            GoogleContent {
+                content: text,
+                thought: String::new(),
+                thought_marked: false,
+            }
+        };
+    };
+    let mut visible = Vec::new();
+    let mut thought = Vec::new();
+    let mut thought_marked = whole_thought;
+    for part in parts {
+        if whole_thought || is_google_thought_part(part) {
+            thought_marked = true;
+            thought.push(part.clone());
+        } else {
+            visible.push(part.clone());
+        }
+    }
+    GoogleContent {
+        content: coerce_content_text(&Value::Array(visible)),
+        thought: coerce_content_text(&Value::Array(thought)),
+        thought_marked,
+    }
+}
+
+/// Drop content that merely repeats the delta's structured refusal.
+fn without_refusal_copy(obj: &Value, content: String) -> String {
+    if content.is_empty() || content_is_refusal(obj, &content) {
+        String::new()
+    } else {
+        content
+    }
+}
+
+/// Merge thought text onto a prior reasoning carrier unless it repeats the
+/// delta's structured refusal.
+fn merge_thought_text(obj: &Value, prior: Option<String>, thought: &str) -> Option<String> {
+    if thought.is_empty() || content_is_refusal(obj, thought) {
+        return prior;
+    }
+    merge_reasoning_text(prior, thought)
+}
+
+#[cfg(test)]
 fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, ProviderError> {
+    parse_response_metadata(default_model, value).map(ProviderCompletion::into_response)
+}
+
+fn parse_response_metadata(
+    default_model: &str,
+    value: &Value,
+) -> Result<ProviderCompletion, ProviderError> {
     let message = value
         .pointer("/choices/0/message")
         .ok_or_else(|| protocol_error("OpenAI response has no choices[0].message", None))?;
-    let content = parse_content(message.get("content"));
-    let reasoning = message
+    let raw_content = message.get("content").cloned().unwrap_or(Value::Null);
+    let mut metadata = CompletionMetadata::default();
+    metadata.record_content_blocks(&raw_content);
+    let GoogleContent {
+        content: visible_content,
+        thought,
+        thought_marked,
+    } = split_google_content(message, &raw_content);
+    let separate_reasoning = message
         .get("reasoning_content")
         .or_else(|| message.get("reasoning"))
         .and_then(Value::as_str)
         .map(str::to_owned)
         .filter(|text| !text.is_empty());
-    let (content, reasoning) = route_google_thought(message, content, reasoning);
+    metadata.record_separate_reasoning(separate_reasoning.is_some());
+    let typed_reasoning = typed_block_reasoning(&raw_content, false);
+    let reasoning =
+        separate_reasoning.or_else(|| (!typed_reasoning.is_empty()).then_some(typed_reasoning));
+    if thought_marked {
+        metadata.record_google_thought();
+    }
+    let mut content = without_refusal_copy(message, visible_content);
+    let mut reasoning = merge_thought_text(message, reasoning, &thought);
+
     let mut pending = BTreeMap::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         if calls.len() > MAX_PENDING_TOOL_CALLS {
@@ -977,11 +1118,43 @@ fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, Pr
             accumulate_tool_call(&mut pending, position as u64, call, None)?;
         }
     }
-    let finish_reason = if message
-        .get("refusal")
-        .and_then(Value::as_str)
-        .is_some_and(|text| !text.is_empty())
-    {
+    let tool_calls = finish_tool_calls(pending);
+    let structured_refusal = nonblank_refusal(message);
+    if let Some(refusal) = structured_refusal {
+        // A refusal can be split from the text it duplicates: a thought part
+        // may arrive in `content` while the terminal refusal arrives in its
+        // own field. Compare the completed carriers, not just one part, so a
+        // duplicated refusal never survives as visible text or reasoning.
+        content = strip_refusal_copy(&content, refusal);
+        if let Some(existing) = reasoning.take() {
+            let stripped = strip_refusal_copy(&existing, refusal);
+            reasoning = (!stripped.is_empty()).then_some(stripped);
+        }
+    }
+    let has_kept_call = has_kept_tool_call(&tool_calls);
+    // Thought-flagged content is not visible, so it cannot stop a structured
+    // refusal from being the whole reply. A genuine thought that arrived beside
+    // the refusal stays reasoning; only the refusal text itself is discarded.
+    let refusal_replaces_content =
+        recovered_refusal(&raw_content, structured_refusal, has_kept_call).is_some()
+            || (metadata.google_thought() && structured_refusal.is_some() && !has_kept_call);
+    if refusal_replaces_content {
+        // The refusal is a terminal signal, not visible assistant content.
+        // Callers decide what to persist; keeping the response content empty
+        // preserves the refusal-only contract for every existing consumer.
+        metadata.record_refusal_replaces_content();
+        content.clear();
+        if !metadata.google_thought()
+            && metadata.typed_reasoning()
+            && !metadata.separate_reasoning()
+        {
+            // The transport replaced the content list with the refusal, so
+            // intake never saw its typed thinking. A separate reasoning field
+            // and Google thought text still survive.
+            reasoning = None;
+        }
+    }
+    let finish_reason = if structured_refusal.is_some() {
         "refusal".to_owned()
     } else {
         value
@@ -995,31 +1168,18 @@ fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, Pr
         .and_then(Value::as_str)
         .unwrap_or(default_model)
         .to_owned();
-    Ok(ChatResponse {
-        message: Message::assistant(content, reasoning, finish_tool_calls(pending)),
-        usage: value
-            .get("usage")
-            .and_then(parse_openai_usage_snapshot)
-            .unwrap_or_default(),
-        finish_reason,
-        model,
-    })
-}
-
-fn parse_content(content: Option<&Value>) -> String {
-    match content {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(blocks)) => blocks
-            .iter()
-            .filter_map(|block| {
-                block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .or_else(|| block.as_str())
-            })
-            .collect(),
-        _ => String::new(),
-    }
+    Ok(ProviderCompletion::with_metadata(
+        ChatResponse {
+            message: Message::assistant(content, reasoning, tool_calls),
+            usage: value
+                .get("usage")
+                .and_then(parse_openai_usage_snapshot)
+                .unwrap_or_default(),
+            finish_reason,
+            model,
+        },
+        metadata,
+    ))
 }
 
 const OPENAI_USAGE_COUNTER_PATHS: [&str; 10] = [
@@ -1121,9 +1281,12 @@ fn merge_openai_stream_usage(state: &mut OpenAiStreamState, update: &Value) {
 struct OpenAiStreamState {
     content: String,
     reasoning: String,
+    refusal: String,
     pending: BTreeMap<u64, PendingToolCall>,
+    metadata: CompletionMetadata,
     usage: TokenUsage,
     has_usage_snapshot: bool,
+    finish_reason: Option<String>,
     finished: bool,
     saw_terminal_event: bool,
 }
@@ -1135,14 +1298,14 @@ struct OpenAiStreamContext<'a> {
     budget: StreamBudget,
 }
 
-async fn parse_stream(
+async fn parse_stream_metadata(
     default_model: &str,
     response: reqwest::Response,
     stream_tx: Option<ChunkSender>,
     credential: Option<&str>,
     timing: &ApiAttemptTiming,
-) -> Result<ChatResponse, ProviderError> {
-    parse_stream_with_limits(
+) -> Result<ProviderCompletion, ProviderError> {
+    parse_stream_with_limits_metadata(
         default_model,
         response,
         stream_tx,
@@ -1154,6 +1317,7 @@ async fn parse_stream(
     .await
 }
 
+#[cfg(test)]
 async fn parse_stream_with_limits(
     default_model: &str,
     response: reqwest::Response,
@@ -1163,6 +1327,28 @@ async fn parse_stream_with_limits(
     max_duration: Duration,
     max_lines: usize,
 ) -> Result<ChatResponse, ProviderError> {
+    parse_stream_with_limits_metadata(
+        default_model,
+        response,
+        stream_tx,
+        credential,
+        timing,
+        max_duration,
+        max_lines,
+    )
+    .await
+    .map(ProviderCompletion::into_response)
+}
+
+async fn parse_stream_with_limits_metadata(
+    default_model: &str,
+    response: reqwest::Response,
+    stream_tx: Option<ChunkSender>,
+    credential: Option<&str>,
+    timing: &ApiAttemptTiming,
+    max_duration: Duration,
+    max_lines: usize,
+) -> Result<ProviderCompletion, ProviderError> {
     let mut bytes = response.bytes_stream();
     let stream_deadline = tokio::time::Instant::now() + max_duration;
     let mut line_count = 0_usize;
@@ -1266,42 +1452,94 @@ async fn handle_stream_line(
     if let Some(error) = value.get("error") {
         return Err(protocol_error(error.to_string(), context.credential));
     }
-    if value
-        .pointer("/choices/0/finish_reason")
-        .is_some_and(|reason| !reason.is_null())
+    if let Some(reason) = value.pointer("/choices/0/finish_reason")
+        && !reason.is_null()
     {
         state.saw_terminal_event = true;
+        if let Some(reason) = reason.as_str().filter(|reason| !reason.is_empty()) {
+            state.finish_reason = Some(reason.to_owned());
+        }
     }
     let Some(delta) = value.pointer("/choices/0/delta") else {
         stamp_finish_reason(&value, context.timing);
         return Ok(());
     };
-    let reasoning_delta = delta
+    let empty_content = Value::Null;
+    let raw_content = delta.get("content").unwrap_or(&empty_content);
+    state.metadata.record_content_blocks(raw_content);
+    let separate_reasoning = delta
         .get("reasoning_content")
         .or_else(|| delta.get("reasoning"))
         .and_then(Value::as_str)
         .map(str::to_owned)
         .filter(|text| !text.is_empty());
-    let (content_delta, reasoning_delta) =
-        route_google_thought(delta, parse_content(delta.get("content")), reasoning_delta);
-    if !content_delta.is_empty() {
-        context.timing.first_output(FirstOutputKind::Text);
-        context.budget.charge(content_delta.len())?;
-        state.content.push_str(&content_delta);
-        emit_chunk(context.sender, context.timing, &content_delta, None, false).await?;
+    state
+        .metadata
+        .record_separate_reasoning(separate_reasoning.is_some());
+    let typed_reasoning = typed_block_reasoning(raw_content, false);
+    let base_reasoning =
+        separate_reasoning.or_else(|| (!typed_reasoning.is_empty()).then_some(typed_reasoning));
+    let GoogleContent {
+        content: visible_delta,
+        thought,
+        thought_marked,
+    } = split_google_content(delta, raw_content);
+    if thought_marked {
+        state.metadata.record_google_thought();
     }
-    if delta
+    let content_delta = without_refusal_copy(delta, visible_delta);
+    let reasoning_delta = merge_thought_text(delta, base_reasoning, &thought);
+    let refusal_fragment = delta
         .get("refusal")
         .and_then(Value::as_str)
-        .is_some_and(|text| !text.is_empty())
-    {
+        .filter(|text| !text.is_empty());
+    // Refusal mode engages the moment a chunk carries a structured refusal,
+    // follows an already-accumulated refusal, or follows a refusal finish
+    // reason. A refusal is terminal: it is never assistant text and never
+    // replayable reasoning, so a refusal-mode chunk still accumulates its
+    // carriers for the terminal completion but never emits live TextDelta or
+    // ReasoningDelta events. Text or thought flushed before the first refusal
+    // signal cannot be un-sent without buffering the entire stream; the
+    // terminal completion strips any copy of the refusal from both carriers.
+    let refusal_mode = refusal_fragment.is_some()
+        || !state.refusal.is_empty()
+        || state
+            .finish_reason
+            .as_deref()
+            .is_some_and(is_refusal_finish);
+    if !content_delta.is_empty() {
+        context.budget.charge(content_delta.len())?;
+        state.content.push_str(&content_delta);
+        if !refusal_mode {
+            context.timing.first_output(FirstOutputKind::Text);
+            emit_chunk(
+                context.sender,
+                context.timing,
+                &content_delta,
+                None,
+                false,
+                None,
+            )
+            .await?;
+        }
+    }
+    if let Some(refusal) = refusal_fragment {
+        // A structured refusal can arrive split from the thought or answer
+        // text it duplicates. Keep the accumulated refusal so finish_stream
+        // can compare both finalized carriers, and charge it against the
+        // stream budget like every other accumulated carrier so oversized
+        // refusal fragments fail closed instead of bypassing memory bounds.
+        context.budget.charge(refusal.len())?;
+        state.refusal.push_str(refusal);
         context.timing.refusal_finish("refusal");
     }
     if let Some(text) = reasoning_delta.as_deref().filter(|text| !text.is_empty()) {
-        context.timing.first_output(FirstOutputKind::Reasoning);
         context.budget.charge(text.len())?;
         state.reasoning.push_str(text);
-        emit_chunk(context.sender, context.timing, "", Some(text), false).await?;
+        if !refusal_mode {
+            context.timing.first_output(FirstOutputKind::Reasoning);
+            emit_chunk(context.sender, context.timing, "", Some(text), false, None).await?;
+        }
     }
     if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
         if calls.iter().any(tool_call_delta_has_output) {
@@ -1361,23 +1599,59 @@ async fn finish_stream(
     state: OpenAiStreamState,
     sender: Option<&ChunkSender>,
     timing: &ApiAttemptTiming,
-) -> Result<ChatResponse, ProviderError> {
-    emit_chunk(sender, timing, "", None, true).await?;
-    let reasoning_opt = if state.reasoning.is_empty() {
+) -> Result<ProviderCompletion, ProviderError> {
+    let finish_reason = timing
+        .refusal_reason()
+        .or_else(|| state.finish_reason.clone())
+        .unwrap_or_default();
+    emit_chunk(sender, timing, "", None, true, Some(finish_reason.as_str())).await?;
+    let mut metadata = state.metadata;
+    let mut content = state.content;
+    let mut reasoning = state.reasoning;
+    let has_kept_call = state
+        .pending
+        .values()
+        .any(|call| !call.name.trim().is_empty());
+    let refusal_active = timing.refusal_reason().is_some() || is_refusal_finish(&finish_reason);
+    if refusal_active {
+        // A structured refusal can arrive in a later delta than the thought or
+        // answer text it duplicates. `handle_stream_line` never emits live
+        // TextDelta or ReasoningDelta on a chunk that carries or follows a
+        // refusal signal, but text or thought flushed before that first
+        // signal cannot be un-sent without buffering the entire stream.
+        // Compare the accumulated refusal with both finalized carriers so the
+        // terminal completion — the replayable truth — never retains a
+        // duplicated refusal.
+        if !state.refusal.trim().is_empty() {
+            content = strip_refusal_copy(&content, &state.refusal);
+            reasoning = strip_refusal_copy(&reasoning, &state.refusal);
+        }
+        if content.trim().is_empty() && !has_kept_call {
+            metadata.record_refusal_replaces_content();
+            if !metadata.google_thought() && !metadata.separate_reasoning() {
+                // Typed thinking in content the transport replaced with a
+                // refusal must not survive replay. Google thought text and a
+                // separate reasoning field do survive beside the refusal.
+                reasoning.clear();
+            }
+        }
+    }
+    let signed_only =
+        metadata.signed_thinking() && !metadata.separate_reasoning() && !metadata.google_thought();
+    let reasoning_opt = if reasoning.is_empty() || signed_only {
         None
     } else {
-        Some(state.reasoning)
+        Some(reasoning)
     };
-    Ok(ChatResponse {
-        message: Message::assistant(
-            state.content,
-            reasoning_opt,
-            finish_tool_calls(state.pending),
-        ),
-        usage: state.usage,
-        finish_reason: timing.refusal_reason().unwrap_or_else(|| "stop".to_owned()),
-        model: default_model.to_owned(),
-    })
+    Ok(ProviderCompletion::with_metadata(
+        ChatResponse {
+            message: Message::assistant(content, reasoning_opt, finish_tool_calls(state.pending)),
+            usage: state.usage,
+            finish_reason,
+            model: default_model.to_owned(),
+        },
+        metadata,
+    ))
 }
 
 fn accumulate_tool_call(
@@ -1454,6 +1728,7 @@ async fn emit_chunk(
     delta: &str,
     reasoning: Option<&str>,
     done: bool,
+    finish_reason: Option<&str>,
 ) -> Result<(), ProviderError> {
     if !delta.is_empty() {
         send_stream_chunk(sender, StreamChunk::TextDelta(delta.to_owned())).await?;
@@ -1464,13 +1739,11 @@ async fn emit_chunk(
         send_stream_chunk(sender, StreamChunk::ReasoningDelta(text.to_owned())).await?;
     }
     if done {
-        send_stream_chunk(
-            sender,
-            StreamChunk::Done {
-                finish_reason: timing.refusal_reason().unwrap_or_else(|| "stop".to_owned()),
-            },
-        )
-        .await?;
+        let finish_reason = finish_reason
+            .map(str::to_owned)
+            .or_else(|| timing.refusal_reason())
+            .unwrap_or_default();
+        send_stream_chunk(sender, StreamChunk::Done { finish_reason }).await?;
     }
     Ok(())
 }
@@ -1953,6 +2226,341 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stream_retains_signed_google_veto_until_finish() {
+        let timing = ApiAttemptTiming::new("openai-test", "test-model", true);
+        let mut state = OpenAiStreamState::default();
+        let mut context = OpenAiStreamContext {
+            sender: None,
+            credential: None,
+            timing: &timing,
+            budget: StreamBudget::new(MAX_SSE_ACCUMULATED_BYTES, MAX_PENDING_TOOL_CALLS),
+        };
+        let line = format!(
+            "data: {}",
+            json!({
+                "choices": [{
+                    "delta": {
+                        "content": [
+                            {"type": "thinking", "thinking": "signed plan", "signature": "SIG"},
+                            {"type": "text", "text": "private thought"}
+                        ],
+                        "extra_content": {"google": {"thought": true}}
+                    }
+                }]
+            })
+        );
+        handle_stream_line(&line, &mut state, &mut context)
+            .await
+            .unwrap();
+        assert_eq!(state.content, "");
+        assert_eq!(state.reasoning, "private thought");
+        assert!(state.metadata.typed_reasoning());
+        assert!(state.metadata.signed_thinking());
+        assert!(state.metadata.google_thought());
+
+        let completion = finish_stream("test-model", state, None, &timing)
+            .await
+            .unwrap();
+        assert_eq!(completion.response.message.content, "");
+        assert_eq!(
+            completion.response.message.reasoning.as_deref(),
+            Some("private thought")
+        );
+        assert!(completion.metadata.reasoning_promotion_veto());
+    }
+
+    #[tokio::test]
+    async fn split_google_thought_refusal_never_survives_in_final_reasoning() {
+        let timing = ApiAttemptTiming::new("openai-test", "test-model", true);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut state = OpenAiStreamState::default();
+        let mut context = OpenAiStreamContext {
+            sender: Some(&tx),
+            credential: None,
+            timing: &timing,
+            budget: StreamBudget::new(MAX_SSE_ACCUMULATED_BYTES, MAX_PENDING_TOOL_CALLS),
+        };
+        let refusal = "I cannot assist with that.";
+        for event in [
+            json!({"choices": [{"delta": {
+                "content": refusal,
+                "extra_content": {"google": {"thought": true}}
+            }}]}),
+            json!({"choices": [{"delta": {"refusal": refusal}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ] {
+            let line = format!("data: {event}");
+            handle_stream_line(&line, &mut state, &mut context)
+                .await
+                .unwrap();
+        }
+        assert_eq!(state.content, "");
+        assert_eq!(state.reasoning, refusal);
+        assert_eq!(state.refusal, refusal);
+        assert!(state.metadata.google_thought());
+
+        let completion = finish_stream("test-model", state, Some(&tx), &timing)
+            .await
+            .unwrap();
+        assert_eq!(completion.response.message.content, "");
+        assert_eq!(completion.response.message.reasoning, None);
+        assert_eq!(completion.response.finish_reason, "refusal");
+        assert!(completion.metadata.refusal_replaces_content());
+
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        // The thought delta is flushed before any refusal signal exists and
+        // cannot be un-sent; the chunk carrying the refusal and every chunk
+        // after it emit nothing, and the terminal event names the refusal.
+        assert_eq!(
+            events,
+            vec![
+                StreamChunk::ReasoningDelta(refusal.to_owned()),
+                StreamChunk::Done {
+                    finish_reason: "refusal".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn split_structured_refusal_never_survives_in_visible_content() {
+        let timing = ApiAttemptTiming::new("openai-test", "test-model", true);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut state = OpenAiStreamState::default();
+        let mut context = OpenAiStreamContext {
+            sender: Some(&tx),
+            credential: None,
+            timing: &timing,
+            budget: StreamBudget::new(MAX_SSE_ACCUMULATED_BYTES, MAX_PENDING_TOOL_CALLS),
+        };
+        let refusal = "I cannot assist with that.";
+        for event in [
+            json!({"choices": [{"delta": {"content": refusal}}]}),
+            json!({"choices": [{"delta": {"refusal": refusal}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ] {
+            let line = format!("data: {event}");
+            handle_stream_line(&line, &mut state, &mut context)
+                .await
+                .unwrap();
+        }
+        assert_eq!(state.content, refusal);
+        assert_eq!(state.reasoning, "");
+
+        let completion = finish_stream("test-model", state, Some(&tx), &timing)
+            .await
+            .unwrap();
+        assert_eq!(completion.response.message.content, "");
+        assert_eq!(completion.response.message.reasoning, None);
+        assert_eq!(completion.response.finish_reason, "refusal");
+        assert!(completion.metadata.refusal_replaces_content());
+
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        // The answer-text delta is flushed before any refusal signal exists
+        // and cannot be un-sent; the chunk carrying the refusal and every
+        // chunk after it emit nothing, and the terminal event names the
+        // refusal instead of a false success.
+        assert_eq!(
+            events,
+            vec![
+                StreamChunk::TextDelta(refusal.to_owned()),
+                StreamChunk::Done {
+                    finish_reason: "refusal".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_chunk_never_emits_duplicates_carried_on_the_same_chunk() {
+        let timing = ApiAttemptTiming::new("openai-test", "test-model", true);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut state = OpenAiStreamState::default();
+        let mut context = OpenAiStreamContext {
+            sender: Some(&tx),
+            credential: None,
+            timing: &timing,
+            budget: StreamBudget::new(MAX_SSE_ACCUMULATED_BYTES, MAX_PENDING_TOOL_CALLS),
+        };
+        let refusal = "I cannot assist with that.";
+        for event in [
+            // Content and reasoning duplicate the refusal on the very chunk
+            // that carries the structured refusal field.
+            json!({"choices": [{"delta": {
+                "content": refusal,
+                "reasoning": refusal,
+                "refusal": refusal
+            }}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "refusal"}]}),
+        ] {
+            let line = format!("data: {event}");
+            handle_stream_line(&line, &mut state, &mut context)
+                .await
+                .unwrap();
+        }
+        assert_eq!(state.content, "");
+        assert_eq!(state.refusal, refusal);
+
+        let completion = finish_stream("test-model", state, Some(&tx), &timing)
+            .await
+            .unwrap();
+        assert_eq!(completion.response.message.content, "");
+        assert_eq!(completion.response.message.reasoning, None);
+        assert_eq!(completion.response.finish_reason, "refusal");
+        assert!(completion.metadata.refusal_replaces_content());
+
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        // Zero duplicate refusal text leaks via TextDelta or ReasoningDelta,
+        // and the terminal event carries the refusal finish reason.
+        assert_eq!(
+            events,
+            vec![StreamChunk::Done {
+                finish_reason: "refusal".to_owned(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_finish_reason_suppresses_live_text_on_the_terminating_chunk() {
+        let timing = ApiAttemptTiming::new("openai-test", "test-model", true);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut state = OpenAiStreamState::default();
+        let mut context = OpenAiStreamContext {
+            sender: Some(&tx),
+            credential: None,
+            timing: &timing,
+            budget: StreamBudget::new(MAX_SSE_ACCUMULATED_BYTES, MAX_PENDING_TOOL_CALLS),
+        };
+        let refusal = "I cannot assist with that.";
+        // A provider can deliver the refusal text as plain content on the
+        // very chunk that terminates with a refusal finish reason and no
+        // structured refusal field. The text must never reach the stream
+        // channel, and the terminal completion keeps the provider's own
+        // carriers while naming the refusal instead of a false success.
+        let event = json!({"choices": [{
+            "delta": {"content": refusal},
+            "finish_reason": "content_filter"
+        }]});
+        let line = format!("data: {event}");
+        handle_stream_line(&line, &mut state, &mut context)
+            .await
+            .unwrap();
+        assert_eq!(state.content, refusal);
+        assert_eq!(state.refusal, "");
+
+        let completion = finish_stream("test-model", state, Some(&tx), &timing)
+            .await
+            .unwrap();
+        assert_eq!(completion.response.message.content, refusal);
+        assert_eq!(completion.response.finish_reason, "content_filter");
+
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            vec![StreamChunk::Done {
+                finish_reason: "content_filter".to_owned(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn chunks_following_a_refusal_never_emit_text_or_reasoning() {
+        let timing = ApiAttemptTiming::new("openai-test", "test-model", true);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut state = OpenAiStreamState::default();
+        let mut context = OpenAiStreamContext {
+            sender: Some(&tx),
+            credential: None,
+            timing: &timing,
+            budget: StreamBudget::new(MAX_SSE_ACCUMULATED_BYTES, MAX_PENDING_TOOL_CALLS),
+        };
+        let refusal = "I cannot assist with that.";
+        for event in [
+            json!({"choices": [{"delta": {"refusal": refusal}}]}),
+            // The provider repeats the refusal as answer text and as thought
+            // after the refusal has started; neither may reach the channel.
+            json!({"choices": [{"delta": {"content": refusal}}]}),
+            json!({"choices": [{"delta": {"reasoning": refusal}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "refusal"}]}),
+        ] {
+            let line = format!("data: {event}");
+            handle_stream_line(&line, &mut state, &mut context)
+                .await
+                .unwrap();
+        }
+        assert_eq!(state.refusal, refusal);
+
+        let completion = finish_stream("test-model", state, Some(&tx), &timing)
+            .await
+            .unwrap();
+        assert_eq!(completion.response.message.content, "");
+        assert_eq!(completion.response.message.reasoning, None);
+        assert_eq!(completion.response.finish_reason, "refusal");
+        assert!(completion.metadata.refusal_replaces_content());
+
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            vec![StreamChunk::Done {
+                finish_reason: "refusal".to_owned(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_refusal_stream_fails_closed_against_the_stream_budget() {
+        let timing = ApiAttemptTiming::new("openai-test", "test-model", true);
+        let mut state = OpenAiStreamState::default();
+        let mut context = OpenAiStreamContext {
+            sender: None,
+            credential: None,
+            timing: &timing,
+            budget: StreamBudget::new(MAX_SSE_ACCUMULATED_BYTES, MAX_PENDING_TOOL_CALLS),
+        };
+        let fragment = "a".repeat(MAX_SSE_ACCUMULATED_BYTES / 8);
+        let mut failure = None;
+        for index in 0..9 {
+            let event = json!({"choices": [{"delta": {"refusal": fragment}}]});
+            let line = format!("data: {event}");
+            if let Err(error) = handle_stream_line(&line, &mut state, &mut context).await {
+                failure = Some((index, error));
+                break;
+            }
+        }
+        let (index, error) = failure.expect("oversized refusal stream must fail closed");
+        assert_eq!(index, 8, "the ninth fragment must exceed the budget");
+        assert!(
+            matches!(&error, ProviderError::Protocol(message) if message.contains(&format!(
+                "exceeded maximum size of {MAX_SSE_ACCUMULATED_BYTES} bytes"
+            ))),
+            "{error}"
+        );
+        // The charge happens before accumulation, so the failing fragment is
+        // never retained and the refusal stays within the budget.
+        assert_eq!(state.refusal.len(), (MAX_SSE_ACCUMULATED_BYTES / 8) * 8);
+    }
+
     fn usage_after(updates: &[Value]) -> TokenUsage {
         let mut state = OpenAiStreamState::default();
         for update in updates {
@@ -2095,6 +2703,44 @@ mod tests {
         assert_eq!(response.usage.cache_write_tokens, 1_000_000);
     }
 
+    #[tokio::test]
+    async fn stream_preserves_true_finish_reason_or_leaves_it_empty() {
+        for (finish_reason, expected) in [(Some("length"), "length"), (None, "")] {
+            let delta = match finish_reason {
+                Some(reason) => {
+                    json!({"choices": [{"delta": {"content": "partial"}, "finish_reason": reason}]})
+                }
+                None => json!({"choices": [{"delta": {"content": "partial"}}]}),
+            };
+            let payload = format!("data: {delta}\n\ndata: [DONE]\n\n");
+            let stream = futures_util::stream::iter([Ok::<Vec<u8>, std::convert::Infallible>(
+                payload.into_bytes(),
+            )]);
+            let timing = ApiAttemptTiming::new("openai-test", "test-model", true);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let response = parse_stream_with_limits(
+                "test-model",
+                test_response(stream),
+                Some(tx),
+                None,
+                &timing,
+                Duration::from_secs(5),
+                100,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(response.finish_reason, expected, "{finish_reason:?}");
+            let mut done = None;
+            while let Some(chunk) = rx.recv().await {
+                if let StreamChunk::Done { finish_reason } = chunk {
+                    done = Some(finish_reason);
+                }
+            }
+            assert_eq!(done.as_deref(), Some(expected), "{finish_reason:?}");
+        }
+    }
+
     #[test]
     fn parse_response_enforces_max_pending_tool_calls() {
         let make_response = |count: usize| {
@@ -2125,6 +2771,176 @@ mod tests {
             matches!(&err, ProviderError::Protocol(message) if message.contains("256 tool calls")),
             "{err}"
         );
+    }
+
+    fn response_with_message(message: &Value, finish_reason: &str) -> Value {
+        json!({
+            "model": "test-model",
+            "choices": [{"message": message, "finish_reason": finish_reason}],
+        })
+    }
+
+    #[test]
+    fn typed_thinking_is_separated_before_history_normalization() {
+        let response = response_with_message(
+            &json!({
+                "content": [
+                    {"type": "thinking", "thinking": "private plan"},
+                    {"type": "text", "text": "answer"}
+                ]
+            }),
+            "stop",
+        );
+        let parsed = parse_response_metadata("test-model", &response).unwrap();
+        assert_eq!(parsed.response.message.content, "answer");
+        assert_eq!(
+            parsed.response.message.reasoning.as_deref(),
+            Some("private plan")
+        );
+        assert!(parsed.metadata.typed_reasoning());
+        assert!(!parsed.metadata.signed_thinking());
+        assert!(!parsed.metadata.reasoning_promotion_veto());
+    }
+
+    #[test]
+    fn signed_google_thought_keeps_veto_until_intake() {
+        let response = response_with_message(
+            &json!({
+                "content": [
+                    {"type": "thinking", "thinking": "signed plan", "signature": "SIG"},
+                    {"type": "text", "text": "private thought"}
+                ],
+                "reasoning_content": "kept notes ",
+                "extra_content": {"google": {"thought": true}}
+            }),
+            "stop",
+        );
+        let parsed = parse_response_metadata("test-model", &response).unwrap();
+        assert_eq!(parsed.response.message.content, "");
+        assert_eq!(
+            parsed.response.message.reasoning.as_deref(),
+            Some("kept notes private thought")
+        );
+        assert!(parsed.metadata.typed_reasoning());
+        assert!(parsed.metadata.signed_thinking());
+        assert!(parsed.metadata.google_thought());
+        assert!(parsed.metadata.separate_reasoning());
+        assert!(parsed.metadata.reasoning_promotion_veto());
+        assert!(!parsed.metadata.reasoning_promotion_allowed(true));
+    }
+
+    #[test]
+    fn google_thought_does_not_promote_a_duplicated_refusal() {
+        let delta = json!({
+            "content": "declined",
+            "refusal": "declined",
+            "extra_content": {"google": {"thought": true}}
+        });
+        let GoogleContent {
+            content,
+            thought,
+            thought_marked,
+        } = split_google_content(&delta, &delta["content"]);
+        assert!(thought_marked);
+        assert_eq!(content, "");
+        assert_eq!(thought, "declined");
+        assert_eq!(without_refusal_copy(&delta, content), "");
+        assert_eq!(
+            merge_thought_text(&delta, Some("kept ".to_owned()), &thought).as_deref(),
+            Some("kept ")
+        );
+        assert_eq!(merge_thought_text(&delta, None, &thought), None);
+    }
+
+    #[test]
+    fn mixed_google_thought_and_answer_preserves_visible_content() {
+        let response = response_with_message(
+            &json!({
+                "content": [
+                    {"type": "text", "text": "plan", "extra_content": {"google": {"thought": true}}},
+                    {"type": "text", "text": "answer"}
+                ]
+            }),
+            "stop",
+        );
+        let parsed = parse_response_metadata("test-model", &response).unwrap();
+        assert_eq!(parsed.response.message.content, "answer");
+        assert_eq!(parsed.response.message.reasoning.as_deref(), Some("plan"));
+        assert_eq!(parsed.response.finish_reason, "stop");
+        assert!(parsed.metadata.google_thought());
+    }
+
+    #[test]
+    fn google_thought_beside_a_refusal_stays_reasoning() {
+        let response = response_with_message(
+            &json!({
+                "content": [{"type": "text", "text": "secret plan"}],
+                "refusal": "I can't help with that.",
+                "extra_content": {"google": {"thought": true}}
+            }),
+            "stop",
+        );
+        let parsed = parse_response_metadata("test-model", &response).unwrap();
+        assert_eq!(parsed.response.message.content, "");
+        assert_eq!(
+            parsed.response.message.reasoning.as_deref(),
+            Some("secret plan")
+        );
+        assert!(parsed.metadata.refusal_replaces_content());
+    }
+
+    #[test]
+    fn structured_refusal_strips_a_duplicate_separate_reasoning_field() {
+        let refusal = "I cannot assist with that.";
+        let response = response_with_message(
+            &json!({
+                "content": "",
+                "reasoning_content": refusal,
+                "refusal": refusal
+            }),
+            "stop",
+        );
+        let parsed = parse_response_metadata("test-model", &response).unwrap();
+        assert_eq!(parsed.response.message.content, "");
+        assert_eq!(parsed.response.message.reasoning, None);
+        assert_eq!(parsed.response.finish_reason, "refusal");
+        assert!(parsed.metadata.refusal_replaces_content());
+        assert!(parsed.metadata.separate_reasoning());
+    }
+
+    #[test]
+    fn non_string_text_blocks_still_recover_a_structured_refusal() {
+        let response = response_with_message(
+            &json!({
+                "content": [{"type": "text", "text": null}],
+                "refusal": "I can't help with that."
+            }),
+            "stop",
+        );
+        let parsed = parse_response_metadata("test-model", &response).unwrap();
+        assert_eq!(parsed.response.message.content, "");
+        assert_eq!(parsed.response.finish_reason, "refusal");
+        assert!(parsed.metadata.refusal_replaces_content());
+    }
+
+    #[test]
+    fn a_kept_tool_call_keeps_text_beside_a_refusal_visible() {
+        let response = response_with_message(
+            &json!({
+                "content": [{"type": "text", "text": "partial"}],
+                "refusal": "I can't help with that.",
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "todo", "arguments": "{}"}
+                }]
+            }),
+            "tool_calls",
+        );
+        let parsed = parse_response_metadata("test-model", &response).unwrap();
+        assert_eq!(parsed.response.message.content, "partial");
+        assert_eq!(parsed.response.message.tool_calls.len(), 1);
+        assert!(!parsed.metadata.refusal_replaces_content());
     }
 
     #[test]
@@ -2361,32 +3177,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forbidden_static_credential_is_dead_without_relogin() {
-        let (server, base_url) = mock_pool(vec![StatusCode::FORBIDDEN]).await;
+    async fn forbidden_static_credential_is_not_poisoned_for_later_requests() {
+        let (server, base_url) = mock_pool(vec![StatusCode::FORBIDDEN, StatusCode::OK]).await;
         let provider = pool_provider(&base_url, &["key-1"]);
 
         let error = chat(&provider).await.unwrap_err();
         assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
         let summary = provider.pool.summary();
-        assert_eq!(summary.dead, 1);
+        assert_eq!(summary.dead, 0);
+        assert_eq!(summary.active, 1);
         assert!(!summary.relogin_required);
-        assert!(
-            !provider
-                .pool
-                .last_auth_error_of(0)
-                .unwrap()
-                .relogin_required
-        );
-
-        let error = chat(&provider).await.unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                ProviderError::Auth(message) if message.contains("disabled or revoked")
-            ),
-            "{error}"
-        );
+        assert!(provider.pool.last_auth_error_of(0).is_none());
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+
+        // The same request-scoped 403 must not make the pooled key unusable
+        // for a later turn.
+        assert_eq!(chat(&provider).await.unwrap().message.content, "ok");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], "Bearer key-1");
+        assert_eq!(keys[1], "Bearer key-1");
     }
 
     #[tokio::test]
@@ -2494,23 +3305,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forbidden_pool_key_rotates_without_poisoning_healthy_sibling() {
+    async fn forbidden_pool_key_rotates_without_poisoning_either_key() {
         let (server, base_url) = mock_pool(vec![StatusCode::FORBIDDEN, StatusCode::OK]).await;
         let provider = pool_provider_with_retry(&base_url, &["bad-key", "healthy-key"], 0, 1);
 
         assert_eq!(chat(&provider).await.unwrap().message.content, "ok");
         assert_eq!(server.requests.load(Ordering::SeqCst), 2);
         let summary = provider.pool.summary();
-        assert_eq!(summary.dead, 1);
-        assert_eq!(summary.active, 1);
+        assert_eq!(summary.dead, 0);
+        assert_eq!(summary.active, 2);
         assert!(!summary.relogin_required);
-        assert!(
-            !provider
-                .pool
-                .last_auth_error_of(0)
-                .unwrap()
-                .relogin_required
-        );
+        assert!(provider.pool.last_auth_error_of(0).is_none());
         let keys = server.keys.lock().unwrap();
         assert_eq!(keys[0], "Bearer bad-key");
         assert_eq!(keys[1], "Bearer healthy-key");

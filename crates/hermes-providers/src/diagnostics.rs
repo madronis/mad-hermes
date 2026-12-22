@@ -71,6 +71,7 @@ struct TurnTraceState {
     first_output: Option<FirstOutputKind>,
     current_attempt: Option<u64>,
     next_attempt: u64,
+    sends: u64,
     logged: bool,
     finished: bool,
 }
@@ -90,6 +91,7 @@ impl TurnTraceState {
             first_output: None,
             current_attempt: None,
             next_attempt: 0,
+            sends: 0,
             logged: false,
             finished: false,
         }
@@ -150,6 +152,13 @@ impl TurnTrace {
         let generation = state.next_attempt;
         state.next_attempt = state.next_attempt.saturating_add(1);
         state.current_attempt = Some(generation);
+        if !state.logged {
+            // Count instrumented attempts that start before the turn has
+            // produced output. Retries and continuations before that answer
+            // explain a prompt-built -> HTTP-send gap; later tool-loop sends
+            // are already covered by their own turn phases.
+            state.sends = state.sends.saturating_add(1);
+        }
         Some(generation)
     }
 
@@ -226,6 +235,11 @@ impl TurnTrace {
     #[cfg(test)]
     pub(crate) fn recorded_first_output(&self) -> Option<FirstOutputKind> {
         self.state().first_output
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded_sends(&self) -> u64 {
+        self.state().sends
     }
 
     #[cfg(test)]
@@ -366,6 +380,29 @@ impl ApiAttemptTiming {
             })),
             turn,
         }
+    }
+
+    /// Open an attempt clock from the instant its request was dispatched.
+    ///
+    /// A 5xx recovery may be dispatched by a worker other than the one that
+    /// replays its output. The replay thread uses the captured send instant so
+    /// the recovered reply is timed from its own provider send, never from the
+    /// failed stream's clock.
+    #[cfg(test)]
+    pub(crate) fn new_dispatched_at(
+        provider: &str,
+        model: &str,
+        streaming: bool,
+        sent_at: Instant,
+    ) -> Self {
+        let timing = Self::new(provider, model, streaming);
+        timing.mark_dispatched_at(sent_at);
+        timing
+    }
+
+    /// Stamp the exact instant at which this attempt's request was dispatched.
+    pub(crate) fn mark_dispatched_at(&self, sent_at: Instant) {
+        self.state().request_sent = sent_at;
     }
 
     fn state(&self) -> MutexGuard<'_, ApiAttemptState> {
@@ -575,6 +612,7 @@ struct TurnLogSnapshot {
     session_load_ms: Option<u64>,
     session_rows: Option<u64>,
     prompt_build_ms: Option<u64>,
+    sends: u64,
     first_output: Option<FirstOutputKind>,
 }
 
@@ -597,6 +635,7 @@ impl TurnLogSnapshot {
             session_load_ms: state.session_load_ms,
             session_rows: state.session_rows,
             prompt_build_ms: state.prompt_build_ms,
+            sends: state.sends,
             first_output: state.first_output,
         }
     }
@@ -621,6 +660,7 @@ fn log_turn(snapshot: &TurnLogSnapshot) {
             session_load_ms = snapshot.session_load_ms,
             rows = snapshot.session_rows,
             prompt_build_ms = snapshot.prompt_build_ms,
+            sends = (snapshot.sends > 1).then_some(snapshot.sends),
             first_output = snapshot.first_output.map(FirstOutputKind::as_str),
             "Turn timing"
         );
@@ -796,8 +836,51 @@ mod tests {
             assert!(retry_send > failed_send);
             assert!(retry_headers > failed_headers);
             assert!(retry_chunk > failed_chunk);
+            assert_eq!(trace.recorded_sends(), 2);
             assert_eq!(trace.log_count(), 1);
         })
         .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sends_count_attempts_before_first_output_only() {
+        let trace = TurnTrace::new("send-count");
+        let _guard = TurnTraceGuard::from_trace(trace.clone());
+        scope_turn_trace(trace.clone(), async {
+            let failed = attempt();
+            assert_eq!(trace.recorded_sends(), 1);
+            let recovery = attempt();
+            assert_eq!(trace.recorded_sends(), 2);
+
+            recovery.first_output(FirstOutputKind::Text);
+            assert_eq!(trace.recorded_sends(), 2);
+
+            let later_tool_loop = attempt();
+            later_tool_loop.first_output(FirstOutputKind::Tool);
+            assert_eq!(trace.recorded_sends(), 2);
+            assert_eq!(trace.recorded_first_output(), Some(FirstOutputKind::Text));
+            drop(failed);
+        })
+        .await;
+    }
+
+    #[test]
+    fn dispatched_recovery_clock_starts_at_its_own_send() {
+        let sent_at = Instant::now();
+        let timing =
+            ApiAttemptTiming::new_dispatched_at("test-provider", "test-model", false, sent_at);
+        assert_eq!(timing.state().request_sent, sent_at);
+
+        std::thread::sleep(Duration::from_millis(2));
+        timing.headers();
+        timing.first_output(FirstOutputKind::Text);
+        let state = timing.state();
+        assert_eq!(state.request_sent, sent_at);
+        assert!(state.headers.is_some_and(|headers| headers > sent_at));
+        assert!(
+            state
+                .first_output
+                .is_some_and(|first_output| first_output >= sent_at)
+        );
     }
 }

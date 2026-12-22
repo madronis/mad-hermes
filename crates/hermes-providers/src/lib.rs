@@ -25,6 +25,7 @@ pub mod llm_http_response;
 pub mod openai;
 pub mod pool;
 pub mod prompt_caching;
+pub mod reasoning;
 pub mod responses;
 pub mod router;
 pub mod types;
@@ -70,8 +71,9 @@ pub use router::{
     ProviderRouter,
 };
 pub use types::{
-    ChatRequest, ChatResponse, ChunkSender, LlmProvider, MockProvider, ProviderError, StreamChunk,
-    ToolChoice, ToolDefinition,
+    ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, MockProvider,
+    ProviderCompletion, ProviderError, StreamChunk, ToolChoice, ToolDefinition,
+    promoted_reasoning_answer,
 };
 
 const PROVIDER_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1258,14 +1260,15 @@ mod tests {
         assert_eq!(requests[0].body["stream_options"]["include_usage"], true);
     }
 
-    async fn openai_thought_stream(
-        delta: Value,
+    async fn openai_thought_stream_events(
+        events: &[Value],
         key: &str,
     ) -> (ChatResponse, Vec<StreamChunk>, diagnostics::TurnTrace) {
-        let body = format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            json!({"choices": [{"delta": delta}]})
-        );
+        let mut body = String::new();
+        for event in events {
+            let _ = std::fmt::Write::write_fmt(&mut body, format_args!("data: {event}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
         let server = spawn_server("/v1/chat/completions", vec![sse_reply(&body)]).await;
         let provider = openai(&server, &[key]);
         let trace = diagnostics::TurnTrace::new("thought-delta-test");
@@ -1283,6 +1286,14 @@ mod tests {
             chunks.push(chunk);
         }
         (response, chunks, trace)
+    }
+
+    async fn openai_thought_stream(
+        delta: Value,
+        key: &str,
+    ) -> (ChatResponse, Vec<StreamChunk>, diagnostics::TurnTrace) {
+        let event = json!({"choices": [{"delta": delta}]});
+        openai_thought_stream_events(&[event], key).await
     }
 
     fn stream_text_and_reasoning(chunks: &[StreamChunk]) -> (String, String) {
@@ -1371,6 +1382,31 @@ mod tests {
                 Some(diagnostics::FirstOutputKind::Reasoning)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn openai_stream_mixed_google_thought_then_answer_preserves_the_answer() {
+        let events = [
+            json!({"choices": [{"delta": {
+                "content": "plan",
+                "extra_content": {"google": {"thought": true}}
+            }}]}),
+            json!({"choices": [{"delta": {"content": "answer"}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ];
+        let (response, chunks, trace) =
+            openai_thought_stream_events(&events, "sk-thought-mixed-abcdefghijklmnop").await;
+
+        assert_eq!(response.message.content, "answer");
+        assert_eq!(response.message.reasoning.as_deref(), Some("plan"));
+        assert_eq!(response.finish_reason, "stop");
+        let (text, reasoning) = stream_text_and_reasoning(&chunks);
+        assert_eq!(text, "answer");
+        assert_eq!(reasoning, "plan");
+        assert_eq!(
+            trace.recorded_first_output(),
+            Some(diagnostics::FirstOutputKind::Reasoning)
+        );
     }
 
     #[tokio::test]

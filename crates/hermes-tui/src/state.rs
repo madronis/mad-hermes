@@ -4,7 +4,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use hermes_core::{
-    AgentEvent, ApprovalChoice, HermesError, SessionId, SessionMetadata, ThemeName, TokenUsage,
+    AgentEvent, ApprovalChoice, HermesError, SecretScope, SessionId, SessionMetadata, ThemeName,
+    TokenUsage,
 };
 use hermes_security::Redactor;
 use hermes_security::approval::RiskLevel;
@@ -458,6 +459,19 @@ impl AppState {
         self.i18n = catalog;
     }
 
+    /// Replaces the active session title after redacting credential shapes and
+    /// stripping terminal control and Unicode bidi/format characters.
+    pub fn set_session_title(&mut self, title: &str) {
+        self.set_session_title_with_secrets(title, None);
+    }
+
+    /// Replaces the active session title after redacting registered secret
+    /// values, credential shapes, and terminal control or Unicode bidi/format
+    /// characters.
+    pub fn set_session_title_with_secrets(&mut self, title: &str, secrets: Option<&SecretScope>) {
+        self.session_title = redact_and_sanitize_inline_with_secrets(title, secrets);
+    }
+
     /// Translates `key` with the attached catalog, returning `fallback` verbatim
     /// when no catalog is attached or `key` is absent.
     pub fn translate<'a>(&'a self, key: &'a str, fallback: &'a str) -> &'a str {
@@ -718,7 +732,10 @@ impl AppState {
                     self.queue_approval_denial(call_id);
                 }
                 self.session_id = session_id;
-                self.session_title = title;
+                // A replaced session owns its own title; never keep an older
+                // session's cached title, and normalize untrusted title text
+                // (including bidi/control marks) before it reaches a renderer.
+                self.set_session_title(&title);
                 self.usage = usage;
                 self.transcript.clear();
                 self.reset_streaming();
@@ -1625,9 +1642,18 @@ pub(crate) fn sanitize_terminal_multiline(text: &str) -> String {
 /// misses it; stripping that character reassembles the secret, and the second
 /// pass redacts the normalized value.
 pub(crate) fn redact_and_sanitize_inline(text: &str) -> String {
-    let redacted = Redactor::redact_text(text, None);
+    redact_and_sanitize_inline_with_secrets(text, None)
+}
+
+/// Redacts registered secret values and credential shapes before and after
+/// terminal sanitization.
+pub(crate) fn redact_and_sanitize_inline_with_secrets(
+    text: &str,
+    secrets: Option<&SecretScope>,
+) -> String {
+    let redacted = Redactor::redact_text(text, secrets);
     let stripped = sanitize_terminal_inline(&redacted);
-    Redactor::redact_text(&stripped, None)
+    Redactor::redact_text(&stripped, secrets)
 }
 
 fn truncate_to_bytes(buffer: &mut String, max_bytes: usize) {
@@ -2419,5 +2445,32 @@ mod tests {
         assert_redacted_and_clean(command, &head, &tail);
         assert!(command.contains("--force"), "{command:?}");
         assert_redacted_and_clean(reason, &head, &tail);
+    }
+
+    #[test]
+    fn session_title_redacts_registered_secrets_when_a_scope_is_supplied() {
+        let secret = "opaque-custom-val-999";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("CUSTOM_TEST_TOKEN", secret).unwrap();
+
+        let mut state = test_state();
+        state.set_session_title_with_secrets(
+            &format!("chat about {secret} settings"),
+            Some(&secrets),
+        );
+        assert!(state.session_title.contains("[REDACTED]"), "{state:?}");
+        assert!(!state.session_title.contains(secret), "{state:?}");
+        assert!(
+            state.session_title.contains("chat about") && state.session_title.contains("settings"),
+            "{state:?}"
+        );
+
+        // Without a scope only credential shapes are redacted; the opaque
+        // value survives, matching the previous contract.  Live session
+        // switches rely on the driver's scope-aware scrub before the event is
+        // emitted; the persisted startup title is the TUI-side gap.
+        let mut unscoped = test_state();
+        unscoped.set_session_title(&format!("chat about {secret} settings"));
+        assert!(unscoped.session_title.contains(secret), "{unscoped:?}");
     }
 }

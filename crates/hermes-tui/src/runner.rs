@@ -553,6 +553,7 @@ mod tests {
     use hermes_core::{SessionId, ThemeName};
 
     use super::*;
+    use crate::state::TranscriptEntry;
 
     fn notice_state() -> AppState {
         AppState::new(
@@ -644,7 +645,11 @@ mod tests {
     }
 
     impl TuiDriver for QuitRecordingDriver {
-        fn submit_prompt(&self, _prompt: String) -> DriverFuture<'_, ()> {
+        fn submit_prompt(&self, prompt: String) -> DriverFuture<'_, ()> {
+            self.operations
+                .lock()
+                .unwrap()
+                .push(format!("submit:{prompt}"));
             Box::pin(async { Ok(()) })
         }
 
@@ -756,6 +761,29 @@ mod tests {
                 "call-active:Deny".to_owned(),
                 "cancel".to_owned(),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_notice_is_never_submitted_as_the_next_prompt() {
+        let mut state = notice_state();
+        state.composer = "keep this draft".to_owned();
+        let driver = std::sync::Arc::new(QuitRecordingDriver::default());
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+
+        let quit = dispatch_action(&mut state, &dyn_driver, UiAction::CancelTurn).await;
+        assert!(!quit);
+        assert_eq!(
+            *driver.operations.lock().unwrap(),
+            vec!["cancel".to_owned()]
+        );
+        assert_eq!(state.composer, "keep this draft");
+        assert_eq!(state.input_history, Vec::<String>::new());
+        assert!(
+            !state
+                .transcript
+                .iter()
+                .any(|entry| matches!(entry, TranscriptEntry::User { .. }))
         );
     }
 

@@ -16,7 +16,7 @@ use crate::failure::ProviderFailureClass;
 use crate::openai::OpenAiCompatibleProvider;
 use crate::pool::{CredentialPool, RetryConfig, is_retryable_status};
 use crate::responses::OpenAiResponsesProvider;
-use crate::types::{ChatRequest, ChatResponse, ChunkSender, LlmProvider};
+use crate::types::{ChatRequest, ChatResponse, ChunkSender, LlmProvider, ProviderCompletion};
 
 const STREAM_FORWARD_CAPACITY: usize = 64;
 
@@ -48,11 +48,15 @@ impl FallbackEntry {
     }
 }
 
-/// Ordered provider chain that fails over after transient provider errors or missing models.
+/// Ordered provider chain that fails over after transient provider errors,
+/// missing models, or request-scoped HTTP 403 rejections.
 ///
-/// Retryable failures put the affected route into cooldown. Cooldown timestamps are
-/// protected by a synchronous mutex that is always released before an await. If every
-/// route is cooling down, the primary is attempted rather than skipping every candidate.
+/// Retryable failures put the affected route into cooldown; a missing model or
+/// a request-scoped 403 fails over without any cooldown because the route
+/// stays valid for other requests. Cooldown timestamps are protected by a
+/// synchronous mutex that is always released before an await. If every route
+/// is cooling down, the primary is attempted rather than skipping every
+/// candidate. Each route is attempted at most once per completion.
 pub struct FallbackProvider {
     primary: Arc<dyn LlmProvider>,
     fallbacks: Vec<FallbackEntry>,
@@ -84,6 +88,17 @@ impl FallbackProvider {
         stream_tx: Option<ChunkSender>,
         cancel: Option<watch::Receiver<bool>>,
     ) -> HermesResult<ChatResponse> {
+        self.complete_inner_metadata(req, stream_tx, cancel)
+            .await
+            .map(ProviderCompletion::into_response)
+    }
+
+    async fn complete_inner_metadata(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> HermesResult<ProviderCompletion> {
         let mut last_error = None;
         for index in self.attempt_order() {
             check_not_cancelled(cancel.as_ref(), "before fallback attempt")?;
@@ -100,10 +115,10 @@ impl FallbackProvider {
             let attempt_tx = forwarder.as_ref().map(|fwd| fwd.inner_tx.clone());
             let result = if let Some(cancel) = cancel.as_ref() {
                 candidate
-                    .complete_with_cancellation(request, attempt_tx, cancel.clone())
+                    .complete_with_cancellation_metadata(request, attempt_tx, cancel.clone())
                     .await
             } else {
-                candidate.complete(request, attempt_tx).await
+                candidate.complete_metadata(request, attempt_tx).await
             };
             let emitted = match forwarder {
                 Some(fwd) => fwd.finish().await,
@@ -121,11 +136,12 @@ impl FallbackProvider {
                             ProviderFailureClass::from_agent_error(&error),
                             Some(ProviderFailureClass::ModelNotFound)
                         );
+                    let request_scoped_403 = is_request_scoped_403(&error);
                     let retryable = is_retryable_failure(&error, emitted);
                     if retryable {
                         self.record_failure(index);
                     }
-                    if (!retryable && !missing_model)
+                    if (!retryable && !missing_model && !request_scoped_403)
                         || emitted
                         || stream_tx.as_ref().is_some_and(mpsc::Sender::is_closed)
                     {
@@ -301,6 +317,22 @@ fn provider_http_status(message: &str) -> Option<u16> {
     rest.split([':', ' ']).next()?.trim().parse().ok()
 }
 
+/// Whether a non-retryable failure should still try the next provider route.
+///
+/// HTTP 403 is request-scoped (model, region, organization, permission, or
+/// policy) far more often than it is a revoked credential, and the provider
+/// transports never poison a pooled key because of one. After the primary
+/// exhausts its credential rotation, the next configured route may still be
+/// able to serve the request, so a 403 fails over without putting the failed
+/// route into cooldown. `attempt_order` yields every route at most once per
+/// completion, so failover can never loop.
+fn is_request_scoped_403(error: &HermesError) -> bool {
+    matches!(
+        error,
+        HermesError::Provider(message) if provider_http_status(message) == Some(403)
+    )
+}
+
 #[async_trait::async_trait]
 impl LlmProvider for FallbackProvider {
     fn name(&self) -> &str {
@@ -315,6 +347,14 @@ impl LlmProvider for FallbackProvider {
         self.complete_inner(req, stream_tx, None).await
     }
 
+    async fn complete_metadata(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+    ) -> HermesResult<ProviderCompletion> {
+        self.complete_inner_metadata(req, stream_tx, None).await
+    }
+
     async fn complete_with_cancellation(
         &self,
         req: &ChatRequest,
@@ -322,6 +362,16 @@ impl LlmProvider for FallbackProvider {
         cancel: watch::Receiver<bool>,
     ) -> HermesResult<ChatResponse> {
         self.complete_inner(req, stream_tx, Some(cancel)).await
+    }
+
+    async fn complete_with_cancellation_metadata(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<ProviderCompletion> {
+        self.complete_inner_metadata(req, stream_tx, Some(cancel))
+            .await
     }
 }
 
@@ -1298,6 +1348,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_scoped_403_fails_over_to_the_fallback_route_without_cooldown() {
+        let primary = Arc::new(ScriptedProvider::new(
+            "primary",
+            // The primary exhausts its credential rotation and returns the
+            // request-scoped rejection without poisoning its pooled key.
+            vec![
+                Err(HermesError::Provider("HTTP 403: forbidden".to_owned())),
+                Ok(response("primary-recovers")),
+            ],
+        ));
+        let fallback = Arc::new(ScriptedProvider::new(
+            "fallback",
+            vec![Ok(response("recovered"))],
+        ));
+        let chain = FallbackProvider::new(
+            primary.clone(),
+            vec![FallbackEntry::new(fallback.clone(), None)],
+        );
+
+        // The primary's 403 falls through to the fallback route, which
+        // completes the request seamlessly.
+        assert_eq!(
+            chain
+                .complete(&request(), None)
+                .await
+                .unwrap()
+                .message
+                .content,
+            "recovered"
+        );
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(fallback.calls(), 1);
+        // The 403 is request-scoped: neither route enters cooldown, so the
+        // next request tries the primary again instead of skipping it.
+        assert!(chain.cooldowns()[0].is_none());
+        assert!(chain.cooldowns()[1].is_none());
+        assert_eq!(
+            chain
+                .complete(&request(), None)
+                .await
+                .unwrap()
+                .message
+                .content,
+            "primary-recovers"
+        );
+        assert_eq!(primary.calls(), 2);
+        assert_eq!(fallback.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn request_scoped_403_on_every_route_returns_the_last_error_once_each() {
+        let primary = Arc::new(ScriptedProvider::new(
+            "primary",
+            vec![Err(HermesError::Provider("HTTP 403: forbidden".to_owned()))],
+        ));
+        let fallback = Arc::new(ScriptedProvider::new(
+            "fallback",
+            vec![Err(HermesError::Provider(
+                "HTTP 403: region blocked".to_owned(),
+            ))],
+        ));
+        let chain = FallbackProvider::new(
+            primary.clone(),
+            vec![FallbackEntry::new(fallback.clone(), None)],
+        );
+
+        let error = chain.complete(&request(), None).await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Provider(message) if message == "HTTP 403: region blocked"),
+            "{error}"
+        );
+        // Each route is tried exactly once; no route is poisoned.
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(fallback.calls(), 1);
+        assert!(chain.cooldowns()[0].is_none());
+        assert!(chain.cooldowns()[1].is_none());
+    }
+
+    #[tokio::test]
+    async fn request_scoped_403_after_streaming_does_not_fail_over() {
+        use crate::types::StreamChunk;
+
+        let primary = Arc::new(EmittingProvider::new(
+            "primary",
+            vec![(
+                vec![StreamChunk::TextDelta("partial".to_owned())],
+                Err(HermesError::Provider("HTTP 403: forbidden".to_owned())),
+            )],
+        ));
+        let fallback = Arc::new(EmittingProvider::new(
+            "fallback",
+            vec![(Vec::new(), Ok(response("should-not-run")))],
+        ));
+        let chain = FallbackProvider::new(
+            primary.clone(),
+            vec![FallbackEntry::new(fallback.clone(), None)],
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let error = chain.complete(&request(), Some(tx)).await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Provider(message) if message == "HTTP 403: forbidden"),
+            "{error}"
+        );
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(fallback.calls(), 0);
+        assert_eq!(
+            rx.recv().await,
+            Some(StreamChunk::TextDelta("partial".to_owned()))
+        );
+        assert_eq!(rx.recv().await, None);
+    }
+
+    #[tokio::test]
     async fn protocol_errors_do_not_try_fallbacks() {
         let primary = Arc::new(ScriptedProvider::new(
             "primary",
@@ -1976,6 +2139,30 @@ mod tests {
         ] {
             let error = HermesError::Provider(non_retryable.to_owned());
             assert!(!is_retryable_failure(&error, false), "{non_retryable}");
+        }
+        // A request-scoped HTTP 403 is not retryable on the failed route, but
+        // it is still fallback-eligible across providers: the next configured
+        // route may serve the request, the failed route never enters
+        // cooldown, and each route is tried at most once.
+        for request_scoped in [
+            "HTTP 403: forbidden",
+            "HTTP 403: model access denied for region",
+            "HTTP 403: content policy violation",
+        ] {
+            let error = HermesError::Provider(request_scoped.to_owned());
+            assert!(is_request_scoped_403(&error), "{request_scoped}");
+            assert!(!is_retryable_failure(&error, false), "{request_scoped}");
+        }
+        for not_request_scoped in [
+            "HTTP 400: invalid request",
+            "HTTP 401: unauthorized",
+            "HTTP 404: not found",
+            "HTTP 429: rate limit exceeded",
+            "HTTP 503: unavailable",
+            "auth failed: token timeout",
+        ] {
+            let error = HermesError::Provider(not_request_scoped.to_owned());
+            assert!(!is_request_scoped_403(&error), "{not_request_scoped}");
         }
         for retryable in [
             "HTTP 425: too early",

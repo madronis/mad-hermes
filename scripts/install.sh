@@ -19,9 +19,10 @@
 # The installer fails closed (non-zero exit) whenever cosign is missing
 # or either check fails. The only escape hatch is the explicit
 # --unsafe-skip-signature-verify flag, which still enforces the SHA-256
-# checksums. An existing foreign `hermes` at the install path (for
-# example a Python shim) is never silently replaced: pass --force or
-# choose another --install-dir.
+# checksums. An existing `hermes` at the install path (for example a
+# Python shim) is never executed and never silently replaced: the
+# installer inspects the path only, refuses without --force, and
+# overwrites with --force.
 #
 # Usage:
 #   install.sh [--version <vX.Y.Z>] [--prerelease] [--install-dir <dir>]
@@ -42,16 +43,18 @@ readonly OIDC_ISSUER='https://token.actions.githubusercontent.com'
 # Anchored to the exact release tag so a signature produced by any other
 # workflow, repository, or ref never verifies.
 readonly IDENTITY_PREFIX='^https://github\.com/madronis/mad-hermes/\.github/workflows/release\.yml@refs/tags/'
-# Release tags are strict vX.Y.Z with an optional SemVer 2.0 pre-release
-# made of one or more dot-separated identifiers (v0.1.0-alpha,
-# v0.1.0-rc1, v0.1.0-rc.1). Empty identifiers (v0.1.0-rc..1),
-# leading-zero numeric identifiers (v0.1.0-01, v0.1.0-rc.01), and
-# invalid characters are rejected, mirroring the updater's SemVer
-# grammar. Build metadata is never part of a release tag.
-readonly VERSION_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-# The first line `hermes --version` prints for a release binary of this
-# repository; a foreign hermes prints something else or fails.
-readonly OWN_VERSION_PATTERN='^Hermes Rust [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z.-]+)?$'
+# Release tags are strict SemVer 2.0: vMAJOR.MINOR.PATCH with an
+# optional pre-release of one or more dot-separated identifiers
+# (v0.1.0-alpha, v0.1.0-rc1, v0.1.0-rc.1). Leading zeros are rejected in
+# the core numbers and in numeric pre-release identifiers (v01.2.3,
+# v0.1.0-01, v0.1.0-rc.01), as are empty identifiers (v0.1.0-rc..1),
+# embedded newlines, and invalid characters, mirroring the updater's
+# SemVer grammar. Build metadata is never part of a release tag.
+readonly VERSION_PATTERN='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\.((0|[1-9][0-9]*)|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+# A literal newline, used to reject multi-line arguments before the
+# line-oriented grep match in valid_version.
+readonly NL='
+'
 readonly DEFAULT_INSTALL_DIR='/usr/local/bin'
 
 VERSION=''
@@ -64,6 +67,10 @@ INSTALL_TEMP=''
 SHARE_TEMP=''
 SHARE_BACKUP=''
 WORK_DIR=''
+MV_T='false'
+MV_H='false'
+PY3_RENAME='false'
+PERL_RENAME='false'
 
 die() {
     printf 'install.sh: %s\n' "$*" >&2
@@ -109,7 +116,7 @@ Options:
                          /usr/local/bin); the binary lands at
                          <dir>/hermes and the bundled assets at
                          <dir>/share/hermes; --dest is an alias
-  --force                replace an existing foreign 'hermes' in the
+  --force                replace an existing 'hermes' in the
                          install directory instead of failing
   --offline-dir <dir>    read the release files from <dir> instead of
                          downloading them; requires --version
@@ -119,55 +126,330 @@ Options:
   -h, --help             show this help and exit
 
 The installer fails closed (non-zero exit) if cosign is missing, any
-check fails, or the install directory already holds a foreign 'hermes'
-binary without --force. Requires curl or wget in download mode and
-sha256sum or shasum always. Runs on POSIX sh.
+check fails, or the install directory already holds a 'hermes' binary
+without --force. An existing binary is never executed. Requires curl or
+wget in download mode and sha256sum or shasum always. Runs on POSIX sh.
 USAGE
 }
 
 valid_version() {
     # valid_version <tag>: POSIX ERE check via grep (sh has no [[ =~ ]]).
-    printf '%s\n' "$1" | grep -Eq "$VERSION_PATTERN" || return 1
-    # Reject leading-zero numeric pre-release identifiers, which the
-    # ERE above cannot express without lookahead (SemVer 2.0 rule 9).
+    # An embedded newline is rejected before the grep: grep matches line
+    # by line, so a newline would let text after it smuggle a match
+    # through the anchored pattern (for example 'v1.2.3<newline>ignored').
     case "$1" in
-        *-*) prerelease="${1#*-}" ;;
-        *) return 0 ;;
+        *"$NL"*) return 1 ;;
     esac
-    while [ -n "$prerelease" ]; do
-        case "$prerelease" in
-            *.*) identifier="${prerelease%%.*}"; prerelease="${prerelease#*.}" ;;
-            *) identifier="$prerelease"; prerelease='' ;;
-        esac
-        case "$identifier" in
-            *[!0-9]*) ;;
-            *)
-                case "$identifier" in
-                    0|[1-9]|[1-9][0-9]*) ;;
-                    *) return 1 ;;
-                esac
-                ;;
-        esac
-    done
-    return 0
+    printf '%s\n' "$1" | grep -Eq "$VERSION_PATTERN" || return 1
 }
 
-is_own_release_binary() {
-    # is_own_release_binary <path>: whether an existing file is a release
-    # binary of this repository, detected through the 'Hermes Rust
-    # <version>' banner its --version prints. The probe only runs on a
-    # regular, executable, non-symlink path, with standard input closed
-    # and a timeout when the platform provides one.
-    [ -f "$1" ] || return 1
-    [ ! -L "$1" ] || return 1
-    [ -x "$1" ] || return 1
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 10 "$1" --version </dev/null 2>/dev/null \
-            | head -n 1 | grep -Eq "$OWN_VERSION_PATTERN"
-    else
-        "$1" --version </dev/null 2>/dev/null \
-            | head -n 1 | grep -Eq "$OWN_VERSION_PATTERN"
-    fi
+json_release_tag() {
+    # json_release_tag <file> <latest|list>: strictly parse one GitHub
+    # Releases API response and print the one release tag it must carry,
+    # or nothing at all.
+    #
+    # The document is parsed by a strict RFC 8259 recursive-descent JSON
+    # parser (parse_value, parse_object, parse_array, parse_string,
+    # parse_number, parse_literal) over the whole file as one character
+    # stream: it enforces exact colons and commas, no trailing commas, no
+    # bare or stray tokens, the RFC 8259 number and literal grammar, valid
+    # string escapes (\uXXXX needs four hex digits), no raw control
+    # characters inside strings, a single root value, and whitespace only
+    # after it. Any syntax error fails closed: exit status 1 and no
+    # output at all. Escapes are kept verbatim, so a "tag_name" key or
+    # value written with escapes is never mistaken for the plain
+    # "tag_name" key and can never satisfy the strict SemVer grammar
+    # downstream (fail closed).
+    #
+    # Extraction is bound to exactly one place in the document, so a
+    # missing or malformed newest entry can never downgrade resolution to
+    # an older release:
+    #   - latest: the root must be a JSON object and only its top-level
+    #     "tag_name" member is extracted; a missing, non-string, or
+    #     conflicting duplicate "tag_name" yields no output.
+    #   - list: the root must be a JSON array and only element 0 (the
+    #     newest release, which GitHub lists first) is considered; it
+    #     must be a JSON object whose top-level "tag_name" is a string.
+    #     Element 1 and beyond are never inspected for a tag, while the
+    #     whole document is still validated through EOF, so malformed
+    #     trailing elements fail closed too.
+    awk -v mode="$2" '
+        function is_ws(ch) {
+            return ch == " " || ch == "\t" || ch == "\n" || ch == "\r"
+        }
+        function is_digit(ch) {
+            return ch != "" && index("0123456789", ch) > 0
+        }
+        function is_hex(ch) {
+            return ch != "" && index("0123456789ABCDEFabcdef", ch) > 0
+        }
+        function is_escape(ch) {
+            return ch != "" && index("\"\\/bfnrt", ch) > 0
+        }
+        function peek() {
+            return pos <= len ? substr(buf, pos, 1) : ""
+        }
+        function skip_ws() {
+            while (pos <= len && is_ws(substr(buf, pos, 1))) {
+                pos++
+            }
+        }
+        function parse_error() {
+            # Any syntax failure marks the whole document malformed; the
+            # flag aborts every recursive entry as well, so no malformed
+            # document ever reaches the output path.
+            parse_failed = 1
+            return 0
+        }
+        function parse_value(ctx,    c) {
+            if (parse_failed) {
+                return 0
+            }
+            c = peek()
+            if (c == "{") {
+                return parse_object(ctx)
+            }
+            if (c == "[") {
+                return parse_array(ctx)
+            }
+            if (c == "\"") {
+                return parse_string()
+            }
+            if (c == "t") {
+                return parse_literal("true")
+            }
+            if (c == "f") {
+                return parse_literal("false")
+            }
+            if (c == "n") {
+                return parse_literal("null")
+            }
+            if (c == "-" || is_digit(c)) {
+                return parse_number()
+            }
+            return parse_error()
+        }
+        function parse_literal(word,    k) {
+            for (k = 1; k <= length(word); k++) {
+                if (peek() != substr(word, k, 1)) {
+                    return parse_error()
+                }
+                pos++
+            }
+            vtype = "literal"
+            return 1
+        }
+        function parse_number() {
+            if (peek() == "-") {
+                pos++
+            }
+            if (peek() == "0") {
+                pos++
+                if (is_digit(peek())) {
+                    return parse_error()
+                }
+            } else if (is_digit(peek())) {
+                while (is_digit(peek())) {
+                    pos++
+                }
+            } else {
+                return parse_error()
+            }
+            if (peek() == ".") {
+                pos++
+                if (!is_digit(peek())) {
+                    return parse_error()
+                }
+                while (is_digit(peek())) {
+                    pos++
+                }
+            }
+            if (peek() == "e" || peek() == "E") {
+                pos++
+                if (peek() == "+" || peek() == "-") {
+                    pos++
+                }
+                if (!is_digit(peek())) {
+                    return parse_error()
+                }
+                while (is_digit(peek())) {
+                    pos++
+                }
+            }
+            vtype = "number"
+            return 1
+        }
+        function parse_string(    ch, hx, k, str) {
+            if (peek() != "\"") {
+                return parse_error()
+            }
+            pos++
+            str = ""
+            while (pos <= len) {
+                ch = substr(buf, pos, 1)
+                if (ch == "\"") {
+                    pos++
+                    vstr = str
+                    vtype = "string"
+                    return 1
+                }
+                if (ch == "\\") {
+                    pos++
+                    ch = substr(buf, pos, 1)
+                    if (ch == "u") {
+                        pos++
+                        hx = "\\u"
+                        for (k = 0; k < 4; k++) {
+                            if (!is_hex(substr(buf, pos, 1))) {
+                                return parse_error()
+                            }
+                            hx = hx substr(buf, pos, 1)
+                            pos++
+                        }
+                        str = str hx
+                    } else if (is_escape(ch)) {
+                        str = str "\\" ch
+                        pos++
+                    } else {
+                        return parse_error()
+                    }
+                } else if (ch ~ /[[:cntrl:]]/) {
+                    return parse_error()
+                } else {
+                    str = str ch
+                    pos++
+                }
+            }
+            return parse_error()
+        }
+        function parse_object(ctx,    key, vty, vst, tag, have_tag, tag_conflict) {
+            if (parse_failed) {
+                return 0
+            }
+            pos++
+            skip_ws()
+            if (peek() == "}") {
+                pos++
+                vtype = "object"
+                return 1
+            }
+            while (1) {
+                skip_ws()
+                if (peek() != "\"") {
+                    return parse_error()
+                }
+                if (!parse_string()) {
+                    return 0
+                }
+                key = vstr
+                skip_ws()
+                if (peek() != ":") {
+                    return parse_error()
+                }
+                pos++
+                skip_ws()
+                if (!parse_value(0)) {
+                    return 0
+                }
+                vty = vtype
+                vst = vstr
+                if (ctx == 1 && key == "tag_name") {
+                    if (vty == "string") {
+                        if (have_tag && tag != vst) {
+                            tag_conflict = 1
+                        }
+                        have_tag = 1
+                        tag = vst
+                    } else {
+                        tag_conflict = 1
+                    }
+                }
+                skip_ws()
+                if (peek() == ",") {
+                    pos++
+                    continue
+                }
+                if (peek() == "}") {
+                    pos++
+                    break
+                }
+                return parse_error()
+            }
+            if (ctx == 1 && have_tag && !tag_conflict) {
+                g_tag = tag
+                g_have_tag = 1
+            }
+            vtype = "object"
+            return 1
+        }
+        function parse_array(ctx,    root_list, elem_ctx, first) {
+            if (parse_failed) {
+                return 0
+            }
+            root_list = (ctx == 2)
+            pos++
+            skip_ws()
+            if (peek() == "]") {
+                pos++
+                vtype = "array"
+                return 1
+            }
+            first = 1
+            while (1) {
+                skip_ws()
+                elem_ctx = (root_list && first) ? 1 : 0
+                if (!parse_value(elem_ctx)) {
+                    return 0
+                }
+                first = 0
+                skip_ws()
+                if (peek() == ",") {
+                    pos++
+                    continue
+                }
+                if (peek() == "]") {
+                    pos++
+                    break
+                }
+                return parse_error()
+            }
+            vtype = "array"
+            return 1
+        }
+        {
+            # Parse the whole document as one character stream: a newline
+            # is re-appended after every record, so record boundaries
+            # behave exactly like raw newlines in the document (valid
+            # whitespace between tokens, a syntax error inside a string).
+            buf = buf $0 "\n"
+        }
+        END {
+            len = length(buf)
+            pos = 1
+            if (len == 0) {
+                exit 1
+            }
+            skip_ws()
+            if (pos > len) {
+                exit 1
+            }
+            if (mode == "list" && peek() == "[") {
+                if (!parse_array(2)) {
+                    exit 1
+                }
+            } else if (!parse_value(mode == "latest" ? 1 : 0)) {
+                exit 1
+            }
+            skip_ws()
+            if (parse_failed || pos <= len) {
+                exit 1
+            }
+            if (g_have_tag) {
+                print g_tag
+            }
+            exit 0
+        }
+    ' "$1"
 }
 
 fetch() {
@@ -182,19 +464,23 @@ fetch() {
 }
 
 release_list_first_tag() {
-    # release_list_first_tag <releases.json>: the first valid release tag
-    # in document order. GitHub lists releases newest first, including
-    # pre-releases, so the first valid tag is the newest release.
-    tr ',' '\n' < "$1" \
-        | sed -n 's/^.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' \
-        > "${WORK_DIR}/tags.txt"
-    while IFS= read -r tag; do
-        if valid_version "$tag"; then
-            printf '%s\n' "$tag"
-            return 0
-        fi
-    done < "${WORK_DIR}/tags.txt"
-    return 1
+    # release_list_first_tag <releases.json>: the tag_name of element 0,
+    # the newest release in the list. GitHub lists releases newest first,
+    # including pre-releases, so element 0's tag is the newest release.
+    # json_release_tag binds the extraction to element 0 alone: when the
+    # newest entry is missing, is not an object, or carries a missing,
+    # non-string, or conflicting "tag_name", resolution fails closed
+    # instead of silently downgrading to an older release, and text
+    # inside "body" strings can never inject a tag. The whole list is
+    # still validated as strict JSON through EOF. The tag must also be
+    # valid SemVer: an invalid newest tag fails closed.
+    if ! json_release_tag "$1" list > "${WORK_DIR}/tags.txt"; then
+        die "could not parse the releases response from ${RELEASES_LIST_API_URL} (malformed or truncated JSON)"
+    fi
+    tag="$(head -n 1 "${WORK_DIR}/tags.txt")" || return 1
+    [ -n "$tag" ] || return 1
+    valid_version "$tag" || return 1
+    printf '%s\n' "$tag"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -256,6 +542,56 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Probe once which atomic, non-nesting rename primitives are available.
+# Every swap below needs a primitive that performs a plain rename(2):
+# it never follows a symlink planted at the destination and never moves
+# a source into one.
+#   - `mv -T` (GNU coreutils) pins the destination to a plain rename;
+#   - python3 os.replace/os.rename and perl rename are direct rename(2)
+#     calls, probed only when mv -T is unavailable;
+#   - `mv -h` (FreeBSD, macOS) refuses to follow a symlink-to-directory
+#     at the destination; it is probed last for file renames because,
+#     unlike rename(2), it would still move a source into a plain
+#     directory planted between the pre-check and the swap.
+# Plain `mv src dst` is never used onto a checked destination: it nests
+# the source inside a directory or symlink-to-directory planted there.
+MV_T='false'
+MV_H='false'
+PY3_RENAME='false'
+PERL_RENAME='false'
+probe_src="${WORK_DIR}/.rename-probe"
+probe_dst="${WORK_DIR}/.rename-probe-dst"
+if : > "$probe_src" 2>/dev/null \
+    && mv -T "$probe_src" "$probe_dst" 2>/dev/null \
+    && [ -f "$probe_dst" ]; then
+    MV_T='true'
+fi
+rm -f "$probe_src" "$probe_dst"
+if [ "$MV_T" = 'false' ]; then
+    if command -v python3 >/dev/null 2>&1 \
+        && : > "$probe_src" 2>/dev/null \
+        && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$probe_src" "$probe_dst" 2>/dev/null \
+        && [ -f "$probe_dst" ]; then
+        PY3_RENAME='true'
+    fi
+    rm -f "$probe_src" "$probe_dst"
+    if [ "$PY3_RENAME" = 'false' ] \
+        && command -v perl >/dev/null 2>&1 \
+        && : > "$probe_src" 2>/dev/null \
+        && perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' "$probe_src" "$probe_dst" 2>/dev/null \
+        && [ -f "$probe_dst" ]; then
+        PERL_RENAME='true'
+    fi
+    rm -f "$probe_src" "$probe_dst"
+    if [ "$PY3_RENAME" = 'false' ] && [ "$PERL_RENAME" = 'false' ] \
+        && : > "$probe_src" 2>/dev/null \
+        && mv -h "$probe_src" "$probe_dst" 2>/dev/null \
+        && [ -f "$probe_dst" ]; then
+        MV_H='true'
+    fi
+    rm -f "$probe_src" "$probe_dst"
+fi
+
 # --- Resolve the release version --------------------------------------------
 
 if [ -n "$VERSION" ]; then
@@ -280,7 +616,10 @@ else
         note "resolving the latest release from ${LATEST_API_URL}"
         fetch "$LATEST_API_URL" "${WORK_DIR}/latest.json" \
             || die "failed to query ${LATEST_API_URL}"
-        VERSION="$(sed -n 's/^.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "${WORK_DIR}/latest.json" | head -n 1)"
+        if ! json_release_tag "${WORK_DIR}/latest.json" latest > "${WORK_DIR}/tags.txt"; then
+            die "could not parse the releases response from ${LATEST_API_URL} (malformed or truncated JSON)"
+        fi
+        VERSION="$(head -n 1 "${WORK_DIR}/tags.txt")"
         valid_version "$VERSION" \
             || die "could not resolve a valid vX.Y.Z release tag from ${LATEST_API_URL}"
     fi
@@ -420,19 +759,34 @@ fi
 [ -f "${EXTRACT_DIR}/hermes" ] && [ ! -L "${EXTRACT_DIR}/hermes" ] \
     || die "archive '${ARCHIVE}' does not contain a regular, non-symlink 'hermes' binary"
 
-mkdir -p "$INSTALL_DIR"
+# --- Guard the install directory ---------------------------------------------
+#
+# The install directory itself is rejected when it is a symlink, which
+# could redirect every write below (the staged binary, the asset staging
+# directory, the share/ tree) outside the chosen location. It is checked
+# again after creation to narrow the window of a concurrent swap.
+if [ -L "$INSTALL_DIR" ]; then
+    die "refusing to install through symlink '${INSTALL_DIR}'"
+fi
+mkdir -p "$INSTALL_DIR" || die "could not create install directory '${INSTALL_DIR}'"
+[ ! -L "$INSTALL_DIR" ] || die "refusing to install through symlink '${INSTALL_DIR}'"
+[ -d "$INSTALL_DIR" ] || die "install directory '${INSTALL_DIR}' is not a directory"
 
 # --- Guard the existing install slots ---------------------------------------
+#
+# An existing binary is never executed: an untrusted or hostile file at
+# the install path must not get control during an install. Presence is
+# established through existence, path, and symlink inspection only.
+# --force skips any probing and overwrites; without it the install
+# refuses.
 
 if [ -e "${INSTALL_DIR}/hermes" ] || [ -L "${INSTALL_DIR}/hermes" ]; then
     [ ! -L "${INSTALL_DIR}/hermes" ] || die "refusing to install through symlink '${INSTALL_DIR}/hermes'"
     [ ! -d "${INSTALL_DIR}/hermes" ] || die "refusing to replace directory '${INSTALL_DIR}/hermes'"
-    if is_own_release_binary "${INSTALL_DIR}/hermes"; then
-        note "replacing the existing hermes release binary in '${INSTALL_DIR}'"
-    elif [ "$FORCE" = 'true' ]; then
-        note "--force given: overwriting the existing foreign 'hermes' in '${INSTALL_DIR}'"
+    if [ "$FORCE" = 'true' ]; then
+        note "--force given: overwriting the existing 'hermes' in '${INSTALL_DIR}'"
     else
-        die "refusing to overwrite the existing foreign 'hermes' in '${INSTALL_DIR}'; pass --force to replace it or --install-dir to install elsewhere"
+        die "refusing to overwrite the existing 'hermes' in '${INSTALL_DIR}'; pass --force to replace it or --install-dir to install elsewhere"
     fi
 fi
 
@@ -459,62 +813,177 @@ fi
 
 # --- Stage the new binary and bundled assets before touching either slot -----
 
-INSTALL_TEMP="$(mktemp "${INSTALL_DIR}/.hermes.install.XXXXXX")" \
+INSTALL_TEMP="$(mktemp "${INSTALL_DIR}/.hermes-bin.XXXXXX")" \
     || die "could not create a private installation file in '${INSTALL_DIR}'"
 if ! install -m 0755 "${EXTRACT_DIR}/hermes" "$INSTALL_TEMP"; then
     die 'could not stage the hermes binary'
 fi
 
 if [ "$BUNDLE_ASSETS" = 'true' ]; then
-    mkdir -p "${INSTALL_DIR}/share"
-    SHARE_TEMP="$(mktemp -d "${INSTALL_DIR}/share/.hermes-share.XXXXXX")" \
-        || die "could not create a private asset staging directory in '${INSTALL_DIR}/share'"
+    [ ! -L "${INSTALL_DIR}/share" ] \
+        || die "refusing to install through symlink '${INSTALL_DIR}/share'"
+    if [ ! -d "${INSTALL_DIR}/share" ]; then
+        mkdir "${INSTALL_DIR}/share" \
+            || die "could not create '${INSTALL_DIR}/share'"
+    fi
+    # Stage the extracted asset tree in a private directory directly under
+    # the install directory: on the same filesystem as the destination (so
+    # the swap below is a rename) and outside the share/ tree a concurrent
+    # writer could tamper with.
+    SHARE_TEMP="$(mktemp -d "${INSTALL_DIR}/.hermes-install.XXXXXX")" \
+        || die "could not create a private asset staging directory in '${INSTALL_DIR}'"
+    chmod 700 "$SHARE_TEMP"
     if ! cp -R "${EXTRACT_DIR}/share/hermes" "${SHARE_TEMP}/hermes"; then
         die 'could not stage the bundled share/hermes assets'
     fi
 fi
 
 # --- Atomically install the bundled share/hermes assets ---------------------
+#
+# Every swap below renames with a primitive that cannot nest and cannot
+# follow a symlink planted at the destination: `mv -T` pins the
+# destination to a plain rename, and python3 os.rename / perl rename are
+# direct rename(2) calls. rename(2) never follows a symlink at the final
+# path component and never moves a source directory inside an existing
+# destination directory: a non-empty directory planted at the destination
+# makes the rename fail (and the caller roll back) instead of merging or
+# nesting. Plain `mv src dst` is never used onto a checked destination:
+# without a no-target-directory flag it nests the source inside a
+# directory or symlink-to-directory planted there. When no atomic
+# non-nesting primitive exists at all, the swap fails closed rather than
+# falling back to plain mv.
+#
+# The parent-directory checks above (INSTALL_DIR, share/, and the
+# pre-swap symlink removals) enforce single-user prefix safety: they
+# cannot defend against another principal concurrently mutating parent
+# path components at the kernel level, which is outside POSIX shell
+# scope. Every leaf swap, in contrast, is a single atomic rename(2) that
+# neither nests nor follows a symlink at its final component.
+
+rename_file_onto() {
+    # rename_file_onto <source> <destination>: rename a regular file onto
+    # <destination>, refusing a directory or symlink planted there.
+    [ ! -d "$2" ] || return 1
+    [ ! -L "$2" ] || return 1
+    if [ "$MV_T" = 'true' ]; then
+        mv -T -f "$1" "$2"
+    elif [ "$PY3_RENAME" = 'true' ]; then
+        python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$1" "$2"
+    elif [ "$PERL_RENAME" = 'true' ]; then
+        perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' "$1" "$2"
+    elif [ "$MV_H" = 'true' ]; then
+        mv -h -f "$1" "$2"
+    else
+        return 1
+    fi
+}
+
+rename_dir_onto() {
+    # rename_dir_onto <source> <destination>: rename a directory onto an
+    # absent or empty <destination> without nesting the source inside it
+    # and without following a symlink planted there. Unlike mv -h, the
+    # primitives here also refuse (never nest into) a plain directory
+    # planted at the destination between the checks and the swap.
+    [ ! -L "$2" ] || return 1
+    if [ "$MV_T" = 'true' ]; then
+        mv -T "$1" "$2"
+    elif [ "$PY3_RENAME" = 'true' ]; then
+        python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$1" "$2"
+    elif [ "$PERL_RENAME" = 'true' ]; then
+        perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' "$1" "$2"
+    else
+        return 1
+    fi
+}
 
 rollback_share() {
     # Restore the previous share/hermes tree after a failed swap. The
     # backup lives inside SHARE_TEMP on the same filesystem as its
-    # destination, so the restore is a single atomic rename.
-    if [ -n "$SHARE_BACKUP" ] && [ -e "$SHARE_BACKUP" ]; then
-        rm -rf "${INSTALL_DIR}/share/hermes"
-        mv "$SHARE_BACKUP" "${INSTALL_DIR}/share/hermes" \
-            || note "warning: could not restore the previous share/hermes assets from '$SHARE_BACKUP'"
-    else
-        rm -rf "${INSTALL_DIR}/share/hermes"
+    # destination, so the restore is a single atomic rename. A symlink
+    # planted at the destination is removed link-only first. If the
+    # destination cannot be restored, the previous tree is preserved via
+    # rename_dir_onto under an unpredictable 0700 rescue directory
+    # created with mktemp -d (never a predictable name another session
+    # could pre-plant) instead of being lost with the staging directory.
+    if [ -L "${INSTALL_DIR}/share/hermes" ]; then
+        rm "${INSTALL_DIR}/share/hermes"
     fi
+    if [ -n "$SHARE_BACKUP" ] && [ -e "$SHARE_BACKUP" ]; then
+        if rename_dir_onto "$SHARE_BACKUP" "${INSTALL_DIR}/share/hermes"; then
+            return 0
+        fi
+        rescue=''
+        if rescue="$(mktemp -d "${INSTALL_DIR}/.hermes-rescue.XXXXXX" 2>/dev/null)"; then
+            chmod 700 "$rescue"
+            if rename_dir_onto "$SHARE_BACKUP" "${rescue}/hermes"; then
+                note "warning: previous share/hermes assets preserved at '${rescue}/hermes'"
+                return 0
+            fi
+            rm -rf "$rescue"
+        fi
+        note "warning: could not restore the previous share/hermes assets from '$SHARE_BACKUP'"
+    fi
+}
+
+install_share_tree() {
+    # install_share_tree: rename the staged tree onto
+    # ${INSTALL_DIR}/share/hermes (see rename_dir_onto).
+    rename_dir_onto "${SHARE_TEMP}/hermes" "${INSTALL_DIR}/share/hermes"
 }
 
 if [ "$BUNDLE_ASSETS" = 'true' ]; then
     [ ! -L "${INSTALL_DIR}/hermes" ] || die "refusing to install through symlink '${INSTALL_DIR}/hermes'"
     [ ! -d "${INSTALL_DIR}/hermes" ] || die "refusing to replace directory '${INSTALL_DIR}/hermes'"
+    [ ! -L "${INSTALL_DIR}/share" ] || die "refusing to install through symlink '${INSTALL_DIR}/share'"
+    [ ! -L "${INSTALL_DIR}/share/hermes" ] || die "refusing to install through symlink '${INSTALL_DIR}/share/hermes'"
     if [ -d "${INSTALL_DIR}/share/hermes" ]; then
         note "replacing the existing share/hermes asset tree in '${INSTALL_DIR}'"
         SHARE_BACKUP="${SHARE_TEMP}/prev"
-        if ! mv "${INSTALL_DIR}/share/hermes" "$SHARE_BACKUP"; then
+        if ! rename_dir_onto "${INSTALL_DIR}/share/hermes" "$SHARE_BACKUP"; then
             die "could not move the existing share/hermes assets aside in '${INSTALL_DIR}'"
         fi
     fi
-    if ! mv "${SHARE_TEMP}/hermes" "${INSTALL_DIR}/share/hermes"; then
+    if [ -L "${INSTALL_DIR}/share/hermes" ]; then
+        rm "${INSTALL_DIR}/share/hermes"
+    fi
+    if ! install_share_tree; then
         rollback_share
         die 'could not install the bundled share/hermes assets'
+    fi
+    if [ ! -d "${INSTALL_DIR}/share/hermes" ] \
+        || [ -L "${INSTALL_DIR}/share/hermes" ]; then
+        rollback_share
+        die 'the bundled share/hermes assets did not land as a directory'
     fi
     note "installed bundled assets to ${INSTALL_DIR}/share/hermes"
 fi
 
 # --- Atomically replace the binary, rolling back assets on failure ----------
 
-if ! mv -f "$INSTALL_TEMP" "${INSTALL_DIR}/hermes"; then
+place_binary() {
+    # place_binary: rename the staged binary onto ${INSTALL_DIR}/hermes
+    # (see rename_file_onto; -f keeps an existing write-protected binary
+    # from prompting on a terminal).
+    rename_file_onto "$INSTALL_TEMP" "${INSTALL_DIR}/hermes"
+}
+
+if [ -L "${INSTALL_DIR}/hermes" ]; then
+    rm "${INSTALL_DIR}/hermes"
+fi
+if ! place_binary; then
     if [ "$BUNDLE_ASSETS" = 'true' ]; then
         rollback_share
     fi
     die 'could not install the hermes binary'
 fi
 INSTALL_TEMP=''
+if [ ! -f "${INSTALL_DIR}/hermes" ] || [ -L "${INSTALL_DIR}/hermes" ] \
+    || [ ! -x "${INSTALL_DIR}/hermes" ]; then
+    if [ "$BUNDLE_ASSETS" = 'true' ]; then
+        rollback_share
+    fi
+    die 'the hermes binary did not land as a regular executable file'
+fi
 note "installed hermes ${VERSION} (${TARGET}) to ${INSTALL_DIR}/hermes"
 
 # Both slots now hold the new release; dropping SHARE_TEMP also removes

@@ -379,7 +379,7 @@ pub fn normalize_tool_call_entries(args: &Value) -> Result<Vec<NormalizedToolCal
 }
 
 /// A replay tool call with its pairing identifiers and normalized function fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryToolCall {
     /// Optional wire identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -405,6 +405,9 @@ pub struct RecoveryToolCall {
 pub struct RecoveryMessage {
     /// Message role.
     pub role: String,
+    /// Optional durable message identifier used to anchor anonymous tool calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_uid: Option<String>,
     /// Whether this row was durably persisted.
     #[serde(skip_serializing_if = "is_false")]
     pub db_persisted: bool,
@@ -591,6 +594,7 @@ fn validate_messages(messages: &[RecoveryMessage]) -> HermesResult<()> {
             validate_optional_identifier(call.id.as_deref())?;
             validate_optional_identifier(call.response_item_id.as_deref())?;
         }
+        validate_optional_identifier(message.message_uid.as_deref())?;
         validate_optional_identifier(message.tool_call_id.as_deref())?;
         validate_optional_identifier(message.tool_call_uid.as_deref())?;
         for (key, value) in &message.tool_call_uids {

@@ -268,6 +268,10 @@ pub struct AgentTuiDriver {
     event_bridge: JoinHandle<()>,
     approval_bridge: JoinHandle<()>,
     running: Arc<AtomicBool>,
+    /// Latched once a running turn's durable stop has been dispatched, so
+    /// `Esc` followed by `Quit` (or any repeated or concurrent `cancel`) stops
+    /// the session exactly once per turn.
+    stop_dispatched_for_turn: Arc<AtomicBool>,
 }
 
 impl AgentTuiDriver {
@@ -312,6 +316,7 @@ impl AgentTuiDriver {
             event_bridge,
             approval_bridge,
             running: Arc::new(AtomicBool::new(false)),
+            stop_dispatched_for_turn: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -388,7 +393,17 @@ impl AgentTuiDriver {
     fn acquire_idle(&self, reason: &'static str) -> HermesResult<RunningGuard> {
         self.running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| RunningGuard(Arc::clone(&self.running)))
+            .map(|_| {
+                // A fresh turn must be able to dispatch its own durable stop;
+                // clear any latch left by a cancellation that raced the
+                // previous turn's teardown.
+                self.stop_dispatched_for_turn
+                    .store(false, Ordering::Release);
+                RunningGuard {
+                    running: Arc::clone(&self.running),
+                    stop_dispatched: Arc::clone(&self.stop_dispatched_for_turn),
+                }
+            })
             .map_err(|_| HermesError::Validation(reason.to_owned()))
     }
 
@@ -440,13 +455,17 @@ impl AgentTuiDriver {
     }
 }
 
-/// Clears the turn-in-progress flag when the spawned turn task ends, including
-/// on panic or task abort.
-struct RunningGuard(Arc<AtomicBool>);
+/// Clears the turn-in-progress flag and the per-turn stop latch when the
+/// spawned turn task ends, including on panic or task abort.
+struct RunningGuard {
+    running: Arc<AtomicBool>,
+    stop_dispatched: Arc<AtomicBool>,
+}
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.running.store(false, Ordering::Release);
+        self.stop_dispatched.store(false, Ordering::Release);
     }
 }
 
@@ -500,13 +519,24 @@ impl TuiDriver for AgentTuiDriver {
 
     fn cancel(&self) -> DriverFuture<'_, ()> {
         Box::pin(async move {
-            let session_id = self.active_session.read().await.clone();
-            if let Err(error) = self
-                .agent
-                .stop_session(&session_id, "session stop requested")
+            // Quitting a chat that never ran a turn must not write a durable
+            // stop marker for a session this process does not own a turn on.
+            // A real running turn is stopped exactly once: the per-turn latch
+            // makes `Esc` followed immediately by `Quit` (or any repeated or
+            // concurrent cancel while the turn is still running) dispatch
+            // `stop_session` a single time.  An idle cancel only releases
+            // parked approvals and signals the (already idle) watch.
+            if self.running.load(Ordering::Acquire)
+                && !self.stop_dispatched_for_turn.swap(true, Ordering::AcqRel)
             {
-                let error = self.redact_error(error);
-                tracing::warn!(%error, "session stop could not be made durable");
+                let session_id = self.active_session.read().await.clone();
+                if let Err(error) = self
+                    .agent
+                    .stop_session(&session_id, "session stop requested")
+                {
+                    let error = self.redact_error(error);
+                    tracing::warn!(%error, "session stop could not be made durable");
+                }
             }
             self.cancel_tx.send_replace(true);
             let _ = self.approval.deny_all_pending();
@@ -2914,5 +2944,175 @@ mod tests {
         );
         assert!(!fixture.driver.running.load(Ordering::Acquire));
         assert!(fixture.driver.agent.is_preapproved_active(&prior_session));
+    }
+
+    #[tokio::test]
+    async fn cancel_without_a_running_turn_does_not_mark_the_session_stopped() {
+        let fixture = make_driver(false, SecretScope::in_memory());
+        assert!(
+            fixture
+                .store
+                .session_stop(&fixture.session_id)
+                .unwrap()
+                .is_none()
+        );
+
+        // Quitting a chat that never ran a turn finalizes nothing: no durable
+        // stop marker is written for a session this process has no turn on.
+        let mut events = fixture.driver.subscribe_events().await.unwrap();
+        fixture.driver.cancel().await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            AgentEvent::Status { ref level, ref message }
+                if level == "info" && message == "Cancellation requested."
+        ));
+        assert!(
+            fixture
+                .store
+                .load_messages(&fixture.session_id)
+                .unwrap()
+                .iter()
+                .all(|message| message.role != hermes_core::Role::User)
+        );
+        assert!(
+            fixture
+                .store
+                .session_stop(&fixture.session_id)
+                .unwrap()
+                .is_none()
+        );
+
+        // A real turn still records its stop exactly once.
+        fixture.driver.running.store(true, Ordering::Release);
+        fixture.driver.cancel().await.unwrap();
+        let stop = fixture
+            .store
+            .session_stop(&fixture.session_id)
+            .unwrap()
+            .expect("running turn stop marker");
+        assert_eq!(stop.reason, "session stop requested");
+        fixture.driver.running.store(false, Ordering::Release);
+        fixture.driver.cancel().await.unwrap();
+        let repeated = fixture
+            .store
+            .session_stop(&fixture.session_id)
+            .unwrap()
+            .expect("first stop marker remains");
+        assert_eq!(repeated, stop);
+    }
+
+    #[tokio::test]
+    async fn repeated_cancels_while_a_turn_is_running_dispatch_stop_exactly_once() {
+        let fixture = make_driver(false, SecretScope::in_memory());
+
+        // A live turn: `Esc` followed immediately by `Quit` cancels twice
+        // while `running` is still true.  The store marker is insert-only, so
+        // the per-turn latch is what keeps the dispatch to one call.
+        fixture.driver.running.store(true, Ordering::Release);
+        fixture.driver.cancel().await.unwrap();
+        let stop = fixture
+            .store
+            .session_stop(&fixture.session_id)
+            .unwrap()
+            .expect("the first cancel dispatches the durable stop");
+        fixture.driver.cancel().await.unwrap();
+        assert!(
+            fixture
+                .driver
+                .stop_dispatched_for_turn
+                .load(Ordering::Acquire)
+        );
+        let repeated = fixture
+            .store
+            .session_stop(&fixture.session_id)
+            .unwrap()
+            .expect("the single stop marker remains");
+        assert_eq!(repeated, stop);
+
+        // The turn ends: the guard clears the latch so the next turn can stop
+        // again.
+        fixture.driver.running.store(false, Ordering::Release);
+        let guard = fixture.driver.acquire_idle("test guard").unwrap();
+        assert!(
+            !fixture
+                .driver
+                .stop_dispatched_for_turn
+                .load(Ordering::Acquire)
+        );
+        drop(guard);
+        assert!(!fixture.driver.running.load(Ordering::Acquire));
+        assert!(
+            !fixture
+                .driver
+                .stop_dispatched_for_turn
+                .load(Ordering::Acquire)
+        );
+
+        // A fresh running turn dispatches its own stop exactly once.
+        assert!(
+            fixture
+                .store
+                .clear_session_stop(&fixture.session_id)
+                .unwrap()
+        );
+        fixture.driver.running.store(true, Ordering::Release);
+        fixture.driver.cancel().await.unwrap();
+        fixture.driver.cancel().await.unwrap();
+        let next = fixture
+            .store
+            .session_stop(&fixture.session_id)
+            .unwrap()
+            .expect("the fresh turn records its stop");
+        assert_eq!(next.reason, "session stop requested");
+        assert!(
+            fixture
+                .driver
+                .stop_dispatched_for_turn
+                .load(Ordering::Acquire)
+        );
+    }
+
+    #[tokio::test]
+    async fn new_and_switched_sessions_keep_the_launch_workspace_root() {
+        let fixture = make_driver(false, SecretScope::in_memory());
+        let expected_root = fixture.workspace.clone();
+        let expected_cwd = expected_root.display().to_string();
+        assert_eq!(
+            fixture.driver.agent.agent_config().workspace_root,
+            expected_root
+        );
+
+        fixture.driver.new_session().await.unwrap();
+        assert_eq!(
+            fixture.driver.agent.agent_config().workspace_root,
+            expected_root
+        );
+        let created = fixture.driver.active_session.read().await.clone();
+        let metadata = fixture.store.get_session(&created).unwrap().unwrap();
+        assert_eq!(metadata.cwd, expected_cwd);
+
+        let target = fixture
+            .driver
+            .agent
+            .new_session("Switch target", "tui")
+            .unwrap();
+        fixture
+            .driver
+            .switch_session(target.id.0.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.driver.agent.agent_config().workspace_root,
+            expected_root
+        );
+        let switched = fixture
+            .store
+            .get_session(&target.id)
+            .unwrap()
+            .expect("switched session");
+        assert_eq!(switched.cwd, expected_cwd);
     }
 }

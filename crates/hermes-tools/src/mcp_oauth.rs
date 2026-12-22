@@ -6,8 +6,9 @@
 //! Ports the deterministic behavior of upstream `tools/connectors/mcp_oauth.py`:
 //! RFC 8252 plain-HTTP loopback redirect validation, pinned loopback resolution,
 //! start preflight checks, OAuth attempt polling normalization, callback receiver
-//! classification, and the thread-safe in-memory authorization coordinator with
-//! rollback, cancellation, and server-mutation fence semantics.
+//! classification, provider-store grant admission, and the thread-safe in-memory
+//! authorization coordinator with rollback, cancellation, and server-mutation
+//! fence semantics.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -462,6 +463,81 @@ fn invalid_oauth_server_url(server_name: &str) -> McpOAuthError {
     McpOAuthError::Preflight(format!(
         "'{server_name}' url must be a public https:// URL without credentials or control characters"
     ))
+}
+
+/// Snapshot of the provider identities that gate provider-store OAuth admission.
+///
+/// `core_provider_ids` names every provider the runtime itself ships or
+/// registers; `plugin_owned_providers` maps a provider id to the plugin key of
+/// the package that registered it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderStoreRegistry {
+    /// Provider ids owned by the runtime, never available to a plugin grant.
+    pub core_provider_ids: BTreeSet<String>,
+    /// Provider id to the plugin key of the package that ships it.
+    pub plugin_owned_providers: BTreeMap<String, String>,
+}
+
+impl ProviderStoreRegistry {
+    /// Whether `provider_id` names a runtime-owned provider.
+    #[must_use]
+    pub fn is_core_provider(&self, provider_id: &str) -> bool {
+        self.core_provider_ids.contains(provider_id)
+    }
+
+    /// Whether the plugin identified by `plugin_key` itself ships `provider_id`.
+    #[must_use]
+    pub fn ships_provider(&self, plugin_key: &str, provider_id: &str) -> bool {
+        self.plugin_owned_providers
+            .get(provider_id)
+            .is_some_and(|owner| owner == plugin_key)
+    }
+}
+
+/// Why the OAuth client `oauth_id` may not keep its grant in the provider record
+/// slot; `None` when it may.
+///
+/// That record is the plugin's own earlier login, never one the runtime or
+/// another plugin signs in to itself: the client id must be the plugin's own
+/// name, and only a provider the plugin's own package ships may hold the grant.
+#[must_use]
+pub fn provider_store_problem(
+    oauth_id: &str,
+    plugin_key: &str,
+    registry: &ProviderStoreRegistry,
+) -> Option<String> {
+    if oauth_id != plugin_key {
+        return Some(format!(
+            "oauth '{oauth_id}': store: provider needs the id to be the plugin's own name ('{plugin_key}')"
+        ));
+    }
+    if registry.is_core_provider(oauth_id)
+        || (registry.plugin_owned_providers.contains_key(oauth_id)
+            && !registry.ships_provider(plugin_key, oauth_id))
+    {
+        return Some(format!(
+            "oauth '{oauth_id}': store: provider cannot use the record of a Hermes provider"
+        ));
+    }
+    None
+}
+
+/// Whether `state` holds a flat grant written by a plugin OAuth client: a
+/// mapping under a non-core provider slot that carries a non-empty string
+/// `fingerprint`, which only that writer records there.
+#[must_use]
+pub fn is_plugin_provider_grant(
+    state: &Value,
+    record_key: &str,
+    registry: &ProviderStoreRegistry,
+) -> bool {
+    state.as_object().is_some_and(|record| {
+        !registry.is_core_provider(record_key)
+            && record
+                .get("fingerprint")
+                .and_then(Value::as_str)
+                .is_some_and(|fingerprint| !fingerprint.is_empty())
+    })
 }
 
 /// Page status rendered by the loopback callback receiver.
@@ -1852,6 +1928,82 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn provider_store_admits_only_the_plugins_own_name_and_shipment() {
+        let registry = ProviderStoreRegistry {
+            core_provider_ids: BTreeSet::from(["openrouter".to_owned(), "deepseek".to_owned()]),
+            plugin_owned_providers: BTreeMap::from([
+                ("tunes".to_owned(), "tunes".to_owned()),
+                ("shared-kit".to_owned(), "zulu".to_owned()),
+            ]),
+        };
+        assert_eq!(provider_store_problem("tunes", "tunes", &registry), None);
+        let foreign_name = provider_store_problem("other", "tunes", &registry);
+        assert!(
+            foreign_name
+                .as_ref()
+                .is_some_and(|problem| problem.contains("the plugin's own name")),
+            "{foreign_name:?}"
+        );
+        let core = provider_store_problem("openrouter", "openrouter", &registry);
+        assert!(
+            core.as_ref().is_some_and(
+                |problem| problem.contains("cannot use the record of a Hermes provider")
+            ),
+            "{core:?}"
+        );
+        let other_plugin = provider_store_problem("shared-kit", "shared-kit", &registry);
+        assert!(
+            other_plugin.as_ref().is_some_and(
+                |problem| problem.contains("cannot use the record of a Hermes provider")
+            ),
+            "{other_plugin:?}"
+        );
+        let unknown = ProviderStoreRegistry {
+            core_provider_ids: BTreeSet::new(),
+            plugin_owned_providers: BTreeMap::new(),
+        };
+        assert_eq!(provider_store_problem("tunes", "tunes", &unknown), None);
+    }
+
+    #[test]
+    fn plugin_provider_grants_require_a_fingerprint_on_a_non_core_slot() {
+        let registry = ProviderStoreRegistry {
+            core_provider_ids: BTreeSet::from(["openrouter".to_owned()]),
+            plugin_owned_providers: BTreeMap::new(),
+        };
+        assert!(is_plugin_provider_grant(
+            &json!({"fingerprint": "abc", "access_token": "at-1"}),
+            "tunes",
+            &registry
+        ));
+        assert!(!is_plugin_provider_grant(
+            &json!({"access_token": "at-1"}),
+            "tunes",
+            &registry
+        ));
+        assert!(!is_plugin_provider_grant(
+            &json!({"fingerprint": ""}),
+            "tunes",
+            &registry
+        ));
+        assert!(!is_plugin_provider_grant(
+            &json!({"fingerprint": 7}),
+            "tunes",
+            &registry
+        ));
+        assert!(!is_plugin_provider_grant(
+            &json!({"fingerprint": "abc"}),
+            "openrouter",
+            &registry
+        ));
+        assert!(!is_plugin_provider_grant(
+            &json!([1, 2]),
+            "tunes",
+            &registry
+        ));
+    }
 
     #[derive(Default)]
     struct FakeBackend {
