@@ -26,6 +26,9 @@ use crate::types::{
     BackgroundProcessInfo, ExecRequest, PinnedCwd, ProcessCompletionEvent, ProcessState,
     TerminalErr,
 };
+use crate::worker_limits::{
+    MemoryScopeSpawn, worker_oom_score_policy, wrap_with_systemd_memory_scope_fresh,
+};
 
 /// Default background process deadline in seconds (1 hour) when omitted.
 pub const DEFAULT_BG_TIMEOUT_SECS: u64 = 3_600;
@@ -397,8 +400,30 @@ impl BackgroundProcessRegistry {
             enforce_running_cap(&snapshot, &terminating, session_id)?;
         }
 
-        let mut child = spawn_background_child(&command, &cwd, cwd_fd.as_ref(), &env, pipe_stdin)
-            .inspect_err(|error| {
+        // Enforce the per-worker memory bound where the worker starts: on
+        // Linux, when a fresh systemd-run availability verdict exists, the
+        // `sh -c` argv below is prefixed with a `systemd-run --user --scope`
+        // wrapper carrying `MemoryMax=effective_worker_memory_max` of the
+        // request's profile scope. This spawn path cannot await a probe, so a
+        // stale verdict runs this one command unwrapped while a detached
+        // refresh re-probes; fail-soft either way.
+        let unit_suffix = format!(
+            "background-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let memory_scope =
+            wrap_with_systemd_memory_scope_fresh(&unit_suffix, secrets.request_scope(), &runtime);
+
+        let mut child = spawn_background_child(
+            &command,
+            &cwd,
+            cwd_fd.as_ref(),
+            &env,
+            pipe_stdin,
+            memory_scope.as_ref(),
+        )
+        .inspect_err(|error| {
             tracing::warn!(
                 process_id = %id,
                 error = %secrets.redact(&error.to_string()),
@@ -2085,12 +2110,22 @@ fn spawn_background_child(
     cwd_fd: Option<&PinnedCwd>,
     env: &BTreeMap<String, String>,
     pipe_stdin: bool,
+    memory_scope: Option<&MemoryScopeSpawn>,
 ) -> HermesResult<Child> {
     let spawn_cwd = resolve_spawn_cwd(Some(cwd), cwd_fd)?;
-    let mut child_command = Command::new("sh");
+    let argv = vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()];
+    // A decided memory scope only prefixes the argv: the worker's command is
+    // still passed to `sh -c` untouched, behind the wrapper's `--`.
+    let spawn_argv = match memory_scope {
+        Some(scope) => scope.wrapped_argv(&argv),
+        None => argv,
+    };
+    let (program, program_args) = spawn_argv
+        .split_first()
+        .ok_or_else(|| TerminalErr::InvalidRequest("empty background argv".to_owned()))?;
+    let mut child_command = Command::new(program);
     child_command
-        .arg("-c")
-        .arg(command)
+        .args(program_args)
         .stdin(if pipe_stdin {
             Stdio::piped()
         } else {
@@ -2101,12 +2136,23 @@ fn spawn_background_child(
         .kill_on_drop(true)
         .env_clear()
         .envs(try_build_clean_env(env)?);
+    if let Some(scope) = memory_scope {
+        // The systemd-run wrapper reaches the user manager through the bus
+        // environment derived when the scope was built.
+        child_command.envs(scope.env().iter().cloned());
+    }
     if let Some(directory) = spawn_cwd.as_ref() {
         child_command.current_dir(directory.path());
     }
     #[cfg(unix)]
     child_command.process_group(0);
-    Ok(child_command.spawn().map_err(TerminalErr::Io)?)
+    let child = child_command.spawn().map_err(TerminalErr::Io)?;
+    // Kill-first marking: a background worker that exhausts the host must die
+    // before the server that spawned it, instead of inheriting its OOM score.
+    if let Some(pid) = child.id() {
+        worker_oom_score_policy().raise_child_score(pid);
+    }
+    Ok(child)
 }
 
 fn cleanup_failed_spawn(child: &mut Child, pgid: Option<u32>) {

@@ -2149,8 +2149,12 @@ mod tests {
     async fn m4_worktree_git_uses_clean_env_timeout_and_bounded_output() {
         // 1. Safe allowlisted git env strips LD_PRELOAD, GIT_* hooks, and ambient secrets,
         //    and always pins GIT_TERMINAL_PROMPT=0 and GIT_CONFIG_NOSYSTEM=1.
+        #[cfg(windows)]
+        let hostile_path = r"C:\Windows\System32;C:\Windows";
+        #[cfg(not(windows))]
+        let hostile_path = "/usr/bin:/bin";
         let hostile_env = [
-            ("PATH", "/usr/bin:/bin"),
+            ("PATH", hostile_path),
             ("HOME", "/tmp/hermes-home"),
             ("USER", "hermes"),
             ("LANG", "C.UTF-8"),
@@ -2165,7 +2169,7 @@ mod tests {
             ("GIT_CONFIG_NOSYSTEM", "0"),
         ];
         let clean = worktree::build_safe_git_env(hostile_env);
-        assert_eq!(clean.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        assert_eq!(clean.get("PATH").map(String::as_str), Some(hostile_path));
         assert_eq!(
             clean.get("HOME").map(String::as_str),
             Some("/tmp/hermes-home")

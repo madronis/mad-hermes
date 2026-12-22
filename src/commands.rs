@@ -3853,6 +3853,11 @@ pub(crate) async fn serve_gateway(
     web_dist_dir: Option<PathBuf>,
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
+    // A gateway or dashboard server started from inside a marked worker
+    // outlives that worker: return this process to a service's OOM score
+    // before it spawns any children (both `gateway serve` and `web serve`
+    // start here, before cron workers and platform pollers exist).
+    hermes_terminal::worker_limits::worker_oom_score_policy().reset_service_score();
     let environment = Environment::load(cli)?;
     serve_gateway_loaded(cli, bind, port, web_dist_dir, &environment, printer)
         .await

@@ -1187,6 +1187,7 @@ mod cli_tests {
         assert_eq!(empty["count"], 0);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn worktree_create_list_prune_and_remove_are_live() {
         let home = tempdir().unwrap();
@@ -1252,6 +1253,36 @@ mod cli_tests {
             .await,
         );
         assert_eq!(removed["removed"], true);
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn non_unix_worktree_create_fails_closed() {
+        let home = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let repo_arg = repo.path().to_str().unwrap();
+        let error = invoke_result(
+            &home,
+            &[
+                "worktree",
+                "create",
+                "feature-a",
+                "--branch",
+                "feat/feature-a",
+                "--repo",
+                repo_arg,
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, hermes_core::HermesError::Security(_)),
+            "{error:?}"
+        );
+        assert!(
+            !home.path().join("worktrees/feature-a").exists(),
+            "non-Unix worktree create must fail before creating a checkout"
+        );
     }
 
     #[tokio::test]

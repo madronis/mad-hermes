@@ -19,7 +19,7 @@
 //! swap could redirect.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 #[cfg(unix)]
@@ -73,20 +73,20 @@ const MAX_WORKTREE_REGISTRY_BYTES: usize = 2 * 1024 * 1024;
 /// Grace period for draining child stdout/stderr reader tasks once `git` exits.
 const GIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-// Absolute device paths are used on Windows so neither override can be resolved
-// relative to an untrusted repository working directory.
+// `NUL` is the Win32 null device in every working directory, including Git for
+// Windows' MSYS2 build, which rejects the `\\.\NUL` spelling for these values.
 #[cfg(windows)]
-const GIT_CONFIG_GLOBAL_NULL: &str = r"\\.\NUL";
+const GIT_CONFIG_GLOBAL_NULL: &str = "NUL";
 #[cfg(not(windows))]
 const GIT_CONFIG_GLOBAL_NULL: &str = "/dev/null";
 
 #[cfg(windows)]
-const GIT_HOOKS_PATH_NULL_ARG: &str = r"core.hooksPath=\\.\NUL";
+const GIT_HOOKS_PATH_NULL_ARG: &str = "core.hooksPath=NUL";
 #[cfg(not(windows))]
 const GIT_HOOKS_PATH_NULL_ARG: &str = "core.hooksPath=/dev/null";
 
 #[cfg(windows)]
-const GIT_ATTRIBUTES_FILE_NULL_ARG: &str = r"core.attributesFile=\\.\NUL";
+const GIT_ATTRIBUTES_FILE_NULL_ARG: &str = "core.attributesFile=NUL";
 #[cfg(not(windows))]
 const GIT_ATTRIBUTES_FILE_NULL_ARG: &str = "core.attributesFile=/dev/null";
 
@@ -111,6 +111,18 @@ const MAX_GIT_METADATA_BYTES: usize = 64 * 1024;
 const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_GIT_CONFIG_NAME_LEN: usize = 128;
 const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Upper bound on per-repository filter drivers neutralised with explicit `-c` pins.
+const MAX_GIT_FILTER_NEUTRALIZERS: usize = 64;
+
+/// Highest-precedence attributes override written into every shadow `info/` directory.
+///
+/// Unsetting the execution-capable `filter` attribute for every path makes it
+/// win over tracked working-tree `.gitattributes` even on Git versions that
+/// predate `attr.tree`/`GIT_ATTR_SOURCE`. External diff drivers remain disabled
+/// with `--no-ext-diff --no-textconv`; clearing the `diff` attribute itself
+/// would mark files binary and suppress the textual diffs Hermes must capture.
+const GIT_SHADOW_ATTRIBUTES_OVERRIDE: &[u8] = b"* -filter\n";
 
 /// Maximum directory depth inspected while proving a checkout has no
 /// initialized submodule.
@@ -915,6 +927,14 @@ fn audit_git_attributes_contents(raw: &str) -> HermesResult<()> {
     Ok(())
 }
 
+/// Parse a `[section]`, `[section.subsection]`, or `[section "subsection"]` header.
+///
+/// Git canonicalises the deprecated dotted subsection syntax to lowercase, so
+/// `[filter.PWN]` addresses `filter.pwn.*`. Quoted subsections stay
+/// case-sensitive, so `[filter "PWN"]` addresses `filter.PWN.*`. Mirror that
+/// distinction exactly: generated `-c` overrides must name the keys Git will
+/// actually resolve. Section names are case-insensitive, so callers compare
+/// them with [`str::eq_ignore_ascii_case`].
 fn parse_git_config_section(line: &str) -> HermesResult<GitConfigSection> {
     let Some(close) = line.find(']') else {
         return Err(HermesError::Security(
@@ -943,7 +963,12 @@ fn parse_git_config_section(line: &str) -> HermesResult<GitConfigSection> {
             )
         }
         None => match inner.split_once('.') {
-            Some((name, subsection)) => (name.to_owned(), Some(subsection.to_owned())),
+            Some((name, subsection)) => (
+                name.to_owned(),
+                // Deprecated `[section.subsection]` syntax: Git lowercases the
+                // subsection, so pin the canonical lowercase driver key.
+                Some(subsection.to_ascii_lowercase()),
+            ),
             None => (inner.to_owned(), None),
         },
     };
@@ -1600,10 +1625,11 @@ impl WorktreeManager {
             }
             repository_config_audit.verify_unchanged()?;
             // The add runs against a private shadow `GIT_DIR` (synthesized clean
-            // `config`, empty `info/`, data-only links or copied refs metadata) so
-            // Git never opens the repository's `.git/config` or
-            // `.git/info/attributes` at all -- zero time-of-check/time-of-use
-            // window. The audit and `-c` pins stay as defense in depth.
+            // `config`, a non-executable `info/attributes` override, data-only
+            // links or copied refs metadata) so Git never opens the repository's
+            // `.git/config` or `.git/info/attributes` at all -- zero
+            // time-of-check/time-of-use window. The audit and `-c` pins stay as
+            // defense in depth.
             let shadow = ShadowGitDir::for_repository(&self.repo_root)?;
             let result = shadow.run(&args).await;
             repository_config_audit.verify_unchanged()?;
@@ -1708,10 +1734,11 @@ impl WorktreeManager {
     /// Remove worktree `name` and drop it from the active registry.
     ///
     /// The non-forced cleanliness check runs inside the same private shadow
-    /// `GIT_DIR` as `create`/`archive_diff` (synthesized clean `config`, empty
-    /// `info/`), so proving a worktree clean never executes anything from the
-    /// repository's own configuration; a dirty worktree is rejected with the
-    /// same message `git worktree remove` produces. Removal itself is pure
+    /// `GIT_DIR` as `create`/`archive_diff` (synthesized clean `config` and
+    /// non-executable attributes override), so proving a worktree clean never
+    /// executes anything from the repository's own configuration. A dirty
+    /// worktree is rejected with the same message `git worktree remove`
+    /// produces. Removal itself is pure
     /// filesystem work against the registry-resolved checkout path and its
     /// verified linked metadata, so no Git subprocess ever opens the real
     /// repository during removal. On platforms without Unix
@@ -2160,6 +2187,76 @@ fn parse_git_bool(value: &str) -> Option<bool> {
     }
 }
 
+/// Collect every repository-local filter driver so [`build_git_command`] can pin
+/// its clean, smudge, and process commands to empty values.
+///
+/// `GIT_ATTR_SOURCE` arrived in Git 2.41 and `attr.tree` in 2.43, while macOS
+/// can execute an older Apple Git. Explicit per-driver
+/// `-c filter.<driver>.*=` overrides work on every Git
+/// version, so they remain a second, version-independent barrier for callers
+/// that do not run through the shadow directory. Dotted `[filter.NAME]`
+/// subsections are canonicalised exactly as Git does (lowercased), while quoted
+/// `[filter "NAME"]` subsections keep their case, so every generated pin names
+/// the same configuration key Git resolves. Unsafe subsection names cannot
+/// be represented unambiguously in a `-c` argument, and more than
+/// [`MAX_GIT_FILTER_NEUTRALIZERS`] drivers cannot be bounded safely; both cases
+/// are reported so the caller poisons the command rather than executing a
+/// filter it could not neutralise.
+fn repository_filter_neutralizers(root: &Path) -> (Vec<String>, bool) {
+    let mut drivers = BTreeSet::new();
+    let mut unsafe_config = false;
+    let Ok(paths) = git_config_paths_for_repository(root) else {
+        return (Vec::new(), true);
+    };
+    for path in paths {
+        let raw = match read_to_string_bounded(&path, MAX_GIT_CONFIG_BYTES, "git configuration") {
+            Ok(raw) => raw,
+            Err(_)
+                if std::fs::symlink_metadata(&path)
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                unsafe_config = true;
+                continue;
+            }
+        };
+        for line in raw.lines() {
+            let line = line.strip_prefix('\u{feff}').unwrap_or(line).trim();
+            if !line.starts_with('[') {
+                continue;
+            }
+            match parse_git_config_section(line) {
+                Ok(section) if section.name.eq_ignore_ascii_case("filter") => {
+                    if let Some(driver) = section.subsection {
+                        if is_safe_git_config_subsection(&driver) {
+                            drivers.insert(driver);
+                        } else {
+                            unsafe_config = true;
+                        }
+                    }
+                }
+                Ok(section)
+                    if section.name.eq_ignore_ascii_case("include")
+                        || section.name.eq_ignore_ascii_case("includeif") =>
+                {
+                    // Included files can define filter drivers this bounded scan
+                    // cannot see; the production audit already rejects them.
+                    unsafe_config = true;
+                }
+                Ok(_) => {}
+                Err(_) => unsafe_config = true,
+            }
+        }
+    }
+    if drivers.len() > MAX_GIT_FILTER_NEUTRALIZERS {
+        unsafe_config = true;
+        drivers.clear();
+    }
+    (drivers.into_iter().collect(), unsafe_config)
+}
+
 /// Build an argv-only `git` [`Command`] with a cleared, allowlisted environment and
 /// unconditional `-c` neutralisers for protocols, hooks, fsmonitor, SSH, pager, editor,
 /// GPG, alternate-ref commands, Git proxies, credential helpers, external diffs,
@@ -2173,9 +2270,13 @@ fn parse_git_bool(value: &str) -> Option<bool> {
 /// unresolvable `attr.tree` (which would re-enable working-tree `.gitattributes`), but
 /// aborts outright when `GIT_ATTR_SOURCE` names a tree of the wrong hash length, so
 /// a concurrent `extensions.objectformat` rewrite cannot silently drop the barrier.
-/// `GIT_ATTR_NOSYSTEM` and `GIT_CONFIG_NOSYSTEM` keep system-wide attribute and
-/// configuration files out of scope. The one attribute source these overrides cannot
-/// neutralise, `$GIT_COMMON_DIR/info/attributes`, is pinned by
+/// Because those attribute controls are absent from older Git builds, every
+/// repository-local filter driver is also pinned to empty clean/smudge/process
+/// commands and `required=false`; a filter configuration that cannot be represented
+/// safely poisons the command before Git executes anything. `GIT_ATTR_NOSYSTEM` and
+/// `GIT_CONFIG_NOSYSTEM` keep system-wide attribute and configuration files out of
+/// scope. The one attribute source these overrides cannot neutralise,
+/// `$GIT_COMMON_DIR/info/attributes`, is pinned by
 /// [`audit_repository_git_config`].
 ///
 /// These overrides are applied before caller arguments on every invocation, so they
@@ -2185,6 +2286,7 @@ fn parse_git_bool(value: &str) -> Option<bool> {
 pub(crate) fn build_git_command(cwd: &Path, args: &[&str]) -> Command {
     let empty_tree = repository_empty_tree_oid(cwd);
     let attr_tree_arg = format!("attr.tree={empty_tree}");
+    let (filter_drivers, unsafe_filter_config) = repository_filter_neutralizers(cwd);
     let mut cmd = Command::new("git");
     cmd.args([
         "--no-replace-objects",
@@ -2226,16 +2328,28 @@ pub(crate) fn build_git_command(cwd: &Path, args: &[&str]) -> Command {
         attr_tree_arg.as_str(),
         "-c",
         GIT_ATTRIBUTES_FILE_NULL_ARG,
-    ])
-    .args(args)
-    .current_dir(cwd)
-    .env_clear()
-    .envs(build_safe_git_env(std::env::vars()))
-    .env("GIT_ATTR_SOURCE", empty_tree)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    ]);
+    for driver in filter_drivers {
+        for key in ["clean", "smudge", "process"] {
+            cmd.arg("-c").arg(format!("filter.{driver}.{key}="));
+        }
+        cmd.arg("-c").arg(format!("filter.{driver}.required=false"));
+    }
+    if unsafe_filter_config {
+        // An empty configuration key is rejected by every Git version before
+        // any subcommand can run: fail closed instead of executing a filter
+        // whose driver name cannot be safely represented in argv.
+        cmd.args(["-c", ""]);
+    }
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(build_safe_git_env(std::env::vars()))
+        .env("GIT_ATTR_SOURCE", empty_tree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
     cmd
@@ -2498,9 +2612,10 @@ const MAX_WORKTREE_NAME_ATTEMPTS: usize = 64;
 /// How a shadow Git directory reaches the repository's Git data.
 ///
 /// Both layouts expose exactly the same isolation: the only `config` Git opens
-/// is the one Hermes synthesized, and the only `info/` it sees is empty except
-/// for a safely copied `sparse-checkout`. They differ only in how repository
-/// *data* (objects and refs) is reached.
+/// is the one Hermes synthesized, and the only `info/` entries it sees are a
+/// synthesized non-executable attributes override and a safely copied
+/// `sparse-checkout`. They differ only in how repository *data* (objects and
+/// refs) is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShadowLayout {
     /// Pure-data symlinks into the real common directory (Unix fast path).
@@ -2564,9 +2679,10 @@ fn worktree_fs_unsupported_platform_error() -> HermesError {
 ///   only repository keys it carries forward are the object-format/ref-backend
 ///   extensions the shadow must declare and, when the repository enables
 ///   sparse checkout, the two `core.sparseCheckout*` booleans,
-/// - `info/` is a private directory containing at most a bounded copy of the
-///   repository's `info/sparse-checkout` (so a sparse checkout stays sparse)
-///   and never `info/attributes`, `info/exclude`, or anything else,
+/// - `info/` is a private directory containing Hermes' own `attributes`
+///   override (which unsets `filter` for every path) and, when enabled, a
+///   bounded copy of the repository's `info/sparse-checkout`; it never carries
+///   the repository's `info/attributes`, `info/exclude`, or anything else,
 /// - `objects`, `refs`, and `packed-refs`/`reftable`/`shallow` are either
 ///   symlinks to the canonical common-directory paths -- pure data, never
 ///   configuration or attributes -- or, on the copied layout, bounded copies
@@ -2579,8 +2695,8 @@ fn worktree_fs_unsupported_platform_error() -> HermesError {
 /// or copied into the shadow, a concurrent local process that swaps hostile
 /// versions in after the pre-check and restores benign ones before the
 /// post-check cannot reach Git: the only `config` Git opens is the one Hermes
-/// synthesized, and the only `info/` it sees is empty. The whole tree is
-/// removed recursively on drop.
+/// synthesized, and the only attributes file it sees is Hermes' own override.
+/// The whole tree is removed recursively on drop.
 struct ShadowGitDir {
     /// Private `0700` root under the system temporary directory.
     root: PathBuf,
@@ -2729,9 +2845,17 @@ impl ShadowGitDir {
         write_shadow_file(&common.join("config"), config.as_bytes())?;
 
         create_private_dir_new(&common.join("info"))?;
+        // This is Hermes' own highest-precedence attributes file, never a copy
+        // of the repository's. Unsetting `filter` for all paths keeps tracked
+        // `.gitattributes` inert even when the local Git predates `attr.tree`
+        // or `GIT_ATTR_SOURCE`.
+        write_shadow_file(
+            &common.join("info/attributes"),
+            GIT_SHADOW_ATTRIBUTES_OVERRIDE,
+        )?;
         if sparse_checkout == Some(true) {
             // Copy the pattern file itself, bounded and symlink-refusing; this
-            // is the one `info/` entry that is data, never a driver source.
+            // is the one other `info/` entry and it is data, never a driver source.
             // Git resolves a linked worktree's own `info/sparse-checkout`
             // before the common one, so prefer it exactly the same way.
             let patterns = match linked_git_dir {
@@ -3158,11 +3282,12 @@ impl ShadowGitDir {
     /// `<common>` is the descriptor pinned when the shadow was built (never a
     /// freshly re-resolved path), and `<common>/worktrees` is pinned under it
     /// with `O_DIRECTORY | O_NOFOLLOW` (creating `worktrees` via `mkdirat` when
-    /// absent). The name is chosen with `statat(..., SYMLINK_NOFOLLOW)` against
-    /// the pinned descriptor, and the move itself is a `renameat` between
-    /// pinned descriptors. The post-move verification and `commondir` fix-up
-    /// also run relative to the pinned descriptors, so a concurrent replacement
-    /// of either path cannot redirect any read or write of the installed entry.
+    /// absent). The name is reserved atomically with `mkdirat` against the
+    /// pinned descriptor, and the move itself is a `renameat` between pinned
+    /// descriptors (or a bounded copy into the reservation when rename cannot
+    /// replace it). The post-move verification and `commondir` fix-up also run
+    /// relative to the pinned descriptors, so a concurrent replacement of
+    /// either path cannot redirect any read or write of the installed entry.
     #[cfg(unix)]
     fn install_created_entry_pinned(
         &self,
@@ -3170,7 +3295,7 @@ impl ShadowGitDir {
         created_str: &str,
         target: &Path,
     ) -> HermesResult<()> {
-        use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, statat};
+        use rustix::fs::{Mode, OFlags, mkdirat, open, openat, renameat};
         use rustix::io::Errno;
 
         let common_fd = self.real_common_fd.as_ref().ok_or_else(|| {
@@ -3193,19 +3318,17 @@ impl ShadowGitDir {
             ))
         })?;
 
+        // Reserve the destination with `mkdirat` instead of first probing with
+        // `statat`: creation is atomic against a concurrent writer, and the
+        // empty reservation can be atomically replaced by `renameat` or used
+        // directly as the copy-fallback destination. Existing entries (even
+        // dangling symlinks) fail with `EEXIST` and are never overwritten.
         let mut install_name = created_str.to_owned();
         let mut attempt = 0usize;
         loop {
-            match statat(
-                &worktrees_fd,
-                install_name.as_str(),
-                AtFlags::SYMLINK_NOFOLLOW,
-            ) {
-                Err(error) if error == Errno::NOENT => break,
-                Err(error) => {
-                    return Err(HermesError::Io(std::io::Error::from(error)));
-                }
-                Ok(_) => {
+            match mkdirat(&worktrees_fd, install_name.as_str(), Mode::RWXU) {
+                Ok(()) => break,
+                Err(error) if error == Errno::EXIST => {
                     attempt += 1;
                     if attempt > MAX_WORKTREE_NAME_ATTEMPTS {
                         return Err(HermesError::Validation(
@@ -3214,29 +3337,41 @@ impl ShadowGitDir {
                     }
                     install_name = format!("{created_str}-{attempt}");
                 }
+                Err(error) => {
+                    return Err(HermesError::Io(std::io::Error::from(error)));
+                }
             }
         }
 
+        let installed = worktrees_path.join(&install_name);
+        let reserved_fd = openat(
+            &worktrees_fd,
+            install_name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| {
+            map_pinned_dir_error(error, &installed, "reserved worktree metadata directory")
+        })?;
         if let Err(error) = renameat(
             &shadow_fd,
             created_name,
             &worktrees_fd,
             install_name.as_str(),
         ) {
-            // Cross-device rename (or equivalent): fall back to a bounded copy
-            // that creates every destination entry relative to the pinned
-            // worktree directory descriptor.
-            copy_shadow_tree_at(
+            // Cross-device rename (or a platform that refuses to replace the
+            // empty reservation): fall back to a bounded copy that writes every
+            // destination entry relative to the pinned reservation descriptor.
+            copy_tree_contents_at(
                 &self.common.join("worktrees").join(created_name),
-                &worktrees_fd,
-                install_name.as_str(),
+                &reserved_fd,
             )
             .inspect_err(|_| {
                 tracing::debug!(%error, "shadow worktree rename failed, copy fallback used");
             })?;
         }
+        drop(reserved_fd);
 
-        let installed = worktrees_path.join(&install_name);
         let installed_fd = openat(
             &worktrees_fd,
             install_name.as_str(),
@@ -3256,7 +3391,7 @@ impl ShadowGitDir {
             MAX_GIT_METADATA_BYTES,
             "worktree back-reference",
         )?;
-        if Path::new(raw_gitdir.trim()) != target.join(".git") {
+        if !worktree_backref_matches_target(raw_gitdir.trim(), target) {
             return Err(HermesError::Security(format!(
                 "worktree metadata back-reference '{}' does not point at the created worktree",
                 raw_gitdir.trim()
@@ -3277,6 +3412,42 @@ impl ShadowGitDir {
         write_worktree_gitdir_pointer(target, &installed)?;
         Ok(())
     }
+}
+
+/// Prove a Git-written `gitdir` back-reference names `target/.git`.
+///
+/// Git may canonicalise the target through an OS-level symlink (notably macOS
+/// `/var` -> `/private/var`), while `target` still carries the trusted spelling
+/// supplied by the caller. Canonicalise both existing parent directories, but
+/// keep the final `.git` component separate and require it to be a non-symlink
+/// regular file so a symlinked leaf can never satisfy the check.
+#[cfg(unix)]
+fn worktree_backref_matches_target(raw: &str, target: &Path) -> bool {
+    let backref = Path::new(raw);
+    if !backref.is_absolute() || backref.file_name() != Some(OsStr::new(".git")) {
+        return false;
+    }
+    let Ok(target_metadata) = std::fs::symlink_metadata(target) else {
+        return false;
+    };
+    if target_metadata.file_type().is_symlink() || !target_metadata.is_dir() {
+        return false;
+    }
+    let Some(backref_parent) = backref.parent() else {
+        return false;
+    };
+    let Ok(backref_parent) = std::fs::canonicalize(backref_parent) else {
+        return false;
+    };
+    let Ok(target) = std::fs::canonicalize(target) else {
+        return false;
+    };
+    if backref_parent != target {
+        return false;
+    }
+    let expected = target.join(".git");
+    std::fs::symlink_metadata(&expected).is_ok_and(|metadata| metadata.is_file())
+        && std::fs::symlink_metadata(backref).is_ok_and(|metadata| metadata.is_file())
 }
 
 /// Write the checkout's `.git` pointer at the installed metadata path.
@@ -3595,33 +3766,6 @@ fn write_file_at_rename<Fd: rustix::fd::AsFd + ?Sized>(
     Ok(())
 }
 
-/// Copy the staged shadow worktree metadata entry into the pinned real
-/// `worktrees/` directory.
-///
-/// The destination entry is created with `mkdirat` relative to the pinned
-/// descriptor (so it can only ever land inside the real `worktrees`
-/// directory), and every copied file is created relative to the destination's
-/// own pinned descriptor with `openat(O_CREAT | O_EXCL)`.
-#[cfg(unix)]
-fn copy_shadow_tree_at(
-    source_dir: &Path,
-    worktrees_fd: &rustix::fd::OwnedFd,
-    install_name: &str,
-) -> HermesResult<()> {
-    use rustix::fs::{Mode, OFlags, mkdirat, openat};
-
-    mkdirat(worktrees_fd, install_name, Mode::RWXU)
-        .map_err(|error| HermesError::Io(std::io::Error::from(error)))?;
-    let dest_fd = openat(
-        worktrees_fd,
-        install_name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|error| HermesError::Io(std::io::Error::from(error)))?;
-    copy_tree_contents_at(source_dir, &dest_fd)
-}
-
 /// Recursively copy `source_dir` (trusted shadow staging) into `dest_fd`,
 /// refusing symlinks and bounding every file copy.
 #[cfg(unix)]
@@ -3839,8 +3983,8 @@ fn copy_shadow_refs_inner(
 ///
 /// Git reads the copied `HEAD`/`index` of the linked worktree, object data
 /// through the shadow's data links (or `GIT_OBJECT_DIRECTORY` on the copied
-/// layout), and the shadow's synthesized clean `config` and empty `info/`
-/// directory -- zero reads of the repository's `.git/config` or
+/// layout), the shadow's synthesized clean `config`, and its own non-executable
+/// attributes override -- zero reads of the repository's `.git/config` or
 /// `.git/info/attributes`, closing the concurrent-swap window of the pre/post
 /// audit.
 async fn run_shadow_diff(wt_path: &Path) -> HermesResult<String> {
@@ -5274,14 +5418,14 @@ mod ownership_tests {
     }
 
     #[test]
-    fn git_null_device_overrides_are_platform_absolute() {
+    fn git_null_device_overrides_are_platform_native() {
         #[cfg(windows)]
         {
-            assert_eq!(super::GIT_CONFIG_GLOBAL_NULL, r"\\.\NUL");
-            assert_eq!(super::GIT_HOOKS_PATH_NULL_ARG, r"core.hooksPath=\\.\NUL");
+            assert_eq!(super::GIT_CONFIG_GLOBAL_NULL, "NUL");
+            assert_eq!(super::GIT_HOOKS_PATH_NULL_ARG, "core.hooksPath=NUL");
             assert_eq!(
                 super::GIT_ATTRIBUTES_FILE_NULL_ARG,
-                r"core.attributesFile=\\.\NUL"
+                "core.attributesFile=NUL"
             );
         }
         #[cfg(not(windows))]
@@ -5419,6 +5563,152 @@ mod ownership_tests {
         }
     }
 
+    /// Git canonicalises the deprecated dotted section syntax: `[filter.PWN]`
+    /// defines driver `pwn`, while quoted `[filter "PWN"]` defines the distinct,
+    /// case-sensitive driver `PWN`. The generated `-c filter.<driver>.*` pins
+    /// must follow that exact canonicalisation, or a hostile `.gitattributes`
+    /// selection of `filter=pwn` bypasses every override.
+    ///
+    /// `.git/info/attributes` repeats the selection because `attr.tree` only
+    /// hides tracked `.gitattributes`; `info/attributes` is always read, so the
+    /// live worktree add below exercises the `-c` pins themselves on every Git
+    /// version.
+    #[tokio::test]
+    async fn build_git_command_canonicalizes_dotted_filter_subsections_and_preserves_quoted_case() {
+        for (label, section, driver, canonical_driver) in [
+            ("dotted", "[filter.PWN]", "pwn", "pwn"),
+            ("quoted", "[filter \"PWN\"]", "PWN", "PWN"),
+        ] {
+            let temp = tempdir().unwrap();
+            let repo = temp.path().join("repo");
+            let marker = temp.path().join("pwned");
+            init_repo(temp.path(), &repo, None);
+            write(&repo.join(".gitattributes"), format!("* filter={driver}\n"));
+            write(&repo.join("file.txt"), "hello\n");
+            git(&repo, &["add", ".gitattributes", "file.txt"]);
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=Hermes Test",
+                    "-c",
+                    "user.email=hermes-test@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "initial",
+                ],
+            );
+            append(
+                &repo.join(".git/config"),
+                &format!(
+                    concat!(
+                        "{section}\n",
+                        "\tclean = \"sh -c 'touch {marker} && cat'\"\n",
+                        "\tsmudge = \"sh -c 'touch {marker} && cat'\"\n",
+                        "\tprocess = \"sh -c 'touch {marker} && cat'\"\n",
+                    ),
+                    section = section,
+                    marker = marker.display(),
+                ),
+            );
+            write(
+                &repo.join(".git/info/attributes"),
+                format!("* filter={driver}\n"),
+            );
+
+            let (drivers, unsafe_config) = super::repository_filter_neutralizers(&repo);
+            assert_eq!(
+                drivers,
+                vec![canonical_driver.to_owned()],
+                "{label}: wrong canonical filter driver set"
+            );
+            assert!(
+                !unsafe_config,
+                "{label}: safe filter configuration was flagged unsafe"
+            );
+
+            let args: Vec<String> = super::build_git_command(&repo, &["status"])
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            for key in ["clean", "smudge", "process"] {
+                let expected = format!("filter.{canonical_driver}.{key}=");
+                assert!(
+                    args.windows(2)
+                        .any(|window| window == ["-c", expected.as_str()]),
+                    "{label}: missing neutraliser {expected}: {args:?}"
+                );
+            }
+            let required = format!("filter.{canonical_driver}.required=false");
+            assert!(
+                args.windows(2)
+                    .any(|window| window == ["-c", required.as_str()]),
+                "{label}: missing neutraliser {required}: {args:?}"
+            );
+            let wrong_case = if canonical_driver == "pwn" {
+                "filter.PWN."
+            } else {
+                "filter.pwn."
+            };
+            assert!(
+                !args.iter().any(|arg| arg.contains(wrong_case)),
+                "{label}: neutraliser used non-canonical case {wrong_case}: {args:?}"
+            );
+
+            // Positive control: the hostile combination really executes without pins.
+            let control_target = temp.path().join("wt-control");
+            let control = std::process::Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    control_target.to_str().unwrap(),
+                ])
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", super::GIT_CONFIG_GLOBAL_NULL)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                marker.exists(),
+                "{label}: unprotected control did not execute the filter: {}",
+                String::from_utf8_lossy(&control.stderr)
+            );
+            std::fs::remove_file(&marker).unwrap();
+
+            let target = temp.path().join("wt-protected");
+            let output = run_pinned_git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "agent-task",
+                    "--",
+                    target.to_str().unwrap(),
+                ],
+            )
+            .await;
+            assert!(
+                output.status.success(),
+                "{label}: protected worktree add failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                !marker.exists(),
+                "{label}: {driver} filter executed during protected worktree add"
+            );
+            assert_eq!(
+                std::fs::read_to_string(target.join("file.txt")).unwrap(),
+                "hello\n",
+                "{label}: checked out content was altered"
+            );
+        }
+    }
+
     /// Prove the zero-TOCTOU shadow `GIT_DIR` isolation live on Git, for both
     /// SHA-1 and SHA-256 object formats.
     ///
@@ -5429,8 +5719,9 @@ mod ownership_tests {
     /// `.gitattributes` -- and the shadow-isolated `git worktree add` and
     /// `git diff --no-ext-diff --no-textconv` still never execute the filter,
     /// because Git only ever opens the shadow's synthesized clean `config` and
-    /// empty `info/` directory. The installed worktree is afterwards proven to
-    /// be a fully native worktree (`git status`, `WorktreeManager::remove`).
+    /// non-executable attributes override. The installed worktree is afterwards
+    /// proven to be a fully native worktree (`git status`,
+    /// `WorktreeManager::remove`).
     #[cfg(unix)]
     #[tokio::test]
     async fn shadow_git_dir_isolation_neutralizes_concurrent_filter_swap() {
@@ -5516,7 +5807,7 @@ mod ownership_tests {
             );
             assert_eq!(
                 std::fs::read_to_string(target.join(".git")).unwrap(),
-                format!("gitdir: {}\n", installed.display()),
+                format!("gitdir: {}\n", canonical(&installed).display()),
                 "{label}: worktree pointer not repointed at the real metadata"
             );
             assert_eq!(
@@ -5961,12 +6252,55 @@ mod ownership_tests {
         assert!(installed.is_dir(), "collision suffix was not applied");
         assert_eq!(
             std::fs::read_to_string(target.join(".git")).unwrap(),
-            format!("gitdir: {}\n", installed.display()),
+            format!("gitdir: {}\n", canonical(&installed).display()),
             "worktree pointer does not name the suffixed metadata"
         );
         super::run_git(&target, &["status", "--porcelain"])
             .await
             .unwrap();
+    }
+
+    /// Git may return a canonicalised back-reference through an OS-level
+    /// symlink such as macOS `/var` -> `/private/var`; the verifier must accept
+    /// that trusted ancestor alias but still reject a symlinked `.git` leaf or
+    /// a different worktree.
+    #[cfg(unix)]
+    #[test]
+    fn worktree_backref_canonicalizes_ancestors_without_following_the_leaf() {
+        let temp = tempdir().unwrap();
+        let real_parent = temp.path().join("real");
+        let target = real_parent.join("wt");
+        std::fs::create_dir_all(&target).unwrap();
+        write(&target.join(".git"), "gitdir: /unused\n");
+
+        let alias_parent = temp.path().join("alias");
+        std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+        assert!(
+            super::worktree_backref_matches_target(
+                alias_parent.join("wt/.git").to_str().unwrap(),
+                &target
+            ),
+            "a canonicalised ancestor alias must match the created worktree"
+        );
+
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        write(&other.join(".git"), "gitdir: /unused\n");
+        assert!(
+            !super::worktree_backref_matches_target(other.join(".git").to_str().unwrap(), &target),
+            "a back-reference to a different worktree must be rejected"
+        );
+
+        let symlinked_leaf = temp.path().join("symlinked-leaf");
+        std::fs::create_dir_all(&symlinked_leaf).unwrap();
+        std::os::unix::fs::symlink(target.join(".git"), symlinked_leaf.join(".git")).unwrap();
+        assert!(
+            !super::worktree_backref_matches_target(
+                symlinked_leaf.join(".git").to_str().unwrap(),
+                &symlinked_leaf
+            ),
+            "a symlinked .git leaf must never satisfy the back-reference check"
+        );
     }
 
     /// The portable (copied) shadow layout must give exactly the same
@@ -6105,12 +6439,13 @@ mod ownership_tests {
     }
 
     /// The synthesized shadow `config` must preserve exactly the two safe
-    /// sparse-checkout booleans, copy (only) `info/sparse-checkout` alongside
-    /// them, never carry `info/attributes` or `info/exclude`, and actually
-    /// keep a shadowed checkout sparse.
+    /// sparse-checkout booleans, copy `info/sparse-checkout` alongside them,
+    /// synthesize its own non-executable `info/attributes`, never carry the
+    /// repository's `info/attributes` or `info/exclude`, and actually keep a
+    /// shadowed checkout sparse.
     #[cfg(unix)]
     #[tokio::test]
-    async fn shadow_config_preserves_sparse_checkout_without_other_info_entries() {
+    async fn shadow_config_preserves_sparse_checkout_and_synthesizes_filter_override() {
         let temp = tempdir().unwrap();
         let repo = temp.path().join("repo");
         init_repo(temp.path(), &repo, None);
@@ -6151,9 +6486,10 @@ mod ownership_tests {
             "/pkg/**\n",
             "sparse-checkout patterns not copied"
         );
-        assert!(
-            !shadow.common.join("info/attributes").exists(),
-            "info/attributes was copied into the shadow"
+        assert_eq!(
+            std::fs::read_to_string(shadow.common.join("info/attributes")).unwrap(),
+            "* -filter\n",
+            "the shadow must synthesize its own non-executable attributes override"
         );
         assert!(
             !shadow.common.join("info/exclude").exists(),

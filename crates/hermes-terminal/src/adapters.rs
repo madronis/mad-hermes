@@ -810,6 +810,10 @@ async fn run_remote_argv(
             max_output_bytes,
             backend_label,
             secrets: &secrets,
+            // The memory scope is decided where user-controlled work starts
+            // (the local and background backends), not for control-plane
+            // commands to remote adapters.
+            memory_scope: None,
         },
     )
     .await

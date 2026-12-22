@@ -10,6 +10,7 @@ use std::time::Duration;
 use hermes_core::{HermesError, HermesResult, SecretScope};
 use hermes_security::Redactor;
 use hermes_storage::{CronJobRecord, CronRunRecord, StateStore};
+use hermes_terminal::worker_limits::effective_worker_memory_max;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
@@ -209,7 +210,9 @@ impl CronScheduler {
         })
     }
 
-    /// Add profile-scoped secrets used to redact every persisted run summary.
+    /// Add the profile-scoped secret scope used to redact every persisted run
+    /// summary and to resolve the profile's `TERMINAL_LOCAL_MEMORY_MAX_MB`
+    /// worker memory bound.
     pub fn with_secret_scope(mut self, secrets: SecretScope) -> Self {
         self.secrets = Some(secrets);
         self
@@ -257,6 +260,20 @@ impl CronScheduler {
     /// Configured policy for stale occurrences.
     pub fn missed_run_policy(&self) -> MissedRunPolicy {
         self.missed_run_policy
+    }
+
+    /// Per-worker memory bound for jobs dispatched by this scheduler.
+    ///
+    /// The bound follows the host's RAM and any cgroup limit enclosing this
+    /// process, and `TERMINAL_LOCAL_MEMORY_MAX_MB` is honored from the attached
+    /// profile scope: the plain `.env` values already held in memory. Resolving
+    /// it reads only that in-memory scope — no secret source is hydrated, so a
+    /// refusing or slow source can neither lose a failure record nor delay a
+    /// job — plus small, bounded, read-only queries of the host's RAM and
+    /// cgroup limits, and executors may consult it only once a job's claim
+    /// exists (the dispatch path does).
+    pub fn worker_memory_max_bytes(&self) -> u64 {
+        effective_worker_memory_max(self.secrets.as_ref())
     }
 
     /// Validate and persist a new enabled cron job.
@@ -1026,6 +1043,9 @@ impl CronScheduler {
         shutdown: Option<watch::Receiver<bool>>,
     ) -> HermesResult<Option<CronRunRecord>> {
         let secrets = self.secrets.as_ref();
+        // Resolved on the post-claim dispatch path only: the firing profile's
+        // plain .env values bound the worker, never a fresh secret-source load.
+        let worker_memory_max_bytes = self.worker_memory_max_bytes();
         let started = serde_json::json!({
             "event": "cron_run_started",
             "job_id": redact_log_text(&job.id, secrets),
@@ -1033,6 +1053,7 @@ impl CronScheduler {
             "platform": redact_log_text(&job.platform, secrets),
             "target": job.target.as_deref().map(|target| redact_log_text(target, secrets)),
             "started_at": format_time(now),
+            "worker_memory_max_bytes": worker_memory_max_bytes,
         });
         tracing::info!(event = %started, "cron job dispatch started");
 
@@ -1871,6 +1892,7 @@ mod tests {
     use tempfile::tempdir;
     use time::{Date, Month, Time};
     use tokio::time::{sleep, timeout};
+    use tracing_subscriber::util::SubscriberInitExt;
 
     use super::*;
 
@@ -2411,6 +2433,257 @@ mod tests {
         assert!(runs[0].summary.contains("[REDACTED]"));
         let persisted = store.list_cron_runs(&job.id, 1).unwrap();
         assert!(!persisted[0].summary.contains("secret-value-123456"));
+    }
+
+    fn scheduler_with_scope(secrets: SecretScope) -> Arc<CronScheduler> {
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        Arc::new(
+            CronScheduler::new(store, 1, MissedRunPolicy::RunOnce)
+                .unwrap()
+                .with_secret_scope(secrets),
+        )
+    }
+
+    #[test]
+    fn worker_memory_bound_honors_valid_profile_scope_override() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set(
+                hermes_terminal::worker_limits::TERMINAL_LOCAL_MEMORY_MAX_MB,
+                "128",
+            )
+            .unwrap();
+        let scheduler = scheduler_with_scope(secrets);
+        let base = test_scheduler(1, MissedRunPolicy::RunOnce)
+            .0
+            .worker_memory_max_bytes();
+        assert_eq!(
+            scheduler.worker_memory_max_bytes(),
+            base.min(128 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn worker_memory_bound_rejects_invalid_profile_scope_overrides() {
+        let base = test_scheduler(1, MissedRunPolicy::RunOnce)
+            .0
+            .worker_memory_max_bytes();
+        for raw in [
+            "not-a-number",
+            "0",
+            "63",
+            "6.5",
+            "18446744073709551616",
+            "18446744073709551615",
+        ] {
+            let mut secrets = SecretScope::in_memory();
+            secrets
+                .set(
+                    hermes_terminal::worker_limits::TERMINAL_LOCAL_MEMORY_MAX_MB,
+                    raw,
+                )
+                .unwrap();
+            let scheduler = scheduler_with_scope(secrets);
+            assert_eq!(
+                scheduler.worker_memory_max_bytes(),
+                base,
+                "override {raw:?} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_resolves_worker_memory_bound_from_attached_scope_after_claim() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set(
+                hermes_terminal::worker_limits::TERMINAL_LOCAL_MEMORY_MAX_MB,
+                "128",
+            )
+            .unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let scheduler = Arc::new(
+            CronScheduler::new(store.clone(), 1, MissedRunPolicy::RunOnce)
+                .unwrap()
+                .with_secret_scope(secrets),
+        );
+        let now = utc(2026, 12, 22, 10, 0);
+        let job = create_job(&scheduler, "bounded", "* * * * *");
+        mark_due(&store, &job.id, now);
+
+        // The bound stays resolvable while the job runs, from the attached
+        // scope alone: no secret source is loaded, and the claim already
+        // exists by the time any executor may ask for it.
+        let observed = Arc::new(std::sync::Mutex::new(0_u64));
+        let executor = {
+            let scheduler = scheduler.clone();
+            let observed = observed.clone();
+            move |_job: CronJobRecord| -> JobFuture<'static> {
+                let scheduler = scheduler.clone();
+                let observed = observed.clone();
+                Box::pin(async move {
+                    *observed.lock().unwrap() = scheduler.worker_memory_max_bytes();
+                    Ok(JobDispatchResult {
+                        ok: true,
+                        summary: "completed".to_owned(),
+                    })
+                })
+            }
+        };
+
+        let runs = scheduler.tick_once(now, &executor).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "success");
+        let base = test_scheduler(1, MissedRunPolicy::RunOnce)
+            .0
+            .worker_memory_max_bytes();
+        assert_eq!(*observed.lock().unwrap(), base.min(128 * 1024 * 1024));
+    }
+
+    /// Shared in-memory sink for a per-test `tracing` subscriber.
+    #[derive(Clone)]
+    struct SharedLogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("log buffer lock poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for SharedLogBuffer {
+        type Writer = SharedLogBuffer;
+
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Parse the JSON payload of the `cron job dispatch started` event from
+    /// captured log lines, proving the event the dispatcher really emits.
+    fn captured_dispatch_started_event(captured: &str) -> serde_json::Value {
+        let line = captured
+            .lines()
+            .find(|line| line.contains("cron job dispatch started"))
+            .expect("the dispatch-started event must be logged");
+        let (_, payload) = line
+            .split_once("event=")
+            .expect("the event payload must follow the field separator");
+        serde_json::from_str(payload.trim()).expect("the event payload must be JSON")
+    }
+
+    #[tokio::test]
+    async fn cron_run_started_event_carries_the_bound_and_no_secrets() {
+        let buffer = SharedLogBuffer(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let guard = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .set_default();
+
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("API_TOKEN", "secret-value-123456").unwrap();
+        secrets
+            .set(
+                hermes_terminal::worker_limits::TERMINAL_LOCAL_MEMORY_MAX_MB,
+                "128",
+            )
+            .unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let scheduler = Arc::new(
+            CronScheduler::new(Arc::clone(&store), 1, MissedRunPolicy::RunOnce)
+                .unwrap()
+                .with_secret_scope(secrets),
+        );
+        let now = utc(2026, 12, 22, 10, 0);
+        // The job's own name carries the secret so the redaction of the
+        // event fields is exercised, not assumed.
+        let job = create_job(&scheduler, "leaks secret-value-123456", "* * * * *");
+        mark_due(&store, &job.id, now);
+        let executor = |_job: CronJobRecord| -> JobFuture<'static> {
+            Box::pin(async {
+                Ok(JobDispatchResult {
+                    ok: true,
+                    summary: "completed".to_owned(),
+                })
+            })
+        };
+
+        let runs = scheduler.tick_once(now, &executor).await.unwrap();
+        drop(guard);
+        assert_eq!(runs.len(), 1);
+
+        let captured = String::from_utf8_lossy(&buffer.0.lock().unwrap().clone()).into_owned();
+        let event = captured_dispatch_started_event(&captured);
+        assert_eq!(
+            event.get("event").and_then(serde_json::Value::as_str),
+            Some("cron_run_started")
+        );
+        // The numeric worker memory bound is reported, tightened by the
+        // profile scope's TERMINAL_LOCAL_MEMORY_MAX_MB.
+        let base = test_scheduler(1, MissedRunPolicy::RunOnce)
+            .0
+            .worker_memory_max_bytes();
+        assert_eq!(
+            event
+                .get("worker_memory_max_bytes")
+                .and_then(serde_json::Value::as_u64),
+            Some(base.min(128 * 1024 * 1024))
+        );
+        // Zero secret values from the scope travel anywhere in the output.
+        assert!(!captured.contains("secret-value-123456"));
+    }
+
+    #[tokio::test]
+    async fn cron_run_started_event_follows_the_claim_strictly() {
+        let buffer = SharedLogBuffer(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let guard = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .set_default();
+
+        let (scheduler, store) = test_scheduler(1, MissedRunPolicy::RunOnce);
+        let now = utc(2026, 12, 22, 10, 0);
+        let job = create_job(&scheduler, "claimed-elsewhere", "* * * * *");
+        mark_due(&store, &job.id, now);
+        // Another worker already holds this occurrence's lease, exactly as a
+        // concurrent scheduler would have left it: the claim is refused, so
+        // no run may start and no dispatch-started event may exist.
+        let claimed = store
+            .claim_scheduled_cron_job_with_lease(&job.id, now, now, now, 60)
+            .unwrap();
+        assert!(claimed.is_some());
+
+        let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let executor = {
+            let executed = executed.clone();
+            move |_job: CronJobRecord| -> JobFuture<'static> {
+                let executed = executed.clone();
+                Box::pin(async move {
+                    executed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(JobDispatchResult {
+                        ok: true,
+                        summary: "completed".to_owned(),
+                    })
+                })
+            }
+        };
+
+        let runs = scheduler.tick_once(now, &executor).await.unwrap();
+        drop(guard);
+        assert!(runs.is_empty());
+        assert!(!executed.load(std::sync::atomic::Ordering::SeqCst));
+        let captured = String::from_utf8_lossy(&buffer.0.lock().unwrap().clone()).into_owned();
+        assert!(!captured.contains("cron job dispatch started"));
+        assert!(!captured.contains("cron_run_started"));
     }
 
     #[tokio::test]

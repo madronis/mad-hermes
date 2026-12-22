@@ -17,6 +17,7 @@ pub mod machines;
 mod process_group;
 pub mod types;
 pub mod verify;
+pub mod worker_limits;
 
 pub use adapters::{
     DEFAULT_DOCKER_MEMORY_MB, DEFAULT_DOCKER_MOUNT_TARGET, DEFAULT_DOCKER_PIDS_LIMIT,
@@ -45,6 +46,12 @@ pub use verify::{
     MIN_READINESS_REQUEST_TIMEOUT, MIN_VERIFY_TIMEOUT, ReadinessConfig, ReadinessProbe,
     VerifyError, VerifyPhase, VerifyPhaseResult, VerifyRecipe, compose_ps_recipe,
     parse_compose_ps_output, poll_readiness_with, run_verify_phase, validate_readiness_url,
+};
+pub use worker_limits::{
+    CHILD_OOM_SCORE_ADJ, DEFAULT_WORKER_MEMORY_MAX_BYTES, MIN_WORKER_MEMORY_MAX_BYTES,
+    MemoryScopeSpawn, SERVICE_OOM_SCORE_ADJ, TERMINAL_LOCAL_MEMORY_MAX_MB, WorkerOomScorePolicy,
+    effective_worker_memory_max, worker_oom_score_policy, wrap_with_systemd_memory_scope,
+    wrap_with_systemd_memory_scope_fresh,
 };
 
 /// Converts a caller's optional live availability probe into boundary knowledge.

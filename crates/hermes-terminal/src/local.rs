@@ -18,6 +18,9 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::bounded::{BoundedBuffer, TRUNCATION_MARKER, try_build_clean_env};
 use crate::process_group::{kill_optional_process_group, wait_and_cleanup_group};
 use crate::types::{ExecOutput, ExecRequest, PinnedCwd, TerminalBackend, TerminalErr};
+use crate::worker_limits::{
+    MemoryScopeSpawn, worker_oom_score_policy, wrap_with_systemd_memory_scope,
+};
 
 /// Default foreground command timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -169,6 +172,24 @@ impl TerminalBackend for LocalTerminal {
 
     async fn execute(&self, req: &ExecRequest) -> HermesResult<ExecOutput> {
         let argv = vec!["sh".to_owned(), "-c".to_owned(), req.command.clone()];
+        // Enforce the per-worker memory bound where the worker starts: on
+        // Linux, when a systemd user manager is reachable, the argv below is
+        // prefixed with a `systemd-run --user --scope` wrapper carrying
+        // `MemoryMax=effective_worker_memory_max` of the request's profile
+        // scope. Fail-soft by construction: without a wrapper the direct argv
+        // still runs, and the OOM-score marking in `spawn_with_pipes` applies
+        // either way.
+        let unit_suffix = format!(
+            "terminal-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let memory_scope =
+            wrap_with_systemd_memory_scope(&unit_suffix, req.secrets.as_deref()).await;
+        let argv = match &memory_scope {
+            Some(scope) => scope.wrapped_argv(&argv),
+            None => argv,
+        };
         let cwd = req.cwd.as_deref().unwrap_or(self.default_cwd.as_path());
         let max_timeout = self.max_timeout_secs();
         let timeout_secs = req
@@ -191,6 +212,7 @@ impl TerminalBackend for LocalTerminal {
                 max_output_bytes,
                 backend_label: "local",
                 secrets: &secrets,
+                memory_scope: memory_scope.as_ref(),
             },
         )
         .await
@@ -206,6 +228,8 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) max_output_bytes: usize,
     pub(crate) backend_label: &'a str,
     pub(crate) secrets: &'a RedactScopes,
+    /// Decided systemd memory scope for this worker, if one is available.
+    pub(crate) memory_scope: Option<&'a MemoryScopeSpawn>,
 }
 
 /// Run a complete argv with piped, bounded output capture and a hard deadline.
@@ -393,6 +417,12 @@ fn spawn_with_pipes(
         .kill_on_drop(true)
         .env_clear()
         .envs(try_build_clean_env(options.env)?);
+    if let Some(scope) = options.memory_scope {
+        // The systemd-run wrapper reaches the user manager through the bus
+        // environment derived when the scope was built; the worker inside the
+        // scope inherits it too.
+        command.envs(scope.env().iter().cloned());
+    }
     if let Some(directory) = spawn_cwd.as_ref() {
         command.current_dir(directory.path());
     }
@@ -410,6 +440,12 @@ fn spawn_with_pipes(
         );
         TerminalErr::Io(std::io::Error::new(error.kind(), redacted))
     })?;
+    // Kill-first marking, foreground commands included: without it the child
+    // inherits this process's OOM score, so a runaway command could get the
+    // server killed in its place when the whole host runs out of memory.
+    if let Some(pid) = child.id() {
+        worker_oom_score_policy().raise_child_score(pid);
+    }
     Ok(child)
 }
 
@@ -857,6 +893,15 @@ impl RedactScopes {
         };
         scopes.collect_short_scope_values();
         scopes
+    }
+
+    /// The request's attached secret scope, when one was provided.
+    ///
+    /// This is the active profile's `.env` scope as far as the terminal is
+    /// concerned: worker-limits resolution and redaction both treat it as the
+    /// request's own configuration.
+    pub(crate) fn request_scope(&self) -> Option<&SecretScope> {
+        self.primary.as_deref()
     }
 
     pub(crate) fn with_env_values(mut self, env: &BTreeMap<String, String>) -> Self {
@@ -2854,6 +2899,7 @@ mod tests {
                 max_output_bytes: 1024,
                 backend_label: "local",
                 secrets: &scopes,
+                memory_scope: None,
             },
         )
         .await

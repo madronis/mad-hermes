@@ -887,6 +887,7 @@ dependencies = [
  "hermes-core",
  "hermes-security",
  "hermes-storage",
+ "hermes-terminal",
  "serde",
  "serde_json",
  "tempfile",
@@ -894,6 +895,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
