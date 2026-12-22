@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hermes_core::{HermesResult, SecretScope, TerminalBackendKind};
+use hermes_core::{HermesResult, SecretScope, TerminalBackendKind, is_known_env_secret_key};
 use hermes_security::Redactor;
 use hermes_security::boundary::{BoundaryFacts, Knowledge, derive_boundary_facts};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -28,6 +28,8 @@ pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 /// Default maximum captured bytes combined across `stdout` and `stderr`.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
+const MAX_LOCAL_OUTPUT_BYTES: usize = hermes_core::config::MAX_TERMINAL_OUTPUT_BYTES;
+
 /// Grace period used to drain output readers after a child reaches a terminal state.
 const READER_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
@@ -35,6 +37,10 @@ const READER_DRAIN_GRACE: Duration = Duration::from_secs(1);
 const REAP_GRACE: Duration = Duration::from_secs(2);
 
 /// Last-resort cleanup for cancellation and early error returns.
+///
+/// Every confirmed wait must call [`Self::child_reaped`] immediately, before an
+/// await or return can drop the guard. Clearing the group then prevents signaling
+/// a process group whose numeric identifier could have been reused.
 #[derive(Debug)]
 pub(crate) struct ChildCleanupGuard {
     pgid: Option<u32>,
@@ -62,6 +68,11 @@ impl ChildCleanupGuard {
 
     pub(crate) fn child_reaped(&mut self) {
         self.pgid = None;
+    }
+
+    #[cfg(test)]
+    fn armed_process_group(&self) -> Option<u32> {
+        self.pgid
     }
 }
 
@@ -94,6 +105,10 @@ impl LocalTerminal {
     }
 
     /// Create a local backend with explicit defaults.
+    ///
+    /// Timeouts are clamped to `1..=MAX_TIMEOUT_SECS`; output is capped at the
+    /// global terminal ceiling while preserving an explicit zero-output budget.
+    #[must_use]
     pub fn with_limits(
         default_cwd: impl Into<PathBuf>,
         default_timeout_secs: u64,
@@ -101,8 +116,8 @@ impl LocalTerminal {
     ) -> Self {
         Self {
             default_cwd: default_cwd.into(),
-            default_timeout_secs,
-            default_max_output_bytes,
+            default_timeout_secs: default_timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
+            default_max_output_bytes: default_max_output_bytes.min(MAX_LOCAL_OUTPUT_BYTES),
             secrets: None,
         }
     }
@@ -164,7 +179,8 @@ impl TerminalBackend for LocalTerminal {
             .map_or(self.default_max_output_bytes, |requested| {
                 requested.min(self.default_max_output_bytes)
             });
-        let secrets = RedactScopes::new(req.secrets.clone(), self.secrets.clone());
+        let secrets =
+            RedactScopes::new(req.secrets.clone(), self.secrets.clone()).with_env_values(&req.env);
         run_argv_with_options(
             &argv,
             RunOptions {
@@ -262,12 +278,17 @@ pub(crate) async fn run_argv_with_options(
         Ok(Err(error)) => {
             stdout_task.abort();
             stderr_task.abort();
-            let live_pgid = child.id().filter(|&id| pgid == Some(id));
-            if child.id().is_none() {
+            let reaped = child.id().is_none() || wait_error_confirms_reaped(&error);
+            let live_pgid = if reaped {
                 cleanup.child_reaped();
-            }
+                None
+            } else {
+                child.id().filter(|&id| pgid == Some(id))
+            };
             kill_optional_process_group(live_pgid);
-            let _ = child.start_kill();
+            if !reaped {
+                let _ = child.start_kill();
+            }
             // Secret-bearing paths or arguments echoed by the OS error must
             // never travel back to the caller or into the logs.
             let redacted = options.secrets.redact(&error.to_string());
@@ -293,12 +314,9 @@ pub(crate) async fn run_argv_with_options(
                     "failed to signal timed-out terminal process"
                 );
             }
-            if child.id().is_none()
-                || matches!(
-                    tokio::time::timeout(REAP_GRACE, child.wait()).await,
-                    Ok(Ok(_))
-                )
-            {
+            let wait_result = tokio::time::timeout(REAP_GRACE, child.wait()).await;
+            let reaped = wait_result.as_ref().is_ok_and(wait_result_confirms_reaped);
+            if child.id().is_none() || reaped {
                 cleanup.child_reaped();
             }
             stdout_task.abort();
@@ -337,6 +355,25 @@ pub(crate) async fn run_argv_with_options(
         timed_out,
         duration_ms,
     })
+}
+
+fn wait_error_confirms_reaped(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn wait_result_confirms_reaped(result: &std::io::Result<std::process::ExitStatus>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(error) => wait_error_confirms_reaped(error),
+    }
 }
 
 /// Spawn an argv with null stdin, piped output, a clean environment, and
@@ -402,20 +439,24 @@ impl SpawnCwd {
 /// descriptor on Linux via `/proc/self/fd/<fd>`.
 ///
 /// The caller must keep the returned [`SpawnCwd`] alive across `Command::spawn()`:
-/// on Linux, `try_clone()` guarantees an `O_CLOEXEC` duplicate descriptor whose
+/// on Linux, the duplicate descriptor is required to carry `O_CLOEXEC`, whose
 /// `/proc/self/fd/<fd>` magic link jumps directly to the open directory's kernel
-/// dentry before `execve` closes it, eliminating check-to-use symlink swaps and
-/// FD leaks without requiring `unsafe` `pre_exec`.
+/// dentry before `execve` closes it. This pins the directory without `unsafe`
+/// `pre_exec` code or leaking the duplicate into the child.
 ///
-/// When a descriptor is pinned on any other platform this fails closed: the
-/// child working directory could only come from an unpinned (TOCTOU-vulnerable)
-/// path or, when `cwd` is `None`, silently inherit the parent process's working
-/// directory, so the spawn is refused instead of falling back.
+/// Without a descriptor, visible symlink components are refused but a concurrent
+/// rename or symlink replacement after inspection and before `spawn()` remains
+/// possible on every platform. Callers requiring confinement against that race
+/// must supply `cwd_fd`. When a descriptor is pinned on a non-Linux platform the
+/// spawn is refused rather than silently accepting this residual window.
 pub(crate) fn resolve_spawn_cwd(
     cwd: Option<&Path>,
     cwd_fd: Option<&PinnedCwd>,
 ) -> HermesResult<Option<SpawnCwd>> {
     let Some(pinned) = cwd_fd else {
+        if let Some(path) = cwd {
+            reject_symlink_cwd(path)?;
+        }
         return Ok(cwd.map(|path| SpawnCwd::from_path(path.to_path_buf())));
     };
     #[cfg(target_os = "linux")]
@@ -424,6 +465,7 @@ pub(crate) fn resolve_spawn_cwd(
         use std::os::unix::fs::MetadataExt;
 
         let cloned = pinned.fd().try_clone().map_err(TerminalErr::Io)?;
+        require_cloexec(cloned.as_raw_fd())?;
         let file = std::fs::File::from(cloned);
         let fd_meta = file.metadata().map_err(TerminalErr::Io)?;
         if !fd_meta.is_dir() {
@@ -454,6 +496,52 @@ pub(crate) fn resolve_spawn_cwd(
     }
 }
 
+fn reject_symlink_cwd(path: &Path) -> HermesResult<()> {
+    let normalized = path.components().collect::<PathBuf>();
+    for ancestor in normalized.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(hermes_core::HermesError::Security(
+                    "working directory must not contain symlink components".to_owned(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(hermes_core::HermesError::Security(
+                    "working directory could not be inspected without following symlinks"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn require_cloexec(fd: std::os::fd::RawFd) -> HermesResult<()> {
+    const O_CLOEXEC: u64 = 0o2_000_000;
+
+    let flags = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+        .ok()
+        .and_then(|info| {
+            info.lines()
+                .find_map(|line| line.strip_prefix("flags:"))
+                .and_then(|value| u64::from_str_radix(value.trim(), 8).ok())
+        })
+        .ok_or_else(|| {
+            hermes_core::HermesError::Security(
+                "pinned working directory descriptor flags could not be verified".to_owned(),
+            )
+        })?;
+    if flags & O_CLOEXEC == 0 {
+        return Err(hermes_core::HermesError::Security(
+            "pinned working directory descriptor is missing O_CLOEXEC".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Fail-closed refusal for pinned working directories on platforms that cannot
 /// pin `spawn()` to the opened descriptor without `/proc/self/fd` magic links.
 ///
@@ -475,6 +563,12 @@ pub(crate) enum OutputStream {
     Stderr,
 }
 
+/// Per-stream reservation of the shared capture budget.
+///
+/// `claimed` includes raw input grants and any actual post-redaction expansion;
+/// `written` counts emitted bytes charged against that reservation. Both streams
+/// draw expansion from the same `remaining` pool, so their combined retained
+/// payload cannot exceed the configured raw-input-derived ceiling.
 #[derive(Debug)]
 struct StreamBudget {
     buffer: BoundedBuffer,
@@ -615,6 +709,12 @@ impl SharedOutput {
         let granted = self.remaining.min(bytes.len());
         self.remaining = self.remaining.saturating_sub(granted);
         slot.budget.claimed = slot.budget.claimed.saturating_add(granted);
+        // Once the shared budget is exhausted a slot either closes here (it
+        // claimed less than the whole budget and has written everything it
+        // claimed) — draining its redactor immediately so unbounded new bytes
+        // never accumulate in `pending` — or it owns the whole budget, in
+        // which case it must keep feeding the head-and-tail buffer while
+        // `RedactingStream::flush_overflow` bounds its pending window.
         if slot.budget.is_closed(self.remaining, self.max_bytes) {
             slot.budget.budget_truncated = true;
             slot.redactor.clear();
@@ -687,11 +787,22 @@ where
     }
 }
 
-/// Zero, one, or two secret scopes applied when redacting terminal records.
+#[derive(Clone)]
+struct ShortEnvironmentValues(Vec<String>);
+
+impl std::fmt::Debug for ShortEnvironmentValues {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ShortEnvironmentValues([REDACTED])")
+    }
+}
+
+/// Secret scopes and explicit environment values applied to terminal records.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RedactScopes {
     primary: Option<Arc<SecretScope>>,
     secondary: Option<Arc<SecretScope>>,
+    environment: Option<Arc<SecretScope>>,
+    short_environment: Option<Arc<ShortEnvironmentValues>>,
 }
 
 impl RedactScopes {
@@ -703,39 +814,235 @@ impl RedactScopes {
             (Some(first), Some(second)) if Arc::ptr_eq(first, &second) => None,
             (_, other) => other,
         };
-        Self { primary, secondary }
+        let mut scopes = Self {
+            primary,
+            secondary,
+            environment: None,
+            short_environment: None,
+        };
+        scopes.collect_short_scope_values();
+        scopes
+    }
+
+    pub(crate) fn with_env_values(mut self, env: &BTreeMap<String, String>) -> Self {
+        let mut environment = SecretScope::in_memory();
+        let mut short_values = Vec::new();
+        let mut has_values = false;
+        for (index, (key, value)) in env.iter().enumerate() {
+            if !is_sensitive_env_key(key) && !has_sensitive_env_value(value) {
+                continue;
+            }
+            if (4..6).contains(&value.len()) && !value.contains('\0') {
+                short_values.push(value.clone());
+            } else {
+                has_values |= insert_redaction_value(&mut environment, index, value);
+            }
+        }
+        if has_values {
+            self.environment = Some(Arc::new(environment));
+        }
+        self.merge_short_environment(short_values);
+        self
+    }
+
+    /// Collect 4-5 byte values stored under sensitive keys in the attached
+    /// secret scopes.
+    ///
+    /// Values this short are too brief for value-based redaction, so a `PIN`
+    /// or `OTP` configured through `req.secrets` or
+    /// [`LocalTerminal::with_secrets`] would otherwise survive unredacted even
+    /// though the same key in `req.env` is replaced. Sensitive keys use the
+    /// same classifier as [`Self::with_env_values`].
+    fn collect_short_scope_values(&mut self) {
+        let mut short_values = Vec::new();
+        for scope in [&self.primary, &self.secondary].into_iter().flatten() {
+            for key in scope.keys() {
+                if !is_sensitive_env_key(&key) {
+                    continue;
+                }
+                if let Some(value) = scope.get_respecting_empty(&key)
+                    && (4..6).contains(&value.len())
+                    && !value.contains('\0')
+                {
+                    short_values.push(value.as_str().to_owned());
+                }
+            }
+        }
+        self.merge_short_environment(short_values);
+    }
+
+    /// Merge additional 4-5 byte sensitive values into `short_environment`,
+    /// keeping the longest-first ordering that prevents a short value from
+    /// chopping a longer one mid-run.
+    fn merge_short_environment(&mut self, additional: Vec<String>) {
+        if additional.is_empty() && self.short_environment.is_none() {
+            return;
+        }
+        let mut merged = self
+            .short_environment
+            .iter()
+            .flat_map(|values| values.0.iter().cloned())
+            .collect::<Vec<_>>();
+        merged.extend(additional);
+        if merged.is_empty() {
+            return;
+        }
+        merged.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        merged.dedup();
+        self.short_environment = Some(Arc::new(ShortEnvironmentValues(merged)));
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {
-        match (&self.primary, &self.secondary) {
-            (None, None) => Redactor::redact_text(text, None),
-            (Some(scope), None) | (None, Some(scope)) => {
-                Redactor::redact_text(text, Some(scope.as_ref()))
-            }
-            (Some(first), Some(second)) => {
-                let second_pass = second.redact(text);
-                Redactor::redact_text(&second_pass, Some(first.as_ref()))
+        let merged = self.merged_scope();
+        let redacted = Redactor::redact_text(text, merged.as_ref());
+        self.redact_short_environment(redacted)
+    }
+
+    fn redact_configured(&self, text: &str) -> String {
+        let redacted = self
+            .merged_scope()
+            .map_or_else(|| text.to_owned(), |scope| scope.redact(text));
+        self.redact_short_environment(redacted)
+    }
+
+    fn redact_short_environment(&self, mut text: String) -> String {
+        for value in self
+            .short_environment
+            .iter()
+            .flat_map(|values| values.0.iter())
+        {
+            text = text.replace(value.as_str(), REDACTED_PLACEHOLDER);
+        }
+        text
+    }
+
+    fn scopes(&self) -> impl Iterator<Item = &Arc<SecretScope>> {
+        [&self.primary, &self.secondary, &self.environment]
+            .into_iter()
+            .flatten()
+    }
+
+    fn merged_scope(&self) -> Option<SecretScope> {
+        let mut merged = SecretScope::in_memory();
+        let mut index = 0_usize;
+        let mut has_values = false;
+        for scope in self.scopes() {
+            for key in scope.keys() {
+                if let Some(value) = scope.get_respecting_empty(&key) {
+                    has_values |= insert_redaction_value(&mut merged, index, value.as_str());
+                    index = index.saturating_add(1);
+                }
             }
         }
+        if self
+            .scopes()
+            .any(|scope| scope.allows_process_env_fallback())
+        {
+            for (key, value) in std::env::vars_os() {
+                let (Some(key), Some(value)) = (key.to_str(), value.to_str()) else {
+                    continue;
+                };
+                if is_known_env_secret_key(key) {
+                    has_values |= insert_redaction_value(&mut merged, index, value);
+                    index = index.saturating_add(1);
+                }
+            }
+        }
+        has_values.then_some(merged)
+    }
+
+    fn clamp_split(&self, text: &str, split: usize) -> usize {
+        self.merged_scope().map_or_else(
+            || text.floor_char_boundary(split.min(text.len())),
+            |scope| scope.clamp_split_for_secrets(text, split),
+        )
     }
 
     fn scan_properties(&self) -> SecretScanProperties {
         let mut props = SecretScanProperties::default();
-        for scope in [&self.primary, &self.secondary].into_iter().flatten() {
+        if let Some(scope) = self.merged_scope() {
+            props.max_len = scope.max_secret_len();
             for key in scope.keys() {
                 let Some(value) = scope.get(&key) else {
                     continue;
                 };
-                if value.len() < 6 {
-                    continue;
-                }
-                props.max_len = props.max_len.max(value.len());
                 props.has_multiline |= value.contains('\n');
                 props.has_whitespace |= value.bytes().any(|byte| byte.is_ascii_whitespace());
             }
         }
+        for value in self
+            .short_environment
+            .iter()
+            .flat_map(|values| values.0.iter())
+        {
+            props.max_len = props.max_len.max(value.len());
+            props.has_multiline |= value.contains('\n');
+            props.has_whitespace |= value.bytes().any(|byte| byte.is_ascii_whitespace());
+        }
         props
     }
+}
+
+fn is_sensitive_env_key(key: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "SECRET",
+        "TOKEN",
+        "KEY",
+        "PASS",
+        "PWD",
+        "AUTH",
+        "CRED",
+        "COOKIE",
+        "BEARER",
+        "PRIVATE",
+        "SIGNING",
+        "ENCRYPT",
+        "JWT",
+        "DSN",
+        "CERT",
+        "WEBHOOK",
+        "OAUTH",
+        "SESSION",
+        "DATABASE_URL",
+        "DB_URL",
+        "REDIS_URL",
+        "MONGO",
+        "POSTGRES",
+        "MYSQL",
+        "AMQP",
+        "CONN_STR",
+        "CONNECTION_STRING",
+        "PIN",
+        "OTP",
+        "SEED",
+        "MNEMONIC",
+        "RECOVERY",
+        "LICENSE",
+        "SIGNATURE",
+        "HMAC",
+        "SALT",
+        "PEPPER",
+    ];
+
+    let normalized = key.to_ascii_uppercase();
+    if matches!(normalized.as_str(), "PWD" | "OLDPWD") {
+        return false;
+    }
+    is_known_env_secret_key(key) || MARKERS.iter().any(|marker| normalized.contains(marker))
+}
+
+fn has_sensitive_env_value(value: &str) -> bool {
+    const PREFIXES: &[&str] = &["sk-", "ghp_", "glpat-", "xox", "Bearer ", "-----BEGIN"];
+    PREFIXES.iter().any(|prefix| value.starts_with(prefix))
+        || (value.contains("://") && value.contains('@'))
+}
+
+fn insert_redaction_value(scope: &mut SecretScope, index: usize, value: &str) -> bool {
+    value.len() >= 6
+        && !value.contains('\0')
+        && scope
+            .set(&format!("HERMES_REDACTION_{index}"), value)
+            .is_ok()
 }
 
 /// Default trailing overlap retained across forced single-line redaction flushes.
@@ -744,14 +1051,17 @@ impl RedactScopes {
 /// fallback secrets even when a line carries no newline or whitespace boundary.
 const DEFAULT_REDACT_OVERLAP: usize = 8 * 1024;
 
-/// Hard upper bound on the trailing redaction overlap window per stream (64 KiB).
-const MAX_REDACT_OVERLAP: usize = 64 * 1024;
+/// Maximum per-stream trailing overlap regardless of configured secret lengths.
+const MAX_REDACT_OVERLAP: usize = 256 * 1024;
 
 /// Minimum pending bytes before a single incomplete line triggers an overflow flush.
 const DEFAULT_REDACT_FLUSH_THRESHOLD: usize = 32 * 1024;
 
 /// Maximum raw slice appended per iteration so oversized pushes stay bounded.
 const REDACT_CHUNK_SIZE: usize = 8192;
+
+/// Bytes retained while looking for the end of an oversized incomplete PEM block.
+const PEM_END_LOOKBEHIND: usize = 128;
 
 /// Placeholder emitted by [`Redactor`] and [`SecretScope`].
 const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
@@ -763,15 +1073,25 @@ struct SecretScanProperties {
     has_whitespace: bool,
 }
 
+/// Discard state for an oversized unclosed PEM block held open past a flush.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PemState {
+    /// Pending bytes are redacted normally.
+    Idle,
+    /// Raw bytes are dropped until the exact pinned closing marker, or EOF when
+    /// no complete label was available.
+    Discarding { label: Option<String> },
+}
+
 /// Bounded-memory streaming redactor applied *before* output truncation.
 ///
 /// Complete lines are redacted as units (holding open PEM blocks and dangling
 /// assignment/bearer prefixes until closed when possible). Single lines that
 /// exceed the flush threshold are flushed in bounded steps while retaining a
-/// trailing overlap window of `max(DEFAULT_REDACT_OVERLAP, longest_secret_len)`
-/// capped at [`MAX_REDACT_OVERLAP`] so secrets straddling chunk or byte-budget
-/// boundaries are redacted prior to truncation without unbounded buffering.
-#[derive(Debug)]
+/// trailing overlap window sized to the longest configured secret, bounded below
+/// by [`DEFAULT_REDACT_OVERLAP`] and above by [`MAX_REDACT_OVERLAP`]. Split points
+/// are additionally clamped by active secret values so chunk or byte-budget
+/// boundaries cannot leak secret fragments.
 pub(crate) struct RedactingStream {
     secrets: RedactScopes,
     overlap_bytes: usize,
@@ -780,6 +1100,28 @@ pub(crate) struct RedactingStream {
     has_whitespace_secret: bool,
     pending: Vec<u8>,
     in_redacted_token: bool,
+    pem_state: PemState,
+}
+
+impl std::fmt::Debug for RedactingStream {
+    /// Pending bytes can hold uncleared secret material, so they are rendered
+    /// as a placeholder that reports only their count.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RedactingStream")
+            .field("secrets", &self.secrets)
+            .field("overlap_bytes", &self.overlap_bytes)
+            .field("flush_threshold", &self.flush_threshold)
+            .field("has_multiline_secret", &self.has_multiline_secret)
+            .field("has_whitespace_secret", &self.has_whitespace_secret)
+            .field(
+                "pending",
+                &format_args!("[REDACTED; {} bytes]", self.pending.len()),
+            )
+            .field("in_redacted_token", &self.in_redacted_token)
+            .field("pem_state", &self.pem_state)
+            .finish()
+    }
 }
 
 impl RedactingStream {
@@ -788,9 +1130,16 @@ impl RedactingStream {
         let overlap_bytes = DEFAULT_REDACT_OVERLAP
             .max(props.max_len)
             .min(MAX_REDACT_OVERLAP);
+        // The threshold must also exceed the longest configured secret
+        // (including its encoded variants): while a still-arriving secret
+        // streams in, the whole pending buffer can be a proper prefix of that
+        // secret, so flushing any earlier would force a split inside secret
+        // material. Pending memory therefore never exceeds the caller's
+        // configured secret size plus one chunk.
         let flush_threshold = overlap_bytes
             .saturating_mul(2)
-            .max(DEFAULT_REDACT_FLUSH_THRESHOLD);
+            .max(DEFAULT_REDACT_FLUSH_THRESHOLD)
+            .max(props.max_len.saturating_add(REDACT_CHUNK_SIZE));
         Self {
             secrets,
             overlap_bytes,
@@ -799,17 +1148,19 @@ impl RedactingStream {
             has_whitespace_secret: props.has_whitespace,
             pending: Vec::new(),
             in_redacted_token: false,
+            pem_state: PemState::Idle,
         }
     }
 
     pub(crate) const fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.is_empty() && matches!(&self.pem_state, PemState::Idle)
     }
 
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
         self.pending.shrink_to_fit();
         self.in_redacted_token = false;
+        self.pem_state = PemState::Idle;
     }
 
     /// Feed raw bytes into the stream, invoking `emit` with already-redacted
@@ -817,6 +1168,23 @@ impl RedactingStream {
     /// releases the internal staging buffer immediately.
     pub(crate) fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(&str) -> bool) {
         for mut sub in bytes.chunks(REDACT_CHUNK_SIZE) {
+            if let PemState::Discarding { label } = &self.pem_state {
+                let previous_len = self.pending.len();
+                self.pending.extend_from_slice(sub);
+                let Some(end) = pem_block_end(&self.pending, label.as_deref()) else {
+                    let retained = self.pending.len().min(PEM_END_LOOKBEHIND);
+                    let drain = self.pending.len() - retained;
+                    self.pending.drain(..drain);
+                    continue;
+                };
+                self.pending.clear();
+                self.pem_state = PemState::Idle;
+                let consumed = end.saturating_sub(previous_len).min(sub.len());
+                sub = &sub[consumed..];
+                if sub.is_empty() {
+                    continue;
+                }
+            }
             if self.in_redacted_token {
                 let Some(delim) = sub
                     .iter()
@@ -837,6 +1205,10 @@ impl RedactingStream {
 
     /// Redact and emit any remaining buffered bytes at end-of-stream.
     pub(crate) fn finish(&mut self, mut emit: impl FnMut(&str)) {
+        if matches!(&self.pem_state, PemState::Discarding { .. }) {
+            self.clear();
+            return;
+        }
         if self.pending.is_empty() {
             self.in_redacted_token = false;
             return;
@@ -850,11 +1222,18 @@ impl RedactingStream {
 
     /// Redact any remaining buffered bytes without consuming them.
     pub(crate) fn finish_preview(&self) -> String {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() || matches!(&self.pem_state, PemState::Discarding { .. }) {
             return String::new();
         }
         let raw = String::from_utf8_lossy(&self.pending);
-        self.secrets.redact(&raw)
+        match pem_status(raw.as_bytes()) {
+            PemStatus::ClearAbove(_) => self.secrets.redact(&raw),
+            PemStatus::Unclosed { begin, .. } => {
+                let mut redacted = self.secrets.redact(&raw[..begin]);
+                redacted.push_str(REDACTED_PLACEHOLDER);
+                redacted
+            }
+        }
     }
 
     fn flush_newline(&mut self, emit: &mut impl FnMut(&str) -> bool) -> bool {
@@ -870,7 +1249,7 @@ impl RedactingStream {
             if cut < pem_clear_above {
                 match pem_status(&self.pending[..cut]) {
                     PemStatus::ClearAbove(floor) => pem_clear_above = floor,
-                    PemStatus::Unclosed(begin) => {
+                    PemStatus::Unclosed { begin, .. } => {
                         let Some(prev_nl) = self.pending[..begin]
                             .iter()
                             .rposition(|&byte| byte == b'\n')
@@ -911,7 +1290,29 @@ impl RedactingStream {
         }
         let trailing_utf8 = self.pending[valid_len..].to_vec();
         let text = String::from_utf8_lossy(&self.pending[..valid_len]).into_owned();
-        let keep_start = text.floor_char_boundary(text.len().saturating_sub(self.overlap_bytes));
+        if let PemStatus::Unclosed { begin, label } = pem_status(text.as_bytes()) {
+            let mut redacted = self.secrets.redact(&text[..begin]);
+            redacted.push_str(REDACTED_PLACEHOLDER);
+            self.clear();
+            self.pem_state = PemState::Discarding { label };
+            return emit(&redacted);
+        }
+        let proposed = text.floor_char_boundary(text.len().saturating_sub(self.overlap_bytes));
+        let mut keep_start = self.secrets.clamp_split(&text, proposed);
+
+        // Hard bound on retained bytes for oversized texts: `clamp_split`
+        // retreats to 0 when a secret value crossing the proposed split
+        // starts at the first byte, which would make the tail-independent
+        // path below retain the entire text and let `pending` grow without
+        // bound on unbroken output. Floor the split so at most
+        // MAX_REDACT_OVERLAP bytes are retained. Splitting there may bisect
+        // a secret, but every emission path below then stays redaction-safe:
+        // raw emission is rejected because the redacted form no longer
+        // starts with the raw prefix, and the whitespace and redacted paths
+        // emit only `redact`-ed content.
+        if text.len() > MAX_REDACT_OVERLAP && keep_start == 0 {
+            keep_start = text.floor_char_boundary(text.len() - MAX_REDACT_OVERLAP);
+        }
 
         if !self.has_whitespace_secret
             && let Some(cut) = find_safe_whitespace_cut(&text, keep_start, self.overlap_bytes)
@@ -933,7 +1334,9 @@ impl RedactingStream {
             return keep_going;
         }
 
-        if has_trailing_redaction(&text, &redacted) {
+        if has_trailing_redaction(&text, &redacted)
+            && self.secrets.redact_configured(&text) != redacted
+        {
             self.in_redacted_token = true;
         }
         let emit_len =
@@ -954,6 +1357,12 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|win| win == needle)
 }
 
+fn pem_block_end(bytes: &[u8], expected_label: Option<&str>) -> Option<usize> {
+    let expected_label = expected_label?;
+    let marker = format!("-----END {expected_label}-----");
+    find_bytes(bytes, marker.as_bytes()).map(|begin| begin.saturating_add(marker.len()))
+}
+
 /// Return whether a byte ends a redacted run so following text can be emitted.
 fn is_redacted_token_delimiter(byte: u8) -> bool {
     byte.is_ascii_whitespace()
@@ -963,40 +1372,121 @@ fn is_redacted_token_delimiter(byte: u8) -> bool {
         )
 }
 
-fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .rposition(|win| win == needle)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PemStatus {
-    /// Every `-----BEGIN` in the slice is closed at or before the returned byte offset.
+    /// Every `-----BEGIN` marker in the slice is closed at or before the
+    /// returned byte offset.
     ClearAbove(usize),
-    /// The last `-----BEGIN` at the returned byte offset has no closing `-----END...-----`.
-    Unclosed(usize),
+    /// The earliest unclosed `-----BEGIN` marker at the returned byte offset
+    /// has no matching `-----END <label>-----` close. A closed non-private
+    /// block that appears later (for example a certificate) never clears an
+    /// earlier unclosed private-key block, and a second unclosed block never
+    /// shadows the earliest one, so no bytes of an unclosed private-key body
+    /// may be emitted raw. The label is `None` when the earliest marker is still
+    /// incomplete.
+    Unclosed { begin: usize, label: Option<String> },
 }
 
-fn pem_status(bytes: &[u8]) -> PemStatus {
-    const BEGIN: &[u8] = b"-----BEGIN";
-    const END: &[u8] = b"-----END";
-    const DASHES: &[u8] = b"-----";
+impl PemStatus {
+    fn unclosed(begin: usize, label: Option<&[u8]>) -> Self {
+        let label = label.map(|label| {
+            let label = label.strip_prefix(b" ").unwrap_or(label);
+            String::from_utf8_lossy(label).into_owned()
+        });
+        Self::Unclosed { begin, label }
+    }
+}
 
-    let Some(begin) = rfind_bytes(bytes, BEGIN) else {
-        return PemStatus::ClearAbove(0);
-    };
-    let after_begin = &bytes[begin..];
-    if let Some(end) = find_bytes(after_begin, END) {
-        let after_end = end.saturating_add(END.len());
-        if let Some(close) = find_bytes(&after_begin[after_end..], DASHES) {
-            let close_end = begin
-                .saturating_add(after_end)
-                .saturating_add(close)
-                .saturating_add(DASHES.len());
-            return PemStatus::ClearAbove(close_end);
+/// Marker prefix opening a PEM block, before its label.
+const PEM_BEGIN: &[u8] = b"-----BEGIN";
+/// Marker prefix closing a PEM block, before its label.
+const PEM_END: &[u8] = b"-----END";
+/// Five-dash delimiter terminating every PEM marker form.
+const PEM_DASHES: &[u8] = b"-----";
+
+/// Track every `-----BEGIN <label>-----` marker from left to right.
+///
+/// An `-----END <label>-----` marker closes the currently open block only when
+/// its label matches exactly, so a closed certificate block can never clear an
+/// earlier unclosed private-key block (RSA / EC / DSA / OPENSSH / ENCRYPTED /
+/// PGP, or any other label carrying `PRIVATE KEY`, matching the shapes
+/// [`hermes_security::redact`] replaces), and a mismatched `-----END` leaves
+/// the block open. When a new `-----BEGIN` arrives while a block is still open,
+/// the earliest block and its label are pinned in preference to any later marker.
+/// A `-----BEGIN` marker that is still incomplete at the end of the buffer —
+/// including a bare trailing prefix of `-----BEGIN` — is reported as unclosed
+/// because its label may still arrive and name a private-key block.
+fn pem_status(bytes: &[u8]) -> PemStatus {
+    let mut open: Option<(usize, &[u8])> = None;
+    // Earliest block pinned because a newer `-----BEGIN` opened while it was
+    // still unclosed.
+    let mut pinned: Option<(usize, &[u8])> = None;
+    let mut clear_above = 0_usize;
+    let mut cursor = 0_usize;
+    while cursor < bytes.len() {
+        let Some(offset) = find_bytes(&bytes[cursor..], PEM_DASHES) else {
+            break;
+        };
+        let marker = cursor + offset;
+        if bytes[marker..].starts_with(PEM_BEGIN) {
+            if let Some((label, marker_end)) = pem_marker_label(bytes, marker + PEM_BEGIN.len()) {
+                if open.is_some() && pinned.is_none() {
+                    pinned = open;
+                }
+                open = Some((marker, label));
+                cursor = marker_end;
+            } else {
+                let (begin, label) = pinned
+                    .or(open)
+                    .map_or((marker, None), |(begin, label)| (begin, Some(label)));
+                return PemStatus::unclosed(begin, label);
+            }
+        } else if bytes[marker..].starts_with(PEM_END) {
+            if let Some((label, marker_end)) = pem_marker_label(bytes, marker + PEM_END.len()) {
+                if open.is_some_and(|(_, open_label)| open_label == label) {
+                    open = None;
+                    clear_above = clear_above.max(marker_end);
+                }
+                cursor = marker_end;
+            } else {
+                // An incomplete `-----END` marker cannot close anything, so
+                // any open block stays open; stop scanning.
+                break;
+            }
+        } else if is_partial_pem_begin_prefix(&bytes[marker..]) {
+            let (begin, label) = pinned
+                .or(open)
+                .map_or((marker, None), |(begin, label)| (begin, Some(label)));
+            return PemStatus::unclosed(begin, label);
+        } else if bytes
+            .get(marker + PEM_DASHES.len())
+            .is_some_and(|&byte| byte == b'-')
+        {
+            // The dash run continues, so a marker may still begin one byte in.
+            cursor = marker + 1;
+        } else {
+            cursor = marker + PEM_DASHES.len();
         }
     }
-    PemStatus::Unclosed(begin)
+    if let Some((begin, label)) = pinned.or(open) {
+        return PemStatus::unclosed(begin, Some(label));
+    }
+    PemStatus::ClearAbove(clear_above)
+}
+
+/// Return the label of a `-----BEGIN`/`-----END` marker whose prefix ends at
+/// `label_start`, with the byte offset just past the marker's closing dashes,
+/// or `None` when the marker is still incomplete.
+fn pem_marker_label(bytes: &[u8], label_start: usize) -> Option<(&[u8], usize)> {
+    let tail = bytes.get(label_start..)?;
+    let offset = find_bytes(tail, PEM_DASHES)?;
+    Some((&tail[..offset], label_start + offset + PEM_DASHES.len()))
+}
+
+/// Whether `tail` is a proper prefix of `-----BEGIN` long enough to be the
+/// start of a marker split across a chunk boundary.
+fn is_partial_pem_begin_prefix(tail: &[u8]) -> bool {
+    (PEM_DASHES.len()..PEM_BEGIN.len()).contains(&tail.len()) && PEM_BEGIN.starts_with(tail)
 }
 
 fn trim_end_ws_bytes(bytes: &[u8]) -> usize {
@@ -1032,9 +1522,18 @@ fn trim_end_ws_bytes(bytes: &[u8]) -> usize {
 
 /// Return the starting byte offset of a trailing assignment/bearer prefix if
 /// `bytes` ends with one that could continue onto the next chunk, without
-/// allocating or scanning past the trailing whitespace and keyword.
+/// allocating. A trailing `basic`/`bearer` scheme also reaches back to its
+/// `Authorization` header name so the whole credential stays in one chunk.
 fn pending_secret_prefix_start(bytes: &[u8]) -> Option<usize> {
-    const KEYWORDS: &[&[u8]] = &[b"password", b"secret", b"token", b"api_key", b"bearer"];
+    const KEYWORDS: &[&[u8]] = &[
+        b"password",
+        b"secret",
+        b"token",
+        b"api_key",
+        b"bearer",
+        b"basic",
+        b"authorization",
+    ];
 
     let trimmed_end = trim_end_ws_bytes(bytes);
     if trimmed_end == 0 {
@@ -1054,8 +1553,8 @@ fn pending_secret_prefix_start(bytes: &[u8]) -> Option<usize> {
     if matches!(bytes[unquoted_end - 1], b'=' | b':') {
         return Some(unquoted_end - 1);
     }
-    // Longest keyword is 8 bytes; scanning up to 9 bytes distinguishes longer words.
-    let min_start = unquoted_end.saturating_sub(9);
+    // Longest keyword is 13 bytes; scanning up to 14 bytes distinguishes longer words.
+    let min_start = unquoted_end.saturating_sub(14);
     let mut word_start = unquoted_end;
     while word_start > min_start {
         let byte = bytes[word_start - 1];
@@ -1066,9 +1565,49 @@ fn pending_secret_prefix_start(bytes: &[u8]) -> Option<usize> {
         }
     }
     let word = &bytes[word_start..unquoted_end];
-    KEYWORDS
+    if !KEYWORDS
         .iter()
         .any(|keyword| word.eq_ignore_ascii_case(keyword))
+    {
+        return None;
+    }
+    if (word.eq_ignore_ascii_case(b"basic") || word.eq_ignore_ascii_case(b"bearer"))
+        && let Some(header_start) = authorization_header_start(bytes, word_start)
+    {
+        return Some(header_start);
+    }
+    Some(word_start)
+}
+
+/// Walk backward from the start offset of a `basic`/`bearer` scheme word
+/// across optional whitespace, an optional `:` separator, more optional
+/// whitespace, and an immediately preceding `authorization` token, returning
+/// the start offset of that token so `Authorization: Basic <credential>` is
+/// never split from its scheme across chunk boundaries.
+fn authorization_header_start(bytes: &[u8], scheme_start: usize) -> Option<usize> {
+    let mut cursor = scheme_start;
+    while cursor > 0 && bytes[cursor - 1].is_ascii_whitespace() {
+        cursor -= 1;
+    }
+    if cursor > 0 && bytes[cursor - 1] == b':' {
+        cursor -= 1;
+        while cursor > 0 && bytes[cursor - 1].is_ascii_whitespace() {
+            cursor -= 1;
+        }
+    }
+    // "authorization" is 13 bytes; scanning up to 14 distinguishes longer words.
+    let min_start = cursor.saturating_sub(14);
+    let mut word_start = cursor;
+    while word_start > min_start {
+        let byte = bytes[word_start - 1];
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            word_start -= 1;
+        } else {
+            break;
+        }
+    }
+    bytes[word_start..cursor]
+        .eq_ignore_ascii_case(b"authorization")
         .then_some(word_start)
 }
 
@@ -1087,7 +1626,7 @@ fn find_safe_whitespace_cut(text: &str, keep_start: usize, overlap_bytes: usize)
         if cut < pem_clear_above {
             match pem_status(&bytes[..cut]) {
                 PemStatus::ClearAbove(floor) => pem_clear_above = floor,
-                PemStatus::Unclosed(begin) => {
+                PemStatus::Unclosed { begin, .. } => {
                     cut = begin;
                     pem_clear_above = usize::MAX;
                     continue;
@@ -1154,10 +1693,14 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        DEFAULT_REDACT_OVERLAP, LocalTerminal, OutputStream, RedactScopes, RedactingStream,
-        RunOptions, SharedOutput, ends_with_pending_secret_prefix,
-        pinned_cwd_unsupported_platform_error, resolve_spawn_cwd, run_argv_with_options,
+        ChildCleanupGuard, DEFAULT_REDACT_OVERLAP, LocalTerminal, MAX_LOCAL_OUTPUT_BYTES,
+        MAX_REDACT_OVERLAP, MAX_TIMEOUT_SECS, OutputStream, PemStatus, REDACT_CHUNK_SIZE,
+        RedactScopes, RedactingStream, RunOptions, SharedOutput, ends_with_pending_secret_prefix,
+        pem_status, pinned_cwd_unsupported_platform_error, resolve_spawn_cwd,
+        run_argv_with_options,
     };
+    #[cfg(unix)]
+    use super::{wait_error_confirms_reaped, wait_result_confirms_reaped};
     use crate::bounded::TRUNCATION_MARKER;
     #[cfg(unix)]
     use crate::types::PinnedCwd;
@@ -1167,6 +1710,352 @@ mod tests {
         let mut scope = SecretScope::in_memory();
         scope.set(key, value).unwrap();
         RedactScopes::new(Some(Arc::new(scope)), None)
+    }
+
+    #[test]
+    fn redact_scopes_remove_overlapping_values_in_one_pass() {
+        let mut short = SecretScope::in_memory();
+        short.set("SHORT", "alpha-secret").unwrap();
+        let mut long = SecretScope::in_memory();
+        long.set("LONG", "alpha-secret-long-tail-917").unwrap();
+        let short = Arc::new(short);
+        let long = Arc::new(long);
+
+        for (primary, secondary) in [
+            (Some(Arc::clone(&short)), Some(Arc::clone(&long))),
+            (Some(Arc::clone(&long)), Some(Arc::clone(&short))),
+        ] {
+            let output = RedactScopes::new(primary, secondary)
+                .redact("alpha-secret|alpha-secret-long-tail-917");
+            assert!(!output.contains("alpha-secret"), "{output}");
+            assert!(!output.contains("long-tail"), "{output}");
+            assert!(output.contains("[REDACTED]"), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_execute_redacts_sensitive_env_values_and_overlapping_scope_values() {
+        let directory = tempdir().unwrap();
+        let mut request_scope = SecretScope::in_memory();
+        request_scope
+            .set("REQUEST_LONG", "alpha-secret-long-tail-917")
+            .unwrap();
+        let mut backend_scope = SecretScope::in_memory();
+        backend_scope
+            .set("BACKEND_SECRET", "backend-secret-628")
+            .unwrap();
+        let terminal = LocalTerminal::with_limits(directory.path().to_path_buf(), 5, 4096)
+            .with_secrets(Arc::new(backend_scope));
+        let mut req = ExecRequest {
+            command: concat!(
+                "printf '%s\\n%s\\n%s\\n' \"$SHORT_KEY\" \"$LONG_SECRET_KEY\" \"$APP_SECRET\"; ",
+                "printf '%s\\n%s\\n' \"$SHORT_KEY\" \"$APP_SECRET\" >&2"
+            )
+            .to_owned(),
+            ..ExecRequest::default()
+        }
+        .with_secrets(Arc::new(request_scope));
+        req.env
+            .insert("SHORT_KEY".to_owned(), "alpha-secret".to_owned());
+        req.env.insert(
+            "LONG_SECRET_KEY".to_owned(),
+            "alpha-secret-long-tail-917".to_owned(),
+        );
+        req.env
+            .insert("APP_SECRET".to_owned(), "backend-secret-628".to_owned());
+
+        let output = terminal.execute(&req).await.unwrap();
+        assert_eq!(output.exit_code, 0);
+        for fragment in ["alpha-secret", "long-tail", "backend-secret", "628"] {
+            assert!(
+                !output.stdout.contains(fragment) && !output.stderr.contains(fragment),
+                "leaked {fragment}: {output:?}"
+            );
+        }
+        assert!(output.stdout.contains("[REDACTED]"));
+        assert!(output.stderr.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_scopes_filters_explicit_environment_values() {
+        let database_url = "postgres://user:pass@host/db";
+        let service_url = "redis://service-user:service-pass@cache/0";
+        let env = std::collections::BTreeMap::from([
+            ("SAFE_TEST_VALUE".to_owned(), "env-ok".to_owned()),
+            ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
+            ("PWD".to_owned(), "/workspace/project".to_owned()),
+            ("API_TOKEN".to_owned(), "api-token-value-731".to_owned()),
+            ("DATABASE_URL".to_owned(), database_url.to_owned()),
+            ("SERVICE_ENDPOINT".to_owned(), service_url.to_owned()),
+            ("PIN".to_owned(), "1234".to_owned()),
+            ("OTP".to_owned(), "123456".to_owned()),
+            (
+                "GENERIC_VALUE".to_owned(),
+                "ghp_example_token_123456".to_owned(),
+            ),
+        ]);
+        let scopes = RedactScopes::default().with_env_values(&env);
+
+        let benign = "env-ok|en_US.UTF-8|/workspace/project";
+        assert_eq!(scopes.redact(benign), benign);
+        assert_eq!(
+            scopes.redact("SAFE_TEST_VALUE=env-ok"),
+            "SAFE_TEST_VALUE=env-ok"
+        );
+        assert_eq!(scopes.redact("api-token-value-731"), "[REDACTED]");
+        assert_eq!(scopes.redact("ghp_example_token_123456"), "[REDACTED]");
+        assert_eq!(scopes.redact(database_url), "[REDACTED]");
+        assert_eq!(scopes.redact(service_url), "[REDACTED]");
+        assert_eq!(scopes.redact("PIN=1234"), "PIN=[REDACTED]");
+        assert_eq!(scopes.redact("OTP=123456"), "OTP=[REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn local_execute_redacts_database_urls_and_short_sensitive_env_values() {
+        let directory = tempdir().unwrap();
+        let terminal = LocalTerminal::with_limits(directory.path().to_path_buf(), 5, 4096);
+        let mut req = ExecRequest {
+            command: "printf '%s\\n%s\\n%s\\n' \"$DATABASE_URL\" \"$PIN\" \"$SAFE_TEST_VALUE\""
+                .to_owned(),
+            ..ExecRequest::default()
+        };
+        req.env.insert(
+            "DATABASE_URL".to_owned(),
+            "postgres://user:pass@host/db".to_owned(),
+        );
+        req.env.insert("PIN".to_owned(), "1234".to_owned());
+        req.env
+            .insert("SAFE_TEST_VALUE".to_owned(), "env-ok".to_owned());
+
+        let output = terminal.execute(&req).await.unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout, "[REDACTED]\n[REDACTED]\nenv-ok\n");
+        assert!(!output.stdout.contains("user:pass"));
+        assert!(!output.stdout.contains("1234"));
+        assert_eq!(output.stderr, "");
+    }
+
+    #[test]
+    fn redact_scopes_collect_short_sensitive_values_from_attached_scopes() {
+        let mut scope = SecretScope::in_memory();
+        scope.set("PIN", "1234").unwrap();
+        scope.set("OTP", "56789").unwrap();
+        scope.set("SAFE_SETTING", "value").unwrap();
+        let scopes = RedactScopes::new(Some(Arc::new(scope)), None);
+
+        assert_eq!(scopes.redact("PIN=1234"), "PIN=[REDACTED]");
+        assert_eq!(scopes.redact("otp code 56789"), "otp code [REDACTED]");
+        assert_eq!(scopes.redact("SAFE_SETTING=value"), "SAFE_SETTING=value");
+
+        // Scope-derived short values merge with `req.env` short values.
+        let env = std::collections::BTreeMap::from([("TOKEN".to_owned(), "9876".to_owned())]);
+        let merged = scopes.with_env_values(&env);
+        assert_eq!(merged.redact("TOKEN=9876"), "TOKEN=[REDACTED]");
+        assert_eq!(merged.redact("PIN=1234"), "PIN=[REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn local_execute_redacts_short_secrets_from_secret_scopes() {
+        let directory = tempdir().unwrap();
+
+        // Short value configured through `req.secrets`.
+        let mut request_scope = SecretScope::in_memory();
+        request_scope.set("PIN", "1234").unwrap();
+        let request_terminal = LocalTerminal::with_limits(directory.path().to_path_buf(), 5, 4096);
+        let req = ExecRequest {
+            command: "printf 'PIN=%s\\n' 1234".to_owned(),
+            ..ExecRequest::default()
+        }
+        .with_secrets(Arc::new(request_scope));
+        let output = request_terminal.execute(&req).await.unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout, "PIN=[REDACTED]\n");
+        assert!(!output.stdout.contains("1234"));
+
+        // Short value configured through `LocalTerminal::with_secrets`.
+        let mut backend_scope = SecretScope::in_memory();
+        backend_scope.set("OTP", "56789").unwrap();
+        let backend_terminal = LocalTerminal::with_limits(directory.path().to_path_buf(), 5, 4096)
+            .with_secrets(Arc::new(backend_scope));
+        let req = ExecRequest {
+            command: "printf 'OTP=%s\\n' 56789".to_owned(),
+            ..ExecRequest::default()
+        };
+        let output = backend_terminal.execute(&req).await.unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout, "OTP=[REDACTED]\n");
+        assert!(!output.stdout.contains("56789"));
+    }
+
+    #[test]
+    fn redacting_stream_preserves_utf8_and_benign_text_at_every_chunk_boundary() {
+        let secret = "é密钥-scope-secret-🙂-917";
+        let payload = format!(
+            "{}{secret}BENIGN-MARKER",
+            "A".repeat(DEFAULT_REDACT_OVERLAP + 137)
+        );
+        for chunk_size in [1, 2, 3, 4, 5, 7, 31, 4096, 8192] {
+            let mut stream = RedactingStream::new(scope_with("UNICODE", secret));
+            let mut output = String::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+            assert!(!output.contains('�'), "corrupted UTF-8 at {chunk_size}");
+            for fragment in ["é密钥", "scope-secret", "🙂", "917"] {
+                assert!(
+                    !output.contains(fragment),
+                    "leaked {fragment} with chunk size {chunk_size}: {output}"
+                );
+            }
+            assert!(output.contains("[REDACTED]"));
+            assert!(
+                output.ends_with("BENIGN-MARKER"),
+                "lost benign suffix with chunk size {chunk_size}: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacting_stream_handles_secrets_larger_than_the_legacy_overlap_cap() {
+        let secret = format!("UNIQUE_LONG_PREFIX_{}", "K".repeat(70 * 1024));
+        let payload = format!("{secret}BENIGN-AFTER-LONG-SECRET");
+        let mut stream = RedactingStream::new(scope_with("LONG", &secret));
+        let mut output = String::new();
+        for chunk in payload.as_bytes().chunks(997) {
+            stream.push(chunk, |part| {
+                output.push_str(part);
+                true
+            });
+        }
+        stream.finish(|part| output.push_str(part));
+        assert!(!output.contains("UNIQUE_LONG_PREFIX_"));
+        assert!(output.contains("[REDACTED]"));
+        assert!(output.ends_with("BENIGN-AFTER-LONG-SECRET"));
+    }
+
+    #[test]
+    fn redacting_stream_does_not_consume_benign_text_after_an_exact_overflow_secret() {
+        let secret = "exact-overflow-secret-731";
+        let mut stream = RedactingStream::new(scope_with("EXACT", secret));
+        let first = format!(
+            "{secret}{}{secret}",
+            "F".repeat(stream.flush_threshold - (2 * secret.len()))
+        );
+        let mut output = String::new();
+        stream.push(first.as_bytes(), |part| {
+            output.push_str(part);
+            true
+        });
+        stream.push(b"FOLLOWING-BENIGN", |part| {
+            output.push_str(part);
+            true
+        });
+        stream.finish(|part| output.push_str(part));
+        assert!(!output.contains(secret));
+        assert!(output.contains("[REDACTED]"));
+        assert!(
+            output.ends_with("FOLLOWING-BENIGN"),
+            "benign continuation was discarded: {output}"
+        );
+    }
+
+    #[test]
+    fn redacting_stream_tail_preview_and_finish_redact_split_secrets() {
+        let secret = "tail-buffer-secret-é-628";
+        for preview_only in [false, true] {
+            let mut stream = RedactingStream::new(scope_with("TAIL", secret));
+            for chunk in secret.as_bytes().chunks(3) {
+                stream.push(chunk, |_| true);
+            }
+            let output = if preview_only {
+                stream.finish_preview()
+            } else {
+                let mut output = String::new();
+                stream.finish(|part| output.push_str(part));
+                output
+            };
+            assert!(!output.contains("tail-buffer"));
+            assert!(!output.contains('�'));
+            assert_eq!(output, "[REDACTED]");
+        }
+    }
+
+    #[test]
+    fn redacting_stream_debug_never_exposes_pending_bytes() {
+        let secret = "debug-pending-secret-628";
+        let mut stream = RedactingStream::new(scope_with("DEBUG_PENDING", secret));
+        stream.push(secret.as_bytes(), |_| true);
+        let rendered = format!("{stream:?}");
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains("debug-pending"), "{rendered}");
+        assert!(rendered.contains("[REDACTED; "), "{rendered}");
+        assert!(rendered.contains("24 bytes"), "{rendered}");
+    }
+
+    #[test]
+    fn shared_output_counts_redacted_expansion_against_the_combined_budget() {
+        let max_bytes = 16;
+        let scopes = scope_with("BUDGET", "value-731");
+        let mut output = SharedOutput::with_secrets(max_bytes, scopes);
+        for chunk in b"123456value-731AA".chunks(3) {
+            output.push(OutputStream::Stdout, chunk);
+        }
+        for chunk in b"error-value-731-tail".chunks(4) {
+            output.push(OutputStream::Stderr, chunk);
+        }
+        let (stdout, stderr, truncated) = output.finish();
+        assert!(truncated);
+        assert!(!stdout.contains("value-731"));
+        assert!(!stderr.contains("value-731"));
+        assert!(
+            stdout.replace(TRUNCATION_MARKER, "").len()
+                + stderr.replace(TRUNCATION_MARKER, "").len()
+                <= max_bytes,
+            "combined redacted output exceeded the budget: stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+
+    #[test]
+    fn local_limits_are_bounded_without_changing_zero_output_budgets() {
+        let capped = LocalTerminal::with_limits("/tmp", u64::MAX, usize::MAX);
+        assert_eq!(capped.max_timeout_secs(), MAX_TIMEOUT_SECS);
+        assert_eq!(capped.max_output_bytes(), Some(MAX_LOCAL_OUTPUT_BYTES));
+
+        let zero_output = LocalTerminal::with_limits("/tmp", 0, 0);
+        assert_eq!(zero_output.max_timeout_secs(), 1);
+        assert_eq!(zero_output.max_output_bytes(), Some(0));
+    }
+
+    #[test]
+    fn cleanup_guard_disarms_after_reaping_and_echild_confirms_reaping() {
+        let mut guard = ChildCleanupGuard::new(Some(42_424));
+        assert_eq!(guard.armed_process_group(), Some(42_424));
+        guard.child_reaped();
+        assert_eq!(guard.armed_process_group(), None);
+        drop(guard);
+
+        #[cfg(unix)]
+        {
+            let reaped = std::io::Error::from_raw_os_error(rustix::io::Errno::CHILD.raw_os_error());
+            assert!(wait_error_confirms_reaped(&reaped));
+            let timeout_wait: std::io::Result<std::process::ExitStatus> = Err(reaped);
+            assert!(wait_result_confirms_reaped(&timeout_wait));
+            let mut timeout_guard = ChildCleanupGuard::new(Some(42_425));
+            if wait_result_confirms_reaped(&timeout_wait) {
+                timeout_guard.child_reaped();
+            }
+            assert_eq!(timeout_guard.armed_process_group(), None);
+            drop(timeout_guard);
+
+            let transient = std::io::Error::from_raw_os_error(rustix::io::Errno::IO.raw_os_error());
+            assert!(!wait_error_confirms_reaped(&transient));
+            let transient_wait: std::io::Result<std::process::ExitStatus> = Err(transient);
+            assert!(!wait_result_confirms_reaped(&transient_wait));
+        }
     }
 
     #[test]
@@ -1255,6 +2144,325 @@ mod tests {
             !out.contains(&"x".repeat(64)),
             "leaked token body in {out:?}"
         );
+    }
+
+    #[test]
+    fn redacting_stream_never_splits_a_long_basic_credential_from_its_scheme() {
+        for token in ["Q".repeat(11_747), "Q".repeat(20_000)] {
+            let payload = format!("{} Authorization: Basic {}", "A".repeat(20_999), token);
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            stream.push(payload.as_bytes(), |part| {
+                output.push_str(part);
+                true
+            });
+            stream.finish(|part| output.push_str(part));
+
+            assert!(output.contains("[REDACTED]"));
+            assert!(!output.contains('Q'));
+        }
+    }
+
+    #[test]
+    fn redacting_stream_redacts_unclosed_pem_at_eof_and_overflow() {
+        for header in [
+            concat!("-----BEGIN ", "RSA PRIVATE KEY-----"),
+            "-----BEGIN CERTIFICATE-----",
+            concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----"),
+        ] {
+            for oversized in [false, true] {
+                let body = if oversized {
+                    format!("raw-body-marker-{}", "P".repeat(40 * 1024))
+                } else {
+                    "raw-body-marker-short-private-body".to_owned()
+                };
+                let payload = format!("safe-prefix\n{header}\n{body}");
+                for chunk_size in [13, 4096] {
+                    let mut stream = RedactingStream::new(RedactScopes::default());
+                    let mut output = String::new();
+                    for chunk in payload.as_bytes().chunks(chunk_size) {
+                        stream.push(chunk, |part| {
+                            output.push_str(part);
+                            true
+                        });
+                    }
+                    stream.finish(|part| output.push_str(part));
+
+                    assert_eq!(output, "safe-prefix\n[REDACTED]");
+                    assert!(!output.contains("-----BEGIN"));
+                    assert!(!output.contains("raw-body-marker"));
+                    assert!(!output.contains(&"P".repeat(64)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn redacting_stream_discards_oversized_pem_until_its_close() {
+        let payload = format!(
+            concat!(
+                "-----BEGIN ",
+                "PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----tail-after-pem"
+            ),
+            "R".repeat(40 * 1024)
+        );
+        let mut stream = RedactingStream::new(RedactScopes::default());
+        let mut output = String::new();
+        for chunk in payload.as_bytes().chunks(509) {
+            stream.push(chunk, |part| {
+                output.push_str(part);
+                true
+            });
+        }
+        stream.finish(|part| output.push_str(part));
+
+        assert_eq!(output, "[REDACTED]tail-after-pem");
+        assert!(!output.contains("-----BEGIN"));
+        assert!(!output.contains("-----END"));
+        assert!(!output.contains(&"R".repeat(64)));
+    }
+
+    #[test]
+    fn redacting_stream_discarding_ignores_a_certificate_close() {
+        for has_private_close in [false, true] {
+            let mut payload = format!(
+                concat!(
+                    "-----BEGIN ",
+                    "PRIVATE KEY-----\n{}\n",
+                    "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                    "SECRET-REMAINDER-999\n"
+                ),
+                "P".repeat(40 * 1024)
+            );
+            if has_private_close {
+                payload.push_str(concat!("-----END ", "PRIVATE KEY-----tail"));
+            }
+
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            for chunk in payload.as_bytes().chunks(509) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+
+            assert!(output.contains("[REDACTED]"));
+            assert!(!output.contains("SECRET-REMAINDER-999"), "{output:?}");
+            if has_private_close {
+                assert_eq!(output, "[REDACTED]tail");
+            } else {
+                assert_eq!(output, "[REDACTED]");
+            }
+        }
+    }
+
+    #[test]
+    fn pem_status_tracks_every_block_and_partial_markers() {
+        // A closed certificate block must never clear an earlier unclosed
+        // private-key block.
+        let bypass = concat!(
+            "safe\n-----BEGIN ",
+            "RSA PRIVATE KEY-----\nSECRET\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"
+        )
+        .as_bytes();
+        assert_eq!(
+            pem_status(bypass),
+            PemStatus::Unclosed {
+                begin: 5,
+                label: Some("RSA PRIVATE KEY".to_owned()),
+            }
+        );
+
+        // The earliest of several unclosed private-key blocks is reported.
+        let two_private = concat!(
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\nFIRST\n-----BEGIN ",
+            "OPENSSH PRIVATE KEY-----\nSECOND"
+        )
+        .as_bytes();
+        assert_eq!(
+            pem_status(two_private),
+            PemStatus::Unclosed {
+                begin: 0,
+                label: Some("RSA PRIVATE KEY".to_owned()),
+            }
+        );
+
+        // An END marker whose label does not match the open block never closes it.
+        let mismatched = concat!(
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\nX\n-----END CERTIFICATE-----"
+        )
+        .as_bytes();
+        assert_eq!(
+            pem_status(mismatched),
+            PemStatus::Unclosed {
+                begin: 0,
+                label: Some("RSA PRIVATE KEY".to_owned()),
+            }
+        );
+
+        // Properly label-matched blocks clear the region above their close.
+        let closed = concat!(
+            "pre\n-----BEGIN ",
+            "PRIVATE KEY-----\nX\n-----END PRIVATE KEY-----tail"
+        )
+        .as_bytes();
+        assert!(matches!(pem_status(closed), PemStatus::ClearAbove(_)));
+
+        // Incomplete and partial BEGIN markers at the buffer end stay unclosed.
+        for (bytes, begin) in [
+            (&b"safe\n-----BEGIN PRIV"[..], 5),
+            (&b"safe\n-----BEGIN "[..], 5),
+            (&b"safe\n-----BEGIN"[..], 5),
+            (&b"safe-----"[..], 4),
+            (&b"safe-----B"[..], 4),
+        ] {
+            assert_eq!(
+                pem_status(bytes),
+                PemStatus::Unclosed { begin, label: None }
+            );
+        }
+
+        // Benign dash runs that cannot begin a marker stay clear.
+        assert_eq!(pem_status(b"safe-----X"), PemStatus::ClearAbove(0));
+        assert_eq!(pem_status(b"no markers here"), PemStatus::ClearAbove(0));
+    }
+
+    #[test]
+    fn redacting_stream_never_clears_an_unclosed_private_key_with_a_closed_certificate() {
+        let cert_block = "-----BEGIN CERTIFICATE-----\nCERT-BODY-731\n-----END CERTIFICATE-----";
+        let rsa_begin = concat!("-----BEGIN ", "RSA PRIVATE KEY-----");
+        // With newlines between every block and entirely at EOF: the closed
+        // certificate block must not clear the earlier unclosed private key.
+        for payload in [
+            format!("safe-prefix\n{rsa_begin}\nPRIVATE-BODY-917\n{cert_block}\n"),
+            format!("safe-prefix\n{rsa_begin}\nPRIVATE-BODY-917\n{cert_block}"),
+        ] {
+            for chunk_size in [13, 4096] {
+                let mut stream = RedactingStream::new(RedactScopes::default());
+                let mut output = String::new();
+                for chunk in payload.as_bytes().chunks(chunk_size) {
+                    stream.push(chunk, |part| {
+                        output.push_str(part);
+                        true
+                    });
+                }
+                stream.finish(|part| output.push_str(part));
+
+                assert_eq!(output, "safe-prefix\n[REDACTED]", "chunk size {chunk_size}");
+                assert!(!output.contains("PRIVATE-BODY"), "{output:?}");
+                assert!(!output.contains("CERT-BODY"), "{output:?}");
+                assert!(!output.contains("-----BEGIN"), "{output:?}");
+                assert!(!output.contains("-----END"), "{output:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn redacting_stream_holds_the_earliest_of_two_unclosed_private_keys() {
+        let payload = concat!(
+            "safe\n",
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
+            "FIRST-PRIVATE-BODY-628\n",
+            "-----BEGIN ",
+            "OPENSSH PRIVATE KEY-----\n",
+            "SECOND-PRIVATE-BODY-917"
+        );
+        for chunk_size in [7, 4096] {
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+
+            assert_eq!(output, "safe\n[REDACTED]", "chunk size {chunk_size}");
+            assert!(!output.contains("FIRST-PRIVATE"), "{output:?}");
+            assert!(!output.contains("SECOND-PRIVATE"), "{output:?}");
+            assert!(!output.contains("-----BEGIN"), "{output:?}");
+        }
+    }
+
+    #[test]
+    fn redacting_stream_caps_overlap_for_very_large_secret_values() {
+        let secret = "S".repeat(MAX_REDACT_OVERLAP + 1024);
+        let stream = RedactingStream::new(scope_with("LARGE_SECRET", &secret));
+        assert_eq!(stream.overlap_bytes, MAX_REDACT_OVERLAP);
+        assert_eq!(stream.flush_threshold, 2 * MAX_REDACT_OVERLAP);
+    }
+
+    #[test]
+    fn redacting_stream_bounds_pending_for_secrets_beyond_the_overlap_ceiling() {
+        // A 300 KiB configured secret inside 900 KiB of unbroken output: the
+        // forced overflow flush must never retain the whole oversized text,
+        // so `pending` stays bounded by the flush threshold (twice
+        // MAX_REDACT_OVERLAP plus one chunk) instead of growing with the
+        // output, and the stream still completes with the secret redacted.
+        let secret = format!("OVERSIZED-{}", "S".repeat(300 * 1024));
+        let payload = format!(
+            "{}{secret}{}",
+            "A".repeat(300 * 1024),
+            "B".repeat(300 * 1024)
+        );
+        let mut stream = RedactingStream::new(scope_with("OVERSIZED", &secret));
+        let mut output = String::new();
+        let mut peak_pending = 0_usize;
+        for chunk in payload.as_bytes().chunks(REDACT_CHUNK_SIZE) {
+            stream.push(chunk, |part| {
+                output.push_str(part);
+                true
+            });
+            peak_pending = peak_pending.max(stream.pending.len());
+        }
+        stream.finish(|part| output.push_str(part));
+
+        assert!(
+            peak_pending <= 2 * MAX_REDACT_OVERLAP + REDACT_CHUNK_SIZE,
+            "pending grew to {peak_pending} bytes"
+        );
+        assert!(!output.contains("OVERSIZED-"), "{output:?}");
+        assert!(!output.contains(&"S".repeat(64)), "{output:?}");
+        assert!(output.contains("[REDACTED]"));
+        assert!(output.contains(&"A".repeat(1024)));
+        assert!(
+            output.ends_with(&"B".repeat(1024)),
+            "benign tail was lost: {} bytes",
+            output.len()
+        );
+    }
+
+    #[test]
+    fn shared_output_stays_bounded_and_redacts_once_the_budget_is_exhausted() {
+        // A 300 KiB secret streamed through a 24-byte budget: once the budget
+        // is exhausted the owning slot keeps feeding the head-and-tail buffer
+        // while its redactor pending stays bounded, and the captured output
+        // never contains the secret.
+        let secret = format!("DRAIN-{}", "U".repeat(300 * 1024));
+        let mut output = SharedOutput::with_secrets(24, scope_with("DRAIN", &secret));
+        let mut payload = vec![b'A'; 300 * 1024];
+        payload.extend_from_slice(secret.as_bytes());
+        payload.extend_from_slice(&vec![b'B'; 300 * 1024]);
+        for chunk in payload.chunks(REDACT_CHUNK_SIZE) {
+            output.push(OutputStream::Stdout, chunk);
+            assert!(
+                output.stdout.redactor.pending.len() <= 2 * MAX_REDACT_OVERLAP + REDACT_CHUNK_SIZE,
+                "pending grew to {} bytes",
+                output.stdout.redactor.pending.len()
+            );
+        }
+        let (stdout, stderr, truncated) = output.finish();
+        assert!(truncated);
+        assert_eq!(stderr.len(), 0);
+        assert!(!stdout.contains("DRAIN-"), "{stdout:?}");
+        assert!(!stdout.contains(&"U".repeat(16)), "{stdout:?}");
+        assert!(stdout.replace(TRUNCATION_MARKER, "").len() <= 24);
     }
 
     #[test]
@@ -1634,6 +2842,39 @@ mod tests {
         assert_eq!(resolved.path(), path);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn resolve_spawn_cwd_rejects_direct_and_ancestor_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempdir().unwrap();
+        let target = tempdir().unwrap();
+        let nested = target.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let direct = root.path().join("direct");
+        symlink(target.path(), &direct).unwrap();
+        for path in [
+            direct.clone(),
+            direct.join("nested"),
+            direct.join("nested/.."),
+        ] {
+            assert!(
+                matches!(
+                    resolve_spawn_cwd(Some(&path), None),
+                    Err(HermesError::Security(_))
+                ),
+                "accepted symlinked working directory: {}",
+                path.display()
+            );
+        }
+
+        let trailing = std::path::PathBuf::from(format!("{}/", direct.display()));
+        assert!(matches!(
+            resolve_spawn_cwd(Some(&trailing), None),
+            Err(HermesError::Security(_))
+        ));
+    }
+
     #[test]
     fn pinned_cwd_unsupported_platform_error_is_a_security_refusal() {
         let HermesError::Security(message) = pinned_cwd_unsupported_platform_error() else {
@@ -1671,6 +2912,7 @@ mod tests {
             Path::new(&format!("/proc/self/fd/{}", guard.as_raw_fd()))
         );
 
+        assert!(super::require_cloexec(guard.as_raw_fd()).is_ok());
         let proc_meta = std::fs::metadata(proc_path).unwrap();
         let dir_meta = std::fs::metadata(directory.path()).unwrap();
         assert_eq!(proc_meta.dev(), dir_meta.dev());

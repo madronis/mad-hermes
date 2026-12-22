@@ -878,7 +878,28 @@ fn write_private_atomic_pinned(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesR
         })?;
     } else {
         let target = policy.root().join(file_name);
-        let outcome = policy
+        // The atomic write preserves the mode it observes on the target and
+        // publishes brand-new entries at the default `0o644`, so the
+        // owner-only mode is pinned BEFORE the replacement: a missing target
+        // is pre-published as an empty `0o600` entry the rename immediately
+        // replaces, and an existing permissive target is tightened first.
+        // The published file therefore never carries group or other
+        // permissions, not even transiently.
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+            // `create_new` never follows a symlink planted at the target.
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            if let Err(err) = options.open(&target) {
+                if err.kind() != ErrorKind::AlreadyExists {
+                    return Err(err.into());
+                }
+                let file = policy.open_read(&target)?;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        policy
             .write_atomic_with_status(&target, bytes, false)
             .map_err(|err| match err {
                 HermesError::Io(io_err) if io_err.kind() == ErrorKind::InvalidData => {
@@ -886,12 +907,6 @@ fn write_private_atomic_pinned(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesR
                 }
                 other => other,
             })?;
-        if outcome.created {
-            use std::os::unix::fs::PermissionsExt;
-
-            let file = policy.open_read(&outcome.path)?;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
     }
     fsync_directory_best_effort(&safe_dir);
     Ok(())
@@ -1145,6 +1160,39 @@ mod tests {
             ledger.history("ops"),
             Err(HermesError::Validation(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_write_targets_are_pinned_to_owner_only_permissions() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let ledger = SkillLedger::open(dir.path().join("ledger")).unwrap();
+        ledger.record("ops", b"payload", None).unwrap();
+
+        // A pre-existing world-readable non-UTF-8 target is tightened to
+        // owner-only by the rollback instead of preserving its permissive
+        // mode.
+        let dest = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"SKILL-\xff.md"));
+        fs::write(&dest, b"stale").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
+        ledger.rollback_to_file("ops", 1, &dest).unwrap();
+        let mode = fs::symlink_metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&dest).unwrap(), b"payload");
+
+        // A fresh non-UTF-8 target is published directly at owner-only mode.
+        let fresh = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"fresh-\xff.txt"));
+        ledger.rollback_to_file("ops", 1, &fresh).unwrap();
+        let mode = fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&fresh).unwrap(), b"payload");
     }
 
     #[cfg(unix)]

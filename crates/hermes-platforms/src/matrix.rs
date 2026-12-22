@@ -579,22 +579,18 @@ where
 
 /// Classify one Matrix room event as a direct or group conversation.
 ///
-/// Matrix transactions do not always label room scope. Explicit direct-room
-/// indicators on the event or its `content` (`is_direct: true`, or a
-/// `room_type` of `dm`, `direct`, or `m.dm`) classify the event as `dm`;
-/// anything absent or unrecognized defaults to `group`.
-fn matrix_chat_type(event: &Value, content: &Value) -> &'static str {
-    let is_direct = event
-        .get("is_direct")
-        .or_else(|| content.get("is_direct"))
-        .and_then(Value::as_bool)
-        == Some(true);
+/// Only trusted top-level event metadata is consulted: an `is_direct: true`
+/// flag on the event, or a `room_type` of `dm`, `direct`, or `m.dm` on the
+/// event. The sender-controlled `content` object is never consulted, so a
+/// group-room participant cannot spoof `dm` classification through message
+/// content; anything absent or unrecognized defaults to `group`.
+fn matrix_chat_type(event: &Value) -> &'static str {
+    let is_direct = event.get("is_direct").and_then(Value::as_bool) == Some(true);
     if is_direct {
         return "dm";
     }
     let room_type = event
         .get("room_type")
-        .or_else(|| content.get("room_type"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|kind| !kind.is_empty());
@@ -635,7 +631,7 @@ fn parse_matrix_event(event: &Value, messages: &mut Vec<crate::webhook::InboundW
     let Some(event_id) = crate::webhook::bounded_event_id_value(event.get("event_id")) else {
         return;
     };
-    let chat_type = matrix_chat_type(event, content);
+    let chat_type = matrix_chat_type(event);
     messages.push(crate::webhook::InboundWebhook {
         sender_id: Some(sender_id),
         channel_id: Some(room_id.to_owned()),
@@ -747,14 +743,17 @@ mod tests {
 
     #[test]
     fn webhook_events_classify_direct_rooms_and_default_to_group() {
-        let event = |extra: &str| {
+        // Direct-room indicators are only honored on the trusted top-level
+        // event metadata.
+        let event = |top_level: &str| {
             serde_json::from_str::<Value>(&format!(
                 "{{
                     \"type\": \"m.room.message\",
                     \"event_id\": \"$e:example.org\",
                     \"sender\": \"@alice:example.org\",
                     \"room_id\": \"!room:example.org\",
-                    \"content\": {{ \"msgtype\": \"m.text\", \"body\": \"hello\" {extra} }}
+                    {top_level}
+                    \"content\": {{ \"msgtype\": \"m.text\", \"body\": \"hello\" }}
                 }}"
             ))
             .unwrap()
@@ -763,35 +762,44 @@ mod tests {
         assert_eq!(plain.len(), 1);
         assert_eq!(plain[0].chat_type.as_deref(), Some("group"));
 
-        let direct_flag = parse_webhook_events(&event(", \"is_direct\": true")).unwrap();
+        let direct_flag = parse_webhook_events(&event("\"is_direct\": true,")).unwrap();
         assert_eq!(direct_flag.len(), 1);
         assert_eq!(direct_flag[0].chat_type.as_deref(), Some("dm"));
 
-        let content_flag = parse_webhook_events(&event(", \"is_direct\": false")).unwrap();
+        let content_flag = parse_webhook_events(&event("\"is_direct\": false,")).unwrap();
         assert_eq!(content_flag.len(), 1);
         assert_eq!(content_flag[0].chat_type.as_deref(), Some("group"));
 
         for room_type in ["\"dm\"", "\"direct\"", "\"m.dm\"", "\"DM\""] {
             let typed =
-                parse_webhook_events(&event(&format!(", \"room_type\": {room_type}"))).unwrap();
+                parse_webhook_events(&event(&format!("\"room_type\": {room_type},"))).unwrap();
             assert_eq!(typed.len(), 1);
             assert_eq!(typed[0].chat_type.as_deref(), Some("dm"));
         }
 
-        let content_room_type = parse_webhook_events(&serde_json::json!({
-            "type": "m.room.message",
-            "event_id": "$e:example.org",
-            "sender": "@alice:example.org",
-            "room_id": "!room:example.org",
-            "content": {
-                "msgtype": "m.text",
-                "body": "hello",
-                "room_type": "dm"
-            }
-        }))
-        .unwrap();
-        assert_eq!(content_room_type.len(), 1);
-        assert_eq!(content_room_type[0].chat_type.as_deref(), Some("dm"));
+        // Sender-controlled `content` flags never upgrade a group room to a
+        // direct conversation.
+        let spoofed_content = |content_extra: &str| {
+            serde_json::from_str::<Value>(&format!(
+                "{{
+                    \"type\": \"m.room.message\",
+                    \"event_id\": \"$e:example.org\",
+                    \"sender\": \"@alice:example.org\",
+                    \"room_id\": \"!room:example.org\",
+                    \"content\": {{ \"msgtype\": \"m.text\", \"body\": \"hello\", {content_extra} }}
+                }}"
+            ))
+            .unwrap()
+        };
+        for content_extra in ["\"is_direct\": true", "\"room_type\": \"dm\""] {
+            let spoofed = parse_webhook_events(&spoofed_content(content_extra)).unwrap();
+            assert_eq!(spoofed.len(), 1);
+            assert_eq!(
+                spoofed[0].chat_type.as_deref(),
+                Some("group"),
+                "sender-controlled content upgraded the room: {content_extra}"
+            );
+        }
     }
 
     #[test]

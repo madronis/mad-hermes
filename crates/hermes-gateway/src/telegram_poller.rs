@@ -8653,6 +8653,16 @@ mod tests {
         })
         .await
         .expect("/stop on chat 20 was starved by /new flood on wedged chat 10");
+        // The spawned /stop task sends its reply and only then returns to drop
+        // its `oob_task_limit` permit, so deterministically poll until the
+        // permit is back before asserting on a busy runner.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fixture.poller.oob_task_limit.available_permits() != MAX_OOB_TASKS {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("/stop task never released its out-of-band task permit");
         assert_eq!(
             fixture.poller.oob_task_limit.available_permits(),
             MAX_OOB_TASKS

@@ -199,7 +199,7 @@ fn sanitize_url_message(message: &str, raw_url: &str) -> String {
                 sanitized = sanitized.replace(&format!("#{fragment}"), "");
                 sanitized = sanitized.replace(fragment, "[REDACTED]");
             }
-            if !url.username().is_empty() {
+            if !url.username().is_empty() || url.password().is_some() {
                 let authority = match url.password() {
                     Some(password) => format!("{}:{password}@", url.username()),
                     None => format!("{}@", url.username()),
@@ -322,7 +322,12 @@ pub(crate) fn join_endpoint(base: &Url, suffix: &str) -> HermesResult<Url> {
     Ok(url)
 }
 
-/// Resolve a server-provided absolute or relative job URL and validate it.
+/// Resolve a server-provided absolute or relative job URL, validate it, and
+/// confine it to the polling origin.
+///
+/// The resolved URL must share the base origin (scheme, host, and effective
+/// port), so a server-returned absolute or scheme-relative polling URL cannot
+/// pivot to a foreign host or another loopback port.
 pub(crate) fn resolve_server_url(base: &Url, raw: &str, allow_loopback: bool) -> HermesResult<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -342,7 +347,9 @@ pub(crate) fn resolve_server_url(base: &Url, raw: &str, allow_loopback: bool) ->
             })?
             .to_string()
     };
-    validate_media_endpoint(&candidate, allow_loopback)
+    let validated = validate_media_endpoint(&candidate, allow_loopback)?;
+    ensure_same_origin(base, &validated, "polling URL")?;
+    Ok(validated)
 }
 
 /// Read at most `limit` response bytes, rejecting an oversized payload.
@@ -599,5 +606,54 @@ mod tests {
         assert!(!synthesized.contains("pw_secret_42"), "{synthesized}");
         assert!(!synthesized.contains("sig_secret_77"), "{synthesized}");
         assert!(!synthesized.contains("img.png"), "{synthesized}");
+    }
+
+    #[test]
+    fn sanitize_url_message_redacts_password_only_authority() {
+        let raw = "https://:zq7vimek3p@example.com/media";
+        // The message renders the URL with an explicit default port, so
+        // neither the raw URL nor its parsed serialization matches the
+        // embedded text; only the authority-stripping path can remove the
+        // password of a username-less URL.
+        let message = "request to https://:zq7vimek3p@example.com:443/media failed";
+        let rendered = sanitize_url_message(message, raw);
+        assert!(!rendered.contains("zq7vimek3p"), "{rendered}");
+        assert!(!rendered.contains(":@"), "{rendered}");
+        assert!(
+            rendered.contains("https://example.com:443/media"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn resolve_server_url_confines_polling_to_the_base_origin() {
+        let base = Url::parse("https://api.fal.example").unwrap();
+        let resolved = resolve_server_url(&base, "/v1/queues/item", false).unwrap();
+        assert_eq!(resolved.as_str(), "https://api.fal.example/v1/queues/item");
+        let resolved =
+            resolve_server_url(&base, "https://api.fal.example/v1/queues/item", false).unwrap();
+        assert_eq!(resolved.as_str(), "https://api.fal.example/v1/queues/item");
+
+        // Foreign hosts, scheme-relative pivots, and same-host port pivots
+        // are refused before any client or request is built.
+        for raw in [
+            "https://evil.example.com/status",
+            "//evil.example.com/status",
+            "https://api.fal.example:8443/status",
+        ] {
+            assert!(
+                resolve_server_url(&base, raw, false).is_err(),
+                "cross-origin polling URL accepted: {raw}"
+            );
+        }
+
+        // Loopback polling cannot pivot to another loopback port either.
+        let loopback = Url::parse("http://127.0.0.1:8080").unwrap();
+        assert!(
+            resolve_server_url(&loopback, "http://127.0.0.1:9999/status", true).is_err(),
+            "loopback port pivot accepted"
+        );
+        let resolved = resolve_server_url(&loopback, "/v1/queues/item", true).unwrap();
+        assert_eq!(resolved.as_str(), "http://127.0.0.1:8080/v1/queues/item");
     }
 }

@@ -9,6 +9,7 @@ use hermes_core::{HermesError, HermesResult, Message, Role, TokenUsage, ToolCall
 use reqwest::{Client, StatusCode};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
+use url::Url;
 
 use crate::catalog::ModelCatalog;
 use crate::credential_reload::{
@@ -35,6 +36,30 @@ use crate::{
     read_error_body, resolve_and_pin_provider_client, send_request_with_timeout, send_stream_chunk,
     transport_error, validate_provider_base_url,
 };
+
+/// Hard ceiling for `max_tokens` sent to the Anthropic Messages API.
+///
+/// Anthropic rejects `max_tokens` above the model's output limit, so absurd
+/// configured ceilings (such as `u32::MAX`) are clamped to the largest output
+/// budget any catalogued Claude model supports instead of being serialized into
+/// a request the API must reject.
+const MAX_OUTPUT_TOKENS_CEILING: u32 = 128_000;
+
+/// Hard ceiling on in-call retry attempts for one Anthropic request,
+/// independent of the configured [`RetryConfig`].
+///
+/// The initial send and at most one immediate HTTP 401 credential rotation sit
+/// outside this counter, so a single call performs at most
+/// `MAX_LIVE_RETRY_ATTEMPTS + 2` HTTP sends regardless of how large the
+/// configured retry budget is.
+const MAX_LIVE_RETRY_ATTEMPTS: usize = 8;
+
+/// Hard wall-clock ceiling on the in-call retry window for one request.
+///
+/// Bounds the cumulative backoff and advertised-reset waits for one call even
+/// when a server keeps answering with long `Retry-After` values; each individual
+/// wait is additionally capped by [`LIVE_RETRY_WAIT_CAP`].
+const MAX_LIVE_RETRY_WINDOW: Duration = Duration::from_secs(120);
 
 /// A provider implementing Anthropic's `/messages` JSON and SSE protocols.
 #[derive(Debug, Clone)]
@@ -155,6 +180,7 @@ impl AnthropicProvider {
         credential: Option<&str>,
         stream_tx: Option<ChunkSender>,
         auth_after_rotation: bool,
+        pinned_endpoint: &mut Option<(Url, Client)>,
     ) -> Result<ChatResponse, AttemptFailure> {
         let timing = ApiAttemptTiming::new(
             "anthropic",
@@ -162,7 +188,7 @@ impl AnthropicProvider {
             body.get("stream").and_then(Value::as_bool) == Some(true),
         );
         let result = self
-            .send_once_inner(model, body, credential, stream_tx, &timing)
+            .send_once_inner(model, body, credential, stream_tx, &timing, pinned_endpoint)
             .await;
         match &result {
             Ok(_) => timing.record_refusal_if_present(),
@@ -190,20 +216,38 @@ impl AnthropicProvider {
         credential: Option<&str>,
         stream_tx: Option<ChunkSender>,
         timing: &ApiAttemptTiming,
+        pinned_endpoint: &mut Option<(Url, Client)>,
     ) -> Result<ChatResponse, AttemptFailure> {
         let active_credential = credential.filter(|value| !value.is_empty());
         let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
-        let (validated_url, client) = resolve_and_pin_provider_client(
-            &self.endpoint,
-            self.allow_private,
-            active_credential.is_some(),
-            &self.client,
-            &self.streaming_client,
-            active_credential,
-            streaming,
-        )
-        .await
-        .map_err(AttemptFailure::from_error)?;
+        // The endpoint is resolved and the HTTP client pinned to its addresses
+        // once per call; every retry reuses the pin so a mid-call DNS change
+        // cannot re-route later attempts (DNS-rebinding TOCTOU).
+        let (validated_url, client) = if let Some(pinned) = pinned_endpoint.clone() {
+            pinned
+        } else {
+            // A configured credential reload can introduce a key mid-call,
+            // so the call is treated as credential-bearing even when the
+            // pool started empty and this attempt carries no key yet: a
+            // reloaded credential must never travel over plaintext
+            // non-loopback HTTP.
+            let credential_bearing = active_credential.is_some()
+                || self.credential_reload.is_some()
+                || !self.pool.is_empty();
+            let pinned = resolve_and_pin_provider_client(
+                &self.endpoint,
+                self.allow_private,
+                credential_bearing,
+                &self.client,
+                &self.streaming_client,
+                active_credential,
+                streaming,
+            )
+            .await
+            .map_err(AttemptFailure::from_error)?;
+            *pinned_endpoint = Some(pinned.clone());
+            pinned
+        };
         let mut request = client
             .post(validated_url)
             .header("anthropic-version", "2023-06-01")
@@ -374,10 +418,23 @@ impl AnthropicProvider {
                 status = status.as_u16(),
                 "fast retrying a CDN error page once this turn"
             );
-            Duration::ZERO
-        } else {
-            compute_backoff(&self.retry, attempt)
+            return Duration::ZERO;
         }
+        // The live retry wait cap bounds the final effective wait, so it also
+        // clamps the configured backoff: an oversized `base_delay_ms` /
+        // `max_delay_ms` must not stretch a single in-call wait past the cap.
+        let backoff = compute_backoff(&self.retry, attempt).min(LIVE_RETRY_WAIT_CAP);
+        if matches!(status.as_u16(), 429 | 529)
+            && let Some(retry_after) = retry_after
+        {
+            // Honor an advertised reset for throttling and overload replies,
+            // clamped to the live retry wait cap so a hostile or absurd header
+            // cannot stall the call; the configured backoff still floors the
+            // wait so a zero-valued reset never hammers the provider. Both
+            // terms are capped already, so the `max` cannot exceed the cap.
+            return backoff.max(retry_after.min(LIVE_RETRY_WAIT_CAP));
+        }
+        backoff
     }
 
     async fn chat_inner(
@@ -387,10 +444,12 @@ impl AnthropicProvider {
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<ChatResponse, ProviderError> {
         let body = request_body_with_ttl(request, self.cache_ttl)?;
+        let mut pinned_endpoint: Option<(Url, Client)> = None;
         let mut attempt = 0_usize;
         let mut immediate_401_retry_used = false;
         let mut rotated_credential = None;
         let mut slept_for_429_cooldown = false;
+        let retry_window_started = Instant::now();
         loop {
             ensure_not_cancelled(cancel.as_ref())?;
             let credential = self
@@ -416,6 +475,7 @@ impl AnthropicProvider {
                         credential.as_deref().map(String::as_str),
                         stream_tx.clone(),
                         immediate_401_retry_used,
+                        &mut pinned_endpoint,
                     ) => result,
                 }
             } else {
@@ -425,6 +485,7 @@ impl AnthropicProvider {
                     credential.as_deref().map(String::as_str),
                     stream_tx.clone(),
                     immediate_401_retry_used,
+                    &mut pinned_endpoint,
                 )
                 .await
             };
@@ -449,16 +510,17 @@ impl AnthropicProvider {
                 continue;
             }
             let content_type = failure.content_type.as_deref();
-            if self.should_stop_retrying(
+            let stop_retrying = self.should_stop_retrying(
                 status,
                 content_type,
                 &failure.body,
                 attempt,
                 credential.as_deref().map(String::as_str),
-            ) {
+            );
+            if stop_retrying || live_retry_budget_exhausted(attempt, retry_window_started) {
                 return Err(error);
             }
-            let delay = self.retry_delay(
+            let live_delay = self.retry_delay(
                 request,
                 status,
                 content_type,
@@ -466,6 +528,17 @@ impl AnthropicProvider {
                 failure.retry_after,
                 attempt,
             );
+            // The remaining per-call window bounds only the in-call sleep; the
+            // pool cooldown keeps the full live-capped delay so a throttling
+            // reply near the window boundary still sidelines the credential
+            // for its advertised reset instead of clearing after a short wait.
+            let Some(LiveRetryPlan {
+                pool_cooldown,
+                sleep_delay,
+            }) = live_retry_plan(live_delay, retry_window_started.elapsed())
+            else {
+                return Err(error);
+            };
             if status == StatusCode::TOO_MANY_REQUESTS
                 && let Some(key) = credential.as_deref()
             {
@@ -474,7 +547,7 @@ impl AnthropicProvider {
                         .retry_after()
                         .is_some_and(|reset| reset > LIVE_RETRY_WAIT_CAP);
                 if long_first_429 {
-                    let cooldown = error.retry_after().unwrap_or(delay);
+                    let cooldown = error.retry_after().unwrap_or(pool_cooldown);
                     if self
                         .pool
                         .should_rotate_first_429(key, &self.endpoint, error.retry_after())
@@ -493,20 +566,55 @@ impl AnthropicProvider {
                     self.pool.mark_rate_limited(key, cooldown);
                     return Err(error);
                 }
-                self.pool.mark_rate_limited(key, delay);
+                self.pool.mark_rate_limited(key, pool_cooldown);
                 slept_for_429_cooldown = true;
             }
             tracing::warn!(
                 provider = "anthropic",
                 status = status.as_u16(),
                 attempt,
-                delay_ms = delay.as_millis(),
+                delay_ms = sleep_delay.as_millis(),
                 "retrying provider request"
             );
-            sleep_or_cancel(delay, cancel.as_ref()).await?;
+            sleep_or_cancel(sleep_delay, cancel.as_ref()).await?;
             attempt = attempt.saturating_add(1);
         }
     }
+}
+
+/// Whether the hard in-call retry budget is exhausted for a call that started
+/// at `retry_window_started`: either the attempt ceiling or the wall-clock
+/// retry window elapsed, independent of the configured [`RetryConfig`].
+fn live_retry_budget_exhausted(attempt: usize, retry_window_started: Instant) -> bool {
+    attempt >= MAX_LIVE_RETRY_ATTEMPTS || retry_window_started.elapsed() >= MAX_LIVE_RETRY_WINDOW
+}
+
+/// How one failed attempt is retried inside the per-call retry window.
+#[derive(Debug, Clone, Copy)]
+struct LiveRetryPlan {
+    /// Cooldown recorded on the credential pool for the failed key.
+    pool_cooldown: Duration,
+    /// In-call wait, truncated to the remaining per-call retry window.
+    sleep_delay: Duration,
+}
+
+/// Builds the retry plan for a live-capped `live_delay` after `elapsed` of the
+/// per-call retry window has passed.
+///
+/// The pool cooldown always keeps the full live-capped delay: truncating it to
+/// the remaining window would clear a `429` cooldown after one short wait and
+/// let sibling calls immediately reuse the throttled credential. Only the
+/// in-call sleep is bounded by the window, and an exhausted window yields
+/// `None` so the caller stops retrying instead of sleeping for zero.
+fn live_retry_plan(live_delay: Duration, elapsed: Duration) -> Option<LiveRetryPlan> {
+    let remaining_window = MAX_LIVE_RETRY_WINDOW.saturating_sub(elapsed);
+    if remaining_window.is_zero() {
+        return None;
+    }
+    Some(LiveRetryPlan {
+        pool_cooldown: live_delay,
+        sleep_delay: live_delay.min(remaining_window),
+    })
 }
 
 #[async_trait]
@@ -608,7 +716,13 @@ pub(crate) fn request_body_with_ttl(
     let model_limit = model_output_limit(&request.model);
     let max_tokens = match manual_budget {
         Some(budget) => thinking_max_tokens(request.max_tokens, budget, model_limit)?,
-        None => request.max_tokens.or(model_limit).unwrap_or(4_096),
+        None => request
+            .max_tokens
+            .or(model_limit)
+            .unwrap_or(4_096)
+            // Clamp absurd ceilings (such as `u32::MAX`) to the model's output
+            // limit instead of serializing a request the API must reject.
+            .min(output_token_ceiling(model_limit)),
     };
     if manual_budget.is_some()
         && matches!(
@@ -627,7 +741,7 @@ pub(crate) fn request_body_with_ttl(
     body.insert("max_tokens".to_owned(), json!(max_tokens));
     if manual_budget.is_none()
         && !forbids_sampling_params(&request.model)
-        && let Some(temperature) = request.temperature
+        && let Some(temperature) = sanitized_temperature(request.temperature)
     {
         body.insert("temperature".to_owned(), json!(temperature));
     }
@@ -689,17 +803,57 @@ pub(crate) fn request_body_with_ttl(
     Ok(Value::Object(body))
 }
 
+/// Normalized model id used for capability classification and limit lookups.
+///
+/// Surrounding whitespace is trimmed, the id is lowercased, dots map onto
+/// dashes (dotted versions such as `claude-opus-4.5` normalize to
+/// `claude-opus-4-5`), and any gateway path prefix is dropped so
+/// `anthropic/claude-…` classifies like the bare id.
 fn normalized_model_id(model: &str) -> String {
-    model.trim().to_ascii_lowercase().replace('.', "-")
+    let normalized = model.trim().to_ascii_lowercase().replace('.', "-");
+    let last_segment = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    last_segment.to_owned()
 }
 
+/// Whether the model belongs to any of `families`.
+///
+/// Families must match the start of the model id at `-`-separated segment
+/// boundaries, so a crafted name cannot smuggle a family substring into an
+/// unintended position (`claude-3` must not match `claude-33` or
+/// `acme-claude-3`). A dated snapshot suffix may extend a trailing four-digit
+/// year segment by exactly four more digits (`MMDD`), so
+/// `claude-opus-4-2025` still matches `claude-opus-4-20250514` but not
+/// `claude-opus-4-20250` or `claude-opus-4-202505140`.
 fn model_matches(model: &str, families: &[&str]) -> bool {
     let model = normalized_model_id(model);
-    families.iter().any(|family| model.contains(family))
+    families.iter().any(|family| family_matches(&model, family))
+}
+
+/// Whether `family` is an anchored prefix of `model` at a segment boundary.
+fn family_matches(model: &str, family: &str) -> bool {
+    let Some(rest) = model.strip_prefix(family) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('-') || continues_dated_segment(family, rest)
+}
+
+/// Whether `rest` extends the family's trailing four-digit (year-like) segment.
+///
+/// This admits full-date snapshot ids such as `claude-opus-4-2025` + `0514`
+/// (exactly four more digits, forming `YYYYMMDD`) while rejecting numeric
+/// version collisions like `claude-3` + `3` and truncated or overlong suffixes
+/// such as `claude-opus-4-2025` + `0` or `claude-opus-4-2025` + `05140`.
+fn continues_dated_segment(family: &str, rest: &str) -> bool {
+    let last = family.rsplit('-').next().unwrap_or(family);
+    rest.len() == 4
+        && rest.bytes().all(|byte| byte.is_ascii_digit())
+        && last.len() == 4
+        && last.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn is_claude_model(model: &str) -> bool {
-    normalized_model_id(model).contains("claude")
+    let model = normalized_model_id(model);
+    model == "claude" || model.starts_with("claude-")
 }
 
 fn supports_adaptive_thinking(model: &str) -> bool {
@@ -772,11 +926,30 @@ fn adaptive_effort(value: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Anthropic accepts sampling temperatures in `[0.0, 1.0]`.
+///
+/// Non-finite values (`NaN`, `±Infinity`) cannot be represented in JSON and
+/// out-of-range values are rejected by the API, so both are omitted instead of
+/// serializing an invalid request payload.
+fn sanitized_temperature(temperature: Option<f32>) -> Option<f32> {
+    let value = temperature?;
+    (value.is_finite() && (0.0..=1.0).contains(&value)).then_some(value)
+}
+
+/// Effective `max_tokens` ceiling for one model.
+///
+/// Catalogued models clamp to their catalogued output limit; everything else
+/// clamps to the largest output budget any Claude model supports.
+fn output_token_ceiling(model_limit: Option<u32>) -> u32 {
+    model_limit
+        .unwrap_or(MAX_OUTPUT_TOKENS_CEILING)
+        .min(MAX_OUTPUT_TOKENS_CEILING)
+}
+
 fn model_output_limit(model: &str) -> Option<u32> {
-    let normalized = normalized_model_id(model);
-    let model = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    let model = normalized_model_id(model);
     ModelCatalog::shared()
-        .lookup(model)
+        .lookup(&model)
         .and_then(|info| u32::try_from(info.max_output_tokens).ok())
 }
 
@@ -790,18 +963,32 @@ fn thinking_max_tokens(
             "Anthropic thinking_budget must be at least 1024 tokens".to_owned(),
         ));
     }
+    let ceiling = output_token_ceiling(model_limit);
+    if budget >= ceiling {
+        return Err(ProviderError::Http(
+            "Anthropic thinking_budget must be smaller than the model's maximum output tokens"
+                .to_owned(),
+        ));
+    }
     match configured {
         Some(max_tokens) if max_tokens <= budget => Err(ProviderError::Http(
             "Anthropic max_tokens must be greater than thinking_budget".to_owned(),
         )),
-        Some(max_tokens) => Ok(max_tokens),
+        // Clamp absurd ceilings (such as `u32::MAX`) to the model's output
+        // limit; the ceiling always leaves room above the budget, so the
+        // clamped value still satisfies `max_tokens > budget_tokens` without
+        // overflow.
+        Some(max_tokens) => Ok(max_tokens.min(ceiling)),
         None => {
             let minimum = budget.checked_add(1).ok_or_else(|| {
                 ProviderError::Http(
                     "Anthropic thinking_budget is too large for an implicit max_tokens".to_owned(),
                 )
             })?;
-            Ok(minimum.max(4_096).max(model_limit.unwrap_or(0)))
+            Ok(minimum
+                .max(4_096)
+                .max(model_limit.unwrap_or(0))
+                .min(ceiling))
         }
     }
 }
@@ -2363,6 +2550,157 @@ mod tests {
     }
 
     #[test]
+    fn request_body_clamps_max_tokens_to_the_model_output_ceiling() {
+        let mut req = request(false);
+
+        // Catalogued models clamp to their catalogued output limit.
+        req.model = "claude-opus-4-5".to_owned();
+        for max_tokens in [u32::MAX, 100_000] {
+            req.max_tokens = Some(max_tokens);
+            let body = request_body(&req).unwrap();
+            assert_eq!(body["max_tokens"], 64_000, "{max_tokens}");
+        }
+
+        // The largest catalogued Claude limit is still honored untouched.
+        req.model = "claude-opus-5-6".to_owned();
+        req.max_tokens = Some(u32::MAX);
+        let body = request_body(&req).unwrap();
+        assert_eq!(body["max_tokens"], 128_000);
+
+        // Uncatalogued models clamp to the absolute output ceiling.
+        req.model = "gateway-custom-model".to_owned();
+        req.max_tokens = Some(u32::MAX);
+        let body = request_body(&req).unwrap();
+        assert_eq!(body["max_tokens"], 128_000);
+    }
+
+    #[test]
+    fn request_body_rejects_thinking_budgets_without_output_room() {
+        let mut req = request(false);
+        for budget in [128_000, u32::MAX] {
+            req.thinking_budget = Some(budget);
+            let error = request_body(&req).unwrap_err();
+            assert!(
+                matches!(&error, ProviderError::Http(message) if message
+                    .contains("smaller than the model's maximum output")),
+                "{budget}: {error}"
+            );
+        }
+
+        // A catalogued limit also bounds the budget.
+        req.model = "claude-opus-4-5".to_owned();
+        req.thinking_budget = Some(64_000);
+        assert!(matches!(
+            request_body(&req).unwrap_err(),
+            ProviderError::Http(_)
+        ));
+    }
+
+    #[test]
+    fn request_body_clamps_absurd_max_tokens_above_a_thinking_budget() {
+        let mut req = request(false);
+        req.max_tokens = Some(u32::MAX);
+        req.thinking_budget = Some(1_024);
+        let body = request_body(&req).unwrap();
+        assert_eq!(body["max_tokens"], 128_000);
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1_024})
+        );
+        let max_tokens = body["max_tokens"].as_u64().unwrap();
+        let budget_tokens = body["thinking"]["budget_tokens"].as_u64().unwrap();
+        assert!(max_tokens > budget_tokens);
+    }
+
+    #[test]
+    fn request_body_omits_non_finite_and_out_of_range_temperature() {
+        let mut req = request(false);
+        for temperature in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.25, 1.5, 2.0] {
+            req.temperature = Some(temperature);
+            let body = request_body(&req).unwrap();
+            assert!(
+                body.get("temperature").is_none(),
+                "{temperature} must be omitted"
+            );
+        }
+        for (temperature, expected) in [(0.0_f32, 0.0_f64), (0.25, 0.25), (1.0, 1.0)] {
+            req.temperature = Some(temperature);
+            let body = request_body(&req).unwrap();
+            assert_eq!(body["temperature"], expected);
+        }
+    }
+
+    #[test]
+    fn model_families_match_only_at_anchored_segment_boundaries() {
+        // Legacy families keep matching dated and suffixed snapshots.
+        for model in [
+            "claude-3",
+            "claude-3-5-sonnet-20241022",
+            "claude-opus-4-20250514",
+            "claude-sonnet-4-5-20250929",
+            "Claude.Opus.4.5",
+            "anthropic/claude-3-5-haiku",
+        ] {
+            assert!(
+                !supports_adaptive_thinking(model),
+                "{model} must stay a legacy (non-adaptive) family"
+            );
+        }
+        // Crafted substring collisions no longer inherit family capabilities.
+        for model in ["claude-33-opus", "claude-opus-4-10", "claude-3x"] {
+            assert!(
+                supports_adaptive_thinking(model),
+                "{model} must not collide with a legacy family"
+            );
+        }
+        // A dated suffix extends a year segment only by an exact four-digit
+        // `MMDD`, so neither a shorter nor a longer suffix collides with the
+        // legacy `claude-opus-4-2025` family.
+        for model in ["claude-opus-4-20250", "claude-opus-4-202505140"] {
+            assert!(
+                supports_adaptive_thinking(model),
+                "{model} must not collide with a YYYYMMDD snapshot family"
+            );
+        }
+        // The exact YYYYMMDD form still matches its year family.
+        assert!(!supports_adaptive_thinking("claude-opus-4-20250514"));
+        // Non-claude ids never classify as claude regardless of substrings.
+        for model in ["acme-claude-3-5", "superclaude-9"] {
+            assert!(!supports_adaptive_thinking(model), "{model}");
+        }
+        // Adaptive-era models keep their capabilities.
+        for model in ["claude-opus-5-6", "claude-fable", "claude-mythos"] {
+            assert!(supports_adaptive_thinking(model), "{model}");
+        }
+
+        // xhigh exclusion matches exactly the 4-6 families.
+        assert!(!supports_xhigh_effort("claude-opus-4-6"));
+        assert!(!supports_xhigh_effort("claude-sonnet-4-6-20260101"));
+        assert!(supports_xhigh_effort("claude-opus-4-60"));
+
+        // between_tools and thinking-disable behavior anchor the same way.
+        assert!(uses_between_tools_off("claude-sonnet-5-5"));
+        assert!(!uses_between_tools_off("claude-sonnet-5-50"));
+        assert!(!accepts_thinking_disable("claude-opus-5-6"));
+        assert!(!accepts_thinking_disable("claude-opus-5-5-20260101"));
+        assert!(accepts_thinking_disable("claude-opus-5-55"));
+        assert!(accepts_thinking_disable("claude-opus-5-7"));
+
+        // Sampling-parameter gating still covers every legacy and 4.x family.
+        for model in [
+            "claude-3-5-sonnet-latest",
+            "claude-haiku-4-5",
+            "claude-opus-4-20250514",
+        ] {
+            assert!(!forbids_sampling_params(model), "{model}");
+        }
+        for model in ["claude-opus-5-6", "claude-sonnet-5-5"] {
+            assert!(forbids_sampling_params(model), "{model}");
+        }
+        assert!(!forbids_sampling_params("acme-claude-3"));
+    }
+
+    #[test]
     fn request_body_serializes_every_tool_choice_only_with_tools() {
         let mut req = request(false);
         req.tools.push(crate::types::ToolDefinition {
@@ -2971,6 +3309,219 @@ mod tests {
         let seen = keys.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0], "only-key");
+    }
+
+    #[test]
+    fn retry_delay_respects_429_and_529_retry_after_within_the_live_cap() {
+        let provider = provider("http://127.0.0.1:9/v1");
+        let req = request(false);
+        let too_many = StatusCode::TOO_MANY_REQUESTS;
+        let overloaded = StatusCode::from_u16(529).unwrap();
+        let backoff = Duration::from_millis(1);
+
+        // Advertised resets are honored but clamped to the live retry wait cap.
+        assert_eq!(
+            provider.retry_delay(&req, too_many, None, "", Some(Duration::from_secs(30)), 0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            provider.retry_delay(&req, overloaded, None, "", Some(Duration::from_secs(90)), 3),
+            LIVE_RETRY_WAIT_CAP
+        );
+        // Shorter resets keep at least the configured backoff floor.
+        assert_eq!(
+            provider.retry_delay(
+                &req,
+                too_many,
+                None,
+                "",
+                Some(Duration::from_millis(500)),
+                0
+            ),
+            Duration::from_millis(500)
+        );
+        // Other statuses and missing headers keep the configured backoff.
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
+            too_many,
+        ] {
+            assert_eq!(
+                provider.retry_delay(&req, status, None, "", None, 0),
+                backoff,
+                "{status}"
+            );
+        }
+        assert_eq!(
+            provider.retry_delay(
+                &req,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                "",
+                Some(Duration::from_secs(30)),
+                0
+            ),
+            backoff
+        );
+    }
+
+    #[test]
+    fn retry_delay_caps_an_oversized_configured_backoff_at_the_live_cap() {
+        // A configured 120s backoff must not stretch a single in-call wait past
+        // the live retry cap, with or without an advertised reset.
+        let provider = AnthropicProvider::new(
+            "http://127.0.0.1:9/v1",
+            true,
+            CredentialPool::new(Vec::new()),
+            RetryConfig {
+                max_retries: 4,
+                base_delay_ms: 120_000,
+                max_delay_ms: 120_000,
+            },
+        )
+        .unwrap();
+        let req = request(false);
+        let too_many = StatusCode::TOO_MANY_REQUESTS;
+        let overloaded = StatusCode::from_u16(529).unwrap();
+
+        assert_eq!(
+            provider.retry_delay(&req, too_many, None, "", None, 0),
+            LIVE_RETRY_WAIT_CAP
+        );
+        // The 120s backoff floor and a 90s advertised reset are both capped, so
+        // the final effective wait is the cap rather than 120s.
+        for status in [too_many, overloaded] {
+            assert_eq!(
+                provider.retry_delay(&req, status, None, "", Some(Duration::from_secs(90)), 0),
+                LIVE_RETRY_WAIT_CAP,
+                "{status}"
+            );
+        }
+        // A reset below the cap still cannot lift the capped backoff floor.
+        assert_eq!(
+            provider.retry_delay(&req, too_many, None, "", Some(Duration::from_secs(1)), 0),
+            LIVE_RETRY_WAIT_CAP
+        );
+    }
+
+    #[test]
+    fn throttled_cooldown_near_the_retry_window_boundary_keeps_the_full_live_cap() {
+        let provider = provider("http://127.0.0.1:9/v1");
+        let req = request(false);
+        // A 429 advertising a 60s reset lands with one second left in the
+        // per-call retry window.
+        let live_delay = provider.retry_delay(
+            &req,
+            StatusCode::TOO_MANY_REQUESTS,
+            None,
+            "",
+            Some(Duration::from_secs(60)),
+            0,
+        );
+        assert_eq!(live_delay, LIVE_RETRY_WAIT_CAP);
+        let elapsed = MAX_LIVE_RETRY_WINDOW.saturating_sub(Duration::from_secs(1));
+        let LiveRetryPlan {
+            pool_cooldown,
+            sleep_delay,
+        } = live_retry_plan(live_delay, elapsed).expect("a second of the retry window remains");
+        // Only the in-call sleep is truncated by the remaining window.
+        assert_eq!(sleep_delay, Duration::from_secs(1));
+        assert_eq!(
+            pool_cooldown, LIVE_RETRY_WAIT_CAP,
+            "the pool cooldown must keep the full live-capped delay"
+        );
+
+        // The pool therefore records the full cooldown instead of one second.
+        let pool = CredentialPool::new(vec![Zeroizing::new("boundary-key".to_owned())]);
+        pool.mark_rate_limited("boundary-key", pool_cooldown);
+        let recorded = pool
+            .next_cooldown_remaining(provider.endpoint.as_str())
+            .expect("the throttled credential must stay cooling down");
+        assert!(
+            recorded >= LIVE_RETRY_WAIT_CAP.saturating_sub(Duration::from_secs(1)),
+            "pool cooldown was truncated to {recorded:?}"
+        );
+
+        // An exhausted window stops retrying instead of sleeping for zero.
+        assert!(live_retry_plan(live_delay, MAX_LIVE_RETRY_WINDOW).is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_inner_enforces_the_hard_live_retry_budget() {
+        let (server, base_url) = mock_pool(Vec::new()).await;
+        let provider = AnthropicProvider::new(
+            &base_url,
+            true,
+            CredentialPool::new(vec![Zeroizing::new("budget-key".to_owned())]),
+            RetryConfig {
+                max_retries: 1_000,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+            },
+        )
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(30), chat(&provider))
+            .await
+            .expect("hard retry budget must bound the call")
+            .unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Http(message) if message.contains("HTTP 500")),
+            "{error}"
+        );
+        assert_eq!(
+            server.requests.load(Ordering::SeqCst),
+            MAX_LIVE_RETRY_ATTEMPTS + 1,
+            "the configured retry budget must be hard-capped"
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_reuse_the_pinned_endpoint_client() {
+        let (server, base_url) =
+            mock_pool(vec![StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK]).await;
+        let provider = AnthropicProvider::new(
+            &base_url,
+            true,
+            CredentialPool::new(vec![Zeroizing::new("pin-key".to_owned())]),
+            RetryConfig {
+                max_retries: 2,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+            },
+        )
+        .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), chat(&provider))
+            .await
+            .expect("retry must reuse the pinned endpoint")
+            .unwrap();
+        assert_eq!(response.message.content, "ok");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[derive(Debug)]
+    struct StaticCredentialReload {
+        key: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialReload for StaticCredentialReload {
+        async fn reload(&self) -> HermesResult<Option<Zeroizing<String>>> {
+            Ok(Some(Zeroizing::new(self.key.to_owned())))
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_reload_blocks_plaintext_non_loopback_even_with_an_empty_pool() {
+        let provider = provider("http://anthropic.invalid/v1")
+            .with_credential_reload(Arc::new(StaticCredentialReload { key: "rotated-key" }));
+        let error = tokio::time::timeout(Duration::from_secs(5), chat(&provider))
+            .await
+            .expect("the plaintext gate must refuse before any DNS lookup")
+            .unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Ssrf(message) if message.contains("plaintext")),
+            "{error}"
+        );
     }
 
     #[test]

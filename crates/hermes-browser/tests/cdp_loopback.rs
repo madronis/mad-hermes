@@ -953,11 +953,34 @@ async fn fetch_request_paused_fails_closed_on_denied_urls_and_continues_allowed(
 
     let response = client.navigate("https://8.8.8.8/start").await.unwrap();
     assert_eq!(response["frameId"], "main");
-    // Flush one more round trip so the mock has received every Fetch reply before inspecting.
     client
         .command("Runtime.evaluate", json!({"expression": "1"}))
         .await
         .unwrap();
+
+    // The four paused-request handlers run concurrently and reply over the
+    // loopback WebSocket independently of the navigate/evaluate responses,
+    // so deterministically poll until every expected reply has landed on a
+    // busy runner before snapshotting and asserting.
+    let expected_request_ids = ["req-meta", "req-loopback", "req-denied", "req-allowed"];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let commands = server.commands().await;
+            let all_replied = expected_request_ids.iter().all(|request_id| {
+                commands.iter().any(|command| {
+                    (command.method == "Fetch.failRequest"
+                        || command.method == "Fetch.continueRequest")
+                        && command.params["requestId"].as_str() == Some(*request_id)
+                })
+            });
+            if all_replied {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for all four paused Fetch replies");
 
     let commands = server.commands().await;
     let nav_sid = commands
@@ -1034,6 +1057,30 @@ async fn target_attached_enables_fetch_resumes_and_blocks_denied_child_requests(
     })
     .await
     .unwrap();
+
+    // The child paused-request handlers reply over the loopback WebSocket
+    // independently of the awaited child session setup, so deterministically
+    // poll until both expected replies have landed on a busy runner before
+    // snapshotting and asserting.
+    let expected_request_ids = ["child-req-meta", "child-req-ok"];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let commands = server.commands().await;
+            let all_replied = expected_request_ids.iter().all(|request_id| {
+                commands.iter().any(|command| {
+                    (command.method == "Fetch.failRequest"
+                        || command.method == "Fetch.continueRequest")
+                        && command.params["requestId"].as_str() == Some(*request_id)
+                })
+            });
+            if all_replied {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for both child Fetch replies");
 
     let commands = server.commands().await;
     let child_page_enable_pos = commands

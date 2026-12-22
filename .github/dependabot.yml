@@ -1,20 +1,37 @@
-# Weekly dependency updates for the Rust workspace, the pinned GitHub
-# Actions, and the web dashboard. Minor and patch bumps are grouped into a
-# single pull request per ecosystem so the required checks review them in
-# batches; major bumps stay ungrouped. Every pull request Dependabot opens
-# goes through the same required checks as any other change.
+# Automated dependency and security updates for the Rust workspace, the pinned
+# GitHub Actions, and the web dashboard.
+#
+# - Dependabot security updates run immediately (ungrouped and exempt from the
+#   7-day cooldown) so vulnerability fixes can be reviewed and merged without
+#   waiting behind routine version bumps.
+# - Routine weekly minor and patch version updates are grouped per ecosystem so
+#   required checks review them in batches; major bumps stay ungrouped.
+# - Every pull request Dependabot opens runs the same required checks as any
+#   other change (`All required checks pass (v2)` and `Workflow security`).
 version: 2
 updates:
   # Rust workspace crates and Cargo.lock.
+  # Omit `target-branch` so Dependabot security updates on the default branch
+  # (`main`) also inherit these labels, commit prefixes, and rebase settings.
   - package-ecosystem: cargo
     directory: "/"
     schedule:
       interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: "UTC"
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    rebase-strategy: auto
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
     groups:
       minor-and-patch:
+        applies-to: version-updates
         update-types:
           - minor
           - patch
@@ -25,11 +42,22 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: "UTC"
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    rebase-strategy: auto
+    labels:
+      - "dependencies"
+      - "ci"
+    commit-message:
+      prefix: "ci"
+      include: "scope"
     groups:
       minor-and-patch:
+        applies-to: version-updates
         update-types:
           - minor
           - patch
@@ -39,11 +67,21 @@ updates:
     directory: "/web"
     schedule:
       interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: "UTC"
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    rebase-strategy: auto
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
     groups:
       minor-and-patch:
+        applies-to: version-updates
         update-types:
           - minor
           - patch

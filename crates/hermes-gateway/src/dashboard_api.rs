@@ -92,6 +92,14 @@ const MAX_MEMORY_TAG_BYTES: usize = 48;
 const MAX_MEMORY_QUERY_BYTES: usize = 256;
 /// Maximum accepted model identifier length in bytes.
 const MAX_MODEL_NAME_BYTES: usize = 128;
+/// Maximum accepted fork title length in bytes.
+const MAX_FORK_TITLE_BYTES: usize = 256;
+/// Maximum JSON nodes inspected by [`redact_json_strings`] before failing closed.
+const MAX_JSON_REDACT_NODES: usize = 200_000;
+/// Maximum JSON nesting depth tolerated by [`redact_json_strings`] before failing
+/// closed. Stored tool-call arguments are deserialized by `serde_json`, whose own
+/// recursion limit is lower, so legitimate payloads never reach this ceiling.
+const MAX_JSON_REDACT_DEPTH: usize = 256;
 /// Maximum accepted outbound destination length in bytes.
 const MAX_PLATFORM_OUTBOX_DESTINATION_BYTES: usize = 256;
 /// Maximum accepted outbound message text length in bytes.
@@ -547,9 +555,10 @@ fn validate_create_job_fields(
 }
 
 fn validate_fork_title(title: &str) -> Result<(), Response> {
-    if title
-        .chars()
-        .any(|character| character.is_control() || is_forbidden_memory_char(character))
+    if title.len() > MAX_FORK_TITLE_BYTES
+        || title
+            .chars()
+            .any(|character| character.is_control() || is_forbidden_memory_char(character))
     {
         Err(crate::server::error_response(
             StatusCode::BAD_REQUEST,
@@ -820,23 +829,25 @@ fn sanitize_catalog_field(raw: &str, secrets: Option<&SecretScope>, max_chars: u
 }
 
 fn redact_memory_entry(entry: &mut MemoryEntry, secrets: Option<&SecretScope>) {
-    entry.key = Redactor::redact_text(&entry.key, secrets);
-    entry.content = Redactor::redact_text(&entry.content, secrets);
+    entry.id = redact_cleaned_text(&entry.id, secrets);
+    entry.key = redact_cleaned_text(&entry.key, secrets);
+    entry.content = redact_cleaned_text(&entry.content, secrets);
     for tag in &mut entry.tags {
-        *tag = Redactor::redact_text(tag.as_str(), secrets);
+        *tag = redact_cleaned_text(tag.as_str(), secrets);
     }
 }
 
 fn redact_cron_job(job: &mut CronJobRecord, secrets: Option<&SecretScope>) {
-    job.name = Redactor::redact_text(&job.name, secrets);
-    job.schedule = Redactor::redact_text(&job.schedule, secrets);
-    job.prompt = Redactor::redact_text(&job.prompt, secrets);
-    job.platform = Redactor::redact_text(&job.platform, secrets);
+    job.id = redact_cleaned_text(&job.id, secrets);
+    job.name = redact_cleaned_text(&job.name, secrets);
+    job.schedule = redact_cleaned_text(&job.schedule, secrets);
+    job.prompt = redact_cleaned_text(&job.prompt, secrets);
+    job.platform = redact_cleaned_text(&job.platform, secrets);
     if let Some(target) = job.target.as_mut() {
-        *target = Redactor::redact_text(target.as_str(), secrets);
+        *target = redact_cleaned_text(target.as_str(), secrets);
     }
     if let Some(status) = job.last_status.as_mut() {
-        *status = Redactor::redact_text(status.as_str(), secrets);
+        *status = redact_cleaned_text(status.as_str(), secrets);
     }
 }
 
@@ -844,19 +855,70 @@ fn redact_session_metadata(
     session: &mut hermes_core::SessionMetadata,
     secrets: Option<&SecretScope>,
 ) {
-    session.title = Redactor::redact_text(&session.title, secrets);
-    session.cwd = Redactor::redact_text(&session.cwd, secrets);
+    session.title = redact_cleaned_text(&session.title, secrets);
+    session.cwd = redact_cleaned_text(&session.cwd, secrets);
 }
 
+/// Redact `text`, strip zero-width, bidi, and control obfuscation, then redact
+/// the cleaned result again.
+///
+/// The first pass removes configured secrets exactly as supplied, including
+/// values that themselves contain invisible characters. Cleaning then
+/// neutralizes obfuscation inserted into an otherwise plain secret, and the
+/// second pass catches the now-exposed value. Surviving newline, carriage
+/// return, and tab characters keep messages readable.
+fn redact_cleaned_text(text: &str, secrets: Option<&SecretScope>) -> String {
+    let first_pass = Redactor::redact_text(text, secrets);
+    let cleaned: String = first_pass
+        .chars()
+        .filter(|character| {
+            !is_forbidden_memory_char(*character)
+                && (!character.is_control() || matches!(*character, '\n' | '\r' | '\t'))
+        })
+        .collect();
+    Redactor::redact_text(&cleaned, secrets)
+}
+
+/// Redact secrets from every string and object key of a JSON value.
+///
+/// The walk is iterative through an explicit worklist, so deeply nested JSON
+/// cannot overflow the call stack, and depth/node ceilings fail closed to
+/// `null` for adversarial payloads. Object keys are redacted like values, and
+/// distinct keys that collide after redaction keep the first occurrence while
+/// later duplicates are dropped.
 fn redact_json_strings(value: &mut serde_json::Value, secrets: Option<&SecretScope>) {
-    let mut pending: Vec<&mut serde_json::Value> = vec![value];
-    while let Some(current) = pending.pop() {
+    let mut pending: Vec<(usize, &mut serde_json::Value)> = vec![(0_usize, value)];
+    let mut visited = 0_usize;
+    while let Some((depth, current)) = pending.pop() {
+        visited = visited.saturating_add(1);
+        if visited > MAX_JSON_REDACT_NODES || depth >= MAX_JSON_REDACT_DEPTH {
+            *current = serde_json::Value::Null;
+            continue;
+        }
         match current {
             serde_json::Value::String(text) => {
-                *text = Redactor::redact_text(text.as_str(), secrets);
+                *text = redact_cleaned_text(text.as_str(), secrets);
             }
-            serde_json::Value::Array(items) => pending.extend(items.iter_mut()),
-            serde_json::Value::Object(entries) => pending.extend(entries.values_mut()),
+            serde_json::Value::Array(items) => {
+                for item in items.iter_mut() {
+                    pending.push((depth.saturating_add(1), item));
+                }
+            }
+            serde_json::Value::Object(entries) => {
+                let source = std::mem::take(entries);
+                let mut redacted = serde_json::Map::new();
+                for (key, child) in source {
+                    let cleaned_key = redact_cleaned_text(&key, secrets);
+                    if redacted.contains_key(&cleaned_key) {
+                        continue;
+                    }
+                    redacted.insert(cleaned_key, child);
+                }
+                *entries = redacted;
+                for child in entries.values_mut() {
+                    pending.push((depth.saturating_add(1), child));
+                }
+            }
             serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
             }
         }
@@ -864,22 +926,22 @@ fn redact_json_strings(value: &mut serde_json::Value, secrets: Option<&SecretSco
 }
 
 fn redact_message(message: &mut Message, secrets: Option<&SecretScope>) {
-    message.content = Redactor::redact_text(&message.content, secrets);
+    message.content = redact_cleaned_text(&message.content, secrets);
     if let Some(reasoning) = message.reasoning.as_mut() {
-        *reasoning = Redactor::redact_text(reasoning.as_str(), secrets);
+        *reasoning = redact_cleaned_text(reasoning.as_str(), secrets);
     }
     if let Some(tool_call_id) = message.tool_call_id.as_mut() {
-        *tool_call_id = Redactor::redact_text(tool_call_id.as_str(), secrets);
+        *tool_call_id = redact_cleaned_text(tool_call_id.as_str(), secrets);
     }
     if let Some(name) = message.name.as_mut() {
-        *name = Redactor::redact_text(name.as_str(), secrets);
+        *name = redact_cleaned_text(name.as_str(), secrets);
     }
     if let Some(display_kind) = message.display_kind.as_mut() {
-        *display_kind = Redactor::redact_text(display_kind.as_str(), secrets);
+        *display_kind = redact_cleaned_text(display_kind.as_str(), secrets);
     }
     for call in &mut message.tool_calls {
-        call.id = Redactor::redact_text(&call.id, secrets);
-        call.name = Redactor::redact_text(&call.name, secrets);
+        call.id = redact_cleaned_text(&call.id, secrets);
+        call.name = redact_cleaned_text(&call.name, secrets);
         redact_json_strings(&mut call.arguments, secrets);
     }
 }
@@ -1875,7 +1937,7 @@ async fn job_runs(
         Ok(Some(mut runs)) => {
             let secrets = state.secrets();
             for run in &mut runs {
-                run.summary = Redactor::redact_text(&run.summary, secrets);
+                run.summary = redact_cleaned_text(&run.summary, secrets);
             }
             Json(JobRunsResponse { runs }).into_response()
         }
@@ -4311,6 +4373,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dashboard_job_runs_redacts_obfuscated_summary_secrets() {
+        let secret = "dashboard-cron-run-secret-90f4";
+        let fixture = dashboard_fixture_with_config(
+            Some("dashboard-token"),
+            Some(secret),
+            true,
+            GatewayConfig::default(),
+        )
+        .await;
+        let now = OffsetDateTime::now_utc();
+        // Zero-width space, soft hyphen, and bidi override obfuscation must not
+        // bypass the run-summary redaction.
+        for obfuscated in [
+            "dashboard-cron-run-secret-90\u{200b}f4".to_owned(),
+            "dashboard-cron-run-secret-90\u{00ad}f4".to_owned(),
+            "dashboard-cron-run-sec\u{202e}ret-90f4".to_owned(),
+        ] {
+            fixture
+                .store
+                .record_cron_run(&CronRunRecord {
+                    id: 0,
+                    job_id: "dashboard-job".to_owned(),
+                    started_at: now,
+                    finished_at: Some(now),
+                    status: "success".to_owned(),
+                    summary: format!("leaked {obfuscated}"),
+                })
+                .unwrap();
+        }
+
+        let client = test_client();
+        let response = client
+            .get(format!("{}/api/jobs/dashboard-job/runs", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        let runs = body["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 3);
+        for run in runs {
+            assert_eq!(run["summary"], "leaked [REDACTED]");
+        }
+        let rendered = body.to_string();
+        assert!(!rendered.contains(secret));
+        assert!(!rendered.contains('\u{200b}'));
+        assert!(!rendered.contains('\u{00ad}'));
+        assert!(!rendered.contains('\u{202e}'));
+    }
+
+    #[tokio::test]
     async fn dashboard_session_messages_redact_stored_message_secrets() {
         let secret = "dashboard-message-secret-8c2a";
         let fixture = dashboard_fixture_with_config(
@@ -4522,6 +4636,207 @@ mod tests {
         assert!(!message.chars().any(is_forbidden_memory_char));
     }
 
+    #[test]
+    fn redact_message_redacts_secret_json_object_keys_in_tool_call_arguments() {
+        let secret = "gateway-json-key-secret-0c41";
+        let mut scope = SecretScope::in_memory();
+        scope.set("TEST_SECRET", secret).unwrap();
+        let mut message = Message::assistant(
+            "assistant body".to_owned(),
+            None,
+            vec![ToolCall {
+                id: "call-1".to_owned(),
+                name: "lookup".to_owned(),
+                arguments: json!({
+                    secret: "argument body",
+                    "[REDACTED]": "colliding duplicate value",
+                    "nested": { "keep": secret },
+                    "array": [json!({ "inner": secret })],
+                }),
+            }],
+        );
+        redact_message(&mut message, Some(&scope));
+        let arguments = &message.tool_calls[0].arguments;
+        let object = arguments.as_object().unwrap();
+        // The secret used as an object key is redacted, and the colliding
+        // duplicate collapses onto a single entry instead of duplicating keys.
+        assert_eq!(
+            object
+                .keys()
+                .filter(|key| key.as_str() == "[REDACTED]")
+                .count(),
+            1
+        );
+        assert!(matches!(
+            object.get("[REDACTED]").and_then(Value::as_str),
+            Some("argument body" | "colliding duplicate value")
+        ));
+        assert!(object.contains_key("nested"));
+        assert_eq!(arguments["nested"]["keep"], "[REDACTED]");
+        assert_eq!(arguments["array"][0]["inner"], "[REDACTED]");
+        let serialized = serde_json::to_string(arguments).unwrap();
+        assert!(!serialized.contains(secret), "{serialized}");
+    }
+
+    #[test]
+    fn redact_helpers_strip_zero_width_and_bidi_obfuscated_secrets() {
+        let secret = "gateway-obfuscation-secret-52ac";
+        let mut scope = SecretScope::in_memory();
+        scope.set("TEST_SECRET", secret).unwrap();
+        // Zero-width space, soft hyphen, and bidi override obfuscation must all
+        // be neutralized before redaction matches the secret.
+        let obfuscated = [
+            "gateway\u{200b}-obfuscation-secret-52ac".to_owned(),
+            "gateway-obfuscation-secret-52\u{00ad}ac".to_owned(),
+            "gate\u{202e}way-obfuscation-secret-52ac".to_owned(),
+        ];
+        for obfuscated in obfuscated {
+            assert_ne!(obfuscated, secret);
+
+            let mut message = Message::user(format!("leak {obfuscated}"));
+            message.reasoning = Some(format!("think {obfuscated}"));
+            message.tool_call_id = Some(format!("tool-{obfuscated}"));
+            message.tool_calls = vec![ToolCall {
+                id: format!("call-{obfuscated}"),
+                name: "lookup".to_owned(),
+                arguments: json!(format!("argument {obfuscated}")),
+            }];
+            redact_message(&mut message, Some(&scope));
+            assert_eq!(message.content, "leak [REDACTED]");
+            assert_eq!(message.reasoning.as_deref(), Some("think [REDACTED]"));
+            assert_eq!(message.tool_call_id.as_deref(), Some("tool-[REDACTED]"));
+            assert_eq!(message.tool_calls[0].id, "call-[REDACTED]");
+            assert_eq!(
+                message.tool_calls[0].arguments,
+                json!("argument [REDACTED]")
+            );
+
+            let mut entry = MemoryEntry {
+                id: obfuscated.clone(),
+                scope: MemoryScope::User,
+                key: format!("key-{obfuscated}"),
+                content: format!("remember {obfuscated}"),
+                tags: vec![format!("tag-{obfuscated}")],
+                updated_at: OffsetDateTime::now_utc(),
+            };
+            redact_memory_entry(&mut entry, Some(&scope));
+            assert_eq!(entry.id, "[REDACTED]");
+            assert_eq!(entry.key, "key-[REDACTED]");
+            assert_eq!(entry.content, "remember [REDACTED]");
+            assert_eq!(entry.tags, vec!["tag-[REDACTED]".to_owned()]);
+
+            let mut job = test_job();
+            job.id = obfuscated.clone();
+            job.name = format!("job {obfuscated}");
+            job.prompt = format!("run {obfuscated}");
+            redact_cron_job(&mut job, Some(&scope));
+            assert_eq!(job.id, "[REDACTED]");
+            assert_eq!(job.name, "job [REDACTED]");
+            assert_eq!(job.prompt, "run [REDACTED]");
+
+            let mut session = test_session();
+            session.title = format!("title {obfuscated}");
+            session.cwd = format!("/workspace/{obfuscated}/repo");
+            redact_session_metadata(&mut session, Some(&scope));
+            assert_eq!(session.title, "title [REDACTED]");
+            assert_eq!(session.cwd, "/workspace/[REDACTED]/repo");
+
+            let mut arguments = json!({ obfuscated.clone(): "kept" });
+            redact_json_strings(&mut arguments, Some(&scope));
+            assert_eq!(arguments, json!({ "[REDACTED]": "kept" }));
+        }
+
+        // Readability characters survive cleaning; other control characters and
+        // forbidden memory characters are stripped before redaction.
+        assert_eq!(
+            redact_cleaned_text("line one\nline two\tend\r\n", None),
+            "line one\nline two\tend\r\n"
+        );
+        assert_eq!(
+            redact_cleaned_text("bad\u{0007}text\u{200b}here\u{202e}!", None),
+            "badtexthere!"
+        );
+    }
+
+    #[test]
+    fn redact_cleaned_text_redacts_configured_secrets_containing_invisible_characters() {
+        let embedded_secret = "opaque\u{200b}secret-value";
+        let plain_secret = "plain-secret-value";
+        let mut scope = SecretScope::in_memory();
+        scope.set("EMBEDDED_SECRET", embedded_secret).unwrap();
+        scope.set("PLAIN_SECRET", plain_secret).unwrap();
+
+        assert_eq!(
+            redact_cleaned_text(embedded_secret, Some(&scope)),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            redact_cleaned_text(&format!("leaked {embedded_secret} value"), Some(&scope)),
+            "leaked [REDACTED] value"
+        );
+
+        for obfuscated in [
+            "plain\u{200b}-secret-value".to_owned(),
+            "plain-secret\u{00ad}-value".to_owned(),
+            "plain\u{202e}-secret-value".to_owned(),
+        ] {
+            assert_eq!(
+                redact_cleaned_text(&format!("leaked {obfuscated} value"), Some(&scope)),
+                "leaked [REDACTED] value"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_json_strings_nulls_nodes_at_depth_ceiling() {
+        let secret = concat!("dashboard-depth-", "ceiling-secret");
+        let mut scope = SecretScope::in_memory();
+        scope.set("DASHBOARD_DEPTH_SECRET", secret).unwrap();
+
+        let mut value = Value::String(secret.to_owned());
+        for _ in 0..MAX_JSON_REDACT_DEPTH {
+            value = json!({ "nested": value });
+        }
+
+        redact_json_strings(&mut value, Some(&scope));
+
+        let mut over_depth = &value;
+        for _ in 0..MAX_JSON_REDACT_DEPTH {
+            over_depth = &over_depth["nested"];
+        }
+        assert_eq!(over_depth, &Value::Null);
+
+        let serialized = serde_json::to_string(&value).unwrap();
+        assert!(!serialized.contains(secret));
+    }
+
+    #[test]
+    fn redact_json_strings_nulls_nodes_past_node_ceiling() {
+        let secret = concat!("dashboard-node-", "ceiling-secret");
+        let mut scope = SecretScope::in_memory();
+        scope.set("DASHBOARD_NODE_SECRET", secret).unwrap();
+
+        let mut nodes = Vec::with_capacity(MAX_JSON_REDACT_NODES + 1);
+        nodes.push(Value::String(secret.to_owned()));
+        for index in 0..MAX_JSON_REDACT_NODES {
+            nodes.push(json!(index));
+        }
+        let mut value = Value::Array(nodes);
+
+        redact_json_strings(&mut value, Some(&scope));
+
+        let nodes = value.as_array().unwrap();
+        assert_eq!(nodes.len(), MAX_JSON_REDACT_NODES + 1);
+        // The iterative worklist is LIFO: the first array entries are popped
+        // after the node budget is exhausted, so they must fail closed to null.
+        assert_eq!(nodes[0], Value::Null);
+        assert_eq!(nodes[1], Value::Null);
+        assert_eq!(nodes[2], json!(1));
+
+        let serialized = serde_json::to_string(&value).unwrap();
+        assert!(!serialized.contains(secret));
+    }
+
     #[tokio::test]
     async fn dashboard_rejects_control_and_bidi_job_fields_and_fork_titles() {
         let fixture = dashboard_fixture().await;
@@ -4576,6 +4891,37 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
+    }
+
+    #[tokio::test]
+    async fn dashboard_fork_title_enforces_length_ceiling() {
+        let fixture = dashboard_fixture().await;
+        let client = test_client();
+        let url = format!("{}/api/sessions/{}/fork", fixture.base, fixture.session.id);
+
+        // A title at exactly the ceiling is accepted...
+        let exact = "t".repeat(MAX_FORK_TITLE_BYTES);
+        let accepted = client
+            .post(&url)
+            .bearer_auth("dashboard-token")
+            .json(&json!({ "title": exact }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::CREATED);
+
+        // ...while one byte over is rejected with 400 Bad Request.
+        let oversized = "t".repeat(MAX_FORK_TITLE_BYTES + 1);
+        let rejected = client
+            .post(&url)
+            .bearer_auth("dashboard-token")
+            .json(&json!({ "title": oversized }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let body: Value = rejected.json().await.unwrap();
+        assert_eq!(body["error"]["message"], "Invalid session title");
     }
 
     #[tokio::test]
