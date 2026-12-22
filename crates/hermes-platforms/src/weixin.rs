@@ -1130,7 +1130,7 @@ impl WeixinAdapter {
             ));
         }
         let children = scan_inbound_children(body)?;
-        self.bind_to_account(xml_child(&children, "ToUserName").unwrap_or_default())?;
+        self.bind_to_account(&decoded_child(&children, "ToUserName").unwrap_or_default())?;
         Ok(message_from_children(&children).into_iter().collect())
     }
 

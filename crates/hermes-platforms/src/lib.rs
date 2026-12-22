@@ -453,7 +453,7 @@ async fn read_error_body_bounded(mut response: reqwest::Response, max_bytes: usi
 /// Empty, non-JSON, and non-object bodies yield `None`, so 2xx responses
 /// without an application envelope remain successful. A present integer field
 /// that is nonzero always yields `Some`, so callers fail closed.
-pub(crate) fn application_error_code(body: &str, field: &str) -> Option<i64> {
+pub fn application_error_code(body: &str, field: &str) -> Option<i64> {
     let body = body.trim();
     if body.is_empty() {
         return None;

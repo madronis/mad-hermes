@@ -1,0 +1,2728 @@
+{
+  "upstream_sha": "05c4b8c8030fb4787fdbfdb7714df3bdd7e52973",
+  "upstream_paths": [
+    "plugins/platforms/signal/adapter.py",
+    "plugins/platforms/google_chat/adapter.py",
+    "plugins/platforms/line/adapter.py",
+    "plugins/platforms/bluebubbles/adapter.py",
+    "plugins/platforms/sms/adapter.py",
+    "plugins/platforms/email/adapter.py",
+    "plugins/platforms/irc/adapter.py",
+    "plugins/platforms/simplex/adapter.py",
+    "plugins/platforms/dingtalk/adapter.py",
+    "plugins/platforms/feishu/adapter.py",
+    "plugins/platforms/wecom/adapter.py",
+    "plugins/platforms/weixin/adapter.py",
+    "plugins/platforms/qq/adapter.py",
+    "plugins/platforms/home_assistant/adapter.py"
+  ],
+  "derivation": "Derived from upstream extended messaging platform callback verification and parsing contracts across fourteen gateway integrations.",
+  "family": "extended_platforms_contract",
+  "description": "Fail-closed webhook authentication, validation, replay, and parsing contracts for the fourteen extended chat platform adapters plus the shared application error code envelope.",
+  "cases": [
+    {
+      "name": "signal_account_accepts_trimmed_e164",
+      "op": "signal.validate_account",
+      "input": {
+        "value": " +15551234567 "
+      },
+      "expected": {
+        "ok": true,
+        "value": "+15551234567",
+        "error": null
+      }
+    },
+    {
+      "name": "signal_account_rejects_missing_plus",
+      "op": "signal.validate_account",
+      "input": {
+        "value": "15551234567"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "signal_account_rejects_embedded_line_break",
+      "op": "signal.validate_account",
+      "input": {
+        "value": "+1555\n1234567"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "signal_group_id_rejects_traversal",
+      "op": "signal.validate_group_id",
+      "input": {
+        "value": "group.AAAA/../x"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "signal_service_id_accepts_uuid",
+      "op": "signal.validate_service_id",
+      "input": {
+        "value": "123e4567-e89b-12d3-a456-426614174000"
+      },
+      "expected": {
+        "ok": true,
+        "value": "123e4567-e89b-12d3-a456-426614174000",
+        "error": null
+      }
+    },
+    {
+      "name": "signal_verify_token_accepts_match",
+      "op": "signal.verify_token",
+      "input": {
+        "signing_material": "fixture-signal-token-01",
+        "supplied": "fixture-signal-token-01"
+      },
+      "expected": {
+        "result": true
+      }
+    },
+    {
+      "name": "signal_verify_token_rejects_mismatch",
+      "op": "signal.verify_token",
+      "input": {
+        "signing_material": "fixture-signal-token-01",
+        "supplied": "fixture-signal-token-02"
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "signal_verify_token_rejects_empty_secret",
+      "op": "signal.verify_token",
+      "input": {
+        "signing_material": "",
+        "supplied": "fixture-signal-token-01"
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "signal_verify_bearer_accepts_bearer_scheme",
+      "op": "signal.verify_bearer",
+      "input": {
+        "signing_material": "fixture-signal-token-01",
+        "header": "Bearer fixture-signal-token-01"
+      },
+      "expected": {
+        "result": true
+      }
+    },
+    {
+      "name": "signal_verify_bearer_rejects_foreign_scheme",
+      "op": "signal.verify_bearer",
+      "input": {
+        "signing_material": "fixture-signal-token-01",
+        "header": "Basic fixture-signal-token-01"
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "signal_verify_bearer_rejects_extra_field",
+      "op": "signal.verify_bearer",
+      "input": {
+        "signing_material": "fixture-signal-token-01",
+        "header": "Bearer fixture-signal-token-01 extra"
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "signal_parse_gateway_direct_message",
+      "op": "signal.parse_gateway",
+      "input": {
+        "payload": {
+          "envelope": {
+            "sourceNumber": "+15557654321",
+            "timestamp": 1700000000000,
+            "dataMessage": {
+              "message": "hello signal relay",
+              "timestamp": 1700000000000
+            }
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "+15557654321",
+            "channel_id": "+15557654321",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "+15557654321:dm:msg:1700000000000",
+            "text": "hello signal relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "signal_parse_gateway_group_edit",
+      "op": "signal.parse_gateway",
+      "input": {
+        "payload": {
+          "sourceNumber": "+15557654321",
+          "timestamp": 1700000000001,
+          "editMessage": {
+            "targetMessageTimestamp": 1700000000000,
+            "dataMessage": {
+              "message": "edited signal body",
+              "timestamp": 1700000000001,
+              "groupInfo": {
+                "groupId": "AAAA+/=="
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "+15557654321",
+            "channel_id": "group:AAAA+/==",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "+15557654321:group:AAAA+/==:edit:1700000000000:1700000000001",
+            "text": "edited signal body",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "signal_parse_gateway_rejects_negative_timestamp",
+      "op": "signal.parse_gateway",
+      "input": {
+        "payload": {
+          "sourceNumber": "+15557654321",
+          "timestamp": -1,
+          "dataMessage": {
+            "message": "bad",
+            "timestamp": 1700000000000
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "signal_parse_gateway_skips_sync_echo",
+      "op": "signal.parse_gateway",
+      "input": {
+        "payload": {
+          "envelope": {
+            "sourceNumber": "+15557654321",
+            "syncMessage": {
+              "sentMessage": {
+                "message": "echo"
+              }
+            },
+            "timestamp": 1700000000000
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "google_chat_space_name_accepts_resource",
+      "op": "google_chat.validate_space_name",
+      "input": {
+        "value": "spaces/AAAA_bb-12"
+      },
+      "expected": {
+        "ok": true,
+        "value": "spaces/AAAA_bb-12",
+        "error": null
+      }
+    },
+    {
+      "name": "google_chat_space_name_rejects_traversal",
+      "op": "google_chat.validate_space_name",
+      "input": {
+        "value": "spaces/../admin"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "google_chat_thread_name_rejects_extra_segment",
+      "op": "google_chat.validate_thread_name",
+      "input": {
+        "value": "spaces/AAAA/threads/BBBB/extra"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "google_chat_parse_gateway_room_message",
+      "op": "google_chat.parse_gateway",
+      "input": {
+        "payload": {
+          "type": "MESSAGE",
+          "space": {
+            "name": "spaces/AAAA",
+            "type": "ROOM"
+          },
+          "message": {
+            "name": "spaces/AAAA/messages/CCCC",
+            "createTime": "2024-01-01T00:00:00Z",
+            "argumentText": "hello google chat relay",
+            "sender": {
+              "name": "users/123",
+              "type": "HUMAN"
+            }
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "users/123",
+            "channel_id": "spaces/AAAA",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "11:spaces/AAAA:spaces/AAAA/messages/CCCC",
+            "text": "hello google chat relay",
+            "timestamp": 1704067200
+          }
+        ]
+      }
+    },
+    {
+      "name": "google_chat_parse_gateway_addon_direct_message",
+      "op": "google_chat.parse_gateway",
+      "input": {
+        "payload": {
+          "chat": {
+            "messagePayload": {
+              "space": {
+                "name": "spaces/DDDD",
+                "type": "DIRECT_MESSAGE"
+              },
+              "message": {
+                "name": "spaces/DDDD/messages/EEEE",
+                "text": "addon direct hello",
+                "createTime": "2024-01-01T00:00:00Z",
+                "sender": {
+                  "name": "users/456",
+                  "type": "HUMAN"
+                }
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "users/456",
+            "channel_id": "spaces/DDDD",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "11:spaces/DDDD:spaces/DDDD/messages/EEEE",
+            "text": "addon direct hello",
+            "timestamp": 1704067200
+          }
+        ]
+      }
+    },
+    {
+      "name": "google_chat_parse_gateway_bot_sender_skipped",
+      "op": "google_chat.parse_gateway",
+      "input": {
+        "payload": {
+          "type": "MESSAGE",
+          "space": {
+            "name": "spaces/AAAA"
+          },
+          "message": {
+            "text": "bot echo",
+            "sender": {
+              "name": "users/999",
+              "type": "BOT"
+            }
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "google_chat_parse_gateway_malformed_space_skipped",
+      "op": "google_chat.parse_gateway",
+      "input": {
+        "payload": {
+          "type": "MESSAGE",
+          "space": {
+            "name": "spaces/../escape"
+          },
+          "message": {
+            "text": "bad space",
+            "sender": {
+              "name": "users/1",
+              "type": "HUMAN"
+            }
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "line_target_accepts_user_id",
+      "op": "line.validate_target",
+      "input": {
+        "value": "Ufix123"
+      },
+      "expected": {
+        "ok": true,
+        "value": "Ufix123",
+        "error": null
+      }
+    },
+    {
+      "name": "line_target_accepts_group_id",
+      "op": "line.validate_target",
+      "input": {
+        "value": "Cfix456"
+      },
+      "expected": {
+        "ok": true,
+        "value": "Cfix456",
+        "error": null
+      }
+    },
+    {
+      "name": "line_target_rejects_unknown_prefix",
+      "op": "line.validate_target",
+      "input": {
+        "value": "Xfix789"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "line_target_rejects_embedded_line_break",
+      "op": "line.validate_target",
+      "input": {
+        "value": "U123\n456"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "line_verify_signature_accepts_valid_hmac",
+      "op": "line.verify_signature",
+      "input": {
+        "signing_material": "fixture-line-secret-01",
+        "body": "{\"events\":[{\"type\":\"message\"}]}",
+        "signature": "XIDptTyVoLT9J78L3WnhgJZTPHdaNQLZ281u7HqCaDg="
+      },
+      "expected": {
+        "result": true
+      }
+    },
+    {
+      "name": "line_verify_signature_rejects_tampered_body",
+      "op": "line.verify_signature",
+      "input": {
+        "signing_material": "fixture-line-secret-01",
+        "body": "{\"events\":[]}",
+        "signature": "XIDptTyVoLT9J78L3WnhgJZTPHdaNQLZ281u7HqCaDg="
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "line_verify_signature_rejects_invalid_base64",
+      "op": "line.verify_signature",
+      "input": {
+        "signing_material": "fixture-line-secret-01",
+        "body": "{\"events\":[{\"type\":\"message\"}]}",
+        "signature": "not-base64!"
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "line_parse_gateway_user_message",
+      "op": "line.parse_gateway",
+      "input": {
+        "payload": {
+          "events": [
+            {
+              "type": "message",
+              "timestamp": 1700000000000,
+              "source": {
+                "type": "user",
+                "userId": "Ufix123"
+              },
+              "message": {
+                "id": "line-fix-1",
+                "type": "text",
+                "text": "hello line relay"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "Ufix123",
+            "channel_id": "Ufix123",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "7:Ufix123:line-fix-1",
+            "text": "hello line relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "line_parse_gateway_group_message",
+      "op": "line.parse_gateway",
+      "input": {
+        "payload": {
+          "events": [
+            {
+              "type": "message",
+              "timestamp": 1700000000001,
+              "source": {
+                "type": "group",
+                "groupId": "Cfix456",
+                "userId": "Ufix123"
+              },
+              "message": {
+                "id": "line-fix-2",
+                "type": "text",
+                "text": "group line relay"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "Ufix123",
+            "channel_id": "Cfix456",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "7:Cfix456:line-fix-2",
+            "text": "group line relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "line_parse_gateway_group_without_sender_skipped",
+      "op": "line.parse_gateway",
+      "input": {
+        "payload": {
+          "events": [
+            {
+              "type": "message",
+              "timestamp": 1700000000000,
+              "source": {
+                "type": "group",
+                "groupId": "Cfix456"
+              },
+              "message": {
+                "id": "line-fix-3",
+                "type": "text",
+                "text": "no sender"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "line_parse_gateway_non_text_message_skipped",
+      "op": "line.parse_gateway",
+      "input": {
+        "payload": {
+          "events": [
+            {
+              "type": "message",
+              "source": {
+                "type": "user",
+                "userId": "Ufix123"
+              },
+              "message": {
+                "id": "line-fix-4",
+                "type": "image"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "line_parse_gateway_non_message_event_skipped",
+      "op": "line.parse_gateway",
+      "input": {
+        "payload": {
+          "events": [
+            {
+              "type": "follow",
+              "source": {
+                "type": "user",
+                "userId": "Ufix123"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "bluebubbles_chat_guid_accepts_direct",
+      "op": "bluebubbles.validate_chat_guid",
+      "input": {
+        "value": "iMessage;-;+15550001"
+      },
+      "expected": {
+        "ok": true,
+        "value": "iMessage;-;+15550001",
+        "error": null
+      }
+    },
+    {
+      "name": "bluebubbles_chat_guid_rejects_traversal",
+      "op": "bluebubbles.validate_chat_guid",
+      "input": {
+        "value": "iMessage;-;../escape"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "bluebubbles_chat_guid_rejects_control_character",
+      "op": "bluebubbles.validate_chat_guid",
+      "input": {
+        "value": "iMessage;-;a\nb"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "bluebubbles_parse_gateway_flat_message",
+      "op": "bluebubbles.parse_gateway",
+      "input": {
+        "payload": {
+          "type": "new-message",
+          "chatGuid": "iMessage;-;+15550001",
+          "text": "hello bluebubbles relay",
+          "handle": {
+            "address": "+15550001"
+          },
+          "guid": "bb-fix-1",
+          "dateCreated": 1700000000123
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "+15550001",
+            "channel_id": "iMessage;-;+15550001",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "20:iMessage;-;+15550001:bb-fix-1",
+            "text": "hello bluebubbles relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "bluebubbles_parse_gateway_nested_group_message",
+      "op": "bluebubbles.parse_gateway",
+      "input": {
+        "payload": {
+          "type": "new-message",
+          "data": {
+            "guid": "bb-fix-2",
+            "message": "group bluebubbles body",
+            "handle": {
+              "address": "+15550002"
+            },
+            "chats": [
+              {
+                "guid": "iMessage;+;chatfix9"
+              }
+            ],
+            "dateCreated": "2024-01-01T00:00:00Z"
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "+15550002",
+            "channel_id": "iMessage;+;chatfix9",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "19:iMessage;+;chatfix9:bb-fix-2",
+            "text": "group bluebubbles body",
+            "timestamp": 1704067200
+          }
+        ]
+      }
+    },
+    {
+      "name": "bluebubbles_parse_gateway_self_sent_skipped",
+      "op": "bluebubbles.parse_gateway",
+      "input": {
+        "payload": {
+          "type": "new-message",
+          "chatGuid": "iMessage;-;+15550001",
+          "text": "self echo",
+          "isFromMe": true,
+          "handle": {
+            "address": "+15550001"
+          },
+          "guid": "bb-fix-3",
+          "dateCreated": 1700000000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "bluebubbles_parse_gateway_attachment_only_skipped",
+      "op": "bluebubbles.parse_gateway",
+      "input": {
+        "payload": {
+          "type": "new-message",
+          "data": {
+            "chatGuid": "iMessage;-;+15550001",
+            "handle": {
+              "address": "+15550001"
+            },
+            "attachments": [
+              {
+                "guid": "attachment-fix-1"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "bluebubbles_parse_gateway_lifecycle_event_skipped",
+      "op": "bluebubbles.parse_gateway",
+      "input": {
+        "payload": {
+          "type": "typing-indicator",
+          "data": {}
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "sms_account_sid_accepts_canonical_shape",
+      "op": "sms.validate_account_sid",
+      "input": {
+        "value_parts": ["AC", "0123456789abcdef", "0123456789abcdef"]
+      },
+      "expected": {
+        "ok": true,
+        "value_parts": ["AC", "0123456789abcdef", "0123456789abcdef"],
+        "error": null
+      }
+    },
+    {
+      "name": "sms_account_sid_rejects_wrong_prefix",
+      "op": "sms.validate_account_sid",
+      "input": {
+        "value": "XX0123456789abcdef0123456789abcdef"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "sms_e164_accepts_trimmed_number",
+      "op": "sms.validate_e164",
+      "input": {
+        "value": " +15550001 "
+      },
+      "expected": {
+        "ok": true,
+        "value": "+15550001",
+        "error": null
+      }
+    },
+    {
+      "name": "sms_e164_rejects_country_code_zero",
+      "op": "sms.validate_e164",
+      "input": {
+        "value": "+01234567"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "sms_verify_twilio_signature_accepts_sorted_params",
+      "op": "sms.verify_twilio_signature",
+      "input": {
+        "account_sid_parts": ["AC", "0123456789abcdef", "0123456789abcdef"],
+        "auth_val": "fixture-sms-token-01",
+        "from_number": "+15550002",
+        "url": "https://hooks.example.invalid/twilio",
+        "params": {
+          "Body": "hello sms relay",
+          "From": "+15550001",
+          "To": "+15550002"
+        },
+        "signature": "90fqnwKBPRvypohfvZfftbsYTqg="
+      },
+      "expected": {
+        "result": true
+      }
+    },
+    {
+      "name": "sms_verify_twilio_signature_rejects_tampered_params",
+      "op": "sms.verify_twilio_signature",
+      "input": {
+        "account_sid_parts": ["AC", "0123456789abcdef", "0123456789abcdef"],
+        "auth_val": "fixture-sms-token-01",
+        "from_number": "+15550002",
+        "url": "https://hooks.example.invalid/twilio",
+        "params": {
+          "Body": "tampered body",
+          "From": "+15550001",
+          "To": "+15550002"
+        },
+        "signature": "90fqnwKBPRvypohfvZfftbsYTqg="
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "sms_verify_twilio_signature_rejects_invalid_base64",
+      "op": "sms.verify_twilio_signature",
+      "input": {
+        "account_sid_parts": ["AC", "0123456789abcdef", "0123456789abcdef"],
+        "auth_val": "fixture-sms-token-01",
+        "from_number": "+15550002",
+        "url": "https://hooks.example.invalid/twilio",
+        "params": {
+          "Body": "hello sms relay",
+          "From": "+15550001",
+          "To": "+15550002"
+        },
+        "signature": "not-base64!"
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "sms_parse_gateway_relay_message",
+      "op": "sms.parse_gateway",
+      "input": {
+        "payload": {
+          "From": "+15550001",
+          "To": "+15550002",
+          "Body": "hello sms relay",
+          "MessageSid": "SM0123456789abcdef0123456789abcdef",
+          "DateCreated": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "+15550001",
+            "channel_id": "+15550001",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "9:+15550001:SM0123456789abcdef0123456789abcdef",
+            "text": "hello sms relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "sms_parse_gateway_media_payload_skipped",
+      "op": "sms.parse_gateway",
+      "input": {
+        "payload": {
+          "From": "+15550001",
+          "To": "+15550002",
+          "Body": "media body",
+          "MessageSid": "SM0123456789abcdef0123456789abcdef",
+          "NumMedia": 1,
+          "DateCreated": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "sms_parse_gateway_bad_message_sid_skipped",
+      "op": "sms.parse_gateway",
+      "input": {
+        "payload": {
+          "From": "+15550001",
+          "To": "+15550002",
+          "Body": "bad sid",
+          "MessageSid": "XX0123456789abcdef0123456789abcdef",
+          "DateCreated": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "email_address_accepts_trimmed_bare_mailbox",
+      "op": "email.validate_address",
+      "input": {
+        "value": " fixture-sender@example.org "
+      },
+      "expected": {
+        "ok": true,
+        "value": "fixture-sender@example.org",
+        "error": null
+      }
+    },
+    {
+      "name": "email_address_rejects_header_injection",
+      "op": "email.validate_address",
+      "input": {
+        "value": "fixture-sender@example.org\r\nBcc: fixture-evil@example.org"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "email_address_rejects_address_list",
+      "op": "email.validate_address",
+      "input": {
+        "value": "fixture-one@example.org,fixture-two@example.org"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "email_verify_secret_accepts_match",
+      "op": "email.verify_secret",
+      "input": {
+        "from": "fixture-sender@example.org",
+        "client_key": "fixture-email-key-01",
+        "signing_material": "fixture-email-secret-01",
+        "supplied": "fixture-email-secret-01"
+      },
+      "expected": {
+        "result": true
+      }
+    },
+    {
+      "name": "email_verify_secret_rejects_mismatch",
+      "op": "email.verify_secret",
+      "input": {
+        "from": "fixture-sender@example.org",
+        "client_key": "fixture-email-key-01",
+        "signing_material": "fixture-email-secret-01",
+        "supplied": "fixture-email-secret-01x"
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "email_parse_gateway_relay_message",
+      "op": "email.parse_gateway",
+      "input": {
+        "payload": {
+          "from": "fixture-sender@example.org",
+          "to": "fixture-recipient@example.org",
+          "subject": "Weekly digest",
+          "text": "hello email relay",
+          "message_id": "fixture-email-1",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "fixture-sender@example.org",
+            "channel_id": "fixture-sender@example.org",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "26:fixture-sender@example.org:fixture-email-1",
+            "text": "hello email relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "email_parse_gateway_subject_injection_skipped",
+      "op": "email.parse_gateway",
+      "input": {
+        "payload": {
+          "from": "fixture-sender@example.org",
+          "to": "fixture-recipient@example.org",
+          "subject": "digest\r\nBcc: fixture-evil@example.org",
+          "text": "injected subject",
+          "message_id": "fixture-email-2",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "email_parse_gateway_attachment_skipped",
+      "op": "email.parse_gateway",
+      "input": {
+        "payload": {
+          "from": "fixture-sender@example.org",
+          "text": "attachment body",
+          "attachments": [
+            {
+              "name": "invoice.pdf"
+            }
+          ],
+          "message_id": "fixture-email-3",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "email_parse_gateway_missing_message_id_skipped",
+      "op": "email.parse_gateway",
+      "input": {
+        "payload": {
+          "from": "fixture-sender@example.org",
+          "text": "no message id",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "irc_nick_accepts_grammar",
+      "op": "irc.validate_nick",
+      "input": {
+        "value": "relayfix_1"
+      },
+      "expected": {
+        "ok": true,
+        "value": "relayfix_1",
+        "error": null
+      }
+    },
+    {
+      "name": "irc_nick_rejects_leading_digit",
+      "op": "irc.validate_nick",
+      "input": {
+        "value": "1relayfix"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "irc_channel_rejects_embedded_line_break",
+      "op": "irc.validate_channel",
+      "input": {
+        "value": "#bad\nroom"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "irc_parse_line_extracts_prefix_and_trailing",
+      "op": "irc.parse_line",
+      "input": {
+        "line": ":relayfix!user@host.example.invalid PRIVMSG #operations :hello irc relay"
+      },
+      "expected": {
+        "ok": true,
+        "prefix": "relayfix!user@host.example.invalid",
+        "command": "PRIVMSG",
+        "params": [
+          "#operations",
+          "hello irc relay"
+        ],
+        "error": null
+      }
+    },
+    {
+      "name": "irc_parse_line_rejects_embedded_newline",
+      "op": "irc.parse_line",
+      "input": {
+        "line": "PRIVMSG #operations :bad\nline"
+      },
+      "expected": {
+        "ok": false,
+        "prefix": null,
+        "command": null,
+        "params": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "irc_parse_line_rejects_short_numeric_command",
+      "op": "irc.parse_line",
+      "input": {
+        "line": "12 #operations :x"
+      },
+      "expected": {
+        "ok": false,
+        "prefix": null,
+        "command": null,
+        "params": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "irc_format_privmsg_splits_logical_lines",
+      "op": "irc.format_privmsg",
+      "input": {
+        "target": "#operations",
+        "text": "first line\n\nsecond line"
+      },
+      "expected": {
+        "ok": true,
+        "lines": [
+          "PRIVMSG #operations :first line",
+          "PRIVMSG #operations :second line"
+        ],
+        "error": null
+      }
+    },
+    {
+      "name": "irc_format_privmsg_rejects_carriage_return",
+      "op": "irc.format_privmsg",
+      "input": {
+        "target": "#operations",
+        "text": "bad\rreturn"
+      },
+      "expected": {
+        "ok": false,
+        "lines": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "irc_parse_gateway_channel_message",
+      "op": "irc.parse_gateway",
+      "input": {
+        "payload": {
+          "nick": "relayfix",
+          "channel": "#operations",
+          "text": "hello irc relay",
+          "msgid": "irc-fix-1",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "relayfix",
+            "channel_id": "#operations",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "11:#operations:irc-fix-1",
+            "text": "hello irc relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "irc_parse_gateway_direct_message",
+      "op": "irc.parse_gateway",
+      "input": {
+        "payload": {
+          "nick": "relayfix",
+          "channel": "visitorfix",
+          "text": "direct irc body",
+          "msgid": "irc-fix-2",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "relayfix",
+            "channel_id": "relayfix",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "8:relayfix:irc-fix-2",
+            "text": "direct irc body",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "irc_parse_gateway_control_text_skipped",
+      "op": "irc.parse_gateway",
+      "input": {
+        "payload": {
+          "nick": "relayfix",
+          "channel": "#operations",
+          "text": "bad\r\ntext",
+          "msgid": "irc-fix-3",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "simplex_target_accepts_contact",
+      "op": "simplex.validate_target",
+      "input": {
+        "value": "@fixture_contact"
+      },
+      "expected": {
+        "ok": true,
+        "value": "@fixture_contact",
+        "error": null
+      }
+    },
+    {
+      "name": "simplex_target_accepts_group",
+      "op": "simplex.validate_target",
+      "input": {
+        "value": "#fixture_group"
+      },
+      "expected": {
+        "ok": true,
+        "value": "#fixture_group",
+        "error": null
+      }
+    },
+    {
+      "name": "simplex_target_rejects_command_smuggling",
+      "op": "simplex.validate_target",
+      "input": {
+        "value": "@/delete"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "simplex_target_rejects_traversal",
+      "op": "simplex.validate_target",
+      "input": {
+        "value": "#../../group"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "simplex_parse_gateway_direct_message",
+      "op": "simplex.parse_gateway",
+      "input": {
+        "payload": {
+          "contact": "fixture_contact",
+          "text": "hello simplex relay",
+          "msg_id": "simplex-fix-1",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "fixture_contact",
+            "channel_id": "@fixture_contact",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "16:@fixture_contact:simplex-fix-1",
+            "text": "hello simplex relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "simplex_parse_gateway_group_message",
+      "op": "simplex.parse_gateway",
+      "input": {
+        "payload": {
+          "contact": "fixture_contact",
+          "group": "fixture_group",
+          "text": "group simplex body",
+          "msg_id": "simplex-fix-2",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "fixture_contact",
+            "channel_id": "#fixture_group",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "14:#fixture_group:simplex-fix-2",
+            "text": "group simplex body",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "simplex_parse_gateway_file_attachment_skipped",
+      "op": "simplex.parse_gateway",
+      "input": {
+        "payload": {
+          "contact": "fixture_contact",
+          "file": {
+            "fileId": 1
+          },
+          "text": "attachment body",
+          "msg_id": "simplex-fix-3",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "simplex_parse_gateway_invalid_contact_skipped",
+      "op": "simplex.parse_gateway",
+      "input": {
+        "payload": {
+          "contact": "bad contact",
+          "text": "bad contact body",
+          "msg_id": "simplex-fix-4",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "dingtalk_conversation_id_accepts",
+      "op": "dingtalk.validate_conversation_id",
+      "input": {
+        "value": "cid-fix-1"
+      },
+      "expected": {
+        "ok": true,
+        "value": "cid-fix-1",
+        "error": null
+      }
+    },
+    {
+      "name": "dingtalk_conversation_id_rejects_traversal",
+      "op": "dingtalk.validate_conversation_id",
+      "input": {
+        "value": "../chat"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "dingtalk_verify_signature_at_accepts_fresh_seconds",
+      "op": "dingtalk.verify_signature_at",
+      "input": {
+        "bearer_val": "fixture-dingtalk-token-01",
+        "signing_material": "fixture-dingtalk-secret-01",
+        "timestamp": "1700000000",
+        "signature": "shPRfUa3ztT3pozN+zqU3dQWogK5gIUoZGf0/DdUZ9k=",
+        "now": 1700000000
+      },
+      "expected": {
+        "result": true
+      }
+    },
+    {
+      "name": "dingtalk_verify_signature_at_accepts_fresh_milliseconds",
+      "op": "dingtalk.verify_signature_at",
+      "input": {
+        "bearer_val": "fixture-dingtalk-token-01",
+        "signing_material": "fixture-dingtalk-secret-01",
+        "timestamp": "1700000000000",
+        "signature": "1PdGvkf0ElTvvcVpNfNTN4Is+XKhX7DWci6RaQcu9gY=",
+        "now": 1700000000
+      },
+      "expected": {
+        "result": true
+      }
+    },
+    {
+      "name": "dingtalk_verify_signature_at_rejects_stale_timestamp",
+      "op": "dingtalk.verify_signature_at",
+      "input": {
+        "bearer_val": "fixture-dingtalk-token-01",
+        "signing_material": "fixture-dingtalk-secret-01",
+        "timestamp": "1699995000",
+        "signature": "S7uY+EzZrSdem1oBFscLLrhWiYEUcL9xMGwnmpqc8CE=",
+        "now": 1700000000
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "dingtalk_verify_signature_at_rejects_tampered_signature",
+      "op": "dingtalk.verify_signature_at",
+      "input": {
+        "bearer_val": "fixture-dingtalk-token-01",
+        "signing_material": "fixture-dingtalk-secret-01",
+        "timestamp": "1700000000",
+        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "now": 1700000000
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "dingtalk_parse_gateway_group_message",
+      "op": "dingtalk.parse_gateway",
+      "input": {
+        "payload": {
+          "conversationId": "cid-fix-1",
+          "conversationType": "2",
+          "senderStaffId": "staff-fix-1",
+          "msgId": "dingtalk-fix-1",
+          "createAt": 1700000000000,
+          "text": {
+            "content": "hello dingtalk relay"
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "staff-fix-1",
+            "channel_id": "cid-fix-1",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "9:cid-fix-1:dingtalk-fix-1",
+            "text": "hello dingtalk relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "dingtalk_parse_gateway_direct_message",
+      "op": "dingtalk.parse_gateway",
+      "input": {
+        "payload": {
+          "conversationId": "cid-fix-2",
+          "conversationType": "1",
+          "senderStaffId": "staff-fix-1",
+          "msgId": "dingtalk-fix-2",
+          "createAt": 1700000000001,
+          "text": {
+            "content": "direct dingtalk body"
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "staff-fix-1",
+            "channel_id": "cid-fix-2",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "9:cid-fix-2:dingtalk-fix-2",
+            "text": "direct dingtalk body",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "dingtalk_parse_gateway_malformed_conversation_skipped",
+      "op": "dingtalk.parse_gateway",
+      "input": {
+        "payload": {
+          "conversationId": "../bad",
+          "senderStaffId": "staff-fix-1",
+          "msgId": "dingtalk-fix-3",
+          "createAt": 1700000000000,
+          "text": {
+            "content": "bad conversation"
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "dingtalk_parse_gateway_unknown_conversation_type_skipped",
+      "op": "dingtalk.parse_gateway",
+      "input": {
+        "payload": {
+          "conversationId": "cid-fix-3",
+          "conversationType": "3",
+          "senderStaffId": "staff-fix-1",
+          "msgId": "dingtalk-fix-4",
+          "createAt": 1700000000000,
+          "text": {
+            "content": "unknown type"
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "feishu_receive_id_validates_declared_type",
+      "op": "feishu.validate_receive_id",
+      "input": {
+        "receive_id_type": "open_id",
+        "value": "ou_fixture_1"
+      },
+      "expected": {
+        "ok": true,
+        "value": "ou_fixture_1",
+        "error": null
+      }
+    },
+    {
+      "name": "feishu_receive_id_rejects_wrong_prefix",
+      "op": "feishu.validate_receive_id",
+      "input": {
+        "receive_id_type": "open_id",
+        "value": "oc_chat_fix"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "feishu_receive_id_type_rejects_unknown_value",
+      "op": "feishu.validate_receive_id",
+      "input": {
+        "receive_id_type": "email",
+        "value": "ou_fixture_1"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "feishu_verify_signature_at_accepts_fresh_callback",
+      "op": "feishu.verify_signature_at",
+      "input": {
+        "app_id": "cli_fixture_app",
+        "app_material": "fixture-feishu-secret-01",
+        "verify_tag": "fixture-feishu-verify-01",
+        "cipher_material": "fixture-feishu-encrypt-01",
+        "timestamp": "1700000000",
+        "nonce": "fixture-nonce-01",
+        "body": "{\"type\":\"event_callback\"}",
+        "signature": "b176970e8272fce63ac2289ae2fa112f03d2e24186e50ff1ffa10d7c268be52c",
+        "now": 1700000000
+      },
+      "expected": {
+        "result": true
+      }
+    },
+    {
+      "name": "feishu_verify_signature_at_rejects_tampered_body",
+      "op": "feishu.verify_signature_at",
+      "input": {
+        "app_id": "cli_fixture_app",
+        "app_material": "fixture-feishu-secret-01",
+        "verify_tag": "fixture-feishu-verify-01",
+        "cipher_material": "fixture-feishu-encrypt-01",
+        "timestamp": "1700000000",
+        "nonce": "fixture-nonce-01",
+        "body": "{\"type\":\"tampered\"}",
+        "signature": "b176970e8272fce63ac2289ae2fa112f03d2e24186e50ff1ffa10d7c268be52c",
+        "now": 1700000000
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "feishu_verify_signature_at_rejects_stale_timestamp",
+      "op": "feishu.verify_signature_at",
+      "input": {
+        "app_id": "cli_fixture_app",
+        "app_material": "fixture-feishu-secret-01",
+        "verify_tag": "fixture-feishu-verify-01",
+        "cipher_material": "fixture-feishu-encrypt-01",
+        "timestamp": "1699995000",
+        "nonce": "fixture-nonce-01",
+        "body": "{\"type\":\"event_callback\"}",
+        "signature": "087be0ab540686812083e49b5dda583b969ee2c5d6b393bbdeb68d6ea9ae3348",
+        "now": 1700000000
+      },
+      "expected": {
+        "result": false
+      }
+    },
+    {
+      "name": "feishu_url_verification_returns_challenge",
+      "op": "feishu.url_verification",
+      "input": {
+        "app_id": "cli_fixture_app",
+        "app_material": "fixture-feishu-secret-01",
+        "verify_tag": "fixture-feishu-verify-01",
+        "cipher_material": "fixture-feishu-encrypt-01",
+        "payload": {
+          "type": "url_verification",
+          "verify_tag": "fixture-feishu-verify-01",
+          "challenge": "fixture-challenge-01"
+        }
+      },
+      "expected": {
+        "ok": true,
+        "challenge": "fixture-challenge-01",
+        "error": null
+      }
+    },
+    {
+      "name": "feishu_url_verification_rejects_wrong_token",
+      "op": "feishu.url_verification",
+      "input": {
+        "app_id": "cli_fixture_app",
+        "app_material": "fixture-feishu-secret-01",
+        "verify_tag": "fixture-feishu-verify-01",
+        "cipher_material": "fixture-feishu-encrypt-01",
+        "payload": {
+          "type": "url_verification",
+          "verify_tag": "fixture-wrong-01",
+          "challenge": "fixture-challenge-01"
+        }
+      },
+      "expected": {
+        "ok": false,
+        "challenge": null,
+        "error": "security"
+      }
+    },
+    {
+      "name": "feishu_parse_gateway_group_text",
+      "op": "feishu.parse_gateway",
+      "input": {
+        "payload": {
+          "schema": "2.0",
+          "header": {
+            "event_type": "im.message.receive_v1",
+            "event_id": "feishu-fix-1",
+            "create_time": "1700000000000"
+          },
+          "event": {
+            "sender": {
+              "sender_id": {
+                "open_id": "ou_sender_fix"
+              }
+            },
+            "message": {
+              "message_type": "text",
+              "chat_type": "group",
+              "chat_id": "oc_chat_fix",
+              "content": "{\"text\":\"hello feishu relay\"}"
+            }
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "ou_sender_fix",
+            "channel_id": "oc_chat_fix",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "11:oc_chat_fix:feishu-fix-1",
+            "text": "hello feishu relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "feishu_parse_gateway_direct_text",
+      "op": "feishu.parse_gateway",
+      "input": {
+        "payload": {
+          "schema": "2.0",
+          "header": {
+            "event_type": "im.message.receive_v1",
+            "event_id": "feishu-fix-2",
+            "create_time": "1700000000001"
+          },
+          "event": {
+            "sender": {
+              "sender_id": {
+                "open_id": "ou_sender_fix"
+              }
+            },
+            "message": {
+              "message_type": "text",
+              "chat_type": "p2p",
+              "chat_id": "oc_chat_fix",
+              "content": "{\"text\":\"direct feishu body\"}"
+            }
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "ou_sender_fix",
+            "channel_id": "oc_chat_fix",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "11:oc_chat_fix:feishu-fix-2",
+            "text": "direct feishu body",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "feishu_parse_gateway_foreign_event_skipped",
+      "op": "feishu.parse_gateway",
+      "input": {
+        "payload": {
+          "header": {
+            "event_type": "im.chat.updated_v1"
+          },
+          "event": {}
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "feishu_parse_gateway_non_text_message_skipped",
+      "op": "feishu.parse_gateway",
+      "input": {
+        "payload": {
+          "event": {
+            "sender": {
+              "sender_id": {
+                "open_id": "ou_sender_fix"
+              }
+            },
+            "message": {
+              "message_type": "image",
+              "chat_id": "oc_chat_fix",
+              "content": "{}"
+            }
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "wecom_user_id_accepts",
+      "op": "wecom.validate_user_id",
+      "input": {
+        "value": "user_fix_1"
+      },
+      "expected": {
+        "ok": true,
+        "value": "user_fix_1",
+        "error": null
+      }
+    },
+    {
+      "name": "wecom_touser_rejects_trailing_separator",
+      "op": "wecom.validate_touser",
+      "input": {
+        "value": "user_fix_1|"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "wecom_touser_accepts_pipe_separated_list",
+      "op": "wecom.validate_touser",
+      "input": {
+        "value": "user_fix_1|user_fix_2"
+      },
+      "expected": {
+        "ok": true,
+        "value": "user_fix_1|user_fix_2",
+        "error": null
+      }
+    },
+    {
+      "name": "wecom_parse_encrypted_envelope_extracts_fields",
+      "op": "wecom.parse_encrypted_envelope",
+      "input": {
+        "xml": "<xml><ToUserName><![CDATA[ww_fixture]]></ToUserName><AgentID>100001</AgentID><Encrypt><![CDATA[fixture-encrypted-wecom-01]]></Encrypt></xml>"
+      },
+      "expected": {
+        "ok": true,
+        "to_user_name": "ww_fixture",
+        "agent_id": "100001",
+        "encrypt": "fixture-encrypted-wecom-01",
+        "error": null
+      }
+    },
+    {
+      "name": "wecom_parse_encrypted_envelope_rejects_doctype",
+      "op": "wecom.parse_encrypted_envelope",
+      "input": {
+        "xml": "<!DOCTYPE xml [<!ENTITY xxe SYSTEM \"https://example.invalid/x\">]><xml/>"
+      },
+      "expected": {
+        "ok": false,
+        "to_user_name": null,
+        "agent_id": null,
+        "encrypt": null,
+        "error": "security"
+      }
+    },
+    {
+      "name": "wecom_parse_encrypted_envelope_rejects_duplicate_encrypt",
+      "op": "wecom.parse_encrypted_envelope",
+      "input": {
+        "xml": "<xml><Encrypt>first</Encrypt><Encrypt>second</Encrypt></xml>"
+      },
+      "expected": {
+        "ok": false,
+        "to_user_name": null,
+        "agent_id": null,
+        "encrypt": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "wecom_parse_encrypted_envelope_rejects_nested_element",
+      "op": "wecom.parse_encrypted_envelope",
+      "input": {
+        "xml": "<xml><Encrypt><Nested>spoof</Nested></Encrypt></xml>"
+      },
+      "expected": {
+        "ok": false,
+        "to_user_name": null,
+        "agent_id": null,
+        "encrypt": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "wecom_verify_signature_accepts_then_rejects_replay",
+      "op": "wecom.verify_signature_replay",
+      "input": {
+        "corp_id": "ww_fixture",
+        "signing_material": "fixture-wecom-secret-01",
+        "agent_id": "100001",
+        "verify_tag": "fixture-wecom-callback-01",
+        "timestamp": "1700000000",
+        "nonce": "fixture-nonce-01",
+        "encrypted": "fixture-encrypted-wecom-01",
+        "signature": "1414f580af54ad16515fa82d275122ac083df220",
+        "now": 1700000000
+      },
+      "expected": {
+        "first": true,
+        "second": false
+      }
+    },
+    {
+      "name": "wecom_verify_signature_rejects_tampered_encrypted",
+      "op": "wecom.verify_signature_replay",
+      "input": {
+        "corp_id": "ww_fixture",
+        "signing_material": "fixture-wecom-secret-01",
+        "agent_id": "100001",
+        "verify_tag": "fixture-wecom-callback-01",
+        "timestamp": "1700000000",
+        "nonce": "fixture-nonce-01",
+        "encrypted": "tampered-encrypted-wecom-01",
+        "signature": "1414f580af54ad16515fa82d275122ac083df220",
+        "now": 1700000000
+      },
+      "expected": {
+        "first": false,
+        "second": false
+      }
+    },
+    {
+      "name": "wecom_verify_and_parse_webhook_binds_corp_and_agent",
+      "op": "wecom.verify_and_parse_webhook",
+      "input": {
+        "corp_id": "ww_fixture",
+        "signing_material": "fixture-wecom-secret-01",
+        "agent_id": "100001",
+        "verify_tag": "fixture-wecom-callback-01",
+        "body": "<xml><ToUserName><![CDATA[ww_fixture]]></ToUserName><AgentID>100001</AgentID><Encrypt><![CDATA[fixture-encrypted-wecom-01]]></Encrypt></xml>",
+        "timestamp": "1700000000",
+        "nonce": "fixture-nonce-01",
+        "signature": "1414f580af54ad16515fa82d275122ac083df220",
+        "now": 1700000000
+      },
+      "expected": {
+        "ok": true,
+        "to_user_name": "ww_fixture",
+        "agent_id": "100001",
+        "encrypt": "fixture-encrypted-wecom-01",
+        "error": null
+      }
+    },
+    {
+      "name": "wecom_verify_and_parse_webhook_rejects_cross_tenant",
+      "op": "wecom.verify_and_parse_webhook",
+      "input": {
+        "corp_id": "ww_fixture",
+        "signing_material": "fixture-wecom-secret-01",
+        "agent_id": "100001",
+        "verify_tag": "fixture-wecom-callback-01",
+        "body": "<xml><ToUserName><![CDATA[ww_other]]></ToUserName><AgentID>100001</AgentID><Encrypt><![CDATA[fixture-encrypted-wecom-01]]></Encrypt></xml>",
+        "timestamp": "1700000000",
+        "nonce": "fixture-nonce-01",
+        "signature": "1414f580af54ad16515fa82d275122ac083df220",
+        "now": 1700000000
+      },
+      "expected": {
+        "ok": false,
+        "to_user_name": null,
+        "agent_id": null,
+        "encrypt": null,
+        "error": "security"
+      }
+    },
+    {
+      "name": "wecom_parse_gateway_direct_message",
+      "op": "wecom.parse_gateway",
+      "input": {
+        "payload": {
+          "FromUserName": "user_fix_1",
+          "ToUserName": "ww_fixture",
+          "MsgId": "wecom-fix-1",
+          "Content": "hello wecom relay",
+          "CreateTime": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "user_fix_1",
+            "channel_id": "ww_fixture",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "10:ww_fixture:wecom-fix-1",
+            "text": "hello wecom relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "wecom_parse_gateway_chat_message",
+      "op": "wecom.parse_gateway",
+      "input": {
+        "payload": {
+          "FromUserName": "user_fix_1",
+          "chat_id": "chat_fix_1",
+          "MsgId": "wecom-fix-2",
+          "Content": "group wecom body",
+          "CreateTime": 1700000001
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "user_fix_1",
+            "channel_id": "chat_fix_1",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "10:chat_fix_1:wecom-fix-2",
+            "text": "group wecom body",
+            "timestamp": 1700000001
+          }
+        ]
+      }
+    },
+    {
+      "name": "weixin_openid_accepts",
+      "op": "weixin.validate_openid",
+      "input": {
+        "value": "openid_fixture_1"
+      },
+      "expected": {
+        "ok": true,
+        "value": "openid_fixture_1",
+        "error": null
+      }
+    },
+    {
+      "name": "weixin_openid_rejects_traversal",
+      "op": "weixin.validate_openid",
+      "input": {
+        "value": "../bad"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "weixin_parse_encrypted_envelope_extracts_fields",
+      "op": "weixin.parse_encrypted_envelope",
+      "input": {
+        "xml": "<xml><ToUserName><![CDATA[gh_fixture]]></ToUserName><Encrypt><![CDATA[fixture-encrypted-weixin-01]]></Encrypt></xml>"
+      },
+      "expected": {
+        "ok": true,
+        "to_user_name": "gh_fixture",
+        "encrypt": "fixture-encrypted-weixin-01",
+        "error": null
+      }
+    },
+    {
+      "name": "weixin_parse_encrypted_envelope_rejects_entity",
+      "op": "weixin.parse_encrypted_envelope",
+      "input": {
+        "xml": "<xml><!ENTITY xxe SYSTEM \"https://example.invalid/x\"><Encrypt>x</Encrypt></xml>"
+      },
+      "expected": {
+        "ok": false,
+        "to_user_name": null,
+        "encrypt": null,
+        "error": "security"
+      }
+    },
+    {
+      "name": "weixin_verify_signature_accepts_then_rejects_replay",
+      "op": "weixin.verify_signature_replay",
+      "input": {
+        "app_id": "wx_fixture_app",
+        "app_material": "fixture-weixin-secret-01",
+        "verify_tag": "fixture-weixin-callback-01",
+        "timestamp": "1700000000",
+        "nonce": "fixture-nonce-01",
+        "signature": "8f28b87e8d820c797ccbda9281abe254c93b49d4",
+        "now": 1700000000
+      },
+      "expected": {
+        "first": true,
+        "second": false
+      }
+    },
+    {
+      "name": "weixin_verify_encrypted_signature_accepts_then_rejects_replay",
+      "op": "weixin.verify_encrypted_signature_replay",
+      "input": {
+        "app_id": "wx_fixture_app",
+        "app_material": "fixture-weixin-secret-01",
+        "verify_tag": "fixture-weixin-callback-01",
+        "timestamp": "1700000000",
+        "nonce": "fixture-nonce-02",
+        "encrypt": "fixture-encrypted-weixin-01",
+        "signature": "ad241bb0e213132c20425a166bd4933124004d63",
+        "now": 1700000000
+      },
+      "expected": {
+        "first": true,
+        "second": false
+      }
+    },
+    {
+      "name": "weixin_verify_and_parse_webhook_xml_parses_plain_text",
+      "op": "weixin.verify_and_parse_webhook_xml",
+      "input": {
+        "app_id": "wx_fixture_app",
+        "app_material": "fixture-weixin-secret-01",
+        "verify_tag": "fixture-weixin-callback-01",
+        "account_id": "gh_fixture",
+        "plaintext": true,
+        "body": "<xml><ToUserName><![CDATA[gh_fixture]]></ToUserName><FromUserName><![CDATA[openid_fixture_1]]></FromUserName><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[hello weixin relay]]></Content><MsgId>wx-fix-msg-1</MsgId><CreateTime>1700000000</CreateTime></xml>",
+        "timestamp": "1700000000",
+        "nonce": "fixture-nonce-03",
+        "signature": "ce90c1d0e09adc89aa789226eea9e95167dde9b4",
+        "now": 1700000000
+      },
+      "expected": {
+        "ok": true,
+        "messages": [
+          {
+            "platform": "weixin",
+            "channel_id": "gh_fixture",
+            "sender_id": "openid_fixture_1",
+            "text": "hello weixin relay",
+            "timestamp": 1700000000
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "name": "weixin_verify_and_parse_webhook_xml_rejects_when_plaintext_disabled",
+      "op": "weixin.verify_and_parse_webhook_xml",
+      "input": {
+        "app_id": "wx_fixture_app",
+        "app_material": "fixture-weixin-secret-01",
+        "verify_tag": "fixture-weixin-callback-01",
+        "account_id": "gh_fixture",
+        "plaintext": false,
+        "body": "<xml><ToUserName><![CDATA[gh_fixture]]></ToUserName><FromUserName><![CDATA[openid_fixture_1]]></FromUserName><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[hello weixin relay]]></Content><MsgId>wx-fix-msg-1</MsgId><CreateTime>1700000000</CreateTime></xml>",
+        "timestamp": "1700000000",
+        "nonce": "fixture-nonce-03",
+        "signature": "ce90c1d0e09adc89aa789226eea9e95167dde9b4",
+        "now": 1700000000
+      },
+      "expected": {
+        "ok": false,
+        "messages": [],
+        "error": "security"
+      }
+    },
+    {
+      "name": "weixin_verify_and_parse_webhook_xml_rejects_account_mismatch",
+      "op": "weixin.verify_and_parse_webhook_xml",
+      "input": {
+        "app_id": "wx_fixture_app",
+        "app_material": "fixture-weixin-secret-01",
+        "verify_tag": "fixture-weixin-callback-01",
+        "account_id": "gh_fixture",
+        "plaintext": true,
+        "body": "<xml><ToUserName><![CDATA[gh_other]]></ToUserName><FromUserName><![CDATA[openid_fixture_1]]></FromUserName><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[hello weixin relay]]></Content><MsgId>wx-fix-msg-1</MsgId><CreateTime>1700000000</CreateTime></xml>",
+        "timestamp": "1700000000",
+        "nonce": "fixture-nonce-03",
+        "signature": "ce90c1d0e09adc89aa789226eea9e95167dde9b4",
+        "now": 1700000000
+      },
+      "expected": {
+        "ok": false,
+        "messages": [],
+        "error": "security"
+      }
+    },
+    {
+      "name": "weixin_parse_gateway_text_message",
+      "op": "weixin.parse_gateway",
+      "input": {
+        "payload": {
+          "MsgType": "text",
+          "FromUserName": "openid_fixture_1",
+          "ToUserName": "gh_fixture",
+          "MsgId": "weixin-fix-1",
+          "Content": "hello weixin gateway",
+          "CreateTime": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "openid_fixture_1",
+            "channel_id": "gh_fixture",
+            "chat_type": "dm",
+            "reported_chat_type": "private",
+            "event_id": "10:gh_fixture:weixin-fix-1",
+            "text": "hello weixin gateway",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "weixin_parse_gateway_event_type_skipped",
+      "op": "weixin.parse_gateway",
+      "input": {
+        "payload": {
+          "MsgType": "event",
+          "FromUserName": "openid_fixture_1",
+          "ToUserName": "gh_fixture",
+          "MsgId": "weixin-fix-2",
+          "EventKey": "menu_click",
+          "CreateTime": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "qq_openid_accepts",
+      "op": "qq.validate_openid",
+      "input": {
+        "value": "openid_fixture_1"
+      },
+      "expected": {
+        "ok": true,
+        "value": "openid_fixture_1",
+        "error": null
+      }
+    },
+    {
+      "name": "qq_openid_rejects_separator",
+      "op": "qq.validate_openid",
+      "input": {
+        "value": "openid/1"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "qq_verify_hmac_signature_accepts_then_rejects_replay",
+      "op": "qq.verify_hmac_signature_replay",
+      "input": {
+        "app_id": "1024",
+        "signing_material": "fixture-qq-webhook-01",
+        "timestamp": "1700000000",
+        "body": "{\"op\":0}",
+        "signature": "e54b1f67cbd3aede42e629e37035bc39620f79732da6237fe26f9c787d65192d",
+        "now": 1700000000,
+        "app_material": "fixture-qq-secret-01"
+      },
+      "expected": {
+        "first": true,
+        "second": false
+      }
+    },
+    {
+      "name": "qq_verify_hmac_signature_rejects_stale_timestamp",
+      "op": "qq.verify_hmac_signature_replay",
+      "input": {
+        "app_id": "1024",
+        "signing_material": "fixture-qq-webhook-01",
+        "timestamp": "1699995000",
+        "body": "{\"op\":0}",
+        "signature": "eb5f33d13aaf7ba21a995155ae6830cc6a31decb119be39f77eab3fa82d72529",
+        "now": 1700000000,
+        "app_material": "fixture-qq-secret-01"
+      },
+      "expected": {
+        "first": false,
+        "second": false
+      }
+    },
+    {
+      "name": "qq_ed25519_roundtrip_signs_verifies_and_rejects_replay",
+      "op": "qq.ed25519_roundtrip",
+      "input": {
+        "app_id": "1024",
+        "signing_material": "fixture-qq-webhook-01",
+        "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        "event_ts": "1700000000",
+        "plain_token": "fixtureqqtoken01",
+        "now": 1700000000,
+        "app_material": "fixture-qq-secret-01"
+      },
+      "expected": {
+        "signed": true,
+        "verified": true,
+        "replay_rejected": true
+      }
+    },
+    {
+      "name": "qq_handle_validation_event_returns_signed_challenge",
+      "op": "qq.handle_validation_event",
+      "input": {
+        "app_id": "1024",
+        "signing_material": "fixture-qq-webhook-01",
+        "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        "allow_challenge": true,
+        "payload": {
+          "op": 13,
+          "d": {
+            "event_ts": "1700000000",
+            "plain_token": "fixtureqqtoken01"
+          }
+        },
+        "now": 1700000000,
+        "app_material": "fixture-qq-secret-01"
+      },
+      "expected": {
+        "ok": true,
+        "plain_token": "fixtureqqtoken01",
+        "signature": "f1ddc38821d6f10f9fb8dc492cb6c9adb3cca175eb4af8fc441e76422f7b7e34e44b600652b9ea6d63eaee37f81e1505ccc6bd3a605dcd69cf0a81df7914750c",
+        "error": null
+      }
+    },
+    {
+      "name": "qq_handle_validation_event_disabled_fails_closed",
+      "op": "qq.handle_validation_event",
+      "input": {
+        "app_id": "1024",
+        "signing_material": "fixture-qq-webhook-01",
+        "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        "allow_challenge": false,
+        "payload": {
+          "op": 13,
+          "d": {
+            "event_ts": "1700000000",
+            "plain_token": "fixtureqqtoken01"
+          }
+        },
+        "now": 1700000000,
+        "app_material": "fixture-qq-secret-01"
+      },
+      "expected": {
+        "ok": false,
+        "plain_token": null,
+        "signature": null,
+        "error": "security"
+      }
+    },
+    {
+      "name": "qq_handle_validation_event_rejects_short_token",
+      "op": "qq.handle_validation_event",
+      "input": {
+        "app_id": "1024",
+        "signing_material": "fixture-qq-webhook-01",
+        "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        "allow_challenge": true,
+        "payload": {
+          "op": 13,
+          "d": {
+            "event_ts": "1700000000",
+            "plain_token": "short"
+          }
+        },
+        "now": 1700000000,
+        "app_material": "fixture-qq-secret-01"
+      },
+      "expected": {
+        "ok": false,
+        "plain_token": null,
+        "signature": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "qq_parse_gateway_group_message",
+      "op": "qq.parse_gateway",
+      "input": {
+        "payload": {
+          "op": 0,
+          "id": "qq-delivery-fix-1",
+          "d": {
+            "id": "qq-fix-1",
+            "author": {
+              "openid": "openid_fixture_1"
+            },
+            "content": "hello qq relay",
+            "group_openid": "group_fix_1",
+            "timestamp": "1700000000"
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "openid_fixture_1",
+            "channel_id": "group:group_fix_1",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "17:group:group_fix_1:qq-fix-1",
+            "text": "hello qq relay",
+            "timestamp": 1700000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "qq_parse_gateway_validation_opcode_ignored",
+      "op": "qq.parse_gateway",
+      "input": {
+        "payload": {
+          "op": 13,
+          "d": {
+            "plain_token": "fixtureqqtoken01"
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "qq_parse_gateway_invalid_group_skipped",
+      "op": "qq.parse_gateway",
+      "input": {
+        "payload": {
+          "op": 0,
+          "d": {
+            "id": "qq-fix-2",
+            "author": {
+              "openid": "openid_fixture_1"
+            },
+            "content": "bad group body",
+            "group_openid": "../bad",
+            "timestamp": "1700000000"
+          }
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "home_assistant_service_accepts_domain_object",
+      "op": "home_assistant.validate_target",
+      "input": {
+        "kind": "service",
+        "value": "light.turn_on"
+      },
+      "expected": {
+        "ok": true,
+        "value": "light.turn_on",
+        "error": null
+      }
+    },
+    {
+      "name": "home_assistant_notify_target_rejects_other_domain",
+      "op": "home_assistant.validate_target",
+      "input": {
+        "kind": "notify",
+        "value": "homeassistant.stop"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "home_assistant_entity_rejects_traversal",
+      "op": "home_assistant.validate_target",
+      "input": {
+        "kind": "entity",
+        "value": "../light.kitchen"
+      },
+      "expected": {
+        "ok": false,
+        "value": null,
+        "error": "validation"
+      }
+    },
+    {
+      "name": "home_assistant_verify_hmac_accepts_then_rejects_replay",
+      "op": "home_assistant.verify_hmac_replay",
+      "input": {
+        "api_base": "https://ha.example.invalid",
+        "bearer_val": "fixture-ha-token-01",
+        "signing_material": "fixture-ha-secret-01",
+        "timestamp": "1700000000",
+        "body": "{\"event\":{\"sender_id\":\"user_fix_1\"}}",
+        "signature": "97e795551ed95878868e24b90948a4946d00bd07f7b3c764cf0c80352295c1a1",
+        "now": 1700000000
+      },
+      "expected": {
+        "first": true,
+        "second": false
+      }
+    },
+    {
+      "name": "home_assistant_verify_hmac_rejects_tampered_body",
+      "op": "home_assistant.verify_hmac_replay",
+      "input": {
+        "api_base": "https://ha.example.invalid",
+        "bearer_val": "fixture-ha-token-01",
+        "signing_material": "fixture-ha-secret-01",
+        "timestamp": "1700000000",
+        "body": "{\"event\":{\"sender_id\":\"tampered\"}}",
+        "signature": "97e795551ed95878868e24b90948a4946d00bd07f7b3c764cf0c80352295c1a1",
+        "now": 1700000000
+      },
+      "expected": {
+        "first": false,
+        "second": false
+      }
+    },
+    {
+      "name": "home_assistant_parse_gateway_entities_are_isolated_groups",
+      "op": "home_assistant.parse_gateway",
+      "input": {
+        "payload": {
+          "events": [
+            {
+              "entity_id": "light.kitchen",
+              "user_id": "user_fix_1",
+              "message": "kitchen light on",
+              "event_id": "ha-fix-kitchen",
+              "timestamp": "2023-11-14T22:13:20Z"
+            },
+            {
+              "event": {
+                "entity_id": "switch.garage",
+                "user_id": "user_fix_1",
+                "message": "garage door closed",
+                "event_id": "ha-fix-garage",
+                "timestamp": 1700000001
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": [
+          {
+            "sender_id": "user_fix_1",
+            "channel_id": "light.kitchen",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "13:light.kitchen:ha-fix-kitchen",
+            "text": "kitchen light on",
+            "timestamp": 1700000000
+          },
+          {
+            "sender_id": "user_fix_1",
+            "channel_id": "switch.garage",
+            "chat_type": "group",
+            "reported_chat_type": "group",
+            "event_id": "13:switch.garage:ha-fix-garage",
+            "text": "garage door closed",
+            "timestamp": 1700000001
+          }
+        ]
+      }
+    },
+    {
+      "name": "home_assistant_parse_gateway_invalid_entity_skipped",
+      "op": "home_assistant.parse_gateway",
+      "input": {
+        "payload": {
+          "entity_id": "../bad",
+          "user_id": "user_fix_1",
+          "message": "bad entity body",
+          "event_id": "ha-fix-bad",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "home_assistant_parse_gateway_non_notify_target_skipped",
+      "op": "home_assistant.parse_gateway",
+      "input": {
+        "payload": {
+          "target": "shell_command.exec",
+          "user_id": "user_fix_1",
+          "message": "non notify body",
+          "event_id": "ha-fix-shell",
+          "timestamp": 1700000000
+        }
+      },
+      "expected": {
+        "error": null,
+        "messages": []
+      }
+    },
+    {
+      "name": "application_error_code_extracts_nonzero_errcode",
+      "op": "application_error_code",
+      "input": {
+        "body": "{\"errcode\":310000,\"errmsg\":\"invalid sign\"}",
+        "field": "errcode"
+      },
+      "expected": {
+        "code": 310000
+      }
+    },
+    {
+      "name": "application_error_code_zero_is_success",
+      "op": "application_error_code",
+      "input": {
+        "body": "{\"errcode\":0,\"errmsg\":\"ok\"}",
+        "field": "errcode"
+      },
+      "expected": {
+        "code": null
+      }
+    },
+    {
+      "name": "application_error_code_extracts_nonzero_code_field",
+      "op": "application_error_code",
+      "input": {
+        "body": "{\"code\":99991400,\"msg\":\"invalid request\"}",
+        "field": "code"
+      },
+      "expected": {
+        "code": 99991400
+      }
+    },
+    {
+      "name": "application_error_code_non_json_body_yields_none",
+      "op": "application_error_code",
+      "input": {
+        "body": "not json",
+        "field": "errcode"
+      },
+      "expected": {
+        "code": null
+      }
+    },
+    {
+      "name": "application_error_code_non_integer_field_yields_none",
+      "op": "application_error_code",
+      "input": {
+        "body": "{\"errcode\":\"310000\"}",
+        "field": "errcode"
+      },
+      "expected": {
+        "code": null
+      }
+    }
+  ]
+}

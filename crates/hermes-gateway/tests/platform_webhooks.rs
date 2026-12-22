@@ -328,6 +328,28 @@ fn hermes_signed_headers(
     headers
 }
 
+/// Build a valid `x-hermes-signature` header set for an explicit timestamp,
+/// so stale-timestamp rejections can sign the exact value they carry.
+fn hermes_signed_headers_at(
+    secret: &str,
+    platform: &str,
+    event_id: Option<&str>,
+    body: &str,
+    timestamp: &str,
+) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        (
+            "x-hermes-signature",
+            hermes_signature(secret, platform, timestamp, event_id, body),
+        ),
+        ("x-webhook-timestamp", timestamp.to_owned()),
+    ];
+    if let Some(id) = event_id {
+        headers.push(("x-event-id", id.to_owned()));
+    }
+    headers
+}
+
 struct NativeWebhookCase {
     path: &'static str,
     platform: &'static str,
@@ -1531,4 +1553,189 @@ async fn signal_dm_and_group_at_same_millisecond_both_dispatch_and_pad_dedups() 
     assert_eq!(replay["duplicate"], true, "{replay}");
     assert_eq!(replay["outcome"], "duplicate", "{replay}");
     assert_eq!(fixture.store.list_sessions(16, 0).unwrap().len(), 2);
+}
+
+/// The shared `x-hermes-signature` HMAC lane must fail closed on every
+/// extended native route: a tampered digest, a correctly signed but stale
+/// timestamp, a missing timestamp header, and duplicated authentication
+/// headers are all rejected before any payload parsing or dispatch.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn hermes_signature_rejects_tampered_stale_and_malformed_native_deliveries() {
+    let fixture = RouterFixture::spawn().await;
+    let stale_timestamp = (time::OffsetDateTime::now_utc().unix_timestamp() - 3_600).to_string();
+    let fresh_timestamp = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let tampered = vec![
+        ("x-hermes-signature", format!("sha256={}", "0".repeat(64))),
+        ("x-webhook-timestamp", fresh_timestamp),
+    ];
+    let timestampless = vec![(
+        "x-hermes-signature",
+        hermes_signature(
+            SIGNAL_TOKEN,
+            "signal",
+            &time::OffsetDateTime::now_utc().unix_timestamp().to_string(),
+            None,
+            "",
+        ),
+    )];
+
+    for case in native_webhook_cases() {
+        // A fresh timestamp with a forged digest never authenticates.
+        let (status, response) = fixture.post(case.path, &case.body, &tampered).await;
+        assert_eq!(status, 401, "{}: {response}", case.platform);
+        assert_eq!(
+            response["error"]["message"], "Invalid webhook signature",
+            "{}: {response}",
+            case.platform
+        );
+        fixture.assert_no_dispatch(case.platform, case.event_id);
+
+        // A correct signature over a timestamp outside the 300-second window
+        // is rejected as expired rather than authenticated by its digest.
+        let stale = hermes_signed_headers_at(
+            case.secret,
+            case.platform,
+            None,
+            &case.body,
+            &stale_timestamp,
+        );
+        let (status, response) = fixture.post(case.path, &case.body, &stale).await;
+        assert_eq!(status, 401, "{}: {response}", case.platform);
+        assert_eq!(
+            response["error"]["message"], "Expired webhook timestamp",
+            "{}: {response}",
+            case.platform
+        );
+        fixture.assert_no_dispatch(case.platform, case.event_id);
+
+        // A signature header without its timestamp cannot be verified.
+        let (status, response) = fixture.post(case.path, &case.body, &timestampless).await;
+        assert_eq!(status, 401, "{}: {response}", case.platform);
+        assert_eq!(
+            response["error"]["message"], "Missing webhook timestamp",
+            "{}: {response}",
+            case.platform
+        );
+        fixture.assert_no_dispatch(case.platform, case.event_id);
+
+        // Duplicated authentication headers are a structural client error.
+        let duplicated = vec![
+            ("authorization", "Bearer first-value".to_owned()),
+            ("authorization", "Bearer second-value".to_owned()),
+        ];
+        let (status, response) = fixture.post(case.path, &case.body, &duplicated).await;
+        assert_eq!(status, 400, "{}: {response}", case.platform);
+        assert_eq!(
+            response["error"]["message"], "Duplicate authorization header",
+            "{}: {response}",
+            case.platform
+        );
+        fixture.assert_no_dispatch(case.platform, case.event_id);
+    }
+
+    // The Signal route rejects duplicated headers through the same guard
+    // before its bearer lane runs.
+    let signal_body = json!({
+        "envelope": {
+            "sourceNumber": "+15550001",
+            "timestamp": 1_700_000_000_000_i64,
+            "dataMessage": {"message": "duplicate header body", "timestamp": 1_700_000_000_000_i64}
+        }
+    })
+    .to_string();
+    let duplicated = vec![
+        ("authorization", format!("Bearer {SIGNAL_TOKEN}")),
+        ("authorization", format!("Bearer {SIGNAL_TOKEN}")),
+    ];
+    let (status, response) = fixture
+        .post("/webhooks/signal", &signal_body, &duplicated)
+        .await;
+    assert_eq!(status, 400, "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        "Duplicate authorization header"
+    );
+    fixture.assert_no_dispatch("signal", "+15550001:dm:msg:1700000000000");
+}
+
+/// A correctly computed `x-hermes-signature` is sufficient authentication on
+/// every extended native route without any platform-native credential, and a
+/// replay of the same signed delivery deduplicates instead of redispatching.
+#[tokio::test]
+async fn hermes_signature_alone_authenticates_and_deduplicates_native_routes() {
+    for case in native_webhook_cases() {
+        let fixture = if case.platform == "email" {
+            RouterFixture::spawn_with_email_trust_from_header().await
+        } else {
+            RouterFixture::spawn().await
+        };
+        let headers =
+            hermes_signed_headers(case.secret, case.platform, Some(case.event_id), &case.body);
+        let (status, response) = fixture.post(case.path, &case.body, &headers).await;
+        assert_eq!(status, 200, "{}: {response}", case.platform);
+        assert_eq!(
+            response["response"], AGENT_REPLY,
+            "{}: {response}",
+            case.platform
+        );
+        assert_eq!(
+            response["outcome"], "accepted",
+            "{}: {response}",
+            case.platform
+        );
+        fixture.assert_single_turn(case.prompt, case.platform, case.event_id);
+
+        let (status, replay) = fixture.post(case.path, &case.body, &headers).await;
+        assert_eq!(status, 200, "{}: {replay}", case.platform);
+        assert_eq!(replay["duplicate"], true, "{}: {replay}", case.platform);
+        assert_eq!(
+            replay["outcome"], "duplicate",
+            "{}: {replay}",
+            case.platform
+        );
+        fixture.assert_single_turn(case.prompt, case.platform, case.event_id);
+    }
+}
+
+/// Every extended native route rejects event batches larger than the shared
+/// inspection cap with a structural 400 instead of parsing them, and the
+/// Signal route answers the same oversized batch with its bounded 202 path.
+#[tokio::test]
+async fn native_routes_reject_or_bound_oversized_event_batches() {
+    let oversized_events: Vec<Value> = (0..257).map(|_| json!({})).collect();
+
+    for case in native_webhook_cases() {
+        let fixture = if case.platform == "email" {
+            RouterFixture::spawn_with_email_trust_from_header().await
+        } else {
+            RouterFixture::spawn().await
+        };
+        let body = match case.platform {
+            "line" => json!({ "events": oversized_events }).to_string(),
+            "bluebubbles" => json!({ "data": { "chats": oversized_events } }).to_string(),
+            _ => serde_json::to_string(&oversized_events).unwrap_or_default(),
+        };
+        let valid = case.native_headers(&body, true);
+        let (status, response) = fixture.post(case.path, &body, &valid).await;
+        assert_eq!(status, 400, "{}: {response}", case.platform);
+        assert_eq!(
+            response["error"]["message"], "webhook payload exceeds the inspected-item limit",
+            "{}: {response}",
+            case.platform
+        );
+        fixture.assert_no_dispatch(case.platform, "oversized-batch");
+    }
+
+    // The Signal collector is bounded by the same inspection cap, so an
+    // oversized batch of empty envelopes yields the accepted-nothing 202
+    // rather than unbounded work or a dispatch.
+    let fixture = RouterFixture::spawn().await;
+    let headers = [("authorization", format!("Bearer {SIGNAL_TOKEN}"))];
+    let body = serde_json::to_string(&oversized_events).unwrap_or_default();
+    let (status, response) = fixture.post("/webhooks/signal", &body, &headers).await;
+    assert_eq!(status, 202, "{response}");
+    assert_eq!(response["accepted"], true, "{response}");
+    assert_eq!(response["processed"], 0, "{response}");
+    fixture.assert_no_dispatch("signal", "oversized-batch");
 }

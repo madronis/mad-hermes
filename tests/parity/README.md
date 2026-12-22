@@ -9,7 +9,7 @@ Each fixture is a UTF-8 JSON object under `tests/parity/` consumed directly by a
 
 `storage_wal_quarantine_contract.json` also carries an integer `version` field, currently `1`.
 
-The 45 checked-in fixture families contain 1787 cases; `gateway_prompt_submit_contract.json` and `gateway_ws_rpc_contract.json` use structured contract fields rather than a `cases` array:
+The 46 checked-in fixture families contain 1937 cases; `gateway_prompt_submit_contract.json` and `gateway_ws_rpc_contract.json` use structured contract fields rather than a `cases` array:
 
 | Fixture | Golden test | Covered contract |
 |---|---|---|
@@ -22,6 +22,7 @@ The 45 checked-in fixture families contain 1787 cases; `gateway_prompt_submit_co
 | `connector_targets_contract.json` | `crates/hermes-tools/tests/parity_golden_connector_targets.rs` | Hosted and plain-MCP connector target normalization, status filters, secret env reference extraction, mcp-remote launch blocking, loopback URL rules, literal secret hygiene, action validation, and plain-HTTP 401 credential rejection across 48 deterministic cases. |
 | `cron_schedule_contract.json` | `crates/hermes-cron/tests/parity_golden_cron_schedule.rs` | Deterministic translation and canonical parsing of supported five-field cron and natural-language schedules with exact next UTC occurrences. |
 | `error_surface_contract.json` | `crates/hermes-agent/tests/parity_golden_error_surface.rs` | Failed-turn result and auth-error descriptor classification covering disk-full precedence, billing and usage-window enrichment, free-tier notices, auth-kind resolution, tools_may_have_run retry suppression, and safe billing URLs across 50 deterministic cases. |
+| `extended_platforms_contract.json` | `crates/hermes-platforms/tests/parity_golden_extended_platforms.rs` | Fail-closed webhook authentication, strict identifier validation, CRLF/NUL/traversal refusal, bounded gateway parsing, replay rejection, and application error code contracts across the fourteen extended chat platforms. |
 | `file_safety_and_upload_scan_contract.json` | `crates/hermes-security/tests/parity_golden_file_safety.rs` | Device and process pseudo-file classification, pseudo-filesystem write blocking, project dotenv basename folding, workspace read/write guard decisions, and scoped-secret, private-key-header, size-cap, and credential-path upload scanning. Relative cases are materialized under fixed workspace, home, and sibling-profile roles inside an ephemeral directory. |
 | `gateway_detached_dispatch_contract.json` | `crates/hermes-gateway/tests/parity_golden_detached.rs` | Injective detached route keys with Unicode-whitespace rejection, canonical length-prefixed payload hashing, exactly-once delivery, active-turn deferral, display-kind persistence across reopen, redact-before-truncate byte boundaries, scoped secret redaction, and retention pruning. |
 | `gateway_drain_control_contract.json` | `crates/hermes-gateway/tests/parity_golden_drain_control.rs` | Deterministic gateway drain-control marker parsing, instantiation-epoch and max-age staleness rules, notification suppression, restart-wait read allowlist, and WebSocket drain verb refusal across 55 cases. |
@@ -65,4 +66,4 @@ No test takes expected values from `skills/`, `optional-skills/` or `locales/`. 
 
 Run the golden tests for the packages named by the table's test paths.
 
-Fixtures use only fixed inputs from the pinned revision. Generation and evaluation must not use network access, wall-clock time, random values, or environment-dependent data. Any future seeded input must use a fixed seed. Set-like arrays are sorted, contract arrays preserve their specified order, and repeated evaluation must produce byte-identical results. The checked-in tests consume the JSON directly and require no additional runtime.
+Fixtures use only fixed inputs from the pinned revision. Generation and evaluation must not use network access, wall-clock time, random values, or environment-dependent data. Any future seeded input must use a fixed seed. Set-like arrays are sorted, contract arrays preserve their specified order, and repeated evaluation must produce byte-identical results. Secret-shaped synthetic literals (the Twilio AccountSid values) are stored as `<key>_parts` string arrays that the consuming golden test joins at evaluation time, so no complete token literal appears in a fixture. The checked-in tests consume the JSON directly and require no additional runtime.

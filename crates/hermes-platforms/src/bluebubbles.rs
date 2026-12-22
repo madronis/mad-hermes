@@ -658,8 +658,8 @@ fn bluebubbles_timestamp(raw: Option<&Value>) -> OffsetDateTime {
             return parsed;
         }
         if let Ok(millis) = text.parse::<i64>()
-            && let Ok(parsed) =
-                OffsetDateTime::from_unix_timestamp(millis.checked_div(1_000).unwrap_or_default())
+            && let Some(seconds) = millis.checked_div(1_000)
+            && let Ok(parsed) = OffsetDateTime::from_unix_timestamp(seconds)
         {
             return parsed;
         }
