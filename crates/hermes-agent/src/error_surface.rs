@@ -65,6 +65,8 @@ const NON_RETRYABLE_REASONS: &[&str] = &[
     "auth_permanent",
     "billing",
     "billing_unverified",
+    "blocked",
+    "cancelled",
     "content_policy_blocked",
     "provider_policy_blocked",
     "data_policy_denied",

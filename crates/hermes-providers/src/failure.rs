@@ -54,6 +54,10 @@ pub enum ProviderFailureClass {
     Transport,
     /// The provider response violated its wire protocol or schema.
     Protocol,
+    /// The caller cancelled the provider request.
+    Cancelled,
+    /// A security boundary refused the provider request target.
+    Blocked,
     /// No more specific closed class applies.
     Unknown,
 }
@@ -76,6 +80,8 @@ impl ProviderFailureClass {
             Self::Format => "format_error",
             Self::Transport => "transport",
             Self::Protocol => "protocol",
+            Self::Cancelled => "cancelled",
+            Self::Blocked => "blocked",
             Self::Unknown => "unknown",
         }
     }
@@ -106,7 +112,8 @@ impl ProviderFailureClass {
                 |status| classify_status(status, message),
             ),
             ProviderError::InvalidResponse(_) | ProviderError::Protocol(_) => Self::Protocol,
-            ProviderError::Cancelled(_) | ProviderError::Ssrf(_) => Self::Unknown,
+            ProviderError::Cancelled(_) => Self::Cancelled,
+            ProviderError::Ssrf(_) => Self::Blocked,
         }
     }
 
@@ -383,6 +390,11 @@ pub fn current_provider_turn() -> Option<ProviderTurnTracker> {
     ACTIVE_PROVIDER_TURN.try_with(Clone::clone).ok().flatten()
 }
 
+/// Upper bound for a provider-advertised retry or reset delay.
+pub const MAX_ADVERTISED_RETRY_AFTER_SECS: u64 = 3600;
+
+const MAX_ADVERTISED_RETRY_AFTER: Duration = Duration::from_secs(MAX_ADVERTISED_RETRY_AFTER_SECS);
+
 pub(crate) fn advertised_reset_at(headers: &HeaderMap) -> Option<u64> {
     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     if raw.is_empty() {
@@ -392,14 +404,23 @@ pub(crate) fn advertised_reset_at(headers: &HeaderMap) -> Option<u64> {
         if !seconds.is_finite() || seconds.is_sign_negative() {
             return None;
         }
-        let delay = Duration::try_from_secs_f64(seconds).ok()?;
+        let delay = Duration::try_from_secs_f64(seconds)
+            .map_or(MAX_ADVERTISED_RETRY_AFTER, |delay| {
+                delay.min(MAX_ADVERTISED_RETRY_AFTER)
+            });
         return epoch_seconds_after(delay);
     }
     let timestamp = OffsetDateTime::parse(raw, &Rfc2822).ok()?.unix_timestamp();
-    u64::try_from(timestamp).ok()
+    let timestamp = u64::try_from(timestamp).ok()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    Some(timestamp.min(now.saturating_add(MAX_ADVERTISED_RETRY_AFTER_SECS)))
 }
 
 fn epoch_seconds_after(delay: Duration) -> Option<u64> {
+    let delay = delay.min(MAX_ADVERTISED_RETRY_AFTER);
     let reset = SystemTime::now().checked_add(delay)?;
     let seconds = reset
         .duration_since(UNIX_EPOCH)
@@ -916,6 +937,14 @@ fn is_numeric_count(token: &str) -> bool {
 
 const CDN_ERROR_SCAN_LIMIT: usize = 8 * 1024;
 
+fn cdn_scan_prefix(body: &str) -> &str {
+    let mut end = body.len().min(CDN_ERROR_SCAN_LIMIT);
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body.get(..end).unwrap_or_default()
+}
+
 const CDN_PAGE_MARKERS: [&str; 19] = [
     "cloudflare",
     "cf-ray",
@@ -943,16 +972,16 @@ const HTML_PAGE_MARKERS: [&str; 5] = ["<html", "<!doctype html", "<head", "<body
 /// Return whether a response is a transient CDN or edge error page.
 ///
 /// Detection is limited to server/edge statuses (`>= 500`, excluding the
-/// provider-overload `503`/`529`), a bounded prefix of the body, and either a
-/// structured JSON `cloudflare_error: true` marker or an HTML page with a known
-/// edge-vendor marker. An arbitrarily large response is never fully scanned or
-/// copied, and a JSON string field cannot spoof the structured marker.
+/// provider-overload `503`/`529`), a bounded UTF-8-aligned prefix of the body,
+/// and either a structured JSON `cloudflare_error: true` marker or an HTML page
+/// with a known edge-vendor marker. An arbitrarily large response is never fully
+/// scanned or copied, and a JSON string field cannot spoof the structured marker.
 #[must_use]
 pub fn is_cdn_error_page(status: u16, content_type: Option<&str>, body: &str) -> bool {
     if !(500..600).contains(&status) || matches!(status, 503 | 529) {
         return false;
     }
-    let prefix = &body.as_bytes()[..body.len().min(CDN_ERROR_SCAN_LIMIT)];
+    let prefix = cdn_scan_prefix(body).as_bytes();
     if json_cloudflare_error(prefix) {
         return true;
     }
@@ -1050,14 +1079,6 @@ impl TurnFastRetryState {
     }
 }
 
-impl Clone for TurnFastRetryState {
-    fn clone(&self) -> Self {
-        Self {
-            used: AtomicBool::new(self.used()),
-        }
-    }
-}
-
 impl PartialEq for TurnFastRetryState {
     fn eq(&self, other: &Self) -> bool {
         self.used() == other.used()
@@ -1094,8 +1115,7 @@ pub fn should_fast_retry_cdn_error(
 }
 
 fn body_retry_after(body: &str) -> Option<Duration> {
-    let prefix = &body.as_bytes()[..body.len().min(CDN_ERROR_SCAN_LIMIT)];
-    let text = std::str::from_utf8(prefix).ok()?;
+    let text = cdn_scan_prefix(body);
     if let Ok(serde_json::Value::Object(map)) =
         serde_json::from_str::<serde_json::Value>(text.trim())
         && let Some(seconds) = map.get("retry_after")
@@ -1114,10 +1134,17 @@ fn json_seconds(value: &serde_json::Value) -> Option<Duration> {
 }
 
 fn html_retry_after_hint(text: &str) -> Option<Duration> {
+    const HINT: &str = "retry-after";
     let lower = text.to_ascii_lowercase();
-    let mut search = lower.as_str();
-    while let Some(found) = search.find("retry-after") {
-        let rest = text[found + "retry-after".len()..].trim_start();
+    for (found, _) in lower.match_indices(HINT) {
+        let hint_end = found + HINT.len();
+        if hint_end > text.len() || !text.is_char_boundary(hint_end) {
+            continue;
+        }
+        let Some(after_hint) = text.get(hint_end..) else {
+            continue;
+        };
+        let rest = after_hint.trim_start();
         let rest = rest
             .strip_prefix(':')
             .or_else(|| rest.strip_prefix('='))
@@ -1133,7 +1160,6 @@ fn html_retry_after_hint(text: &str) -> Option<Duration> {
         {
             return Some(duration);
         }
-        search = &lower[found + 1..];
     }
     None
 }
@@ -1171,6 +1197,8 @@ mod tests {
             (ProviderFailureClass::Format, "format_error", false),
             (ProviderFailureClass::Transport, "transport", true),
             (ProviderFailureClass::Protocol, "protocol", false),
+            (ProviderFailureClass::Cancelled, "cancelled", false),
+            (ProviderFailureClass::Blocked, "blocked", false),
             (ProviderFailureClass::Unknown, "unknown", true),
         ];
         for (class, reason, retryable) in cases {
@@ -1315,6 +1343,27 @@ mod tests {
             )),
             ProviderFailureClass::Timeout
         );
+    }
+
+    #[test]
+    fn ssrf_and_cancelled_failures_are_not_retryable() {
+        let cases = [
+            (
+                ProviderError::Ssrf("blocked target".to_owned()),
+                ProviderFailureClass::Blocked,
+            ),
+            (
+                ProviderError::Cancelled("cancelled before send".to_owned()),
+                ProviderFailureClass::Cancelled,
+            ),
+        ];
+        for (error, expected) in cases {
+            let class = ProviderFailureClass::from_provider_error(&error);
+            assert_eq!(class, expected);
+            assert!(!class.is_retryable(), "{error}");
+            let verdict = ProviderFailureVerdict::new(class, None, 1);
+            assert!(!verdict.failure_retryable, "{error}");
+        }
     }
 
     #[test]
@@ -1626,39 +1675,59 @@ mod tests {
     }
 
     #[test]
-    fn advertised_reset_is_not_limited_by_retry_sleep_policy() {
+    fn advertised_reset_is_capped_to_the_retry_after_ceiling() {
         let mut headers = HeaderMap::new();
-        headers.insert(RETRY_AFTER, "172800".parse().unwrap());
         let before = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let reset = advertised_reset_at(&headers).unwrap();
-        assert!(reset >= before.saturating_add(172_799));
-        assert!(reset <= before.saturating_add(172_801));
 
-        let date = OffsetDateTime::now_utc() + time::Duration::seconds(172_800);
+        for extreme in [
+            "172800",
+            "18446744073709551615",
+            "9223372036854775807",
+            "1e300",
+        ] {
+            headers.insert(RETRY_AFTER, extreme.parse().unwrap());
+            let reset = advertised_reset_at(&headers).unwrap();
+            assert!(
+                reset >= before.saturating_add(MAX_ADVERTISED_RETRY_AFTER_SECS - 1),
+                "{extreme}"
+            );
+            assert!(
+                reset <= before.saturating_add(MAX_ADVERTISED_RETRY_AFTER_SECS + 1),
+                "{extreme}"
+            );
+        }
+
+        let date = OffsetDateTime::now_utc() + time::Duration::seconds(1_800);
         headers.insert(RETRY_AFTER, date.format(&Rfc2822).unwrap().parse().unwrap());
         assert_eq!(
             advertised_reset_at(&headers),
             Some(u64::try_from(date.unix_timestamp()).unwrap())
         );
 
-        for unrepresentable in [
-            "1e300",
-            "18446744073709551615",
-            "9223372036854775807",
-            "-1",
-            "NaN",
-            "inf",
-        ] {
-            headers.insert(RETRY_AFTER, unrepresentable.parse().unwrap());
+        let far_date = OffsetDateTime::now_utc() + time::Duration::seconds(172_800);
+        headers.insert(
+            RETRY_AFTER,
+            far_date.format(&Rfc2822).unwrap().parse().unwrap(),
+        );
+        let reset = advertised_reset_at(&headers).unwrap();
+        assert!(reset >= before.saturating_add(MAX_ADVERTISED_RETRY_AFTER_SECS - 1));
+        assert!(reset <= before.saturating_add(MAX_ADVERTISED_RETRY_AFTER_SECS + 1));
+
+        for invalid in ["-1", "NaN", "inf"] {
+            headers.insert(RETRY_AFTER, invalid.parse().unwrap());
             assert_eq!(
                 advertised_reset_at(&headers),
                 None,
-                "unrepresentable Retry-After must not fabricate u64::MAX: {unrepresentable}"
+                "invalid Retry-After must not fabricate a reset: {invalid}"
             );
         }
+
+        let reset = epoch_seconds_after(Duration::from_secs(u64::MAX)).unwrap();
+        assert!(reset >= before.saturating_add(MAX_ADVERTISED_RETRY_AFTER_SECS - 1));
+        assert!(reset <= before.saturating_add(MAX_ADVERTISED_RETRY_AFTER_SECS + 1));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1680,6 +1749,22 @@ mod tests {
         })
         .await;
         assert_eq!(parent.latest_failure().unwrap().failure_attempts, 2);
+    }
+
+    #[test]
+    fn html_retry_after_hint_scans_every_match() {
+        assert_eq!(
+            html_retry_after_hint("x retry-after: abc retry-after: 5"),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn html_retry_after_hint_uses_multibyte_safe_offsets() {
+        assert_eq!(
+            html_retry_after_hint("éé retry-after: bad éé retry-after: 7"),
+            Some(Duration::from_secs(7))
+        );
     }
 
     const CLOUDFLARE_PAGE: &str = "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head>\
@@ -1865,6 +1950,22 @@ mod tests {
             );
             assert!(!state.used());
         }
+    }
+
+    #[test]
+    fn cdn_scan_prefix_preserves_utf8_at_the_limit() {
+        let mut body = String::from("<html><body>cloudflare bad gateway Retry-After: 17 ");
+        let padding = CDN_ERROR_SCAN_LIMIT - body.len() - 1;
+        body.push_str(&" ".repeat(padding));
+        body.push('é');
+        body.push_str("</body></html>");
+
+        assert!(!body.is_char_boundary(CDN_ERROR_SCAN_LIMIT));
+        let prefix = cdn_scan_prefix(&body);
+        assert_eq!(prefix.len(), CDN_ERROR_SCAN_LIMIT - 1);
+        assert!(std::str::from_utf8(prefix.as_bytes()).is_ok());
+        assert!(is_cdn_error_page(502, Some("text/html"), &body));
+        assert_eq!(body_retry_after(&body), Some(Duration::from_secs(17)));
     }
 
     #[test]
