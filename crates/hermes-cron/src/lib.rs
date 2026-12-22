@@ -19,7 +19,7 @@ pub use natural::parse_schedule_input;
 pub use scheduler::{
     CronScheduler, CronSpreadConfig, DEFAULT_JOB_TIMEOUT, JobDispatchResult, JobExecutor,
     JobFuture, MAX_CRON_SPREAD_SECS, MissedRunPolicy, cron_spread_offset_secs, effective_due_at,
-    validate_cron_spread_secs,
+    validate_cron_spread_secs, validate_platform_charset, validate_target_format,
 };
 
 /// Crate version string.

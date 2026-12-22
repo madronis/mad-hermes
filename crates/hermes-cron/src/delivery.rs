@@ -4,7 +4,9 @@
 //! `0600` temp file and `rename`) inside a caller-supplied private `0700`
 //! directory, loads it with a symlink-refusing `O_NOFOLLOW` bounded read, and
 //! deduplicates enqueues by their deterministic `replay_marker` (upstream
-//! `375fa55fd01`) so replayed cron replies stay tagged and idempotent.
+//! `375fa55fd01`) scoped to the `(job_id, platform, target)` routing namespace
+//! so replayed cron replies stay tagged and idempotent without dropping
+//! deliveries that merely share a marker string.
 //! Deliveries run through [`DeliverySink`] implementations with exponential
 //! backoff, a bounded dead-letter list, and strict capacity limits: enqueue
 //! admission reserves failure-metadata headroom below the hard snapshot
@@ -29,7 +31,8 @@ use uuid::Uuid;
 
 use crate::scheduler::{
     MAX_CRON_PLATFORM_BYTES, MAX_CRON_SUMMARY_PRE_REDACT_BYTES, MAX_CRON_TARGET_BYTES,
-    truncate_char_boundary,
+    is_forbidden_format_char, sanitize_redacted_text, validate_platform_charset,
+    validate_target_format,
 };
 
 /// Maximum number of items retained in the active pending queue; new
@@ -102,7 +105,7 @@ pub struct DeliveryItem {
     pub platform: String,
     /// Platform-specific delivery target.
     pub target: String,
-    /// Sanitized message body delivered to the target.
+    /// Redacted and sanitized message body delivered to the target.
     pub payload: String,
     /// Deterministic marker identifying the upstream reply (upstream
     /// `375fa55fd01`); replays enqueue the same marker and are deduplicated.
@@ -375,12 +378,28 @@ struct QueueState {
 }
 
 impl QueueState {
-    /// Whether any pending or dead-lettered item carries `replay_marker`.
-    fn contains_marker(&self, replay_marker: &str) -> bool {
+    /// Whether any pending or dead-lettered item carries `replay_marker` in the
+    /// same `(job_id, platform, target)` routing namespace.
+    ///
+    /// Scoping the marker prevents a colliding or pre-enqueued marker belonging
+    /// to another job, platform, or target from silently suppressing a
+    /// legitimate delivery.
+    fn contains_marker(
+        &self,
+        job_id: &str,
+        platform: &str,
+        target: &str,
+        replay_marker: &str,
+    ) -> bool {
         self.pending
             .iter()
             .chain(self.dead_letters.iter())
-            .any(|item| item.replay_marker == replay_marker)
+            .any(|item| {
+                item.replay_marker == replay_marker
+                    && item.job_id == job_id
+                    && item.platform == platform
+                    && item.target == target
+            })
     }
 }
 
@@ -418,7 +437,8 @@ impl DeliveryQueue {
         })
     }
 
-    /// Add profile-scoped secrets used to redact persisted delivery errors.
+    /// Add profile-scoped secrets used to redact delivery payloads and
+    /// persisted delivery errors.
     #[must_use]
     pub fn with_secret_scope(mut self, secrets: SecretScope) -> Self {
         self.secrets = Some(secrets);
@@ -428,16 +448,23 @@ impl DeliveryQueue {
     /// Enqueue `item` for durable delivery.
     ///
     /// Returns `Ok(false)` when an item with the same `replay_marker` is
-    /// already pending or dead-lettered (idempotent replay, upstream
-    /// `375fa55fd01`). Retry bookkeeping is normalized for fresh items: the
-    /// queue assigns a new `id`, resets `attempts` and `last_error`, clamps
-    /// `max_attempts` into `1..=[MAX_DELIVERY_ATTEMPTS]` (using
-    /// [`DEFAULT_MAX_ATTEMPTS`] for zero), and schedules the first attempt at
-    /// `created_at_epoch_secs`. The payload is sanitized (control characters
-    /// stripped) and oversize payloads, invalid routing fields, and a full
-    /// queue (see [`MAX_PENDING_DELIVERIES`]) are rejected with explicit
-    /// errors instead of silently dropping pending deliveries. Snapshot
-    /// admission also reserves [`FAILURE_METADATA_HEADROOM_BYTES`] below
+    /// already pending or dead-lettered for the same `(job_id, platform,
+    /// target)` routing namespace (idempotent replay, upstream
+    /// `375fa55fd01`). A marker that only collides across a different job,
+    /// platform, or target is admitted as a distinct delivery. Retry
+    /// bookkeeping is normalized for fresh items: the queue assigns a new
+    /// `id`, resets `attempts` and `last_error`, clamps `max_attempts` into
+    /// `1..=[MAX_DELIVERY_ATTEMPTS]` (using [`DEFAULT_MAX_ATTEMPTS`] for
+    /// zero), and schedules the first attempt at `created_at_epoch_secs`.
+    /// The payload is redacted through [`Redactor::redact_text`] (built-in
+    /// credential shapes always, plus profile-scoped secrets when configured)
+    /// before and after control characters are stripped, and only then
+    /// truncated, so credentials never reach the durable snapshot. Oversize
+    /// payloads,
+    /// invalid routing fields, and a full queue (see
+    /// [`MAX_PENDING_DELIVERIES`]) are rejected with explicit errors instead
+    /// of silently dropping pending deliveries. Snapshot admission also
+    /// reserves [`FAILURE_METADATA_HEADROOM_BYTES`] below
     /// [`MAX_DELIVERY_FILE_BYTES`] (see [`MAX_ENQUEUE_SNAPSHOT_BYTES`]) so
     /// later failure metadata stamped on queued items cannot push the
     /// snapshot past the hard limit.
@@ -446,6 +473,8 @@ impl DeliveryQueue {
         validate_identity_field("platform", &item.platform, MAX_CRON_PLATFORM_BYTES)?;
         validate_identity_field("target", &item.target, MAX_CRON_TARGET_BYTES)?;
         validate_identity_field("replay_marker", &item.replay_marker, MAX_DELIVERY_ID_BYTES)?;
+        validate_platform_charset("delivery", &item.platform)?;
+        validate_target_format("delivery", &item.target)?;
         if item.is_reconnect_report {
             validate_bounded_text("run_id", &item.run_id, MAX_DELIVERY_ID_BYTES)?;
         } else {
@@ -456,7 +485,14 @@ impl DeliveryQueue {
                 "delivery payload exceeds maximum length of {MAX_DELIVERY_PAYLOAD_BYTES} bytes"
             )));
         }
-        let payload = sanitize_delivery_text(&item.payload, MAX_DELIVERY_PAYLOAD_BYTES);
+        // Redact before and after control/invisible stripping so a credential
+        // split by a removed character cannot be reassembled into plaintext,
+        // and only truncate after both passes. The payload is already bounded
+        // above, so each pass sees the whole value.
+        let redacted = Redactor::redact_text(&item.payload, self.secrets.as_ref());
+        let cleaned = sanitize_delivery_text(&redacted, redacted.len());
+        let redacted = Redactor::redact_text(&cleaned, self.secrets.as_ref());
+        let payload = sanitize_delivery_text(&redacted, MAX_DELIVERY_PAYLOAD_BYTES);
         let created_at_epoch_secs = item.created_at_epoch_secs;
         let normalized = DeliveryItem {
             id: Uuid::new_v4().to_string(),
@@ -468,7 +504,12 @@ impl DeliveryQueue {
             ..item
         };
         let mut state = self.lock_state()?;
-        if state.contains_marker(&normalized.replay_marker) {
+        if state.contains_marker(
+            &normalized.job_id,
+            &normalized.platform,
+            &normalized.target,
+            &normalized.replay_marker,
+        ) {
             return Ok(false);
         }
         if state.pending.len() >= MAX_PENDING_DELIVERIES {
@@ -631,6 +672,9 @@ impl DeliveryQueue {
             incomplete_deliveries: 0,
             incomplete_attachments: 0,
         };
+        // Backoff stamps are anchored to the caller-supplied `now_epoch_secs`
+        // so deterministic callers and tests observe exact, reproducible
+        // retry instants; ordinary callers pass the current time.
         for item in due {
             match sink.deliver(&item).await {
                 DeliveryOutcome::Delivered
@@ -806,14 +850,14 @@ fn normalize_max_attempts(max_attempts: u32) -> u32 {
     }
 }
 
-/// Strip control characters (mapping `\r`, `\n`, and `\t` to spaces) and
-/// truncate UTF-8-safely at `max_bytes`.
+/// Strip control and invisible characters (mapping `\r`, `\n`, and `\t` to
+/// spaces) and truncate UTF-8-safely at `max_bytes`.
 fn sanitize_delivery_text(raw: &str, max_bytes: usize) -> String {
     let mut cleaned = String::with_capacity(raw.len().min(max_bytes));
     for character in raw.chars() {
         let mapped = match character {
             '\r' | '\n' | '\t' => ' ',
-            other if other.is_control() => continue,
+            other if other.is_control() || is_forbidden_format_char(other) => continue,
             other => other,
         };
         if cleaned.len() + mapped.len_utf8() > max_bytes {
@@ -824,13 +868,17 @@ fn sanitize_delivery_text(raw: &str, max_bytes: usize) -> String {
     cleaned
 }
 
-/// Bound a raw sink error before redaction, then sanitize and truncate it for
-/// persistence as `last_error`. Final truncation still follows redaction so a
-/// credential straddling the persisted byte bound cannot survive as plaintext.
+/// Bound a raw sink error, then sanitize and truncate it for persistence as
+/// `last_error`. Redaction runs before and after control stripping, and final
+/// truncation follows both passes, so neither a control-split credential nor
+/// one straddling the byte bound survives as plaintext.
 fn sanitize_persisted_error(raw_error: &str, secrets: Option<&SecretScope>) -> String {
-    let bounded = truncate_char_boundary(raw_error, MAX_CRON_SUMMARY_PRE_REDACT_BYTES);
-    let redacted = Redactor::redact_text(bounded, secrets);
-    sanitize_delivery_text(&redacted, MAX_DELIVERY_ERROR_BYTES)
+    sanitize_redacted_text(
+        raw_error,
+        secrets,
+        MAX_DELIVERY_ERROR_BYTES,
+        MAX_CRON_SUMMARY_PRE_REDACT_BYTES,
+    )
 }
 
 /// Validate that a required identity field is non-empty, control-character
@@ -867,6 +915,8 @@ fn validate_loaded_item(item: &DeliveryItem) -> HermesResult<()> {
     validate_identity_field("platform", &item.platform, MAX_CRON_PLATFORM_BYTES)?;
     validate_identity_field("target", &item.target, MAX_CRON_TARGET_BYTES)?;
     validate_identity_field("replay_marker", &item.replay_marker, MAX_DELIVERY_ID_BYTES)?;
+    validate_platform_charset("delivery", &item.platform)?;
+    validate_target_format("delivery", &item.target)?;
     if item.is_reconnect_report {
         validate_bounded_text("run_id", &item.run_id, MAX_DELIVERY_ID_BYTES)?;
     } else {
@@ -984,7 +1034,7 @@ fn queue_state_from_snapshot(
         .len()
         .saturating_add(snapshot.dead_letters.len());
     let mut seen_ids: HashSet<&str> = HashSet::with_capacity(total);
-    let mut seen_markers: HashSet<&str> = HashSet::with_capacity(total);
+    let mut seen_markers: HashSet<(&str, &str, &str, &str)> = HashSet::with_capacity(total);
     for item in snapshot.pending.iter().chain(snapshot.dead_letters.iter()) {
         validate_loaded_item(item)?;
         if !seen_ids.insert(item.id.as_str()) {
@@ -994,10 +1044,20 @@ fn queue_state_from_snapshot(
                 state_path.display()
             )));
         }
-        if !seen_markers.insert(item.replay_marker.as_str()) {
+        let marker_key = (
+            item.job_id.as_str(),
+            item.platform.as_str(),
+            item.target.as_str(),
+            item.replay_marker.as_str(),
+        );
+        if !seen_markers.insert(marker_key) {
             return Err(HermesError::Security(format!(
-                "duplicate delivery replay_marker '{}' in {}",
+                "duplicate delivery replay_marker '{}' for job '{}', platform '{}', target '{}' in \
+                 {}",
                 item.replay_marker,
+                item.job_id,
+                item.platform,
+                item.target,
                 state_path.display()
             )));
         }
@@ -1144,6 +1204,8 @@ fn write_snapshot_atomic(path: &Path, bytes: &[u8]) -> HermesResult<()> {
 mod tests {
     use tempfile::tempdir;
 
+    use crate::scheduler::truncate_char_boundary;
+
     use super::*;
 
     fn test_item(job_id: &str, replay_marker: &str, created_at_epoch_secs: i64) -> DeliveryItem {
@@ -1223,7 +1285,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enqueue_deduplicates_by_replay_marker() {
+    async fn enqueue_deduplicates_only_within_the_routing_namespace() {
         let directory = tempdir().unwrap();
         let queue = DeliveryQueue::open(directory.path()).unwrap();
         assert!(queue.enqueue(test_item("job-1", "marker-1", 0)).unwrap());
@@ -1234,7 +1296,8 @@ mod tests {
                 .unwrap()
                 .ino()
         };
-        let replay = test_item("job-2", "marker-1", 100);
+        // Same job, platform, and target: the replay marker deduplicates.
+        let replay = test_item("job-1", "marker-1", 100);
         assert!(!queue.enqueue(replay).unwrap());
         #[cfg(unix)]
         {
@@ -1247,16 +1310,29 @@ mod tests {
                 "duplicate enqueue must not rewrite snapshot"
             );
         }
+        // The same marker from another job, platform, or target is a distinct
+        // delivery and must not be silently dropped.
+        assert!(queue.enqueue(test_item("job-2", "marker-1", 0)).unwrap());
+        let mut other_platform = test_item("job-1", "marker-1", 0);
+        other_platform.platform = "other".to_owned();
+        assert!(queue.enqueue(other_platform).unwrap());
+        let mut other_target = test_item("job-1", "marker-1", 0);
+        other_target.target = "sess-2".to_owned();
+        assert!(queue.enqueue(other_target).unwrap());
         assert!(queue.enqueue(test_item("job-3", "marker-3", 0)).unwrap());
         let status = queue.status().unwrap();
-        assert_eq!(status.pending, 2);
+        assert_eq!(status.pending, 5);
         let pending = queue.pending().unwrap();
         assert_eq!(pending[0].job_id, "job-1");
-        assert_eq!(pending[1].job_id, "job-3");
+        assert_eq!(pending[0].target, "sess-1");
+        assert_eq!(pending[1].job_id, "job-2");
+        assert_eq!(pending[2].platform, "other");
+        assert_eq!(pending[3].target, "sess-2");
+        assert_eq!(pending[4].job_id, "job-3");
     }
 
     #[tokio::test]
-    async fn dead_lettered_markers_stay_deduplicated() {
+    async fn dead_lettered_markers_stay_scoped_to_the_routing_namespace() {
         let directory = tempdir().unwrap();
         let queue = DeliveryQueue::open(directory.path()).unwrap();
         assert!(queue.enqueue(test_item("job-1", "marker-1", 0)).unwrap());
@@ -1265,8 +1341,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.dead_lettered, 1);
-        assert!(!queue.enqueue(test_item("job-2", "marker-1", 50)).unwrap());
-        assert_eq!(queue.status().unwrap().pending, 0);
+        // A dead-lettered marker still deduplicates the same job/platform/target.
+        assert!(!queue.enqueue(test_item("job-1", "marker-1", 50)).unwrap());
+        // A different job using the same marker is a distinct delivery.
+        assert!(queue.enqueue(test_item("job-2", "marker-1", 50)).unwrap());
+        assert_eq!(queue.status().unwrap().pending, 1);
     }
 
     #[test]
@@ -1311,6 +1390,110 @@ mod tests {
             "unexpected error: {error:?}"
         );
         assert_eq!(queue.status().unwrap().pending, 0);
+    }
+
+    #[tokio::test]
+    async fn enqueue_redacts_builtin_credentials_without_secret_scope() {
+        let directory = tempdir().unwrap();
+        let queue = DeliveryQueue::open(directory.path()).unwrap();
+        let slack_token = concat!("xoxb-", "123456789-AbCdEfGhIjKlMnOp");
+        let sk_token = concat!("sk-", "live-0123456789abcdef");
+        let mut item = test_item("job-1", "marker-1", 0);
+        item.payload =
+            format!("slack {slack_token} bearer AbCdEfGhIjKlMnOpQrStUv api_key {sk_token}");
+
+        assert!(queue.enqueue(item).unwrap());
+
+        let pending = queue.pending().unwrap();
+        let payload = &pending[0].payload;
+        for credential in [slack_token, sk_token, "AbCdEfGhIjKlMnOpQrStUv"] {
+            assert!(
+                !payload.contains(credential),
+                "credential survived enqueue redaction: {credential}"
+            );
+        }
+        assert!(payload.contains("[REDACTED]"));
+        let raw = std::fs::read_to_string(directory.path().join(STATE_FILE_NAME)).unwrap();
+        for credential in [slack_token, sk_token, "AbCdEfGhIjKlMnOpQrStUv"] {
+            assert!(
+                !raw.contains(credential),
+                "credential persisted to delivery-queue.json: {credential}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_redacts_profile_and_boundary_payload_secrets_before_persistence() {
+        let directory = tempdir().unwrap();
+        let custom_secret = "payload-profile-secret";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("PAYLOAD_SECRET", custom_secret).unwrap();
+        let queue = DeliveryQueue::open(directory.path())
+            .unwrap()
+            .with_secret_scope(secrets);
+        let gh_token = concat!("ghp_", "AbCdEfGhIjKlMnOpQrStUv");
+
+        let mut custom_item = test_item("job-1", "marker-1", 0);
+        custom_item.payload = format!("profile value {custom_secret} tail");
+        assert!(queue.enqueue(custom_item).unwrap());
+
+        // A credential ending exactly on the payload bound must be redacted
+        // before truncation rather than persisted in plaintext.
+        let mut boundary_item = test_item("job-2", "marker-2", 0);
+        let mut boundary_payload = "x".repeat(MAX_DELIVERY_PAYLOAD_BYTES - gh_token.len());
+        boundary_payload.push_str(gh_token);
+        assert_eq!(boundary_payload.len(), MAX_DELIVERY_PAYLOAD_BYTES);
+        boundary_item.payload = boundary_payload;
+        assert!(queue.enqueue(boundary_item).unwrap());
+
+        let pending = queue.pending().unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(!pending[0].payload.contains(custom_secret));
+        assert!(pending[0].payload.contains("[REDACTED]"));
+        assert!(!pending[1].payload.contains(gh_token));
+        assert!(pending[1].payload.contains("[REDACTED]"));
+        assert!(pending[1].payload.len() <= MAX_DELIVERY_PAYLOAD_BYTES);
+
+        let raw = std::fs::read_to_string(directory.path().join(STATE_FILE_NAME)).unwrap();
+        assert!(
+            !raw.contains(custom_secret),
+            "profile secret persisted to delivery-queue.json"
+        );
+        assert!(
+            !raw.contains(gh_token),
+            "boundary credential persisted to delivery-queue.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn enqueue_redacts_secrets_split_by_removed_control_characters() {
+        let directory = tempdir().unwrap();
+        let custom_secret = "payload-profile-secret";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("PAYLOAD_SECRET", custom_secret).unwrap();
+        let queue = DeliveryQueue::open(directory.path())
+            .unwrap()
+            .with_secret_scope(secrets);
+
+        let mut profile_item = test_item("job-1", "marker-1", 0);
+        profile_item.payload = "payload-profile-\0secret".to_owned();
+        assert!(queue.enqueue(profile_item).unwrap());
+
+        let mut builtin_item = test_item("job-2", "marker-2", 0);
+        builtin_item.payload = concat!("sk-", "\0", "0123456789abcdef").to_owned();
+        assert!(queue.enqueue(builtin_item).unwrap());
+
+        let pending = queue.pending().unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(!pending[0].payload.contains(custom_secret));
+        assert!(pending[0].payload.contains("[REDACTED]"));
+        assert!(!pending[1].payload.contains("sk-"));
+        assert!(!pending[1].payload.contains("0123456789abcdef"));
+        assert!(pending[1].payload.contains("[REDACTED]"));
+
+        let raw = std::fs::read_to_string(directory.path().join(STATE_FILE_NAME)).unwrap();
+        assert!(!raw.contains(custom_secret));
+        assert!(!raw.contains("sk-0123456789abcdef"));
     }
 
     #[test]
@@ -1465,8 +1648,8 @@ mod tests {
         std::fs::write(&state_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
         let queue = DeliveryQueue::open(directory.path()).unwrap();
         assert_eq!(queue.status().unwrap().dead_lettered, MAX_DEAD_LETTERS);
-        // Dead-lettered replay markers still deduplicate enqueue.
-        assert!(!queue.enqueue(test_item("job-x", "marker-0", 0)).unwrap());
+        // Dead-lettered replay markers still deduplicate the same routing scope.
+        assert!(!queue.enqueue(test_item("job-dead", "marker-0", 0)).unwrap());
         assert!(
             queue
                 .enqueue(test_item("job-new", "marker-new", 0))
@@ -1636,13 +1819,19 @@ mod tests {
             Err(HermesError::Security(_))
         ));
 
-        // Duplicate `replay_marker` across pending and dead_letters is rejected.
+        // Duplicate `replay_marker` within one routing namespace is rejected.
         let c = test_item("job-1", "dup-marker", 0);
-        let d = test_item("job-2", "dup-marker", 0);
+        let d = test_item("job-1", "dup-marker", 0);
         assert!(matches!(
             write_and_open(vec![c], vec![d]),
             Err(HermesError::Security(_))
         ));
+
+        // The same marker under a different job/platform/target is a distinct
+        // namespace and reloads cleanly instead of being treated as duplicate.
+        let first_scoped = test_item("job-1", "dup-marker", 0);
+        let second_scoped = test_item("job-2", "dup-marker", 0);
+        assert!(write_and_open(vec![first_scoped], vec![second_scoped]).is_ok());
 
         // Reconnect reports with an empty `run_id` remain accepted on load.
         let mut reconnect = test_item("job-r", "m-r", 0);

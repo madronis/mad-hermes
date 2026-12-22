@@ -45,11 +45,26 @@ pub const MAX_CRON_PROMPT_BYTES: usize = 8192;
 /// Maximum byte length of a sanitized cron run summary.
 pub const MAX_CRON_SUMMARY_BYTES: usize = 4096;
 
+/// Maximum byte length of sanitized scheduler log text.
+pub const MAX_CRON_LOG_TEXT_BYTES: usize = 8192;
+
 /// Maximum byte length of a cron run summary before redaction.
 ///
-/// Larger executor output is truncated at a UTF-8 character boundary before
-/// redaction so multi-megabyte summaries cannot exhaust CPU or memory.
+/// Larger executor output is bounded at a UTF-8 character boundary before
+/// redaction so multi-megabyte summaries cannot exhaust CPU or memory. A
+/// dynamic lookahead window covers the longest scoped secret, so a credential
+/// straddling the bound is still seen whole by the redactor.
 pub const MAX_CRON_SUMMARY_PRE_REDACT_BYTES: usize = 64 * 1024;
+
+/// Minimum lookahead past a pre-redaction bound for built-in credential shapes.
+const MIN_SECRET_LOOKAHEAD_BYTES: usize = 4096;
+
+/// Upper bound on the dynamic lookahead so an enormous scope cannot exhaust
+/// memory during redaction.
+const MAX_SECRET_LOOKAHEAD_BYTES: usize = 256 * 1024;
+
+/// Upper bound on raw bytes scanned while stripping controls before redaction.
+const MAX_REDACTION_RAW_SCAN_BYTES: usize = 1024 * 1024;
 
 /// Upper bound for the scheduler poll interval (24 hours).
 pub const MAX_POLL_INTERVAL: Duration = Duration::from_hours(24);
@@ -62,7 +77,9 @@ const MIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const INITIAL_TICK_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_TICK_BACKOFF: Duration = Duration::from_secs(60);
 const CANCEL_SETTLE_GRACE: Duration = Duration::from_millis(200);
-const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(2);
+// Keep two seconds of headroom beyond the cancel-settle window so a cancelled
+// task can finish its blocking store persistence before the drain aborts it.
+const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_millis(2_200);
 
 /// Future returned by a [`JobExecutor`].
 pub type JobFuture<'a> = Pin<Box<dyn Future<Output = HermesResult<JobDispatchResult>> + Send + 'a>>;
@@ -243,6 +260,13 @@ impl CronScheduler {
     }
 
     /// Validate and persist a new enabled cron job.
+    ///
+    /// Authorization note: [`CronJobRecord`] carries no session or origin
+    /// identifier, so this scheduler-level CRUD method cannot scope access on
+    /// its own. Callers must enforce session/origin authorization at the
+    /// gateway or tool boundary before invoking it (the cron tool, for
+    /// example, binds every job to the caller's session target and rejects
+    /// subagent mutations).
     pub fn create_job(
         &self,
         name: &str,
@@ -281,6 +305,7 @@ impl CronScheduler {
                 "cron job prompt exceeds maximum length of {MAX_CRON_PROMPT_BYTES} bytes"
             )));
         }
+        validate_prompt_text(prompt)?;
         if platform.trim().is_empty() {
             return Err(HermesError::Validation(
                 "cron job platform must not be empty".to_owned(),
@@ -296,23 +321,31 @@ impl CronScheduler {
                 "cron job platform must not contain control characters".to_owned(),
             ));
         }
-        if let Some(target) = target.as_deref() {
-            if target.trim().is_empty() {
-                return Err(HermesError::Validation(
-                    "cron job target must not be empty".to_owned(),
-                ));
+        let platform = platform.trim();
+        validate_platform_charset("cron job", platform)?;
+        let target = match target {
+            Some(target) => {
+                if target.trim().is_empty() {
+                    return Err(HermesError::Validation(
+                        "cron job target must not be empty".to_owned(),
+                    ));
+                }
+                if target.len() > MAX_CRON_TARGET_BYTES {
+                    return Err(HermesError::Validation(format!(
+                        "cron job target exceeds maximum length of {MAX_CRON_TARGET_BYTES} bytes"
+                    )));
+                }
+                if target.chars().any(char::is_control) {
+                    return Err(HermesError::Validation(
+                        "cron job target must not contain control characters".to_owned(),
+                    ));
+                }
+                let trimmed = target.trim();
+                validate_target_format("cron job", trimmed)?;
+                Some(trimmed.to_owned())
             }
-            if target.len() > MAX_CRON_TARGET_BYTES {
-                return Err(HermesError::Validation(format!(
-                    "cron job target exceeds maximum length of {MAX_CRON_TARGET_BYTES} bytes"
-                )));
-            }
-            if target.chars().any(char::is_control) {
-                return Err(HermesError::Validation(
-                    "cron job target must not contain control characters".to_owned(),
-                ));
-            }
-        }
+            None => None,
+        };
 
         let schedule = parse_schedule_input(schedule)?;
         if schedule.len() > MAX_CRON_SCHEDULE_BYTES {
@@ -330,7 +363,7 @@ impl CronScheduler {
             name: name.trim().to_owned(),
             schedule,
             prompt: prompt.to_owned(),
-            platform: platform.trim().to_owned(),
+            platform: platform.to_owned(),
             target,
             enabled: true,
             next_run_at: Some(next_run_at),
@@ -354,6 +387,10 @@ impl CronScheduler {
     /// leaves its existing schedule intact. Lookup, update, and final reload
     /// are serialized with deletion by `delivery_delete_lock` so stale job
     /// snapshots cannot overwrite a concurrent mutation.
+    ///
+    /// Authorization note: job records carry no session/origin identifier, so
+    /// callers must enforce session/origin authorization at the gateway or tool
+    /// boundary before mutating a job.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> HermesResult<CronJobRecord> {
         let _mutation_guard = lock_mutex(&self.delivery_delete_lock);
         let job = self.get_job(id)?;
@@ -389,12 +426,20 @@ impl CronScheduler {
     /// recorded and its delivery enqueued. The lock is held only around the
     /// fast synchronous store delete and never together with `create_lock`
     /// or `in_flight_jobs`.
+    ///
+    /// Authorization note: job records carry no session/origin identifier, so
+    /// callers must enforce session/origin authorization at the gateway or tool
+    /// boundary before deleting a job.
     pub fn delete_job(&self, id: &str) -> HermesResult<bool> {
         let _delete_guard = lock_mutex(&self.delivery_delete_lock);
         self.store.delete_cron_job(id)
     }
 
     /// List all persisted jobs, including paused jobs.
+    ///
+    /// Authorization note: this returns every stored job regardless of session
+    /// or origin. Callers must filter or authorize results at the gateway or
+    /// tool boundary.
     pub fn list_jobs(&self) -> HermesResult<Vec<CronJobRecord>> {
         self.store.list_cron_jobs()
     }
@@ -553,7 +598,7 @@ impl CronScheduler {
         {
             let event = serde_json::json!({
                 "event": "cron_run_skipped",
-                "job_id": job_id,
+                "job_id": redact_log_text(job_id, self.secrets.as_ref()),
                 "scheduled_at": format_time(scheduled_at),
                 "next_run_at": format_time(next_run_at),
             });
@@ -764,6 +809,10 @@ impl CronScheduler {
     ///
     /// A manual run updates execution metadata but preserves the periodic
     /// `next_run_at` value.
+    ///
+    /// Authorization note: job records carry no session/origin identifier, so
+    /// callers must enforce session/origin authorization at the gateway or tool
+    /// boundary before running a job manually.
     pub async fn run_job_now(
         &self,
         id: &str,
@@ -936,11 +985,14 @@ impl CronScheduler {
         raw_summary: &str,
     ) -> HermesResult<Option<CronRunRecord>> {
         let scheduled_at = job.next_run_at.ok_or_else(|| {
-            HermesError::Storage(format!("cron job '{}' has no occurrence to fail", job.id))
+            HermesError::Storage(format!(
+                "cron job '{}' has no occurrence to fail",
+                redact_log_text(&job.id, self.secrets.as_ref())
+            ))
         })?;
         let summary = self.sanitize_summary(raw_summary);
         tracing::warn!(
-            job_id = %job.id,
+            job_id = %redact_log_text(&job.id, self.secrets.as_ref()),
             job_name = %redact_log_text(&job.name, self.secrets.as_ref()),
             reason = %summary,
             "cron job has an unusable stored schedule"
@@ -976,9 +1028,9 @@ impl CronScheduler {
         let secrets = self.secrets.as_ref();
         let started = serde_json::json!({
             "event": "cron_run_started",
-            "job_id": &job.id,
+            "job_id": redact_log_text(&job.id, secrets),
             "job_name": redact_log_text(&job.name, secrets),
-            "platform": &job.platform,
+            "platform": redact_log_text(&job.platform, secrets),
             "target": job.target.as_deref().map(|target| redact_log_text(target, secrets)),
             "started_at": format_time(now),
         });
@@ -1039,6 +1091,7 @@ impl CronScheduler {
         };
         let to_store = duplicate_run(&run);
         let liveness_job_id = job.id.clone();
+        let delivery_job_id = job.id.clone();
         let delivery_queue = self.delivery_queue.clone();
         let delivery_delete_lock = Arc::clone(&self.delivery_delete_lock);
         let recorded = run_blocking_store(&self.store, move |store| {
@@ -1070,15 +1123,25 @@ impl CronScheduler {
             };
             let mut delivered_run = duplicate_run(&to_store);
             delivered_run.id = run_id;
+            // Build the outbound delivery from the freshly re-read job rather
+            // than the pre-execution snapshot, so a routing update that landed
+            // while the job ran is honored. Only a still-present, enabled job
+            // is deliverable; a failed re-read simply skips delivery instead of
+            // failing the already-recorded run.
             let delivery = delivery_queue.as_ref().and_then(|queue| {
-                build_run_delivery(&job, &delivered_run).map(|item| queue.enqueue(item))
+                match store.get_cron_job(&delivery_job_id) {
+                    Ok(Some(current)) if current.enabled => {
+                        build_run_delivery(&current, &delivered_run).map(|item| queue.enqueue(item))
+                    }
+                    Ok(_) | Err(_) => None,
+                }
             });
             Ok(PostExecutionOutcome::Persisted { run_id, delivery })
         })
         .await?;
         let PostExecutionOutcome::Persisted { run_id, delivery } = recorded else {
             tracing::info!(
-                job_id = %run.job_id,
+                job_id = %redact_log_text(&run.job_id, secrets),
                 status = %run.status,
                 "cron job was deleted, paused, or superseded while in flight; skipping run persistence"
             );
@@ -1087,17 +1150,17 @@ impl CronScheduler {
         run.id = run_id;
         match delivery {
             Some(Ok(true)) => tracing::debug!(
-                job_id = %run.job_id,
+                job_id = %redact_log_text(&run.job_id, secrets),
                 run_id = %run.id,
                 "cron run delivery enqueued"
             ),
             Some(Ok(false)) => tracing::debug!(
-                job_id = %run.job_id,
+                job_id = %redact_log_text(&run.job_id, secrets),
                 run_id = %run.id,
                 "cron run delivery already queued"
             ),
             Some(Err(error)) => tracing::warn!(
-                job_id = %run.job_id,
+                job_id = %redact_log_text(&run.job_id, secrets),
                 run_id = %run.id,
                 error = %redact_log_text(&error.to_string(), secrets),
                 "cron run delivery enqueue failed"
@@ -1108,7 +1171,7 @@ impl CronScheduler {
         let finished = serde_json::json!({
             "event": "cron_run_finished",
             "run_id": run.id,
-            "job_id": &run.job_id,
+            "job_id": redact_log_text(&run.job_id, secrets),
             "status": &run.status,
             "summary": &run.summary,
             "finished_at": run.finished_at.map(format_time),
@@ -1448,21 +1511,84 @@ fn format_time(value: OffsetDateTime) -> String {
 }
 
 fn sanitize_summary(raw: &str, secrets: Option<&SecretScope>) -> String {
-    let bounded = truncate_char_boundary(raw, MAX_CRON_SUMMARY_PRE_REDACT_BYTES);
-    let redacted = Redactor::redact_text(bounded, secrets);
-    let mut cleaned = String::with_capacity(redacted.len().min(MAX_CRON_SUMMARY_BYTES));
-    for ch in redacted.chars() {
-        let mapped = match ch {
+    sanitize_redacted_text(
+        raw,
+        secrets,
+        MAX_CRON_SUMMARY_BYTES,
+        MAX_CRON_SUMMARY_PRE_REDACT_BYTES,
+    )
+}
+
+/// Return the lookahead needed to keep the longest scoped secret whole across
+/// a pre-redaction bound, with the built-in-shape floor and a memory-safe cap.
+fn redaction_lookahead(secrets: Option<&SecretScope>) -> usize {
+    secrets
+        .map_or(0, SecretScope::max_secret_len)
+        .clamp(MIN_SECRET_LOOKAHEAD_BYTES, MAX_SECRET_LOOKAHEAD_BYTES)
+}
+
+/// Strip control, bidi, and invisible characters while collecting at most
+/// `max_bytes` visible bytes. Returns the cleaned prefix and whether more
+/// visible input remained beyond it.
+fn collect_visible_text(raw: &str, max_bytes: usize) -> (String, bool) {
+    let mut cleaned = String::with_capacity(raw.len().min(max_bytes));
+    for character in raw.chars() {
+        let mapped = match character {
             '\r' | '\n' | '\t' => ' ',
-            other if other.is_control() => continue,
+            other if other.is_control() || is_forbidden_format_char(other) => continue,
             other => other,
         };
-        if cleaned.len() + mapped.len_utf8() > MAX_CRON_SUMMARY_BYTES {
-            break;
+        if cleaned.len() + mapped.len_utf8() > max_bytes {
+            return (cleaned, true);
         }
         cleaned.push(mapped);
     }
-    cleaned
+    (cleaned, false)
+}
+
+/// Redact, strip controls/invisibles, and redact again before applying the
+/// final cap.
+///
+/// The cleanup is performed before the final truncation so leading controls
+/// cannot consume the output budget. When the raw or visible input had to be
+/// bounded, the trailing lookahead-sized suffix is discarded so a credential
+/// straddling the pre-redaction cliff can never reach the returned string.
+/// If a scoped secret is longer than the bounded lookahead and the input was
+/// truncated, the result fails closed because no whole-secret window fits.
+pub(crate) fn sanitize_redacted_text(
+    raw: &str,
+    secrets: Option<&SecretScope>,
+    final_cap: usize,
+    pre_redact_cap: usize,
+) -> String {
+    let max_secret_len = secrets.map_or(0, SecretScope::max_secret_len);
+    let lookahead = redaction_lookahead(secrets);
+    let effective_pre_cap = pre_redact_cap.max(final_cap.saturating_add(lookahead));
+    let scan_cap = effective_pre_cap.max(MAX_REDACTION_RAW_SCAN_BYTES);
+    let raw_truncated = raw.len() > scan_cap;
+    let raw_prefix = truncate_char_boundary(raw, scan_cap);
+    // Pass 1 catches credentials whose own body contains characters that the
+    // cleanup would otherwise normalize away.
+    let pre_redacted = Redactor::redact_text(raw_prefix, secrets);
+    let (cleaned, clean_truncated) =
+        collect_visible_text(&pre_redacted, final_cap.saturating_add(lookahead));
+    if (raw_truncated || clean_truncated) && max_secret_len > lookahead {
+        // The longest scoped secret cannot fit inside the lookahead window, so
+        // a truncated prefix could contain an unredactable secret fragment.
+        return truncate_char_boundary("[REDACTED]", final_cap).to_owned();
+    }
+    // Pass 2 catches credentials that only became contiguous after cleanup.
+    // It sees the whole collected prefix so a credential starting before the
+    // safe region is redacted even when its tail crosses into the lookahead.
+    let redacted = Redactor::redact_text(&cleaned, secrets);
+    let output_cap = if raw_truncated || clean_truncated {
+        // A partially collected credential can only be a trailing prefix, so
+        // discard the lookahead-sized suffix after redaction as well.
+        final_cap.min(redacted.len().saturating_sub(lookahead))
+    } else {
+        final_cap
+    };
+    truncate_char_boundary(&redacted, output_cap).to_owned()
 }
 
 /// Truncate `value` to at most `max_bytes` without splitting a UTF-8 character.
@@ -1474,20 +1600,102 @@ pub(crate) fn truncate_char_boundary(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
-/// Redact `text` for structured tracing fields and strip ASCII control
-/// characters (`\r`, `\n`, tabs, and other non-printables) so secrets never
-/// reach logs and log-injection payloads cannot forge additional log lines.
-fn redact_log_text(text: &str, secrets: Option<&SecretScope>) -> String {
-    let redacted = Redactor::redact_text(text, secrets);
-    let mut cleaned = String::with_capacity(redacted.len());
-    for ch in redacted.chars() {
-        match ch {
-            '\r' | '\n' | '\t' => cleaned.push(' '),
-            ch if ch.is_control() => {}
-            ch => cleaned.push(ch),
-        }
+/// Whether `character` is a Unicode bidi control or line-separator formatting
+/// character that can visually reorder or split routing and log text.
+pub(crate) fn is_forbidden_format_char(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+/// Validate that a platform label uses only a safe identifier character set:
+/// ASCII letters and digits plus `-`, `_`, and `.`, without `..`.
+pub fn validate_platform_charset(label: &str, platform: &str) -> HermesResult<()> {
+    let unsafe_character = platform.chars().any(|character| {
+        !character.is_ascii_alphanumeric() && !matches!(character, '-' | '_' | '.')
+    });
+    if unsafe_character || platform.contains("..") {
+        return Err(HermesError::Validation(format!(
+            "{label} platform must contain only ASCII letters, digits, '-', '_', and '.', and must \
+             not contain '..'"
+        )));
     }
-    cleaned
+    Ok(())
+}
+
+/// Validate that a delivery target has no control or Unicode formatting
+/// characters and no path-traversal sequences.
+///
+/// Common routing targets such as Slack channel IDs (`C123`), Telegram chat IDs
+/// (`-100123`), Matrix room IDs (`!room:server.org`), and email-like or chat
+/// identifiers intentionally remain valid.
+pub fn validate_target_format(label: &str, target: &str) -> HermesResult<()> {
+    if target
+        .chars()
+        .any(|character| character.is_control() || is_forbidden_format_char(character))
+    {
+        return Err(HermesError::Validation(format!(
+            "{label} target must not contain control or Unicode formatting characters"
+        )));
+    }
+    if target.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(HermesError::Validation(format!(
+            "{label} target must not contain path traversal sequences"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject prompt text carrying non-whitespace control characters or Unicode
+/// bidi formatting characters while permitting ordinary `\t`, `\n`, and `\r`.
+fn validate_prompt_text(prompt: &str) -> HermesResult<()> {
+    let forbidden_control = prompt.chars().any(|character| {
+        matches!(
+            character,
+            '\u{0000}'..='\u{0008}'
+                | '\u{000b}'
+                | '\u{000c}'
+                | '\u{000e}'..='\u{001f}'
+                | '\u{007f}'
+                | '\u{0080}'..='\u{009f}'
+        )
+    });
+    if forbidden_control {
+        return Err(HermesError::Validation(
+            "cron job prompt must not contain control characters".to_owned(),
+        ));
+    }
+    if prompt.chars().any(is_forbidden_format_char) {
+        return Err(HermesError::Validation(
+            "cron job prompt must not contain Unicode bidi or formatting characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Redact `text` for structured tracing fields and strip control or Unicode
+/// bidi/line-separator characters (`\r`, `\n`, tabs, other non-printables, and
+/// bidi overrides) so secrets never reach logs and log-injection payloads
+/// cannot forge or reorder log lines. Input is capped before redaction so an
+/// oversized field cannot exhaust CPU or memory.
+fn redact_log_text(text: &str, secrets: Option<&SecretScope>) -> String {
+    sanitize_redacted_text(
+        text,
+        secrets,
+        MAX_CRON_LOG_TEXT_BYTES,
+        MAX_CRON_SUMMARY_PRE_REDACT_BYTES,
+    )
 }
 
 #[derive(Default)]
@@ -2827,6 +3035,118 @@ mod tests {
     }
 
     #[test]
+    fn create_job_trims_target_and_accepts_common_routing_targets() {
+        let (scheduler, _store) = test_scheduler(2, MissedRunPolicy::RunOnce);
+        let targets = [
+            "C123",
+            "-100123",
+            "!room:server.org",
+            "user@example.com",
+            "12345",
+        ];
+        for (index, target) in targets.iter().enumerate() {
+            let job = scheduler
+                .create_job(
+                    &format!("target-{index}"),
+                    "* * * * *",
+                    "work",
+                    "telegram",
+                    Some(format!("  {target}  ")),
+                )
+                .unwrap();
+            assert_eq!(job.target.as_deref(), Some(*target));
+        }
+        assert_eq!(scheduler.list_jobs().unwrap().len(), targets.len());
+    }
+
+    #[test]
+    fn create_job_rejects_unsafe_platform_characters() {
+        let (scheduler, _store) = test_scheduler(2, MissedRunPolicy::RunOnce);
+        for platform in [
+            "bad platform",
+            "bad:platform",
+            "bad@platform",
+            "bad/platform",
+            "bad\\platform",
+            "bad..platform",
+        ] {
+            assert!(
+                matches!(
+                    scheduler.create_job("ok", "* * * * *", "work", platform, None),
+                    Err(HermesError::Validation(_))
+                ),
+                "expected unsafe platform rejection for {platform:?}"
+            );
+        }
+        assert!(scheduler.list_jobs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_job_rejects_target_bidi_format_and_path_traversal() {
+        let (scheduler, _store) = test_scheduler(2, MissedRunPolicy::RunOnce);
+        for target in [
+            "bad\u{202e}target",
+            "bad\u{200b}target",
+            "bad\u{2028}target",
+            "bad\u{2060}target",
+            "bad\u{206a}target",
+            "bad\u{206f}target",
+            "sk-\u{206a}0123456789abcdef",
+            "bad\u{e0001}target",
+            "path/../escape",
+            "path\\..\\escape",
+            "..",
+            "path/..",
+            "path\\..",
+            "../x",
+        ] {
+            assert!(
+                matches!(
+                    scheduler.create_job(
+                        "ok",
+                        "* * * * *",
+                        "work",
+                        "test",
+                        Some(target.to_owned())
+                    ),
+                    Err(HermesError::Validation(_))
+                ),
+                "expected unsafe target rejection for {target:?}"
+            );
+        }
+        assert!(scheduler.list_jobs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_job_rejects_control_and_bidi_prompt_but_allows_whitespace() {
+        let (scheduler, _store) = test_scheduler(2, MissedRunPolicy::RunOnce);
+        for prompt in [
+            "bad\u{0007}prompt",
+            "bad\u{000b}prompt",
+            "bad\u{202e}prompt",
+        ] {
+            assert!(
+                matches!(
+                    scheduler.create_job("ok", "* * * * *", prompt, "test", None),
+                    Err(HermesError::Validation(_))
+                ),
+                "expected unsafe prompt rejection for {prompt:?}"
+            );
+        }
+        assert!(
+            scheduler
+                .create_job(
+                    "ok",
+                    "* * * * *",
+                    "line one\nline two\tindented\r",
+                    "test",
+                    None
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn create_job_rejects_oversized_fields() {
         let (scheduler, _store) = test_scheduler(2, MissedRunPolicy::RunOnce);
         let long_name = "a".repeat(MAX_CRON_NAME_BYTES + 1);
@@ -3031,6 +3351,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn record_schedule_failure_fails_closed_for_a_secret_larger_than_lookahead() {
+        let secret = "sss".repeat(100_000);
+        let raw = "sss\0\0\0\0\0\0\0\0".repeat(100_000);
+        let directory = tempdir().unwrap();
+        let mut secrets = SecretScope::load(&directory.path().join(".env"), false).unwrap();
+        secrets.set("HUGE_SCHED_SECRET", secret.clone()).unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let scheduler = CronScheduler::new(store.clone(), 1, MissedRunPolicy::RunOnce)
+            .unwrap()
+            .with_secret_scope(secrets);
+        let now = utc(2026, 12, 12, 10, 0);
+        let mut job = create_job(&scheduler, "huge-sched", "* * * * *");
+        job.next_run_at = Some(now);
+        store.upsert_cron_job(&job).unwrap();
+
+        let run = scheduler
+            .record_schedule_failure(&job, now, &raw)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.summary, "[REDACTED]");
+        assert!(!run.summary.contains(&secret[..64]));
+        assert_eq!(
+            store.list_cron_runs(&job.id, 1).unwrap()[0].summary,
+            "[REDACTED]"
+        );
+    }
+
     #[test]
     fn redact_log_text_redacts_job_name_secrets_and_control_characters() {
         let directory = tempdir().unwrap();
@@ -3178,6 +3527,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delivery_uses_freshly_reread_job_target_after_in_flight_update() {
+        let directory = tempdir().unwrap();
+        let queue = Arc::new(DeliveryQueue::open(directory.path()).unwrap());
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let scheduler = Arc::new(
+            CronScheduler::new(store.clone(), 1, MissedRunPolicy::RunOnce)
+                .unwrap()
+                .with_delivery_queue(Arc::clone(&queue)),
+        );
+        let now = utc(2026, 12, 12, 10, 0);
+        let mut job = create_job(&scheduler, "retarget", "* * * * *");
+        job.target = Some("sess-old".to_owned());
+        store.upsert_cron_job(&job).unwrap();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let executor = {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            move |_job: CronJobRecord| -> JobFuture<'static> {
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(JobDispatchResult {
+                        ok: true,
+                        summary: "retargeted".to_owned(),
+                    })
+                })
+            }
+        };
+        let handle = tokio::spawn({
+            let scheduler = Arc::clone(&scheduler);
+            let id = job.id.clone();
+            async move { scheduler.run_job_now(&id, now, &executor).await }
+        });
+        timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+
+        let mut updated = store.get_cron_job(&job.id).unwrap().unwrap();
+        updated.target = Some("sess-new".to_owned());
+        store.upsert_cron_job(&updated).unwrap();
+
+        release.notify_one();
+        let run = timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "success");
+        let pending = queue.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].target, "sess-new");
+    }
+
+    #[tokio::test]
     async fn delivery_enqueue_failure_does_not_fail_the_run() {
         let directory = tempdir().unwrap();
         let queue = Arc::new(DeliveryQueue::open(directory.path()).unwrap());
@@ -3270,6 +3677,197 @@ mod tests {
         assert!(!sanitized.contains(token));
         assert!(sanitized.contains("[REDACTED]"));
         assert!(!sanitized.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn sanitize_summary_redacts_a_secret_straddling_the_summary_bound() {
+        let token = concat!("ghp_", "AbCdEfGhIjKlMnOpQrStUv");
+        let mut raw = "a".repeat(MAX_CRON_SUMMARY_BYTES - 5);
+        raw.push_str(token);
+        raw.push_str(&"b".repeat(128));
+
+        let sanitized = sanitize_summary(&raw, None);
+
+        assert!(sanitized.len() <= MAX_CRON_SUMMARY_BYTES);
+        assert!(!sanitized.contains(token));
+        assert!(!sanitized.contains("ghp_"));
+    }
+
+    #[test]
+    fn sanitize_summary_redacts_a_secret_straddling_the_pre_redact_bound() {
+        let token = concat!("sk-", "0123456789abcdef");
+        let mut raw = "a".repeat(MAX_CRON_SUMMARY_PRE_REDACT_BYTES - 5);
+        raw.push_str(token);
+        raw.push_str(&"b".repeat(256));
+
+        let sanitized = sanitize_summary(&raw, None);
+
+        assert!(sanitized.len() <= MAX_CRON_SUMMARY_BYTES);
+        assert!(!sanitized.contains(token));
+        assert!(!sanitized.contains("sk-0123"));
+    }
+
+    #[test]
+    fn redact_log_text_strips_bidi_characters_and_bounds_input() {
+        let token = concat!("sk-", "0123456789abcdef");
+        let mut raw = format!("start\u{202e}\u{200b}{token} middle\u{2028}end ");
+        raw.push_str(&"x".repeat(MAX_CRON_SUMMARY_PRE_REDACT_BYTES * 2));
+
+        let redacted = redact_log_text(&raw, None);
+
+        assert!(!redacted.contains(token));
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(!redacted.chars().any(char::is_control));
+        assert!(!redacted.chars().any(is_forbidden_format_char));
+        assert!(redacted.len() <= MAX_CRON_SUMMARY_PRE_REDACT_BYTES);
+    }
+
+    #[test]
+    fn sanitize_summary_redacts_secrets_split_by_removed_control_characters() {
+        let mut secrets = SecretScope::in_memory();
+        let custom_secret = "payload-profile-secret";
+        secrets.set("SUMMARY_SECRET", custom_secret).unwrap();
+        let raw = concat!("payload-profile-\0secret and ", "sk-\u{1}0123456789abcdef");
+
+        let sanitized = sanitize_summary(raw, Some(&secrets));
+
+        assert!(!sanitized.contains(custom_secret));
+        assert!(!sanitized.contains("sk-"));
+        assert!(!sanitized.contains("0123456789abcdef"));
+        assert!(sanitized.contains("[REDACTED]"));
+        assert!(!sanitized.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn redact_log_text_redacts_secrets_split_by_removed_control_characters() {
+        let mut secrets = SecretScope::in_memory();
+        let custom_secret = "log-profile-secret";
+        secrets.set("LOG_SECRET", custom_secret).unwrap();
+        let raw = concat!("log-profile-\0secret and ", "sk-\u{1}0123456789abcdef");
+
+        let redacted = redact_log_text(raw, Some(&secrets));
+
+        assert!(!redacted.contains(custom_secret));
+        assert!(!redacted.contains("sk-"));
+        assert!(!redacted.contains("0123456789abcdef"));
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(!redacted.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn sanitize_summary_redacts_split_secret_crossing_the_safe_region() {
+        let token = concat!("sk-", "0123456789abcdef");
+        let split_token = concat!("sk-", "\0", "0123456789abcdef");
+        let mut raw = "a".repeat(MAX_CRON_SUMMARY_BYTES - 6);
+        raw.push_str(split_token);
+        raw.push_str(&"b".repeat(MAX_CRON_SUMMARY_BYTES * 2));
+
+        let sanitized = sanitize_summary(&raw, None);
+
+        assert!(sanitized.len() <= MAX_CRON_SUMMARY_BYTES);
+        assert!(!sanitized.contains(token));
+        assert!(!sanitized.contains("sk-012"));
+    }
+
+    #[test]
+    fn sanitize_summary_redacts_large_secret_behind_leading_nuls() {
+        let secret = "s".repeat(8192);
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("LARGE_SECRET", secret.clone()).unwrap();
+        let mut raw = "\0".repeat(MAX_CRON_SUMMARY_BYTES - 9);
+        raw.push('a');
+        raw.push_str(&secret);
+
+        let sanitized = sanitize_summary(&raw, Some(&secrets));
+
+        assert!(sanitized.len() <= MAX_CRON_SUMMARY_BYTES);
+        assert!(!sanitized.contains(&secret[..64]));
+        assert!(sanitized.contains("[REDACTED]"));
+        assert!(!sanitized.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn redact_log_text_redacts_secret_straddling_pre_redact_bound() {
+        let token = concat!("sk-", "0123456789abcdef");
+        let mut raw = "a".repeat(MAX_CRON_SUMMARY_PRE_REDACT_BYTES - 5);
+        raw.push_str(token);
+        raw.push_str(&"b".repeat(MAX_CRON_SUMMARY_PRE_REDACT_BYTES));
+
+        let redacted = redact_log_text(&raw, None);
+
+        assert!(redacted.len() <= MAX_CRON_LOG_TEXT_BYTES);
+        assert!(!redacted.contains(token));
+        assert!(!redacted.contains("sk-"));
+    }
+
+    #[test]
+    fn forbidden_format_characters_include_word_joiner_and_tags() {
+        assert!(is_forbidden_format_char('\u{2060}'));
+        assert!(is_forbidden_format_char('\u{e0001}'));
+        assert!(!is_forbidden_format_char('a'));
+        assert_eq!(sanitize_summary("a\u{2060}b\u{e0001}c", None), "abc");
+    }
+
+    #[test]
+    fn forbidden_format_characters_cover_the_full_arabic_letter_mark_range() {
+        for code in 0x2066..=0x206f {
+            let character = char::from_u32(code).unwrap();
+            assert!(is_forbidden_format_char(character), "U+{code:04X}");
+        }
+        let token = concat!("sk-", "0123456789abcdef");
+        let raw = format!("bad\u{206a}target sk-\u{206f}{token}");
+        let sanitized = sanitize_summary(&raw, None);
+        assert!(!sanitized.contains('\u{206a}'));
+        assert!(!sanitized.contains('\u{206f}'));
+        assert!(!sanitized.contains(token));
+        assert!(sanitized.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn sanitize_summary_fails_closed_for_secret_larger_than_lookahead_when_truncated() {
+        let secret = "sss".repeat(100_000);
+        let raw = "sss\0\0\0\0\0\0\0\0".repeat(100_000);
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("HUGE_SECRET", secret.clone()).unwrap();
+        assert!(secret.len() > MAX_SECRET_LOOKAHEAD_BYTES);
+        assert!(raw.len() > MAX_REDACTION_RAW_SCAN_BYTES);
+
+        let sanitized = sanitize_summary(&raw, Some(&secrets));
+        let redacted = redact_log_text(&raw, Some(&secrets));
+
+        assert_eq!(sanitized, "[REDACTED]");
+        assert_eq!(redacted, "[REDACTED]");
+        assert!(!sanitized.contains(&secret[..64]));
+        assert!(!redacted.contains(&secret[..64]));
+    }
+
+    #[test]
+    fn sanitize_summary_drops_lookahead_when_a_secret_straddles_the_raw_scan_cliff() {
+        let secret = "s".repeat(8192);
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("STRADDLING_SECRET", secret.clone()).unwrap();
+        let mut raw = "\0".repeat(MAX_REDACTION_RAW_SCAN_BYTES - 4096);
+        raw.push_str(&secret);
+        raw.push_str(&"p".repeat(8192));
+        assert!(raw.len() > MAX_REDACTION_RAW_SCAN_BYTES);
+
+        let sanitized = sanitize_summary(&raw, Some(&secrets));
+        let redacted = redact_log_text(&raw, Some(&secrets));
+
+        assert!(!sanitized.contains(&secret[..32]));
+        assert!(!redacted.contains(&secret[..32]));
+        if !sanitized.is_empty() {
+            assert_eq!(sanitized, "[REDACTED]");
+        }
+        if !redacted.is_empty() {
+            assert_eq!(redacted, "[REDACTED]");
+        }
+    }
+
+    #[test]
+    fn shutdown_drain_grace_leaves_cancel_settle_headroom() {
+        assert!(SHUTDOWN_DRAIN_GRACE > CANCEL_SETTLE_GRACE);
+        assert!(SHUTDOWN_DRAIN_GRACE >= CANCEL_SETTLE_GRACE.saturating_add(Duration::from_secs(2)));
     }
 
     #[test]

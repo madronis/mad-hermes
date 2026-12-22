@@ -970,12 +970,16 @@ impl CronTool {
                 "'id' is assigned by the server and cannot be supplied".to_owned(),
             ));
         }
-        if optional_string(args, "target")?.is_some_and(|target| target != ctx.session_id.as_str())
-        {
-            return Err(HermesError::Validation(
-                "'target' must match the current session".to_owned(),
-            ));
+        let effective_target = ctx.session_id.as_str();
+        if let Some(target) = optional_string(args, "target")? {
+            hermes_cron::validate_target_format("cron", target)?;
+            if target != effective_target {
+                return Err(HermesError::Validation(
+                    "'target' must match the current session".to_owned(),
+                ));
+            }
         }
+        hermes_cron::validate_target_format("cron", effective_target)?;
         let raw_name = raw_required_string(args, "name")?;
         validate_inline_text("cron", "name", raw_name, MAX_CRON_NAME_BYTES)?;
         let name = raw_name.trim();
@@ -995,7 +999,9 @@ impl CronTool {
         let platform = match raw_optional_string(args, "platform")? {
             Some(raw_platform) => {
                 validate_inline_text("cron", "platform", raw_platform, MAX_CRON_PLATFORM_BYTES)?;
-                raw_platform.trim()
+                let trimmed = raw_platform.trim();
+                hermes_cron::validate_platform_charset("cron", trimmed)?;
+                trimmed
             }
             None => "cli",
         };
@@ -1073,11 +1079,14 @@ impl CronTool {
         }
         if let Some(raw_platform) = raw_optional_string(args, "platform")? {
             validate_inline_text("cron", "platform", raw_platform, MAX_CRON_PLATFORM_BYTES)?;
-            raw_platform.trim().clone_into(&mut updated.platform);
+            let trimmed = raw_platform.trim();
+            hermes_cron::validate_platform_charset("cron", trimmed)?;
+            trimmed.clone_into(&mut updated.platform);
             changed = true;
         }
         if let Some(raw_target) = raw_optional_string(args, "target")? {
             validate_inline_text("cron", "target", raw_target, MAX_CRON_TARGET_BYTES)?;
+            hermes_cron::validate_target_format("cron", raw_target)?;
             if raw_target != ctx.session_id.as_str() {
                 return Err(HermesError::Validation(
                     "'target' must match the current session".to_owned(),
@@ -2099,7 +2108,7 @@ fn is_dangerous_invisible(character: char) -> bool {
             | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2066}'..='\u{206f}'
             | '\u{feff}'
             | '\u{e0000}'..='\u{e007f}'
     )
@@ -3250,6 +3259,109 @@ mod cron_tool_tests {
         );
         assert_eq!(enabled["job"]["enabled"], true);
         assert!(enabled["job"]["next_run_at"].is_string());
+    }
+
+    #[tokio::test]
+    async fn cron_tool_rejects_unsafe_platform_and_target_at_ingress() {
+        let directory = TempDir::new().unwrap();
+        let mut ctx = test_context(directory.path());
+        let tool = CronTool::new();
+
+        for platform in ["bad platform", "bad..platform", "bad:platform"] {
+            let error = tool
+                .execute(
+                    json!({
+                        "action": "create",
+                        "name": "Brief",
+                        "schedule": "0 8 * * *",
+                        "prompt": "Summarize",
+                        "platform": platform
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "platform {platform:?}: {error:?}"
+            );
+        }
+
+        ctx.session_id = hermes_core::SessionId("bad/../target".to_owned());
+        let target = ctx.session_id.as_str().to_owned();
+        let error = tool
+            .execute(
+                json!({
+                    "action": "create",
+                    "name": "Brief",
+                    "schedule": "0 8 * * *",
+                    "prompt": "Summarize",
+                    "target": target
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error:?}");
+        assert_eq!(ctx.store.list_cron_jobs().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_validates_the_session_target_when_target_is_omitted() {
+        let directory = TempDir::new().unwrap();
+        let mut ctx = test_context(directory.path());
+        ctx.session_id = hermes_core::SessionId("bad/../target".to_owned());
+
+        let error = CronTool::new()
+            .execute(
+                json!({
+                    "action": "create",
+                    "name": "Brief",
+                    "schedule": "0 8 * * *",
+                    "prompt": "Summarize"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, HermesError::Validation(_)), "{error:?}");
+        assert_eq!(ctx.store.list_cron_jobs().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn cron_tool_rejects_the_full_arabic_letter_mark_range() {
+        let directory = TempDir::new().unwrap();
+        for target in [
+            "bad\u{206a}target",
+            "bad\u{206f}target",
+            "sk-\u{206a}0123456789abcdef",
+        ] {
+            let mut ctx = test_context(directory.path());
+            ctx.session_id = SessionId(target.to_owned());
+            let error = CronTool::new()
+                .execute(
+                    json!({
+                        "action": "create",
+                        "name": "Brief",
+                        "schedule": "0 8 * * *",
+                        "prompt": "Summarize",
+                        "target": target
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "{target:?}: {error:?}"
+            );
+            assert_eq!(ctx.store.list_cron_jobs().unwrap().len(), 0);
+        }
+        for code in 0x206a..=0x206f {
+            let character = char::from_u32(code).unwrap();
+            assert!(is_dangerous_invisible(character), "U+{code:04X}");
+        }
     }
 
     #[tokio::test]
