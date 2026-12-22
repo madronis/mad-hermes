@@ -5,19 +5,31 @@
 #
 # Verified invariants (fail-closed, no registry access, no push):
 #
-#   1. the image config declares USER 65532:65532 and a probe container
-#      really runs as uid:gid 65532:65532;
+#   1. the image config declares USER 65532:65532, a probe container
+#      really runs as uid:gid 65532:65532, and a container started
+#      without a --user override runs as the image-declared
+#      65532:65532 default user;
 #   2. the hermes --version binary runs cleanly as 65532:65532;
 #   3. the bundled skills tree stays readable for uid 65532 (skipped
 #      when the image ships no skills tree);
-#   4. `gateway serve --bind 0.0.0.0 --port 18443` with no bearer
+#   4. the optional bundled assets (optional-skills, locales, web UI,
+#      soul file) are non-empty and readable for uid 65532 when
+#      present, every probed asset's parent directory is readable and
+#      searchable (an inaccessible parent fails closed instead of the
+#      asset beneath it being classified absent), and the bundled
+#      skills tree and /etc/hermes reject a write probe from uid 65532,
+#      so bundled assets stay strictly non-writable;
+#   5. `gateway serve --bind 0.0.0.0 --port 18443` with no bearer
 #      token fails closed: non-zero exit plus the unauthenticated
 #      non-loopback bind refusal message.
 #
-# Every probe container starts with --user=65532:65532 --read-only
-# --cap-drop=ALL --security-opt=no-new-privileges --network=none
-# --pull=never: dropped capabilities, read-only rootfs, no network, no
-# registry pull, so the smoke run itself cannot mutate anything.
+# Every probe container starts with --read-only --cap-drop=ALL
+# --security-opt=no-new-privileges --network=none --pull=never:
+# dropped capabilities, read-only rootfs, no network, no registry
+# pull, so the smoke run itself cannot mutate anything. All of them
+# additionally pin --user=65532:65532, except the default-image-user
+# probe, which omits --user so the user the image itself declares is
+# the one that runs.
 #
 # 100% shell: bash + coreutils (timeout, mktemp); no Python anywhere.
 #
@@ -65,10 +77,13 @@ usage: scripts/check-oci-smoke.sh --image <IMAGE_REF> [--runtime docker|podman]
        scripts/check-oci-smoke.sh -h | --help
 
   Live no-push OCI smoke gate for the hardened container image: the
-  image must declare and run as the non-root 65532:65532 user, run the
-  binary cleanly, keep the bundled skills tree readable for that user,
-  and fail closed on an unauthenticated non-loopback gateway bind. The
-  image is only ever read from the local runtime store, never pulled.
+  image must declare and run as the non-root 65532:65532 user, both
+  with an explicit --user override and as the image default user, run
+  the binary cleanly, keep the bundled skills tree readable for that
+  user, keep the optional bundled assets non-empty, readable, and
+  strictly non-writable for that user, and fail closed on an
+  unauthenticated non-loopback gateway bind. The image is only ever
+  read from the local runtime store, never pulled.
 
   --runtime defaults to docker, falling back to podman. Every probe
   container is bounded by CHECK_OCI_SMOKE_GW_TIMEOUT seconds (default
@@ -112,13 +127,81 @@ if [ "$count" -eq 0 ]; then printf "empty bundled skills tree\n" >&2; exit 1; fi
 find "$dir" -type f -exec cat {} + >/dev/null
 printf "readable %s\n" "$count"'
 
-# Hardened flags for every probe container: non-root user, read-only
-# rootfs, no capabilities, no privilege escalation, no network, and no
-# registry pull. All use the = form so the value can never detach from
-# its flag.
+# Bundled-assets probe: every optional asset directory must be
+# non-empty and every optional asset file readable for the running
+# user when present (absent assets are skipped), and both write probes
+# must fail, so the bundled trees stay strictly non-writable for the
+# running user. Every probed asset's parent directory is verified
+# readable and searchable first: a parent that exists but cannot be
+# read or searched would make the [ ! -e ] absence test silently
+# misclassify an existing asset beneath it as absent, so an
+# inaccessible parent fails closed instead (/usr/share/hermes for
+# optional-skills, locales, and web, /usr/share/hermes/web for
+# web/index.html when that directory exists, and /etc/hermes for
+# SOUL.md). Each write probe redirects stderr to /dev/null before its
+# output redirection opens, because the failing open would otherwise
+# print a shell diagnostic on stderr that breaks the strict five-line
+# probe output contract (redirections apply left to right).
+readonly ASSETS_PROBE_SCRIPT='set -eu
+require_searchable() {
+    if [ -d "$1" ] && { [ ! -r "$1" ] || [ ! -x "$1" ]; }; then
+        printf "unreadable or unsearchable parent directory %s\n" "$1" >&2
+        exit 1
+    fi
+}
+probe_dir() {
+    if [ ! -e "$1" ]; then printf "absent %s\n" "$1"; return 0; fi
+    if [ ! -d "$1" ]; then printf "not a directory %s\n" "$1" >&2; exit 1; fi
+    count=$(find "$1" -type f | wc -l | tr -d "[:space:]")
+    if [ "$count" -eq 0 ]; then printf "empty directory %s\n" "$1" >&2; exit 1; fi
+    find "$1" -type f -exec cat {} + >/dev/null
+    printf "readable %s (%s files)\n" "$1" "$count"
+}
+probe_file() {
+    if [ ! -e "$1" ]; then printf "absent %s\n" "$1"; return 0; fi
+    if [ ! -f "$1" ]; then printf "not a regular file %s\n" "$1" >&2; exit 1; fi
+    cat "$1" >/dev/null
+    printf "readable %s\n" "$1"
+}
+require_searchable /usr/share/hermes
+probe_dir /usr/share/hermes/optional-skills
+require_searchable /usr/share/hermes
+probe_dir /usr/share/hermes/locales
+require_searchable /usr/share/hermes
+require_searchable /usr/share/hermes/web
+probe_file /usr/share/hermes/web/index.html
+require_searchable /etc/hermes
+probe_file /etc/hermes/SOUL.md
+if printf x 2>/dev/null >/usr/share/hermes/skills/.write-probe; then
+    printf "writable %s\n" /usr/share/hermes/skills/.write-probe >&2
+    exit 1
+fi
+if printf x 2>/dev/null >/etc/hermes/.write-probe; then
+    printf "writable %s\n" /etc/hermes/.write-probe >&2
+    exit 1
+fi
+printf "non-writable bundled assets\n"'
+
+# Hardened flags for every probe container except the
+# default-image-user probe (see DEFAULT_USER_RUN_FLAGS): non-root
+# user, read-only rootfs, no capabilities, no privilege escalation, no
+# network, and no registry pull. All use the = form so the value can
+# never detach from its flag.
 HARDENED_RUN_FLAGS=(
     --rm
     --user="$EXPECTED_UID_GID"
+    --read-only
+    --cap-drop=ALL
+    --security-opt=no-new-privileges
+    --network=none
+    --pull=never
+)
+
+# Flags for the default-image-user probe: the exact hardened flag set
+# minus --user=, so the container starts as the user the image config
+# itself declares instead of a caller-supplied override.
+DEFAULT_USER_RUN_FLAGS=(
+    --rm
     --read-only
     --cap-drop=ALL
     --security-opt=no-new-privileges
@@ -171,6 +254,23 @@ check_runtime_user() {
     printf '%s: ok: container runs as %s\n' "$PROGRAM" "$EXPECTED_UID_GID"
 }
 
+# Default-image-user probe: the same uid:gid probe as check_runtime_user
+# but started without the --user override, so the container runs as the
+# user the image config itself declares. The image config check already
+# pinned the declared USER; this proves the runtime honors it.
+check_default_image_user() {
+    local out rc=0
+    out="$(run_default_user_probe "$DEFAULT_USER_PROBE_NAME" --entrypoint=/bin/sh "$IMAGE_REF" -c "$USER_PROBE_SCRIPT")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        check_failed "default image user probe failed (exit $rc): $out"
+    fi
+    if [ "$out" != "$EXPECTED_UID_GID" ]; then
+        check_failed "container default image user is '$out', expected '$EXPECTED_UID_GID'"
+    fi
+    printf '%s: ok: container defaults to the image user %s without a --user override\n' \
+        "$PROGRAM" "$EXPECTED_UID_GID"
+}
+
 check_binary_version() {
     local out first_line rc=0
     out="$(run_probe "$BIN_PROBE_NAME" "$IMAGE_REF" --version)" || rc=$?
@@ -206,23 +306,98 @@ check_bundled_skills() {
     esac
 }
 
-# run_probe <container-name> <runtime-arg...>: bounded, named probe
-# container run. Every probe container runs under the hardened flags
-# plus the passed unique name, is bounded by
-# GATEWAY_TIMEOUT_SECONDS with a SIGKILL escalation after
-# GATEWAY_KILL_AFTER so no probe can outlive its bound or dodge
-# SIGTERM, and is force-removed inline right after the probe; the EXIT
-# trap re-removes every name so no path can leak a container. Prints
-# the probe output and returns the bounded run's exit status.
-run_probe() {
-    local name="$1"
-    shift
+# Bundled-assets readability and non-writability probe: every optional
+# asset the image ships (optional-skills, locales, web UI, soul file)
+# must be non-empty and readable for uid 65532 when present (absent
+# optional assets are skipped), and the bundled skills tree plus
+# /etc/hermes must reject a write probe from uid 65532, so bundled
+# assets are strictly non-writable.
+check_bundled_assets() {
+    local out rc=0 line path escaped line_re
+    local -a lines asset_paths
+    local idx present_count=0 absent_count=0
+    out="$(run_probe "$ASSETS_PROBE_NAME" --entrypoint=/bin/sh "$IMAGE_REF" -c "$ASSETS_PROBE_SCRIPT")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        check_failed "bundled assets probe failed (exit $rc): $out"
+    fi
+    # Strict ordered contract: the probe must print exactly five lines
+    # — one (readable|absent) line per probed asset, in probe order,
+    # each naming exactly that asset's path, followed by exactly one
+    # non-writability marker as the fifth and final line. Duplicated,
+    # reordered, substituted, misplaced, or trailing lines all fail
+    # closed; the directory probes carry a "(N files)" count while the
+    # file probes never do.
+    mapfile -t lines <<<"$out"
+    if [ "${#lines[@]}" -ne 5 ]; then
+        check_failed "bundled assets probe reported ${#lines[@]} line(s), expected exactly 5: $out"
+    fi
+    asset_paths=(
+        '/usr/share/hermes/optional-skills'
+        '/usr/share/hermes/locales'
+        '/usr/share/hermes/web/index.html'
+        '/etc/hermes/SOUL.md'
+    )
+    for idx in 0 1 2 3; do
+        line="${lines[$idx]}"
+        path="${asset_paths[$idx]}"
+        escaped="${path//./\\.}"
+        if [ "$idx" -lt 2 ]; then
+            line_re="^(absent ${escaped}|readable ${escaped} \\([1-9][0-9]* files\\))$"
+        else
+            line_re="^(absent ${escaped}|readable ${escaped})$"
+        fi
+        if ! [[ "$line" =~ $line_re ]]; then
+            check_failed "bundled assets probe line $((idx + 1)) is '$line', expected (readable|absent) $path: $out"
+        fi
+        case "$line" in
+            absent*)
+                absent_count=$((absent_count + 1))
+                ;;
+            readable*)
+                present_count=$((present_count + 1))
+                ;;
+        esac
+    done
+    if [ "${lines[4]}" != "non-writable bundled assets" ]; then
+        check_failed "bundled assets probe did not end with the non-writability marker: $out"
+    fi
+    ASSETS_SUMMARY="bundled assets readable and non-writable (${present_count} readable, ${absent_count} absent)"
+    printf '%s: ok: %s\n' "$PROGRAM" "$ASSETS_SUMMARY"
+}
+
+# probe_run <flag-set-name> <container-name> <runtime-arg...>: bounded,
+# named probe container run under the named readonly flag array
+# (HARDENED_RUN_FLAGS or DEFAULT_USER_RUN_FLAGS). Every probe
+# container is bounded by GATEWAY_TIMEOUT_SECONDS with a SIGKILL
+# escalation after GATEWAY_KILL_AFTER so no probe can outlive its
+# bound or dodge SIGTERM, and is force-removed inline right after the
+# probe; the EXIT trap re-removes every name so no path can leak a
+# container. Prints the probe output and returns the bounded run's
+# exit status.
+probe_run() {
+    local -n probe_flags="$1"
+    local name="$2"
+    shift 2
     local out rc=0
     out="$(timeout --kill-after="$GATEWAY_KILL_AFTER" "$GATEWAY_TIMEOUT_SECONDS" \
-        "$RUNTIME_BIN" run "${HARDENED_RUN_FLAGS[@]}" --name="$name" "$@" 2>&1)" || rc=$?
+        "$RUNTIME_BIN" run "${probe_flags[@]}" --name="$name" "$@" 2>&1)" || rc=$?
     "$RUNTIME_BIN" rm -f "$name" >/dev/null 2>&1 || true
     printf '%s\n' "$out"
     return "$rc"
+}
+
+# run_probe <container-name> <runtime-arg...>: bounded, named probe
+# container run under the full hardened flag set.
+run_probe() {
+    probe_run HARDENED_RUN_FLAGS "$@"
+}
+
+# run_default_user_probe <container-name> <runtime-arg...>: identical
+# bounded, named, force-removed run under DEFAULT_USER_RUN_FLAGS, the
+# hardened flag set minus --user=, so the container starts as the user
+# the image config itself declares.
+run_default_user_probe() {
+    probe_run DEFAULT_USER_RUN_FLAGS "$@"
 }
 
 # Safety net for every probe container: armed before the first probe
@@ -232,7 +407,8 @@ cleanup_probe_containers() {
     local rc=$?
     trap - EXIT
     local name
-    for name in "$USER_PROBE_NAME" "$BIN_PROBE_NAME" "$SKILLS_PROBE_NAME" "$GATEWAY_PROBE_NAME"; do
+    for name in "$USER_PROBE_NAME" "$DEFAULT_USER_PROBE_NAME" "$BIN_PROBE_NAME" \
+        "$SKILLS_PROBE_NAME" "$ASSETS_PROBE_NAME" "$GATEWAY_PROBE_NAME"; do
         "$RUNTIME_BIN" rm -f "$name" >/dev/null 2>&1 || true
     done
     exit "$rc"
@@ -268,6 +444,7 @@ self_test() {
     local work mockbin cleanbin mocklog out rc=0
     local gw_run_name gw_rm_name
     local runs_found bounds_found evil_ref inj_dir
+    local probe_scratch probe_assets probe_etc
     local total=0 failed=0
     # Hermeticity: no ambient CHECK_OCI_SMOKE_* override or MOCK_LOG
     # left by the caller may leak into any sub-run; every case below
@@ -323,6 +500,7 @@ esac
 
 ref=""
 have_ref=0
+user_flag=0
 cmd=()
 i=0
 for arg in "$@"; do
@@ -330,6 +508,7 @@ for arg in "$@"; do
     [ "$i" -ge "$start" ] || continue
     if [ "$have_ref" -eq 0 ]; then
         case "$arg" in
+            --user=*) user_flag=1; continue ;;
             -*) continue ;;
             *) ref="$arg"; have_ref=1; continue ;;
         esac
@@ -381,12 +560,24 @@ if [ "$first" = "-c" ]; then
     script="${cmd[1]:-}"
     case "$script" in
         *"id -u"*)
-            case "$ref" in
-                smoke-run-root) printf '0:0\n' ;;
-                smoke-run-bad-uid) printf '1000:1000\n' ;;
-                smoke-run-bad-gid) printf '65532:0\n' ;;
-                *) printf '65532:65532\n' ;;
-            esac
+            # The --user flag decides which probe is asking: with it,
+            # the explicit runtime-user probe; without it, the
+            # default-image-user probe, which must observe the user the
+            # image itself declares.
+            if [ "$user_flag" -eq 1 ]; then
+                case "$ref" in
+                    smoke-run-root) printf '0:0\n' ;;
+                    smoke-run-bad-uid) printf '1000:1000\n' ;;
+                    smoke-run-bad-gid) printf '65532:0\n' ;;
+                    *) printf '65532:65532\n' ;;
+                esac
+            else
+                case "$ref" in
+                    smoke-defuser-root) printf '0:0\n' ;;
+                    smoke-defuser-bad-uid) printf '1000:1000\n' ;;
+                    *) printf '65532:65532\n' ;;
+                esac
+            fi
             exit 0
             ;;
         *HERMES_BUNDLED_SKILLS*)
@@ -405,6 +596,97 @@ if [ "$first" = "-c" ]; then
                     ;;
                 *)
                     printf 'readable 42\n'
+                    exit 0
+                    ;;
+            esac
+            ;;
+        *write-probe*)
+            # Bundled-assets probe: optional assets readable when
+            # present, and both write probes rejected.
+            case "$ref" in
+                smoke-assets-denied-dir)
+                    printf 'cat: /usr/share/hermes/optional-skills/audit/SKILL.md: Permission denied\n' >&2
+                    exit 1
+                    ;;
+                smoke-assets-empty-dir)
+                    printf 'empty directory /usr/share/hermes/locales\n' >&2
+                    exit 1
+                    ;;
+                smoke-assets-denied-web)
+                    printf 'cat: /usr/share/hermes/web/index.html: Permission denied\n' >&2
+                    exit 1
+                    ;;
+                smoke-assets-denied-soul)
+                    printf 'cat: /etc/hermes/SOUL.md: Permission denied\n' >&2
+                    exit 1
+                    ;;
+                smoke-assets-writable-skills)
+                    printf 'writable /usr/share/hermes/skills/.write-probe\n' >&2
+                    exit 1
+                    ;;
+                smoke-assets-writable-etc)
+                    printf 'writable /etc/hermes/.write-probe\n' >&2
+                    exit 1
+                    ;;
+                smoke-assets-absent)
+                    printf 'absent /usr/share/hermes/optional-skills\n'
+                    printf 'absent /usr/share/hermes/locales\n'
+                    printf 'absent /usr/share/hermes/web/index.html\n'
+                    printf 'absent /etc/hermes/SOUL.md\n'
+                    printf 'non-writable bundled assets\n'
+                    exit 0
+                    ;;
+                smoke-assets-unsearchable-parent)
+                    printf 'unreadable or unsearchable parent directory /usr/share/hermes\n' >&2
+                    exit 1
+                    ;;
+                smoke-assets-duplicate)
+                    printf 'absent /usr/share/hermes/optional-skills\n'
+                    printf 'absent /usr/share/hermes/optional-skills\n'
+                    printf 'absent /usr/share/hermes/web/index.html\n'
+                    printf 'absent /etc/hermes/SOUL.md\n'
+                    printf 'non-writable bundled assets\n'
+                    exit 0
+                    ;;
+                smoke-assets-reordered)
+                    printf 'absent /usr/share/hermes/locales\n'
+                    printf 'absent /usr/share/hermes/optional-skills\n'
+                    printf 'absent /usr/share/hermes/web/index.html\n'
+                    printf 'absent /etc/hermes/SOUL.md\n'
+                    printf 'non-writable bundled assets\n'
+                    exit 0
+                    ;;
+                smoke-assets-substituted)
+                    printf 'readable /usr/share/hermes/optional-skills (7 files)\n'
+                    printf 'readable /usr/share/hermes/locales (12 files)\n'
+                    printf 'readable /usr/share/hermes/web/index.htm\n'
+                    printf 'readable /etc/hermes/SOUL.md\n'
+                    printf 'non-writable bundled assets\n'
+                    exit 0
+                    ;;
+                smoke-assets-misplaced-marker)
+                    printf 'absent /usr/share/hermes/optional-skills\n'
+                    printf 'non-writable bundled assets\n'
+                    printf 'absent /usr/share/hermes/locales\n'
+                    printf 'absent /usr/share/hermes/web/index.html\n'
+                    printf 'absent /etc/hermes/SOUL.md\n'
+                    exit 0
+                    ;;
+                smoke-assets-trailing)
+                    printf 'absent /usr/share/hermes/optional-skills\n'
+                    printf 'absent /usr/share/hermes/locales\n'
+                    printf 'absent /usr/share/hermes/web/index.html\n'
+                    printf 'absent /etc/hermes/SOUL.md\n'
+                    printf 'non-writable bundled assets\n'
+                    printf 'absent /etc/hermes/extra\n'
+                    exit 0
+                    ;;
+                *)
+                    printf 'readable /usr/share/hermes/optional-skills (7 files)\n'
+                    printf 'readable /usr/share/hermes/locales (12 files)\n'
+                    printf 'readable /usr/share/hermes/web/index.html\n'
+                    printf 'readable /etc/hermes/SOUL.md\n'
+                    printf 'non-writable bundled assets\n'
                     exit 0
                     ;;
             esac
@@ -621,7 +903,7 @@ MOCK_TIMEOUT
         printf '%s\n' "$out" | sed 's/^/       | /' >&2
     fi
     assert_log present '--user=65532:65532' \
-        'probe containers start with the non-root user'
+        'hardened probe containers start with the non-root user'
     assert_log present '--read-only' \
         'probe containers start with a read-only rootfs'
     assert_log present '--cap-drop=ALL' \
@@ -654,12 +936,24 @@ MOCK_TIMEOUT
         'the bundled-skills probe is force-removed inline and by the EXIT trap'
     assert_log_count 2 '^rm -f hermes-oci-smoke-[0-9]+-gw$' \
         'the gateway probe is force-removed inline and by the EXIT trap'
-    # Every probe container run must be bounded: exactly four probe
+    assert_log_count 5 '^run --rm --user=65532:65532 --read-only --cap-drop=ALL --security-opt=no-new-privileges --network=none --pull=never --name=hermes-oci-smoke-[0-9]+-(user|bin|skills|assets|gw) ' \
+        'every hardened probe container starts with the full hardened flag set'
+    assert_log_count 1 '^run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges --network=none --pull=never --name=hermes-oci-smoke-[0-9]+-defuser ' \
+        'the default-image-user probe keeps every hardened flag except --user'
+    assert_log_regex present '^run .*--name=hermes-oci-smoke-[0-9]+-defuser ' \
+        'the default-image-user probe container gets a deterministic unique name'
+    assert_log_count 2 '^rm -f hermes-oci-smoke-[0-9]+-defuser$' \
+        'the default-image-user probe is force-removed inline and by the EXIT trap'
+    assert_log_regex present '^run .*--name=hermes-oci-smoke-[0-9]+-assets ' \
+        'the bundled-assets probe container gets a deterministic unique name'
+    assert_log_count 2 '^rm -f hermes-oci-smoke-[0-9]+-assets$' \
+        'the bundled-assets probe is force-removed inline and by the EXIT trap'
+    # Every probe container run must be bounded: exactly six probe
     # runs, one timeout-shim invocation per runtime run invocation.
     total=$((total + 1))
     runs_found="$(grep -c '^run ' "$mocklog")" || true
     bounds_found="$(grep -c '^timeout ' "$mocklog")" || true
-    if [ "$runs_found" -eq 4 ] && [ "$bounds_found" -eq "$runs_found" ]; then
+    if [ "$runs_found" -eq 6 ] && [ "$bounds_found" -eq "$runs_found" ]; then
         printf '  ok   every probe container run is timeout-bounded with the kill-after escalation\n'
     else
         failed=$((failed + 1))
@@ -705,12 +999,97 @@ MOCK_TIMEOUT
         'container runs as' "$mockbin:$PATH" -- --image smoke-run-bad-uid --runtime docker
     run_case fail 'a wrong runtime gid fails closed' \
         'container runs as' "$mockbin:$PATH" -- --image smoke-run-bad-gid --runtime docker
+    run_case fail 'a root default image user fails closed' \
+        'default image user' "$mockbin:$PATH" -- --image smoke-defuser-root --runtime docker
+    run_case fail 'a non-65532 default image user fails closed' \
+        'default image user' "$mockbin:$PATH" -- --image smoke-defuser-bad-uid --runtime docker
     run_case fail 'a failing --version probe fails closed' \
         '--version probe failed' "$mockbin:$PATH" -- --image smoke-version-error --runtime docker
     run_case fail 'unreadable bundled skills fail closed' \
         'bundled skills probe failed' "$mockbin:$PATH" -- --image smoke-skills-denied --runtime docker
     run_case fail 'an empty bundled skills tree fails closed' \
         'bundled skills probe failed' "$mockbin:$PATH" -- --image smoke-skills-empty --runtime docker
+    run_case ok 'absent optional bundled assets skip their readability checks' \
+        'bundled assets readable and non-writable (0 readable, 4 absent)' \
+        "$mockbin:$PATH" -- --image smoke-assets-absent --runtime docker
+    run_case fail 'an unreadable optional bundled assets directory fails closed' \
+        'bundled assets probe failed' "$mockbin:$PATH" -- --image smoke-assets-denied-dir --runtime docker
+    run_case fail 'an empty optional bundled assets directory fails closed' \
+        'bundled assets probe failed' "$mockbin:$PATH" -- --image smoke-assets-empty-dir --runtime docker
+    run_case fail 'an unreadable bundled web UI file fails closed' \
+        'bundled assets probe failed' "$mockbin:$PATH" -- --image smoke-assets-denied-web --runtime docker
+    run_case fail 'an unreadable bundled soul file fails closed' \
+        'bundled assets probe failed' "$mockbin:$PATH" -- --image smoke-assets-denied-soul --runtime docker
+    run_case fail 'a writable bundled skills tree fails closed' \
+        'writable /usr/share/hermes/skills/.write-probe' \
+        "$mockbin:$PATH" -- --image smoke-assets-writable-skills --runtime docker
+    run_case fail 'a writable /etc/hermes tree fails closed' \
+        'writable /etc/hermes/.write-probe' \
+        "$mockbin:$PATH" -- --image smoke-assets-writable-etc --runtime docker
+    run_case fail 'an unreadable or unsearchable parent directory fails closed instead of classifying an asset absent' \
+        'unreadable or unsearchable parent directory' \
+        "$mockbin:$PATH" -- --image smoke-assets-unsearchable-parent --runtime docker
+    run_case fail 'a duplicated bundled assets line fails closed' \
+        'bundled assets probe line' "$mockbin:$PATH" -- --image smoke-assets-duplicate --runtime docker
+    run_case fail 'reordered bundled assets lines fail closed' \
+        'bundled assets probe line' "$mockbin:$PATH" -- --image smoke-assets-reordered --runtime docker
+    run_case fail 'a substituted bundled assets path fails closed' \
+        'bundled assets probe line' "$mockbin:$PATH" -- --image smoke-assets-substituted --runtime docker
+    run_case fail 'a misplaced non-writability marker fails closed' \
+        'bundled assets probe line' "$mockbin:$PATH" -- --image smoke-assets-misplaced-marker --runtime docker
+    run_case fail 'a trailing bundled assets line fails closed' \
+        'expected exactly 5' "$mockbin:$PATH" -- --image smoke-assets-trailing --runtime docker
+
+    # Direct real-probe emission coverage: the mock runtime can only
+    # replay canned probe output, so the exact bundled-assets probe
+    # script also runs for real under the host sh, with its two asset
+    # roots substituted into the scratch tree. Both scenarios stay
+    # uid-independent — the probed trees are absent or owned by the
+    # invoking user, and the write probes target roots that do not
+    # exist so they fail with ENOENT even for root — and they pin the
+    # exact five-line emission contract the controller parser above
+    # enforces. (The unreadable/unsearchable-parent fail-closed path
+    # itself cannot be simulated here because a root user bypasses
+    # directory read and search permissions, so it is covered through
+    # the mock runtime case above.)
+    probe_scratch="$work/probe-script"
+    probe_assets="$probe_scratch/usr-share-hermes"
+    probe_etc="$probe_scratch/etc-hermes"
+    mkdir "$probe_scratch"
+    sed -e "s#/usr/share/hermes#$probe_assets#g" -e "s#/etc/hermes#$probe_etc#g" \
+        <<<"$ASSETS_PROBE_SCRIPT" >"$probe_scratch/assets-probe.sh"
+    # probe_case <want-rc> <exact-want-output> <description>: run the
+    # substituted real bundled-assets probe script and assert its exit
+    # status and its exact full output.
+    probe_case() {
+        local want_rc="$1" want="$2" desc="$3"
+        local out rc=0
+        out="$(sh "$probe_scratch/assets-probe.sh" 2>&1)" || rc=$?
+        total=$((total + 1))
+        if [ "$rc" -eq "$want_rc" ] && [ "$out" = "$want" ]; then
+            printf '  ok   %s\n' "$desc"
+        else
+            failed=$((failed + 1))
+            printf '  FAIL %s (exit %d, want %d)\n' "$desc" "$rc" "$want_rc" >&2
+            printf '%s\n' "$out" | sed 's/^/       | /' >&2
+        fi
+        return 0
+    }
+    probe_case 0 "absent $probe_assets/optional-skills
+absent $probe_assets/locales
+absent $probe_assets/web/index.html
+absent $probe_etc/SOUL.md
+non-writable bundled assets" \
+        'the real bundled-assets probe reports an all-absent tree exactly'
+    mkdir -p "$probe_assets/optional-skills" "$probe_assets/locales"
+    printf 'skill\n' >"$probe_assets/optional-skills/SKILL.md"
+    printf 'fr\n' >"$probe_assets/locales/fr"
+    probe_case 0 "readable $probe_assets/optional-skills (1 files)
+readable $probe_assets/locales (1 files)
+absent $probe_assets/web/index.html
+absent $probe_etc/SOUL.md
+non-writable bundled assets" \
+        'the real bundled-assets probe reports a mixed present and absent tree exactly'
     run_case fail 'an unauthenticated gateway that serves fails closed' \
         'instead of failing closed' "$mockbin:$PATH" -- --image smoke-gateway-open --runtime docker
     run_case fail 'a non-refusal gateway failure fails closed' \
@@ -1001,8 +1380,10 @@ fi
 # every exit path can force-remove it; the EXIT trap is the safety net
 # for interrupts and aborts between launch and the inline removals.
 USER_PROBE_NAME="hermes-oci-smoke-$$-user"
+DEFAULT_USER_PROBE_NAME="hermes-oci-smoke-$$-defuser"
 BIN_PROBE_NAME="hermes-oci-smoke-$$-bin"
 SKILLS_PROBE_NAME="hermes-oci-smoke-$$-skills"
+ASSETS_PROBE_NAME="hermes-oci-smoke-$$-assets"
 GATEWAY_PROBE_NAME="hermes-oci-smoke-$$-gw"
 trap cleanup_probe_containers EXIT
 
@@ -1018,11 +1399,15 @@ if [ "$rc" -ne 0 ]; then
 fi
 
 SKILLS_SUMMARY=""
+ASSETS_SUMMARY=""
 check_image_config_user
 check_runtime_user
+check_default_image_user
 check_binary_version
 check_bundled_skills
+check_bundled_assets
 check_gateway_refusal
 
-printf '%s: PASS: %s image %s: non-root %s (config and runtime), binary ok, %s, gateway fails closed on unauthenticated non-loopback bind\n' \
-    "$PROGRAM" "$RUNTIME" "$IMAGE_REF" "$EXPECTED_UID_GID" "${SKILLS_SUMMARY:-bundled skills}"
+printf '%s: PASS: %s image %s: non-root %s (config, --user override, and image default user), binary ok, %s, %s, gateway fails closed on unauthenticated non-loopback bind\n' \
+    "$PROGRAM" "$RUNTIME" "$IMAGE_REF" "$EXPECTED_UID_GID" \
+    "${SKILLS_SUMMARY:-bundled skills}" "${ASSETS_SUMMARY:-bundled assets}"
