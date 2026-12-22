@@ -2344,17 +2344,103 @@ fn trim_trailing_seps(path: &Path) -> (PathBuf, bool) {
 #[cfg(not(unix))]
 fn trim_trailing_seps(path: &Path) -> (PathBuf, bool) {
     let raw = path.to_string_lossy();
-    let trimmed = raw.trim_end_matches(|ch| ch == '/' || ch == std::path::MAIN_SEPARATOR);
+    let mut trimmed = raw.as_ref();
+    loop {
+        let Some(next) = trimmed
+            .strip_suffix('/')
+            .or_else(|| trimmed.strip_suffix('\\'))
+        else {
+            break;
+        };
+        // Preserve the separator that denotes a root (`/`, `\\`, `C:\\`, `C:/`).
+        if next.is_empty() || next.ends_with(':') {
+            break;
+        }
+        trimmed = next;
+    }
     if trimmed.len() == raw.len() {
         return (path.to_path_buf(), false);
     }
-    if trimmed.is_empty() && path.is_absolute() {
-        return (
-            PathBuf::from(std::path::MAIN_SEPARATOR_STR),
-            raw.as_ref() != std::path::MAIN_SEPARATOR_STR,
-        );
-    }
     (PathBuf::from(trimmed), true)
+}
+
+// Windows drive roots are normalized by a platform-independent helper below so
+// the rules Windows `lstat` probing depends on stay covered by host (Linux)
+// unit tests instead of a Windows-only CI leg.
+
+/// Separators the Windows path parser treats as equivalent.
+#[cfg(any(not(unix), test))]
+const WINDOWS_PATH_SEPARATORS: [char; 2] = ['\\', '/'];
+
+/// Whether `text` is exactly a bare Windows drive prefix (`X:`).
+///
+/// `C:` is drive-relative (the current directory *on* drive `C`), while `C:\`
+/// is that drive's root, so trimming must never reduce a root to a prefix.
+#[cfg(any(not(unix), test))]
+fn is_windows_drive_prefix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Trim trailing separators while keeping the one that marks a root.
+///
+/// A separator is dropped only when a meaningful remainder stays behind, so
+/// `/`, `\`, `C:\` and `C:/` keep their root separator and trimming never turns
+/// the rooted `C:\` into the drive-relative `C:`.
+#[cfg(any(not(unix), test))]
+fn trim_separator_chars<'text>(text: &'text str, seps: &[char]) -> &'text str {
+    let mut current = text;
+    while let Some(sep) = current.chars().last().filter(|sep| seps.contains(sep)) {
+        let Some(next) = current.strip_suffix(sep) else {
+            break;
+        };
+        if next.is_empty() || is_windows_drive_prefix(next) {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+/// Strip a trailing `.` segment (`/.`, `\.`) from a Windows path string.
+///
+/// A bare drive prefix left behind is re-rooted, so `C:\.` becomes the rooted
+/// `C:\` rather than the drive-relative `C:`; an empty result means the input
+/// denoted a filesystem root.
+#[cfg(any(not(unix), test))]
+fn strip_trailing_dot_chars(text: &str, seps: &[char]) -> Option<String> {
+    let prefix = text.strip_suffix('.')?;
+    let separator = prefix.chars().last()?;
+    if !seps.contains(&separator) {
+        return None;
+    }
+    let prefix = &prefix[..prefix.len() - separator.len_utf8()];
+    if is_windows_drive_prefix(prefix) {
+        return Some(format!("{prefix}\\"));
+    }
+    Some(prefix.to_owned())
+}
+
+/// Platform-independent `normalize_parent_for_lstat` body for Windows paths.
+///
+/// `seps` carries every separator the caller's path parser accepts; taking it
+/// as a parameter lets unit tests on any host exercise the Windows drive-root
+/// rules exactly as Windows applies them.
+#[cfg(any(not(unix), test))]
+fn normalize_parent_text(text: &str, seps: &[char]) -> String {
+    let mut current = text.to_owned();
+    loop {
+        let trimmed = trim_separator_chars(&current, seps).to_owned();
+        if let Some(stripped) = strip_trailing_dot_chars(&trimmed, seps) {
+            current = stripped;
+            continue;
+        }
+        if trimmed == current {
+            break;
+        }
+        current = trimmed;
+    }
+    current
 }
 
 #[cfg(unix)]
@@ -2370,13 +2456,14 @@ fn strip_trailing_dot_segment(path: &Path) -> Option<PathBuf> {
 
 #[cfg(not(unix))]
 fn strip_trailing_dot_segment(path: &Path) -> Option<PathBuf> {
-    let raw = path.to_string_lossy();
-    let sep_dot = format!("{}.", std::path::MAIN_SEPARATOR);
-    raw.strip_suffix("/.")
-        .or_else(|| raw.strip_suffix(&sep_dot))
-        .map(PathBuf::from)
+    let stripped = strip_trailing_dot_chars(&path.to_string_lossy(), &WINDOWS_PATH_SEPARATORS)?;
+    if stripped.is_empty() && path.has_root() {
+        return Some(PathBuf::from(std::path::MAIN_SEPARATOR_STR));
+    }
+    Some(PathBuf::from(stripped))
 }
 
+#[cfg(unix)]
 fn normalize_parent_for_lstat(parent: &Path) -> PathBuf {
     let mut current = parent.to_path_buf();
     loop {
@@ -2392,13 +2479,27 @@ fn normalize_parent_for_lstat(parent: &Path) -> PathBuf {
         current = trimmed;
     }
     if current.as_os_str().is_empty() {
-        if parent.is_absolute() {
+        if parent.has_root() {
             PathBuf::from(std::path::MAIN_SEPARATOR_STR)
         } else {
             PathBuf::from(".")
         }
     } else {
         current
+    }
+}
+
+#[cfg(not(unix))]
+fn normalize_parent_for_lstat(parent: &Path) -> PathBuf {
+    let normalized = normalize_parent_text(&parent.to_string_lossy(), &WINDOWS_PATH_SEPARATORS);
+    if normalized.is_empty() {
+        if parent.has_root() {
+            PathBuf::from(std::path::MAIN_SEPARATOR_STR)
+        } else {
+            PathBuf::from(".")
+        }
+    } else {
+        PathBuf::from(normalized)
     }
 }
 
@@ -6012,10 +6113,71 @@ mod cli_parity_tests {
                 "input={input:?}"
             );
         }
+        #[cfg(windows)]
+        for (input, expected) in [
+            (r"C:\", r"C:\"),
+            (r"C:\\\", r"C:\"),
+            (r"C:\.", r"C:\"),
+            (r"C:\.\", r"C:\"),
+            (r"C:\link\.\", r"C:\link"),
+            (r"C:\Users\demo\", r"C:\Users\demo"),
+            (r"C:\Users\demo\.", r"C:\Users\demo"),
+        ] {
+            assert_eq!(
+                normalize_parent_for_lstat(Path::new(input)),
+                PathBuf::from(expected),
+                "input={input:?}"
+            );
+        }
+        let root = if cfg!(windows) {
+            Path::new(r"C:\")
+        } else {
+            Path::new("/")
+        };
         assert!(matches!(
-            write_private_atomic(Path::new("/"), b"x").unwrap_err(),
+            write_private_atomic(root, b"x").unwrap_err(),
             HermesError::Validation(_)
         ));
+    }
+
+    /// The Windows drive-root rules live in a helper that compiles and runs on
+    /// every platform, so host (Linux) CI proves the exact Windows logic:
+    /// `C:` is drive-relative and must never be the product of normalization.
+    #[test]
+    fn windows_drive_root_normalization_keeps_drive_paths_rooted() {
+        for (input, expected) in [
+            (r"C:\", r"C:\"),
+            (r"C:\\\", r"C:\"),
+            (r"C:\.", r"C:\"),
+            (r"C:\.\", r"C:\"),
+            (r"C:/./", r"C:\"),
+            (r"C:\link\.\", r"C:\link"),
+            (r"C:\link\", r"C:\link"),
+            (r"C:\link", r"C:\link"),
+            (r"C:\link/.", r"C:\link"),
+            (r"C:/link/./", r"C:/link"),
+            (r"\", r"\"),
+        ] {
+            assert_eq!(
+                normalize_parent_text(input, &WINDOWS_PATH_SEPARATORS),
+                expected,
+                "input={input:?}"
+            );
+        }
+        // The stripping step re-roots on its own, so the drive-relative `C:`
+        // cannot escape to callers that inspect the stripped prefix.
+        assert_eq!(
+            strip_trailing_dot_chars(r"C:\.", &WINDOWS_PATH_SEPARATORS).as_deref(),
+            Some(r"C:\")
+        );
+        assert_eq!(
+            strip_trailing_dot_chars(r"C:\link\.", &WINDOWS_PATH_SEPARATORS).as_deref(),
+            Some(r"C:\link")
+        );
+        assert!(strip_trailing_dot_chars(r"C:\link", &WINDOWS_PATH_SEPARATORS).is_none());
+        // Only trimming that would leave a bare drive prefix re-roots the path;
+        // an explicitly drive-relative input keeps its meaning.
+        assert_eq!(normalize_parent_text("C:", &WINDOWS_PATH_SEPARATORS), "C:");
     }
 
     #[tokio::test]
@@ -7395,6 +7557,7 @@ mod cli_parity_tests {
         ));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn backup_create_and_verify_round_trip_excludes_secrets_and_sets_0600() {
         let (dir, home, _store) = seed_test_profile();
@@ -7508,6 +7671,7 @@ mod cli_parity_tests {
         assert!(!missing_home.exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn backup_create_rejects_embedded_credentials_without_writing_bundle() {
         let (dir, home, _store) = seed_test_profile();
@@ -7555,6 +7719,36 @@ mod cli_parity_tests {
             assert!(!err.to_string().contains(OPAQUE_SECRET), "{label}: {err}");
             assert!(!err.to_string().contains("trace-value"), "{label}: {err}");
         }
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn backup_create_fails_closed_on_non_unix_without_writing_bundle() {
+        let (dir, home, _store) = seed_test_profile();
+        fs::write(home.root().join("config.yaml"), "model: gpt-5\n").unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let bundle_path = out_dir.path().join("backup.json");
+        let mut buf = Vec::new();
+        let err = run_backup_create(
+            &test_cli(
+                &dir,
+                &[
+                    "backup",
+                    "create",
+                    "--output",
+                    bundle_path.to_str().unwrap(),
+                ],
+            ),
+            &bundle_path,
+            &mut Printer::new(&mut buf, false),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, HermesError::Security(_) | HermesError::Io(_)),
+            "{err}"
+        );
+        assert!(!bundle_path.exists());
     }
 
     fn valid_backup_json() -> Value {
@@ -7919,6 +8113,7 @@ mod cli_parity_tests {
         assert!(err.to_string().contains("kanban.json"), "{err}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn backup_create_refuses_symlinks_and_invalid_paths() {
         let dir = tempfile::tempdir().unwrap();

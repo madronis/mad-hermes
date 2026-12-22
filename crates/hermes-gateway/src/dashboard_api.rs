@@ -38,6 +38,7 @@ const DASHBOARD_BODY_LIMIT_BYTES: usize = 16 * 1024;
 ///
 /// A base64 payload expands by 4/3, so this limit comfortably carries one
 /// [`DASHBOARD_FILES_MAX_BYTES`]-sized file plus multipart-free JSON overhead.
+#[cfg(unix)]
 const DASHBOARD_FILES_UPLOAD_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum raw file size accepted or returned by the dashboard files API.
 const DASHBOARD_FILES_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -195,6 +196,17 @@ pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
         .layer(DefaultBodyLimit::max(DASHBOARD_BODY_LIMIT_BYTES));
     // The upload route carries its own, larger body limit. It is registered on a
     // separate router so the global 16 KiB dashboard limit above cannot wrap it.
+    merge_upload_routes(dashboard, state)
+}
+
+/// Attach the upload route and its larger body limit on Unix, where the files
+/// API registers real routes. On non-Unix the upload router is empty, so adding
+/// a `route_layer` before any route would panic at runtime; leave it detached.
+#[cfg(unix)]
+fn merge_upload_routes(
+    dashboard: Router<Arc<RuntimeState>>,
+    state: Arc<RuntimeState>,
+) -> Router<Arc<RuntimeState>> {
     dashboard.merge(
         files_api::upload_routes()
             .route_layer(middleware::from_fn_with_state(state, dashboard_auth))
@@ -202,6 +214,15 @@ pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
                 DASHBOARD_FILES_UPLOAD_BODY_LIMIT_BYTES,
             )),
     )
+}
+
+/// Non-Unix builds have no upload routes to merge.
+#[cfg(not(unix))]
+fn merge_upload_routes(
+    dashboard: Router<Arc<RuntimeState>>,
+    _state: Arc<RuntimeState>,
+) -> Router<Arc<RuntimeState>> {
+    dashboard
 }
 
 async fn dashboard_auth(
@@ -3339,11 +3360,6 @@ mod files_api {
 
     /// Non-Unix builds expose no JSON-bodied files routes.
     pub(super) fn files_routes() -> Router<Arc<RuntimeState>> {
-        Router::new()
-    }
-
-    /// Non-Unix builds expose no file upload route.
-    pub(super) fn upload_routes() -> Router<Arc<RuntimeState>> {
         Router::new()
     }
 }

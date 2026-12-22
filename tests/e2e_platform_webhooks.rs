@@ -34,6 +34,9 @@ use tokio::task::JoinHandle;
 type TestResult<T> = Result<T, Box<dyn Error>>;
 
 const GATEWAY_SPAWN_ATTEMPTS: usize = 5;
+const GATEWAY_BEARER_ENV: &str = "HERMES_GATEWAY_BEARER_TOKEN";
+const PORT_COLLISION_MARKER: &str = "gateway port collision";
+static NEXT_GATEWAY_ID: AtomicUsize = AtomicUsize::new(0);
 const WEBHOOK_LEASE_SECS: i64 = 86_400;
 
 const WHATSAPP_APP_SECRET: &str = "wa-e2e-app-secret";
@@ -217,11 +220,29 @@ impl TestHome {
     }
 }
 
+/// Bearer token unique to one spawned gateway instance.
+///
+/// A port plus a per-process counter can still repeat when two independently
+/// spawned test binaries pick the same port, so the process id and a nanosecond
+/// wall-clock stamp are mixed in as well; a collision would let a readiness
+/// probe accept a foreign listener.
+fn unique_gateway_token(port: u16) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "e2e-gw-token-{}-{port}-{nanos}-{}",
+        std::process::id(),
+        NEXT_GATEWAY_ID.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
 /// Real `hermes gateway serve` child with a bounded fresh-port retry loop.
 struct GatewayProcess {
     child: Option<Child>,
     address: SocketAddr,
     stderr_path: PathBuf,
+    bearer_token: String,
 }
 
 impl GatewayProcess {
@@ -234,7 +255,7 @@ impl GatewayProcess {
         for _ in 0..GATEWAY_SPAWN_ATTEMPTS {
             match Self::spawn_once(home, envs).await {
                 Ok(gateway) => return Ok(gateway),
-                Err(error) if is_address_in_use_error(error.as_ref()) => {
+                Err(error) if is_spawn_port_collision(error.as_ref()) => {
                     last_collision = Some(error);
                 }
                 Err(error) => return Err(error),
@@ -252,6 +273,14 @@ impl GatewayProcess {
         let stderr_path = home.workspace.join(format!("gateway-{port}.stderr"));
         let flag = format!("--port={port}");
         let args = ["gateway", "serve", "--bind", "127.0.0.1", flag.as_str()];
+        // Every instance gets a unique bearer token so a readiness probe can
+        // prove the listener on `port` is ours even when another parallel test
+        // raced us to the same port after `free_port` released it.
+        let env_token = envs
+            .iter()
+            .find_map(|(key, value)| (*key == GATEWAY_BEARER_ENV).then_some((*value).to_owned()));
+        let inject_token = env_token.is_none();
+        let bearer_token = env_token.unwrap_or_else(|| unique_gateway_token(port));
         let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
         command
             .args(args)
@@ -264,10 +293,14 @@ impl GatewayProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(std::fs::File::create(&stderr_path)?));
+        if inject_token {
+            command.env(GATEWAY_BEARER_ENV, &bearer_token);
+        }
         let mut gateway = Self {
             child: Some(command.spawn()?),
             address,
             stderr_path,
+            bearer_token,
         };
         if let Err(error) = gateway.wait_ready().await {
             gateway.kill_and_wait().await;
@@ -286,7 +319,19 @@ impl GatewayProcess {
             let health = http_get(self.address, "/healthz").await;
             let ready = http_get(self.address, "/readyz").await;
             if matches!(health, Ok((200, _))) && matches!(ready, Ok((200, _))) {
-                return Ok(());
+                let authorization = bearer_header(&self.bearer_token);
+                match http_get_with_headers(self.address, "/api/mode", &[authorization]).await {
+                    Ok((200, _)) => return Ok(()),
+                    Ok((status, _)) => {
+                        // Healthy responses without our unique token mean a
+                        // different process won the port race.
+                        return Err(format!(
+                            "{PORT_COLLISION_MARKER}: authenticated probe returned {status}"
+                        )
+                        .into());
+                    }
+                    Err(_) => {}
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(self.exit_error("gateway was not ready within 60s"));
@@ -359,6 +404,10 @@ fn is_address_in_use_error(error: &(dyn Error + 'static)) -> bool {
     ["address already in use", "eaddrinuse", "addrinuse"]
         .iter()
         .any(|needle| detail.contains(needle))
+}
+
+fn is_spawn_port_collision(error: &(dyn Error + 'static)) -> bool {
+    is_address_in_use_error(error) || error.to_string().contains(PORT_COLLISION_MARKER)
 }
 
 struct RestartCase {
@@ -952,6 +1001,14 @@ fn decode_hex(hex_digest: &str) -> TestResult<Vec<u8>> {
 
 async fn http_get(address: SocketAddr, path: &str) -> TestResult<(u16, String)> {
     http_request(address, "GET", path, &[], None).await
+}
+
+async fn http_get_with_headers(
+    address: SocketAddr,
+    path: &str,
+    headers: &[(&'static str, String)],
+) -> TestResult<(u16, String)> {
+    http_request(address, "GET", path, headers, None).await
 }
 
 async fn http_post(

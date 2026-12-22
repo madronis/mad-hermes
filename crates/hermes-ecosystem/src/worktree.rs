@@ -1,5 +1,6 @@
 //! Isolated Git worktree lifecycle management via strict argv-only `git worktree` commands.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -82,6 +83,33 @@ fn is_filesystem_root(path: &Path) -> bool {
         path.components().next_back(),
         None | Some(Component::RootDir | Component::Prefix(_))
     )
+}
+
+/// Strip the Windows extended-length (`\\?\`) prefix that `canonicalize` adds.
+///
+/// Git for Windows rejects verbatim paths passed to `git worktree add` with an
+/// `Invalid argument` error, so drive paths are converted back to `X:\...` and
+/// verbatim UNC paths (`\\?\UNC\server\share`) to `\\server\share`. Device paths
+/// and any other verbatim form are left untouched.
+fn strip_windows_verbatim_prefix(path: &Path) -> Cow<'_, Path> {
+    let Some(raw) = path.to_str() else {
+        return Cow::Borrowed(path);
+    };
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return Cow::Borrowed(path);
+    };
+    if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        return Cow::Owned(PathBuf::from(format!(r"\\{unc}")));
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return Cow::Owned(PathBuf::from(rest));
+    }
+    Cow::Borrowed(path)
 }
 
 fn resolved_path(path: &Path) -> Option<PathBuf> {
@@ -455,9 +483,11 @@ impl WorktreeManager {
                 repo_raw.display()
             ))
         })?;
+        let repo_root = strip_windows_verbatim_prefix(&repo_root).into_owned();
         let base_raw = worktrees_base.into();
         ensure_private_dir(&base_raw)?;
         let worktrees_base = std::fs::canonicalize(&base_raw)?;
+        let worktrees_base = strip_windows_verbatim_prefix(&worktrees_base).into_owned();
         Ok(Self {
             repo_root,
             worktrees_base,
@@ -549,7 +579,8 @@ impl WorktreeManager {
             ensure_private_dir(parent)?;
         }
 
-        let target_str = target_path.to_str().ok_or_else(|| {
+        let target_for_git = strip_windows_verbatim_prefix(&target_path);
+        let target_str = target_for_git.to_str().ok_or_else(|| {
             HermesError::Validation("worktree target path must be valid UTF-8".to_owned())
         })?;
 
@@ -559,7 +590,10 @@ impl WorktreeManager {
         }
         let _ = run_git(&self.repo_root, &args).await?;
 
-        let canonical_target = std::fs::canonicalize(&target_path).unwrap_or(target_path);
+        let canonical_target = strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(&target_path).unwrap_or(target_path),
+        )
+        .into_owned();
         let head_commit = run_git(&canonical_target, &["rev-parse", "HEAD"])
             .await
             .ok()
@@ -1081,7 +1115,30 @@ mod ownership_tests {
 
     use tempfile::{TempDir, tempdir};
 
-    use super::{git_toplevel, resolve_folder_owner, resolve_main_checkout, resolved_path};
+    use super::{
+        git_toplevel, resolve_folder_owner, resolve_main_checkout, resolved_path,
+        strip_windows_verbatim_prefix,
+    };
+
+    #[test]
+    fn strip_windows_verbatim_prefix_unwraps_drive_and_unc_paths() {
+        assert_eq!(
+            &*strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\demo\worktrees\feature-a",)),
+            Path::new(r"C:\Users\demo\worktrees\feature-a")
+        );
+        assert_eq!(
+            &*strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\feature-a")),
+            Path::new(r"\\server\share\feature-a")
+        );
+        assert_eq!(
+            &*strip_windows_verbatim_prefix(Path::new(r"C:\Users\demo\worktrees\feature-a")),
+            Path::new(r"C:\Users\demo\worktrees\feature-a")
+        );
+        assert_eq!(
+            &*strip_windows_verbatim_prefix(Path::new(r"\\?\GLOBALROOT\Device\Harddisk0")),
+            Path::new(r"\\?\GLOBALROOT\Device\Harddisk0")
+        );
+    }
 
     fn write(path: &Path, contents: impl AsRef<[u8]>) {
         if let Some(parent) = path.parent() {
