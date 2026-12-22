@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Instant;
 
@@ -33,6 +34,14 @@ pub const MAX_RESPONSE_HEADERS: usize = 32;
 /// Response-header name substrings that never cross the observer boundary: any
 /// header whose lowercase name mentions authentication, authorization, cookies,
 /// tokens, or other credential material is dropped entirely rather than redacted.
+/// The short standalone fragments (`key`, `auth`, `bearer`, `session`, `jwt`,
+/// `oauth`, `hmac`) additionally catch vendor-prefixed credential headers such
+/// as `x-litellm-virtual-key`, `x-litellm-auth`, `x-openrouter-jwt`,
+/// `openai-session`, or `x-litellm-hmac` no matter which telemetry family
+/// allowlists their prefix. Exact [`ALLOWED_RESPONSE_HEADER_NAMES`] entries are
+/// matched before this defense, so a vetted name is never dropped for its
+/// substring: the `*-ratelimit-*-tokens` counters report token quotas, not
+/// credentials.
 const FORBIDDEN_HEADER_NAME_SUBSTRINGS: &[&str] = &[
     "authorization",
     "authenticate",
@@ -48,6 +57,13 @@ const FORBIDDEN_HEADER_NAME_SUBSTRINGS: &[&str] = &[
     "private-key",
     "private_key",
     "signature",
+    "key",
+    "auth",
+    "bearer",
+    "session",
+    "jwt",
+    "oauth",
+    "hmac",
 ];
 
 /// Exact lowercase response-header names that are safe to expose to observers.
@@ -56,7 +72,9 @@ const FORBIDDEN_HEADER_NAME_SUBSTRINGS: &[&str] = &[
 /// through [`ALLOWED_RESPONSE_HEADER_PREFIXES`]) is dropped fail-closed, even when it
 /// carries no credential-shaped substring. Arbitrary provider-debug, routing, and
 /// redirect headers such as `location` or `authentication-info` never cross the
-/// observer boundary.
+/// observer boundary. Every entry is individually vetted and matched before the
+/// forbidden-substring defense, so the `*-ratelimit-*-tokens` quota counters
+/// stay exposed despite their `token` substring.
 const ALLOWED_RESPONSE_HEADER_NAMES: &[&str] = &[
     "request-id",
     "x-request-id",
@@ -96,9 +114,12 @@ const ALLOWED_RESPONSE_HEADER_NAMES: &[&str] = &[
 
 /// Lowercase prefixes for known-safe telemetry header families.
 ///
-/// A prefix match is still filtered by [`FORBIDDEN_HEADER_NAME_SUBSTRINGS`], so a
-/// future family member that mentions a credential word (for example
-/// `x-litellm-api-key` or `openai-token`) is always dropped rather than exposed.
+/// The forbidden-substring defense applies to every name matched only through
+/// these prefixes, so a family member that mentions a credential word (for
+/// example `x-litellm-api-key`, `x-litellm-virtual-key`, or `openai-token`) is
+/// always dropped rather than exposed. Every exact allowlisted name is free of
+/// forbidden substrings except the `token` substring on the vetted
+/// `*-ratelimit-*-tokens` counters, a relationship pinned by unit test.
 const ALLOWED_RESPONSE_HEADER_PREFIXES: &[&str] = &[
     "x-ratelimit-",
     "ratelimit-",
@@ -156,9 +177,12 @@ impl LlmHttpResponseEvent {
 
     /// Build one event, additionally scrubbing the request's active credentials.
     ///
-    /// Any non-empty active secret of at least four bytes echoed inside an otherwise
-    /// safe header value (for example an opaque live key returned in `x-request-id`
-    /// by a routing proxy) is replaced with `[REDACTED]` before the event is built.
+    /// Any active secret of at least four bytes — trimmed of ASCII whitespace
+    /// and with any `Bearer`/`Basic` scheme stripped — echoed inside an
+    /// otherwise safe header value (for example an opaque live key returned in
+    /// `x-request-id` by a routing proxy) is replaced with `[REDACTED]` before
+    /// the event is built, together with its case-folded and percent-encoded
+    /// echoes.
     #[must_use]
     pub fn from_response_with_secrets(
         provider: impl Into<String>,
@@ -188,16 +212,17 @@ impl LlmHttpResponseEvent {
 /// Extract the bounded subset of response headers safe for `llm_http_response`
 /// observers.
 ///
-/// A header is exposed only when its lowercase name appears in the strict positive
-/// allowlist (exact names, or known-safe telemetry prefixes that are additionally
-/// free of every forbidden credential-bearing substring), is ASCII, and is at most
-/// [`MAX_RESPONSE_HEADER_NAME_BYTES`] bytes; every other name is dropped
-/// fail-closed. Its value must be a single visible-ASCII value of at most
+/// A header is exposed only when its lowercase name is an exact entry of the
+/// strict positive allowlist, or starts with a known-safe telemetry prefix and
+/// is free of every forbidden credential-bearing substring; the name must also
+/// be ASCII and at most [`MAX_RESPONSE_HEADER_NAME_BYTES`] bytes, and every
+/// other name is dropped fail-closed. Its value must be a single visible-ASCII value of at most
 /// [`MAX_RESPONSE_HEADER_VALUE_BYTES`] bytes, and is then scrubbed through
 /// [`Redactor::redact_file_content`] so credential shapes embedded in otherwise-safe
 /// headers (for example a bearer token echoed by a routing proxy) are masked.
 /// Repeated, oversized, or non-UTF-8 headers are dropped entirely, and at most
-/// [`MAX_RESPONSE_HEADERS`] headers are retained.
+/// [`MAX_RESPONSE_HEADERS`] headers are retained with the conventional
+/// request-identifier names selected ahead of any other safe names.
 #[must_use]
 pub fn safe_response_headers(headers: &reqwest::header::HeaderMap) -> BTreeMap<String, String> {
     safe_response_headers_with_secrets(headers, &[])
@@ -205,37 +230,63 @@ pub fn safe_response_headers(headers: &reqwest::header::HeaderMap) -> BTreeMap<S
 
 /// Extract the safe response-header subset, additionally scrubbing active secrets.
 ///
-/// Behaves exactly like [`safe_response_headers`] but also masks every non-empty
-/// active request credential of at least four bytes that a provider or proxy echoes
-/// inside an allowlisted header value.
+/// Behaves exactly like [`safe_response_headers`] but also masks every active
+/// request credential of at least four bytes (after trimming and stripping any
+/// `Bearer`/`Basic` scheme) that a provider or proxy echoes inside an
+/// allowlisted header value, including case-folded and percent-encoded echoes.
+/// The redaction scope and the literal needles are built once per response, and
+/// only the bounded, identifier-prioritized subset is scrubbed.
 #[must_use]
 pub fn safe_response_headers_with_secrets(
     headers: &reqwest::header::HeaderMap,
     active_secrets: &[&str],
 ) -> BTreeMap<String, String> {
-    let mut collected: BTreeMap<String, Option<String>> = BTreeMap::new();
+    // The redaction scope and the literal needles are built once per response,
+    // never once per header value.
+    let needles = normalized_secret_needles(active_secrets);
+    let scope = active_secret_scope(active_secrets);
+
+    // First pass: keep one raw value per exposed header name. A repeated header
+    // is dropped entirely rather than first-wins.
+    let mut collected: BTreeMap<String, Option<&reqwest::header::HeaderValue>> = BTreeMap::new();
     for (name, value) in headers {
         let name = name.as_str();
         if !is_exposed_response_header_name(name) {
             continue;
         }
-        let text = safe_response_header_value(value, active_secrets);
         match collected.entry(name.to_owned()) {
             Entry::Occupied(mut occupied) => {
-                // A repeated header is dropped entirely rather than first-wins.
                 *occupied.get_mut() = None;
             }
             Entry::Vacant(vacant) => {
-                vacant.insert(text);
+                vacant.insert(Some(value));
             }
         }
     }
+
+    // Second pass: redact only a bounded subset. The conventional
+    // request-identifier names are selected first so a flood of other safe
+    // header names can never evict them from the bounded set.
+    let mut ordered_names: Vec<&str> = REQUEST_ID_HEADER_NAMES
+        .iter()
+        .copied()
+        .filter(|name| collected.contains_key(*name))
+        .collect();
+    ordered_names.extend(
+        collected
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !REQUEST_ID_HEADER_NAMES.contains(name)),
+    );
     let mut safe = BTreeMap::new();
-    for (name, value) in collected {
-        if let Some(value) = value
-            && safe.len() < MAX_RESPONSE_HEADERS
+    for name in ordered_names {
+        if safe.len() >= MAX_RESPONSE_HEADERS {
+            break;
+        }
+        if let Some(Some(value)) = collected.get(name)
+            && let Some(text) = safe_response_header_value(value, &needles, scope.as_ref())
         {
-            safe.insert(name, value);
+            safe.insert(name.to_owned(), text);
         }
     }
     safe
@@ -245,51 +296,178 @@ fn is_exposed_response_header_name(name: &str) -> bool {
     if name.len() > MAX_RESPONSE_HEADER_NAME_BYTES || !name.is_ascii() {
         return false;
     }
-    // Exact allowlisted names are trusted even when they mention a credential word
-    // (`x-ratelimit-*-tokens`); the forbidden-substring defense below applies to
-    // open-ended prefix matches so a future `x-litellm-api-key` can never slip in.
+    // Exact entries are individually vetted names and are matched before the
+    // forbidden-substring defense, so the rate-limit token counters stay
+    // exposed: their `token` substring names a quota, not a credential.
     if ALLOWED_RESPONSE_HEADER_NAMES.contains(&name) {
         return true;
     }
-    if FORBIDDEN_HEADER_NAME_SUBSTRINGS
+    // Names matched only through open-ended vendor prefixes stay behind the
+    // forbidden-substring defense, so a family member that mentions a
+    // credential word is dropped fail-closed.
+    !FORBIDDEN_HEADER_NAME_SUBSTRINGS
         .iter()
         .any(|fragment| name.contains(fragment))
-    {
-        return false;
-    }
-    ALLOWED_RESPONSE_HEADER_PREFIXES
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+        && ALLOWED_RESPONSE_HEADER_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 fn safe_response_header_value(
     value: &reqwest::header::HeaderValue,
-    active_secrets: &[&str],
+    needles: &[String],
+    scope: Option<&hermes_core::SecretScope>,
 ) -> Option<String> {
     if value.len() > MAX_RESPONSE_HEADER_VALUE_BYTES {
         return None;
     }
     // `to_str` rejects non-visible-ASCII bytes, so control characters never pass.
     let text = value.to_str().ok()?;
-    let scope = active_secret_scope(active_secrets);
     let mut redacted = text.to_owned();
-    for secret in active_secrets {
-        if secret.len() >= MIN_LITERAL_SECRET_REDACTION_BYTES {
-            redacted = redacted.replace(secret, REDACTED);
+    // Longest-first: a shorter needle that is a prefix of a longer secret must
+    // never partially replace it and leak the remainder.
+    for needle in needles {
+        redacted = replace_ascii_case_insensitive(&redacted, needle, REDACTED);
+    }
+    Some(Redactor::redact_file_content(&redacted, scope))
+}
+
+/// Normalize the active request credentials into literal redaction needles.
+///
+/// Each secret is trimmed of ASCII whitespace, a `Bearer`/`Basic` authorization
+/// value additionally yields its stripped raw token, and every primary
+/// candidate also contributes its percent-encoded form so a credential echoed
+/// inside a URL is matched too. Every needle is at least
+/// [`MIN_LITERAL_SECRET_REDACTION_BYTES`] bytes, the list is deduplicated, and
+/// it is sorted longest-first so a shorter prefix of a longer secret never
+/// partially replaces it. Base64 variants are covered by the
+/// [`hermes_core::SecretScope`] handed to the redactor, which redacts them for
+/// every value it holds.
+fn normalized_secret_needles(active_secrets: &[&str]) -> Vec<String> {
+    let mut needles: Vec<String> = Vec::new();
+    for candidate in primary_secret_candidates(active_secrets) {
+        push_secret_needle(&mut needles, candidate);
+        let encoded = percent_encode_needle(candidate);
+        if encoded != candidate {
+            push_secret_needle(&mut needles, &encoded);
         }
     }
-    Some(Redactor::redact_file_content(&redacted, scope.as_ref()))
+    needles.sort_by_key(|left| std::cmp::Reverse(left.len()));
+    needles
+}
+
+/// Append one candidate needle unless it is too short or already present.
+fn push_secret_needle(needles: &mut Vec<String>, candidate: &str) {
+    if candidate.len() >= MIN_LITERAL_SECRET_REDACTION_BYTES
+        && !needles.iter().any(|needle| needle == candidate)
+    {
+        needles.push(candidate.to_owned());
+    }
+}
+
+/// List the trimmed form of every active secret plus the raw token of any
+/// `Bearer`/`Basic` authorization value.
+fn primary_secret_candidates<'a>(active_secrets: &[&'a str]) -> Vec<&'a str> {
+    let mut candidates = Vec::with_capacity(active_secrets.len() * 2);
+    for secret in active_secrets {
+        let trimmed = secret.trim_matches(|character: char| character.is_ascii_whitespace());
+        candidates.push(trimmed);
+        if let Some(token) = strip_authorization_scheme(trimmed) {
+            candidates.push(token);
+        }
+    }
+    candidates
+}
+
+/// Split a `Bearer`/`Basic` authorization value into its raw token.
+///
+/// The scheme must be followed by at least one ASCII whitespace character; the
+/// returned token keeps its original casing and any inner separators.
+fn strip_authorization_scheme(trimmed: &str) -> Option<&str> {
+    ["bearer", "basic"].into_iter().find_map(|scheme| {
+        let rest = strip_prefix_ascii_case_insensitive(trimmed, scheme)?;
+        let token = rest.trim_start_matches(|character: char| character.is_ascii_whitespace());
+        (token.len() < rest.len()).then_some(token)
+    })
+}
+
+/// Strip `prefix` from `text` when the two match, ignoring ASCII case.
+fn strip_prefix_ascii_case_insensitive<'text>(
+    text: &'text str,
+    prefix: &str,
+) -> Option<&'text str> {
+    let head = text.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Percent-encode a needle as a URL component: every byte outside the RFC 3986
+/// unreserved set becomes an uppercase `%XX` escape.
+///
+/// Lowercase escapes match the same needle because literal replacement is ASCII
+/// case-insensitive.
+fn percent_encode_needle(text: &str) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
+}
+
+/// Replace every ASCII case-insensitive occurrence of `needle` with
+/// `replacement`.
+///
+/// An ASCII needle only ever matches ASCII bytes, so the splice never splits a
+/// multi-byte UTF-8 character; a non-ASCII needle falls back to an exact,
+/// char-boundary-safe replacement.
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if !needle.is_ascii() {
+        return haystack.replace(needle, replacement);
+    }
+    let haystack_bytes = haystack.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    let matches_at = |offset: usize| {
+        haystack_bytes.len() - offset >= needle_bytes.len()
+            && haystack_bytes[offset..offset + needle_bytes.len()]
+                .iter()
+                .zip(needle_bytes)
+                .all(|(byte, needle_byte)| byte.eq_ignore_ascii_case(needle_byte))
+    };
+    let mut replaced = String::with_capacity(haystack.len());
+    let mut consumed_until = 0;
+    for (offset, _) in haystack.char_indices() {
+        if offset < consumed_until || !matches_at(offset) {
+            continue;
+        }
+        replaced.push_str(&haystack[consumed_until..offset]);
+        replaced.push_str(replacement);
+        consumed_until = offset + needle_bytes.len();
+    }
+    replaced.push_str(&haystack[consumed_until..]);
+    replaced
 }
 
 fn active_secret_scope(active_secrets: &[&str]) -> Option<hermes_core::SecretScope> {
-    if active_secrets.is_empty() {
-        return None;
-    }
     let mut scope = hermes_core::SecretScope::in_memory();
-    for (index, secret) in active_secrets.iter().enumerate() {
-        let _ = scope.set(&format!("ACTIVE_CREDENTIAL_{index}"), *secret);
+    let mut inserted = 0_usize;
+    for candidate in primary_secret_candidates(active_secrets) {
+        if candidate.len() < MIN_LITERAL_SECRET_REDACTION_BYTES {
+            continue;
+        }
+        let _ = scope.set(&format!("ACTIVE_CREDENTIAL_{inserted}"), candidate);
+        inserted += 1;
     }
-    Some(scope)
+    (inserted > 0).then_some(scope)
 }
 
 /// Synchronous `llm_http_response` observer callback.
@@ -322,38 +500,49 @@ impl std::fmt::Debug for LlmHttpResponseObserver {
     }
 }
 
-static REGISTERED_OBSERVERS: LazyLock<RwLock<Vec<LlmHttpResponseObserver>>> =
+/// Monotonic registration identifier for the next observer entry.
+static NEXT_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
+
+static REGISTERED_OBSERVERS: LazyLock<RwLock<Vec<(u64, LlmHttpResponseObserver)>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
 
 /// Handle that removes one process-wide observer registration on drop.
+///
+/// Each guard unregisters exactly the registration it was created from, and a
+/// poisoned registry lock is recovered on drop so the entry can never outlive
+/// its guard.
 #[derive(Debug)]
 pub struct LlmHttpResponseObserverGuard {
-    observer: LlmHttpResponseObserver,
+    id: u64,
 }
 
 impl Drop for LlmHttpResponseObserverGuard {
     fn drop(&mut self) {
-        let Ok(mut registered) = REGISTERED_OBSERVERS.write() else {
-            return;
+        let mut registered = match REGISTERED_OBSERVERS.write() {
+            Ok(registered) => registered,
+            Err(poisoned) => poisoned.into_inner(),
         };
-        registered.retain(|observer| !Arc::ptr_eq(&observer.callback, &self.observer.callback));
+        registered.retain(|(entry_id, _observer)| *entry_id != self.id);
     }
 }
 
 /// Register a process-wide `llm_http_response` observer.
 ///
 /// The returned guard removes the registration when dropped, so plugins and
-/// runtimes can subscribe without changing any provider construction site. The
+/// runtimes can subscribe without changing any provider construction site.
+/// Every registration carries its own monotonic identifier, so registering one
+/// observer (or a clone of it) twice yields two independent guards. The
 /// registry lock is never held across an observer callback, so an observer may
 /// register or unregister observers of its own.
 pub fn register_llm_http_response_observer(
     observer: LlmHttpResponseObserver,
 ) -> LlmHttpResponseObserverGuard {
+    let id = NEXT_OBSERVER_ID.fetch_add(1, Ordering::Relaxed);
     match REGISTERED_OBSERVERS.write() {
-        Ok(mut registered) => registered.push(observer.clone()),
-        Err(poisoned) => poisoned.into_inner().push(observer.clone()),
+        Ok(mut registered) => registered.push((id, observer)),
+        Err(poisoned) => poisoned.into_inner().push((id, observer)),
     }
-    LlmHttpResponseObserverGuard { observer }
+    LlmHttpResponseObserverGuard { id }
 }
 
 fn registered_observers() -> Vec<LlmHttpResponseObserver> {
@@ -361,7 +550,10 @@ fn registered_observers() -> Vec<LlmHttpResponseObserver> {
         Ok(registered) => registered,
         Err(poisoned) => poisoned.into_inner(),
     };
-    registered.clone()
+    registered
+        .iter()
+        .map(|(_entry_id, observer)| observer.clone())
+        .collect()
 }
 
 fn has_registered_observers() -> bool {
@@ -430,4 +622,291 @@ fn log_observer_panic() {
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+    fn fixture_event(provider: &str) -> LlmHttpResponseEvent {
+        LlmHttpResponseEvent::from_response(provider, "fixture-model", 200, 0, &HeaderMap::new())
+    }
+
+    #[test]
+    fn vendor_prefixed_credential_headers_are_dropped() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("x-litellm-virtual-key", "leaked-virtual-key"),
+            ("x-litellm-key", "leaked-key"),
+            ("x-litellm-auth", "leaked-auth"),
+            ("x-litellm-bearer", "leaked-bearer"),
+            ("x-litellm-oauth", "leaked-oauth"),
+            ("x-litellm-hmac", "leaked-hmac"),
+            ("x-openrouter-jwt", "leaked-jwt"),
+            ("openai-session", "leaked-session"),
+        ] {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        // Safe members of the same vendor families still cross the boundary.
+        headers.insert(
+            "x-litellm-model-id",
+            HeaderValue::from_static("fixture-model"),
+        );
+        headers.insert("openai-version", HeaderValue::from_static("2024-10-01"));
+        let safe = safe_response_headers(&headers);
+        assert_eq!(safe.len(), 2);
+        assert_eq!(
+            safe.get("x-litellm-model-id").map(String::as_str),
+            Some("fixture-model")
+        );
+        assert_eq!(
+            safe.get("openai-version").map(String::as_str),
+            Some("2024-10-01")
+        );
+    }
+
+    #[test]
+    fn allowed_header_names_never_contain_forbidden_substrings() {
+        // The sole tolerated exception is the `token` substring, and only on
+        // the explicit `*-ratelimit-*-tokens` quota counters.
+        fn is_explicit_ratelimit_tokens_header(name: &str) -> bool {
+            name.strip_suffix("-tokens")
+                .and_then(|stem| stem.split_once("-ratelimit-"))
+                .is_some_and(|(vendor, metric)| !vendor.is_empty() && !metric.is_empty())
+        }
+
+        let allowed = ALLOWED_RESPONSE_HEADER_NAMES
+            .iter()
+            .chain(ALLOWED_RESPONSE_HEADER_PREFIXES);
+        for name in allowed {
+            for fragment in FORBIDDEN_HEADER_NAME_SUBSTRINGS {
+                if *fragment == "token" && is_explicit_ratelimit_tokens_header(name) {
+                    continue;
+                }
+                assert!(
+                    !name.contains(fragment),
+                    "allowed name {name} contains forbidden fragment {fragment}"
+                );
+            }
+        }
+
+        // The exception above must never widen: no exact allowlisted name ever
+        // carries a hard credential substring.
+        for name in ALLOWED_RESPONSE_HEADER_NAMES {
+            for fragment in [
+                "key",
+                "auth",
+                "bearer",
+                "session",
+                "jwt",
+                "oauth",
+                "hmac",
+                "secret",
+                "cookie",
+                "password",
+                "passwd",
+                "credential",
+                "signature",
+            ] {
+                assert!(
+                    !name.contains(fragment),
+                    "allowlisted name {name} contains credential fragment {fragment}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shorter_prefix_secret_never_leaks_the_longer_secret_suffix() {
+        const SHORT_NEEDLE: &str = concat!("fixture", "-tok-", "1234");
+        const LONG_NEEDLE: &str = concat!("fixture", "-tok-", "1234", "-live-", "suffix");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            HeaderValue::from_str(&format!("req-{LONG_NEEDLE}-tail")).unwrap(),
+        );
+        headers.insert(
+            "x-litellm-model-id",
+            HeaderValue::from_str(&format!("model-{SHORT_NEEDLE}-only")).unwrap(),
+        );
+        let safe = safe_response_headers_with_secrets(&headers, &[SHORT_NEEDLE, LONG_NEEDLE]);
+        assert_eq!(
+            safe.get("x-request-id").map(String::as_str),
+            Some("req-[REDACTED]-tail")
+        );
+        assert_eq!(
+            safe.get("x-litellm-model-id").map(String::as_str),
+            Some("model-[REDACTED]-only")
+        );
+        for value in safe.values() {
+            assert!(!value.contains("-live-suffix"), "suffix leaked in {value}");
+        }
+    }
+
+    #[test]
+    fn header_flood_cannot_evict_the_request_identifier() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("req-flood-123"));
+        for index in 0..40_u32 {
+            let name = HeaderName::from_bytes(format!("openai-aaa-{index:02}").as_bytes()).unwrap();
+            headers.insert(name, HeaderValue::from_static("filler"));
+        }
+        let event =
+            LlmHttpResponseEvent::from_response("flood-fixture", "fixture-model", 200, 1, &headers);
+        assert_eq!(event.headers.len(), MAX_RESPONSE_HEADERS);
+        assert_eq!(event.request_id.as_deref(), Some("req-flood-123"));
+        assert_eq!(
+            event.headers.get("x-request-id").map(String::as_str),
+            Some("req-flood-123")
+        );
+        assert!(event.headers.contains_key("openai-aaa-00"));
+        assert!(event.headers.contains_key("openai-aaa-30"));
+        assert!(!event.headers.contains_key("openai-aaa-31"));
+        assert!(!event.headers.contains_key("openai-aaa-39"));
+    }
+
+    #[test]
+    fn bearer_scheme_secret_scrubs_every_token_variant() {
+        const TOKEN: &str = concat!("fixture", "-tok+", "deadbeef");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            HeaderValue::from_str(&format!("id-{TOKEN}")).unwrap(),
+        );
+        headers.insert(
+            "x-litellm-model-id",
+            HeaderValue::from_str(&format!("id-{}", TOKEN.to_uppercase())).unwrap(),
+        );
+        headers.insert(
+            "via",
+            HeaderValue::from_str(&format!(
+                "url https://proxy.example.invalid/v1?token={}",
+                TOKEN.replace('+', "%2B")
+            ))
+            .unwrap(),
+        );
+        headers.insert(
+            "x-litellm-routing-note",
+            HeaderValue::from_str(&format!("routed Bearer {TOKEN} today")).unwrap(),
+        );
+        let active_secret = format!("  Bearer {TOKEN}  ");
+        let safe = safe_response_headers_with_secrets(&headers, &[active_secret.as_str()]);
+        assert_eq!(
+            safe.get("x-request-id").map(String::as_str),
+            Some("id-[REDACTED]")
+        );
+        assert_eq!(
+            safe.get("x-litellm-model-id").map(String::as_str),
+            Some("id-[REDACTED]")
+        );
+        assert_eq!(
+            safe.get("via").map(String::as_str),
+            Some("url https://proxy.example.invalid/v1?token=[REDACTED]")
+        );
+        assert_eq!(
+            safe.get("x-litellm-routing-note").map(String::as_str),
+            Some("routed [REDACTED] today")
+        );
+    }
+
+    #[test]
+    fn basic_scheme_secret_also_scrubs_the_stripped_token() {
+        const TOKEN: &str = concat!("fixture", "-basic+", "beef");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            HeaderValue::from_str(&format!("id-{TOKEN}")).unwrap(),
+        );
+        let active_secret = format!("Basic {TOKEN}");
+        let safe = safe_response_headers_with_secrets(&headers, &[active_secret.as_str()]);
+        assert_eq!(
+            safe.get("x-request-id").map(String::as_str),
+            Some("id-[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn undersized_active_secrets_leave_plain_text_intact() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            HeaderValue::from_static("abbreviated table leg"),
+        );
+        let safe = safe_response_headers_with_secrets(&headers, &["ab", "", "   "]);
+        assert_eq!(
+            safe.get("x-request-id").map(String::as_str),
+            Some("abbreviated table leg")
+        );
+    }
+
+    #[test]
+    fn active_secrets_are_trimmed_before_redaction() {
+        let padded_secret = concat!("  ", "fixture-tok", "-998877", "\t");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            HeaderValue::from_static("id-fixture-tok-998877-end"),
+        );
+        let safe = safe_response_headers_with_secrets(&headers, &[padded_secret]);
+        assert_eq!(
+            safe.get("x-request-id").map(String::as_str),
+            Some("id-[REDACTED]-end")
+        );
+    }
+
+    #[test]
+    fn cloned_observer_registrations_get_independent_guards() {
+        const PROVIDER: &str = "guard-independence-fixture";
+        let fired = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fired);
+        let observer = LlmHttpResponseObserver::new(move |event| {
+            if event.provider == PROVIDER {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let first_guard = register_llm_http_response_observer(observer.clone());
+        let second_guard = register_llm_http_response_observer(observer);
+
+        dispatch_llm_http_response(&fixture_event(PROVIDER));
+        assert_eq!(fired.load(Ordering::SeqCst), 2);
+
+        // Dropping the first guard leaves the second registration active.
+        drop(first_guard);
+        dispatch_llm_http_response(&fixture_event(PROVIDER));
+        assert_eq!(fired.load(Ordering::SeqCst), 3);
+
+        drop(second_guard);
+        dispatch_llm_http_response(&fixture_event(PROVIDER));
+        assert_eq!(fired.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn guard_drop_unregisters_through_a_poisoned_registry_lock() {
+        const PROVIDER: &str = "guard-poison-fixture";
+        let poisoner = std::thread::spawn(|| {
+            let _lock = REGISTERED_OBSERVERS.write().unwrap();
+            panic!("poison the observer registry lock");
+        });
+        assert!(poisoner.join().is_err());
+
+        let fired = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fired);
+        let observer = LlmHttpResponseObserver::new(move |event| {
+            if event.provider == PROVIDER {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let guard = register_llm_http_response_observer(observer);
+        dispatch_llm_http_response(&fixture_event(PROVIDER));
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+        // Dropping the guard must still unregister through the poisoned lock.
+        drop(guard);
+        dispatch_llm_http_response(&fixture_event(PROVIDER));
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
 }
