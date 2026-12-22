@@ -9,6 +9,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::thread;
 
 use hermes_core::{
     HermesError, HermesResult, MemoryConfig, Message, Role, SessionId, SessionMetadata, TokenUsage,
@@ -73,6 +74,20 @@ pub const DEFAULT_MAX_CRON_JOBS_PER_SESSION: usize = 64;
 pub const MAX_CRON_RUNS_PER_JOB: usize = 200;
 /// Maximum UTF-8 byte length of the markdown rendered by [`StateStore::render_memory_block`].
 pub const MAX_MEMORY_BLOCK_BYTES: usize = 64 * 1024;
+/// Bounded retries for a transient SQLite open/migration race before it is
+/// surfaced as a real error. Concurrent [`StateStore::open`] calls commit
+/// schema DDL while sibling openers initialize FTS5 virtual tables and
+/// triggers; when one commit lands while another opener is inside FTS5's
+/// `xConnect` (its nested shadow-table read) and `sqlite3_prepare`'s single
+/// `SQLITE_SCHEMA` retry is already spent, SQLite reports `SQLITE_BUSY`,
+/// `SQLITE_LOCKED`, or `SQLITE_SCHEMA` under texts like
+/// `vtable constructor failed: messages_fts` or `table ... already exists`.
+/// The store is healthy and a rerun opens fine, so the race is waited out,
+/// never reported as damage.
+const OPEN_RACE_RETRY_ATTEMPTS: u64 = 8;
+/// Backoff between open-race retries, multiplied by the attempt number so a
+/// crowded open converges instead of live-locking.
+const OPEN_RACE_BACKOFF_MS: u64 = 25;
 /// Maximum cumulative approximate message bytes [`StateStore::load_messages`] and
 /// compare-and-swap transcript reloads will materialize in memory.
 const MAX_LOAD_MESSAGES_BYTES: usize = 32 * 1024 * 1024;
@@ -202,6 +217,12 @@ impl StateStore {
     /// links and are tightened to `0600` on Unix through file descriptors opened with
     /// `O_NOFOLLOW | O_NONBLOCK`. Database files receive the same owner-only treatment,
     /// and sidecars newly created during schema initialization are tightened afterward.
+    ///
+    /// Transient SQLite races raised while concurrent openers initialize the
+    /// same database (lock contention, schema changes committed mid-statement,
+    /// and FTS5 virtual-table constructor races) are retried bounded inside
+    /// [`open_connection_with_schema_race_retry`]; older schema stores are
+    /// migrated by the same idempotent initialization on every attempt.
     pub fn open(path: &Path) -> HermesResult<Self> {
         if let Some(parent) = path
             .parent()
@@ -216,12 +237,7 @@ impl StateStore {
         database_result?;
         sidecar_result?;
 
-        let mut connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .storage()?;
-        schema::initialize(&mut connection)?;
+        let connection = open_connection_with_schema_race_retry(path)?;
         for suffix in SQLITE_SIDECARS {
             tighten_sidecar_if_regular(path, suffix);
         }
@@ -238,15 +254,26 @@ impl StateStore {
     ///
     /// A corruption error from [`StateStore::open`] or from `quick_check()`, or a
     /// `quick_check()` result of `false`, triggers one `quarantine_and_reopen()`
-    /// attempt. Symlink, permission, and generic I/O errors are returned unchanged
+    /// attempt — unless the only damage a full integrity check reports is in
+    /// the store's own `messages_fts` search index, the finding list was not
+    /// truncated by the integrity check's finding budget, and the rebuilt
+    /// index passes a full post-repair integrity check with an `ok` verdict;
+    /// only then is the index considered rebuilt in place from the intact
+    /// messages ([`StateStore::repair_fts_index`]) and no sidecar quarantined.
+    /// Mixed corruption, an unverifiable finding list, or any damage left
+    /// after the rebuild falls back to the WAL quarantine path. Symlink,
+    /// permission, and generic I/O errors are returned unchanged
     /// without quarantining anything. Returns `(store, Some(quarantined_path))`
-    /// when the WAL was quarantined, or `(store, None)` when the opened store was
-    /// already healthy.
+    /// when the WAL was quarantined, or `(store, None)` when the opened store
+    /// was already healthy or its search index was just rebuilt.
     pub fn open_with_wal_quarantine(path: &Path) -> HermesResult<(Self, Option<PathBuf>)> {
         match Self::open(path) {
             Ok(store) => match store.quick_check() {
                 Ok(true) => Ok((store, None)),
                 Ok(false) => {
+                    if store.search_index_is_the_only_damage() {
+                        return Ok((store, None));
+                    }
                     drop(store);
                     Self::quarantine_and_reopen(path)
                 }
@@ -340,6 +367,80 @@ impl StateStore {
             .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
             .storage()?;
         Ok(result.eq_ignore_ascii_case("ok"))
+    }
+
+    /// Rebuild this store's `messages_fts` search index from the `messages`
+    /// table.
+    ///
+    /// Port of upstream's FTS self-repair, scoped strictly to this store and
+    /// its own search-index objects: the `messages_fts` FTS5 virtual table,
+    /// the five `messages_fts_*` shadow tables SQLite drops together with
+    /// it, and the three `messages_fts_*` sync triggers. `messages` rows are
+    /// only ever read — never written, dropped, or lost — a same-named object
+    /// that is not this schema's FTS5 virtual table is refused instead of
+    /// replaced, and no other table, trigger, or database is touched.
+    ///
+    /// The rebuild is bounded: one `IMMEDIATE` transaction drops and recreates
+    /// the index, refills it from every stored message, verifies the result
+    /// with FTS5's own `integrity-check` command plus row-count parity, and
+    /// commits — or rolls back, leaving the store exactly as it was.
+    pub fn repair_fts_index(&self) -> HermesResult<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        repair_fts_index_in_tx(&transaction)?;
+        transaction.commit().storage()
+    }
+
+    /// Rebuild the search index when it is the store's only damage, returning
+    /// whether the store is now provably healthy.
+    ///
+    /// Runs a full `PRAGMA integrity_check` and rebuilds `messages_fts` only
+    /// when every reported finding names this store's own search index and
+    /// the finding list was not truncated at [`INTEGRITY_FINDING_CAP`] — the
+    /// messages themselves are sound, so quarantining the WAL sidecar cannot
+    /// help and must not discard a healthy store's sidecars. After a successful
+    /// rebuild the repaired database must pass a full single-finding
+    /// `PRAGMA integrity_check(1)` with an `ok` verdict before this returns
+    /// `true`: if any corruption remains, the store falls back to the caller's
+    /// WAL quarantine path instead of being declared healthy. Any other
+    /// finding, a truncated or unreadable check, or a failed rebuild also
+    /// returns `false` so the caller keeps its existing recovery path.
+    fn search_index_is_the_only_damage(&self) -> bool {
+        let findings = {
+            let Ok(connection) = self.lock() else {
+                return false;
+            };
+            match collect_integrity_findings(&connection) {
+                Ok(findings) => findings,
+                Err(_) => return false,
+            }
+        };
+        // A list that hit the cap is truncated: SQLite stopped checking
+        // once its finding budget was spent, so "only the search index is
+        // damaged" is not proven and the WAL quarantine path must decide.
+        if findings.is_empty()
+            || findings.len() >= INTEGRITY_FINDING_CAP
+            || !findings.iter().all(|finding| is_fts_index_finding(finding))
+        {
+            return false;
+        }
+        if self.repair_fts_index().is_err() {
+            return false;
+        }
+        // Post-repair verification: only a database whose full integrity
+        // check comes back "ok" may skip the WAL quarantine. Any remaining
+        // corruption — including damage a truncated pre-repair list never
+        // reported — sends the store down the quarantine path.
+        let Ok(connection) = self.lock() else {
+            return false;
+        };
+        connection
+            .query_row("PRAGMA integrity_check(1)", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .is_ok_and(|verdict| verdict.eq_ignore_ascii_case("ok"))
     }
 
     /// Atomically claim a webhook event, pruning a bounded number of expired
@@ -1853,7 +1954,10 @@ impl StateStore {
     /// reduced to quoted alphanumeric tokens before being passed to FTS5, so
     /// punctuation and other operator-looking input cannot produce
     /// a malformed MATCH expression. If no tokens remain, a literal LIKE lookup
-    /// is used instead.
+    /// is used instead. When SQLite reports corruption scoped to the
+    /// `messages_fts` index itself during the FTS query, the index is rebuilt
+    /// once from the intact messages ([`StateStore::repair_fts_index`]) and
+    /// the query retried before failing.
     pub fn search_sessions(&self, query: &str, limit: usize) -> HermesResult<Vec<SearchHit>> {
         self.search_sessions_inner(None, query, limit, None)
     }
@@ -1907,28 +2011,59 @@ impl StateStore {
         let scoped_id = session_filter.map(SessionId::as_str);
         let (scope_sql, scope_params) = sender_scope_predicate(scope, "s", 4);
         if let Some(fts_query) = sanitize_fts_query(query) {
-            let connection = self.lock()?;
-            let mut statement = connection
-                .prepare(&format!(
-                    "SELECT m.session_id, s.title,
-                            snippet(messages_fts, 1, '', '', '...', 16),
-                            bm25(messages_fts)
-                     FROM messages_fts
-                     JOIN messages m ON m.id = messages_fts.rowid
-                     JOIN sessions s ON s.id = m.session_id
-                     WHERE messages_fts MATCH ?1
-                       AND ((?2 IS NULL AND s.parent_session_id IS NULL) OR m.session_id = ?2)
-                       AND {scope_sql}
-                     ORDER BY bm25(messages_fts), m.id
-                     LIMIT ?3",
-                ))
-                .storage()?;
-            let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&fts_query, &scoped_id, &limit];
-            bound.extend(scope_params.iter().map(|p| p as &dyn rusqlite::ToSql));
-            let rows = statement
-                .query_map(bound.as_slice(), search_hit_from_row)
-                .storage()?;
-            return rows.collect::<rusqlite::Result<Vec<_>>>().storage();
+            let sql = format!(
+                "SELECT m.session_id, s.title,
+                        snippet(messages_fts, 1, '', '', '...', 16),
+                        bm25(messages_fts)
+                 FROM messages_fts
+                 JOIN messages m ON m.id = messages_fts.rowid
+                 JOIN sessions s ON s.id = m.session_id
+                 WHERE messages_fts MATCH ?1
+                   AND ((?2 IS NULL AND s.parent_session_id IS NULL) OR m.session_id = ?2)
+                   AND {scope_sql}
+                 ORDER BY bm25(messages_fts), m.id
+                 LIMIT ?3",
+            );
+            // The raw rusqlite error is kept so FTS-scoped corruption stays
+            // classifiable by SQLite result code before it becomes a message.
+            let first = {
+                let connection = self.lock()?;
+                fts_search_rows(
+                    &connection,
+                    &sql,
+                    &fts_query,
+                    scoped_id,
+                    limit,
+                    &scope_params,
+                )
+            };
+            let hits = match first {
+                Ok(hits) => hits,
+                Err(error) if is_fts_scoped_corruption_error(&error) => {
+                    // SQLite scoped the corruption to the `messages_fts` index
+                    // itself, so the stored messages are sound: rebuild the
+                    // index in place and answer from the rebuilt one. One
+                    // repair, one retry — bounded, and scoped to this store's
+                    // own search-index objects.
+                    debug!(
+                        error = %error,
+                        "search hit corruption in the FTS index; rebuilding messages_fts"
+                    );
+                    self.repair_fts_index()?;
+                    let connection = self.lock()?;
+                    fts_search_rows(
+                        &connection,
+                        &sql,
+                        &fts_query,
+                        scoped_id,
+                        limit,
+                        &scope_params,
+                    )
+                    .storage()?
+                }
+                Err(error) => return Err(HermesError::Storage(error.to_string())),
+            };
+            return Ok(hits);
         }
 
         debug!(
@@ -3628,6 +3763,515 @@ fn is_sqlite_corruption_error(err: &HermesError) -> bool {
         .any(|marker| message.contains(*marker))
 }
 
+/// Open the connection at `path` and initialize its schema, retrying bounded
+/// transient SQLite open/migration races that concurrent opens of the same
+/// on-disk database raise while FTS5 virtual tables and triggers are created.
+///
+/// Port of upstream's lock-patience loop: a schema race is contention on a
+/// healthy store, not damage, so each attempt re-runs the idempotent schema
+/// initialization on a fresh connection (SQLite's own busy timeout already
+/// waits out simple lock contention inside one attempt) until the sibling
+/// opener's DDL commits and this one initializes cleanly. Non-transient errors
+/// are returned unchanged after the first attempt.
+fn open_connection_with_schema_race_retry(path: &Path) -> HermesResult<Connection> {
+    let mut attempt = 0_u64;
+    loop {
+        let outcome = match Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(mut connection) => schema::initialize(&mut connection).map(|()| connection),
+            Err(error) => Err(HermesError::Storage(error.to_string())),
+        };
+        match outcome {
+            Ok(connection) => return Ok(connection),
+            Err(error) => {
+                if !is_transient_schema_race(&error) {
+                    return Err(error);
+                }
+                attempt += 1;
+                if attempt > OPEN_RACE_RETRY_ATTEMPTS {
+                    return Err(error);
+                }
+                debug!(
+                    attempt,
+                    backoff_ms = OPEN_RACE_BACKOFF_MS * attempt,
+                    error = %error,
+                    "state database open hit a transient schema race; retrying"
+                );
+                thread::sleep(std::time::Duration::from_millis(
+                    OPEN_RACE_BACKOFF_MS * attempt,
+                ));
+            }
+        }
+    }
+}
+
+/// Whether an open/migration error is a bounded transient SQLite race that a
+/// retry must wait out rather than report: lock contention
+/// (`SQLITE_BUSY`/`SQLITE_LOCKED`), a schema change a sibling opener committed
+/// mid-statement (`SQLITE_SCHEMA`, surfaced by FTS5's constructor as
+/// `vtable constructor failed: messages_fts`), or a lost `CREATE` race
+/// (`table ... already exists`).
+///
+/// Port of upstream's `is_sqlite_lock_error` for the boundary where the
+/// SQLite result code is already folded into a [`HermesError::Storage`]
+/// message: the phrases below are the texts SQLite emits for those codes, so
+/// a healthy store's real errors (I/O, ownership, corruption) never match.
+fn is_transient_schema_race(error: &HermesError) -> bool {
+    const RACE_MARKERS: [&str; 5] = [
+        "database is locked",          // SQLITE_BUSY
+        "database table is locked",    // SQLITE_LOCKED
+        "database schema has changed", // SQLITE_SCHEMA
+        "vtable constructor failed",   // FTS5 xConnect schema race
+        "already exists",              // lost CREATE race
+    ];
+    let HermesError::Storage(message) = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    RACE_MARKERS.iter().any(|marker| message.contains(*marker))
+}
+
+/// Run one FTS search pass against `messages_fts`, returning the raw
+/// `rusqlite` error so FTS-scoped corruption stays classifiable by SQLite
+/// result code before it is converted into a [`HermesError`].
+fn fts_search_rows(
+    connection: &Connection,
+    sql: &str,
+    fts_query: &str,
+    scoped_id: Option<&str>,
+    limit: i64,
+    scope_params: &[String],
+) -> rusqlite::Result<Vec<SearchHit>> {
+    let mut statement = connection.prepare(sql)?;
+    let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&fts_query, &scoped_id, &limit];
+    bound.extend(scope_params.iter().map(|p| p as &dyn rusqlite::ToSql));
+    let rows = statement.query_map(bound.as_slice(), search_hit_from_row)?;
+    rows.collect()
+}
+
+/// Whether SQLite attributed an error to the FTS index layer itself.
+///
+/// Port of upstream's `is_fts_scoped_corruption_error`: a known result code
+/// outranks prose, and only `SQLITE_CORRUPT_VTAB` is scoped to the virtual
+/// table by SQLite; bare `SQLITE_CORRUPT`/`SQLITE_NOTADB` carry no object
+/// scope, and errors without a SQLite result code are never index
+/// corruption, so both fail closed — the stored messages may be the damaged
+/// part and must not be rebuilt past.
+fn is_fts_scoped_corruption_error(error: &rusqlite::Error) -> bool {
+    error.sqlite_extended_error_code() == Some(rusqlite::ffi::SQLITE_CORRUPT_VTAB)
+}
+
+/// Rebuild `messages_fts` inside `transaction`, strictly from `messages`.
+///
+/// The exact-object admission first refuses any `messages_fts` that is not
+/// this schema's own FTS5 virtual table, so a colliding foreign table is
+/// never deleted. All five shadow tables are then validated before a single
+/// drop is queued, in both virtual-table states: while `messages_fts` exists,
+/// its `DROP TABLE` removes the five shadow tables with it, so a foreign
+/// table squatting on a shadow name would be destroyed by that very drop;
+/// and once the virtual table is gone, the same names can only linger as
+/// exact-name orphans. The three sync triggers are only dropped when each
+/// exact-name trigger is this store's own `messages` trigger — any foreign
+/// object squatting on one of those names refuses the whole repair
+/// untouched. Every statement runs in the caller's transaction, so a failure
+/// rolls back and leaves the store exactly as it was.
+fn repair_fts_index_in_tx(transaction: &Transaction<'_>) -> HermesResult<()> {
+    let virtual_table_sql: Option<String> = transaction
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .storage()?;
+    if virtual_table_sql
+        .as_deref()
+        .is_some_and(|sql| !is_own_fts5_virtual_table(sql))
+    {
+        return Err(HermesError::Storage(
+            "refusing to rebuild the search index: messages_fts is not this store's FTS5 \
+             virtual table"
+                .to_owned(),
+        ));
+    }
+    // Shadow-table admission runs in both virtual-table states, always
+    // before any drop is queued: `DROP TABLE messages_fts` removes its five
+    // shadow tables with it, so a foreign regular table squatting on a shadow
+    // name while the virtual table still exists must be refused before that
+    // drop is ever queued; once the virtual table is gone, the same names
+    // can only linger as exact-name orphans. Anything squatting on one of
+    // those five names — a foreign table, a view, or a different FTS5
+    // shadow shape — refuses the repair before a single drop is queued.
+    for shadow in schema::FTS5_SHADOW_TABLES {
+        if let Some((object_type, _, sql)) = sqlite_master_row(transaction, shadow)?
+            && (object_type != "table"
+                || !sql.is_some_and(|sql| is_own_fts5_shadow_table(shadow, &sql)))
+        {
+            return Err(HermesError::Storage(format!(
+                "refusing to rebuild the search index: {shadow} is not this \
+                 store's FTS5 shadow table"
+            )));
+        }
+    }
+    let mut teardown = String::new();
+    if virtual_table_sql.is_some() {
+        teardown.push_str("DROP TABLE messages_fts;");
+    } else {
+        // The virtual table is gone, so its shadow tables (which SQLite
+        // drops together with it) can only linger as exact-name orphans.
+        for shadow in schema::FTS5_SHADOW_TABLES {
+            teardown.push_str("DROP TABLE IF EXISTS ");
+            teardown.push_str(shadow);
+            teardown.push(';');
+        }
+    }
+    // The three sync triggers are dropped and recreated below; a trigger
+    // squatting on one of their exact names must first prove it is this
+    // store's own `messages` trigger.
+    for trigger in schema::FTS_TRIGGER_NAMES {
+        if let Some((object_type, tbl_name, sql)) = sqlite_master_row(transaction, trigger)?
+            && (object_type != "trigger"
+                || tbl_name != "messages"
+                || !sql.is_some_and(|sql| is_own_fts_trigger(trigger, &sql)))
+        {
+            return Err(HermesError::Storage(format!(
+                "refusing to rebuild the search index: trigger {trigger} is not this \
+                 store's messages sync trigger"
+            )));
+        }
+        teardown.push_str("DROP TRIGGER IF EXISTS ");
+        teardown.push_str(trigger);
+        teardown.push(';');
+    }
+    transaction.execute_batch(&teardown).storage()?;
+    transaction
+        .execute_batch(schema::FTS_VIRTUAL_TABLE_SQL)
+        .storage()?;
+    transaction
+        .execute(
+            "INSERT INTO messages_fts(rowid, session_id, content)
+             SELECT id, session_id, content FROM messages",
+            [],
+        )
+        .storage()?;
+    transaction
+        .execute_batch(&schema::fts_triggers_sql())
+        .storage()?;
+    // Verify the rebuilt index with FTS5's own consistency check and row
+    // count parity before anything commits.
+    transaction
+        .execute(
+            "INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')",
+            [],
+        )
+        .storage()?;
+    let index_rows: i64 = transaction
+        .query_row("SELECT COUNT(*) FROM messages_fts", [], |row| row.get(0))
+        .storage()?;
+    let message_rows: i64 = transaction
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+        .storage()?;
+    if index_rows != message_rows {
+        return Err(HermesError::Storage(format!(
+            "rebuilt search index holds {index_rows} rows for {message_rows} messages"
+        )));
+    }
+    Ok(())
+}
+
+/// The `type`, `tbl_name`, and `sql` of the `sqlite_master` row named
+/// `name`, if one exists. A `NULL` sql stays `None` so hand-mangled rows
+/// fail every admission check below.
+fn sqlite_master_row(
+    transaction: &Transaction<'_>,
+    name: &str,
+) -> HermesResult<Option<(String, String, Option<String>)>> {
+    transaction
+        .query_row(
+            "SELECT type, tbl_name, sql FROM sqlite_master WHERE name = ?1",
+            [name],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .storage()
+}
+
+/// Split a DDL statement into comparison tokens: `(`, `)`, and `,` stand
+/// alone, quoted strings (with `''`/`""` escapes) stay single tokens, and
+/// every token is ASCII-uppercased — so any two spellings of one statement
+/// that differ only in whitespace, line breaks, or keyword case compare
+/// equal, while quoting, values, and structure stay significant.
+fn ddl_comparison_tokens(sql: &str) -> Vec<String> {
+    let sql = sql.trim().trim_end_matches(';');
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let upper = sql.to_ascii_uppercase();
+    let mut characters = upper.chars().peekable();
+    while let Some(&character) = characters.peek() {
+        match character {
+            '(' | ')' | ',' => {
+                if !token.is_empty() {
+                    tokens.push(std::mem::take(&mut token));
+                }
+                tokens.push(character.to_string());
+                characters.next();
+            }
+            character if character.is_whitespace() => {
+                if !token.is_empty() {
+                    tokens.push(std::mem::take(&mut token));
+                }
+                characters.next();
+            }
+            quote @ ('\'' | '"') => {
+                // A quoted string or quoted identifier is one token, so
+                // whitespace and punctuation inside it stay significant.
+                token.push(quote);
+                characters.next();
+                while let Some(next) = characters.next() {
+                    token.push(next);
+                    if next != quote {
+                        continue;
+                    }
+                    // A doubled quote is an escape inside the literal.
+                    if characters.peek() == Some(&quote) {
+                        if let Some(escaped) = characters.next() {
+                            token.push(escaped);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                token.push(character);
+                characters.next();
+            }
+        }
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    tokens
+}
+
+/// Drop SQLite's `IF NOT EXISTS` qualifier from a `CREATE` statement's token
+/// stream: `sqlite_master.sql` never stores it, while this schema's DDL
+/// consts always spell it, so canonical and stored spellings need it removed
+/// before comparing. `create_keyword_len` is the number of leading keyword
+/// tokens before the qualifier (2 for `CREATE TABLE` and `CREATE TRIGGER`,
+/// 3 for `CREATE VIRTUAL TABLE`).
+fn without_if_not_exists(mut tokens: Vec<String>, create_keyword_len: usize) -> Vec<String> {
+    const QUALIFIER: [&str; 3] = ["IF", "NOT", "EXISTS"];
+    let start = create_keyword_len;
+    if tokens.len() >= start + QUALIFIER.len()
+        && tokens[start..start + QUALIFIER.len()]
+            .iter()
+            .map(String::as_str)
+            .eq(QUALIFIER.iter().copied())
+    {
+        tokens.drain(start..start + QUALIFIER.len());
+    }
+    tokens
+}
+
+/// Whether `sql` is the `CREATE VIRTUAL TABLE` statement this schema issues
+/// for `messages_fts`, so a same-named foreign table can be refused before
+/// any repair touches it.
+///
+/// The comparison is token-exact against [`schema::FTS_VIRTUAL_TABLE_SQL`]
+/// — this schema's own single source of truth — modulo only the spelling
+/// differences SQLite preserves in `sqlite_master.sql`: whitespace runs,
+/// keyword and identifier case, the `IF NOT EXISTS` qualifier (stored SQL
+/// omits it), and the trailing statement semicolon. The module must be
+/// `fts5` with exactly `session_id UNINDEXED`, `content`, and this schema's
+/// tokenizer, so `fts5(payload)`, `fts5vocab(...)`, and any virtual table
+/// with extra, missing, reordered, or differently-optioned columns is
+/// refused.
+fn is_own_fts5_virtual_table(sql: &str) -> bool {
+    let candidate = without_if_not_exists(ddl_comparison_tokens(sql), 3);
+    let canonical = without_if_not_exists(ddl_comparison_tokens(schema::FTS_VIRTUAL_TABLE_SQL), 3);
+    candidate == canonical
+}
+
+/// SQLite FTS5's exact shadow-table DDL for this schema's `messages_fts`,
+/// keyed by shadow-table name: the statements SQLite issues when it creates
+/// the virtual table (and drops together with it). A same-named leftover
+/// table is only admitted to the teardown when its stored DDL matches one
+/// of these shapes.
+fn expected_fts5_shadow_table_sql(shadow: &str) -> Option<&'static str> {
+    match shadow {
+        "messages_fts_data" => {
+            Some("CREATE TABLE 'messages_fts_data'(id INTEGER PRIMARY KEY, block BLOB)")
+        }
+        "messages_fts_idx" => Some(
+            "CREATE TABLE 'messages_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) \
+             WITHOUT ROWID",
+        ),
+        "messages_fts_content" => {
+            Some("CREATE TABLE 'messages_fts_content'(id INTEGER PRIMARY KEY, c0, c1)")
+        }
+        "messages_fts_docsize" => {
+            Some("CREATE TABLE 'messages_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB)")
+        }
+        "messages_fts_config" => {
+            Some("CREATE TABLE 'messages_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID")
+        }
+        _ => None,
+    }
+}
+
+/// Whether `sql` is SQLite's own DDL for the `messages_fts` shadow table
+/// named `shadow`: a `CREATE TABLE` whose header names exactly that table
+/// (bare, quoted, or `main.`-qualified) and whose column definitions match
+/// FTS5's shadow schema for it — so a foreign table squatting on the exact
+/// name is refused instead of dropped.
+fn is_own_fts5_shadow_table(shadow: &str, sql: &str) -> bool {
+    let Some(expected) = expected_fts5_shadow_table_sql(shadow) else {
+        return false;
+    };
+    let candidate = ddl_comparison_tokens(sql);
+    let expected = ddl_comparison_tokens(expected);
+    // Both streams are [CREATE, TABLE, <name>, (, <body...>].
+    candidate.len() == expected.len()
+        && candidate.len() > 3
+        && candidate[0] == "CREATE"
+        && candidate[1] == "TABLE"
+        && ddl_table_header_names(shadow, &candidate[2])
+        && candidate[3..] == expected[3..]
+}
+
+/// Whether a `CREATE TABLE` object-name token names `shadow`, ignoring the
+/// spelling differences SQLite stores: an optional `main.` schema qualifier
+/// and one pair of surrounding quote characters, as FTS5's own quoted
+/// shadow-table names use.
+fn ddl_table_header_names(shadow: &str, token: &str) -> bool {
+    ddl_object_name(token) == shadow.to_ascii_uppercase()
+}
+
+/// A DDL object-name token with the spellings SQLite preserves verbatim in
+/// `sqlite_master.sql` but this schema's DDL consts never issue stripped: an
+/// optional `main.` schema qualifier and one pair of surrounding quote
+/// characters, as FTS5's own quoted shadow-table names use.
+fn ddl_object_name(token: &str) -> &str {
+    let token = token.strip_prefix("MAIN.").unwrap_or(token);
+    if token.len() < 2 {
+        return token;
+    }
+    let first = token.as_bytes()[0];
+    let last = token.as_bytes()[token.len() - 1];
+    let quoted = (first == b'\'' && last == b'\'') || (first == b'"' && last == b'"');
+    if quoted {
+        &token[1..token.len() - 1]
+    } else {
+        token
+    }
+}
+
+/// This schema's canonical DDL for the named FTS sync trigger: the same
+/// single source of truth schema initialization creates the trigger from.
+fn expected_fts_trigger_sql(trigger: &str) -> Option<&'static str> {
+    match trigger {
+        "messages_fts_after_insert" => Some(schema::FTS_TRIGGER_AFTER_INSERT_SQL),
+        "messages_fts_after_delete" => Some(schema::FTS_TRIGGER_AFTER_DELETE_SQL),
+        "messages_fts_after_update" => Some(schema::FTS_TRIGGER_AFTER_UPDATE_SQL),
+        _ => None,
+    }
+}
+
+/// Whether the `sqlite_master` DDL of the trigger named `trigger` is this
+/// store's own `messages` sync trigger: a token-exact match of the schema's
+/// canonical DDL for that name — the same single source of truth schema
+/// initialization creates the trigger from. Merely referencing `messages_fts`
+/// proves nothing: a foreign trigger squatting on the name with an unrelated
+/// body is refused, however many index tokens its body mentions.
+///
+/// The comparison tolerates only the spelling differences SQLite preserves
+/// in `sqlite_master.sql`: whitespace runs, keyword and identifier case, the
+/// `IF NOT EXISTS` qualifier (stored SQL omits it), the trailing statement
+/// semicolon, and object names carrying an optional `main.` schema qualifier
+/// or one pair of surrounding quote characters ([`ddl_object_name`]). The
+/// statement structure, body, and every literal must match the canonical
+/// DDL exactly.
+fn is_own_fts_trigger(trigger: &str, sql: &str) -> bool {
+    let Some(canonical) = expected_fts_trigger_sql(trigger) else {
+        return false;
+    };
+    let candidate = without_if_not_exists(ddl_comparison_tokens(sql), 2);
+    let canonical = without_if_not_exists(ddl_comparison_tokens(canonical), 2);
+    candidate.len() == canonical.len()
+        && candidate
+            .iter()
+            .zip(&canonical)
+            .all(|(found, wanted)| ddl_object_name(found) == wanted.as_str())
+}
+
+/// Maximum number of integrity-check findings [`collect_integrity_findings`]
+/// reads before the list counts as truncated and untrustworthy. SQLite caps
+/// `PRAGMA integrity_check` at 100 findings by default and stops checking
+/// once the budget is spent, so a longer, explicit budget is requested here
+/// and a list that still hits the cap is never trusted: findings truncated
+/// at the cap could present mixed corruption as search-index-only damage.
+const INTEGRITY_FINDING_CAP: usize = 1000;
+
+/// Every problem a full `PRAGMA integrity_check` reports, read under an
+/// explicit [`INTEGRITY_FINDING_CAP`] budget far above SQLite's own
+/// 100-finding default: `["ok"]` for a sound database, one entry per problem
+/// row otherwise. A caller must treat a list whose length hit the cap as
+/// truncated — damage past SQLite's halt point goes unreported.
+fn collect_integrity_findings(connection: &Connection) -> HermesResult<Vec<String>> {
+    let mut statement = connection
+        .prepare(&format!("PRAGMA integrity_check({INTEGRITY_FINDING_CAP})"))
+        .storage()?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .storage()?;
+    let mut findings = Vec::new();
+    for row in rows {
+        findings.push(row.storage()?);
+    }
+    Ok(findings)
+}
+
+/// Whether an integrity-check finding reports damage to this store's own
+/// `messages_fts` search index.
+///
+/// Port of upstream's `fts_index_in_finding`: the finding must be exactly one
+/// of the two texts SQLite 3.44+ emits for a damaged FTS5 index — FTS5's
+/// verdict on the inverted index (`malformed inverted index for FTS5 table
+/// main.messages_fts`) or its blob-reading diagnostic naming the table
+/// (`fts5: corruption found reading blob N from table "messages_fts"`) — so
+/// any other damage reads as what it is and no prefix collision can make
+/// unrelated findings look like index damage. The schema qualifier is
+/// restricted to this store's own `main` database (or an unqualified table
+/// name in the blob diagnostic): an attached `aux.` or `temp.` table named
+/// `messages_fts` is foreign and never index damage this store may repair.
+fn is_fts_index_finding(finding: &str) -> bool {
+    const VERDICT_PREFIX: &str = "malformed inverted index for FTS5 table ";
+    const TABLE: &str = "messages_fts";
+    if let Some(rest) = finding.strip_prefix(VERDICT_PREFIX) {
+        // "<schema>.messages_fts" — only the main database's table.
+        let Some((schema, table)) = rest.split_once('.') else {
+            return false;
+        };
+        return table == TABLE && schema.eq_ignore_ascii_case("main");
+    }
+    if let Some(rest) = finding.strip_prefix("fts5: ") {
+        let quoted_table = format!(" table \"{TABLE}\"");
+        if let Some(prefix) = rest.strip_suffix(&quoted_table) {
+            return !prefix.contains('"');
+        }
+    }
+    false
+}
+
 fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
@@ -4243,6 +4887,1123 @@ mod tests {
         );
         // The fail-closed check leaves the session history untouched.
         assert_eq!(store.load_messages(&session_id)?.len(), 0);
+        Ok(())
+    }
+
+    /// A root session for the FTS self-repair tests.
+    fn fts_repair_test_session(id: &str) -> SessionMetadata {
+        let now = OffsetDateTime::now_utc();
+        SessionMetadata {
+            id: SessionId(id.to_owned()),
+            title: format!("Session {id}"),
+            platform: "cli".to_owned(),
+            provider: "test-provider".to_owned(),
+            model: "test-model".to_owned(),
+            cwd: "/workspace".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// A root session plus `rows` searchable messages, seeded one transaction
+    /// per message so the FTS5 index flushes a segment on every commit.
+    fn fts_repair_seed(database: &Path, session_id: &str, rows: usize) -> HermesResult<()> {
+        let store = StateStore::open(database)?;
+        store.create_session(&fts_repair_test_session(session_id))?;
+        for index in 0..rows {
+            store.append_message(
+                &SessionId(session_id.to_owned()),
+                &Message::user(format!("note {index} about the zebra deploy")),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite the `messages_fts` shadow b-tree blocks: FTS5 raises
+    /// `SQLITE_CORRUPT_VTAB` on the next MATCH while every canonical row
+    /// stays intact (upstream's `_stomp_fts_shadow`).
+    fn stomp_fts_shadow_blocks(database: &Path) -> HermesResult<()> {
+        let connection = Connection::open(database).storage()?;
+        connection
+            .execute(
+                "UPDATE messages_fts_data SET block = X'DEADBEEFDEADBEEFDEADBEEFDEADBEEF'",
+                [],
+            )
+            .storage()?;
+        Ok(())
+    }
+
+    /// Zero one index leaf blob past the structure record (upstream's
+    /// `damage_index_blob`): the integrity check reports damage only the
+    /// search index owns.
+    fn zero_one_fts_leaf_blob(database: &Path) -> HermesResult<()> {
+        let connection = Connection::open(database).storage()?;
+        connection
+            .execute(
+                "UPDATE messages_fts_data SET block = zeroblob(length(block)) \
+                 WHERE id = (SELECT min(id) FROM messages_fts_data WHERE id > 10)",
+                [],
+            )
+            .storage()?;
+        Ok(())
+    }
+
+    #[test]
+    fn corrupted_fts_index_is_detected_and_repaired_so_search_succeeds_without_losing_messages()
+    -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fts-corrupt.db");
+        let session_id = SessionId("fts-corrupt".to_owned());
+        fts_repair_seed(&database, "fts-corrupt", 30)?;
+
+        stomp_fts_shadow_blocks(&database)?;
+
+        let store = StateStore::open(&database)?;
+        // The damage is detected by the integrity check...
+        assert!(!store.quick_check()?, "corrupted index must be detected");
+        // ...and the search rebuilds the index in place and answers from it.
+        let hits = store.search_sessions("zebra", 100)?;
+        assert_eq!(hits.len(), 30);
+        assert_eq!(hits[0].session_id, session_id);
+        assert!(hits[0].snippet.to_lowercase().contains("zebra"));
+        // No message row was lost or rewritten by the repair.
+        let messages = store.load_messages(&session_id)?;
+        assert_eq!(messages.len(), 30);
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.content.contains("zebra deploy"))
+        );
+        // The rebuilt index is healthy and keeps answering.
+        assert!(store.quick_check()?);
+        assert_eq!(store.search_sessions("zebra", 5)?.len(), 5);
+        assert_eq!(store.search_sessions("deploy", 100)?.len(), 30);
+        Ok(())
+    }
+
+    #[test]
+    fn open_with_wal_quarantine_rebuilds_a_search_index_that_is_the_only_damage() -> HermesResult<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fts-only-damage.db");
+        fts_repair_seed(&database, "fts-only-damage", 30)?;
+
+        zero_one_fts_leaf_blob(&database)?;
+
+        let (store, quarantined) = StateStore::open_with_wal_quarantine(&database)?;
+        // The search index was rebuilt in place; the WAL was never quarantined.
+        assert!(quarantined.is_none());
+        assert!(store.quick_check()?);
+        let hits = store.search_sessions("zebra", 100)?;
+        assert_eq!(hits.len(), 30);
+        // Every message survived untouched, and no quarantine sidecar exists.
+        assert_eq!(
+            store
+                .load_messages(&SessionId("fts-only-damage".to_owned()))?
+                .len(),
+            30
+        );
+        assert!(!directory.path().read_dir()?.any(|entry| {
+            entry.is_ok_and(|entry| entry.file_name().to_string_lossy().contains(".corrupt."))
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn fts_repair_is_scoped_to_the_search_index_and_refuses_foreign_objects() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fts-scope.db");
+        fts_repair_seed(&database, "fts-scope", 6)?;
+
+        // Same-prefix foreign tables a sloppy teardown could mistake for the
+        // index's own objects (upstream's prefix-collision regression).
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "CREATE TABLE messages_fts_backup (note TEXT NOT NULL);
+                 INSERT INTO messages_fts_backup VALUES ('kept backup');
+                 CREATE TABLE fts_v22_trash_notes (note TEXT NOT NULL);
+                 INSERT INTO fts_v22_trash_notes VALUES ('kept trash');
+                 CREATE TABLE messages_fts_data_backup (note TEXT NOT NULL);
+                 INSERT INTO messages_fts_data_backup VALUES ('kept shadow');",
+                )
+                .storage()?;
+        }
+
+        let store = StateStore::open(&database)?;
+        let before = store.load_messages(&SessionId("fts-scope".to_owned()))?;
+        // An explicit repair of a healthy store is a safe, verified rebuild.
+        store.repair_fts_index()?;
+        assert_eq!(
+            store.load_messages(&SessionId("fts-scope".to_owned()))?,
+            before
+        );
+        assert_eq!(store.search_sessions("zebra", 10)?.len(), 6);
+        assert!(store.quick_check()?);
+
+        // A `messages_fts` that is not this schema's FTS5 virtual table is
+        // refused, never deleted, and its data survives untouched.
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "DROP TABLE messages_fts;
+                 CREATE TABLE messages_fts (payload TEXT NOT NULL);
+                 INSERT INTO messages_fts VALUES ('foreign data');",
+                )
+                .storage()?;
+        }
+        assert!(matches!(
+            store.repair_fts_index(),
+            Err(HermesError::Storage(message))
+                if message.contains("refusing to rebuild")
+        ));
+        {
+            let connection = Connection::open(&database).storage()?;
+            let mut statement = connection
+                .prepare("SELECT payload FROM messages_fts")
+                .storage()?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .storage()?;
+            let kept: Vec<String> = rows.collect::<rusqlite::Result<Vec<_>>>().storage()?;
+            assert_eq!(kept, vec!["foreign data".to_owned()]);
+            for (table, expected) in [
+                ("messages_fts_backup", "kept backup"),
+                ("fts_v22_trash_notes", "kept trash"),
+                ("messages_fts_data_backup", "kept shadow"),
+            ] {
+                let note: String = connection
+                    .query_row(&format!("SELECT note FROM {table}"), [], |row| row.get(0))
+                    .storage()?;
+                assert_eq!(note, expected, "{table} must survive the repair");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fts_repair_refuses_foreign_fts5_and_fts5vocab_tables_named_messages_fts() -> HermesResult<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fts-foreign-module.db");
+        fts_repair_seed(&database, "fts-foreign-module", 6)?;
+        let store = StateStore::open(&database)?;
+
+        // A foreign `USING fts5(payload)` table squatting on the name keeps
+        // its data: the repair refuses instead of replacing it.
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "DROP TABLE messages_fts;
+                     CREATE VIRTUAL TABLE messages_fts USING fts5(payload);
+                     INSERT INTO messages_fts VALUES('foreign fts5 data');",
+                )
+                .storage()?;
+        }
+        assert!(matches!(
+            store.repair_fts_index(),
+            Err(HermesError::Storage(message))
+                if message.contains("refusing to rebuild")
+        ));
+        {
+            let connection = Connection::open(&database).storage()?;
+            let kept: String = connection
+                .query_row("SELECT payload FROM messages_fts", [], |row| row.get(0))
+                .storage()?;
+            assert_eq!(kept, "foreign fts5 data");
+        }
+
+        // A `USING fts5vocab(...)` module squatting on the name is refused
+        // the same way, and both it and the fts5 table it reads survive.
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "DROP TABLE messages_fts;
+                     CREATE VIRTUAL TABLE vocab_source_fts USING fts5(body);
+                     INSERT INTO vocab_source_fts VALUES('vocab source body');
+                     CREATE VIRTUAL TABLE messages_fts USING fts5vocab(vocab_source_fts, row);",
+                )
+                .storage()?;
+        }
+        assert!(matches!(
+            store.repair_fts_index(),
+            Err(HermesError::Storage(message))
+                if message.contains("refusing to rebuild")
+        ));
+        {
+            let connection = Connection::open(&database).storage()?;
+            let source: String = connection
+                .query_row("SELECT body FROM vocab_source_fts", [], |row| row.get(0))
+                .storage()?;
+            assert_eq!(source, "vocab source body");
+            let vocab_rows: i64 = connection
+                .query_row("SELECT COUNT(*) FROM messages_fts", [], |row| row.get(0))
+                .storage()?;
+            assert!(vocab_rows >= 1, "the vocab table stays queryable");
+        }
+
+        assert_eq!(
+            store
+                .load_messages(&SessionId("fts-foreign-module".to_owned()))?
+                .len(),
+            6
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fts_repair_drops_only_genuine_fts5_shadow_orphans_and_refuses_foreign_ones()
+    -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fts-shadow-admission.db");
+        fts_repair_seed(&database, "fts-shadow-admission", 6)?;
+
+        // `messages_fts` is absent and a foreign table squats on an exact
+        // shadow name: the repair refuses before dropping anything.
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "DROP TABLE messages_fts;
+                     CREATE TABLE messages_fts_data (note TEXT NOT NULL);
+                     INSERT INTO messages_fts_data VALUES('kept note');",
+                )
+                .storage()?;
+        }
+        let store = StateStore::open(&database)?;
+        assert!(matches!(
+            store.repair_fts_index(),
+            Err(HermesError::Storage(message))
+                if message.contains("refusing to rebuild")
+                    && message.contains("messages_fts_data")
+        ));
+        {
+            let connection = Connection::open(&database).storage()?;
+            let note: String = connection
+                .query_row("SELECT note FROM messages_fts_data", [], |row| row.get(0))
+                .storage()?;
+            assert_eq!(note, "kept note");
+        }
+
+        // Genuine FTS5 shadow shapes (SQLite's own DDL, hand-created bare)
+        // are admitted: the orphans are dropped and the index rebuilt.
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "DROP TABLE messages_fts_data;
+                     CREATE TABLE messages_fts_data (id INTEGER PRIMARY KEY, block BLOB);
+                     CREATE TABLE messages_fts_idx
+                         (segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
+                     CREATE TABLE messages_fts_content (id INTEGER PRIMARY KEY, c0, c1);
+                     CREATE TABLE messages_fts_docsize (id INTEGER PRIMARY KEY, sz BLOB);
+                     CREATE TABLE messages_fts_config (k PRIMARY KEY, v) WITHOUT ROWID;",
+                )
+                .storage()?;
+        }
+        store.repair_fts_index()?;
+        assert_eq!(store.search_sessions("zebra", 10)?.len(), 6);
+        assert!(store.quick_check()?);
+        Ok(())
+    }
+
+    #[test]
+    fn fts_repair_refuses_shadow_squatters_while_messages_fts_still_exists() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fts-shadow-live-vtab.db");
+        fts_repair_seed(&database, "fts-shadow-live-vtab", 6)?;
+
+        // `messages_fts` is alive with this schema's own DDL, but a foreign
+        // regular table squats on one of the five shadow names. Because
+        // `DROP TABLE messages_fts` removes the shadow tables with it, the
+        // squatter must be refused before that drop is ever queued.
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "DROP TABLE messages_fts_data;
+                     CREATE TABLE messages_fts_data (note TEXT NOT NULL);
+                     INSERT INTO messages_fts_data VALUES('kept note');",
+                )
+                .storage()?;
+        }
+        let store = StateStore::open(&database)?;
+        assert!(matches!(
+            store.repair_fts_index(),
+            Err(HermesError::Storage(message))
+                if message.contains("refusing to rebuild")
+                    && message.contains("messages_fts_data")
+        ));
+        {
+            let connection = Connection::open(&database).storage()?;
+            let note: String = connection
+                .query_row("SELECT note FROM messages_fts_data", [], |row| row.get(0))
+                .storage()?;
+            assert_eq!(note, "kept note", "the foreign squatter must survive");
+            let (object_type, virtual_table): (String, String) = connection
+                .query_row(
+                    "SELECT type, sql FROM sqlite_master WHERE name = 'messages_fts'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .storage()?;
+            assert_eq!(object_type, "table");
+            assert!(virtual_table.contains("fts5"));
+            let triggers: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN \
+                     ('messages_fts_after_insert', 'messages_fts_after_delete', \
+                     'messages_fts_after_update')",
+                    [],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            assert_eq!(triggers, 3, "the sync triggers were never touched");
+        }
+        assert_eq!(
+            store
+                .load_messages(&SessionId("fts-shadow-live-vtab".to_owned()))?
+                .len(),
+            6
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fts_repair_refuses_foreign_triggers_named_like_the_fts_sync_triggers() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fts-foreign-trigger.db");
+        fts_repair_seed(&database, "fts-foreign-trigger", 6)?;
+        let store = StateStore::open(&database)?;
+
+        // A trigger of the exact sync-trigger name on another table is
+        // refused untouched — including the index it was about to rebuild.
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "DROP TRIGGER messages_fts_after_insert;
+                     CREATE TABLE audit_log (entry TEXT NOT NULL);
+                     CREATE TRIGGER messages_fts_after_insert AFTER INSERT ON audit_log
+                     BEGIN INSERT INTO audit_log VALUES('audited'); END;",
+                )
+                .storage()?;
+        }
+        assert!(matches!(
+            store.repair_fts_index(),
+            Err(HermesError::Storage(message))
+                if message.contains("refusing to rebuild")
+                    && message.contains("messages_fts_after_insert")
+        ));
+        {
+            let connection = Connection::open(&database).storage()?;
+            let (tbl_name, body): (String, String) = connection
+                .query_row(
+                    "SELECT tbl_name, sql FROM sqlite_master WHERE name = 'messages_fts_after_insert'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .storage()?;
+            assert_eq!(tbl_name, "audit_log");
+            assert!(body.contains("audit_log"));
+            let indexed_rows: i64 = connection
+                .query_row("SELECT COUNT(*) FROM messages_fts", [], |row| row.get(0))
+                .storage()?;
+            assert_eq!(indexed_rows, 6, "the search index was never touched");
+        }
+
+        // A same-named trigger on `messages` with an unrelated body is
+        // refused the same way.
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "DROP TRIGGER messages_fts_after_insert;
+                     CREATE TRIGGER messages_fts_after_insert
+                     AFTER INSERT ON messages
+                     BEGIN INSERT INTO audit_log VALUES('unrelated'); END;",
+                )
+                .storage()?;
+        }
+        assert!(matches!(
+            store.repair_fts_index(),
+            Err(HermesError::Storage(message))
+                if message.contains("refusing to rebuild")
+                    && message.contains("messages_fts_after_insert")
+        ));
+        {
+            let connection = Connection::open(&database).storage()?;
+            let entries: i64 = connection
+                .query_row("SELECT COUNT(*) FROM audit_log", [], |row| row.get(0))
+                .storage()?;
+            assert_eq!(entries, 0, "the foreign trigger never fired");
+        }
+
+        assert_eq!(
+            store
+                .load_messages(&SessionId("fts-foreign-trigger".to_owned()))?
+                .len(),
+            6
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fts_repair_refuses_a_foreign_trigger_body_that_merely_references_messages_fts()
+    -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fts-foreign-trigger-body.db");
+        fts_repair_seed(&database, "fts-foreign-trigger-body", 6)?;
+        let store = StateStore::open(&database)?;
+
+        // The trigger carries the exact sync-trigger name and sits on
+        // `messages`, but its body audits into a foreign table by reading
+        // `messages_fts`: referencing the index is not ownership, so the
+        // repair refuses and leaves the trigger, its target table, and the
+        // index it would have rebuilt untouched.
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "DROP TRIGGER messages_fts_after_insert;
+                     CREATE TABLE audit_log (entry TEXT NOT NULL);
+                     CREATE TRIGGER messages_fts_after_insert
+                     AFTER INSERT ON messages
+                     BEGIN
+                         INSERT INTO audit_log
+                         SELECT content FROM messages_fts WHERE rowid = new.id;
+                     END;",
+                )
+                .storage()?;
+        }
+        assert!(matches!(
+            store.repair_fts_index(),
+            Err(HermesError::Storage(message))
+                if message.contains("refusing to rebuild")
+                    && message.contains("messages_fts_after_insert")
+        ));
+        {
+            let connection = Connection::open(&database).storage()?;
+            let (tbl_name, body): (String, String) = connection
+                .query_row(
+                    "SELECT tbl_name, sql FROM sqlite_master \
+                     WHERE name = 'messages_fts_after_insert'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .storage()?;
+            assert_eq!(tbl_name, "messages");
+            assert!(
+                body.contains("INSERT INTO audit_log"),
+                "the foreign trigger must survive untouched"
+            );
+            let entries: i64 = connection
+                .query_row("SELECT COUNT(*) FROM audit_log", [], |row| row.get(0))
+                .storage()?;
+            assert_eq!(entries, 0, "the foreign trigger never fired");
+            let indexed_rows: i64 = connection
+                .query_row("SELECT COUNT(*) FROM messages_fts", [], |row| row.get(0))
+                .storage()?;
+            assert_eq!(indexed_rows, 6, "the search index was never touched");
+        }
+        assert_eq!(
+            store
+                .load_messages(&SessionId("fts-foreign-trigger-body".to_owned()))?
+                .len(),
+            6
+        );
+        Ok(())
+    }
+
+    /// Non-FTS damage for the mixed-corruption tests: orphan a probe table's
+    /// pages by deleting its `sqlite_master` row with `writable_schema`, so
+    /// a full integrity check reports `Page N: never used` findings that no
+    /// FTS rebuild can fix.
+    fn orphan_non_fts_pages(database: &Path) -> HermesResult<()> {
+        let connection = Connection::open(database).storage()?;
+        connection
+            .execute_batch(
+                "CREATE TABLE non_fts_damage_probe(payload BLOB);
+                 INSERT INTO non_fts_damage_probe VALUES(zeroblob(60000));
+                 PRAGMA writable_schema=ON;
+                 DELETE FROM sqlite_master WHERE name='non_fts_damage_probe';
+                 PRAGMA writable_schema=OFF;",
+            )
+            .storage()?;
+        Ok(())
+    }
+
+    #[test]
+    fn fts_only_damage_repairs_and_passes_the_post_repair_integrity_gate() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fts-gate.db");
+        fts_repair_seed(&database, "fts-gate", 12)?;
+        zero_one_fts_leaf_blob(&database)?;
+
+        // FTS-only damage: the repair runs, the post-repair full integrity
+        // check comes back "ok", and the quarantine may be skipped.
+        let store = StateStore::open(&database)?;
+        assert!(!store.quick_check()?);
+        assert!(store.search_index_is_the_only_damage());
+        assert!(store.quick_check()?);
+
+        // With fresh non-FTS damage on the same store, the same decision
+        // must refuse: the post-repair check would not come back "ok", so
+        // the WAL quarantine path stays in charge.
+        orphan_non_fts_pages(&database)?;
+        assert!(!store.quick_check()?);
+        assert!(!store.search_index_is_the_only_damage());
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_fts_and_non_fts_damage_never_bypasses_the_wal_quarantine_path() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("mixed-damage.db");
+        fts_repair_seed(&database, "mixed-damage", 12)?;
+        zero_one_fts_leaf_blob(&database)?;
+        orphan_non_fts_pages(&database)?;
+
+        // The store opens on the damaged database and its quick check
+        // fails, but the damage is mixed: no in-place repair may declare
+        // the store healthy and skip the WAL quarantine path.
+        let store = StateStore::open(&database)?;
+        assert!(!store.quick_check()?);
+        assert!(!store.search_index_is_the_only_damage());
+        drop(store);
+
+        // End to end the quarantine path runs (and, with the damage baked
+        // into the main file, surfaces the unrecoverable corruption as an
+        // error) instead of returning a silently "repaired" store.
+        assert!(matches!(
+            StateStore::open_with_wal_quarantine(&database),
+            Err(HermesError::Storage(_))
+        ));
+
+        // Nothing was repaired or lost: every message survives and both the
+        // FTS and the non-FTS damage are still reported.
+        {
+            let connection = Connection::open(&database).storage()?;
+            let messages: i64 = connection
+                .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+                .storage()?;
+            assert_eq!(messages, 12);
+            let findings = collect_integrity_findings(&connection)?;
+            assert!(
+                findings
+                    .iter()
+                    .any(|finding| finding.contains("never used")),
+                "the non-FTS damage must still be reported"
+            );
+            assert!(
+                findings.iter().any(|finding| is_fts_index_finding(finding)),
+                "the FTS damage must still be reported"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_store_with_damaged_fts_migrates_and_repairs_cleanly() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("legacy-damaged-fts.db");
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (1);
+                 CREATE TABLE sessions (
+                     id TEXT PRIMARY KEY, title TEXT NOT NULL, platform TEXT NOT NULL,
+                     provider TEXT NOT NULL, model TEXT NOT NULL, cwd TEXT NOT NULL,
+                     parent_session_id TEXT NULL,
+                     input_tokens INTEGER NOT NULL DEFAULT 0,
+                     output_tokens INTEGER NOT NULL DEFAULT 0,
+                     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                     cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                     message_count INTEGER NOT NULL DEFAULT 0,
+                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE messages (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                     seq INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+                     reasoning TEXT NULL, tool_calls_json TEXT NULL, tool_call_id TEXT NULL,
+                     tool_name TEXT NULL, created_at TEXT NOT NULL
+                 );
+                 CREATE VIRTUAL TABLE messages_fts USING fts5(
+                     session_id UNINDEXED, content, tokenize='porter unicode61'
+                 );
+                 CREATE TABLE cron_jobs (
+                     id TEXT PRIMARY KEY, name TEXT NOT NULL, schedule TEXT NOT NULL,
+                     prompt TEXT NOT NULL, platform TEXT NOT NULL, target TEXT NULL,
+                     enabled INTEGER NOT NULL DEFAULT 1, next_run_at TEXT NULL,
+                     last_run_at TEXT NULL, last_status TEXT NULL, created_at TEXT NOT NULL
+                 );
+                 CREATE INDEX idx_sessions_updated_at ON sessions(updated_at DESC);
+                 INSERT INTO sessions(
+                     id, title, platform, provider, model, cwd, created_at, updated_at
+                 ) VALUES (
+                     'legacy-fts', 'Legacy', 'cli', 'test', 'test', '/',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                 );
+                 INSERT INTO messages(session_id, seq, role, content, created_at) VALUES
+                     ('legacy-fts', 1, 'user', 'legacy zebra one', '2026-01-01T00:00:00Z'),
+                     ('legacy-fts', 2, 'user', 'legacy zebra two', '2026-01-01T00:00:00Z');
+                 INSERT INTO messages_fts(rowid, session_id, content)
+                     SELECT id, session_id, content FROM messages;",
+                )
+                .storage()?;
+        }
+        stomp_fts_shadow_blocks(&database)?;
+
+        // The migration itself never reads the damaged index, so an older
+        // schema store opens and migrates cleanly.
+        let store = StateStore::open(&database)?;
+        {
+            let connection = Connection::open(&database).storage()?;
+            let version: i64 = connection
+                .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                    row.get(0)
+                })
+                .storage()?;
+            assert_eq!(version, schema::SCHEMA_VERSION);
+        }
+        // Searching the damaged index repairs it and finds every message.
+        let hits = store.search_sessions("zebra", 10)?;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            store
+                .load_messages(&SessionId("legacy-fts".to_owned()))?
+                .iter()
+                .map(|message| message.content.clone())
+                .collect::<Vec<_>>(),
+            vec!["legacy zebra one".to_owned(), "legacy zebra two".to_owned()]
+        );
+        assert!(store.quick_check()?);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_opens_of_a_fresh_database_all_succeed() -> HermesResult<()> {
+        use std::sync::{Arc, Barrier};
+
+        const OPENERS: usize = 8;
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("concurrent-fresh.db");
+        let barrier = Arc::new(Barrier::new(OPENERS));
+        let handles: Vec<_> = (0..OPENERS)
+            .map(|index| {
+                let barrier = Arc::clone(&barrier);
+                let database = database.clone();
+                thread::spawn(move || -> HermesResult<()> {
+                    barrier.wait();
+                    let store = StateStore::open(&database)?;
+                    let session_id = SessionId(format!("racer-{index}"));
+                    store.create_session(&fts_repair_test_session(&format!("racer-{index}")))?;
+                    store.append_message(
+                        &session_id,
+                        &Message::user(format!("racer {index} zebra note")),
+                    )?;
+                    Ok(())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| HermesError::Storage("opener thread panicked".to_owned()))??;
+        }
+
+        let store = StateStore::open(&database)?;
+        let hits = store.search_sessions("zebra", 100)?;
+        assert_eq!(hits.len(), OPENERS);
+        assert!(store.quick_check()?);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_opens_migrate_a_legacy_database_cleanly() -> HermesResult<()> {
+        use std::sync::{Arc, Barrier};
+
+        const OPENERS: usize = 8;
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("concurrent-legacy.db");
+        {
+            let connection = Connection::open(&database).storage()?;
+            connection
+                .execute_batch(
+                    "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (1);
+                 CREATE TABLE sessions (
+                     id TEXT PRIMARY KEY, title TEXT NOT NULL, platform TEXT NOT NULL,
+                     provider TEXT NOT NULL, model TEXT NOT NULL, cwd TEXT NOT NULL,
+                     parent_session_id TEXT NULL,
+                     input_tokens INTEGER NOT NULL DEFAULT 0,
+                     output_tokens INTEGER NOT NULL DEFAULT 0,
+                     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                     cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                     message_count INTEGER NOT NULL DEFAULT 0,
+                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE cron_jobs (
+                     id TEXT PRIMARY KEY, name TEXT NOT NULL, schedule TEXT NOT NULL,
+                     prompt TEXT NOT NULL, platform TEXT NOT NULL, target TEXT NULL,
+                     enabled INTEGER NOT NULL DEFAULT 1, next_run_at TEXT NULL,
+                     last_run_at TEXT NULL, last_status TEXT NULL, created_at TEXT NOT NULL
+                 );
+                 CREATE INDEX idx_sessions_updated_at ON sessions(updated_at DESC);
+                 INSERT INTO sessions(
+                     id, title, platform, provider, model, cwd, created_at, updated_at
+                 ) VALUES ('kept', 'Kept', 'cli', 'test', 'test', '/',
+                           '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+                )
+                .storage()?;
+        }
+
+        // Every opener migrates the same legacy file at once; a schema race
+        // must be retried, never surfaced as a permanent open failure.
+        let barrier = Arc::new(Barrier::new(OPENERS));
+        let handles: Vec<_> = (0..OPENERS)
+            .map(|_| {
+                let barrier = Arc::clone(&barrier);
+                let database = database.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    let store = StateStore::open(&database)?;
+                    if !store.quick_check()? {
+                        return Err(HermesError::Storage(
+                            "legacy database reported damage after a concurrent open".to_owned(),
+                        ));
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| HermesError::Storage("opener thread panicked".to_owned()))??;
+        }
+
+        let store = StateStore::open(&database)?;
+        assert!(store.get_session(&SessionId("kept".to_owned()))?.is_some());
+        let connection = Connection::open(&database).storage()?;
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .storage()?;
+        let versions: i64 = connection
+            .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
+            .storage()?;
+        assert_eq!(version, schema::SCHEMA_VERSION);
+        assert_eq!(versions, schema::SCHEMA_VERSION);
+        Ok(())
+    }
+
+    #[test]
+    fn transient_schema_race_classifier_matches_only_wait_and_retry_errors() {
+        for message in [
+            "database is locked",
+            "database table is locked",
+            "database schema has changed",
+            "vtable constructor failed: messages_fts",
+            "table messages_fts_data already exists",
+            "Error code 17: database schema has changed",
+        ] {
+            assert!(
+                is_transient_schema_race(&HermesError::Storage(message.to_owned())),
+                "{message} should classify as a transient schema race"
+            );
+        }
+        for error in [
+            HermesError::Storage("database disk image is malformed".to_owned()),
+            HermesError::Storage("file is not a database".to_owned()),
+            HermesError::Storage("unable to open database file".to_owned()),
+            HermesError::Storage("disk I/O error".to_owned()),
+            HermesError::Security("database is locked".to_owned()),
+            HermesError::Validation("already exists".to_owned()),
+        ] {
+            assert!(!is_transient_schema_race(&error));
+        }
+    }
+
+    #[test]
+    fn fts_index_finding_classifier_matches_only_this_stores_search_index() {
+        for finding in [
+            "malformed inverted index for FTS5 table main.messages_fts",
+            "malformed inverted index for FTS5 table MAIN.messages_fts",
+            "fts5: corruption found reading blob 11 from table \"messages_fts\"",
+            "fts5: corruption on page 2, segment 3, table \"messages_fts\"",
+        ] {
+            assert!(is_fts_index_finding(finding), "{finding} should match");
+        }
+        for finding in [
+            "ok",
+            "row 5 missing from index idx_messages_session_seq",
+            "Page 4 is never used",
+            "malformed inverted index for FTS5 table main.other_fts",
+            "fts5: corruption found reading blob 11 from table \"other_fts\"",
+            "malformed inverted index for FTS5 table messages_fts",
+            // Attached and temporary schemas never own this store's index.
+            "malformed inverted index for FTS5 table aux.messages_fts",
+            "malformed inverted index for FTS5 table temp.messages_fts",
+            "fts5: corruption found reading blob 11 from table \"aux.messages_fts\"",
+            "fts5: corruption found reading blob 11 from table \"temp.messages_fts\"",
+        ] {
+            assert!(!is_fts_index_finding(finding), "{finding} must not match");
+        }
+    }
+
+    #[test]
+    fn is_own_fts5_virtual_table_matches_only_this_stores_exact_fts5_ddl() {
+        // This schema's own DDL, in every spelling SQLite preserves for it:
+        // with and without `IF NOT EXISTS`, rewrapped, recased, and with the
+        // statement's trailing semicolon.
+        assert!(is_own_fts5_virtual_table(schema::FTS_VIRTUAL_TABLE_SQL));
+        for sql in [
+            "CREATE VIRTUAL TABLE messages_fts USING fts5(
+                session_id UNINDEXED,
+                content,
+                tokenize='porter unicode61'
+            )",
+            "create virtual table if not exists messages_fts using fts5(\
+             session_id unindexed, content, tokenize='porter unicode61');",
+        ] {
+            assert!(is_own_fts5_virtual_table(sql), "{sql} is our own DDL");
+        }
+        // A same-named table that is not this schema's exact FTS5 virtual
+        // table is refused: wrong module, wrong or extra columns, missing
+        // options, or not a virtual table at all.
+        for sql in [
+            // The two foreign modules the review called out.
+            "CREATE VIRTUAL TABLE messages_fts USING fts5(payload)",
+            "CREATE VIRTUAL TABLE messages_fts USING fts5vocab(messages_fts, row)",
+            "CREATE VIRTUAL TABLE messages_fts USING fts5vocab(other_fts, row)",
+            "CREATE VIRTUAL TABLE messages_fts USING fts5(
+                session_id UNINDEXED,
+                content,
+                tokenize='porter unicode61',
+                prefix='2 3'
+            )",
+            "CREATE VIRTUAL TABLE messages_fts USING fts5(session_id UNINDEXED, content)",
+            "CREATE VIRTUAL TABLE messages_fts USING fts5(
+                session_id UNINDEXED, content, tokenize='porter'
+            )",
+            "CREATE VIRTUAL TABLE messages_fts USING fts5(
+                session_id, content, tokenize='porter unicode61'
+            )",
+            "CREATE VIRTUAL TABLE messages_fts USING fts5(
+                content, session_id UNINDEXED, tokenize='porter unicode61'
+            )",
+            "CREATE VIRTUAL TABLE messages_fts USING fts5(
+                session_id UNINDEXED, content, extra, tokenize='porter unicode61'
+            )",
+            "CREATE VIRTUAL TABLE other_fts USING fts5(
+                session_id UNINDEXED, content, tokenize='porter unicode61'
+            )",
+            "CREATE TABLE messages_fts(payload TEXT)",
+        ] {
+            assert!(!is_own_fts5_virtual_table(sql), "{sql} must be refused");
+        }
+    }
+
+    #[test]
+    fn is_own_fts5_shadow_table_matches_only_sqlites_fts5_shadow_ddl() {
+        // SQLite's own stored DDL, its bare-name spelling, and the same
+        // shapes under `main.` are admitted.
+        for (shadow, sql) in [
+            (
+                "messages_fts_data",
+                "CREATE TABLE 'messages_fts_data'(id INTEGER PRIMARY KEY, block BLOB)",
+            ),
+            (
+                "messages_fts_data",
+                "CREATE TABLE messages_fts_data(id INTEGER PRIMARY KEY, block BLOB)",
+            ),
+            (
+                "messages_fts_idx",
+                "CREATE TABLE 'messages_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, \
+                 term)) WITHOUT ROWID",
+            ),
+            (
+                "messages_fts_content",
+                "CREATE TABLE 'messages_fts_content'(id INTEGER PRIMARY KEY, c0, c1)",
+            ),
+            (
+                "messages_fts_docsize",
+                "CREATE TABLE 'messages_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+            ),
+            (
+                "messages_fts_config",
+                "CREATE TABLE 'messages_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+            ),
+            (
+                "messages_fts_config",
+                "create table main.'messages_fts_config'(k primary key, v) without rowid",
+            ),
+        ] {
+            assert!(is_own_fts5_shadow_table(shadow, sql), "{sql} is our shadow");
+        }
+        // Foreign shapes squatting on the exact names are refused.
+        for (shadow, sql) in [
+            // The review's foreign shadow table.
+            (
+                "messages_fts_data",
+                "CREATE TABLE messages_fts_data(note TEXT)",
+            ),
+            (
+                "messages_fts_data",
+                "CREATE TABLE 'messages_fts_data'(id INTEGER PRIMARY KEY, note TEXT)",
+            ),
+            (
+                "messages_fts_idx",
+                "CREATE TABLE 'messages_fts_idx'(segid, term, pgno)",
+            ),
+            (
+                "messages_fts_content",
+                "CREATE TABLE 'messages_fts_content'(id INTEGER PRIMARY KEY, c0)",
+            ),
+            // Wrong shadow name for the given shape.
+            (
+                "messages_fts_docsize",
+                "CREATE TABLE 'messages_fts_docsize'(id INTEGER PRIMARY KEY, block BLOB)",
+            ),
+            (
+                "messages_fts_config",
+                "CREATE TABLE 'messages_fts_config'(k PRIMARY KEY, v)",
+            ),
+            // Not a CREATE TABLE header at all.
+            ("messages_fts_data", "CREATE INDEX messages_fts_data(id)"),
+            (
+                "messages_fts_data",
+                "CREATE VIEW messages_fts_data AS SELECT 1",
+            ),
+        ] {
+            assert!(
+                !is_own_fts5_shadow_table(shadow, sql),
+                "{sql} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn is_own_fts_trigger_matches_only_this_stores_messages_sync_triggers() {
+        // The schema's own trigger DDL, as SQLite stores it (no
+        // `IF NOT EXISTS`, no trailing semicolon) and recased.
+        for (trigger, canonical) in [
+            (
+                "messages_fts_after_insert",
+                schema::FTS_TRIGGER_AFTER_INSERT_SQL,
+            ),
+            (
+                "messages_fts_after_delete",
+                schema::FTS_TRIGGER_AFTER_DELETE_SQL,
+            ),
+            (
+                "messages_fts_after_update",
+                schema::FTS_TRIGGER_AFTER_UPDATE_SQL,
+            ),
+        ] {
+            assert!(is_own_fts_trigger(trigger, canonical));
+            let recased = canonical.to_ascii_lowercase();
+            assert!(is_own_fts_trigger(trigger, &recased));
+        }
+        // An equivalent legacy spelling that still syncs `messages_fts` on
+        // `messages` is admitted (the caller verifies `tbl_name`).
+        assert!(is_own_fts_trigger(
+            "messages_fts_after_delete",
+            "CREATE TRIGGER messages_fts_after_delete AFTER DELETE ON messages
+             BEGIN DELETE FROM messages_fts WHERE rowid = old.id; END"
+        ));
+        // Object names carrying a `main.` schema qualifier or one pair of
+        // surrounding quote characters still name the same objects.
+        assert!(is_own_fts_trigger(
+            "messages_fts_after_insert",
+            "CREATE TRIGGER \"messages_fts_after_insert\"
+             AFTER INSERT ON main.messages
+             BEGIN
+                 INSERT INTO \"messages_fts\"(rowid, session_id, content)
+                 VALUES (new.id, new.session_id, new.content);
+             END"
+        ));
+        // Foreign bodies and unrelated tables are refused.
+        for (trigger, sql) in [
+            // The review's foreign trigger on another table.
+            (
+                "messages_fts_after_insert",
+                "CREATE TRIGGER messages_fts_after_insert AFTER INSERT ON audit_log
+                 BEGIN INSERT INTO audit_log VALUES(1); END",
+            ),
+            (
+                "messages_fts_after_insert",
+                "CREATE TRIGGER messages_fts_after_insert AFTER INSERT ON messages
+                 BEGIN INSERT INTO audit_log VALUES(1); END",
+            ),
+            // A trigger whose body merely references `messages_fts` while
+            // auditing into a foreign table: referencing the index is not
+            // ownership of the trigger.
+            (
+                "messages_fts_after_insert",
+                "CREATE TRIGGER messages_fts_after_insert AFTER INSERT ON messages
+                 BEGIN
+                     INSERT INTO audit_log
+                     SELECT content FROM messages_fts WHERE rowid = new.id;
+                 END",
+            ),
+            (
+                "messages_fts_after_delete",
+                "CREATE TRIGGER messages_fts_after_delete AFTER DELETE ON messages
+                 BEGIN DELETE FROM messages_fts_backup WHERE rowid = old.id; END",
+            ),
+        ] {
+            assert!(!is_own_fts_trigger(trigger, sql), "{sql} must be refused");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fts_repair_preserves_symlink_refusal_and_wal_quarantine_invariants() -> HermesResult<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("damaged.db");
+        fts_repair_seed(&database, "damaged", 12)?;
+        zero_one_fts_leaf_blob(&database)?;
+        let db_link = directory.path().join("linked.db");
+        symlink(&database, &db_link)?;
+
+        // The symlinked path is refused before anything opens or repairs, and
+        // nothing is quarantined beside the damaged store itself.
+        assert!(matches!(
+            StateStore::open_with_wal_quarantine(&db_link),
+            Err(HermesError::Security(_))
+        ));
+        assert!(!directory.path().read_dir()?.any(|entry| {
+            entry.is_ok_and(|entry| entry.file_name().to_string_lossy().contains(".corrupt."))
+        }));
+        // The damaged target is untouched: no repair ran through the link.
+        {
+            let connection = Connection::open(&database).storage()?;
+            let verdict: String = connection
+                .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+                .storage()?;
+            assert_ne!(verdict, "ok");
+            let messages: i64 = connection
+                .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+                .storage()?;
+            assert_eq!(messages, 12);
+        }
         Ok(())
     }
 }

@@ -59,7 +59,8 @@ const RUST_USER_TABLES: &[&str] = &[
     "detached_results",
 ];
 
-const MIGRATION_V1: &str = "
+/// Sessions and messages tables: the head of the v1 creation SQL.
+const MIGRATION_V1_HEAD: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -90,13 +91,22 @@ CREATE TABLE IF NOT EXISTS messages (
     tool_name TEXT NULL,
     created_at TEXT NOT NULL
 );
+";
 
+/// DDL creating the `messages_fts` FTS5 virtual table. The single source of
+/// truth shared by schema initialization and the FTS self-repair in
+/// [`crate::store::StateStore::repair_fts_index`], so the rebuilt index can
+/// never drift from the migrated one.
+pub(crate) const FTS_VIRTUAL_TABLE_SQL: &str = "
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     session_id UNINDEXED,
     content,
     tokenize='porter unicode61'
 );
+";
 
+/// Remaining v1 tables, following the FTS virtual table.
+const MIGRATION_V1_TAIL_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS session_compressions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -144,7 +154,10 @@ CREATE TABLE IF NOT EXISTS cron_runs (
     status TEXT NOT NULL,
     summary TEXT NOT NULL
 );
+";
 
+/// Indexes created with the v1 tables.
+const MIGRATION_V1_INDEXES: &str = "
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_at
     ON sessions(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent
@@ -157,20 +170,36 @@ CREATE INDEX IF NOT EXISTS idx_memories_scope_updated
     ON memories(scope, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_cron_runs_job_started
     ON cron_runs(job_id, started_at DESC, id DESC);
+";
 
+/// DDL creating the insert trigger that keeps `messages_fts` in step with
+/// `messages`. The single source of truth shared by schema initialization
+/// and the FTS self-repair in [`crate::store::StateStore::repair_fts_index`],
+/// so the rebuilt triggers can never drift from the migrated ones.
+pub(crate) const FTS_TRIGGER_AFTER_INSERT_SQL: &str = "
 CREATE TRIGGER IF NOT EXISTS messages_fts_after_insert
 AFTER INSERT ON messages
 BEGIN
     INSERT INTO messages_fts(rowid, session_id, content)
     VALUES (new.id, new.session_id, new.content);
 END;
+";
 
+/// DDL creating the delete trigger that keeps `messages_fts` in step with
+/// `messages`. The single source of truth shared by schema initialization
+/// and the FTS self-repair in [`crate::store::StateStore::repair_fts_index`].
+pub(crate) const FTS_TRIGGER_AFTER_DELETE_SQL: &str = "
 CREATE TRIGGER IF NOT EXISTS messages_fts_after_delete
 AFTER DELETE ON messages
 BEGIN
     DELETE FROM messages_fts WHERE rowid = old.id;
 END;
+";
 
+/// DDL creating the update trigger that keeps `messages_fts` in step with
+/// `messages`. The single source of truth shared by schema initialization
+/// and the FTS self-repair in [`crate::store::StateStore::repair_fts_index`].
+pub(crate) const FTS_TRIGGER_AFTER_UPDATE_SQL: &str = "
 CREATE TRIGGER IF NOT EXISTS messages_fts_after_update
 AFTER UPDATE OF session_id, content ON messages
 BEGIN
@@ -179,6 +208,49 @@ BEGIN
     VALUES (new.id, new.session_id, new.content);
 END;
 ";
+
+/// The three FTS sync triggers as one executable batch, composed from the
+/// per-trigger DDL so schema initialization, the FTS self-repair, and the
+/// self-repair's trigger-admission check all share one source of truth.
+pub(crate) fn fts_triggers_sql() -> String {
+    format!(
+        "{FTS_TRIGGER_AFTER_INSERT_SQL}{FTS_TRIGGER_AFTER_DELETE_SQL}\
+         {FTS_TRIGGER_AFTER_UPDATE_SQL}"
+    )
+}
+
+/// Names of the three `messages` triggers that keep `messages_fts` current.
+/// The self-repair drops and recreates exactly these.
+pub(crate) const FTS_TRIGGER_NAMES: [&str; 3] = [
+    "messages_fts_after_insert",
+    "messages_fts_after_delete",
+    "messages_fts_after_update",
+];
+
+/// Names of the five FTS5 shadow tables backing `messages_fts`. Owned by the
+/// virtual table (a `DROP TABLE messages_fts` removes them with it); listed
+/// separately so the self-repair can remove exact-name orphans when the
+/// virtual table itself is already gone. Keep in sync with
+/// [`RUST_USER_TABLES`], which admits exactly these names.
+pub(crate) const FTS5_SHADOW_TABLES: [&str; 5] = [
+    "messages_fts_config",
+    "messages_fts_content",
+    "messages_fts_data",
+    "messages_fts_docsize",
+    "messages_fts_idx",
+];
+
+/// The full v1 creation SQL: tables, the `messages_fts` virtual table between
+/// the core and remaining tables, indexes, and the FTS sync triggers,
+/// composed from the shared DDL consts so schema initialization and FTS
+/// self-repair can never drift apart.
+fn migration_v1_sql() -> String {
+    format!(
+        "{MIGRATION_V1_HEAD}{FTS_VIRTUAL_TABLE_SQL}{MIGRATION_V1_TAIL_TABLES}\
+         {MIGRATION_V1_INDEXES}{}",
+        fts_triggers_sql()
+    )
+}
 
 const MIGRATION_V2: &str = "
 DROP INDEX IF EXISTS idx_sessions_updated_at;
@@ -356,7 +428,7 @@ pub(crate) fn initialize(conn: &mut Connection) -> HermesResult<()> {
     }
 
     if current < 1 {
-        tx.execute_batch(MIGRATION_V1)
+        tx.execute_batch(&migration_v1_sql())
             .map_err(|error| HermesError::Storage(error.to_string()))?;
         tx.execute(
             "INSERT INTO schema_version(version) VALUES (?1)",
