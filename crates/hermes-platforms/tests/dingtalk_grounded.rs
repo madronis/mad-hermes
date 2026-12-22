@@ -2,7 +2,7 @@
 //! Grounded integration tests for DingTalk ID validation and webhook token verification.
 
 use hermes_platforms::dingtalk::{
-    validate_dingtalk_conversation_id, validate_dingtalk_staff_id, DINGTALK_MAX_ID_BYTES,
+    DINGTALK_MAX_ID_BYTES, validate_dingtalk_conversation_id, validate_dingtalk_staff_id,
 };
 
 #[test]

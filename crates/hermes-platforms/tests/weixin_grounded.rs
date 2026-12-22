@@ -2,8 +2,8 @@
 //! Grounded boundary tests for Weixin identifier validation and platform constants.
 
 use hermes_platforms::weixin::{
-    validate_weixin_account_id, validate_weixin_openid, WEIXIN_MAX_CLOCK_SKEW_SECS,
-    WEIXIN_MAX_ID_BYTES, WEIXIN_MAX_MESSAGE_CHARS, WEIXIN_MAX_WEBHOOK_BYTES, WEIXIN_PLATFORM,
+    WEIXIN_MAX_CLOCK_SKEW_SECS, WEIXIN_MAX_ID_BYTES, WEIXIN_MAX_MESSAGE_CHARS,
+    WEIXIN_MAX_WEBHOOK_BYTES, WEIXIN_PLATFORM, validate_weixin_account_id, validate_weixin_openid,
 };
 
 #[test]

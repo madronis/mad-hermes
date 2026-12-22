@@ -2,8 +2,8 @@
 //! Grounded boundary tests for WeCom identifier validation functions.
 
 use hermes_platforms::wecom::{
-    validate_wecom_chat_id, validate_wecom_party_id, validate_wecom_touser, validate_wecom_user_id,
-    WECOM_MAX_ID_BYTES,
+    WECOM_MAX_ID_BYTES, validate_wecom_chat_id, validate_wecom_party_id, validate_wecom_touser,
+    validate_wecom_user_id,
 };
 
 #[test]
