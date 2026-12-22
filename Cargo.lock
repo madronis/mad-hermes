@@ -1073,6 +1073,7 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots 1.0.12",
+ "winapi-util",
  "zeroize",
 ]
 

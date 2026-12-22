@@ -6,7 +6,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::ErrorKind;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -27,58 +27,13 @@ pub const MAX_UPLOAD_SCAN_CAP_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum distance between a `BEGIN` prefix and its closing armor line.
 const PEM_PRIVATE_KEY_HEADER_WINDOW: usize = 96;
 
-/// Exact device and process pseudo-files that must never be read or uploaded.
-const BLOCKED_DEVICE_PATHS: &[&str] = &[
-    "/dev/zero",
-    "/dev/random",
-    "/dev/urandom",
-    "/dev/full",
-    "/dev/mem",
-    "/dev/kmem",
-    "/dev/port",
-    "/dev/kmsg",
-    "/dev/stdin",
-    "/dev/tty",
-    "/dev/console",
-    "/dev/stdout",
-    "/dev/stderr",
-    "/dev/fd",
-    "/dev/fd/0",
-    "/dev/fd/1",
-    "/dev/fd/2",
-];
-
-/// `/dev` child names that are always blocked; entries ending in `*` are
-/// ASCII prefix matches (e.g. `tty*` covers `/dev/tty0` and `/dev/ttyUSB0`).
+/// `/dev` child names that are blocked; entries ending in `*` are ASCII prefix
+/// matches (e.g. `tty*` covers `/dev/tty0` and `/dev/ttyUSB0`). The exact
+/// lowercase `/dev/null` spelling is exempted by the classifier before this
+/// list is consulted.
 const BLOCKED_DEV_CHILD_PREFIXES: &[&str] = &[
     "pts", "tty*", "fd", "mem", "kmem", "port", "kmsg", "sd*", "nvme*", "vd*", "hd*", "loop*",
-    "mapper", "zero", "random", "urandom", "full", "stdin", "stdout", "stderr",
-];
-
-/// Suffixes of `/proc` process-inspection files that leak process memory or fds.
-///
-/// Entries are component-relative and must not start with `/`: a leading slash
-/// introduces `Component::RootDir`, which can never match a suffix of
-/// `/proc/<pid>/...`.
-const BLOCKED_PROC_SUFFIXES: &[&str] = &[
-    "fd/0",
-    "fd/1",
-    "fd/2",
-    "environ",
-    "cmdline",
-    "maps",
-    "smaps",
-    "smaps_rollup",
-    "numa_maps",
-    "mem",
-    "auxv",
-    "pagemap",
-    "syscall",
-    "stack",
-    "io",
-    "kcore",
-    "keys",
-    "kallsyms",
+    "mapper", "zero", "random", "urandom", "full", "null", "stdin", "stdout", "stderr", "console",
 ];
 
 /// Case-insensitive project dotenv basenames whose contents may hold credentials.
@@ -213,9 +168,11 @@ impl OutboundSafetyPolicy {
 
     /// Validate a path used by an outbound media reply.
     ///
-    /// Both the supplied lexical path and its resolved form are checked. When
-    /// the leaf does not exist yet, the deepest existing ancestor is
-    /// canonicalized and the missing components are appended. Dangling links
+    /// Device and process pseudo-files, broad roots, protected credential
+    /// paths, credential-like filenames, and UNC or drive-relative spellings
+    /// are refused. Both the supplied lexical path and its resolved form are
+    /// checked. When the leaf does not exist yet, the deepest existing ancestor
+    /// is canonicalized and the missing components are appended. Dangling links
     /// and filesystem failures are refused rather than treated as new paths.
     pub fn check_outbound_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
@@ -234,9 +191,10 @@ impl OutboundSafetyPolicy {
 
     /// Validate an outbound upload and require an existing regular file.
     ///
-    /// Safe links to regular files are resolved, but directories, FIFOs,
-    /// sockets, missing paths, dangling links, and other non-regular targets
-    /// are rejected. A resolved link cannot bypass any lexical or root check.
+    /// Safe links to regular files are resolved, but device and process
+    /// pseudo-files, directories, FIFOs, sockets, missing paths, dangling links,
+    /// and other non-regular targets are rejected. A resolved link cannot
+    /// bypass any lexical or root check.
     pub fn check_outbound_upload(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         Self::check_candidate(raw_path, &self.homes, &self.hermes_roots)?;
@@ -268,18 +226,21 @@ impl OutboundSafetyPolicy {
 
     /// Validate a path before it is read by a workspace tool.
     ///
-    /// Device and process pseudo-files, protected home credential directories,
-    /// profile credential stores, and project dotenv basenames are refused. The
-    /// raw path is checked before resolution so a device or process file is
-    /// never opened merely to classify it, then the resolved path is checked
-    /// against both the supplied and the canonicalized roots. On Unix an
-    /// existing resolved char device, block device, FIFO, or socket is refused
-    /// as well, closing symlink routes such as `/dev/stdin` to `/dev/pts/N`.
+    /// Device and process pseudo-files, broad roots, protected home credential
+    /// directories, profile credential stores, credential-like filenames,
+    /// shell startup files, and dotenv basenames other than the explicit
+    /// templates are refused. The raw path is checked before resolution so a
+    /// device or process file is never opened merely to classify it, then the
+    /// resolved path is checked against both the supplied and the
+    /// canonicalized roots. On Unix an existing resolved char device, block
+    /// device, FIFO, or socket is refused as well, closing symlink routes such
+    /// as `/dev/stdin` to `/dev/pts/N`.
     pub fn check_read_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         if is_blocked_device_path(raw_path) {
             return Err(OutboundPathDenial::BlockedDevicePath);
         }
+        check_read_candidate(raw_path, &self.homes, &self.hermes_roots)?;
 
         let normalized = absolute_normalized(raw_path)?;
         check_read_candidate(&normalized, &self.homes, &self.hermes_roots)?;
@@ -309,6 +270,7 @@ impl OutboundSafetyPolicy {
         if is_pseudo_filesystem_write_path(raw_path) {
             return Err(OutboundPathDenial::PseudoFilesystemWrite);
         }
+        check_write_candidate(raw_path, &self.homes, &self.hermes_roots)?;
 
         let normalized = absolute_normalized(raw_path)?;
         check_write_candidate(&normalized, &self.homes, &self.hermes_roots)?;
@@ -326,7 +288,17 @@ impl OutboundSafetyPolicy {
         homes: &[PathBuf],
         hermes_roots: &[PathBuf],
     ) -> Result<(), OutboundPathDenial> {
+        validate_candidate_path(candidate)?;
+        if is_windows_drive_root(candidate) {
+            return Err(OutboundPathDenial::BroadRoot);
+        }
         let normalized = lexical_normalize(candidate);
+        if is_network_share_path(&normalized) || is_windows_drive_relative_path(&normalized) {
+            return Err(OutboundPathDenial::InvalidPath);
+        }
+        if is_blocked_device_path(&normalized) {
+            return Err(OutboundPathDenial::BlockedDevicePath);
+        }
         if is_broad_root(&normalized, homes, hermes_roots) {
             return Err(OutboundPathDenial::BroadRoot);
         }
@@ -336,18 +308,7 @@ impl OutboundSafetyPolicy {
         if is_hermes_credential_store(&normalized, hermes_roots) {
             return Err(OutboundPathDenial::HermesCredentialStore);
         }
-        let Some(name) = normalized.file_name().and_then(OsStr::to_str) else {
-            return Ok(());
-        };
-        let folded_name = fold_for_match(name);
-        if CREDENTIAL_NAME_GLOBS
-            .iter()
-            .any(|pattern| simple_glob_matches(&folded_name, pattern))
-            || SENSITIVE_CREDENTIAL_FILES
-                .iter()
-                .chain(SENSITIVE_SHELL_RC_FILES)
-                .any(|sensitive| folded_name == fold_for_match(sensitive))
-        {
+        if is_blocked_credential_filename(&normalized, false) {
             return Err(OutboundPathDenial::CredentialFileName);
         }
         Ok(())
@@ -357,7 +318,8 @@ impl OutboundSafetyPolicy {
 /// Neutral, path-redacted reasons for refusing an outbound path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundPathDenial {
-    /// The supplied path contains an invalid or platform-ambiguous form.
+    /// The supplied path contains an invalid, platform-ambiguous, or non-UTF-8
+    /// form.
     InvalidPath,
     /// The path is a filesystem, drive, home, or Hermes root.
     BroadRoot,
@@ -410,20 +372,23 @@ pub fn check_raw_path(path: &Path) -> Result<(), OutboundPathDenial> {
 /// Byte length of the `\\?\` verbatim namespace introducer that is removed.
 const VERBATIM_NAMESPACE_LEN: usize = 4;
 
-/// Rewrite an exact Windows local-drive verbatim path to its plain drive form.
+/// Byte length of the `\\?\UNC\` verbatim UNC introducer that is replaced.
+const VERBATIM_UNC_NAMESPACE_LEN: usize = 8;
+
+/// Rewrite exact Windows verbatim local-drive and UNC paths to their plain form.
 ///
 /// Windows `std::fs::canonicalize` returns verbatim paths such as
-/// `\\?\C:\Users\runner\workspace`. [`check_raw_path`] refuses every `\\`-rooted
-/// spelling because verbatim and NT namespaces must never be honoured from
-/// caller-supplied input, so internal canonicalization results are rewritten to
-/// `C:\...` before they are compared with operator homes, Hermes roots, and
-/// configured workspace roots.
+/// `\\?\C:\Users\runner\workspace` or
+/// `\\?\UNC\server\share\workspace`. [`check_raw_path`] refuses every
+/// `\\`-rooted spelling because verbatim and NT namespaces must never be
+/// honoured from caller-supplied input, so internal canonicalization results are
+/// rewritten before they are compared with operator homes, Hermes roots, and
+/// configured workspace roots. A local drive becomes `C:\...`; a verbatim UNC
+/// path becomes `\\server\share\...`.
 ///
-/// Only the exact local-drive form is rewritten: the `\\?\` introducer followed
-/// by one ASCII drive letter, a `:`, and a `\`. UNC (`\\?\UNC\...`),
-/// `GLOBALROOT`, device (`\\.\...`), NT (`\??\...`), server (`\\host\share`),
-/// drive-relative (`\\?\C:relative`), forward-slash (`//?/C:/...`), and Unix
-/// paths are returned unchanged.
+/// `GLOBALROOT`, device (`\\.\...`), NT (`\??\...`), drive-relative
+/// (`\\?\C:relative`), forward-slash (`//?/C:/...`), and Unix paths are
+/// returned unchanged.
 ///
 /// This helper never weakens raw-path validation: it is applied only to trusted
 /// internal results, never to the path a caller supplied.
@@ -433,10 +398,15 @@ const VERBATIM_NAMESPACE_LEN: usize = 4;
 /// filesystem.
 #[must_use]
 pub fn strip_windows_verbatim_drive(path: &Path) -> PathBuf {
-    if !is_verbatim_drive_prefix(path.as_os_str().as_encoded_bytes()) {
-        return path.to_path_buf();
+    let encoded = path.as_os_str().as_encoded_bytes();
+    if is_verbatim_drive_prefix(encoded) {
+        return strip_encoded_prefix(path, VERBATIM_NAMESPACE_LEN)
+            .unwrap_or_else(|| path.to_path_buf());
     }
-    strip_encoded_prefix(path, VERBATIM_NAMESPACE_LEN).unwrap_or_else(|| path.to_path_buf())
+    if is_verbatim_unc_prefix(encoded) {
+        return strip_verbatim_unc(path).unwrap_or_else(|| path.to_path_buf());
+    }
+    path.to_path_buf()
 }
 
 /// Whether `encoded` starts with the exact `\\?\<drive>:\` prefix.
@@ -453,6 +423,52 @@ fn is_verbatim_drive_prefix(encoded: &[u8]) -> bool {
             .is_some_and(u8::is_ascii_alphabetic)
         && encoded.get(VERBATIM_NAMESPACE_LEN + 1) == Some(&b':')
         && encoded.get(VERBATIM_NAMESPACE_LEN + 2) == Some(&b'\\')
+}
+
+/// Whether `encoded` starts with `\\?\UNC\` in any ASCII letter case.
+fn is_verbatim_unc_prefix(encoded: &[u8]) -> bool {
+    encoded.len() > VERBATIM_UNC_NAMESPACE_LEN
+        && encoded
+            .get(..VERBATIM_UNC_NAMESPACE_LEN)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"\\\\?\\UNC\\"))
+}
+
+/// Return a plain `\\server\share\...` spelling for a verbatim UNC path.
+#[cfg(unix)]
+fn strip_verbatim_unc(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let stripped = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .get(VERBATIM_UNC_NAMESPACE_LEN..)?;
+    let mut plain = Vec::with_capacity(stripped.len().saturating_add(2));
+    plain.extend_from_slice(b"\\\\");
+    plain.extend_from_slice(stripped);
+    Some(PathBuf::from(OsStr::from_bytes(&plain)))
+}
+
+/// Return a plain `\\server\share\...` spelling for a verbatim UNC path.
+#[cfg(windows)]
+fn strip_verbatim_unc(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if units.len() < VERBATIM_UNC_NAMESPACE_LEN {
+        return None;
+    }
+    let mut plain = Vec::with_capacity(units.len().saturating_add(2));
+    plain.push(u16::from(b'\\'));
+    plain.push(u16::from(b'\\'));
+    plain.extend(units.drain(VERBATIM_UNC_NAMESPACE_LEN..));
+    Some(PathBuf::from(OsString::from_wide(&plain)))
+}
+
+/// No Windows-compatible encoding exists on this platform, so nothing is
+/// rewritten.
+#[cfg(not(any(unix, windows)))]
+fn strip_verbatim_unc(_path: &Path) -> Option<PathBuf> {
+    None
 }
 
 /// Return `path` without its first `prefix_len` platform-encoded bytes.
@@ -494,6 +510,9 @@ fn validate_raw_path(path: &Path) -> Result<(), OutboundPathDenial> {
     if normalized.is_empty() {
         return Err(OutboundPathDenial::InvalidPath);
     }
+    let Some(raw) = path.as_os_str().to_str() else {
+        return Err(OutboundPathDenial::InvalidPath);
+    };
     for byte in &mut normalized {
         if *byte == b'/' {
             *byte = b'\\';
@@ -511,11 +530,97 @@ fn validate_raw_path(path: &Path) -> Result<(), OutboundPathDenial> {
                 .get(..prefix.len())
                 .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
         });
-    if forbidden_namespace || normalized.iter().any(u8::is_ascii_control) {
+    if forbidden_namespace
+        || normalized.iter().any(u8::is_ascii_control)
+        || raw.chars().any(is_forbidden_unicode_path_character)
+        || is_windows_drive_relative_path(path)
+    {
         return Err(OutboundPathDenial::InvalidPath);
     }
-    let raw = path.as_os_str().to_string_lossy();
     if raw.split(['/', '\\']).any(is_windows_device_name) {
+        return Err(OutboundPathDenial::InvalidPath);
+    }
+    Ok(())
+}
+
+/// Whether a character is an invisible Unicode control, bidi override, format
+/// character, filler, or variation selector that must not appear in a path
+/// supplied to the policy.
+fn is_forbidden_unicode_path_character(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061c}'
+                | '\u{06dd}'
+                | '\u{070f}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08e2}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
+        )
+}
+
+/// Whether the path contains a Windows drive-relative component such as `C:foo`.
+///
+/// A drive letter followed by `:` is absolute only when the next byte is a
+/// separator. The same ambiguous spelling after a separator is rejected too,
+/// because NTFS does not permit a plain colon in a file name.
+fn is_windows_drive_relative_path(path: &Path) -> bool {
+    let encoded = path.as_os_str().as_encoded_bytes();
+    for index in 0..encoded.len().saturating_sub(1) {
+        let starts_component = index == 0 || matches!(encoded[index - 1], b'/' | b'\\');
+        if !starts_component || !encoded[index].is_ascii_alphabetic() || encoded[index + 1] != b':'
+        {
+            continue;
+        }
+        if !encoded
+            .get(index + 2)
+            .is_some_and(|separator| matches!(separator, b'/' | b'\\'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the path uses a UNC or network-share root.
+fn is_network_share_path(path: &Path) -> bool {
+    let encoded = path.as_os_str().as_encoded_bytes();
+    encoded.starts_with(b"\\\\")
+        || encoded.starts_with(b"//")
+        || path.components().any(|component| match component {
+            Component::Prefix(prefix) => matches!(
+                prefix.kind(),
+                std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _)
+            ),
+            _ => false,
+        })
+}
+
+fn validate_candidate_path(path: &Path) -> Result<(), OutboundPathDenial> {
+    let Some(text) = path.as_os_str().to_str() else {
+        return Err(OutboundPathDenial::InvalidPath);
+    };
+    if text.chars().any(is_forbidden_unicode_path_character) {
         return Err(OutboundPathDenial::InvalidPath);
     }
     Ok(())
@@ -544,7 +649,7 @@ fn is_windows_device_name(component: &str) -> bool {
         if let Some(number) = base.strip_prefix(prefix) {
             return matches!(
                 number,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             );
         }
     }
@@ -552,6 +657,10 @@ fn is_windows_device_name(component: &str) -> bool {
 }
 
 fn absolute_normalized(path: &Path) -> Result<PathBuf, OutboundPathDenial> {
+    validate_candidate_path(path)?;
+    if is_windows_drive_relative_path(path) || is_network_share_path(path) {
+        return Err(OutboundPathDenial::InvalidPath);
+    }
     if path.is_absolute() {
         return Ok(lexical_normalize(path));
     }
@@ -663,30 +772,36 @@ fn is_special_read_target(path: &Path) -> bool {
 /// component by component after ASCII case folding, so a differently-cased
 /// spelling cannot evade the device or process-file guard. Device families
 /// (`/dev/pts/*`, `/dev/tty*`, `/dev/fd/*`, block devices, ...), all of
-/// `/sys`, and the sensitive `/proc` process-inspection files are refused.
-/// `/dev/null` is deliberately allowed because it is a benign discard sink
-/// rather than an infinite or process-state source.
+/// `/proc`, and all of `/sys` are refused. The exact lowercase `/dev/null`
+/// spelling is deliberately allowed because it is a benign discard sink rather
+/// than an infinite or process-state source; case variants are refused so a
+/// case-insensitive filesystem cannot widen that exception.
+///
+/// A non-UTF-8 path is refused as blocked rather than treated as unclassified.
 #[must_use]
 pub fn is_blocked_device_path(path: &Path) -> bool {
+    if path.as_os_str().to_str().is_none() {
+        return true;
+    }
     let Some(normalized) = normalize_posix_absolute(path) else {
         return false;
     };
-    if BLOCKED_DEVICE_PATHS
-        .iter()
-        .any(|blocked| normalized == Path::new(blocked))
-    {
-        return true;
+    if normalized == Path::new("/dev/null") {
+        return false;
     }
-    let components: Vec<String> = normal_components(&normalized)
-        .into_iter()
-        .map(fold_component)
-        .collect();
+    let raw_components = normal_components(&normalized);
+    let mut components = Vec::with_capacity(raw_components.len());
+    for component in raw_components {
+        let Some(folded) = fold_component(component) else {
+            return true;
+        };
+        components.push(folded);
+    }
     match components.first().map(String::as_str) {
         Some("dev") => components
             .get(1)
             .is_some_and(|child| is_blocked_dev_child(child.as_str())),
-        Some("sys") => true,
-        Some("proc") => proc_components_blocked(&normalized, &components),
+        Some("proc" | "sys") => true,
         _ => false,
     }
 }
@@ -701,39 +816,17 @@ fn is_blocked_dev_child(child: &str) -> bool {
         })
 }
 
-/// Whether a `/proc` path names fd, network, or process-inspection state.
-fn proc_components_blocked(normalized: &Path, components: &[String]) -> bool {
-    if components.len() < 2 {
-        return false;
-    }
-    if components
-        .iter()
-        .any(|component| component.as_str() == "fd")
-    {
-        return true;
-    }
-    if components
-        .get(1)
-        .is_some_and(|component| component.as_str() == "net")
-        || components
-            .get(2)
-            .is_some_and(|component| component.as_str() == "net")
-    {
-        return true;
-    }
-    BLOCKED_PROC_SUFFIXES
-        .iter()
-        .any(|suffix| path_ends_with_folded(normalized, suffix))
-}
-
 /// Whether `path` is an absolute POSIX pseudo-filesystem write target.
 ///
 /// `/dev/shm` and paths strictly beneath it are exempt with exact,
 /// case-sensitive matching. `/dev`, `/proc`, and `/sys` are matched after
 /// Unicode case folding, so a differently-cased spelling cannot widen the
-/// exemption or bypass the block.
+/// exemption or bypass the block. A non-UTF-8 path is treated as blocked.
 #[must_use]
 pub fn is_pseudo_filesystem_write_path(path: &Path) -> bool {
+    if path.as_os_str().to_str().is_none() {
+        return true;
+    }
     let Some(normalized) = normalize_posix_absolute(path) else {
         return false;
     };
@@ -759,6 +852,7 @@ pub fn is_project_env_basename(name: &str) -> bool {
 }
 
 fn normalize_posix_absolute(path: &Path) -> Option<PathBuf> {
+    path.as_os_str().to_str()?;
     if !path.as_os_str().as_encoded_bytes().starts_with(b"/") {
         return None;
     }
@@ -787,21 +881,11 @@ fn path_equals_or_is_under_folded(path: &Path, prefix: &str) -> bool {
         let Some(component) = components.next() else {
             return false;
         };
-        if fold_component(component) != fold_for_match(expected) {
+        if fold_component(component).is_none_or(|folded| folded != fold_for_match(expected)) {
             return false;
         }
     }
     true
-}
-
-/// Whether the trailing components of `path` equal `suffix` after case folding.
-fn path_ends_with_folded(path: &Path, suffix: &str) -> bool {
-    let components = normal_components(path);
-    let suffix_components = suffix.split('/').count();
-    components
-        .len()
-        .checked_sub(suffix_components)
-        .is_some_and(|start| sensitive_path_starts_at(&components, start, suffix))
 }
 
 fn check_read_candidate(
@@ -809,9 +893,19 @@ fn check_read_candidate(
     homes: &[PathBuf],
     hermes_roots: &[PathBuf],
 ) -> Result<(), OutboundPathDenial> {
+    validate_candidate_path(candidate)?;
+    if is_windows_drive_root(candidate) {
+        return Err(OutboundPathDenial::BroadRoot);
+    }
     let normalized = lexical_normalize(candidate);
+    if is_network_share_path(&normalized) || is_windows_drive_relative_path(&normalized) {
+        return Err(OutboundPathDenial::InvalidPath);
+    }
     if is_blocked_device_path(&normalized) {
         return Err(OutboundPathDenial::BlockedDevicePath);
+    }
+    if is_broad_root(&normalized, homes, hermes_roots) {
+        return Err(OutboundPathDenial::BroadRoot);
     }
     if is_under_sensitive_home_dir(&normalized, homes) {
         return Err(OutboundPathDenial::HomeCredentialDir);
@@ -819,11 +913,7 @@ fn check_read_candidate(
     if is_hermes_credential_store(&normalized, hermes_roots) {
         return Err(OutboundPathDenial::HermesCredentialStore);
     }
-    if normalized
-        .file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(is_project_env_basename)
-    {
+    if is_blocked_credential_filename(&normalized, true) {
         return Err(OutboundPathDenial::CredentialFileName);
     }
     Ok(())
@@ -834,7 +924,14 @@ fn check_write_candidate(
     homes: &[PathBuf],
     hermes_roots: &[PathBuf],
 ) -> Result<(), OutboundPathDenial> {
+    validate_candidate_path(candidate)?;
+    if is_windows_drive_root(candidate) {
+        return Err(OutboundPathDenial::BroadRoot);
+    }
     let normalized = lexical_normalize(candidate);
+    if is_network_share_path(&normalized) || is_windows_drive_relative_path(&normalized) {
+        return Err(OutboundPathDenial::InvalidPath);
+    }
     if is_pseudo_filesystem_write_path(&normalized) {
         return Err(OutboundPathDenial::PseudoFilesystemWrite);
     }
@@ -847,20 +944,26 @@ fn check_write_candidate(
     if is_hermes_credential_store(&normalized, hermes_roots) {
         return Err(OutboundPathDenial::HermesCredentialStore);
     }
-    if is_blocked_write_filename(&normalized) {
+    if is_blocked_credential_filename(&normalized, true) {
         return Err(OutboundPathDenial::CredentialFileName);
     }
     Ok(())
 }
 
-fn is_blocked_write_filename(path: &Path) -> bool {
+/// Whether the final path component is credential-like.
+///
+/// Workspace read and write policy permits the explicit dotenv templates
+/// outside credential roots. Outbound media policy keeps the stricter
+/// credential glob contract and passes `allow_dotenv_templates = false`.
+fn is_blocked_credential_filename(path: &Path, allow_dotenv_templates: bool) -> bool {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return false;
+        return true;
     };
     let folded = fold_for_match(name);
-    if SAFE_DOTENV_TEMPLATE_BASENAMES
-        .iter()
-        .any(|template| folded == *template)
+    if allow_dotenv_templates
+        && SAFE_DOTENV_TEMPLATE_BASENAMES
+            .iter()
+            .any(|template| folded == *template)
     {
         return false;
     }
@@ -896,7 +999,10 @@ fn is_broad_root(path: &Path, homes: &[PathBuf], hermes_roots: &[PathBuf]) -> bo
 }
 
 fn is_windows_drive_root(path: &Path) -> bool {
-    let raw = path.as_os_str().to_string_lossy().replace('\\', "/");
+    let Some(raw) = path.as_os_str().to_str() else {
+        return false;
+    };
+    let raw = raw.replace('\\', "/");
     let mut components = raw.split('/');
     let Some(prefix) = components.next() else {
         return false;
@@ -931,15 +1037,16 @@ fn normal_components(path: &Path) -> Vec<&OsStr> {
         .collect()
 }
 
-fn fold_component(component: &OsStr) -> String {
-    component.to_str().map_or_else(String::new, fold_for_match)
+fn fold_component(component: &OsStr) -> Option<String> {
+    component.to_str().map(fold_for_match)
 }
 
 fn sensitive_path_starts_at(components: &[&OsStr], start: usize, sensitive: &str) -> bool {
     sensitive.split('/').enumerate().all(|(offset, part)| {
         components
             .get(start + offset)
-            .is_some_and(|component| fold_component(component) == fold_for_match(part))
+            .and_then(|component| fold_component(component))
+            .is_some_and(|folded| folded == fold_for_match(part))
     })
 }
 
@@ -970,7 +1077,9 @@ fn is_hermes_credential_store(path: &Path, hermes_roots: &[PathBuf]) -> bool {
         {
             return true;
         }
-        let first_name = fold_component(first);
+        let Some(first_name) = fold_component(first) else {
+            return true;
+        };
         if rest.is_empty()
             && HERMES_CREDENTIAL_FILE_GLOBS
                 .iter()
@@ -979,23 +1088,58 @@ fn is_hermes_credential_store(path: &Path, hermes_roots: &[PathBuf]) -> bool {
             return true;
         }
         if rest.len() == 1 && first_name == "cache" {
-            let name = fold_component(rest[0]);
+            let Some(name) = fold_component(rest[0]) else {
+                return true;
+            };
             return HERMES_CACHE_FILES
                 .iter()
                 .any(|sensitive| name == fold_for_match(sensitive));
         }
         if rest.len() == 1 && first_name == "runtime" {
-            return fold_component(rest[0]) == "photon-sidecar.json";
+            return fold_component(rest[0]).is_some_and(|name| name == "photon-sidecar.json");
         }
         false
     })
 }
 
+/// Match a case-folded name against a pattern where `*` spans any byte sequence.
+///
+/// The iterative matcher records only the most recent star and backtracks to it
+/// one input byte at a time, so arbitrary numbers of stars are bounded by the
+/// input and pattern lengths instead of recursive exponential branching.
 fn simple_glob_matches(name: &str, pattern: &str) -> bool {
-    let Some((prefix, suffix)) = pattern.split_once('*') else {
-        return name == pattern;
-    };
-    name.len() >= prefix.len() + suffix.len() && name.starts_with(prefix) && name.ends_with(suffix)
+    let name = name.as_bytes();
+    let pattern = pattern.as_bytes();
+    let mut name_index = 0_usize;
+    let mut pattern_index = 0_usize;
+    let mut last_star = None;
+    let mut star_consumed = 0_usize;
+
+    while name_index < name.len() {
+        match pattern.get(pattern_index).copied() {
+            Some(b'*') => {
+                last_star = Some(pattern_index);
+                pattern_index = pattern_index.saturating_add(1);
+                star_consumed = name_index;
+            }
+            Some(expected) if expected == name[name_index] => {
+                name_index = name_index.saturating_add(1);
+                pattern_index = pattern_index.saturating_add(1);
+            }
+            _ => {
+                let Some(star_index) = last_star else {
+                    return false;
+                };
+                star_consumed = star_consumed.saturating_add(1);
+                name_index = star_consumed;
+                pattern_index = star_index.saturating_add(1);
+            }
+        }
+    }
+
+    pattern
+        .get(pattern_index..)
+        .is_some_and(|remaining| remaining.iter().all(|byte| *byte == b'*'))
 }
 
 fn fold_for_match(value: &str) -> String {
@@ -1019,9 +1163,9 @@ fn fold_for_match(value: &str) -> String {
 /// Pinned identity of the exact file version that was scanned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScannedFileIdentity {
-    /// Device identifier.
+    /// Device identifier, or the Windows volume serial number.
     pub dev: u64,
-    /// Inode number.
+    /// Inode number, or the Windows file index.
     pub ino: u64,
     /// File size in bytes.
     pub size_bytes: u64,
@@ -1193,9 +1337,12 @@ impl<'a> OutboundUploadScanner<'a> {
     /// exact bytes that passed content scanning.
     ///
     /// Device and process pseudo-files are rejected by the raw read guard before
-    /// the upload check or any open. On Unix the opened descriptor and the path
-    /// are identity-pinned before and after the bounded read, and all read,
-    /// upload, and content guards run again before the payload is returned.
+    /// the upload check or any open. The opened descriptor and the path are
+    /// identity-pinned before and after the bounded read, and all read, upload,
+    /// and content guards run again before the payload is returned. Callers that
+    /// already hold a confined descriptor should prefer
+    /// [`Self::scan_and_read_pinned_file`] to eliminate path lookup between
+    /// validation and reading.
     pub fn scan_and_read_file(
         &self,
         raw_path: &Path,
@@ -1212,9 +1359,13 @@ impl<'a> OutboundUploadScanner<'a> {
         {
             self.scan_and_read_file_unix(&canonical_path)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = canonical_path;
+            self.scan_and_read_file_windows(&canonical_path)
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let _ = &canonical_path;
             Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError))
         }
     }
@@ -1224,11 +1375,11 @@ impl<'a> OutboundUploadScanner<'a> {
     /// `display_path` is the caller-visible path that must satisfy the outbound
     /// read and upload policies; `canonical_path` is the pre-resolved path under
     /// the caller's confinement root; `file` is the exact descriptor the caller
-    /// opened for that path. On Unix the descriptor's `fstat` device and inode
-    /// must be a regular file matching the no-follow metadata of `canonical_path`,
-    /// and its identity is inspected before and after the bounded read. The
-    /// returned bytes are the bytes that were scanned, so a concurrent rename or
-    /// symlink swap cannot substitute a different file between validation and use.
+    /// opened for that path. The descriptor must be a regular file matching the
+    /// no-follow metadata of `canonical_path`, and its identity is inspected
+    /// before and after the bounded read. The returned bytes are the bytes that
+    /// were scanned, so a concurrent rename or symlink swap cannot substitute a
+    /// different file between validation and use on supported platforms.
     pub fn scan_and_read_pinned_file(
         &self,
         display_path: &Path,
@@ -1272,7 +1423,69 @@ impl<'a> OutboundUploadScanner<'a> {
             }
             self.read_pinned_file(canonical_path, file)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let Ok(path_before_meta) = std::fs::symlink_metadata(canonical_path) else {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            };
+            if metadata_is_link_or_reparse(&path_before_meta) || !path_before_meta.is_file() {
+                return Err(UploadScanOutcome::BlockedPath(
+                    OutboundPathDenial::NotRegularFile,
+                ));
+            }
+            let Ok(desc_meta) = file.metadata() else {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            };
+            let desc_identity =
+                windows_file_identity(file, &desc_meta).map_err(UploadScanOutcome::BlockedPath)?;
+            let Ok(path_before_file) = open_windows_read(canonical_path) else {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            };
+            let Ok(path_before_handle_meta) = path_before_file.metadata() else {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            };
+            let path_before_identity =
+                windows_file_identity(&path_before_file, &path_before_handle_meta)
+                    .map_err(UploadScanOutcome::BlockedPath)?;
+            if (desc_identity.dev, desc_identity.ino)
+                != (path_before_identity.dev, path_before_identity.ino)
+            {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            }
+
+            let payload = self.read_pinned_file(canonical_path, file)?;
+
+            let Ok(path_after_meta) = std::fs::symlink_metadata(canonical_path) else {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            };
+            if metadata_is_link_or_reparse(&path_after_meta) || !path_after_meta.is_file() {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            }
+            let Ok(path_after_file) = open_windows_read(canonical_path) else {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            };
+            let Ok(path_after_handle_meta) = path_after_file.metadata() else {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            };
+            let path_after_identity =
+                windows_file_identity(&path_after_file, &path_after_handle_meta)
+                    .map_err(UploadScanOutcome::BlockedPath)?;
+            if (path_after_identity.dev, path_after_identity.ino)
+                != (payload.identity.dev, payload.identity.ino)
+            {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            }
+
+            if let Err(denial) = self.policy.check_read_path(canonical_path) {
+                return Err(UploadScanOutcome::BlockedPath(denial));
+            }
+            if let Err(denial) = self.policy.check_outbound_upload(canonical_path) {
+                return Err(UploadScanOutcome::BlockedPath(denial));
+            }
+
+            Ok(payload)
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (canonical_path, file);
             Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError))
@@ -1293,6 +1506,93 @@ impl<'a> OutboundUploadScanner<'a> {
         }
     }
 
+    /// Scan a validated path on Windows.
+    ///
+    /// The opened descriptor, the validated path before reading, and the same
+    /// path after reading must expose one disk file with the same volume serial
+    /// number and file index. Every handle is opened without traversing a final
+    /// reparse point, and the bounded read is shared with the Unix path so both
+    /// implementations apply identical content checks and size limits.
+    #[cfg(windows)]
+    fn scan_and_read_file_windows(
+        &self,
+        canonical_path: &Path,
+    ) -> Result<VerifiedUploadPayload, UploadScanOutcome> {
+        if let Err(denial) = self.policy.check_outbound_path(canonical_path) {
+            return Err(UploadScanOutcome::BlockedPath(denial));
+        }
+
+        let Ok(file) = open_windows_read(canonical_path) else {
+            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+        };
+        let Ok(desc_meta) = file.metadata() else {
+            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+        };
+        let desc_identity =
+            windows_file_identity(&file, &desc_meta).map_err(UploadScanOutcome::BlockedPath)?;
+
+        let Ok(path_before_meta) = std::fs::symlink_metadata(canonical_path) else {
+            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+        };
+        if metadata_is_link_or_reparse(&path_before_meta) || !path_before_meta.is_file() {
+            return Err(UploadScanOutcome::BlockedPath(
+                OutboundPathDenial::NotRegularFile,
+            ));
+        }
+        let Ok(path_before_file) = open_windows_read(canonical_path) else {
+            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+        };
+        let Ok(path_before_handle_meta) = path_before_file.metadata() else {
+            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+        };
+        let path_before_identity =
+            windows_file_identity(&path_before_file, &path_before_handle_meta)
+                .map_err(UploadScanOutcome::BlockedPath)?;
+        if (desc_identity.dev, desc_identity.ino)
+            != (path_before_identity.dev, path_before_identity.ino)
+        {
+            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+        }
+
+        let payload = self.read_pinned_file(canonical_path, &file)?;
+
+        let Ok(path_after_meta) = std::fs::symlink_metadata(canonical_path) else {
+            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+        };
+        if metadata_is_link_or_reparse(&path_after_meta) || !path_after_meta.is_file() {
+            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+        }
+        let Ok(path_after_file) = open_windows_read(canonical_path) else {
+            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+        };
+        let Ok(path_after_handle_meta) = path_after_file.metadata() else {
+            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+        };
+        let path_after_identity = windows_file_identity(&path_after_file, &path_after_handle_meta)
+            .map_err(UploadScanOutcome::BlockedPath)?;
+        if (path_after_identity.dev, path_after_identity.ino)
+            != (payload.identity.dev, payload.identity.ino)
+        {
+            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+        }
+
+        if let Err(denial) = self.policy.check_read_path(canonical_path) {
+            return Err(UploadScanOutcome::BlockedPath(denial));
+        }
+        if let Err(denial) = self.policy.check_outbound_upload(canonical_path) {
+            return Err(UploadScanOutcome::BlockedPath(denial));
+        }
+
+        Ok(payload)
+    }
+
+    /// Open and identity-pin a validated Unix path for an outbound scan.
+    ///
+    /// `O_NOFOLLOW` prevents a final-component symlink from being traversed, and
+    /// device/inode equality binds the descriptor to the validated path before
+    /// the bounded read and again afterward. Callers that already hold a confined
+    /// descriptor should prefer [`Self::scan_and_read_pinned_file`] so no second
+    /// path lookup is needed after validation.
     #[cfg(unix)]
     fn scan_and_read_file_unix(
         &self,
@@ -1348,56 +1648,118 @@ impl<'a> OutboundUploadScanner<'a> {
 
     /// Read one already-opened descriptor under the scan limits and verify that
     /// its identity did not change across the read.
-    #[cfg(unix)]
+    ///
+    /// A file with multiple hard links is refused because another name for the
+    /// same underlying file could live in a credential location that the
+    /// resolved path check cannot see. The descriptor must already be opened by
+    /// the caller; this routine never performs a second pathname lookup.
     fn read_pinned_file(
         &self,
         canonical_path: &Path,
         file: &std::fs::File,
     ) -> Result<VerifiedUploadPayload, UploadScanOutcome> {
-        let Ok(before) = file.metadata() else {
-            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
-        };
-        if !before.is_file() {
-            return Err(UploadScanOutcome::BlockedPath(
-                OutboundPathDenial::NotRegularFile,
-            ));
-        }
-        let before_identity = scanned_file_identity(&before);
-        if before.len() > self.max_bytes as u64 {
-            return Err(UploadScanOutcome::FileTooLarge {
-                max_bytes: self.max_bytes,
-            });
-        }
-
-        let mut bytes = Vec::new();
-        let read_limit = self.max_bytes.saturating_add(1) as u64;
-        if file.take(read_limit).read_to_end(&mut bytes).is_err() {
-            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
-        }
-        if bytes.len() > self.max_bytes {
-            return Err(UploadScanOutcome::FileTooLarge {
-                max_bytes: self.max_bytes,
-            });
-        }
-
-        let Ok(after) = file.metadata() else {
-            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
-        };
-        let after_identity = scanned_file_identity(&after);
-        if !after.is_file()
-            || after_identity != before_identity
-            || after.len() != bytes.len() as u64
+        #[cfg(unix)]
         {
-            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
-        }
+            let Ok(before) = file.metadata() else {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            };
+            if !before.is_file() {
+                return Err(UploadScanOutcome::BlockedPath(
+                    OutboundPathDenial::NotRegularFile,
+                ));
+            }
+            if metadata_has_multiple_links(&before) {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            }
+            let before_identity = scanned_file_identity(&before);
+            if before_identity.size_bytes > self.max_bytes as u64 {
+                return Err(UploadScanOutcome::FileTooLarge {
+                    max_bytes: self.max_bytes,
+                });
+            }
 
+            let mut bytes = Vec::new();
+            let read_limit = self.max_bytes.saturating_add(1) as u64;
+            if file.take(read_limit).read_to_end(&mut bytes).is_err() {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            }
+            if bytes.len() > self.max_bytes {
+                return Err(UploadScanOutcome::FileTooLarge {
+                    max_bytes: self.max_bytes,
+                });
+            }
+
+            let Ok(after) = file.metadata() else {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            };
+            let after_identity = scanned_file_identity(&after);
+            if !after.is_file()
+                || metadata_has_multiple_links(&after)
+                || after_identity != before_identity
+                || after_identity.size_bytes != bytes.len() as u64
+            {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            }
+
+            self.finish_pinned_payload(canonical_path, after_identity, bytes)
+        }
+        #[cfg(windows)]
+        {
+            let Ok(before) = file.metadata() else {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            };
+            let before_identity =
+                windows_file_identity(file, &before).map_err(UploadScanOutcome::BlockedPath)?;
+            if before_identity.size_bytes > self.max_bytes as u64 {
+                return Err(UploadScanOutcome::FileTooLarge {
+                    max_bytes: self.max_bytes,
+                });
+            }
+
+            let mut bytes = Vec::new();
+            let read_limit = self.max_bytes.saturating_add(1) as u64;
+            if file.take(read_limit).read_to_end(&mut bytes).is_err() {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            }
+            if bytes.len() > self.max_bytes {
+                return Err(UploadScanOutcome::FileTooLarge {
+                    max_bytes: self.max_bytes,
+                });
+            }
+
+            let Ok(after) = file.metadata() else {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            };
+            let after_identity =
+                windows_file_identity(file, &after).map_err(UploadScanOutcome::BlockedPath)?;
+            if after_identity != before_identity || after_identity.size_bytes != bytes.len() as u64
+            {
+                return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
+            }
+
+            self.finish_pinned_payload(canonical_path, after_identity, bytes)
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let _ = (canonical_path, file);
+            Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError))
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn finish_pinned_payload(
+        &self,
+        canonical_path: &Path,
+        identity: ScannedFileIdentity,
+        bytes: Vec<u8>,
+    ) -> Result<VerifiedUploadPayload, UploadScanOutcome> {
         let sha256 = Redactor::sha256_hex(&bytes);
         match self.scan_bytes(&bytes) {
             Ok(()) => Ok(VerifiedUploadPayload {
                 canonical_path: canonical_path.to_path_buf(),
                 size_bytes: bytes.len() as u64,
                 sha256,
-                identity: after_identity,
+                identity,
                 bytes,
             }),
             Err("payload_too_large") => Err(UploadScanOutcome::FileTooLarge {
@@ -1421,6 +1783,113 @@ fn scanned_file_identity(metadata: &std::fs::Metadata) -> ScannedFileIdentity {
         ctime_secs: metadata.ctime(),
         ctime_nanos: metadata.ctime_nsec(),
     }
+}
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x0000_0400;
+
+#[cfg(windows)]
+fn windows_file_identity(
+    file: &std::fs::File,
+    metadata: &std::fs::Metadata,
+) -> Result<ScannedFileIdentity, OutboundPathDenial> {
+    use std::time::UNIX_EPOCH;
+
+    let file_type = winapi_util::file::typ(file).map_err(|_| OutboundPathDenial::NotRegularFile)?;
+    if !file_type.is_disk() {
+        return Err(OutboundPathDenial::NotRegularFile);
+    }
+
+    let information =
+        winapi_util::file::information(file).map_err(|_| OutboundPathDenial::IoError)?;
+    if (information.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || metadata_is_link_or_reparse(metadata)
+        || !metadata.is_file()
+    {
+        return Err(OutboundPathDenial::NotRegularFile);
+    }
+    if information.number_of_links() > 1 {
+        return Err(OutboundPathDenial::IoError);
+    }
+
+    let dev = information.volume_serial_number();
+    let ino = information.file_index();
+    if dev == 0 && ino == 0 {
+        return Err(OutboundPathDenial::IoError);
+    }
+
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    let created = metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    let (mtime_secs, mtime_nanos) = duration_parts(modified);
+    let (ctime_secs, ctime_nanos) = duration_parts(created);
+
+    Ok(ScannedFileIdentity {
+        dev,
+        ino,
+        size_bytes: information.file_size(),
+        mtime_secs,
+        mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
+    })
+}
+
+#[cfg(windows)]
+fn duration_parts(duration: Option<std::time::Duration>) -> (i64, i64) {
+    duration.map_or((0, 0), |duration| {
+        (
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+            i64::from(duration.subsec_nanos()),
+        )
+    })
+}
+
+/// Whether metadata describes a symlink or another Windows reparse point.
+#[cfg(windows)]
+fn metadata_is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink() || is_windows_reparse_point(metadata)
+}
+
+#[cfg(windows)]
+fn is_windows_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    u64::from(metadata.file_attributes()) & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(unix)]
+fn metadata_has_multiple_links(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    metadata.nlink() > 1
+}
+
+/// Open a Windows upload path without following a final reparse point.
+///
+/// Sharing read, write, and delete access lets a second handle to the same
+/// validated path be opened for identity comparison while the descriptor is
+/// still open. `FILE_FLAG_OPEN_REPARSE_POINT` keeps the final component itself
+/// as the handle target instead of traversing it.
+#[cfg(windows)]
+fn open_windows_read(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }
 
 fn contains_private_key_header(bytes: &[u8]) -> bool {
@@ -1468,12 +1937,17 @@ fn header_has_private_key_tokens(header: &[u8]) -> bool {
         .split(u8::is_ascii_whitespace)
         .filter(|token| !token.is_empty())
     {
-        if token.eq_ignore_ascii_case(b"PRIVATE") {
-            saw_private = true;
-        } else if saw_private && token.eq_ignore_ascii_case(b"KEY") {
-            return true;
-        } else {
-            saw_private = false;
+        for part in token
+            .split(|byte| matches!(*byte, b'-' | b'_'))
+            .filter(|part| !part.is_empty())
+        {
+            if part.eq_ignore_ascii_case(b"PRIVATE") {
+                saw_private = true;
+            } else if saw_private && part.eq_ignore_ascii_case(b"KEY") {
+                return true;
+            } else {
+                saw_private = false;
+            }
         }
     }
     false
@@ -1555,6 +2029,23 @@ mod tests {
         assert_eq!(result, &Err(expected));
     }
 
+    fn test_file_identity(path: &Path) -> ScannedFileIdentity {
+        #[cfg(unix)]
+        {
+            scanned_file_identity(&std::fs::metadata(path).unwrap())
+        }
+        #[cfg(windows)]
+        {
+            let file = open_windows_read(path).unwrap();
+            let metadata = std::fs::symlink_metadata(path).unwrap();
+            windows_file_identity(&file, &metadata).unwrap()
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            panic!("file identity is unsupported on this target");
+        }
+    }
+
     #[test]
     fn exact_verbatim_local_drive_prefixes_are_stripped() {
         for (verbatim, expected) in [
@@ -1575,10 +2066,25 @@ mod tests {
     }
 
     #[test]
+    fn verbatim_unc_prefixes_are_rewritten_to_plain_unc() {
+        for (verbatim, expected) in [
+            (r"\\?\UNC\server\share\file", r"\\server\share\file"),
+            (r"\\?\UNC\server\share", r"\\server\share"),
+            (r"\\?\unc\server\share\file.txt", r"\\server\share\file.txt"),
+        ] {
+            assert_eq!(
+                strip_windows_verbatim_drive(Path::new(verbatim)),
+                PathBuf::from(expected),
+                "{verbatim}"
+            );
+        }
+    }
+
+    #[test]
     fn non_drive_namespaces_and_malformed_spellings_are_never_stripped() {
         for unchanged in [
-            r"\\?\UNC\server\share\file",
-            r"\\?\UNC\server\share",
+            r"\\?\UNC",
+            r"\\?\UNC\",
             r"\\?\GLOBALROOT\Device\Harddisk0",
             r"\\.\PhysicalDrive0",
             r"\??\C:\secret.txt",
@@ -1847,15 +2353,35 @@ mod tests {
             &fixture.policy.check_outbound_path(&fixture.home),
             OutboundPathDenial::BroadRoot,
         );
+        assert_denied(
+            &fixture.policy.check_read_path(Path::new("/")),
+            OutboundPathDenial::BroadRoot,
+        );
+        assert_denied(
+            &fixture.policy.check_read_path(&fixture.home),
+            OutboundPathDenial::BroadRoot,
+        );
         for root in fixture.all_hermes_roots() {
             assert_denied(
                 &fixture.policy.check_outbound_path(root),
+                OutboundPathDenial::BroadRoot,
+            );
+            assert_denied(
+                &fixture.policy.check_read_path(root),
                 OutboundPathDenial::BroadRoot,
             );
         }
         for drive_root in [r"C:\", "D:/"] {
             assert_denied(
                 &fixture.policy.check_outbound_path(Path::new(drive_root)),
+                OutboundPathDenial::BroadRoot,
+            );
+            assert_denied(
+                &fixture.policy.check_read_path(Path::new(drive_root)),
+                OutboundPathDenial::BroadRoot,
+            );
+            assert_denied(
+                &fixture.policy.check_write_path(Path::new(drive_root)),
                 OutboundPathDenial::BroadRoot,
             );
         }
@@ -1884,8 +2410,20 @@ mod tests {
             "report/PRN.txt",
             r"C:\AUX\artifact.txt",
             "com1.txt",
+            "COM0.txt",
+            "LPT0.txt",
             "LPT9:stream",
+            "C:foo",
+            "D:.env",
+            "C:",
+            "report/C:foo",
+            r"\\?\UNC\server\share\file",
         ] {
+            assert_eq!(
+                check_raw_path(Path::new(invalid)),
+                Err(OutboundPathDenial::InvalidPath),
+                "{invalid}"
+            );
             assert_denied(
                 &fixture.policy.check_outbound_path(Path::new(invalid)),
                 OutboundPathDenial::InvalidPath,
@@ -1893,6 +2431,24 @@ mod tests {
             assert_denied(
                 &fixture.policy.check_outbound_upload(Path::new(invalid)),
                 OutboundPathDenial::InvalidPath,
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_normalization_rejects_drive_relative_and_network_spellings() {
+        for invalid in [
+            "C:foo",
+            "D:.env",
+            "C:",
+            "report/C:foo",
+            r"\\server\share\file",
+            "//server/share/file",
+        ] {
+            assert_eq!(
+                absolute_normalized(Path::new(invalid)),
+                Err(OutboundPathDenial::InvalidPath),
+                "{invalid}"
             );
         }
     }
@@ -1911,6 +2467,106 @@ mod tests {
                 OutboundPathDenial::InvalidPath,
             );
         }
+    }
+
+    #[test]
+    fn unicode_controls_bidi_and_format_characters_are_rejected() {
+        let fixture = Fixture::new();
+        for invalid in [
+            "report\u{202e}gpj.exe",
+            "report\u{200b}name.txt",
+            "report\u{0085}name.txt",
+            "report\u{2028}name.txt",
+            "report\u{feff}name.txt",
+        ] {
+            assert_denied(
+                &fixture.policy.check_outbound_path(Path::new(invalid)),
+                OutboundPathDenial::InvalidPath,
+            );
+            assert_denied(
+                &fixture.policy.check_outbound_upload(Path::new(invalid)),
+                OutboundPathDenial::InvalidPath,
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_format_controls_invisible_fillers_and_variation_selectors_are_rejected() {
+        let fixture = Fixture::new();
+        let homes = [fixture.home.clone()];
+        let hermes_roots = [
+            fixture.active.clone(),
+            fixture.root_profile.clone(),
+            fixture.sibling.clone(),
+        ];
+        for character in [
+            '\u{0600}',
+            '\u{06dd}',
+            '\u{070f}',
+            '\u{08e2}',
+            '\u{110bd}',
+            '\u{13430}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            let invalid = format!("report{character}name.txt");
+            let path = Path::new(&invalid);
+            assert_eq!(
+                validate_raw_path(path),
+                Err(OutboundPathDenial::InvalidPath),
+                "{character:?}"
+            );
+            assert_eq!(
+                OutboundSafetyPolicy::check_candidate(path, &homes, &hermes_roots),
+                Err(OutboundPathDenial::InvalidPath),
+                "{character:?}"
+            );
+            assert_eq!(
+                check_read_candidate(path, &homes, &hermes_roots),
+                Err(OutboundPathDenial::InvalidPath),
+                "{character:?}"
+            );
+            assert_denied(
+                &fixture.policy.check_outbound_path(path),
+                OutboundPathDenial::InvalidPath,
+            );
+            assert_denied(
+                &fixture.policy.check_read_path(path),
+                OutboundPathDenial::InvalidPath,
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_bytes_fail_closed_at_every_entry_point() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let fixture = Fixture::new();
+        let invalid = Path::new(OsStr::from_bytes(b"bad\xff.env"));
+        assert_eq!(
+            check_raw_path(invalid),
+            Err(OutboundPathDenial::InvalidPath)
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(invalid),
+            OutboundPathDenial::InvalidPath,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_upload(invalid),
+            OutboundPathDenial::InvalidPath,
+        );
+        assert_denied(
+            &fixture.policy.check_read_path(invalid),
+            OutboundPathDenial::InvalidPath,
+        );
+        assert_denied(
+            &fixture.policy.check_write_path(invalid),
+            OutboundPathDenial::InvalidPath,
+        );
+        assert!(is_blocked_device_path(invalid));
+        assert!(is_pseudo_filesystem_write_path(invalid));
+        assert!(is_blocked_credential_filename(invalid, false));
     }
 
     #[test]
@@ -2048,10 +2704,22 @@ mod tests {
             "/proc/4321/cmdline",
             "/proc/4321/task/8765/maps",
             "/proc/self/smaps_rollup",
+            "/proc",
+            "/proc/self/status",
+            "/proc/self/mountinfo",
+            "/proc/1/environ",
+            "/proc/1/fdinfo/0",
+            "/proc/sys/kernel/randomize_va_space",
+            "/proc/4321/fdinfo/7",
+            "/sys/kernel/notes",
+            "/sys",
+            "/dev/CONSOLE",
+            "/DEV/TTY",
+            "/DEV/NULL",
         ] {
             assert!(is_blocked_device_path(Path::new(path)), "{path}");
         }
-        for path in ["/dev/null", "/dev/shm/note", "/proc/self/status"] {
+        for path in ["/dev/null", "/dev/shm/note"] {
             assert!(!is_blocked_device_path(Path::new(path)), "{path}");
         }
 
@@ -2070,8 +2738,10 @@ mod tests {
     }
 
     #[test]
-    fn blocked_proc_suffixes_match_components_without_a_root_dir() {
+    fn every_proc_and_sys_path_is_blocked_by_default() {
         for path in [
+            "/proc",
+            "/proc/",
             "/proc/self/fd/0",
             "/proc/self/fd/1",
             "/proc/self/fd/2",
@@ -2088,19 +2758,18 @@ mod tests {
             "/proc/./self/../self/environ",
             "/PROC/self/ENVIRON",
             "/Proc/Self/Fd/1",
+            "/proc/self/status",
+            "/proc/self/mountinfo",
+            "/proc/self/environ.bak",
+            "/proc/self/memory",
+            "/proc/1/fdinfo/0",
+            "/proc/sys/kernel",
+            "/sys",
+            "/sys/kernel/notes",
         ] {
             assert!(is_blocked_device_path(Path::new(path)), "{path}");
         }
-        for path in [
-            "/proc",
-            "/proc/",
-            "/proc/self/status",
-            "/proc/self/mountinfo",
-            "/procfs/self/environ",
-            "/proc/self/environ.bak",
-            "/proc/self/memory",
-            "proc/self/environ",
-        ] {
+        for path in ["/procfs/self/environ", "proc/self/environ"] {
             assert!(!is_blocked_device_path(Path::new(path)), "{path}");
         }
     }
@@ -2128,14 +2797,34 @@ mod tests {
     #[test]
     fn read_and_write_guards_refuse_credentials_and_allow_templates() {
         let fixture = Fixture::new();
-        write_file(&fixture.workspace.join(".env"));
-        write_file(&fixture.workspace.join(".env.local"));
-        write_file(&fixture.workspace.join(".envrc"));
-        write_file(&fixture.workspace.join(".env.example"));
+        let blocked_names = [
+            ".env",
+            ".env.local",
+            ".env.production.local",
+            ".env.backup",
+            ".envrc",
+            ".op.env",
+            "server.pem",
+            "private.key",
+            "id_rsa",
+            "id_ed25519.pub",
+            ".bash_history",
+            ".netrc",
+            ".bashrc",
+            ".zshrc",
+        ];
+        for name in blocked_names {
+            write_file(&fixture.workspace.join(name));
+        }
+        for name in [".env.example", ".env.sample", ".env.template"] {
+            write_file(&fixture.workspace.join(name));
+        }
+        write_file(&fixture.workspace.join("Cargo.toml"));
+        write_file(&fixture.workspace.join("README.md"));
         write_file(&fixture.sibling.join("auth.json"));
         write_file(&fixture.sibling.join("vault/item.json"));
 
-        for name in [".env", ".env.local", ".envrc"] {
+        for name in blocked_names {
             assert_denied(
                 &fixture
                     .policy
@@ -2177,22 +2866,31 @@ mod tests {
                 .check_read_path(&fixture.sibling.join("vault/item.json")),
             OutboundPathDenial::HermesCredentialStore,
         );
-        for name in [".bashrc", "id_rsa", "server.pem"] {
-            assert_denied(
-                &fixture
-                    .policy
-                    .check_write_path(&fixture.workspace.join(name)),
-                OutboundPathDenial::CredentialFileName,
+        for name in [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "Cargo.toml",
+            "README.md",
+            "notes.txt",
+        ] {
+            let path = fixture.workspace.join(name);
+            assert!(
+                fixture.policy.check_read_path(&path).is_ok(),
+                "{name} must remain readable"
+            );
+            assert!(
+                fixture.policy.check_write_path(&path).is_ok(),
+                "{name} must remain writable"
             );
         }
 
-        let template = fixture.workspace.join(".env.example");
-        assert!(fixture.policy.check_read_path(&template).is_ok());
-        assert!(fixture.policy.check_write_path(&template).is_ok());
-        let normal = fixture.workspace.join("notes.txt");
-        write_file(&normal);
-        assert!(fixture.policy.check_read_path(&normal).is_ok());
-        assert!(fixture.policy.check_write_path(&normal).is_ok());
+        assert_denied(
+            &fixture
+                .policy
+                .check_outbound_upload(&fixture.workspace.join(".env.example")),
+            OutboundPathDenial::CredentialFileName,
+        );
     }
 
     #[test]
@@ -2271,7 +2969,9 @@ mod tests {
         let whitespace = synthetic_whitespace_private_key();
         let openssh = ["-----BEGIN ", "OPENSSH ", "PRIVATE", " KEY-----"].concat();
         let encrypted = ["-----BEGIN ", "ENCRYPTED ", "PRIVATE", " KEY-----"].concat();
-        for header in [pgp, whitespace, openssh, encrypted] {
+        let hyphenated = ["-----BEGIN ", "PRIVATE-KEY", "-----"].concat();
+        let underscored = ["-----BEGIN ", "PRIVATE_KEY", "-----"].concat();
+        for header in [pgp, whitespace, openssh, encrypted, hyphenated, underscored] {
             assert!(
                 contains_private_key_header(header.as_bytes()),
                 "header was not detected"
@@ -2285,14 +2985,66 @@ mod tests {
     }
 
     #[test]
+    fn glob_matcher_handles_arbitrary_star_counts() {
+        for (name, pattern, expected) in [
+            ("id_rsa", "id_rsa*", true),
+            ("id_rsa_backup", "id_rsa*", true),
+            ("id_rsa_backup", "id_*_*", true),
+            ("id_rsa_backup", "id_*rsa*", true),
+            ("id_rsa_backup", "**id**rsa**", true),
+            ("id_rsa_backup", "id_*ed25519*", false),
+            ("a", "*", true),
+            ("", "*", true),
+            ("", "**", true),
+            ("", "a*", false),
+            ("abc", "a*c", true),
+            ("abcd", "a*c", false),
+            ("abc", "*a*b*c*", true),
+            ("abc", "*a*b*c*d*", false),
+            ("a-b-c", "*a*b*c", true),
+        ] {
+            assert_eq!(
+                simple_glob_matches(name, pattern),
+                expected,
+                "{name:?} against {pattern:?}"
+            );
+        }
+
+        let adversarial_name = "a".repeat(4096);
+        let adversarial_pattern = format!("{}b", "*a".repeat(2048));
+        assert!(!simple_glob_matches(
+            &adversarial_name,
+            &adversarial_pattern
+        ));
+    }
+
+    #[test]
     fn upload_scanner_rejects_device_paths_before_opening() {
         let fixture = Fixture::new();
         let scanner = OutboundUploadScanner::new(&fixture.policy, None);
-        for path in ["/dev/zero", "/proc/self/maps", "/proc/self/environ"] {
+        for path in [
+            "/dev/zero",
+            "/proc/self/maps",
+            "/proc/self/environ",
+            "/proc/self/cmdline",
+            "/proc/self/status",
+            "/proc/1/environ",
+            "/proc/1/fdinfo/0",
+            "/proc/sys/kernel/randomize_va_space",
+            "/sys/kernel/notes",
+        ] {
             assert_eq!(
                 scanner.scan_file(Path::new(path)),
                 UploadScanOutcome::BlockedPath(OutboundPathDenial::BlockedDevicePath),
                 "{path}"
+            );
+            assert_denied(
+                &fixture.policy.check_outbound_path(Path::new(path)),
+                OutboundPathDenial::BlockedDevicePath,
+            );
+            assert_denied(
+                &fixture.policy.check_outbound_upload(Path::new(path)),
+                OutboundPathDenial::BlockedDevicePath,
             );
         }
     }
@@ -2313,64 +3065,45 @@ mod tests {
         let clean = fixture.workspace.join("clean.txt");
         write_file(&clean);
         let scanner = OutboundUploadScanner::new(&fixture.policy, None);
-        #[cfg(unix)]
-        {
-            let expected_size = std::fs::metadata(&clean).unwrap().len();
-            let expected_canonical_path = std::fs::canonicalize(&clean).unwrap();
-            let expected_sha256 = Redactor::sha256_hex(b"ordinary test data");
-            let expected_identity = scanned_file_identity(&std::fs::metadata(&clean).unwrap());
-            match scanner.scan_file(&clean) {
-                UploadScanOutcome::Clean {
-                    canonical_path,
-                    size_bytes,
-                    sha256,
-                    identity,
-                } => {
-                    assert_eq!(canonical_path, expected_canonical_path);
-                    assert_eq!(size_bytes, expected_size);
-                    assert_eq!(sha256, expected_sha256);
-                    assert_eq!(identity, expected_identity);
-                }
-                other => panic!("clean scan returned {other:?}"),
+        let expected_size = std::fs::metadata(&clean).unwrap().len();
+        let expected_canonical_path =
+            strip_windows_verbatim_drive(&std::fs::canonicalize(&clean).unwrap());
+        let expected_sha256 = Redactor::sha256_hex(b"ordinary test data");
+        let expected_identity = test_file_identity(&clean);
+        match scanner.scan_file(&clean) {
+            UploadScanOutcome::Clean {
+                canonical_path,
+                size_bytes,
+                sha256,
+                identity,
+            } => {
+                assert_eq!(canonical_path, expected_canonical_path);
+                assert_eq!(size_bytes, expected_size);
+                assert_eq!(sha256, expected_sha256);
+                assert_eq!(identity, expected_identity);
             }
+            other => panic!("clean scan returned {other:?}"),
+        }
 
-            let payload = scanner.scan_and_read_file(&clean).unwrap();
-            assert_eq!(payload.canonical_path, expected_canonical_path);
-            assert_eq!(payload.size_bytes, expected_size);
-            assert_eq!(payload.sha256, expected_sha256);
-            assert_eq!(payload.identity, expected_identity);
-            assert_eq!(payload.bytes.as_slice(), b"ordinary test data".as_slice());
-            let payload_debug = format!("{payload:?}");
-            assert!(payload_debug.contains("bytes_len: 18"), "{payload_debug}");
-            assert!(
-                !payload_debug.contains("ordinary test data"),
-                "{payload_debug}"
-            );
-        }
-        #[cfg(not(unix))]
-        {
-            assert_eq!(
-                scanner.scan_file(&clean),
-                UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError)
-            );
-            assert_eq!(
-                scanner.scan_and_read_file(&clean),
-                Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError))
-            );
-        }
+        let payload = scanner.scan_and_read_file(&clean).unwrap();
+        assert_eq!(payload.canonical_path, expected_canonical_path);
+        assert_eq!(payload.size_bytes, expected_size);
+        assert_eq!(payload.sha256, expected_sha256);
+        assert_eq!(payload.identity, expected_identity);
+        assert_eq!(payload.bytes.as_slice(), b"ordinary test data".as_slice());
+        let payload_debug = format!("{payload:?}");
+        assert!(payload_debug.contains("bytes_len: 18"), "{payload_debug}");
+        assert!(
+            !payload_debug.contains("ordinary test data"),
+            "{payload_debug}"
+        );
 
         let large = fixture.workspace.join("large.txt");
         std::fs::write(&large, b"0123456789abcdef").unwrap();
         let capped = OutboundUploadScanner::with_max_bytes(&fixture.policy, None, 8).unwrap();
-        #[cfg(unix)]
         assert_eq!(
             capped.scan_file(&large),
             UploadScanOutcome::FileTooLarge { max_bytes: 8 }
-        );
-        #[cfg(not(unix))]
-        assert_eq!(
-            capped.scan_file(&large),
-            UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError)
         );
         assert_eq!(scanner.scan_bytes(b"0123456789abcdef"), Ok(()));
         assert_eq!(
@@ -2419,9 +3152,29 @@ mod tests {
             b"verified pinned descriptor bytes".as_slice()
         );
         assert_eq!(payload.canonical_path, canonical);
+        assert_eq!(payload.identity, test_file_identity(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outbound_scans_refuse_hard_linked_files() {
+        let fixture = Fixture::new();
+        let original = fixture.workspace.join("source.txt");
+        let alias = fixture.workspace.join("alias.txt");
+        write_file(&original);
+        std::fs::hard_link(&original, &alias).unwrap();
+
+        let scanner = OutboundUploadScanner::new(&fixture.policy, None);
         assert_eq!(
-            payload.identity,
-            scanned_file_identity(&std::fs::metadata(&path).unwrap())
+            scanner.scan_file(&alias),
+            UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError)
+        );
+
+        let canonical = std::fs::canonicalize(&alias).unwrap();
+        let file = std::fs::File::open(&alias).unwrap();
+        assert_eq!(
+            scanner.scan_and_read_pinned_file(&alias, &canonical, &file),
+            Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError))
         );
     }
 
@@ -2566,12 +3319,7 @@ mod tests {
         ] {
             assert!(is_blocked_device_path(Path::new(path)), "{path}");
         }
-        for path in [
-            "/dev/null",
-            "/dev/shm/note",
-            "/proc/self/status",
-            "/proc/self/mountinfo",
-        ] {
+        for path in ["/dev/null", "/dev/shm/note"] {
             assert!(!is_blocked_device_path(Path::new(path)), "{path}");
         }
     }
@@ -2589,7 +3337,12 @@ mod tests {
             "/dev/fd/3",
             "/proc/kcore",
             "/proc/self/fd/3",
+            "/proc/self/status",
+            "/proc/1/fdinfo/0",
+            "/proc/sys/kernel/randomize_va_space",
             "/sys/kernel/notes",
+            "/sys/class/net",
+            "/dev/CONSOLE",
         ] {
             assert_denied(
                 &fixture.policy.check_read_path(Path::new(path)),
