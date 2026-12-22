@@ -323,13 +323,15 @@ fn format_turn_failed_error(redacted: String, notice: Option<&str>) -> String {
     }
 }
 
-/// Tracks active turns, in-flight fork snapshots, and checkpoint rollbacks keyed by session ID.
+/// Tracks active turns, session lifecycle state, and rejected approval audiences.
 #[derive(Default)]
 struct SessionActivity {
     active_turns: HashMap<SessionId, usize>,
     completed_histories: HashMap<SessionId, Vec<Option<Vec<Message>>>>,
     rolling_back: HashSet<SessionId>,
     forking: HashMap<SessionId, usize>,
+    rejected_approval_audiences: HashSet<SessionId>,
+    unpinned_fail_closed: bool,
 }
 
 struct SessionTurnGuard {
@@ -586,6 +588,34 @@ impl<V> BoundedSessionMap<V> {
         self.entries.insert(session_id, value);
     }
 
+    fn insert_with_eviction(
+        &mut self,
+        session_id: SessionId,
+        value: V,
+        can_evict: impl Fn(&SessionId) -> bool,
+    ) -> bool {
+        if let Some(existing) = self.entries.get_mut(&session_id) {
+            *existing = value;
+            self.touch(&session_id);
+            return true;
+        }
+        if self.capacity == 0 {
+            return false;
+        }
+        if self.entries.len() >= self.capacity {
+            let Some(position) = self.order.iter().position(can_evict) else {
+                return false;
+            };
+            let Some(oldest) = self.order.remove(position) else {
+                return false;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(session_id.clone());
+        self.entries.insert(session_id, value);
+        true
+    }
+
     fn remove(&mut self, session_id: &SessionId) {
         if self.entries.remove(session_id).is_some() {
             self.order.retain(|id| id != session_id);
@@ -682,7 +712,7 @@ pub struct AgentInner {
     session_approved_tools: Mutex<BoundedSessionMap<HashSet<String>>>,
     /// One-shot connector approvals bound to their exact semantic effects.
     connector_approvals: ConnectorApprovalLedger,
-    /// Audience pinned for the next approval in each session (bounded, LRU-evicted).
+    /// Audiences bounded by session count, with activity-aware eviction.
     approval_audiences: Mutex<BoundedSessionMap<ApprovalAudience>>,
     /// Last successfully loaded config stamp for live permanent-approval reloads.
     permanent_approval_stamp: Mutex<Option<ConfigStamp>>,
@@ -1899,7 +1929,7 @@ impl AIAgent {
     /// or cap-exceeded errors.
     pub fn steer_session(&self, session_id: &SessionId, instruction: impl Into<String>) {
         if let Err(error) = self.try_steer_session(session_id, instruction) {
-            tracing::warn!(session_id = %session_id, %error, "dropping rejected steering instruction");
+            tracing::warn!(session_id = %session_id, error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())), "dropping rejected steering instruction");
         }
     }
 
@@ -1982,7 +2012,7 @@ impl AIAgent {
             Ok(receiver) => receiver,
             Err(error) => {
                 tracing::warn!(
-                    %error,
+                    error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
                     "rejecting session event subscriber; returning closed channel"
                 );
                 let (sender, receiver) = mpsc::channel(1);
@@ -1992,11 +2022,12 @@ impl AIAgent {
         }
     }
 
-    /// Evict all cached in-memory per-session state (approvals, pinned approval
-    /// audiences, steering queues, preapproved-only state, and live event
-    /// subscribers) for `session_id`.
+    /// Evict cached in-memory per-session state without dropping an active
+    /// turn's pinned approval audience. Idle-session cleanup also releases that
+    /// audience and every approval ledger entry owned by the session.
     pub fn evict_session_state(&self, session_id: &SessionId) {
         self.preapproved.clear(session_id.as_str());
+        self.connector_approvals.clear_session(session_id.as_str());
         match self.session_approvals.lock() {
             Ok(mut map) => {
                 map.remove(session_id);
@@ -2013,13 +2044,24 @@ impl AIAgent {
                 poisoned.into_inner().remove(session_id);
             }
         }
-        match self.approval_audiences.lock() {
-            Ok(mut map) => {
-                map.remove(session_id);
+        {
+            let mut activity = match self.session_activity.lock() {
+                Ok(activity) => activity,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mut audiences = match self.approval_audiences.lock() {
+                Ok(audiences) => audiences,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let turn_is_active = activity
+                .active_turns
+                .get(session_id)
+                .is_some_and(|count| *count > 0);
+            if !turn_is_active {
+                audiences.remove(session_id);
+                activity.rejected_approval_audiences.remove(session_id);
             }
-            Err(poisoned) => {
-                poisoned.into_inner().remove(session_id);
-            }
+            self.reset_audience_rejections_if_idle(&mut activity, &audiences);
         }
         match self.steer_tickets.lock() {
             Ok(mut map) => {
@@ -2051,6 +2093,9 @@ impl AIAgent {
     pub fn delete_session(&self, session_id: &SessionId) -> HermesResult<bool> {
         let deleted = self.store.delete_session(session_id)?;
         self.evict_session_state(session_id);
+        if deleted {
+            self.clear_approval_audience(session_id);
+        }
         Ok(deleted)
     }
 
@@ -2102,9 +2147,8 @@ impl AIAgent {
 
     /// Create a child session linked to `parent_session_id`.
     ///
-    /// The child inherits the parent's pinned [`ApprovalAudience`] so a
-    /// delegated subagent never bypasses the parent shared-chat
-    /// `approvers_only` / `approvers` restrictions.
+    /// The child inherits the parent's pinned [`ApprovalAudience`] and
+    /// preapproved-only state through the common session-creation path.
     pub(crate) fn create_child_session(
         &self,
         title: &str,
@@ -2125,17 +2169,7 @@ impl AIAgent {
                     .to_owned(),
             ));
         }
-        let parent_audience = self.pinned_approval_audience(parent_session_id);
-        let metadata =
-            self.create_session_with_parent(title, platform, Some(parent_session_id.clone()))?;
-        if let Some(audience) = parent_audience {
-            let mut audiences = match self.approval_audiences.lock() {
-                Ok(audiences) => audiences,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            audiences.insert(metadata.id.clone(), audience);
-        }
-        Ok(metadata)
+        self.create_session_with_parent(title, platform, Some(parent_session_id.clone()))
     }
 
     /// Borrow the shared state store.
@@ -2157,6 +2191,9 @@ impl AIAgent {
         let delivery_gate = self.delegations.delivery_gate(parent_session_id);
         let _delivery = delivery_gate.lock();
         let stop = self.store.stop_session(parent_session_id, reason)?;
+        self.clear_approval_audience(parent_session_id);
+        self.connector_approvals
+            .clear_session(parent_session_id.as_str());
         delivery_gate.bump_stop_epoch();
         let interrupted_children = self
             .delegations
@@ -2770,9 +2807,19 @@ impl AIAgent {
             self.evict_session_state(&metadata.id);
             return Err(error);
         }
-        self.store
+        let metadata = self
+            .store
             .get_session(&metadata.id)?
-            .ok_or_else(|| HermesError::NotFound(format!("session {}", metadata.id)))
+            .ok_or_else(|| HermesError::NotFound(format!("session {}", metadata.id)))?;
+        if let Some(parent_id) = metadata.parent_session_id.as_ref() {
+            if let Some(audience) = self.pinned_approval_audience(parent_id) {
+                self.insert_approval_audience(metadata.id.clone(), audience);
+            }
+            if self.is_preapproved_active(parent_id) {
+                let _ = self.enable_preapproved(&metadata.id, false);
+            }
+        }
+        Ok(metadata)
     }
 
     /// Ensure an existing session has exactly one byte-stable index-0 system prompt.
@@ -3098,23 +3145,27 @@ impl AIAgent {
             );
         }
 
-        let tool_verb =
-            match resolve_tool_policy_verb(&engine, &call.name, policy_name, &call.arguments) {
-                Ok(verb) => verb,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "approvals.tools could not be evaluated; refusing the call"
-                    );
-                    return (
-                        ApprovalDecision::Deny {
-                            risk: RiskLevel::Critical,
-                            reason: unavailable_message(policy_name),
-                        },
-                        None,
-                    );
-                }
-            };
+        let tool_verb = match resolve_tool_policy_verb(
+            &engine,
+            &call.name,
+            policy_name,
+            &call.arguments,
+        ) {
+            Ok(verb) => verb,
+            Err(error) => {
+                tracing::warn!(
+                    error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
+                    "approvals.tools could not be evaluated; refusing the call"
+                );
+                return (
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        reason: unavailable_message(policy_name),
+                    },
+                    None,
+                );
+            }
+        };
         if tool_verb == Some(ToolVerb::Deny) {
             return (
                 ApprovalDecision::Deny {
@@ -3173,7 +3224,7 @@ impl AIAgent {
                     self.record_tool_policy_reload_failure(&path);
                 }
                 tracing::debug!(
-                    %error,
+                    error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
                     path = %path.display(),
                     "cannot stat approval config; keeping current approval state"
                 );
@@ -3200,7 +3251,7 @@ impl AIAgent {
             Err(error) => {
                 self.record_tool_policy_reload_failure(&path);
                 tracing::warn!(
-                    %error,
+                    error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
                     path = %path.display(),
                     "failed to reload approvals; keeping previous grants and tool rules"
                 );
@@ -3215,6 +3266,107 @@ impl AIAgent {
     /// The configured actor allowlist is attached centrally for every transport
     /// and is read from the live-reloaded list, not the startup snapshot.
     pub fn set_approval_audience(&self, session_id: SessionId, audience: ApprovalAudience) {
+        let audience = self.with_live_approval_approvers(audience);
+        self.insert_approval_audience(session_id, audience);
+    }
+
+    fn insert_approval_audience(&self, session_id: SessionId, audience: ApprovalAudience) {
+        let mut activity = match self.session_activity.lock() {
+            Ok(activity) => activity,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut audiences = match self.approval_audiences.lock() {
+            Ok(audiences) => audiences,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let inserted = audiences.insert_with_eviction(session_id.clone(), audience, |candidate| {
+            activity
+                .active_turns
+                .get(candidate)
+                .is_none_or(|count| *count == 0)
+                && !self
+                    .connector_approvals
+                    .has_pending_session(candidate.as_str())
+        });
+        if inserted {
+            activity.rejected_approval_audiences.remove(&session_id);
+        } else {
+            if activity.rejected_approval_audiences.len() < MAX_TRACKED_APPROVAL_SESSIONS {
+                activity.rejected_approval_audiences.insert(session_id);
+            } else {
+                activity.unpinned_fail_closed = true;
+            }
+            tracing::warn!(
+                limit = MAX_TRACKED_APPROVAL_SESSIONS,
+                "approval audience cache is full of active sessions; refusing to widen it"
+            );
+        }
+    }
+
+    /// Drop a pinned audience and clear its rejected marker once the turn is inactive.
+    pub fn clear_approval_audience(&self, session_id: &SessionId) {
+        let mut activity = match self.session_activity.lock() {
+            Ok(activity) => activity,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut audiences = match self.approval_audiences.lock() {
+            Ok(audiences) => audiences,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        audiences.remove(session_id);
+        if activity
+            .active_turns
+            .get(session_id)
+            .is_none_or(|count| *count == 0)
+        {
+            activity.rejected_approval_audiences.remove(session_id);
+        }
+        self.reset_audience_rejections_if_idle(&mut activity, &audiences);
+    }
+
+    fn reset_audience_rejections_if_idle(
+        &self,
+        activity: &mut SessionActivity,
+        audiences: &BoundedSessionMap<ApprovalAudience>,
+    ) {
+        if !audiences.entries.is_empty()
+            || activity.active_turns.values().any(|count| *count > 0)
+            || activity
+                .rejected_approval_audiences
+                .iter()
+                .any(|id| self.connector_approvals.has_pending_session(id.as_str()))
+        {
+            return;
+        }
+        activity.rejected_approval_audiences.clear();
+        activity.unpinned_fail_closed = false;
+    }
+
+    fn approval_audience_for(&self, session_id: &SessionId) -> ApprovalAudience {
+        let (pinned, fail_closed) = {
+            let activity = match self.session_activity.lock() {
+                Ok(activity) => activity,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mut audiences = match self.approval_audiences.lock() {
+                Ok(audiences) => audiences,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let pinned = audiences.get_mut(session_id).cloned();
+            let at_capacity = audiences.entries.len() >= audiences.capacity;
+            let fail_closed = pinned.is_none()
+                && (at_capacity
+                    || activity.rejected_approval_audiences.contains(session_id)
+                    || activity.unpinned_fail_closed);
+            (pinned, fail_closed)
+        };
+        if fail_closed {
+            return ApprovalAudience::for_chat_type("group").with_approvers(Vec::new(), true);
+        }
+        self.with_live_approval_approvers(pinned.unwrap_or_default())
+    }
+
+    fn with_live_approval_approvers(&self, audience: ApprovalAudience) -> ApprovalAudience {
         let approvers = match self.approval_approvers.lock() {
             Ok(approvers) => approvers.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -3223,26 +3375,7 @@ impl AIAgent {
             .iter()
             .map(|approver| approver.trim())
             .any(|approver| approver == "*");
-        let audience = audience.with_approvers(approvers, approvers_only);
-        let mut audiences = match self.approval_audiences.lock() {
-            Ok(audiences) => audiences,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        audiences.insert(session_id, audience);
-    }
-
-    /// Drop any pinned audience so later approvals use the default direct scope.
-    pub fn clear_approval_audience(&self, session_id: &SessionId) {
-        let mut audiences = match self.approval_audiences.lock() {
-            Ok(audiences) => audiences,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        audiences.remove(session_id);
-    }
-
-    fn approval_audience_for(&self, session_id: &SessionId) -> ApprovalAudience {
-        self.pinned_approval_audience(session_id)
-            .unwrap_or_default()
+        audience.with_approvers(approvers, approvers_only)
     }
 
     /// Return the audience explicitly pinned for `session_id`, if any.
@@ -3551,7 +3684,7 @@ impl AIAgent {
             .complete_with_cancellation(&request, Some(sender), cancel)
             .await;
         if let Err(error) = forwarder.await {
-            tracing::warn!(%error, "stream forwarding task failed");
+            tracing::warn!(error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())), "stream forwarding task failed");
         }
         let result = result.and_then(|response| {
             validate_tool_call_count(response.message.tool_calls.len())?;
@@ -3658,7 +3791,9 @@ impl AIAgent {
         checkpoint_state: &mut TurnCheckpointState<'_>,
     ) -> HermesResult<(Message, bool)> {
         let started = Instant::now();
-        let summary = self.redacted_preview(&call.arguments.to_string(), 240);
+        let mut preview_value = call.arguments.clone();
+        redact_json_value(&mut preview_value, Some(self.secrets.as_ref()));
+        let summary = self.redacted_preview(&preview_value.to_string(), 240);
         self.emit_for_session(
             session_id,
             AgentEvent::ToolStarted {
@@ -3827,8 +3962,17 @@ impl AIAgent {
         cancel: &mut watch::Receiver<bool>,
         checkpoint_state: &mut TurnCheckpointState<'_>,
     ) -> HermesResult<ToolResult> {
+        Self::ensure_not_cancelled(cancel)?;
         let policy = self.tools.policy_name(&call.name);
         let is_mcp_tool = self.is_mcp_tool_name(&call.name);
+        let (native_decision, tool_verb) =
+            self.evaluate_tool_with_policy_for_session(session_id, call);
+        if let ApprovalDecision::Deny { reason, risk } = &native_decision {
+            return Ok(denied_tool_result(format!(
+                "Tool '{}' denied at {risk:?} risk: {reason}",
+                call.name
+            )));
+        }
         let prepared = if let Some(tool) = self.tools.get(&call.name) {
             let context = self.build_tool_context(
                 session_id,
@@ -3842,8 +3986,6 @@ impl AIAgent {
             None
         };
 
-        let (native_decision, tool_verb) =
-            self.evaluate_tool_with_policy_for_session(session_id, call);
         let decision = match (native_decision, prepared.is_some()) {
             (ApprovalDecision::Allow, true) => ApprovalDecision::RequireApproval {
                 reason: "explicit one-shot human approval is required for the prepared invocation"
@@ -3884,17 +4026,24 @@ impl AIAgent {
                 .await;
         }
 
-        let exact_policy_grant = effect_is_reusable && (tool_verb == Some(ToolVerb::Ask)) && {
-            let pattern_key = policy_pattern_key(policy, &call.arguments);
-            self.tool_is_session_approved(session_id, &pattern_key)
-        };
+        let exact_policy_grant = effect_is_reusable
+            && tool_verb == Some(ToolVerb::Ask)
+            && prepared.is_none()
+            && !requires_per_call_approval
+            && {
+                let pattern_key = policy_pattern_key(policy, &call.arguments);
+                self.tool_is_session_approved(session_id, &pattern_key)
+            };
         if tool_verb == Some(ToolVerb::Ask)
             && !exact_policy_grant
             && !matches!(&decision, ApprovalDecision::Deny { .. })
         {
-            let risk = match &decision {
-                ApprovalDecision::RequireApproval { risk, .. } => *risk,
-                _ => RiskLevel::Medium,
+            let (risk, native_reason) = match &decision {
+                ApprovalDecision::RequireApproval {
+                    reason: native_reason,
+                    risk,
+                } => ((*risk).max(RiskLevel::Medium), Some(native_reason.clone())),
+                _ => (RiskLevel::Medium, None),
             };
             let pattern_key = policy_pattern_key(policy, &call.arguments);
             return self
@@ -3904,6 +4053,7 @@ impl AIAgent {
                     call,
                     &pattern_key,
                     risk,
+                    native_reason.as_deref(),
                     is_mcp_tool,
                     prepared.as_ref(),
                     delegation_depth,
@@ -3962,6 +4112,7 @@ impl AIAgent {
         call: &ToolCall,
         pattern_key: &str,
         risk: RiskLevel,
+        native_reason: Option<&str>,
         is_mcp_tool: bool,
         prepared: Option<&hermes_tools::PreparedApproval>,
         delegation_depth: usize,
@@ -3976,7 +4127,11 @@ impl AIAgent {
             return Ok(denied_tool_result(no_human_message(policy)));
         }
 
-        let reason = format!("approvals.tools: '{policy}' asks before every run");
+        let policy_reason = format!("approvals.tools: '{policy}' asks before every run");
+        let reason = native_reason.map_or_else(
+            || policy_reason.clone(),
+            |native_reason| format!("{policy_reason}; {native_reason}"),
+        );
         let request = self.emit_approval_request(
             session_id,
             policy,
@@ -4049,6 +4204,9 @@ impl AIAgent {
     ) -> HermesResult<ToolResult> {
         if self.is_preapproved_active(session_id) {
             return Ok(self.preapproved_refusal(session_id, call, prepared));
+        }
+        if prepared.is_some() && self.approval_handler.is_automated() {
+            return Ok(denied_tool_result(no_human_message(policy)));
         }
         let request = self.emit_approval_request(
             session_id,
@@ -4134,7 +4292,7 @@ impl AIAgent {
         let summary_fields = prepared.map_or_else(serde_json::Map::new, |prepared| {
             prepared.summary_fields.clone()
         });
-        let preview_value = if summary_fields.is_empty() {
+        let mut preview_value = if summary_fields.is_empty() {
             call.arguments.clone()
         } else {
             serde_json::json!({
@@ -4142,6 +4300,7 @@ impl AIAgent {
                 "approval": summary_fields,
             })
         };
+        redact_json_value(&mut preview_value, Some(self.secrets.as_ref()));
         let target = self.redacted_preview(&preview_value.to_string(), 200);
         let Some(refusal) = self.preapproved.record_skipped(
             session_id.as_str(),
@@ -4182,8 +4341,15 @@ impl AIAgent {
         let mut summary_fields = prepared.map_or_else(serde_json::Map::new, |prepared| {
             prepared.summary_fields.clone()
         });
-        let policy_preview = is_tool_policy
-            .then(|| display_invocation(policy, &call.arguments, Some(self.secrets.as_ref())));
+        let redacted_policy = Redactor::redact_text(policy, Some(self.secrets.as_ref()));
+        let redacted_reason = Redactor::redact_text(reason, Some(self.secrets.as_ref()));
+        let policy_preview = is_tool_policy.then(|| {
+            display_invocation(
+                &redacted_policy,
+                &call.arguments,
+                Some(self.secrets.as_ref()),
+            )
+        });
         if let Some(preview) = policy_preview.as_ref() {
             summary_fields.insert(
                 "tool_policy_preview".to_owned(),
@@ -4237,9 +4403,9 @@ impl AIAgent {
         redact_json_value(&mut redacted_args, Some(self.secrets.as_ref()));
         let request = ApprovalRequest::new(
             session_id.clone(),
-            policy.to_owned(),
-            redacted_args,
-            reason.to_owned(),
+            redacted_policy,
+            redacted_args.clone(),
+            redacted_reason,
             risk,
         )
         .with_metadata(summary_fields.clone())
@@ -4247,10 +4413,10 @@ impl AIAgent {
         .with_approval_policy(allow_always, allow_session, audience);
         let summary = policy_preview.unwrap_or_else(|| {
             let preview_value = if summary_fields.is_empty() {
-                call.arguments.clone()
+                redacted_args.clone()
             } else {
                 serde_json::json!({
-                    "arguments": call.arguments,
+                    "arguments": redacted_args,
                     "approval": summary_fields,
                 })
             };
@@ -4261,7 +4427,7 @@ impl AIAgent {
             session_id,
             AgentEvent::ApprovalRequested {
                 call_id: call.id.clone(),
-                tool: policy.to_owned(),
+                tool: request.tool_name.clone(),
                 command_preview: summary,
                 risk: match request.risk {
                     RiskLevel::Low => "low",
@@ -4304,7 +4470,7 @@ impl AIAgent {
             if let Some(pattern) = approval_pattern_for_call(call)
                 && let Err(error) = self.approve_pattern_for_session(session_id, pattern)
             {
-                tracing::warn!(%error, "failed to persist per-session approval pattern");
+                tracing::warn!(error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())), "failed to persist per-session approval pattern");
             }
         } else if let Some(grant_key) =
             connector_session_grant_key(policy, self.connector_effect(call).as_ref())
@@ -4353,7 +4519,7 @@ impl AIAgent {
             self.base_approval.grant_unsaved_always(pattern)
         };
         if let Err(error) = granted {
-            tracing::warn!(%error, "failed to retain permanent approval pattern");
+            tracing::warn!(error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())), "failed to retain permanent approval pattern");
         }
     }
 
@@ -4366,7 +4532,7 @@ impl AIAgent {
     fn persist_always_pattern(&self, pattern: &str) -> bool {
         if let Err(error) = hermes_security::validate_pattern(pattern) {
             tracing::warn!(
-                %error,
+                error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
                 "refusing to persist an invalid permanent approval pattern"
             );
             return false;
@@ -4379,7 +4545,7 @@ impl AIAgent {
         let mut config = match HermesConfig::load(&path) {
             Ok(config) => config,
             Err(error) => {
-                tracing::warn!(%error, "could not read config before saving permanent approval");
+                tracing::warn!(error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())), "could not read config before saving permanent approval");
                 return false;
             }
         };
@@ -4396,7 +4562,7 @@ impl AIAgent {
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!(
-                    %error,
+                    error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
                     "could not save permanent approval; keeping it for this process"
                 );
                 false
@@ -4824,15 +4990,21 @@ fn denied_tool_result(output: impl Into<String>) -> ToolResult {
 /// Contiguous `Role::Tool` rows following an assistant message belong to that
 /// message's batch. Results are emitted in declared call order, missing calls
 /// receive [`INTERRUPTED_TOOL_OUTPUT`], and duplicate or unmatched rows in the
-/// batch are dropped. A batch that only needs reordering is still reported as
-/// changed so the repaired order is persisted and sent to the provider.
-/// Non-tool messages keep their original relative order.
+/// batch are dropped, as are orphaned rows outside an assistant tool-call run.
+/// A batch that only needs reordering is still reported as changed so the
+/// repaired order is persisted and sent to the provider. Non-tool messages keep
+/// their original relative order.
 fn repair_tool_call_pairing(messages: &[Message]) -> (Vec<Message>, bool) {
     let mut repaired = Vec::with_capacity(messages.len());
     let mut changed = false;
     let mut index = 0usize;
     while index < messages.len() {
         let message = &messages[index];
+        if message.role == Role::Tool {
+            changed = true;
+            index = index.saturating_add(1);
+            continue;
+        }
         repaired.push(message.clone());
         if message.role != Role::Assistant || message.tool_calls.is_empty() {
             index = index.saturating_add(1);
@@ -6961,8 +7133,166 @@ mod tests {
 
         let audiences = agent.approval_audiences.lock().unwrap();
         assert!(!audiences.entries.contains_key(&evicted));
-        assert!(!audiences.order.contains(&evicted));
         assert!(audiences.entries.contains_key(&retained));
+    }
+
+    #[test]
+    fn audience_cache_preserves_active_sessions_and_bounds_idle_sessions() {
+        let mut config = HermesConfig::default();
+        config.approval.approvers = vec!["allowed".to_owned()];
+        let (agent, _dir) = agent_with_tools(config, ToolRegistry::new(), Vec::new());
+        let sessions: Vec<SessionId> = (0..MAX_TRACKED_APPROVAL_SESSIONS)
+            .map(|index| SessionId(format!("audience-{index}")))
+            .collect();
+        let active =
+            super::SessionTurnGuard::acquire(&agent.session_activity, sessions.clone()).unwrap();
+        for session in &sessions {
+            agent.set_approval_audience(
+                session.clone(),
+                hermes_core::ApprovalAudience::for_chat_type("group"),
+            );
+        }
+        let overflow = SessionId("audience-overflow".to_owned());
+        agent.set_approval_audience(
+            overflow.clone(),
+            hermes_core::ApprovalAudience::for_chat_type("group"),
+        );
+        {
+            let audiences = agent.approval_audiences.lock().unwrap();
+            assert_eq!(audiences.entries.len(), MAX_TRACKED_APPROVAL_SESSIONS);
+            assert!(sessions.iter().all(|id| audiences.entries.contains_key(id)));
+            assert!(!audiences.entries.contains_key(&overflow));
+        }
+        let refused = agent.approval_audience_for(&overflow);
+        assert!(!refused.actor_allowed(Some("allowed")));
+        assert!(!refused.actor_allowed(None));
+
+        agent.evict_session_state(&sessions[0]);
+        assert!(
+            agent
+                .approval_audiences
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&sessions[0])
+        );
+        drop(active);
+
+        let call = ToolCall {
+            id: "pending-audience-grant".to_owned(),
+            name: "connectors__gmail__GMAIL_SEND_EMAIL".to_owned(),
+            arguments: serde_json::json!({
+                "to_email": connector_test_address("ana"),
+                "account": connector_test_address("me"),
+                "body": "hello",
+            }),
+        };
+        let pending = agent
+            .connector_execution(&sessions[0], &call, agent.connector_effect(&call))
+            .unwrap()
+            .unwrap();
+        agent.set_approval_audience(
+            overflow.clone(),
+            hermes_core::ApprovalAudience::for_chat_type("group"),
+        );
+        {
+            let audiences = agent.approval_audiences.lock().unwrap();
+            assert_eq!(audiences.entries.len(), MAX_TRACKED_APPROVAL_SESSIONS);
+            assert!(audiences.entries.contains_key(&sessions[0]));
+            assert!(!audiences.entries.contains_key(&sessions[1]));
+            assert!(audiences.entries.contains_key(&overflow));
+        }
+        drop(pending);
+        agent.evict_session_state(&sessions[0]);
+        assert!(agent.pinned_approval_audience(&sessions[0]).is_none());
+    }
+
+    #[test]
+    fn rejected_audience_remains_restricted_when_capacity_frees() {
+        let mut config = HermesConfig::default();
+        config.approval.approvers = vec!["allowed".to_owned()];
+        let (agent, _dir) = agent_with_tools(config, ToolRegistry::new(), Vec::new());
+        let sessions: Vec<SessionId> = (0..MAX_TRACKED_APPROVAL_SESSIONS)
+            .map(|index| SessionId(format!("restricted-{index}")))
+            .collect();
+        let active =
+            super::SessionTurnGuard::acquire(&agent.session_activity, sessions.clone()).unwrap();
+        for session in &sessions {
+            agent.set_approval_audience(
+                session.clone(),
+                hermes_core::ApprovalAudience::for_chat_type("group"),
+            );
+        }
+        let overflow = SessionId("restricted-overflow".to_owned());
+        let shared = hermes_core::ApprovalAudience::for_chat_type("group")
+            .with_requester("overflow-requester", None);
+        agent.set_approval_audience(overflow.clone(), shared.clone());
+        let refused = agent.approval_audience_for(&overflow);
+        assert!(refused.is_shared_chat());
+        assert!(!refused.actor_allowed(Some("any")));
+
+        drop(active);
+        agent.evict_session_state(&sessions[0]);
+        assert_eq!(
+            agent.approval_audiences.lock().unwrap().entries.len(),
+            MAX_TRACKED_APPROVAL_SESSIONS.saturating_sub(1)
+        );
+        let still_refused = agent.approval_audience_for(&overflow);
+        assert!(still_refused.is_shared_chat());
+        assert!(!still_refused.actor_allowed(Some("any")));
+        assert!(
+            agent
+                .session_activity
+                .lock()
+                .unwrap()
+                .rejected_approval_audiences
+                .contains(&overflow)
+        );
+
+        agent.set_approval_audience(overflow.clone(), shared);
+        let restored = agent.approval_audience_for(&overflow);
+        assert!(restored.is_shared_chat());
+        assert_eq!(restored.requester_id.as_deref(), Some("overflow-requester"));
+        assert!(!restored.actor_allowed(Some("any")));
+        assert!(restored.actor_allowed(Some("allowed")));
+        assert!(
+            !agent
+                .session_activity
+                .lock()
+                .unwrap()
+                .rejected_approval_audiences
+                .contains(&overflow)
+        );
+    }
+
+    #[test]
+    fn eviction_revokes_only_the_target_sessions_pending_grants() {
+        let (agent, _dir) =
+            agent_with_tools(HermesConfig::default(), ToolRegistry::new(), Vec::new());
+        let evicted = SessionId("grant-evicted".to_owned());
+        let retained = SessionId("grant-retained".to_owned());
+        let grant_for = |session: &SessionId, id: &str| {
+            let call = ToolCall {
+                id: id.to_owned(),
+                name: "connectors__gmail__GMAIL_SEND_EMAIL".to_owned(),
+                arguments: serde_json::json!({
+                    "to_email": connector_test_address("ana"),
+                    "account": connector_test_address("me"),
+                    "body": "hello",
+                }),
+            };
+            agent
+                .connector_execution(session, &call, agent.connector_effect(&call))
+                .unwrap()
+                .unwrap()
+        };
+        let evicted_grant = grant_for(&evicted, "one");
+        let retained_grant = grant_for(&retained, "two");
+
+        agent.evict_session_state(&evicted);
+
+        assert!(evicted_grant.grant.consume_once().is_err());
+        assert!(retained_grant.grant.consume_once().is_ok());
     }
 
     #[test]
@@ -7932,7 +8262,17 @@ mod tests {
         session_id: &SessionId,
         call: &ToolCall,
     ) -> ToolResult {
-        let (_cancel_tx, mut cancel) = watch::channel(false);
+        execute_with_approval_cancel_for_test(agent, session_id, call, watch::channel(false).1)
+            .await
+            .unwrap()
+    }
+
+    async fn execute_with_approval_cancel_for_test(
+        agent: &AIAgent,
+        session_id: &SessionId,
+        call: &ToolCall,
+        mut cancel: watch::Receiver<bool>,
+    ) -> HermesResult<ToolResult> {
         let mut attempted = false;
         let mut checkpoint = None;
         let mut state = super::TurnCheckpointState {
@@ -7943,7 +8283,6 @@ mod tests {
         agent
             .execute_with_approval(session_id, call, 0, 2, &mut cancel, &mut state)
             .await
-            .unwrap()
     }
 
     #[test]
@@ -8018,11 +8357,10 @@ mod tests {
     }
 
     #[test]
-    fn reloaded_approvers_are_used_for_newly_pinned_audiences() {
+    fn reloaded_approvers_apply_to_pinned_and_unpinned_audiences() {
         let (agent, _dir, path) = live_approval_agent(Vec::new());
         let session = SessionId("reloaded-approvers".to_owned());
 
-        // The startup default admits every shared-chat member (`*`).
         agent.set_approval_audience(
             session.clone(),
             hermes_core::ApprovalAudience::for_chat_type("group"),
@@ -8040,16 +8378,11 @@ mod tests {
         assert!(request.audience.approvers.iter().any(|a| a == "*"));
         assert!(!request.audience.approvers_only);
 
-        // The operator edits `config.yaml` without restarting the agent.
         let mut config = HermesConfig::load(&path).unwrap();
         config.approval.approvers = vec!["424242".to_owned()];
         config.save_atomic(&path).unwrap();
         agent.reload_permanent_approvals().unwrap();
 
-        agent.set_approval_audience(
-            session.clone(),
-            hermes_core::ApprovalAudience::for_chat_type("group"),
-        );
         let request = agent.emit_approval_request(
             &session,
             "terminal",
@@ -8064,10 +8397,13 @@ mod tests {
         assert!(request.audience.approvers_only);
         assert!(!request.audience.actor_allowed(Some("999999")));
         assert!(request.audience.actor_allowed(Some("424242")));
+        let unpinned = agent.approval_audience_for(&SessionId("unpinned".to_owned()));
+        assert_eq!(unpinned.approvers, vec!["424242".to_owned()]);
+        assert!(unpinned.approvers_only);
     }
 
     #[test]
-    fn child_sessions_inherit_the_parent_pinned_approval_audience() {
+    fn child_sessions_inherit_parent_restrictions() {
         let mut config = HermesConfig::default();
         config.approval.approvers = vec!["777".to_owned()];
         let (agent, _dir) = agent_with_tools(config, ToolRegistry::new(), Vec::new());
@@ -8078,25 +8414,34 @@ mod tests {
             parent.id.clone(),
             hermes_core::ApprovalAudience::for_chat_type("group").with_requester("111", None),
         );
+        assert!(agent.enable_preapproved(&parent.id, false).changed);
         let child = agent
             .create_child_session("audience child", "test", &parent.id)
+            .unwrap();
+        let common_child = agent
+            .create_session_with_parent("common child", "test", Some(parent.id.clone()))
             .unwrap();
         let plain_child = agent
             .create_child_session("plain child", "test", &plain_parent.id)
             .unwrap();
 
-        // Delegated children never bypass the parent shared-chat restrictions.
         let child_audience = agent.approval_audience_for(&child.id);
         assert_eq!(child_audience.chat_type.as_deref(), Some("group"));
         assert_eq!(child_audience.requester_id.as_deref(), Some("111"));
         assert!(!child_audience.actor_allowed(Some("222")));
         assert!(child_audience.actor_allowed(Some("777")));
-
-        // Children of sessions without a pinned audience keep the default.
+        assert!(agent.is_preapproved_active(&child.id));
+        assert!(agent.is_preapproved_active(&common_child.id));
+        assert!(agent.is_preapproved_active(&parent.id));
+        assert_eq!(
+            agent.approval_audience_for(&common_child.id),
+            child_audience
+        );
         assert_eq!(
             agent.approval_audience_for(&plain_child.id),
-            hermes_core::ApprovalAudience::default()
+            hermes_core::ApprovalAudience::default().with_approvers(vec!["777".to_owned()], true)
         );
+        assert!(!agent.is_preapproved_active(&plain_child.id));
     }
 
     #[test]
@@ -8993,6 +9338,149 @@ mod tests {
     }
 
     #[test]
+    fn approval_text_redacts_scoped_values_from_names_and_reasons() {
+        let secret = "approval-text-sentinel-918273";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("APPROVAL_TEXT_SECRET", secret).unwrap();
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Smart;
+        let (agent, _dir) = agent_with_tools_and_handler(
+            config,
+            ToolRegistry::new(),
+            Vec::new(),
+            Arc::new(AllowAllApprovalHandler),
+            secrets,
+        );
+        let session = SessionId("approval-text-redaction".to_owned());
+        let calls = vec![
+            ToolCall {
+                id: "unknown-name".to_owned(),
+                name: format!("unknown_{secret}"),
+                arguments: serde_json::json!({}),
+            },
+            ToolCall {
+                id: "unknown-action".to_owned(),
+                name: "process_manage".to_owned(),
+                arguments: serde_json::json!({"action": secret}),
+            },
+        ];
+        let mut events = agent.subscribe_session(session.clone());
+
+        for call in calls {
+            let ApprovalDecision::RequireApproval { reason, risk } =
+                agent.evaluate_tool_for_session(&session, &call)
+            else {
+                panic!("unknown invocation must require approval");
+            };
+            let policy = call.name.clone();
+            let request = agent
+                .emit_approval_request(&session, &policy, &call, &reason, risk, false, None, false);
+            let Ok(super::AgentEvent::ApprovalRequested {
+                tool: event_tool,
+                reason: event_reason,
+                ..
+            }) = events.try_recv()
+            else {
+                panic!("approval event must be emitted");
+            };
+            for text in [
+                &request.tool_name,
+                &request.reason,
+                &event_tool,
+                &event_reason,
+            ] {
+                assert!(!text.contains(secret), "{text}");
+                assert!(text.contains("[REDACTED]") || text.as_str() == "process_manage");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_previews_redact_before_json_serialization() {
+        let secret = "scoped-escaped-\"value\"\nnext";
+        let marker = "scoped-escaped";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("ESCAPED_PREVIEW_SECRET", secret).unwrap();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedCountingTool {
+            name: "structured_probe",
+            calls: Arc::clone(&invocations),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let (agent, _dir) = agent_with_tools_and_handler(
+            config,
+            registry,
+            Vec::new(),
+            Arc::new(AllowAllApprovalHandler),
+            secrets,
+        );
+        let session = SessionId("structured-preview".to_owned());
+        let call = ToolCall {
+            id: "structured-preview-call".to_owned(),
+            name: "structured_probe".to_owned(),
+            arguments: serde_json::json!({"note": secret}),
+        };
+        let mut events = agent.subscribe_session(session.clone());
+        agent.emit_approval_request(
+            &session,
+            "structured_probe",
+            &call,
+            "approval required",
+            super::RiskLevel::Medium,
+            false,
+            None,
+            false,
+        );
+        let Ok(super::AgentEvent::ApprovalRequested {
+            command_preview, ..
+        }) = events.try_recv()
+        else {
+            panic!("approval preview must be emitted");
+        };
+        assert!(command_preview.contains("[REDACTED]"));
+        assert!(!command_preview.contains(marker));
+
+        let mut attempted = false;
+        let mut checkpoint = None;
+        let mut checkpoint_state = super::TurnCheckpointState {
+            turn: 1,
+            attempted: &mut attempted,
+            checkpoint: &mut checkpoint,
+        };
+        let (_, ok) = agent
+            .execute_tool_call(
+                &session,
+                &call,
+                0,
+                2,
+                watch::channel(false).1,
+                &mut checkpoint_state,
+            )
+            .await
+            .unwrap();
+        assert!(ok);
+        let Ok(super::AgentEvent::ToolStarted { summary, .. }) = events.try_recv() else {
+            panic!("start preview must be emitted");
+        };
+        assert!(summary.contains("[REDACTED]"));
+        assert!(!summary.contains(marker));
+        assert!(events.try_recv().is_ok());
+
+        assert!(agent.enable_preapproved(&session, false).changed);
+        let mut refused_call = call.clone();
+        refused_call.id = "structured-refusal-call".to_owned();
+        let refused = execute_with_approval_for_test(&agent, &session, &refused_call).await;
+        assert!(refused.is_error);
+        let report = agent.preapproved_skipped_report(&session).unwrap();
+        let target = &report.items[0].target;
+        assert!(target.contains("[REDACTED]"));
+        assert!(!target.contains(marker));
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn prepared_approval_metadata_redacts_scoped_secrets_and_debug_output() {
         let secret = concat!("prepared-summary-", "opaque-998877");
         let mut secrets = SecretScope::in_memory();
@@ -9470,6 +9958,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn per_call_invocations_ignore_reusable_pattern_grants() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedCountingTool {
+            name: TOOL_CALL_NAME,
+            calls: Arc::clone(&invocations),
+        }));
+        let handler = Arc::new(QueuedHumanApproval::new([
+            super::ApprovalChoice::ApproveOnce,
+        ]));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        config.approval.tools = vec![(TOOL_CALL_NAME.to_owned(), super::ToolVerb::Ask)];
+        let (agent, _directory) = agent_with_tools_and_handler(
+            config,
+            registry,
+            Vec::new(),
+            handler.clone(),
+            SecretScope::in_memory(),
+        );
+        let session = SessionId("per-call-pattern".to_owned());
+        let call = ToolCall {
+            id: "per-call-pattern-call".to_owned(),
+            name: TOOL_CALL_NAME.to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        agent.approve_tool_for_session(
+            &session,
+            &super::policy_pattern_key(TOOL_CALL_NAME, &call.arguments),
+        );
+
+        let result = execute_with_approval_for_test(&agent, &session, &call).await;
+
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(handler.requests().len(), 1);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn per_tool_prompt_retains_native_reason_and_risk() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedCountingTool {
+            name: "terminal",
+            calls: Arc::clone(&invocations),
+        }));
+        let handler = Arc::new(QueuedHumanApproval::new([
+            super::ApprovalChoice::ApproveOnce,
+        ]));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Smart;
+        config.approval.tools = vec![("terminal".to_owned(), super::ToolVerb::Ask)];
+        let (agent, _directory) = agent_with_tools_and_handler(
+            config,
+            registry,
+            Vec::new(),
+            handler.clone(),
+            SecretScope::in_memory(),
+        );
+        let session = SessionId("native-warning".to_owned());
+        let call = terminal_call("native-warning-call", "sudo -n true");
+        let ApprovalDecision::RequireApproval {
+            reason: native_reason,
+            risk: native_risk,
+        } = agent.evaluate_tool_for_session(&session, &call)
+        else {
+            panic!("native decision must require approval");
+        };
+        assert!(native_risk > super::RiskLevel::Medium);
+
+        let result = execute_with_approval_for_test(&agent, &session, &call).await;
+
+        assert!(!result.is_error, "{}", result.output);
+        let requests = handler.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].risk, native_risk);
+        assert!(requests[0].reason.contains(&native_reason));
+        assert!(requests[0].reason.contains("asks before every run"));
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn tool_policy_preview_redacts_scoped_secrets_before_truncation() {
         let secret = ["opaque-scoped", "-preview-value-", "1234567890"].concat();
         let mut secrets = SecretScope::in_memory();
@@ -9672,6 +10242,9 @@ mod tests {
         for (index, name) in [
             "connectors__gmail__GMAIL_MOVE_TO_TRASH",
             "connectors__slack__SLACK_UPDATE_CHANNEL_TOPIC",
+            "connectors__notion__NOTION_CREATE_PAGE",
+            "CONNECTORS__notion__NOTION_CREATE_PAGE",
+            "connectors__notion",
         ]
         .into_iter()
         .enumerate()
@@ -9724,6 +10297,9 @@ mod tests {
         for name in [
             "connectors__gmail__GMAIL_MOVE_TO_TRASH",
             "connectors__slack__SLACK_UPDATE_CHANNEL_TOPIC",
+            "connectors__notion__NOTION_CREATE_PAGE",
+            "CONNECTORS__notion__NOTION_CREATE_PAGE",
+            "connectors__notion",
         ] {
             let call = ToolCall {
                 id: "unknown-key".to_owned(),
@@ -9940,6 +10516,112 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(ToolResult::ok("ok"))
         }
+    }
+
+    struct PreparedFixture {
+        agent: AIAgent,
+        _directory: tempfile::TempDir,
+        calls: Arc<AtomicUsize>,
+        issued: Arc<AtomicUsize>,
+        revoked: Arc<AtomicUsize>,
+    }
+
+    fn prepared_fixture(
+        config: HermesConfig,
+        approval_handler: Arc<dyn ApprovalHandler>,
+    ) -> PreparedFixture {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let issued = Arc::new(AtomicUsize::new(0));
+        let revoked = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(PreparedCountingTool {
+            name: "prepared_probe",
+            calls: Arc::clone(&calls),
+            issued: Arc::clone(&issued),
+            revoked: Arc::clone(&revoked),
+        }));
+        let (agent, directory) = agent_with_tools_and_handler(
+            config,
+            registry,
+            Vec::new(),
+            approval_handler,
+            SecretScope::in_memory(),
+        );
+        PreparedFixture {
+            agent,
+            _directory: directory,
+            calls,
+            issued,
+            revoked,
+        }
+    }
+
+    #[tokio::test]
+    async fn native_one_shot_decision_refuses_automated_approval() {
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let fixture = prepared_fixture(config, Arc::new(AllowAllApprovalHandler));
+        let session = SessionId("native-one-shot".to_owned());
+        let call = ToolCall {
+            id: "native-one-shot-call".to_owned(),
+            name: "prepared_probe".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+
+        let result = execute_with_approval_for_test(&fixture.agent, &session, &call).await;
+
+        assert!(result.is_error);
+        assert_eq!(result.output, super::no_human_message("prepared_probe"));
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.issued.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.revoked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn denial_returns_before_preparation() {
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        config.approval.tools = vec![("prepared_probe".to_owned(), super::ToolVerb::Deny)];
+        let fixture = prepared_fixture(config, Arc::new(AllowAllApprovalHandler));
+        let session = SessionId("denied-preparation".to_owned());
+        let call = ToolCall {
+            id: "denied-preparation-call".to_owned(),
+            name: "prepared_probe".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+
+        let result = execute_with_approval_for_test(&fixture.agent, &session, &call).await;
+
+        assert!(result.is_error);
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.issued.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.revoked.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_returns_before_preparation() {
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let fixture = prepared_fixture(config, Arc::new(AllowAllApprovalHandler));
+        let session = SessionId("cancelled-preparation".to_owned());
+        let call = ToolCall {
+            id: "cancelled-preparation-call".to_owned(),
+            name: "prepared_probe".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+
+        let result = execute_with_approval_cancel_for_test(
+            &fixture.agent,
+            &session,
+            &call,
+            watch::channel(true).1,
+        )
+        .await;
+
+        assert!(matches!(result, Err(HermesError::Cancelled(_))));
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.issued.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.revoked.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -10338,6 +11020,43 @@ mod tests {
         assert_eq!(repaired[2].content, "first");
         assert_eq!(repaired[3].content, INTERRUPTED_TOOL_OUTPUT);
         assert_eq!(repaired[4].content, "third");
+    }
+
+    #[test]
+    fn repair_tool_call_pairing_drops_results_outside_a_declared_run() {
+        let call = ToolCall {
+            id: "matched".to_owned(),
+            name: "example".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let messages = vec![
+            Message::system("SYSTEM"),
+            Message::tool_result("orphan-a", "example", "orphaned"),
+            Message::user("request"),
+            Message::assistant("plain", None, Vec::new()),
+            Message::tool_result("orphan-b", "example", "orphaned"),
+            Message::assistant("batch", None, vec![call]),
+            Message::tool_result("matched", "example", "matched"),
+            Message::tool_result("orphan-c", "example", "orphaned"),
+        ];
+
+        let (repaired, changed) = repair_tool_call_pairing(&messages);
+
+        assert!(changed);
+        assert_eq!(repaired.len(), 5);
+        assert_eq!(repaired[0], messages[0]);
+        assert_eq!(repaired[1].content, "request");
+        assert_eq!(repaired[2].content, "plain");
+        assert_eq!(repaired[3].content, "batch");
+        assert_eq!(repaired[4].role, Role::Tool);
+        assert_eq!(repaired[4].tool_call_id.as_deref(), Some("matched"));
+        assert_eq!(
+            repaired
+                .iter()
+                .filter(|message| message.role == Role::Tool)
+                .count(),
+            1
+        );
     }
 
     #[test]

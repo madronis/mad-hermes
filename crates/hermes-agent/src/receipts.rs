@@ -532,6 +532,20 @@ pub fn build_receipts(rows: &[CheckTranscriptRow], since: usize) -> Option<Subag
         .collect();
     let mut root = None;
     if total > 1
+        && files.iter().all(|path| is_posix_rooted(path))
+        && let Some(common) = posix_common_root(&files)
+    {
+        listed = files
+            .iter()
+            .take(MAX_CHECK_RECEIPT_FILES)
+            .map(|path| {
+                let relative = strip_posix_common_root(path, &common);
+                let relative = relative.as_deref().unwrap_or(path.as_str());
+                redacted_path_tail(relative, MAX_CHECK_RECEIPT_PATH_CHARS)
+            })
+            .collect();
+        root = Some(redacted_path_tail(&common, MAX_CHECK_RECEIPT_PATH_CHARS));
+    } else if total > 1
         && files.iter().all(|path| Path::new(path).is_absolute())
         && let Some(common) = common_root(&files)
     {
@@ -1539,6 +1553,50 @@ fn path_tail(path: &str, limit: usize) -> String {
     path.chars()
         .skip(count.saturating_sub(limit))
         .collect::<String>()
+}
+
+/// Whether a path is rooted with one POSIX separator rather than a UNC prefix.
+fn is_posix_rooted(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("//")
+}
+
+/// Normalize rooted POSIX paths lexically without consulting the host filesystem.
+fn posix_components(path: &str) -> Option<Vec<&str>> {
+    let mut components = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                components.pop()?;
+            }
+            component => components.push(component),
+        }
+    }
+    Some(components)
+}
+
+/// The deepest shared POSIX directory, independent of the host path syntax.
+fn posix_common_root(paths: &[String]) -> Option<String> {
+    let first = paths.first()?;
+    let mut shared = posix_components(first)?;
+    for path in paths.iter().skip(1) {
+        let candidate = posix_components(path)?;
+        let shared_len = shared
+            .iter()
+            .zip(candidate.iter())
+            .take_while(|(left, right)| left == right)
+            .count();
+        shared.truncate(shared_len);
+    }
+    (!shared.is_empty()).then(|| format!("/{}", shared.join("/")))
+}
+
+/// Strip a normalized shared root and return only relative POSIX components.
+fn strip_posix_common_root(path: &str, common: &str) -> Option<String> {
+    let root = posix_components(common)?;
+    let components = posix_components(path)?;
+    let relative = components.strip_prefix(root.as_slice())?;
+    Some(relative.join("/"))
 }
 
 /// The deepest directory containing every path.
@@ -2937,6 +2995,72 @@ mod tests {
             ),
         ]);
         assert!(build(&rows).unwrap().runs[0].current);
+    }
+
+    #[test]
+    fn posix_common_root_is_platform_independent() {
+        let files = vec![
+            "/w/repo//src/nested/a.py".to_owned(),
+            "/w/repo/src///b.py".to_owned(),
+            "/w/repo/src/./nested/deeper/c.py".to_owned(),
+        ];
+        let common = posix_common_root(&files).unwrap();
+        assert_eq!(common, "/w/repo/src");
+        for (path, expected) in files
+            .iter()
+            .zip(["nested/a.py", "b.py", "nested/deeper/c.py"])
+        {
+            let relative = strip_posix_common_root(path, &common).unwrap();
+            assert_eq!(relative, expected);
+            assert!(!relative.starts_with('/'));
+        }
+        let with_parents = vec![
+            "/w/repo/src/nested/../a.py".to_owned(),
+            "/w/repo/src/b.py".to_owned(),
+        ];
+        assert_eq!(
+            posix_common_root(&with_parents).as_deref(),
+            Some("/w/repo/src")
+        );
+        assert_eq!(
+            strip_posix_common_root(&with_parents[0], "/w/repo/src").as_deref(),
+            Some("a.py")
+        );
+        assert!(is_posix_rooted("/w/repo/src/a.py"));
+        assert!(!is_posix_rooted("//server/repo/src/a.py"));
+        assert!(!is_posix_rooted("C:\\repo\\src\\a.py"));
+        assert_eq!(
+            posix_common_root(&["/one/a.py".to_owned(), "/two/b.py".to_owned()]),
+            None
+        );
+    }
+
+    #[test]
+    fn normalized_posix_components_are_stripped_from_changed_files() {
+        let rows = transcript(vec![
+            green_command(),
+            json_step(
+                "patch",
+                json!({ "path": "/w/repo//src/a.py" }),
+                json!({ "success": true, "files_modified": ["/w/repo//src/a.py"] }),
+            ),
+            json_step(
+                "write_file",
+                json!({ "path": "/w/repo/src///b.py" }),
+                json!({ "success": true, "files_modified": ["/w/repo/src///b.py"] }),
+            ),
+        ]);
+
+        let summary = build(&rows).unwrap();
+
+        assert_eq!(summary.root.as_deref(), Some("/w/repo/src"));
+        assert_eq!(summary.files_changed, vec!["a.py", "b.py"]);
+        assert!(
+            summary
+                .files_changed
+                .iter()
+                .all(|path| !path.starts_with('/'))
+        );
     }
 
     #[test]

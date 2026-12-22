@@ -377,21 +377,20 @@ pub fn extract_connector_effect(
     Some(effect)
 }
 
-/// Whether a known connector operation has no explicit read-only classification.
+/// Whether a connector invocation requires one-call approval.
 ///
-/// Engines use this to prevent an unsupported operation from inheriting a generic
-/// tool-name grant. Unknown operations and read-looking names with mutation verbs
-/// are both held to one-call approval.
+/// Unsupported families, malformed connector names, unsupported operations, and
+/// read-looking names with mutation verbs cannot inherit a generic session grant.
 #[must_use]
 pub fn connector_tool_requires_once_only(tool_name: &str) -> bool {
     let Some((connector, operation)) = parse_connector_name(tool_name) else {
-        return false;
+        return connector_name_rest(tool_name).is_some();
     };
     if !matches!(
         connector.to_ascii_lowercase().as_str(),
         "gmail" | "outlook" | "slack"
     ) {
-        return false;
+        return true;
     }
     let operation = operation.to_ascii_uppercase();
     let canonical_tool = canonical_tool_name(&connector.to_ascii_lowercase(), &operation);
@@ -574,8 +573,18 @@ fn frame_option_bool(hasher: &mut Sha256, value: Option<bool>) {
     }
 }
 
+const CONNECTOR_NAME_PREFIX: &str = "connectors__";
+
+fn connector_name_rest(name: &str) -> Option<&str> {
+    let prefix = name.get(..CONNECTOR_NAME_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(CONNECTOR_NAME_PREFIX) {
+        return None;
+    }
+    name.get(CONNECTOR_NAME_PREFIX.len()..)
+}
+
 fn parse_connector_name(name: &str) -> Option<(&str, &str)> {
-    let rest = name.strip_prefix("connectors__")?;
+    let rest = connector_name_rest(name)?;
     let (connector, operation) = rest.split_once("__")?;
     if connector.is_empty()
         || operation.is_empty()
@@ -1264,6 +1273,26 @@ impl ConnectorApprovalLedger {
             sequence,
             digest,
         })
+    }
+
+    /// Whether a session has any unconsumed, unexpired approval.
+    #[must_use]
+    pub fn has_pending_session(&self, session_id: &str) -> bool {
+        let prefix = format!("{}:{session_id}", session_id.len());
+        let mut state = self.lock_state();
+        expire_pending(&mut state, Instant::now(), self.inner.ttl);
+        state.entries.iter().any(|(approval_id, entry)| {
+            approval_id.starts_with(&prefix) && entry.state == GrantState::Pending
+        })
+    }
+
+    /// Remove every approval issued for one session.
+    pub fn clear_session(&self, session_id: &str) {
+        let prefix = format!("{}:{session_id}", session_id.len());
+        let mut state = self.lock_state();
+        let LedgerState { entries, order, .. } = &mut *state;
+        entries.retain(|approval_id, _| !approval_id.starts_with(&prefix));
+        order.retain(|approval_id| entries.contains_key(approval_id));
     }
 
     fn lock_state(&self) -> MutexGuard<'_, LedgerState> {
