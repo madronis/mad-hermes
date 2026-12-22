@@ -10,6 +10,10 @@ use hermes_security::Redactor;
 use hermes_security::approval::RiskLevel;
 use time::OffsetDateTime;
 
+use crate::reasoning::{
+    LeadingReasoningTracker, has_reasoning_tag, split_reasoning, split_reasoning_streaming,
+    starts_with_partial_opening_tag,
+};
 use crate::theme::Palette;
 
 /// Default selection in [`ModalKind::Approval`]: index `2` (`Deny`, fail closed).
@@ -340,10 +344,19 @@ pub struct AppState {
     pub usage: TokenUsage,
     /// Committed transcript entries.
     pub transcript: Vec<TranscriptEntry>,
-    /// Assistant text accumulated for the current stream.
+    /// Visible assistant text accumulated for the current stream.
     pub streaming_text: String,
-    /// Reasoning accumulated for the current stream.
+    /// Raw assistant text accumulated for the current stream, including inline
+    /// reasoning tags.
+    streaming_raw: String,
+    /// Reasoning accumulated from structured reasoning deltas for the current stream.
     pub streaming_reasoning: String,
+    /// Whether the current turn/segment has painted its first visible reply text.
+    pub visible_shown: bool,
+    /// Whether the first visible reply delta must bypass the event-drain batch.
+    immediate_paint: bool,
+    /// Incremental fast-path state for a leading unclosed reasoning block.
+    leading_reasoning: LeadingReasoningTracker,
     /// Transcript scroll offset in rendered lines.
     pub scroll_offset: usize,
     /// Whether rendering should keep following new output.
@@ -408,7 +421,11 @@ impl AppState {
             usage: TokenUsage::default(),
             transcript: Vec::new(),
             streaming_text: String::new(),
+            streaming_raw: String::new(),
             streaming_reasoning: String::new(),
+            visible_shown: false,
+            immediate_paint: false,
+            leading_reasoning: LeadingReasoningTracker::default(),
             scroll_offset: 0,
             auto_follow: true,
             composer: String::new(),
@@ -455,6 +472,92 @@ impl AppState {
         std::mem::take(&mut self.pending_denials)
     }
 
+    /// Consumes the pending first-visible-delta paint request.
+    ///
+    /// The runner checks this after applying each event and stops draining the
+    /// batch when it is set, so the first visible reply words reach the terminal
+    /// without waiting for later queued deltas.
+    pub fn take_immediate_paint(&mut self) -> bool {
+        std::mem::take(&mut self.immediate_paint)
+    }
+
+    /// Clears per-turn/per-segment streaming text and paint state.
+    fn reset_streaming(&mut self) {
+        self.streaming_text.clear();
+        self.streaming_raw.clear();
+        self.streaming_reasoning.clear();
+        self.reset_stream_paint();
+    }
+
+    /// Clears the first-paint latch and leading-reasoning fast path.
+    fn reset_stream_paint(&mut self) {
+        self.visible_shown = false;
+        self.immediate_paint = false;
+        self.leading_reasoning.reset();
+    }
+
+    /// Appends one visible-model text delta, stripping inline reasoning from
+    /// the painted projection and latching the first visible words.
+    fn apply_text_delta(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.streaming_raw.is_empty() {
+            self.streaming_text.clear();
+            self.reset_stream_paint();
+        }
+
+        append_bounded_str(&mut self.streaming_raw, delta, MAX_STREAMING_BYTES);
+        let raw = self.streaming_raw.trim_start();
+
+        if self.leading_reasoning.is_in_reasoning() {
+            if self.leading_reasoning.should_rescan(raw) {
+                let visible = visible_stream_text(raw);
+                self.leading_reasoning.observe(raw, &visible);
+                self.replace_streaming_visible(&visible);
+            }
+            return;
+        }
+
+        if self.visible_shown {
+            if delta.contains('<') || delta.contains('>') {
+                let visible = visible_stream_text(raw);
+                self.leading_reasoning.observe(raw, &visible);
+                self.replace_streaming_visible(&visible);
+            } else {
+                append_bounded_str(&mut self.streaming_text, delta, MAX_STREAMING_BYTES);
+            }
+            return;
+        }
+
+        if starts_with_partial_opening_tag(raw) {
+            self.leading_reasoning.observe_partial(raw);
+            self.streaming_text.clear();
+            self.visible_shown = false;
+            self.immediate_paint = false;
+            return;
+        }
+
+        let visible = visible_stream_text(raw);
+        self.leading_reasoning.observe(raw, &visible);
+        self.replace_streaming_visible(&visible);
+    }
+
+    /// Replaces the painted streaming projection and updates the first-paint
+    /// latch.  An empty projection always clears the latch so a later delta
+    /// cannot inherit immediate paint from an earlier partial tag.
+    fn replace_streaming_visible(&mut self, visible: &str) {
+        self.streaming_text.clear();
+        append_bounded_str(&mut self.streaming_text, visible, MAX_STREAMING_BYTES);
+        if self.streaming_text.is_empty() {
+            self.visible_shown = false;
+            self.immediate_paint = false;
+        } else if !self.visible_shown {
+            self.visible_shown = true;
+            self.immediate_paint = true;
+        }
+    }
+
     /// Applies one structured agent event to the visible state.
     #[allow(clippy::too_many_lines)]
     pub fn apply_agent_event(&mut self, event: AgentEvent) {
@@ -464,12 +567,11 @@ impl AppState {
                     return;
                 }
                 self.is_busy = true;
-                self.streaming_text.clear();
-                self.streaming_reasoning.clear();
+                self.reset_streaming();
                 self.status_banner = None;
             }
             AgentEvent::TextDelta { delta } => {
-                append_bounded_str(&mut self.streaming_text, &delta, MAX_STREAMING_BYTES);
+                self.apply_text_delta(&delta);
             }
             AgentEvent::ReasoningDelta { delta } => {
                 append_bounded_str(&mut self.streaming_reasoning, &delta, MAX_STREAMING_BYTES);
@@ -617,20 +719,20 @@ impl AppState {
                 self.session_title = title;
                 self.usage = usage;
                 self.transcript.clear();
-                self.streaming_text.clear();
-                self.streaming_reasoning.clear();
+                self.reset_streaming();
                 self.is_busy = false;
                 self.scroll_offset = 0;
                 self.auto_follow = true;
             }
-            AgentEvent::ReplySegmentSealed { .. } => {}
+            AgentEvent::ReplySegmentSealed { .. } => {
+                self.commit_streaming(None);
+            }
             AgentEvent::TurnFailed { session_id, error } => {
                 if session_id != self.session_id {
                     return;
                 }
                 self.is_busy = false;
-                self.streaming_text.clear();
-                self.streaming_reasoning.clear();
+                self.reset_streaming();
                 self.set_status("error", error.clone());
                 self.push_transcript(TranscriptEntry::SystemNotice {
                     level: "error".to_owned(),
@@ -856,17 +958,32 @@ impl AppState {
 
     fn commit_streaming(&mut self, final_response: Option<String>) {
         let streamed = std::mem::take(&mut self.streaming_text);
-        let mut content = match final_response {
-            Some(response) if !response.is_empty() => response,
-            _ => streamed,
+        let raw = std::mem::take(&mut self.streaming_raw);
+        let structured = std::mem::take(&mut self.streaming_reasoning);
+
+        let final_split = final_response
+            .filter(|response| !response.is_empty())
+            .map(|response| split_reasoning(&response));
+        let (content, final_reasoning) = match final_split {
+            Some(split) => (split.text, Some(split.reasoning)),
+            None => (streamed.trim_end().to_owned(), None),
         };
+        let mut content = content;
         truncate_to_bytes(&mut content, MAX_STREAMING_BYTES);
-        let reasoning = std::mem::take(&mut self.streaming_reasoning);
-        let reasoning = if reasoning.is_empty() {
-            None
-        } else {
+
+        // Prefer explicit structured reasoning, then reasoning in the
+        // authoritative final response, then reasoning recovered from the raw
+        // stream.  Selecting one source avoids duplicating the same block.
+        let reasoning = if !structured.is_empty() {
+            Some(structured)
+        } else if let Some(reasoning) = final_reasoning.filter(|reasoning| !reasoning.is_empty()) {
             Some(reasoning)
+        } else {
+            let inline = split_reasoning(raw.trim_start()).reasoning;
+            (!inline.is_empty()).then_some(inline)
         };
+
+        self.reset_stream_paint();
         if content.is_empty() && reasoning.is_none() {
             return;
         }
@@ -1153,8 +1270,7 @@ impl AppState {
                 content: input.clone(),
                 timestamp: OffsetDateTime::now_utc(),
             });
-            self.streaming_text.clear();
-            self.streaming_reasoning.clear();
+            self.reset_streaming();
             self.is_busy = true;
             self.auto_follow = true;
             Some(UiAction::SubmitPrompt(input))
@@ -1223,8 +1339,7 @@ impl AppState {
             }
             "/clear" => {
                 self.transcript.clear();
-                self.streaming_text.clear();
-                self.streaming_reasoning.clear();
+                self.reset_streaming();
                 self.scroll_offset = 0;
                 self.auto_follow = true;
                 self.status_banner = None;
@@ -1418,6 +1533,18 @@ fn push_bounded<T>(items: &mut Vec<T>, item: T, max: usize) {
     items.push(item);
 }
 
+/// Projects a raw, leading-trimmed model buffer onto its visible reply text.
+///
+/// Streaming retains trailing whitespace so the next delta lands on the same
+/// word boundary; the final commit trims it for the transcript.
+fn visible_stream_text(raw: &str) -> String {
+    if has_reasoning_tag(raw) {
+        split_reasoning_streaming(raw).text
+    } else {
+        raw.to_owned()
+    }
+}
+
 fn append_bounded_str(buffer: &mut String, delta: &str, max_bytes: usize) {
     let remaining = max_bytes.saturating_sub(buffer.len());
     if remaining == 0 {
@@ -1538,6 +1665,224 @@ mod tests {
             false,
             SessionId("sess-1".to_owned()),
         )
+    }
+
+    fn begin_turn(state: &mut AppState) {
+        state.apply_agent_event(AgentEvent::TurnStarted {
+            session_id: state.session_id.clone(),
+            turn: 1,
+        });
+    }
+
+    fn push_text(state: &mut AppState, delta: &str) {
+        state.apply_agent_event(AgentEvent::TextDelta {
+            delta: delta.to_owned(),
+        });
+    }
+
+    #[test]
+    fn first_visible_text_skips_the_batch_after_blanks_and_reasoning() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        push_text(&mut state, "\n\n");
+        assert!(!state.visible_shown);
+        assert!(!state.take_immediate_paint());
+        assert_eq!(state.streaming_text, "");
+
+        push_text(&mut state, "Hi");
+        assert!(state.visible_shown);
+        assert!(state.take_immediate_paint());
+        assert_eq!(state.streaming_text, "Hi");
+
+        push_text(&mut state, "!");
+        assert!(!state.take_immediate_paint());
+        assert_eq!(state.streaming_text, "Hi!");
+
+        state.apply_agent_event(AgentEvent::ReplySegmentSealed {
+            session_id: state.session_id.clone(),
+            next_segment: 2,
+        });
+        assert!(!state.visible_shown);
+
+        push_text(&mut state, "  <THINK>plan");
+        assert!(!state.visible_shown);
+        assert!(!state.take_immediate_paint());
+        assert_eq!(state.streaming_text, "");
+
+        push_text(&mut state, " more");
+        assert!(!state.visible_shown);
+        assert!(!state.take_immediate_paint());
+        assert_eq!(state.streaming_text, "");
+
+        push_text(&mut state, "</tHiNk>\nAnswer");
+        assert!(state.visible_shown);
+        assert!(state.take_immediate_paint());
+        assert_eq!(state.streaming_text, "Answer");
+    }
+
+    #[test]
+    fn sixteen_thousand_reasoning_deltas_skip_full_buffer_rescans() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        push_text(&mut state, "<THINK>plan");
+        for _ in 0..16_000 {
+            push_text(&mut state, "still planning the next step, word by word. ");
+        }
+
+        assert!(!state.visible_shown);
+        assert_eq!(state.streaming_text, "");
+        assert_eq!(state.leading_reasoning.scan_count(), 1);
+
+        push_text(&mut state, "</ThInK>Done");
+        assert!(state.visible_shown);
+        assert!(state.take_immediate_paint());
+        assert_eq!(state.streaming_text, "Done");
+        assert_eq!(state.leading_reasoning.scan_count(), 2);
+    }
+
+    #[test]
+    fn inline_reasoning_is_stripped_from_the_visible_projection_and_commit() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        push_text(&mut state, "<REASONING_SCRATCHPAD>private");
+        assert_eq!(state.streaming_text, "");
+        push_text(&mut state, "</reasoning_scratchpad>public");
+        assert_eq!(state.streaming_text, "public");
+
+        state.apply_agent_event(AgentEvent::TurnCompleted {
+            session_id: state.session_id.clone(),
+            final_response: String::new(),
+            usage: TokenUsage::default(),
+        });
+        let Some(TranscriptEntry::Assistant {
+            content, reasoning, ..
+        }) = state.transcript.last()
+        else {
+            panic!("expected committed assistant entry");
+        };
+        assert_eq!(content, "public");
+        assert_eq!(reasoning.as_deref(), Some("private"));
+    }
+
+    #[test]
+    fn final_response_reasoning_is_stripped_and_not_duplicated_from_raw() {
+        let mut state = test_state();
+        state.streaming_raw = concat!("<", "think>private</", "think>").to_owned();
+        state.commit_streaming(Some(
+            concat!("<", "think>private</", "think>public").to_owned(),
+        ));
+
+        let Some(TranscriptEntry::Assistant {
+            content, reasoning, ..
+        }) = state.transcript.last()
+        else {
+            panic!("expected committed assistant entry");
+        };
+        assert_eq!(content, "public");
+        assert_eq!(reasoning.as_deref(), Some("private"));
+    }
+
+    #[test]
+    fn commit_prefers_explicit_streaming_reasoning_over_inline_blocks() {
+        let mut state = test_state();
+        state.streaming_reasoning = "structured".to_owned();
+        state.commit_streaming(Some(
+            concat!("<", "think>private</", "think>public").to_owned(),
+        ));
+
+        let Some(TranscriptEntry::Assistant {
+            content, reasoning, ..
+        }) = state.transcript.last()
+        else {
+            panic!("expected committed assistant entry");
+        };
+        assert_eq!(content, "public");
+        assert_eq!(reasoning.as_deref(), Some("structured"));
+    }
+
+    #[test]
+    fn split_opening_tag_stays_hidden_until_the_first_visible_word() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        for delta in ["<thi", "nk>", "secret"] {
+            push_text(&mut state, delta);
+            assert_eq!(state.streaming_text, "", "{delta}");
+            assert!(!state.visible_shown, "{delta}");
+            assert!(!state.take_immediate_paint(), "{delta}");
+        }
+
+        push_text(&mut state, concat!("</", "think>"));
+        assert_eq!(state.streaming_text, "");
+        assert!(!state.visible_shown);
+        assert!(!state.take_immediate_paint());
+        assert!(!state.streaming_text.contains("secret"));
+
+        push_text(&mut state, "Hello");
+        assert_eq!(state.streaming_text, "Hello");
+        assert!(state.visible_shown);
+        assert!(state.take_immediate_paint());
+    }
+
+    #[test]
+    fn gt_in_every_reasoning_delta_does_not_rescan_the_full_buffer() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        push_text(&mut state, concat!("<", "think>"));
+        for _ in 0..16_000 {
+            push_text(&mut state, "> reasoning ");
+        }
+
+        assert_eq!(state.streaming_text, "");
+        assert!(!state.visible_shown);
+        assert!(state.leading_reasoning.scan_count() <= 2);
+
+        push_text(&mut state, concat!("</", "think>Hello"));
+        assert_eq!(state.streaming_text, "Hello");
+        assert!(state.visible_shown);
+        assert!(state.take_immediate_paint());
+    }
+
+    #[test]
+    fn split_closing_tag_closes_reasoning_and_exposes_visible_text() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        push_text(&mut state, concat!("<", "think>secret"));
+        push_text(&mut state, "</thi");
+        assert_eq!(state.streaming_text, "");
+        assert!(!state.visible_shown);
+        assert!(!state.take_immediate_paint());
+
+        push_text(&mut state, "nk>Hello");
+        assert_eq!(state.streaming_text, "Hello");
+        assert!(state.visible_shown);
+        assert!(state.take_immediate_paint());
+    }
+
+    #[test]
+    fn streaming_visible_text_preserves_word_separating_space() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        push_text(&mut state, concat!("<", "think>x</", "think>Hello "));
+        assert_eq!(state.streaming_text, "Hello ");
+        push_text(&mut state, "world");
+        assert_eq!(state.streaming_text, "Hello world");
+
+        state.commit_streaming(None);
+        let Some(TranscriptEntry::Assistant {
+            content, reasoning, ..
+        }) = state.transcript.last()
+        else {
+            panic!("expected committed assistant entry");
+        };
+        assert_eq!(content, "Hello world");
+        assert_eq!(reasoning.as_deref(), Some("x"));
     }
 
     #[test]

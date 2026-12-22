@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod markdown;
+pub mod reasoning;
 pub mod render;
 pub mod runner;
 pub mod state;
@@ -15,6 +16,7 @@ pub mod theme;
 pub mod widgets;
 
 pub use markdown::*;
+pub use reasoning::*;
 pub use render::*;
 pub use runner::*;
 pub use state::*;
@@ -915,6 +917,40 @@ mod tests {
             state.status_banner.as_ref().map(|(_, m)| m.as_str()),
             Some(format!("msg-{}", total - 1).as_str())
         );
+    }
+
+    #[test]
+    fn per_frame_event_drain_stops_at_first_visible_reply_text() {
+        let mut state = app_state();
+        state.apply_agent_event(AgentEvent::TurnStarted {
+            session_id: state.session_id.clone(),
+            turn: 1,
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        for delta in ["\n\n", "Hi", "!"] {
+            tx.try_send(AgentEvent::TextDelta {
+                delta: delta.to_owned(),
+            })
+            .unwrap();
+        }
+
+        let first = crate::runner::drain_events_bounded(
+            &mut state,
+            &mut rx,
+            crate::runner::MAX_EVENTS_PER_FRAME,
+        );
+        assert_eq!(first, 2);
+        assert!(state.visible_shown);
+        assert_eq!(state.streaming_text, "Hi");
+        assert!(!state.take_immediate_paint());
+
+        let second = crate::runner::drain_events_bounded(
+            &mut state,
+            &mut rx,
+            crate::runner::MAX_EVENTS_PER_FRAME,
+        );
+        assert_eq!(second, 1);
+        assert_eq!(state.streaming_text, "Hi!");
     }
 
     #[test]

@@ -442,11 +442,20 @@ pub(crate) async fn dispatch_action(
 }
 
 /// Drain at most `max_events` already-queued agent events into `state`.
+///
+/// Draining stops early after the first visible reply text of a turn or
+/// segment, leaving later deltas for the next frame so that first paint does
+/// not wait for the rest of the batch.  A paint request left by an event handled
+/// directly by the select branch also defers the whole batch by one frame.
 pub(crate) fn drain_events_bounded(
     state: &mut AppState,
     events: &mut TuiEventReceiver,
     max_events: usize,
 ) -> usize {
+    if state.take_immediate_paint() {
+        return 0;
+    }
+
     let mut drained = 0;
     while drained < max_events {
         let Ok(event) = events.try_recv() else {
@@ -454,6 +463,9 @@ pub(crate) fn drain_events_bounded(
         };
         state.apply_agent_event(event);
         drained += 1;
+        if state.take_immediate_paint() {
+            break;
+        }
     }
     drained
 }

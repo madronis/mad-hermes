@@ -13,6 +13,13 @@
 //! that limit.  [`PrefixStableStreamer::flush`] drains the final partial chunk
 //! at end of turn.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+
 /// Telegram's per-message character limit.
 pub const TELEGRAM_MAX_CHARS: usize = 4_096;
 
@@ -21,6 +28,179 @@ pub const DISCORD_MAX_CHARS: usize = 2_000;
 
 /// Slack's per-message character limit.
 pub const SLACK_MAX_CHARS: usize = 3_000;
+
+/// Default interval between stream-drain polls.
+pub const STREAM_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// One ordered drain of queued stream chunks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamDrainBatch {
+    /// Chunks drained in producer order.
+    pub chunks: Vec<String>,
+    /// Whether this drain reached the completion sentinel.
+    pub finished: bool,
+}
+
+/// Queue and wake state shared by a stream's producer and drain loop.
+#[derive(Debug, Default)]
+struct StreamDrainState {
+    items: VecDeque<StreamDrainItem>,
+    done_queued: bool,
+}
+
+/// A queued stream chunk or the turn's completion sentinel.
+#[derive(Debug)]
+enum StreamDrainItem {
+    Chunk(String),
+    Finish,
+}
+
+/// Coordinates a producer's streamed chunks with an async drain loop.
+///
+/// Appending a chunk leaves the drain loop on its normal poll cadence.
+/// [`Self::finish`] publishes the completion sentinel and wakes the loop
+/// immediately, so the turn's terminal frame never waits out a full
+/// [`Self::poll_interval`].  The wake is consumed by the next tick; a loop that
+/// had to keep polling for another queued item sleeps again rather than
+/// spinning.
+#[derive(Debug)]
+pub struct StreamDrainController {
+    state: Mutex<StreamDrainState>,
+    wake_pending: AtomicBool,
+    wake: Notify,
+    poll_interval: Duration,
+}
+
+impl StreamDrainController {
+    /// Creates a controller using [`STREAM_DRAIN_POLL_INTERVAL`].
+    pub fn new() -> Self {
+        Self::with_poll_interval(STREAM_DRAIN_POLL_INTERVAL)
+    }
+
+    /// Creates a controller with a custom poll interval.
+    pub fn with_poll_interval(poll_interval: Duration) -> Self {
+        Self {
+            state: Mutex::new(StreamDrainState::default()),
+            wake_pending: AtomicBool::new(false),
+            wake: Notify::new(),
+            poll_interval,
+        }
+    }
+
+    /// Poll interval between drains when no completion wake is pending.
+    pub fn poll_interval(&self) -> Duration {
+        self.poll_interval
+    }
+
+    /// Queues a producer chunk without waking the drain loop.
+    ///
+    /// Empty chunks are ignored, matching the agent callback's own empty-delta
+    /// suppression.
+    pub fn push(&self, chunk: impl Into<String>) {
+        let chunk = chunk.into();
+        if chunk.is_empty() {
+            return;
+        }
+        self.lock_state()
+            .items
+            .push_back(StreamDrainItem::Chunk(chunk));
+    }
+
+    /// Queues the completion sentinel and wakes a waiting drain tick.
+    ///
+    /// The sentinel is marked queued before it becomes visible to the drain
+    /// loop.  Repeated calls are idempotent until the sentinel is drained.
+    pub fn finish(&self) {
+        let queued = {
+            let mut state = self.lock_state();
+            if state.done_queued {
+                false
+            } else {
+                state.done_queued = true;
+                state.items.push_back(StreamDrainItem::Finish);
+                true
+            }
+        };
+        if queued {
+            self.wake_pending.store(true, Ordering::Release);
+            self.wake.notify_waiters();
+        }
+    }
+
+    /// Drains queued chunks in order until the completion sentinel or empty.
+    ///
+    /// The batch reports `finished` only when the sentinel itself was reached;
+    /// items queued behind a sentinel are left for a later turn.
+    pub fn drain(&self) -> StreamDrainBatch {
+        let mut state = self.lock_state();
+        let mut batch = StreamDrainBatch::default();
+        while let Some(item) = state.items.pop_front() {
+            match item {
+                StreamDrainItem::Chunk(chunk) => batch.chunks.push(chunk),
+                StreamDrainItem::Finish => {
+                    state.done_queued = false;
+                    batch.finished = true;
+                    break;
+                }
+            }
+        }
+        batch
+    }
+
+    /// Waits for the next drain tick, or returns immediately when work is due.
+    ///
+    /// `finish()` cuts the sleep short.  The wake is consumed so a polling loop
+    /// that cannot terminate this pass sleeps on its next tick instead of
+    /// spinning.  While the completion sentinel is queued behind other items,
+    /// the tick always yields once rather than sleeping before reaching it.
+    pub async fn wait_for_tick(&self) {
+        let notified = self.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let finish_sentinel_queued = {
+            let state = self.lock_state();
+            state.done_queued && !state.items.is_empty()
+        };
+        if finish_sentinel_queued {
+            // Always yield: a stale flag with no queued sentinel falls through
+            // to the wake wait instead of becoming a no-sleep spin.
+            self.wake_pending.store(false, Ordering::Release);
+            tokio::task::yield_now().await;
+            return;
+        }
+
+        if self.wake_pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+
+        tokio::select! {
+            () = &mut notified => {}
+            () = tokio::time::sleep(self.poll_interval) => {}
+        }
+        self.wake_pending.store(false, Ordering::Release);
+    }
+
+    /// Clears all queued items and wake state for a reused turn.
+    pub fn reset(&self) {
+        let mut state = self.lock_state();
+        state.items.clear();
+        state.done_queued = false;
+        drop(state);
+        self.wake_pending.store(false, Ordering::Release);
+    }
+
+    /// Locks the queue, recovering its state after a producer panic.
+    fn lock_state(&self) -> MutexGuard<'_, StreamDrainState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Default for StreamDrainController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Streaming chunker with a monotonic, append-only delivery contract.
 #[derive(Debug, Clone)]
@@ -314,5 +494,130 @@ mod tests {
         assert!(stream.seal_before_follow_up(3).is_some());
         assert_eq!(stream.seal_before_follow_up(4), None);
         assert_eq!(stream.current_segment(), 4);
+    }
+
+    #[test]
+    fn drain_preserves_order_and_stops_at_the_completion_sentinel() {
+        let controller = StreamDrainController::new();
+        controller.push("first");
+        controller.push("second");
+        controller.finish();
+        controller.push("next turn");
+
+        let batch = controller.drain();
+        assert_eq!(
+            batch,
+            StreamDrainBatch {
+                chunks: vec!["first".to_owned(), "second".to_owned()],
+                finished: true,
+            }
+        );
+
+        let trailing = controller.drain();
+        assert_eq!(trailing.chunks, vec!["next turn".to_owned()]);
+        assert!(!trailing.finished);
+    }
+
+    #[tokio::test]
+    async fn finish_wakes_a_registered_tick_without_timer_progress() {
+        let controller =
+            StreamDrainController::with_poll_interval(STREAM_DRAIN_POLL_INTERVAL * 10_000);
+        let mut tick = Box::pin(controller.wait_for_tick());
+        assert!(matches!(
+            futures_util::poll!(tick.as_mut()),
+            std::task::Poll::Pending
+        ));
+
+        controller.finish();
+        assert!(matches!(
+            futures_util::poll!(tick.as_mut()),
+            std::task::Poll::Ready(())
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_consumed_finish_wake_does_not_spin_the_next_tick() {
+        let controller =
+            StreamDrainController::with_poll_interval(STREAM_DRAIN_POLL_INTERVAL * 10_000);
+        controller.finish();
+        let batch = controller.drain();
+        assert!(batch.finished);
+
+        let mut woken = Box::pin(controller.wait_for_tick());
+        assert!(matches!(
+            futures_util::poll!(woken.as_mut()),
+            std::task::Poll::Ready(())
+        ));
+
+        let mut next = Box::pin(controller.wait_for_tick());
+        assert!(matches!(
+            futures_util::poll!(next.as_mut()),
+            std::task::Poll::Pending
+        ));
+    }
+
+    #[tokio::test]
+    async fn sentinel_queued_behind_work_yields_then_returns_to_the_drain() {
+        let controller =
+            StreamDrainController::with_poll_interval(STREAM_DRAIN_POLL_INTERVAL * 10_000);
+        controller.push("first");
+        controller.finish();
+
+        let mut tick = Box::pin(controller.wait_for_tick());
+        assert!(matches!(
+            futures_util::poll!(tick.as_mut()),
+            std::task::Poll::Pending
+        ));
+        assert!(matches!(
+            futures_util::poll!(tick.as_mut()),
+            std::task::Poll::Ready(())
+        ));
+
+        let batch = controller.drain();
+        assert_eq!(batch.chunks, vec!["first".to_owned()]);
+        assert!(batch.finished);
+    }
+
+    #[tokio::test]
+    async fn a_stale_done_flag_without_a_sentinel_waits_instead_of_spinning() {
+        let controller =
+            StreamDrainController::with_poll_interval(STREAM_DRAIN_POLL_INTERVAL * 10_000);
+        controller.lock_state().done_queued = true;
+
+        let mut tick = Box::pin(controller.wait_for_tick());
+        assert!(matches!(
+            futures_util::poll!(tick.as_mut()),
+            std::task::Poll::Pending
+        ));
+        assert!(matches!(
+            futures_util::poll!(tick.as_mut()),
+            std::task::Poll::Pending
+        ));
+    }
+
+    #[tokio::test]
+    async fn reset_clears_reused_turn_state_and_wake() {
+        let controller =
+            StreamDrainController::with_poll_interval(STREAM_DRAIN_POLL_INTERVAL * 10_000);
+        controller.push("old");
+        controller.finish();
+        controller.reset();
+
+        let batch = controller.drain();
+        assert_eq!(batch.chunks, Vec::<String>::new());
+        assert!(!batch.finished);
+
+        let mut idle = Box::pin(controller.wait_for_tick());
+        assert!(matches!(
+            futures_util::poll!(idle.as_mut()),
+            std::task::Poll::Pending
+        ));
+        drop(idle);
+
+        controller.push("new");
+        controller.finish();
+        let batch = controller.drain();
+        assert_eq!(batch.chunks, vec!["new".to_owned()]);
+        assert!(batch.finished);
     }
 }
