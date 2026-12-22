@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use hermes_core::types::ToolFailureStatus;
 use hermes_core::{
     AgentEvent, ApprovalAudience, ApprovalChoice, ApprovalMode, HermesConfig, HermesError,
     HermesHome, HermesResult, Message, Role, STEER_DISPLAY_KIND, SecretScope, SessionId,
@@ -2785,7 +2786,9 @@ impl AIAgent {
         Ok(())
     }
 
-    /// Load session messages, ensuring index 0 holds the byte-stable system prompt.
+    /// Load session messages, ensuring index 0 holds the byte-stable system prompt
+    /// and every declared tool call has exactly one result before the next
+    /// provider request.
     fn load_or_init_messages(&self, session_id: &SessionId) -> HermesResult<Vec<Message>> {
         let mut messages = self.store.load_messages(session_id)?;
         if messages.is_empty() {
@@ -2806,7 +2809,42 @@ impl AIAgent {
             )?;
             messages = repaired;
         }
+        let (repaired, changed) = repair_tool_call_pairing(&messages);
+        if changed {
+            self.persist_repaired_tool_calls(session_id, &messages, &repaired)?;
+            messages = repaired;
+        }
         Ok(messages)
+    }
+
+    /// Persist an orphaned-tool-call repair before its provider request.
+    ///
+    /// A trailing repair is append-only and leaves every existing row
+    /// untouched. Repairs that insert earlier in the transcript use the same
+    /// transactional replacement path as compaction so the repaired rows commit
+    /// atomically.
+    fn persist_repaired_tool_calls(
+        &self,
+        session_id: &SessionId,
+        original: &[Message],
+        repaired: &[Message],
+    ) -> HermesResult<()> {
+        let append_only = repaired.len() >= original.len()
+            && original
+                .iter()
+                .zip(repaired.iter())
+                .all(|(stored, wanted)| stored == wanted);
+        if append_only {
+            for message in &repaired[original.len()..] {
+                self.store.append_message(session_id, message)?;
+            }
+            return Ok(());
+        }
+        self.store.replace_messages_compressed(
+            session_id,
+            repaired,
+            "repaired interrupted tool calls before provider request",
+        )
     }
 
     /// Render the canonical system prompt for a new session.
@@ -3680,7 +3718,7 @@ impl AIAgent {
                 .await;
                 return Err(error);
             }
-            Err(error) => ToolResult::err(error.to_string()),
+            Err(error) => tool_result_from_error(&error),
         };
         let ok = !result.is_error;
         // Structured delegation JSON stays machine-readable JSON, but it is
@@ -3700,6 +3738,7 @@ impl AIAgent {
             }
             None => Redactor::redact_text(&result.output, Some(self.secrets.as_ref())),
         };
+        let model_output = format_tool_result_for_model(&result, &output);
         if !self.interceptors.is_empty() {
             let mut metadata = result.metadata;
             redact_json_value(&mut metadata, Some(self.secrets.as_ref()));
@@ -3725,7 +3764,7 @@ impl AIAgent {
                 preview: truncate_head_tail(&output, 240),
             },
         );
-        let message = Message::tool_result(call.id.clone(), call.name.clone(), output);
+        let message = Message::tool_result(call.id.clone(), call.name.clone(), model_output);
         Ok((message, ok))
     }
 
@@ -3869,7 +3908,7 @@ impl AIAgent {
                 )
                 .await
             }
-            ApprovalDecision::Deny { reason, risk } => Ok(ToolResult::err(format!(
+            ApprovalDecision::Deny { reason, risk } => Ok(denied_tool_result(format!(
                 "Tool '{}' denied at {risk:?} risk: {reason}",
                 call.name
             ))),
@@ -3911,7 +3950,7 @@ impl AIAgent {
             return Ok(self.preapproved_refusal(session_id, call, prepared));
         }
         if self.approval_handler.is_automated() {
-            return Ok(ToolResult::err(no_human_message(policy)));
+            return Ok(denied_tool_result(no_human_message(policy)));
         }
 
         let reason = format!("approvals.tools: '{policy}' asks before every run");
@@ -3949,7 +3988,7 @@ impl AIAgent {
                 self.approve_tool_for_session(session_id, pattern_key);
             }
             ApprovalChoice::Deny => {
-                return Ok(ToolResult::err(format!(
+                return Ok(denied_tool_result(format!(
                     "BLOCKED: '{policy}' was not approved (approvals.tools: ask)."
                 )));
             }
@@ -4035,7 +4074,7 @@ impl AIAgent {
                 prepared.is_some(),
             ),
             ApprovalChoice::Deny => {
-                return Ok(ToolResult::err(format!(
+                return Ok(denied_tool_result(format!(
                     "Tool '{}' denied by operator at {risk:?} risk: {reason}",
                     call.name
                 )));
@@ -4087,7 +4126,7 @@ impl AIAgent {
             &target,
             Some(self.secrets.as_ref()),
         ) else {
-            return ToolResult::err(
+            return denied_tool_result(
                 "BLOCKED: this chat runs only preapproved actions; the action was skipped without asking.",
             );
         };
@@ -4100,7 +4139,7 @@ impl AIAgent {
                 ),
             },
         );
-        ToolResult::err(refusal)
+        denied_tool_result(refusal)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4657,6 +4696,166 @@ impl TerminalBackend for NullTerminal {
             timed_out: false,
             duration_ms: 0,
         })
+    }
+}
+
+/// Tool output persisted when a turn stops after declaring calls without
+/// recording every result.
+const INTERRUPTED_TOOL_OUTPUT: &str = "Tool execution was interrupted before completing.";
+
+/// Return whether tool metadata marks a deadline failure.
+fn tool_metadata_timeout(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("timed_out")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || metadata
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|state| state == "timed_out")
+        || metadata
+            .get("error_kind")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind == "timeout")
+        || metadata
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind == "timeout")
+}
+
+/// Return whether tool metadata marks an approval or policy denial.
+fn tool_metadata_denied(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("denied")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || metadata
+            .get("error_kind")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind == "denied")
+        || metadata
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind == "denied")
+}
+
+/// Classify a failed [`ToolResult`] for the model-visible status header.
+fn tool_failure_status(result: &ToolResult) -> Option<ToolFailureStatus> {
+    if !result.is_error {
+        return None;
+    }
+    if tool_metadata_timeout(&result.metadata) {
+        return Some(ToolFailureStatus::Timeout);
+    }
+    if tool_metadata_denied(&result.metadata) {
+        return Some(ToolFailureStatus::Denied);
+    }
+    let output = result.output.to_ascii_lowercase();
+    if output.contains("denied")
+        || output.contains("not approved")
+        || output.contains("blocked:")
+        || output.contains("preapproved actions")
+    {
+        return Some(ToolFailureStatus::Denied);
+    }
+    if output.contains("timed out") || output.contains("timeout") {
+        return Some(ToolFailureStatus::Timeout);
+    }
+    Some(ToolFailureStatus::Error)
+}
+
+/// Build the exact text sent to the model for one tool result.
+///
+/// Successful output is returned byte-for-byte unchanged. Failed output gains
+/// one deterministic status header so the model can distinguish a normal
+/// failure from a timeout or approval denial.
+fn format_tool_result_for_model(result: &ToolResult, output: &str) -> String {
+    tool_failure_status(result)
+        .map_or_else(|| output.to_owned(), |status| status.format_output(output))
+}
+
+/// Build a failed tool result retaining the transport error kind.
+fn tool_result_from_error(error: &HermesError) -> ToolResult {
+    let metadata = match error {
+        HermesError::Timeout(_) => serde_json::json!({"error_kind": "timeout"}),
+        _ => serde_json::Value::Null,
+    };
+    ToolResult {
+        output: error.to_string(),
+        is_error: true,
+        metadata,
+    }
+}
+
+/// Build an approval or policy refusal with denial metadata.
+fn denied_tool_result(output: impl Into<String>) -> ToolResult {
+    ToolResult {
+        output: output.into(),
+        is_error: true,
+        metadata: serde_json::json!({"error_kind": "denied"}),
+    }
+}
+
+/// Repair assistant tool-call batches that lack one result per call.
+///
+/// Contiguous `Role::Tool` rows following an assistant message belong to that
+/// message's batch. Results are emitted in declared call order, missing calls
+/// receive [`INTERRUPTED_TOOL_OUTPUT`], and duplicate or unmatched rows in the
+/// batch are dropped. A batch that only needs reordering is still reported as
+/// changed so the repaired order is persisted and sent to the provider.
+/// Non-tool messages keep their original relative order.
+fn repair_tool_call_pairing(messages: &[Message]) -> (Vec<Message>, bool) {
+    let mut repaired = Vec::with_capacity(messages.len());
+    let mut changed = false;
+    let mut index = 0usize;
+    while index < messages.len() {
+        let message = &messages[index];
+        repaired.push(message.clone());
+        if message.role != Role::Assistant || message.tool_calls.is_empty() {
+            index = index.saturating_add(1);
+            continue;
+        }
+        let mut run_end = index.saturating_add(1);
+        while run_end < messages.len() && messages[run_end].role == Role::Tool {
+            run_end = run_end.saturating_add(1);
+        }
+        let results = &messages[index.saturating_add(1)..run_end];
+        let mut used = vec![false; results.len()];
+        let mut emitted_result_indices = Vec::with_capacity(message.tool_calls.len());
+        for call in &message.tool_calls {
+            let matched = results.iter().enumerate().position(|(offset, result)| {
+                !used[offset] && result.tool_call_id.as_deref() == Some(call.id.as_str())
+            });
+            if let Some(offset) = matched {
+                used[offset] = true;
+                emitted_result_indices.push(offset);
+                repaired.push(results[offset].clone());
+            } else {
+                let mut synthetic = Message::tool_result(
+                    call.id.clone(),
+                    call.name.clone(),
+                    INTERRUPTED_TOOL_OUTPUT,
+                );
+                synthetic.ensure_uid();
+                repaired.push(synthetic);
+                changed = true;
+            }
+        }
+        // A complete batch whose rows arrived out of declared-call order still
+        // needs to be emitted as the repaired transcript, even though every
+        // result matched exactly once.
+        if emitted_result_indices.iter().copied().ne(0..results.len()) {
+            changed = true;
+        }
+        if used.iter().any(|used| !*used) {
+            changed = true;
+        }
+        index = run_end;
+    }
+    if changed {
+        (repaired, true)
+    } else {
+        (messages.to_vec(), false)
     }
 }
 
@@ -5344,7 +5543,7 @@ fn reject_oversized_delegate_schema(call: &mut ToolCall) -> Option<Message> {
     Some(Message::tool_result(
         call.id.clone(),
         call.name.clone(),
-        error.to_string(),
+        ToolFailureStatus::Error.format_output(&error.to_string()),
     ))
 }
 
@@ -5628,11 +5827,12 @@ mod tests {
 
     use super::{
         AIAgent, AgentConfig, AllowAllApprovalHandler, ApprovalDecision, ApprovalHandler,
-        BoundedSessionMap, MAX_APPROVED_TOOLS_PER_SESSION, MAX_STEERING_BYTES,
-        MAX_STEERING_PER_SESSION, MAX_STEERING_SESSIONS, MAX_TOOL_CALLS_PER_RESPONSE,
-        MAX_TRACKED_APPROVAL_SESSIONS, NullTerminal, SteerOrigin, ToolCall, TurnAnchor,
-        TurnAnchorSnapshot, approval_pattern_for_call, capture_failed_turn_notice,
-        capture_turn_anchor_snapshot, connector_session_grant_key, format_turn_failed_error,
+        BoundedSessionMap, INTERRUPTED_TOOL_OUTPUT, MAX_APPROVED_TOOLS_PER_SESSION,
+        MAX_STEERING_BYTES, MAX_STEERING_PER_SESSION, MAX_STEERING_SESSIONS,
+        MAX_TOOL_CALLS_PER_RESPONSE, MAX_TRACKED_APPROVAL_SESSIONS, NullTerminal, SteerOrigin,
+        ToolCall, TurnAnchor, TurnAnchorSnapshot, approval_pattern_for_call,
+        capture_failed_turn_notice, capture_turn_anchor_snapshot, connector_session_grant_key,
+        format_tool_result_for_model, format_turn_failed_error, repair_tool_call_pairing,
         resolve_turn_anchor_index,
     };
 
@@ -7548,6 +7748,72 @@ mod tests {
         )
         .unwrap();
         (agent, dir)
+    }
+
+    fn agent_with_provider_handle(provider: Arc<dyn LlmProvider>) -> (AIAgent, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let home = HermesHome::new(dir.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let background = Arc::new(super::BackgroundProcessRegistry::new(&workspace));
+        let skills = Arc::new(super::SkillManager::new(&home, Vec::new()));
+        let agent = AIAgent::new(
+            AgentConfig {
+                config: HermesConfig::default(),
+                context_window: 32_768,
+                workspace_root: workspace,
+                home,
+            },
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(StateStore::open_in_memory().unwrap()),
+            skills,
+            Arc::new(SecretScope::in_memory()),
+            Arc::new(AllowAllApprovalHandler),
+            Arc::new(NullTerminal),
+            background,
+            Vec::new(),
+        )
+        .unwrap();
+        (agent, dir)
+    }
+
+    fn assert_provider_safe_tool_sequence(messages: &[Message]) {
+        assert_eq!(
+            messages.first().map(|message| message.role),
+            Some(Role::System),
+            "index 0 must hold the system prompt"
+        );
+        let mut index = 0usize;
+        while index < messages.len() {
+            let message = &messages[index];
+            if message.role == Role::Assistant && !message.tool_calls.is_empty() {
+                for (offset, call) in message.tool_calls.iter().enumerate() {
+                    let result_index = index.saturating_add(1).saturating_add(offset);
+                    let result = messages
+                        .get(result_index)
+                        .unwrap_or_else(|| panic!("missing tool result at {result_index}"));
+                    assert_eq!(result.role, Role::Tool, "tool result at {result_index}");
+                    assert_eq!(
+                        result.tool_call_id.as_deref(),
+                        Some(call.id.as_str()),
+                        "tool result id at {result_index}"
+                    );
+                    assert_eq!(
+                        result.name.as_deref(),
+                        Some(call.name.as_str()),
+                        "tool result name at {result_index}"
+                    );
+                }
+                index = index
+                    .saturating_add(1)
+                    .saturating_add(message.tool_calls.len());
+            } else {
+                assert_ne!(message.role, Role::Tool, "stray tool result at {index}");
+                index = index.saturating_add(1);
+            }
+        }
     }
 
     fn live_approval_agent(
@@ -9863,6 +10129,220 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_single_tool_call_is_repaired_before_provider_request() {
+        let call = ToolCall {
+            id: "lost-single".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: serde_json::json!({"path": "notes.txt"}),
+        };
+        let provider = Arc::new(MockProvider::new(vec![stop_response()]));
+        let provider_handle: Arc<dyn LlmProvider> = provider.clone();
+        let (agent, _directory) = agent_with_provider_handle(provider_handle);
+        let session = agent.new_session("orphan single", "test").unwrap();
+        let system_before = agent.store.load_messages(&session.id).unwrap()[0].clone();
+        let mut assistant = Message::assistant("calling", None, vec![call.clone()]);
+        assistant.ensure_uid();
+        agent.store.append_message(&session.id, &assistant).unwrap();
+
+        agent
+            .run_turn(&session.id, "continue", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].messages[0], system_before);
+        assert_provider_safe_tool_sequence(&requests[0].messages);
+
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        let results: Vec<&Message> = stored
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].tool_call_id.as_deref(), Some(call.id.as_str()));
+        assert_eq!(results[0].name.as_deref(), Some(call.name.as_str()));
+        assert_eq!(results[0].content, INTERRUPTED_TOOL_OUTPUT);
+    }
+
+    #[tokio::test]
+    async fn interrupted_multi_tool_call_is_repaired_in_call_order_and_continues() {
+        let calls = [
+            ToolCall {
+                id: "partial-call".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!({"path": "one.txt"}),
+            },
+            ToolCall {
+                id: "missing-call".to_owned(),
+                name: "search_files".to_owned(),
+                arguments: serde_json::json!({"pattern": "needle"}),
+            },
+        ];
+        let provider = Arc::new(MockProvider::new(vec![stop_response(), stop_response()]));
+        let provider_handle: Arc<dyn LlmProvider> = provider.clone();
+        let (agent, _directory) = agent_with_provider_handle(provider_handle);
+        let session = agent.new_session("orphan multi", "test").unwrap();
+        let system_before = agent.store.load_messages(&session.id).unwrap()[0].clone();
+        let mut assistant = Message::assistant("calling both", None, calls.to_vec());
+        assistant.ensure_uid();
+        agent.store.append_message(&session.id, &assistant).unwrap();
+        let mut partial = Message::tool_result(
+            calls[0].id.clone(),
+            calls[0].name.clone(),
+            "first result completed",
+        );
+        partial.ensure_uid();
+        agent.store.append_message(&session.id, &partial).unwrap();
+
+        agent
+            .run_turn(&session.id, "continue", watch::channel(false).1)
+            .await
+            .unwrap();
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].messages[0], system_before);
+        assert_provider_safe_tool_sequence(&requests[0].messages);
+
+        agent
+            .run_turn(&session.id, "again", watch::channel(false).1)
+            .await
+            .unwrap();
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].messages[0], system_before);
+        assert_provider_safe_tool_sequence(&requests[1].messages);
+
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        let results: Vec<&Message> = stored
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].content, "first result completed");
+        assert_eq!(
+            results[0].tool_call_id.as_deref(),
+            Some(calls[0].id.as_str())
+        );
+        assert_eq!(results[1].content, INTERRUPTED_TOOL_OUTPUT);
+        assert_eq!(
+            results[1].tool_call_id.as_deref(),
+            Some(calls[1].id.as_str())
+        );
+    }
+
+    #[test]
+    fn repair_tool_call_pairing_orders_results_and_drops_duplicates() {
+        let calls = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| ToolCall {
+                id: id.to_owned(),
+                name: format!("tool-{id}"),
+                arguments: serde_json::json!({}),
+            })
+            .collect();
+        let messages = vec![
+            Message::system("SYSTEM"),
+            Message::assistant("batch", None, calls),
+            Message::tool_result("c", "tool-c", "third"),
+            Message::tool_result("a", "tool-a", "first"),
+            Message::tool_result("a", "tool-a", "duplicate"),
+        ];
+        let (repaired, changed) = repair_tool_call_pairing(&messages);
+        assert!(changed);
+        assert_eq!(repaired[0], messages[0]);
+        assert_eq!(repaired.len(), 5);
+        let result_ids: Vec<&str> = repaired[2..]
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(result_ids, ["a", "b", "c"]);
+        assert_eq!(repaired[2].content, "first");
+        assert_eq!(repaired[3].content, INTERRUPTED_TOOL_OUTPUT);
+        assert_eq!(repaired[4].content, "third");
+    }
+
+    #[test]
+    fn repair_tool_call_pairing_marks_reorder_only_batches_changed() {
+        let calls = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| ToolCall {
+                id: id.to_owned(),
+                name: format!("tool-{id}"),
+                arguments: serde_json::json!({}),
+            })
+            .collect();
+        let messages = vec![
+            Message::system("SYSTEM"),
+            Message::assistant("batch", None, calls),
+            Message::tool_result("b", "tool-b", "second"),
+            Message::tool_result("c", "tool-c", "third"),
+            Message::tool_result("a", "tool-a", "first"),
+        ];
+        let (repaired, changed) = repair_tool_call_pairing(&messages);
+        assert!(changed);
+        assert_eq!(repaired.len(), messages.len());
+        assert_eq!(repaired[0], messages[0]);
+        assert_eq!(repaired[1], messages[1]);
+        let result_ids: Vec<&str> = repaired[2..]
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(result_ids, ["a", "b", "c"]);
+        let contents: Vec<&str> = repaired[2..]
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, ["first", "second", "third"]);
+        assert_ne!(&repaired[2..], &messages[2..]);
+    }
+
+    #[test]
+    fn failed_tool_outputs_receive_exact_status_headers_and_success_is_unchanged() {
+        let failed = ToolResult::err("command exited 1");
+        assert_eq!(
+            format_tool_result_for_model(&failed, &failed.output),
+            "[tool status: error]\ncommand exited 1"
+        );
+        let timeout = ToolResult {
+            output: "deadline reached".to_owned(),
+            is_error: true,
+            metadata: serde_json::json!({"timed_out": true}),
+        };
+        assert_eq!(
+            format_tool_result_for_model(&timeout, &timeout.output),
+            "[tool status: timeout]\ndeadline reached"
+        );
+        let transport_timeout = super::tool_result_from_error(&HermesError::Timeout(
+            "provider hook deadline".to_owned(),
+        ));
+        assert_eq!(
+            format_tool_result_for_model(&transport_timeout, &transport_timeout.output),
+            format!("[tool status: timeout]\n{}", transport_timeout.output)
+        );
+        let denied = ToolResult {
+            output: "operator refused".to_owned(),
+            is_error: true,
+            metadata: serde_json::json!({"error_kind": "denied"}),
+        };
+        assert_eq!(
+            format_tool_result_for_model(&denied, &denied.output),
+            "[tool status: denied]\noperator refused"
+        );
+        let denied_text = ToolResult::err("Tool 'terminal' denied at High risk: no");
+        assert_eq!(
+            format_tool_result_for_model(&denied_text, &denied_text.output),
+            "[tool status: denied]\nTool 'terminal' denied at High risk: no"
+        );
+        let success = ToolResult::ok("[tool status: denied]\nthis is ordinary output");
+        let success_output = success.output.clone();
+        assert_eq!(
+            format_tool_result_for_model(&success, &success.output),
+            success_output
+        );
+    }
+
+    #[tokio::test]
     async fn completion_forwards_configured_limits_and_reasoning() {
         let dir = tempdir().unwrap();
         let home = HermesHome::new(dir.path().join("home"), "default").unwrap();
@@ -10166,6 +10646,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn compact_session_rejects_active_turn_cancelled_and_missing_session_and_compacts_long_history()
      {
         let mut config = HermesConfig::default();
@@ -10219,7 +10700,12 @@ mod tests {
         let mut events = agent.subscribe_session(session.id.clone());
         agent
             .store
-            .append_message(&session.id, &Message::user("only one turn"))
+            .append_message(
+                &session.id,
+                &Message::user(
+                    "Only one turn so far: this session was created to exercise the manual compaction path, the store holds nothing beyond the system prompt and this request, and the reviewer expects the compaction to leave the short transcript untouched because there are no older turns available to summarize. The check runs before any provider call is attempted, so the guard can be observed without a model in the loop, and the recorded outcome keeps the original messages byte for byte. The request also recorded what should happen once the session grows: the appended history must cross the reduction checks, the retained boundary must keep the most recent request verbatim, and the emitted event must report the message counts before and after the pass. I kept those expectations beside the reproduction command so the next reviewer can extend the session without rereading the original review. The notes also confirmed that a session with a single user turn never reaches the summarization path at all, which keeps the short-transcript guard observable without any fixture beyond this request.",
+                ),
+            )
             .unwrap();
         let before_short = agent.store.load_messages(&session.id).unwrap();
         let short = agent
@@ -10238,12 +10724,23 @@ mod tests {
                 .store
                 .append_message(
                     &session.id,
-                    &Message::assistant(format!("a-{idx}"), None, Vec::new()),
+                    &Message::assistant(
+                        format!(
+                            "Recorded the {idx} assistant pass over the session history, confirmed the appended turns alternate roles as the store expects, and kept the payload long enough that a genuine compaction strictly reduces the estimated size of the transcript. Compared the rendered summary with the range it replaces, verified the system prompt is copied byte for byte, and left the remaining review notes beside the reproduction command so the next pass can continue from the same state without rerunning the earlier assertions. The pass also confirmed that the compacted output keeps the recent request ahead of the summary, that the emitted event carries the recorded message counts, and that the persisted copy matches the in-memory outcome exactly. The review closed with a confirmation that the retained boundary starts at the recorded user turn, that the older assistant turns fold into the summary envelope, and that a repeated compaction of the grown session still renders the same shape."
+                        ),
+                        None,
+                        Vec::new(),
+                    ),
                 )
                 .unwrap();
             agent
                 .store
-                .append_message(&session.id, &Message::user(format!("u-{idx}")))
+                .append_message(
+                    &session.id,
+                    &Message::user(format!(
+                        "Requested the {idx} compaction check after reviewing the appended history, confirmed the retained boundary keeps the most recent request verbatim ahead of the summary, and asked for the older turns to be summarized once the estimated size clearly drops. Compared the compacted transcript with the original, kept the event ordering intact for the subscriber, and left the open questions beside the fixture so the reviewer can compare both states directly. The request also listed the guards that must hold during the pass: an active turn still rejects the call, a missing session still fails the lookup, and a cancelled watcher still aborts before any provider request is attempted. The follow-up notes recorded the expected message counts for the compacted session, asked for the store copy to stay identical to the returned outcome, and kept the remaining review questions beside the reproduction command for the next reviewer."
+                    )),
+                )
                 .unwrap();
         }
         let outcome = agent
@@ -10272,12 +10769,23 @@ mod tests {
                 .store
                 .append_message(
                     &session.id,
-                    &Message::assistant(format!("a-{idx}"), None, Vec::new()),
+                    &Message::assistant(
+                        format!(
+                            "Recorded the {idx} assistant pass over the session history, confirmed the appended turns alternate roles as the store expects, and kept the payload long enough that a genuine compaction strictly reduces the estimated size of the transcript. Compared the rendered summary with the range it replaces, verified the system prompt is copied byte for byte, and left the remaining review notes beside the reproduction command so the next pass can continue from the same state without rerunning the earlier assertions. The pass also confirmed that the compacted output keeps the recent request ahead of the summary, that the emitted event carries the recorded message counts, and that the persisted copy matches the in-memory outcome exactly. The review closed with a confirmation that the retained boundary starts at the recorded user turn, that the older assistant turns fold into the summary envelope, and that a repeated compaction of the grown session still renders the same shape."
+                        ),
+                        None,
+                        Vec::new(),
+                    ),
                 )
                 .unwrap();
             agent
                 .store
-                .append_message(&session.id, &Message::user(format!("u-{idx}")))
+                .append_message(
+                    &session.id,
+                    &Message::user(format!(
+                        "Requested the {idx} compaction check after reviewing the appended history, confirmed the retained boundary keeps the most recent request verbatim ahead of the summary, and asked for the older turns to be summarized once the estimated size clearly drops. Compared the compacted transcript with the original, kept the event ordering intact for the subscriber, and left the open questions beside the fixture so the reviewer can compare both states directly. The request also listed the guards that must hold during the pass: an active turn still rejects the call, a missing session still fails the lookup, and a cancelled watcher still aborts before any provider request is attempted. The follow-up notes recorded the expected message counts for the compacted session, asked for the store copy to stay identical to the returned outcome, and kept the remaining review questions beside the reproduction command for the next reviewer."
+                    )),
+                )
                 .unwrap();
         }
         let racing = agent.clone().with_compression_provider(
@@ -10333,12 +10841,21 @@ mod tests {
                 .store
                 .append_message(
                     &session.id,
-                    &Message::assistant(format!("older response {index}"), None, Vec::new()),
+                    &Message::assistant(
+                        "Reviewed the recorded automation state for this profile, confirmed the active entry still matches the session that owns it, and noted which fields the carry block must preserve across a manual compaction. Compared the on-disk records with the embedded fallback text, kept the rendering format unchanged, and left the cleared entries out of the active set as the review checklist requires. Walked the surrounding collection code a second time, verified that only readable state files contribute records, and recorded the open questions for the next reviewer so the comparison can happen without rerunning the full suite. The pass also confirmed that the rendered block stays idempotent when the same records are carried twice, and that the omitted-record note only appears when the budgets are actually reached. I left the observed ordering of the rendered records beside the fixture so the next pass can compare both outputs directly.",
+                        None,
+                        Vec::new(),
+                    ),
                 )
                 .unwrap();
             agent
                 .store
-                .append_message(&session.id, &Message::user(format!("request {index}")))
+                .append_message(
+                    &session.id,
+                    &Message::user(format!(
+                        "Checked the automation notes for the {index} request, confirmed the active goals still point at the right session, and asked for the retained records to stay pinned inside the compacted summary while the cleared ones are dropped. Compared the on-disk records with the embedded carry from the earlier pass, kept the helper signatures unchanged, and left the remaining review questions beside the reproduction command so the next pass can continue from the same state. Inspected the surrounding code paths once more, verified that the collection step treats unreadable state as absent rather than cleared, and recorded the observed ordering of the rendered records for a fair comparison. The request also asked for the compacted transcript to keep the recent turns verbatim, and for the generated summary to stay shorter than the range it replaces so the session never grows from a manual compaction."
+                    )),
+                )
                 .unwrap();
         }
 
@@ -10363,12 +10880,21 @@ mod tests {
                 .store
                 .append_message(
                     &session.id,
-                    &Message::assistant(format!("later response {index}"), None, Vec::new()),
+                    &Message::assistant(
+                        "Revisited the carried automation state after the goals file was removed, confirmed the embedded fallback still supplies the active record for this session, and noted that the cleared entries stay excluded from the rendered block. Compared the second compaction output with the first, kept exactly one carry block in the final transcript, and left the remaining review notes beside the fixture so the next pass can compare both outputs directly. Walked the collection path again, verified that the fallback only fires for families without readable state on disk, and recorded the open questions for the reviewer. The pass also confirmed that the rendered block stays balanced across the envelope delimiters, and that the second summary merges the earlier one instead of duplicating it. I kept the observed message counts beside the fixture so the next reviewer can confirm both compactions reduced the transcript.",
+                        None,
+                        Vec::new(),
+                    ),
                 )
                 .unwrap();
             agent
                 .store
-                .append_message(&session.id, &Message::user(format!("follow-up {index}")))
+                .append_message(
+                    &session.id,
+                    &Message::user(format!(
+                        "Followed up on the {index} review pass, confirmed the carried record still matches the session that originally wrote it, and asked for the embedded fallback to keep the active goal visible after the disk state disappears. Compared the rendered block with the recorded baseline, kept the envelope delimiters balanced, and left the remaining questions beside the reproduction command so the reviewer can continue without rerunning the earlier passes. Inspected the final transcript once more, verified the summary stays shorter than the range it replaced, and recorded the ordering of the retained turns for the next comparison. The follow-up also asked for the compacted output to keep the system prompt byte for byte, and for the retained recent turns to stay ahead of the merged summary exactly as the checklist records. I noted which assertions guard the single carry block so the next pass can rerun them without rebuilding the session by hand."
+                    )),
+                )
                 .unwrap();
         }
         let second = agent

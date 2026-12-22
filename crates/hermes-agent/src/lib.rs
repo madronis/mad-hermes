@@ -1577,8 +1577,14 @@ mod tests {
         let call = tool_call("call-pair", "read_file", serde_json::json!({"path": "x"}));
         let messages = vec![
             Message::system("SYSTEM BYTES"),
-            Message::user("oldest user"),
-            Message::assistant("oldest assistant", None, Vec::new()),
+            Message::user(
+                "Oldest user request: the reviewer asked for the deterministic compaction to summarize the earliest turns while keeping every tool call paired with its result, and the recorded expectations cover the retained boundary as well as the summary envelope. The request listed the fixtures that exercise the pairing rule, asked for the existing helper signatures to remain stable, and recorded the expected output for each fixture so later passes can compare results without rerunning the full suite. It also noted that the compaction must stay deterministic across repeated runs, that the system prompt is copied byte for byte, and that the retained recent turns keep their original ordering. The request closed with a short checklist for the reviewer: confirm the pair survives the boundary, confirm the summary envelope appears exactly once, and confirm a second run renders the same output.",
+            ),
+            Message::assistant(
+                "Oldest assistant reply: confirmed the pairing rule holds for every tool call in the retained range, summarized the earlier findings inside a single envelope, and kept the helper signatures unchanged for the next pass. The reply also recorded the observed message counts before and after the pass, noted that the estimated size strictly drops when the older turns are replaced, and left the remaining lint warnings documented beside the affected crate so the reviewer can compare both states directly. It closed with a short reminder that repeated compaction of the same transcript must render the same output, that the retained boundary starts at the recorded user turn, and that the tool result never separates from the assistant message that owns it.",
+                None,
+                Vec::new(),
+            ),
             Message::user("tool turn"),
             Message::assistant("", None, vec![call.clone()]),
             Message::tool_result(call.id.clone(), call.name.clone(), "tool output"),
@@ -1623,13 +1629,23 @@ mod tests {
         });
         let mut messages = vec![
             Message::system("EXACT SYSTEM PROMPT"),
-            Message::user("ancient one"),
-            Message::assistant("ancient reply", None, Vec::new()),
+            Message::user(
+                "Ancient request from the earliest turn: the reviewer asked for the compaction to preserve the system prompt byte for byte while summarizing everything below it, and the recorded expectations cover both the retained prompt and the shape of the generated summary. The turn also carried a short checklist of the properties that must survive compression, including the exact role alternation of the compacted transcript and the single summary envelope, so the later passes can compare outputs without reopening the original review. The request closed with a reminder that repeated compaction of the same history must render the same output, and that the retained recent turns keep their original ordering.",
+            ),
+            Message::assistant(
+                "Ancient reply from the earliest turn: confirmed the compaction copies the leading system prompt without re-rendering, summarized the remaining history inside a single envelope, and kept the retained recent turns exactly as they were recorded. The reply also recorded the observed message counts before and after the pass, noted that the estimated size strictly drops, and left the remaining lint warnings documented beside the affected crate for the next reviewer. It closed with a confirmation that the compacted transcript still starts with the same system message, which keeps the provider request valid for consumers that pin the prompt.",
+                None,
+                Vec::new(),
+            ),
         ];
         for index in 0..6 {
-            messages.push(Message::user(format!("history user {index}")));
+            messages.push(Message::user(format!(
+                "History request {index}: asked for another pass over the recorded fixtures, confirmed the pinned versions still match the lockfile, and kept the reproduction command beside the expected output so the comparison can happen without rerunning the whole suite. The request also listed the two warnings the linter raised about unused imports, asked for them to stay documented rather than silently dropped, and recorded the open questions for the next session."
+            )));
             messages.push(Message::assistant(
-                format!("history assistant {index}"),
+                format!(
+                    "History reply {index}: walked the checklist again, verified every assertion still guards the original behavior, and updated the reproduction notes with the crate names and line numbers that still warn about the deprecated configuration path. The reply kept the helper signatures unchanged, summarized the findings from the overnight build logs, and scheduled the remaining cleanup for after the current milestone so the recorded baseline stays stable."
+                ),
                 None,
                 Vec::new(),
             ));
@@ -1911,7 +1927,11 @@ mod tests {
         );
         for message in [
             Message::user("inspect the oversized result"),
-            Message::assistant("", None, vec![call.clone()]),
+            Message::assistant(
+                "The oversized tool result was inspected before the compaction gate: the read returned a single padded payload far beyond the configured byte limit, the marker recorded the original size so the pruned stub stays honest about what was removed, and the reviewer asked for the pruning to happen only after the threshold is crossed. The observation covered the store state before and after the pruning pass, confirmed the retained recent messages stay untouched while only the old oversized result is replaced, and recorded the compression record that the persist step writes for the session. The pass also verified that the pruned transcript still crosses the configured threshold after the oversized payload is replaced by its stub, which keeps the deterministic summarization engaged, and that the persisted output matches the in-memory copy exactly. The stub text was compared with the recorded expectation so the next reviewer can confirm the byte count without rerunning the oversized read, and the archived spill was left out of this pass because the fixture exercises the inline marker only. Finally, the review noted that the pruning report counts exactly one replaced message, that the byte savings match the recorded payload size, and that a second run of the same pass leaves the already pruned transcript unchanged. The recorded expectations also cover the compacted shape: the retained request stays ahead of the summary envelope, the recent assistant turns stay verbatim, and the persisted compression record carries the stable task tag so the listing step finds exactly one row for the session.",
+                None,
+                vec![call.clone()],
+            ),
             Message::tool_result(call.id, call.name, "x".repeat(20_000)),
             Message::assistant("continuing", None, Vec::new()),
             Message::assistant("latest", None, Vec::new()),
@@ -3519,11 +3539,19 @@ mod tests {
                 "read_file",
                 serde_json::json!({"path": format!("{index}.txt")}),
             );
-            messages.push(Message::assistant("", None, vec![call.clone()]));
+            messages.push(Message::assistant(
+                format!(
+                    "Called the read tool for the {index} fixture, inspected the returned rows against the recorded expectations, and kept the call paired with its result so the retained boundary never splits the two messages apart. The pass also compared the estimated size with the configured threshold, confirmed the single-turn tool loop still preserves the initial request ahead of the summary, and left the remaining review notes beside the reproduction command. The call kept its identifier through the store round trip, which lets the later boundary search find the owning assistant message without scanning the whole transcript."
+                ),
+                None,
+                vec![call.clone()],
+            ));
             messages.push(Message::tool_result(
                 call.id.clone(),
                 call.name.clone(),
-                format!("tool output {index}"),
+                format!(
+                    "Tool output {index}: the read returned the expected rows for the fixture, the delimiter handling matched the documented behavior, and the trailing notes recorded the observed line count for the next comparison. The result also confirmed that the paired call keeps its identifier through the compaction pass, that the retained boundary leaves the final pair untouched, and that the earlier pairs are folded into the summary once the threshold is crossed. The returned rows kept their original ordering, so the recorded expectations from the earlier session still apply without any reordering step."
+                ),
             ));
         }
         let compressor = ContextCompressor::new(hermes_core::CompressionConfig {
@@ -4004,10 +4032,24 @@ mod tests {
         let call = tool_call("call-c1", "read_file", serde_json::json!({"path": "a"}));
         let messages = vec![
             Message::system("SYSTEM"),
-            Message::user("original task"),
-            Message::assistant("step 1", None, vec![call.clone()]),
-            Message::tool_result(call.id, call.name, "output 1"),
-            Message::assistant("step 2", None, Vec::new()),
+            Message::user(
+                "Original task: exercise the compaction path that preserves the initial user request inside a single user turn so providers requiring strict role alternation never observe adjacent user messages. The request listed the fixtures that must keep passing, asked for the existing helper signatures to remain stable, and recorded the expected output for each fixture so later passes can compare results without rerunning the full suite. It also noted that the retained request must stay ahead of the compressed summary, and that the tool pair in the middle of the transcript must never be split by the retained boundary. The task closed with a reminder that the compacted transcript keeps the system prompt untouched and the recent turns verbatim, which keeps the provider request valid across the whole loop.",
+            ),
+            Message::assistant(
+                "Step one: read the fixture that drives the tool loop, compared the recorded token stream with the expected output, and recorded the delimiter that still diverges from the documented behavior. Updated the reproduction notes with the exact command and the relevant crate paths so the next attempt starts from the same state, confirmed the helper signatures stayed unchanged, and left the remaining warnings documented beside the fixture for the next reviewer to inspect. The step also confirmed that the tool call stays paired with its result across the store round trip, which keeps the later compaction boundary honest when it searches for the owning assistant message.",
+                None,
+                vec![call.clone()],
+            ),
+            Message::tool_result(
+                call.id,
+                call.name,
+                "Tool output: the read returned the fixture contents with the expected header, the divergent delimiter appeared exactly where the earlier review recorded it, and the trailing notes matched the reproduction command from the previous pass. The output also listed the nearby fixtures that share the same delimiter, which keeps the comparison fair when the next pass reruns the focused set, and it closed with the observed line count for a quick sanity check. The returned rows kept their original ordering, so the recorded expectations from the earlier session still apply without any reordering step.",
+            ),
+            Message::assistant(
+                "Step two: applied the documented fix to the divergent delimiter, reran the focused fixture set, and confirmed the rendered output now matches the recorded expectations byte for byte. Updated the remaining reproduction notes, kept the helper signatures unchanged, and left the open questions beside the fixture so the reviewer can compare the before and after states without rerunning the earlier passes. The step also recorded the observed message counts for the compacted transcript, confirmed the estimated size strictly drops across the pass, and closed the loop on the delimiter review.",
+                None,
+                Vec::new(),
+            ),
             Message::user("follow up"),
             Message::assistant("final step", None, Vec::new()),
         ];

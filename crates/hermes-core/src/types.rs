@@ -548,6 +548,45 @@ fn decode_base64_value(byte: u8, label: &str) -> HermesResult<u8> {
 /// Display kind for a user message injected by `/steer`.
 pub const STEER_DISPLAY_KIND: &str = "steer";
 
+/// Model-visible classification for a failed tool result.
+///
+/// Tools return an `is_error` flag and free-form metadata, but providers only
+/// receive the resulting text. Prefixing failed output with a stable header
+/// keeps that distinction visible to the model across every provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolFailureStatus {
+    /// The tool ran and reported a domain failure.
+    Error,
+    /// The tool or its transport exceeded a deadline.
+    Timeout,
+    /// Approval policy, an operator, or a security boundary refused the call.
+    Denied,
+}
+
+impl ToolFailureStatus {
+    /// Stable one-line status header placed before failed tool output.
+    pub const fn header(self) -> &'static str {
+        match self {
+            Self::Error => "[tool status: error]",
+            Self::Timeout => "[tool status: timeout]",
+            Self::Denied => "[tool status: denied]",
+        }
+    }
+
+    /// Prefix `output` with this status header exactly once.
+    ///
+    /// Successful results never call this helper. Re-formatting an already
+    /// headed output is a no-op so persisted turns remain idempotent.
+    pub fn format_output(self, output: &str) -> String {
+        let header = self.header();
+        if output.starts_with(header) {
+            output.to_owned()
+        } else {
+            format!("{header}\n{output}")
+        }
+    }
+}
+
 /// A single message in a conversation transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
