@@ -29,8 +29,6 @@
 //!   inherits the raised score for life, so it returns itself to a service's
 //!   score at startup.
 
-#[cfg(target_os = "linux")]
-use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 #[cfg(any(target_os = "linux", not(unix)))]
@@ -784,33 +782,6 @@ fn systemd_scope_argv(
     argv
 }
 
-/// Build the full self-probe argv for one scope.
-///
-/// `systemd-run` requires a command after the `--` separator; a prefix that
-/// ends there exits non-zero with "No command specified" and would report the
-/// user manager as unavailable. The probe therefore appends the resolved
-/// `systemd-run` binary followed by `--version`, which every installation of
-/// the binary provides, needs no other executable on `PATH`, and touches no
-/// shell. The first element remains the resolved binary, matching the argv
-/// shape [`MemoryScopeSpawn::wrapped_argv`] produces for real workers.
-#[cfg(target_os = "linux")]
-fn systemd_scope_probe_argv(
-    binary: &Path,
-    unit_suffix: &str,
-    memory_max_bytes: u64,
-    expand_environment: bool,
-) -> Vec<OsString> {
-    let prefix = systemd_scope_argv(unit_suffix, memory_max_bytes, expand_environment);
-    let mut argv = Vec::with_capacity(prefix.len() + 2);
-    // Replace the literal `systemd-run` the shared prefix carries with the
-    // resolved path, so the probe runs exactly the binary it found.
-    argv.push(binary.as_os_str().to_owned());
-    argv.extend(prefix.into_iter().skip(1).map(OsString::from));
-    argv.push(binary.as_os_str().to_owned());
-    argv.push(OsString::from("--version"));
-    argv
-}
-
 /// Restrict a unit suffix to the characters a systemd unit name allows.
 #[cfg(target_os = "linux")]
 fn sanitize_unit_component(suffix: &str) -> String {
@@ -872,23 +843,17 @@ async fn probe_systemd_run_scope() -> bool {
         return false;
     };
     let memory_max_bytes = effective_worker_memory_max(None);
+    let unit_suffix = format!(
+        "probe-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
     let mut expand_environment = systemd_run_expand_supported();
-    for attempt in 0..2 {
-        // A fresh unit name per attempt: the expansion fallback must never
-        // collide with a transient unit a previous attempt may have created.
-        let unit_suffix = format!(
-            "probe-{}-{}-{attempt}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let argv =
-            systemd_scope_probe_argv(&binary, &unit_suffix, memory_max_bytes, expand_environment);
-        let Some((program, program_args)) = argv.split_first() else {
-            return false;
-        };
-        let mut command = tokio::process::Command::new(program);
+    for _attempt in 0..2 {
+        let argv = systemd_scope_argv(&unit_suffix, memory_max_bytes, expand_environment);
+        let mut command = tokio::process::Command::new(&binary);
         command
-            .args(program_args)
+            .args(&argv[1..])
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("DBUS_SESSION_BUS_ADDRESS", &bus_address)
             .stdin(Stdio::null())
@@ -1440,65 +1405,6 @@ mod tests {
         assert!(
             systemd_scope_argv("weird suffix/x", 6 * GIB, true)
                 .contains(&"hermes-worker-weird-suffix-x".to_owned())
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn systemd_scope_probe_argv_never_ends_on_the_separator() {
-        let binary = Path::new("/usr/lib/systemd/systemd-run");
-        let argv = systemd_scope_probe_argv(binary, "probe-1", 6 * GIB, true);
-        let separator = argv
-            .iter()
-            .position(|argument| argument.as_os_str() == std::ffi::OsStr::new("--"))
-            .unwrap();
-        let probe_payload = [
-            binary.as_os_str().to_owned(),
-            std::ffi::OsString::from("--version"),
-        ];
-        // The resolved binary and `--version` are the only arguments after
-        // the separator, and the argv therefore never ends on `--`.
-        assert_eq!(&argv[separator + 1..], probe_payload.as_slice());
-        assert_eq!(argv.len(), separator + 1 + probe_payload.len());
-        assert_eq!(
-            argv.first().map(OsString::as_os_str),
-            Some(binary.as_os_str())
-        );
-        assert_eq!(
-            argv.last().map(OsString::as_os_str),
-            Some(std::ffi::OsStr::new("--version"))
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn systemd_scope_probe_argv_without_expand_environment_keeps_the_probe_payload() {
-        let binary = Path::new("/usr/lib/systemd/systemd-run");
-        let expanded = systemd_scope_probe_argv(binary, "probe-1", 6 * GIB, true);
-        let legacy = systemd_scope_probe_argv(binary, "probe-1", 6 * GIB, false);
-        assert!(expanded.iter().any(
-            |argument| argument.as_os_str() == std::ffi::OsStr::new("--expand-environment=no")
-        ));
-        // The systemd < 254 fallback drops the expansion control entirely --
-        // neither the option nor an `ExpandEnvironment=no` property is passed
-        // -- while the self-probe payload stays intact.
-        assert!(!legacy.iter().any(|argument| {
-            argument.as_os_str() == std::ffi::OsStr::new("--expand-environment=no")
-                || argument.to_string_lossy().contains("ExpandEnvironment=no")
-        }));
-        assert_eq!(legacy.len(), expanded.len() - 1);
-        let separator = legacy
-            .iter()
-            .position(|argument| argument.as_os_str() == std::ffi::OsStr::new("--"))
-            .unwrap();
-        let probe_payload = [
-            binary.as_os_str().to_owned(),
-            std::ffi::OsString::from("--version"),
-        ];
-        assert_eq!(&legacy[separator + 1..], probe_payload.as_slice());
-        assert_eq!(
-            legacy.last().map(OsString::as_os_str),
-            Some(std::ffi::OsStr::new("--version"))
         );
     }
 }

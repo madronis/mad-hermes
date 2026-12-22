@@ -1318,7 +1318,7 @@
       "rust_crate": "hermes",
       "entrypoint": "library-only",
       "disposition": "library_tested_only",
-      "reason": "The 46 deterministic golden fixture families and provenance/ledger tests are test-target infrastructure across the workspace; no production binary route is involved.",
+      "reason": "The 47 deterministic golden fixture families (1,979 cases) and provenance/ledger tests are test-target infrastructure across the workspace; no production binary route is involved.",
       "golden_fixtures": [
         "a2a_jsonrpc_contract.json",
         "browser_dialog_contract.json",
@@ -1351,6 +1351,7 @@
         "sandbox_config_contract.json",
         "session_rules_wire_strings.json",
         "skill_injection_contract.json",
+        "slack_attachment_notice_contract.json",
         "slack_socket_contract.json",
         "steer_ticket_contract.json",
         "storage_wal_dedupe_contract.json",

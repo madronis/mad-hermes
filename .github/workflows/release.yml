@@ -75,12 +75,80 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      checks: read # Read the required workspace check runs recorded for the release commit.
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
+
+      - name: Test the owner sign-off gate
+        # The parser and its fixtures are exercised before this release can
+        # reach the sign job.
+        run: sh scripts/test_release_preflight.sh
+
+      - name: Verify required workspace checks (fail-closed)
+        # rust-workspace.yml owns Linux, macOS, Windows, Web, and supply-chain
+        # verification. A release reuses the GitHub Actions check runs recorded
+        # for its exact commit, so a missing, incomplete, cancelled, or failed
+        # required check stops a tag push here before the sign job can mint any
+        # transparency-log entries. Manual dry-runs report the same findings as
+        # notices and never publish.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          severity=error
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            severity=notice
+          fi
+          release_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          required_checks=(
+            "All required checks pass (v2)"
+            "Rust"
+            "Rust (macOS)"
+            "Rust (Windows)"
+            "Web"
+            "Supply chain"
+          )
+          response_file="$(mktemp)"
+          trap 'rm -f "${response_file}"' EXIT
+          if ! gh api -H 'Accept: application/vnd.github+json' \
+            "repos/${GITHUB_REPOSITORY}/commits/${release_commit}/check-runs?filter=latest&per_page=100" \
+            > "${response_file}"; then
+            echo "::${severity}::could not read check runs for ${release_commit}"
+            if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+              exit 1
+            fi
+            exit 0
+          fi
+          failed=0
+          for check_name in "${required_checks[@]}"; do
+            outcome="$(jq -r --arg check_name "${check_name}" '
+              [.check_runs[] | select(.name == $check_name and .app.slug == "github-actions")]
+              | sort_by(.id)
+              | last
+              | if . == null then "missing missing"
+                else "\(.status // "missing") \(.conclusion // "missing")"
+                end
+            ' "${response_file}")"
+            read -r check_status check_conclusion <<< "${outcome}"
+            if [ "${check_status}" = "completed" ] && [ "${check_conclusion}" = "success" ]; then
+              echo "Required check '${check_name}' succeeded for ${release_commit}."
+            else
+              echo "::${severity}::required check '${check_name}' for ${release_commit} is ${check_status}/${check_conclusion}; every required workspace check must complete successfully before signing"
+              failed=1
+            fi
+          done
+          if [ "${failed}" -ne 0 ] && [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+            exit 1
+          fi
+          if [ "${failed}" -ne 0 ]; then
+            echo "Dry run: required workspace check findings are not fatal."
+          else
+            echo "Every required workspace check succeeded for ${release_commit}."
+          fi
 
       - name: Install the pinned Rust toolchain
         # The channel and components come from rust-toolchain.toml.
@@ -235,29 +303,17 @@ jobs:
           done
           # Release owner readiness is enforced here in preflight, before
           # the sign job mints any Rekor transparency-log entries or SLSA
-          # attestations, so a release blocked by unresolved owner
-          # placeholders never leaves public signing records behind. Only
-          # unresolved Batch A, Batch B, and first-release-tag owner
-          # blockers are release-fatal. The optional Batch C registry rows
-          # (crates.io, Homebrew, GHCR, npm) and the issue-seeding approval
-          # may legitimately remain open after a release ships, so they do
-          # not block publishing.
-          release_items='project-name|repo-slug|security-contact|coc-contact|public-domain|maintainers|oauth-cimd-url'
-          release_items="${release_items}|branch-protection|private-vuln-reporting|github-pages|actions-oidc-policy|upstream-drift-issues|secondary-maintainer-access|open-ssf-questionnaire"
-          release_items="${release_items}|first-release-tag"
+          # attestations, so a release blocked by a pending owner sign-off
+          # never leaves public signing records behind. The parser reads only
+          # the release gate table in docs/OWNER_ACTIONS.md; the TODO(owner)
+          # register and the optional Batch C registry entries are
+          # informational and do not block publishing by themselves.
           if [ ! -f docs/OWNER_ACTIONS.md ] || [ ! -r docs/OWNER_ACTIONS.md ] || [ -L docs/OWNER_ACTIONS.md ]; then
             echo "::${severity}::docs/OWNER_ACTIONS.md is missing, unreadable, or not a regular file"
             failed=1
-          else
-            status=0
-            grep -nE "TODO[(]owner[)]:(${release_items})" docs/OWNER_ACTIONS.md || status=$?
-            if [ "$status" -eq 0 ]; then
-              echo "::${severity}::docs/OWNER_ACTIONS.md still carries release-critical owner placeholders"
-              failed=1
-            elif [ "$status" -gt 1 ]; then
-              echo "::${severity}::grep failed (${status}) while scanning docs/OWNER_ACTIONS.md"
-              failed=1
-            fi
+          elif ! sh scripts/check-owner-actions.sh docs/OWNER_ACTIONS.md; then
+            echo "::${severity}::docs/OWNER_ACTIONS.md has a PENDING release-blocking action or a malformed release gate table"
+            failed=1
           fi
           if [ ! -f .github/workflows/release.yml ] || [ ! -r .github/workflows/release.yml ] || [ -L .github/workflows/release.yml ]; then
             echo "::${severity}::.github/workflows/release.yml is missing, unreadable, or not a regular file"

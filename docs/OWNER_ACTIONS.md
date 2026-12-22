@@ -68,3 +68,38 @@ Every owner-supplied value used anywhere in `docs/AUDIT.md` and `docs/LAUNCH_PLA
 - [ ] **npm publishing (`TODO(owner):npm-scope`):** approve the npm scope only if a public JS package is produced; `web/package.json:4` is `private: true` today.
 - [ ] **MCP Registry publishing:** **not applicable today** — this project is MCP client-only (verified in `docs/AUDIT.md` §2); do not publish a `server.json` unless an MCP server mode is implemented and separately approved.
 - [ ] **Seed launch issues (`TODO(owner):create-issues-run`):** run `scripts/create-issues.sh` live once it lands in Workstream 1/Workstream 7, after branch protection and private reporting are active.
+
+## Release sign-off gate
+
+Release preflight reads only the table between the two marker comments below.
+The `TODO(owner)` register and the batch lists above are informational: they
+document owner-supplied values, but their presence never blocks a release by
+itself. Status is exactly `PENDING` or `DONE` (uppercase). The gate defines
+exactly `R1`, `R2`, and `R3`, each appearing once. A missing, duplicated,
+unknown, or malformed entry fails closed. A real tag push proceeds only when
+all three actions are `DONE`.
+
+<!-- release-gate:start -->
+| Action | Status | Release-blocking sign-off |
+|---|---|---|
+| R1 | PENDING | Naming, public contacts, and OAuth metadata document URL |
+| R2 | PENDING | Repository controls, OIDC policy, and continuity access |
+| R3 | PENDING | First stable release tag approval |
+<!-- release-gate:end -->
+
+`R1` covers `TODO(owner):project-name`, `TODO(owner):repo-slug`,
+`TODO(owner):security-contact`, `TODO(owner):coc-contact`,
+`TODO(owner):public-domain`, `TODO(owner):maintainers`, and
+`TODO(owner):oauth-cimd-url`. `R2` covers `TODO(owner):branch-protection`,
+`TODO(owner):private-vuln-reporting`, `TODO(owner):github-pages`,
+`TODO(owner):actions-oidc-policy`, `TODO(owner):upstream-drift-issues`,
+`TODO(owner):secondary-maintainer-access`, and
+`TODO(owner):open-ssf-questionnaire`. `R3` covers
+`TODO(owner):first-release-tag`. The `TODO(owner):renovate-app` approval and
+the optional registry and issue-seeding entries in Batch C never gate a
+release.
+
+When an action is approved, change only its status cell to `DONE`; keep the
+action IDs and both marker comments intact. `scripts/check-owner-actions.sh`
+parses this section, and `scripts/test_release_preflight.sh` proves both the
+passing and failing outcomes offline.

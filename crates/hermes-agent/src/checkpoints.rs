@@ -40,13 +40,6 @@ const MAX_CHECKPOINT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 /// Empty object identifier used to enforce create-only checkpoint ref updates.
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Default wall-clock timeout applied to every shadow-git subprocess.
-///
-/// Git for Windows starts through MSYS2 and is frequently delayed by on-access
-/// antivirus scanning under parallel load, so give it a wider bounded window
-/// without changing the tighter Unix budget.
-#[cfg(windows)]
-const GIT_TIMEOUT: Duration = Duration::from_secs(60);
-#[cfg(not(windows))]
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Grace period spent draining subprocess pipes or reaping a terminated child.
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
