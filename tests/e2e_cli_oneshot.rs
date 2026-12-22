@@ -174,6 +174,15 @@ struct CliOutcome {
     stderr: String,
 }
 
+#[cfg(windows)]
+fn preserve_windows_runtime_env(command: &mut Command) {
+    for name in ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+}
+
 /// Run the compiled binary once under a strict timeout with a hermetic
 /// environment and the given standard-input wiring.
 async fn run_hermes(
@@ -183,10 +192,10 @@ async fn run_hermes(
     stdin_mode: StdinMode,
 ) -> TestResult<CliOutcome> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command.args(args).current_dir(workspace).env_clear();
+    #[cfg(windows)]
+    preserve_windows_runtime_env(&mut command);
     command
-        .args(args)
-        .current_dir(workspace)
-        .env_clear()
         .env("HOME", workspace)
         .env("HERMES_HOME", home)
         .env("NO_COLOR", "1")

@@ -245,6 +245,15 @@ struct GatewayProcess {
     bearer_token: String,
 }
 
+#[cfg(windows)]
+fn preserve_windows_runtime_env(command: &mut Command) {
+    for name in ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+}
+
 impl GatewayProcess {
     async fn spawn(home: &TestHome) -> TestResult<Self> {
         Self::spawn_with_env(home, GATEWAY_ENVS).await
@@ -282,10 +291,10 @@ impl GatewayProcess {
         let inject_token = env_token.is_none();
         let bearer_token = env_token.unwrap_or_else(|| unique_gateway_token(port));
         let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+        command.args(args).current_dir(&home.workspace).env_clear();
+        #[cfg(windows)]
+        preserve_windows_runtime_env(&mut command);
         command
-            .args(args)
-            .current_dir(&home.workspace)
-            .env_clear()
             .env("HOME", &home.workspace)
             .env("HERMES_HOME", &home.home)
             .env("NO_COLOR", "1")
@@ -700,10 +709,14 @@ async fn binary_gateway_platforms_cli_reports_mounted_platforms_including_signal
 {
     let llm = MockLlm::spawn("platform-cli-unused-reply").await?;
     let home = TestHome::new(llm.address().port(), "    - \"signal:+15550001000\"\n")?;
-    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
         .args(["gateway", "platforms", "--json"])
         .current_dir(&home.workspace)
-        .env_clear()
+        .env_clear();
+    #[cfg(windows)]
+    preserve_windows_runtime_env(&mut command);
+    let output = command
         .env("HOME", &home.workspace)
         .env("HERMES_HOME", &home.home)
         .env("NO_COLOR", "1")

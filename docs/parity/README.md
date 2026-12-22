@@ -30,16 +30,16 @@ these statuses:
 | `diverged` | An intentional, documented contract difference from upstream. |
 | `todo` | Remaining work. |
 
-Current snapshot: **72 rows — 58 `verified`, 8 `ported`, 3 `diverged`, 3 `todo`.** The
-file also carries the script-derived upstream inventory (990 inventoried symbols across
-tools, toolsets, CLI commands, config keys, gateway methods, web routes, prompt/error/
-contract modules, and platforms) with per-category accounting of what is string-matched
-in the Rust workspace.
+Current status totals are recorded in [`docs/generated/stats.json`](../generated/stats.json)
+and rendered in [`by-status.md`](by-status.md); [`by-area.md`](by-area.md) groups the same
+rows by crate domain. `PARITY.md` also carries the script-derived upstream inventory with
+per-category accounting of what is string-matched in the Rust workspace.
 
 ### 3. `tests/parity/*.json` — golden fixture contracts
 
-Item-level anchors. **45 checked-in fixture families hold 1,787 cases**; the contract is
-fixed by [`tests/parity/README.md`](../../tests/parity/README.md):
+Item-level anchors. Current fixture-family and case totals are recorded in
+[`docs/generated/stats.json`](../generated/stats.json); the contract is fixed by
+[`tests/parity/README.md`](../../tests/parity/README.md):
 
 - One UTF-8 JSON object per family with `upstream_sha`, `family`, `description`, and an
   ordered `cases` array of uniquely named records (two structured contract files use
@@ -55,27 +55,33 @@ fixed by [`tests/parity/README.md`](../../tests/parity/README.md):
   provenance metadata, derivation descriptions, and filesystem hygiene for every
   fixture; `parity_counts_match_tree` keeps the documented counts from drifting.
 
-### 4. `docs/parity/inventory_ledger.json` — the machine-checked ledger (upcoming)
+### 4. [`docs/parity/inventory_ledger.json`](inventory_ledger.json) — the machine-checked ledger
 
-The inventory above is currently script-derived and recorded by hand. A machine-checked
-ledger at `docs/parity/inventory_ledger.json` is planned: a generated, diff-reviewable
-register of every inventoried upstream item with its disposition and evidence reference,
-checked in CI so the counts cannot drift silently. Its coverage ratio is defined as:
+The checked-in, diff-reviewable ledger records tracked platform and subsystem items with
+their upstream paths, Rust locations, entrypoints, dispositions, rationale, fixture
+references, and test targets. Its dispositions distinguish verified binary reachability,
+library-only coverage, documented divergence, remaining work, and out-of-scope items.
+[`tests/parity_ledger.rs`](../../tests/parity_ledger.rs) validates its pinned upstream
+metadata, entrypoint and evidence requirements, and live gateway routes.
+
+For capability rows in `PARITY.md`, the coverage ratio is defined as:
 
 ```text
 parity ratio = verified / (total - not_applicable)
 ```
 
-- `total` — every inventoried upstream item, all categories.
-- `not_applicable` — items that cannot apply to this port by design (hosted billing,
+- `total` — every capability row, all categories.
+- `not_applicable` — rows that cannot apply to this port by design (hosted billing,
   desktop Electron/portal surfaces, upstream Python-only infrastructure).
-- `verified` — items whose implementation and coverage are backed by a recorded gate
+- `verified` — rows whose implementation and coverage are backed by a recorded gate
   run.
 
-Items marked `ported`, `diverged`, or `todo` are **excluded from the numerator**, not
+Rows marked `ported`, `diverged`, or `todo` are **excluded from the numerator**, not
 hidden from the denominator; `diverged` rows are deliberate and documented, never
-counted as silent gaps. The ratio is always reported alongside the raw counts and the
-recorded evidence — never as an unqualified percentage or a "100% parity" claim.
+counted as silent gaps. The ratio is reported alongside the raw counts in
+[`docs/generated/stats.json`](../generated/stats.json), [`by-status.md`](by-status.md),
+and [`by-area.md`](by-area.md), never as an unqualified percentage or a "100% parity"
+claim.
 
 ## Library-tested adapters vs binary-wired end-to-end routes
 
@@ -110,10 +116,11 @@ When porting or changing a tracked surface:
    merge.
 4. Never delete a `diverged` row; divergences are documented, not erased.
 
-See [`docs/AUDIT.md`](../AUDIT.md) for the claim-by-claim audit of the baseline snapshot
-(43 fixtures / 1,673 cases at the audited baseline; live [`PARITY.md`](../../PARITY.md) and
-[`tests/parity/README.md`](../../tests/parity/README.md) hold 45 fixtures / 1,787 cases), and
-[`docs/llms.txt`](../llms.txt) for the full documentation map.
+See [`docs/AUDIT.md`](../AUDIT.md) for the claim-by-claim audit of the 43-fixture,
+1,673-case baseline snapshot. Current totals are recorded in
+[`docs/generated/stats.json`](../generated/stats.json), with fixture details in
+[`tests/parity/README.md`](../../tests/parity/README.md); see [`docs/llms.txt`](../llms.txt)
+for the full documentation map.
 
 ## Generated parity row views
 
