@@ -17,9 +17,15 @@
 //!   while outbound text is chunked at 4000 characters with a deterministic
 //!   `tempGuid` per chunk.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::sync::{Mutex, RwLock};
+use std::time::Duration;
 
-use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
+use crate::adapter::{
+    InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter,
+    record_timestamp_within_future_skew,
+};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::{Redactor, SsrfPolicy};
@@ -28,6 +34,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use tokio::sync::watch;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -760,8 +767,676 @@ fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebho
     })
 }
 
+/// Maximum raw bytes read from one BlueBubbles poll response.
+pub const BLUEBUBBLES_MAX_INBOUND_BODY_BYTES: usize = 512 * 1024;
+
+/// Maximum number of records accepted from one BlueBubbles poll response.
+pub const BLUEBUBBLES_MAX_INBOUND_MESSAGES: usize = 64;
+
+/// Initial record limit requested from one BlueBubbles poll.
+const BLUEBUBBLES_QUERY_LIMIT: usize = 8;
+
+/// Maximum number of chat GUIDs in a native BlueBubbles allowlist.
+pub const BLUEBUBBLES_MAX_ALLOWED_CHATS: usize = 128;
+
+/// Maximum number of handles in a native BlueBubbles allowlist.
+pub const BLUEBUBBLES_MAX_ALLOWED_HANDLES: usize = 256;
+
+/// Maximum number of retained message ids used for replay suppression.
+pub const BLUEBUBBLES_MAX_SEEN_EVENTS: usize = 1_024;
+
+/// Maximum inbound BlueBubbles text length in bytes.
+pub const BLUEBUBBLES_MAX_INBOUND_TEXT_BYTES: usize = 64 * 1024;
+
+/// Maximum native BlueBubbles poll interval.
+const BLUEBUBBLES_MAX_POLL_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Configuration for [`BlueBubblesNativeLoop`].
+///
+/// Only listed chat GUIDs and sender handles are admitted. The optional own
+/// handle is ignored so self-echoed events can never start a reply loop.
+#[derive(Debug, Clone)]
+pub struct BlueBubblesNativeConfig {
+    chat_allowlist: Vec<String>,
+    handle_allowlist: Vec<String>,
+    own_handle: Option<String>,
+    poll_interval: Duration,
+}
+
+impl BlueBubblesNativeConfig {
+    /// Build a fail-closed native poll configuration.
+    ///
+    /// # Errors
+    /// Returns a validation error for an empty or oversized chat allowlist or
+    /// a malformed chat GUID or sender handle.
+    pub fn new(chat_allowlist: Vec<String>, handle_allowlist: Vec<String>) -> HermesResult<Self> {
+        if chat_allowlist.is_empty() {
+            return Err(HermesError::Validation(
+                "bluebubbles native loop requires at least one chat GUID".to_owned(),
+            ));
+        }
+        if chat_allowlist.len() > BLUEBUBBLES_MAX_ALLOWED_CHATS {
+            return Err(HermesError::Validation(format!(
+                "bluebubbles chat allowlist accepts at most {BLUEBUBBLES_MAX_ALLOWED_CHATS} ids"
+            )));
+        }
+        let mut validated_chats = Vec::with_capacity(chat_allowlist.len());
+        for raw in chat_allowlist {
+            let valid = validate_bluebubbles_chat_guid(&raw)?.to_owned();
+            if !validated_chats.contains(&valid) {
+                validated_chats.push(valid);
+            }
+        }
+        if handle_allowlist.len() > BLUEBUBBLES_MAX_ALLOWED_HANDLES {
+            return Err(HermesError::Validation(format!(
+                "bluebubbles handle allowlist accepts at most \
+                 {BLUEBUBBLES_MAX_ALLOWED_HANDLES} handles"
+            )));
+        }
+        let mut validated_handles = Vec::with_capacity(handle_allowlist.len());
+        for raw in handle_allowlist {
+            let trimmed = raw.trim();
+            validate_identity_field("bluebubbles sender", trimmed, MAX_SENDER_CHARS)?;
+            let normalized = trimmed.to_ascii_lowercase();
+            if !validated_handles.contains(&normalized) {
+                validated_handles.push(normalized);
+            }
+        }
+        Ok(Self {
+            chat_allowlist: validated_chats,
+            handle_allowlist: validated_handles,
+            own_handle: None,
+            poll_interval: Duration::from_secs(1),
+        })
+    }
+
+    /// Set the own sender handle ignored for echo suppression.
+    ///
+    /// # Errors
+    /// Returns a validation error for an empty or control-bearing handle.
+    pub fn with_own_handle(mut self, handle: impl AsRef<str>) -> HermesResult<Self> {
+        let trimmed = handle.as_ref().trim();
+        validate_identity_field("bluebubbles own handle", trimmed, MAX_SENDER_CHARS)?;
+        self.own_handle = Some(trimmed.to_ascii_lowercase());
+        Ok(self)
+    }
+
+    /// Set the delay between completed poll passes.
+    ///
+    /// # Errors
+    /// Returns a validation error for a zero or excessively large interval.
+    pub fn with_poll_interval(mut self, interval: Duration) -> HermesResult<Self> {
+        if interval.is_zero() {
+            return Err(HermesError::Validation(
+                "bluebubbles poll interval must be greater than zero".to_owned(),
+            ));
+        }
+        if interval > BLUEBUBBLES_MAX_POLL_INTERVAL {
+            return Err(HermesError::Validation(format!(
+                "bluebubbles poll interval must be at most {} seconds",
+                BLUEBUBBLES_MAX_POLL_INTERVAL.as_secs()
+            )));
+        }
+        self.poll_interval = interval;
+        Ok(self)
+    }
+
+    /// Allowed chat GUIDs.
+    pub fn chat_allowlist(&self) -> &[String] {
+        &self.chat_allowlist
+    }
+
+    /// Allowed normalized sender handles.
+    pub fn handle_allowlist(&self) -> &[String] {
+        &self.handle_allowlist
+    }
+
+    /// Optional own normalized handle ignored for echo suppression.
+    pub fn own_handle(&self) -> Option<&str> {
+        self.own_handle.as_deref()
+    }
+
+    /// Delay between completed poll passes.
+    pub fn poll_interval(&self) -> Duration {
+        self.poll_interval
+    }
+}
+
+/// One BlueBubbles message admitted for dispatch.
+struct BlueBubblesPollEvent {
+    message: InboundMessage,
+    event_id: String,
+}
+
+/// One validated poll result.
+struct BlueBubblesPollBatch {
+    events: Vec<BlueBubblesPollEvent>,
+    max_cursor: i64,
+}
+
+/// BlueBubbles REST poll loop with bounded intake, strict admission, replay
+/// suppression, caller-persistable in-memory cursor state, and interruptible
+/// dispatch.
+#[derive(Clone)]
+pub struct BlueBubblesNativeLoop {
+    adapter: BlueBubblesAdapter,
+    config: BlueBubblesNativeConfig,
+    cursor: std::sync::Arc<RwLock<Option<i64>>>,
+    seen: std::sync::Arc<Mutex<VecDeque<String>>>,
+}
+
+impl BlueBubblesNativeLoop {
+    /// Construct a native poll loop from a validated adapter and config.
+    pub fn new(adapter: BlueBubblesAdapter, config: BlueBubblesNativeConfig) -> Self {
+        Self {
+            adapter,
+            config,
+            cursor: std::sync::Arc::new(RwLock::new(None)),
+            seen: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Current in-memory poll cursor in Unix milliseconds.
+    ///
+    /// A zero return may mean either an explicit replay cursor or an
+    /// uninitialized cold start; callers can persist and restore this value
+    /// with [`Self::set_cursor`].
+    pub fn cursor(&self) -> i64 {
+        let guard = match self.cursor.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.unwrap_or(0)
+    }
+
+    /// Replace the poll cursor after restoring caller-managed state.
+    ///
+    /// # Errors
+    /// Returns a validation error for a negative cursor.
+    pub fn set_cursor(&self, cursor_millis: i64) -> HermesResult<()> {
+        if cursor_millis < 0 {
+            return Err(HermesError::Validation(
+                "bluebubbles poll cursor must not be negative".to_owned(),
+            ));
+        }
+        self.store_cursor(cursor_millis);
+        Ok(())
+    }
+
+    /// Run the poll/dispatch/reply loop until shutdown is signalled.
+    ///
+    /// Cursors advance only from structurally valid records within the future
+    /// clock-skew ceiling and only after every admitted event has completed.
+    /// Handler and outbound-send futures are cancelled promptly on shutdown.
+    /// A loop with no restored cursor starts at local wall-clock time, while
+    /// an explicit `set_cursor(0)` still enables replay.
+    ///
+    /// # Errors
+    /// Returns validation, security, protocol, timeout, or provider errors.
+    pub async fn run<F, Fut>(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+        mut handler: F,
+    ) -> HermesResult<()>
+    where
+        F: FnMut(InboundMessage) -> Fut + Send,
+        Fut: std::future::Future<Output = HermesResult<Option<String>>> + Send,
+    {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        self.initialize_cursor();
+        let allow_private = self.adapter.config().allows_private_targets();
+        let base = normalize_server_url(self.adapter.config().server_url(), allow_private)?;
+        validate_identity_field(
+            "bluebubbles server password",
+            self.adapter.config().server_password.as_str(),
+            MAX_SECRET_CHARS,
+        )?;
+        let (resolved, addrs) = resolve_and_validate(&base, allow_private).await?;
+        let client = pinned_http_client(resolved.domain(), &addrs)?;
+        loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let batch = tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                batch = self.fetch_messages(&client, &base, self.cursor()) => batch?,
+            };
+            let mut dispatched_all = true;
+            for event in batch.events {
+                if self.seen_contains(&event.event_id) {
+                    continue;
+                }
+                let message = event.message;
+                let reply = tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return Ok(());
+                        }
+                        dispatched_all = false;
+                        break;
+                    }
+                    reply = handler(message.clone()) => reply?,
+                };
+                if let Some(reply) = reply
+                    && !reply.trim().is_empty()
+                {
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                return Ok(());
+                            }
+                            dispatched_all = false;
+                            break;
+                        }
+                        sent = self.adapter.send_text(&message.channel_id, &reply) => sent?,
+                    }
+                }
+                self.mark_seen(&event.event_id);
+            }
+            if dispatched_all && batch.max_cursor > self.cursor() {
+                self.store_cursor(batch.max_cursor);
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+                () = tokio::time::sleep(self.config.poll_interval()) => {}
+            }
+        }
+    }
+
+    /// Fetch and normalize one BlueBubbles message-index response.
+    async fn fetch_messages(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        after: i64,
+    ) -> HermesResult<BlueBubblesPollBatch> {
+        let mut limit = BLUEBUBBLES_QUERY_LIMIT;
+        loop {
+            let result = self.fetch_messages_page(client, base, after, limit).await;
+            match result {
+                Err(error) if bluebubbles_body_capacity_error(&error) && limit > 1 => {
+                    limit = (limit / 2).max(1);
+                    tracing::warn!(
+                        "bluebubbles poll response exceeded its intake cap; retrying with a smaller query limit"
+                    );
+                }
+                Err(error) if bluebubbles_body_capacity_error(&error) => {
+                    tracing::warn!(
+                        "bluebubbles poll response exceeded its intake cap at the minimum query limit"
+                    );
+                    return Err(error);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Fetch and normalize one BlueBubbles response at a fixed query limit.
+    async fn fetch_messages_page(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        after: i64,
+        limit: usize,
+    ) -> HermesResult<BlueBubblesPollBatch> {
+        let endpoint =
+            build_message_query_url(base, self.adapter.config().server_password.as_str())?;
+        let query = serde_json::json!({
+            "limit": limit,
+            "offset": 0,
+            "sort": "ASC",
+            "after": after,
+            "with": ["chat", "handle"]
+        });
+        let response = client
+            .post(endpoint)
+            .json(&query)
+            .send()
+            .await
+            .map_err(|error| bluebubbles_transport_error(error, &self.adapter))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(HermesError::Security(
+                "bluebubbles poll rejected the configured server password".to_owned(),
+            ));
+        }
+        if !status.is_success() {
+            return Err(HermesError::Provider(format!(
+                "bluebubbles poll returned HTTP {status}"
+            )));
+        }
+        let body = read_poll_body(response, self.adapter.config().server_password.as_str()).await?;
+        let payload = serde_json::from_slice::<Value>(&body).map_err(|_| {
+            HermesError::Protocol("bluebubbles poll returned invalid JSON".to_owned())
+        })?;
+        parse_poll_payload(&payload, &self.config, OffsetDateTime::now_utc(), after)
+    }
+
+    /// Establish a cold-start watermark without overriding an explicit zero.
+    fn initialize_cursor(&self) {
+        let mut guard = match self.cursor.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.is_none() {
+            *guard = Some(
+                OffsetDateTime::now_utc()
+                    .unix_timestamp()
+                    .saturating_mul(1_000)
+                    .max(0),
+            );
+        }
+    }
+
+    /// Store the in-memory cursor for caller-managed persistence.
+    fn store_cursor(&self, cursor: i64) {
+        let mut guard = match self.cursor.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(cursor);
+    }
+
+    fn seen_contains(&self, event_id: &str) -> bool {
+        let guard = match self.seen.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.iter().any(|seen| seen.as_str() == event_id)
+    }
+
+    fn mark_seen(&self, event_id: &str) {
+        let mut guard = match self.seen.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.push_back(event_id.to_owned());
+        while guard.len() > BLUEBUBBLES_MAX_SEEN_EVENTS {
+            guard.pop_front();
+        }
+    }
+}
+
+impl fmt::Debug for BlueBubblesNativeLoop {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BlueBubblesNativeLoop")
+            .field("adapter", &self.adapter)
+            .field("config", &self.config)
+            .field("cursor", &self.cursor())
+            .finish_non_exhaustive()
+    }
+}
+
+fn build_message_query_url(server_url: &str, server_password: &str) -> HermesResult<Url> {
+    let Ok(mut url) = Url::parse(server_url) else {
+        return Err(HermesError::Validation(
+            "bluebubbles server URL is invalid".to_owned(),
+        ));
+    };
+    let Ok(mut segments) = url.path_segments_mut() else {
+        return Err(HermesError::Validation(
+            "bluebubbles server URL cannot be a base".to_owned(),
+        ));
+    };
+    segments
+        .pop_if_empty()
+        .extend(["api", "v1", "message", "query"]);
+    drop(segments);
+    {
+        let mut query = url.query_pairs_mut();
+        if !server_password.is_empty() {
+            query.append_pair("password", server_password);
+        }
+    }
+    Ok(url)
+}
+
+/// Whether a BlueBubbles poll failed only because its body exceeded the cap.
+fn bluebubbles_body_capacity_error(error: &HermesError) -> bool {
+    matches!(
+        error,
+        HermesError::Validation(message)
+            if message.starts_with("bluebubbles poll response exceeds ")
+                && message.ends_with(" bytes")
+    )
+}
+
+async fn read_poll_body(
+    mut response: reqwest::Response,
+    server_password: &str,
+) -> HermesResult<Vec<u8>> {
+    let max_bytes = BLUEBUBBLES_MAX_INBOUND_BODY_BYTES;
+    if let Some(length) = response.content_length() {
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        if length > limit {
+            return Err(HermesError::Validation(format!(
+                "bluebubbles poll response exceeds {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        HermesError::Provider(format!(
+            "bluebubbles poll read failure: {}",
+            scrub_bluebubbles_error(&error.without_url().to_string(), server_password)
+        ))
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HermesError::Validation(format!(
+                "bluebubbles poll response exceeds {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn parse_poll_payload(
+    payload: &Value,
+    config: &BlueBubblesNativeConfig,
+    now: OffsetDateTime,
+    after: i64,
+) -> HermesResult<BlueBubblesPollBatch> {
+    let records = if let Some(items) = payload.get("data") {
+        let Some(items) = items.as_array() else {
+            return Err(HermesError::Protocol(
+                "bluebubbles poll data must be an array".to_owned(),
+            ));
+        };
+        items
+    } else if let Some(items) = payload.get("messages") {
+        let Some(items) = items.as_array() else {
+            return Err(HermesError::Protocol(
+                "bluebubbles poll messages must be an array".to_owned(),
+            ));
+        };
+        items
+    } else if let Some(items) = payload.as_array() {
+        items
+    } else {
+        return Err(HermesError::Protocol(
+            "bluebubbles poll payload must contain a data array".to_owned(),
+        ));
+    };
+    if records.len() > BLUEBUBBLES_MAX_INBOUND_MESSAGES {
+        return Err(HermesError::Validation(format!(
+            "bluebubbles poll response exceeds {BLUEBUBBLES_MAX_INBOUND_MESSAGES} messages"
+        )));
+    }
+    let mut events = Vec::new();
+    let mut max_cursor = 0_i64;
+    let now_millis = now.unix_timestamp().saturating_mul(1_000).max(0);
+    for record in records {
+        let Some(cursor) = bluebubbles_cursor_millis(record, now) else {
+            continue;
+        };
+        if cursor <= after {
+            continue;
+        }
+        if !bluebubbles_poll_record_is_structurally_valid(record) {
+            continue;
+        }
+        max_cursor = max_cursor.max(cursor.min(now_millis));
+        if bluebubbles_has_attachments(record) {
+            continue;
+        }
+        let Some(event) = parse_gateway_message(record) else {
+            continue;
+        };
+        let Some(event_id) = event.event_id.clone() else {
+            continue;
+        };
+        let Some(sender_id) = event.sender_id.clone() else {
+            continue;
+        };
+        let Some(channel_id) = event.channel_id.clone() else {
+            continue;
+        };
+        if !config
+            .chat_allowlist()
+            .iter()
+            .any(|allowed| allowed == &channel_id)
+        {
+            continue;
+        }
+        let normalized_sender = sender_id.to_ascii_lowercase();
+        if config
+            .own_handle()
+            .is_some_and(|own| own == normalized_sender.as_str())
+        {
+            continue;
+        }
+        if !config
+            .handle_allowlist()
+            .iter()
+            .any(|allowed| allowed == &normalized_sender)
+        {
+            continue;
+        }
+        let Some(message) = event.into_inbound_message(BLUEBUBBLES_PLATFORM) else {
+            continue;
+        };
+        if message.text.len() > BLUEBUBBLES_MAX_INBOUND_TEXT_BYTES {
+            continue;
+        }
+        events.push(BlueBubblesPollEvent { message, event_id });
+    }
+    Ok(BlueBubblesPollBatch { events, max_cursor })
+}
+
+/// Validate enough of a poll record to let its timestamp move the cursor.
+fn bluebubbles_poll_record_is_structurally_valid(record: &Value) -> bool {
+    if !record.is_object() {
+        return false;
+    }
+    for key in ["isFromMe", "fromMe", "is_from_me"] {
+        if record.get(key).is_some_and(|value| !value.is_boolean()) {
+            return false;
+        }
+    }
+    if record
+        .get("associatedMessageType")
+        .is_some_and(|value| value.as_i64().is_none())
+    {
+        return false;
+    }
+    if record
+        .get("attachments")
+        .is_some_and(|value| !value.is_null() && !value.is_array())
+    {
+        return false;
+    }
+    let event_type = record
+        .get("type")
+        .or_else(|| record.get("event"))
+        .and_then(Value::as_str);
+    if event_type.is_some_and(|kind| !matches!(kind, "new-message" | "message" | "updated-message"))
+    {
+        return false;
+    }
+    let chat = record
+        .get("chats")
+        .and_then(Value::as_array)
+        .and_then(|chats| chats.first())
+        .and_then(|value| value.get("guid").or_else(|| value.get("chatGuid")))
+        .or_else(|| record.get("chatGuid").or_else(|| record.get("chat_guid")));
+    let Some(chat_guid) = chat
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_bluebubbles_chat_guid(raw).ok())
+    else {
+        return false;
+    };
+    if crate::webhook::scoped_event_id(chat_guid, record.get("guid")).is_none() {
+        return false;
+    }
+    let self_authored = ["isFromMe", "fromMe", "is_from_me"]
+        .iter()
+        .find_map(|key| record.get(*key).and_then(Value::as_bool))
+        == Some(true);
+    if self_authored {
+        return true;
+    }
+    let sender = record
+        .pointer("/handle/address")
+        .or_else(|| record.get("sender"))
+        .or_else(|| record.get("from"))
+        .or_else(|| record.get("address"))
+        .or_else(|| record.get("chatIdentifier"))
+        .or_else(|| record.get("identifier"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let Some(sender) = sender.filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    if validate_identity_field("bluebubbles sender", sender, MAX_SENDER_CHARS).is_err() {
+        return false;
+    }
+    // Text, sender admission, self/reaction status, and attachment presence
+    // determine dispatchability, not structural validity. Such records still
+    // move the cursor so a full page of skipped messages cannot pin polling.
+    true
+}
+
+fn bluebubbles_has_attachments(record: &Value) -> bool {
+    record.get("attachments").is_some_and(|value| match value {
+        Value::Array(items) => !items.is_empty(),
+        Value::Null => false,
+        _ => true,
+    })
+}
+
+fn bluebubbles_cursor_millis(record: &Value, now: OffsetDateTime) -> Option<i64> {
+    let raw = record.get("dateCreated").or_else(|| record.get("date"))?;
+    let millis = match raw {
+        Value::Number(number) => number.as_i64().filter(|value| *value >= 0),
+        Value::String(text) => text
+            .parse::<i64>()
+            .ok()
+            .filter(|value| *value >= 0)
+            .or_else(|| {
+                let parsed = OffsetDateTime::parse(text, &Rfc3339).ok()?;
+                let millis = parsed.unix_timestamp_nanos().checked_div(1_000_000)?;
+                i64::try_from(millis).ok().filter(|value| *value >= 0)
+            }),
+        _ => None,
+    }?;
+    record_timestamp_within_future_skew(millis, now).then_some(millis)
+}
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::net::SocketAddr;
 
@@ -1023,8 +1698,9 @@ mod tests {
             &malformed,
             &lifecycle,
         ] {
-            assert!(
-                adapter.parse_inbound_messages(payload).unwrap().is_empty(),
+            assert_eq!(
+                adapter.parse_inbound_messages(payload).unwrap().len(),
+                0,
                 "payload accepted: {payload}"
             );
         }
@@ -1090,7 +1766,7 @@ mod tests {
                 "{error}"
             );
         }
-        assert!(server.captured().is_empty());
+        assert_eq!(server.captured().len(), 0);
     }
 
     #[tokio::test]
@@ -1193,6 +1869,115 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn message_query_url_uses_the_documented_post_endpoint() {
+        let password = test_secret("password");
+        let url =
+            build_message_query_url("https://bluebubbles.example.org/proxy/", &password).unwrap();
+        assert_eq!(url.path(), "/proxy/api/v1/message/query");
+        assert_eq!(
+            url.query_pairs()
+                .find(|(key, _)| key == "password")
+                .map(|(_, value)| value.into_owned()),
+            Some(password)
+        );
+        assert_eq!(url.query_pairs().count(), 1);
+    }
+
+    #[test]
+    fn skipped_valid_poll_records_advance_only_to_local_now() {
+        let config = BlueBubblesNativeConfig::new(
+            vec!["iMessage;-;+15557654321".to_owned()],
+            vec!["+15557654321".to_owned()],
+        )
+        .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let now_millis = now.unix_timestamp().saturating_mul(1_000);
+        let payload = serde_json::json!({
+            "data": [
+                {
+                    "guid": "empty",
+                    "text": " ",
+                    "handle": { "address": "+15557654321" },
+                    "chats": [{ "guid": "iMessage;-;+15557654321" }],
+                    "dateCreated": now_millis.saturating_sub(2)
+                },
+                {
+                    "guid": "denied",
+                    "text": "denied",
+                    "handle": { "address": "+15550000000" },
+                    "chats": [{ "guid": "iMessage;-;+15557654321" }],
+                    "dateCreated": now_millis.saturating_sub(1)
+                },
+                {
+                    "guid": "self",
+                    "text": "self",
+                    "isFromMe": true,
+                    "chats": [{ "guid": "iMessage;-;+15557654321" }],
+                    "dateCreated": now_millis.saturating_add(1)
+                }
+            ]
+        });
+        let parsed = parse_poll_payload(&payload, &config, now, 0).unwrap();
+        assert_eq!(parsed.events.len(), 0);
+        assert_eq!(parsed.max_cursor, now_millis);
+    }
+
+    #[test]
+    fn self_authored_poll_page_without_handles_advances_cursor() {
+        let config = BlueBubblesNativeConfig::new(
+            vec!["iMessage;+;group123".to_owned()],
+            vec!["+15557654321".to_owned()],
+        )
+        .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let now_millis = now.unix_timestamp().saturating_mul(1_000);
+        let payload = serde_json::json!({
+            "data": [
+                {
+                    "guid": "self-1",
+                    "text": "first reply",
+                    "isFromMe": true,
+                    "chats": [{ "guid": "iMessage;+;group123" }],
+                    "dateCreated": now_millis.saturating_sub(2)
+                },
+                {
+                    "guid": "self-2",
+                    "text": "second reply",
+                    "isFromMe": true,
+                    "chats": [{ "guid": "iMessage;+;group123" }],
+                    "dateCreated": now_millis.saturating_sub(1)
+                }
+            ]
+        });
+        let parsed = parse_poll_payload(&payload, &config, now, 0).unwrap();
+        assert_eq!(parsed.events.len(), 0);
+        assert_eq!(parsed.max_cursor, now_millis.saturating_sub(1));
+    }
+
+    #[test]
+    fn cold_start_watermark_preserves_an_explicit_replay_cursor() {
+        let build = || {
+            let config = BlueBubblesNativeConfig::new(
+                vec!["iMessage;-;+15557654321".to_owned()],
+                vec!["+15557654321".to_owned()],
+            )
+            .unwrap();
+            BlueBubblesNativeLoop::new(default_adapter(), config)
+        };
+        let cold = build();
+        let before = OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .saturating_mul(1_000);
+        cold.initialize_cursor();
+        assert!(cold.cursor() >= before);
+
+        let replay = build();
+        replay.set_cursor(0).unwrap();
+        replay.initialize_cursor();
+        assert_eq!(replay.cursor(), 0);
     }
 
     #[test]

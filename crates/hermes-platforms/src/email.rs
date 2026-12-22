@@ -24,15 +24,23 @@
 //!   headers, refuses obsolete folding, and fails closed unless
 //!   `EMAIL_TRUST_FROM_HEADER_ENV` is exactly `true`.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::sync::{Mutex, RwLock};
+use std::time::Duration;
 
-use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
+use crate::adapter::{
+    InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter,
+    record_timestamp_within_future_skew,
+};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::Value;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::sync::watch;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -68,6 +76,21 @@ pub const EMAIL_MAX_RAW_MESSAGE_BYTES: usize = 64 * 1024;
 
 /// Maximum number of message identifiers retained from `References`.
 pub const EMAIL_MAX_REFERENCES: usize = 32;
+
+/// Maximum raw bytes read from one email bridge poll response.
+pub const EMAIL_MAX_INBOUND_BODY_BYTES: usize = 512 * 1024;
+
+/// Maximum number of senders in a native email allowlist.
+pub const EMAIL_MAX_ALLOWED_SENDERS: usize = 256;
+
+/// Maximum number of retained email event ids used for replay suppression.
+pub const EMAIL_MAX_SEEN_EVENTS: usize = 1_024;
+
+/// Maximum inbound email body length in bytes.
+pub const EMAIL_MAX_INBOUND_TEXT_BYTES: usize = 64 * 1024;
+
+/// Maximum native email poll interval.
+const EMAIL_MAX_POLL_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Maximum number of header fields accepted in one raw message.
 const EMAIL_MAX_HEADER_FIELDS: usize = 128;
@@ -230,6 +253,48 @@ pub struct EmailInbound {
     pub message_id: Option<String>,
     /// Optional validated reply-threading header.
     pub in_reply_to: Option<String>,
+}
+
+/// Validated shape returned by a native email-loop handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailOutboundReply {
+    text: String,
+    subject: Option<String>,
+    in_reply_to: Option<String>,
+    references: Vec<String>,
+}
+
+impl EmailOutboundReply {
+    /// Build a plain-text reply without optional headers.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            subject: None,
+            in_reply_to: None,
+            references: Vec::new(),
+        }
+    }
+
+    /// Set the reply subject.
+    #[must_use]
+    pub fn with_subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = Some(subject.into());
+        self
+    }
+
+    /// Set the `In-Reply-To` message id.
+    #[must_use]
+    pub fn with_in_reply_to(mut self, in_reply_to: impl Into<String>) -> Self {
+        self.in_reply_to = Some(in_reply_to.into());
+        self
+    }
+
+    /// Append one `References` message id.
+    #[must_use]
+    pub fn with_references(mut self, reference: impl Into<String>) -> Self {
+        self.references.push(reference.into());
+        self
+    }
 }
 
 /// One bounded RFC 5322 inbound message with threading metadata.
@@ -1026,6 +1091,15 @@ impl EmailAdapter {
                 "email raw message sender matches the configured sender".to_owned(),
             ));
         }
+        if !message
+            .to
+            .as_deref()
+            .is_some_and(|recipient| recipient.eq_ignore_ascii_case(&self.config.from_address))
+        {
+            return Err(HermesError::Security(
+                "email raw message recipient is outside the configured mailbox".to_owned(),
+            ));
+        }
         Ok(message)
     }
 
@@ -1222,11 +1296,17 @@ impl EmailAdapter {
         if text.trim().is_empty() {
             return;
         }
-        let to = payload
+        let Some(to) = payload
             .get("to")
             .and_then(Value::as_str)
             .and_then(|raw| parse_mailbox(raw).ok())
-            .map(str::to_ascii_lowercase);
+            .map(str::to_ascii_lowercase)
+        else {
+            return;
+        };
+        if !to.eq_ignore_ascii_case(&self.config.from_address) {
+            return;
+        }
         let subject = payload
             .get("subject")
             .and_then(Value::as_str)
@@ -1250,7 +1330,7 @@ impl EmailAdapter {
             .map(str::to_owned);
         parsed.push(EmailInbound {
             from,
-            to,
+            to: Some(to),
             subject,
             text: text.to_owned(),
             message_id,
@@ -1339,6 +1419,601 @@ fn scrub_email_error(raw: &str, config: &EmailConfig) -> String {
     redacted.chars().take(crate::MAX_ERROR_BODY_CHARS).collect()
 }
 
+/// Configuration for [`EmailNativeLoop`].
+///
+/// Only senders on the explicit allowlist are dispatched. The configured
+/// mailbox recipient is required on every record and the adapter's own sender
+/// address is always ignored to prevent echo loops.
+#[derive(Debug, Clone)]
+pub struct EmailNativeConfig {
+    sender_allowlist: Vec<String>,
+    poll_interval: Duration,
+}
+
+impl EmailNativeConfig {
+    /// Build a fail-closed native email poll configuration.
+    ///
+    /// # Errors
+    /// Returns a validation error for an empty or oversized sender allowlist
+    /// or a malformed sender address.
+    pub fn new(sender_allowlist: Vec<String>) -> HermesResult<Self> {
+        if sender_allowlist.is_empty() {
+            return Err(HermesError::Validation(
+                "email native loop requires at least one sender address".to_owned(),
+            ));
+        }
+        if sender_allowlist.len() > EMAIL_MAX_ALLOWED_SENDERS {
+            return Err(HermesError::Validation(format!(
+                "email sender allowlist accepts at most {EMAIL_MAX_ALLOWED_SENDERS} addresses"
+            )));
+        }
+        let mut validated_senders = Vec::with_capacity(sender_allowlist.len());
+        for raw in sender_allowlist {
+            let valid = validate_email_address(&raw)?.to_ascii_lowercase();
+            if !validated_senders.contains(&valid) {
+                validated_senders.push(valid);
+            }
+        }
+        Ok(Self {
+            sender_allowlist: validated_senders,
+            poll_interval: Duration::from_secs(1),
+        })
+    }
+
+    /// Set the delay between completed poll passes.
+    ///
+    /// # Errors
+    /// Returns a validation error for a zero or excessively large interval.
+    pub fn with_poll_interval(mut self, interval: Duration) -> HermesResult<Self> {
+        if interval.is_zero() {
+            return Err(HermesError::Validation(
+                "email poll interval must be greater than zero".to_owned(),
+            ));
+        }
+        if interval > EMAIL_MAX_POLL_INTERVAL {
+            return Err(HermesError::Validation(format!(
+                "email poll interval must be at most {} seconds",
+                EMAIL_MAX_POLL_INTERVAL.as_secs()
+            )));
+        }
+        self.poll_interval = interval;
+        Ok(self)
+    }
+
+    /// Allowed normalized sender addresses.
+    pub fn sender_allowlist(&self) -> &[String] {
+        &self.sender_allowlist
+    }
+
+    /// Delay between completed poll passes.
+    pub fn poll_interval(&self) -> Duration {
+        self.poll_interval
+    }
+}
+
+struct EmailPollEvent {
+    message: InboundMessage,
+    event_id: String,
+}
+
+struct EmailPollBatch {
+    events: Vec<EmailPollEvent>,
+    max_cursor: i64,
+}
+
+/// HTTP email-bridge poll loop with mailbox/sender admission, replay
+/// suppression, caller-persistable in-memory cursors, and interruptible
+/// dispatch.
+#[derive(Clone)]
+pub struct EmailNativeLoop {
+    adapter: EmailAdapter,
+    config: EmailNativeConfig,
+    cursor: std::sync::Arc<RwLock<Option<i64>>>,
+    seen: std::sync::Arc<Mutex<VecDeque<String>>>,
+}
+
+impl EmailNativeLoop {
+    /// Construct a native poll loop from a validated adapter and config.
+    pub fn new(adapter: EmailAdapter, config: EmailNativeConfig) -> Self {
+        Self {
+            adapter,
+            config,
+            cursor: std::sync::Arc::new(RwLock::new(None)),
+            seen: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Current in-memory poll cursor in Unix milliseconds.
+    ///
+    /// Callers may persist this value and restore it with [`Self::set_cursor`].
+    pub fn cursor(&self) -> i64 {
+        let guard = match self.cursor.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        (*guard).unwrap_or(0)
+    }
+
+    /// Replace the poll cursor after restoring caller-managed state.
+    ///
+    /// # Errors
+    /// Returns a validation error for a negative cursor.
+    pub fn set_cursor(&self, cursor_millis: i64) -> HermesResult<()> {
+        if cursor_millis < 0 {
+            return Err(HermesError::Validation(
+                "email poll cursor must not be negative".to_owned(),
+            ));
+        }
+        self.store_cursor(cursor_millis);
+        Ok(())
+    }
+
+    /// Run the poll/dispatch/reply loop until shutdown is signalled.
+    ///
+    /// Numeric seconds and milliseconds are normalized consistently for both
+    /// message timestamps and cursor tracking. Cursors advance only from
+    /// structurally valid records within the future-skew ceiling and only
+    /// after every admitted event has completed; out-of-scope recipients are
+    /// never dispatched. A loop with no restored cursor starts at local wall
+    /// clock time, while an explicit `set_cursor(0)` still enables replay.
+    ///
+    /// # Errors
+    /// Returns validation, security, protocol, timeout, or provider errors.
+    pub async fn run<F, Fut>(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+        mut handler: F,
+    ) -> HermesResult<()>
+    where
+        F: FnMut(InboundMessage) -> Fut + Send,
+        Fut: std::future::Future<Output = HermesResult<Option<EmailOutboundReply>>> + Send,
+    {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        self.initialize_cursor();
+        let allow_private = self.adapter.config().allows_private_targets();
+        let base = normalize_api_base(self.adapter.config().api_base(), allow_private)?;
+        validate_header_secret("email API key", self.adapter.config().api_key.as_str())?;
+        validate_header_secret(
+            "email webhook secret",
+            self.adapter.config().webhook_secret.as_str(),
+        )?;
+        let (resolved, addrs) = resolve_and_validate(&base, allow_private).await?;
+        let client = pinned_http_client(resolved.domain(), &addrs)?;
+        let auth_header = bearer_authorization(self.adapter.config().api_key.as_str())?;
+        loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let batch = tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                batch = self.fetch_messages(&client, &base, self.cursor(), &auth_header) => batch?,
+            };
+            let mut dispatched_all = true;
+            for event in batch.events {
+                if self.seen_contains(&event.event_id) {
+                    continue;
+                }
+                let message = event.message;
+                let reply = tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return Ok(());
+                        }
+                        dispatched_all = false;
+                        break;
+                    }
+                    reply = handler(message.clone()) => reply?,
+                };
+                if let Some(reply) = reply
+                    && !reply.text.trim().is_empty()
+                {
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                return Ok(());
+                            }
+                            dispatched_all = false;
+                            break;
+                        }
+                        sent = self.adapter.send_threaded_email(
+                            &message.channel_id,
+                            &reply.text,
+                            reply.subject.as_deref(),
+                            reply.in_reply_to.as_deref(),
+                            &reply.references,
+                        ) => sent?,
+                    }
+                }
+                self.mark_seen(&event.event_id);
+            }
+            if dispatched_all && batch.max_cursor > self.cursor() {
+                self.store_cursor(batch.max_cursor);
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+                () = tokio::time::sleep(self.config.poll_interval()) => {}
+            }
+        }
+    }
+
+    async fn fetch_messages(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        since: i64,
+        auth_header: &HeaderValue,
+    ) -> HermesResult<EmailPollBatch> {
+        let url = build_poll_url(base, since)?;
+        let response = client
+            .get(url)
+            .header(AUTHORIZATION, auth_header.clone())
+            .send()
+            .await
+            .map_err(|error| poll_transport_error(error, self.adapter.config()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(HermesError::Security(
+                "email poll rejected the configured API key".to_owned(),
+            ));
+        }
+        if !status.is_success() {
+            return Err(HermesError::Provider(format!(
+                "email poll returned HTTP {status}"
+            )));
+        }
+        let body = read_poll_body(response, self.adapter.config()).await?;
+        let payload = serde_json::from_slice::<Value>(&body)
+            .map_err(|_| HermesError::Protocol("email poll returned invalid JSON".to_owned()))?;
+        parse_poll_payload(
+            &payload,
+            &self.config,
+            self.adapter.config().from_address(),
+            OffsetDateTime::now_utc(),
+            since,
+            trust_from_header_enabled(),
+        )
+    }
+
+    /// Establish a cold-start watermark without overriding an explicit zero.
+    fn initialize_cursor(&self) {
+        let mut guard = match self.cursor.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.is_none() {
+            *guard = Some(
+                OffsetDateTime::now_utc()
+                    .unix_timestamp()
+                    .saturating_mul(1_000)
+                    .max(0),
+            );
+        }
+    }
+
+    /// Store the in-memory cursor for caller-managed persistence.
+    fn store_cursor(&self, cursor: i64) {
+        let mut guard = match self.cursor.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(cursor);
+    }
+
+    fn seen_contains(&self, event_id: &str) -> bool {
+        let guard = match self.seen.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.iter().any(|seen| seen.as_str() == event_id)
+    }
+
+    fn mark_seen(&self, event_id: &str) {
+        let mut guard = match self.seen.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.push_back(event_id.to_owned());
+        while guard.len() > EMAIL_MAX_SEEN_EVENTS {
+            guard.pop_front();
+        }
+    }
+}
+
+impl fmt::Debug for EmailNativeLoop {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EmailNativeLoop")
+            .field("adapter", &self.adapter)
+            .field("config", &self.config)
+            .field("cursor", &self.cursor())
+            .finish_non_exhaustive()
+    }
+}
+
+fn build_poll_url(api_base: &str, since: i64) -> HermesResult<Url> {
+    let Ok(mut url) = Url::parse(api_base) else {
+        return Err(HermesError::Validation(
+            "email API base URL is invalid".to_owned(),
+        ));
+    };
+    let Ok(mut segments) = url.path_segments_mut() else {
+        return Err(HermesError::Validation(
+            "email API base URL cannot be a base".to_owned(),
+        ));
+    };
+    segments.pop_if_empty().extend(["v1", "messages"]);
+    drop(segments);
+    url.query_pairs_mut()
+        .append_pair("since", &since.to_string())
+        .append_pair("limit", "50");
+    Ok(url)
+}
+
+async fn read_poll_body(
+    mut response: reqwest::Response,
+    config: &EmailConfig,
+) -> HermesResult<Vec<u8>> {
+    let max_bytes = EMAIL_MAX_INBOUND_BODY_BYTES;
+    if let Some(length) = response.content_length() {
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        if length > limit {
+            return Err(HermesError::Validation(format!(
+                "email poll response exceeds {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        HermesError::Provider(format!(
+            "email poll read failure: {}",
+            scrub_email_error(&error.without_url().to_string(), config)
+        ))
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HermesError::Validation(format!(
+                "email poll response exceeds {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn poll_transport_error(error: reqwest::Error, config: &EmailConfig) -> HermesError {
+    let detail = scrub_email_error(&error.without_url().to_string(), config);
+    HermesError::Provider(format!("email poll transport failure: {detail}"))
+}
+
+fn parse_poll_payload(
+    payload: &Value,
+    config: &EmailNativeConfig,
+    own_address: &str,
+    now: OffsetDateTime,
+    since: i64,
+    trust_from_header: bool,
+) -> HermesResult<EmailPollBatch> {
+    let records = if let Some(items) = payload.get("messages") {
+        let Some(items) = items.as_array() else {
+            return Err(HermesError::Protocol(
+                "email poll messages must be an array".to_owned(),
+            ));
+        };
+        items
+    } else if let Some(items) = payload.as_array() {
+        items
+    } else {
+        std::slice::from_ref(payload)
+    };
+    if records.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+        return Err(HermesError::Validation(
+            "email poll response exceeds the inspected-item limit".to_owned(),
+        ));
+    }
+    let mut events = Vec::new();
+    let mut max_cursor = 0_i64;
+    let now_millis = now.unix_timestamp().saturating_mul(1_000).max(0);
+    for record in records {
+        let Some(cursor) = email_cursor_millis(record) else {
+            continue;
+        };
+        if !record_timestamp_within_future_skew(cursor, now) {
+            continue;
+        }
+        if cursor <= since || !email_poll_record_is_structurally_valid(record) {
+            continue;
+        }
+        // Authentication and admission affect dispatchability, not whether a
+        // valid bridge record can move the cursor.
+        max_cursor = max_cursor.max(cursor.min(now_millis));
+        if !trust_from_header && !email_bridge_auth_verified(record) {
+            continue;
+        }
+        let Some(recipient) = record
+            .get("to")
+            .and_then(Value::as_str)
+            .and_then(|raw| parse_mailbox(raw).ok())
+        else {
+            continue;
+        };
+        let Some(event) = parse_gateway_message(record) else {
+            continue;
+        };
+        let Some(event_id) = event.event_id.clone() else {
+            continue;
+        };
+        let Some(sender_id) = event.sender_id.clone() else {
+            continue;
+        };
+        let Some(message) = event.into_inbound_message(EMAIL_PLATFORM) else {
+            continue;
+        };
+        if message.text.len() > EMAIL_MAX_INBOUND_TEXT_BYTES {
+            continue;
+        }
+        if !recipient.eq_ignore_ascii_case(own_address)
+            || own_address.eq_ignore_ascii_case(sender_id.as_str())
+            || !config
+                .sender_allowlist()
+                .iter()
+                .any(|allowed| allowed == &sender_id)
+        {
+            continue;
+        }
+        events.push(EmailPollEvent { message, event_id });
+    }
+    Ok(EmailPollBatch { events, max_cursor })
+}
+
+/// Validate enough of a bridge record to let its timestamp move the cursor.
+fn email_poll_record_is_structurally_valid(record: &Value) -> bool {
+    if !record.is_object() {
+        return false;
+    }
+    let sender_valid = record
+        .get("from")
+        .and_then(Value::as_str)
+        .and_then(|raw| parse_mailbox(raw).ok())
+        .is_some();
+    if !sender_valid {
+        return false;
+    }
+    if !email_recipient_field_is_structurally_valid(record.get("to")) {
+        return false;
+    }
+    let provider_id = record
+        .get("message_id")
+        .or_else(|| record.get("messageId"))
+        .and_then(Value::as_str)
+        .and_then(|raw| validate_message_id_header("email message_id", raw).ok());
+    if provider_id.is_none() {
+        return false;
+    }
+    if record
+        .get("attachments")
+        .is_some_and(|value| !value.is_null() && !value.is_array())
+    {
+        return false;
+    }
+    if let Some(subject) = record.get("subject")
+        && subject
+            .as_str()
+            .and_then(|raw| {
+                validate_header_value("email subject", raw, EMAIL_MAX_SUBJECT_CHARS).ok()
+            })
+            .is_none()
+    {
+        return false;
+    }
+    true
+}
+
+/// Validate a single recipient or a bounded bridge recipient list.
+fn email_recipient_field_is_structurally_valid(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::String(value)) => {
+            let mut count = 0_usize;
+            for recipient in value.split(',').map(str::trim) {
+                count = count.saturating_add(1);
+                if count > 32 || parse_mailbox(recipient).is_err() {
+                    return false;
+                }
+            }
+            count > 0
+        }
+        Some(Value::Array(values)) => {
+            !values.is_empty()
+                && values.len() <= 32
+                && values.iter().all(|value| {
+                    value
+                        .as_str()
+                        .and_then(|raw| parse_mailbox(raw).ok())
+                        .is_some()
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Return whether the bridge explicitly authenticated the sender identity.
+fn email_bridge_auth_verified(record: &Value) -> bool {
+    if record.get("auth_verified").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let authentication = record.get("authentication");
+    let dkim = record
+        .get("dkim")
+        .or_else(|| record.get("dkim_result"))
+        .or_else(|| authentication.and_then(|value| value.get("dkim")));
+    let dmarc = record
+        .get("dmarc")
+        .or_else(|| record.get("dmarc_result"))
+        .or_else(|| authentication.and_then(|value| value.get("dmarc")));
+    email_auth_verdict_pass(dkim) && email_auth_verdict_pass(dmarc)
+}
+
+/// Interpret one bridge authentication verdict with fail-closed semantics.
+fn email_auth_verdict_pass(value: Option<&Value>) -> bool {
+    value
+        .and_then(|value| {
+            value
+                .as_str()
+                .or_else(|| value.get("result").and_then(Value::as_str))
+        })
+        .is_some_and(|result| result.eq_ignore_ascii_case("pass"))
+}
+
+fn email_timestamp_and_cursor(raw: Option<&Value>) -> Option<(OffsetDateTime, i64)> {
+    let raw = raw?;
+    let millis = match raw {
+        Value::Number(number) => normalize_email_numeric_timestamp(number.as_i64()?)?,
+        Value::String(text) => {
+            if let Ok(value) = text.parse::<i64>() {
+                normalize_email_numeric_timestamp(value)?
+            } else {
+                let parsed = OffsetDateTime::parse(text, &Rfc3339).ok()?;
+                let millis = parsed.unix_timestamp_nanos().checked_div(1_000_000)?;
+                i64::try_from(millis).ok().filter(|value| *value >= 0)?
+            }
+        }
+        _ => return None,
+    };
+    let seconds = millis.checked_div(1_000)?;
+    let timestamp = OffsetDateTime::from_unix_timestamp(seconds).ok()?;
+    Some((timestamp, millis))
+}
+
+fn normalize_email_numeric_timestamp(value: i64) -> Option<i64> {
+    if value < 0 {
+        return None;
+    }
+    if value >= 100_000_000_000 {
+        Some(value)
+    } else {
+        value.checked_mul(1_000)
+    }
+}
+
+fn email_cursor_millis(record: &Value) -> Option<i64> {
+    email_timestamp_and_cursor(
+        record
+            .get("timestamp")
+            .or_else(|| record.get("date"))
+            .or_else(|| record.get("created_at")),
+    )
+    .map(|(_, cursor)| cursor)
+}
+
 /// Parse an authenticated email relay message or bounded `messages` batch.
 ///
 /// Sender and optional recipient/header fields use the adapter's mailbox and
@@ -1384,7 +2059,7 @@ fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebho
         validate_header_value("email subject", subject.as_str()?, EMAIL_MAX_SUBJECT_CHARS).ok()?;
     }
     let text = crate::webhook::bounded_text(payload.get("text"))?;
-    let timestamp = crate::webhook::strict_unix_seconds_or_rfc3339(
+    let (timestamp, _) = email_timestamp_and_cursor(
         payload
             .get("timestamp")
             .or_else(|| payload.get("date"))
@@ -1409,7 +2084,7 @@ fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebho
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::net::SocketAddr;
 
@@ -1620,7 +2295,7 @@ mod tests {
                 .parse_webhook_payload(&serde_json::json!({ "messages": "bad" }))
                 .is_err()
         );
-        assert!(
+        assert_eq!(
             adapter
                 .parse_webhook_payload(&serde_json::json!({
                     "from": from.clone(),
@@ -1628,7 +2303,8 @@ mod tests {
                     "attachments": [{ "name": "invoice.pdf" }]
                 }))
                 .unwrap()
-                .is_empty()
+                .len(),
+            0
         );
         let inbound = adapter.parse_inbound_messages(&payload).unwrap();
         assert_eq!(inbound.len(), 1);
@@ -1725,7 +2401,7 @@ mod tests {
                 "{error}"
             );
         }
-        assert!(server.captured().is_empty());
+        assert_eq!(server.captured().len(), 0);
     }
 
     #[tokio::test]
@@ -1767,5 +2443,116 @@ mod tests {
         let url = build_send_url("https://gateway.example.org/proxy/").unwrap();
         assert_eq!(url.path(), "/proxy/v1/messages");
         assert_eq!(url.query(), None);
+    }
+
+    #[test]
+    fn polled_from_identity_requires_trust_or_bridge_authentication() {
+        let sender = test_address("allowed");
+        let mailbox = test_address("sender");
+        let config = EmailNativeConfig::new(vec![sender.clone()]).unwrap();
+        let now = OffsetDateTime::now_utc();
+        let base = now.unix_timestamp().saturating_mul(1_000);
+        let unauthenticated = serde_json::json!({
+            "from": sender,
+            "to": mailbox,
+            "text": "spoofable",
+            "message_id": test_message_id("unauthenticated"),
+            "timestamp": base.saturating_sub(2)
+        });
+        let verified = serde_json::json!({
+            "from": test_address("allowed"),
+            "to": test_address("sender"),
+            "text": "verified",
+            "message_id": test_message_id("verified"),
+            "timestamp": base.saturating_sub(1),
+            "authentication": {
+                "dkim": { "result": "pass" },
+                "dmarc": "PASS"
+            }
+        });
+        let payload = serde_json::json!({
+            "messages": [unauthenticated.clone(), verified]
+        });
+
+        let gated =
+            parse_poll_payload(&payload, &config, &test_address("sender"), now, 0, false).unwrap();
+        assert_eq!(gated.events.len(), 1);
+        assert_eq!(gated.events[0].message.text, "verified");
+        assert_eq!(gated.max_cursor, base.saturating_sub(1));
+
+        let trusted = parse_poll_payload(
+            &serde_json::json!({ "messages": [unauthenticated] }),
+            &config,
+            &test_address("sender"),
+            now,
+            0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(trusted.events.len(), 1);
+        assert_eq!(trusted.events[0].message.text, "spoofable");
+    }
+
+    #[test]
+    fn skipped_valid_polled_mail_advances_a_capped_cursor() {
+        let allowed = test_address("allowed");
+        let mailbox = test_address("sender");
+        let config = EmailNativeConfig::new(vec![allowed.clone()]).unwrap();
+        let now = OffsetDateTime::now_utc();
+        let now_millis = now.unix_timestamp().saturating_mul(1_000);
+        let payload = serde_json::json!({
+            "messages": [
+                {
+                    "from": allowed,
+                    "to": mailbox,
+                    "message_id": test_message_id("attachment"),
+                    "attachments": [{ "name": "document.pdf" }],
+                    "auth_verified": true,
+                    "timestamp": now_millis.saturating_sub(2)
+                },
+                {
+                    "from": test_address("denied"),
+                    "to": test_address("sender"),
+                    "text": "denied",
+                    "message_id": test_message_id("denied"),
+                    "auth_verified": true,
+                    "timestamp": now_millis.saturating_sub(1)
+                },
+                {
+                    "from": test_address("allowed"),
+                    "to": format!(
+                        "{},{}",
+                        test_address("sender"),
+                        test_address("other")
+                    ),
+                    "text": "multiple recipients",
+                    "message_id": test_message_id("multiple"),
+                    "auth_verified": true,
+                    "timestamp": now_millis.saturating_add(1)
+                }
+            ]
+        });
+        let parsed = parse_poll_payload(&payload, &config, &mailbox, now, 0, false).unwrap();
+        assert_eq!(parsed.events.len(), 0);
+        assert_eq!(parsed.max_cursor, now_millis);
+    }
+
+    #[test]
+    fn cold_start_watermark_preserves_an_explicit_replay_cursor() {
+        let build = || {
+            let config = EmailNativeConfig::new(vec![test_address("allowed")]).unwrap();
+            EmailNativeLoop::new(default_adapter(), config)
+        };
+        let cold = build();
+        let before = OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .saturating_mul(1_000);
+        cold.initialize_cursor();
+        assert!(cold.cursor() >= before);
+
+        let replay = build();
+        replay.set_cursor(0).unwrap();
+        replay.initialize_cursor();
+        assert_eq!(replay.cursor(), 0);
     }
 }

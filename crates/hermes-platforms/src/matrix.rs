@@ -21,16 +21,20 @@
 //!   non-2xx responses surface as static provider errors that never echo the
 //!   token, the homeserver URL, or the upstream body.
 
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use crate::adapter::{OutboundMessage, PlatformAdapter};
+use crate::adapter::{InboundMessage, OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::Value;
+use time::OffsetDateTime;
+use tokio::sync::watch;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -645,16 +649,1148 @@ fn parse_matrix_event(event: &Value, messages: &mut Vec<crate::webhook::InboundW
 
 /// Map a reqwest transport failure to a bounded, secret-free provider error.
 ///
-/// The URL is stripped from the error and the access token (plus generic
-/// secret patterns) is redacted by [`scrub_error_preview`] before the detail
-/// is embedded, bounding the message to the shared error preview budget.
+/// The URL is stripped from the error and the access token (plus generic secret
+/// patterns) is redacted by [`scrub_error_preview`] before the detail is
+/// embedded, bounding the message to the shared error preview budget.
 fn transport_error(error: reqwest::Error, token: &str) -> HermesError {
     let detail = scrub_error_preview(&error.without_url().to_string(), token);
     HermesError::Provider(format!("matrix publish transport failure: {detail}"))
 }
 
+/// Maximum raw bytes read from one Matrix sync response.
+pub const MATRIX_MAX_SYNC_BODY_BYTES: usize = 512 * 1024;
+
+/// Maximum number of joined rooms inspected in one Matrix sync response.
+pub const MATRIX_MAX_SYNC_ROOMS: usize = 256;
+
+/// Maximum number of timeline events inspected in one Matrix sync response.
+pub const MATRIX_MAX_SYNC_EVENTS: usize = 512;
+
+/// Maximum number of room ids in a native Matrix room allowlist.
+pub const MATRIX_MAX_ROOM_ALLOWLIST: usize = 256;
+
+/// Maximum number of sender ids in a native Matrix sender allowlist.
+pub const MATRIX_MAX_SENDER_ALLOWLIST: usize = 256;
+
+/// Maximum number of retained Matrix event ids used for replay suppression.
+pub const MATRIX_MAX_SEEN_EVENTS: usize = 2_048;
+
+/// Initial timeline events requested in one backfill page.
+pub const MATRIX_TIMELINE_PAGE_LIMIT: usize = 8;
+
+/// Maximum timeline events requested per room in one incremental sync.
+const MATRIX_MAX_SYNC_TIMELINE_LIMIT: usize = 8;
+
+/// Maximum pages fetched while recovering one limited timeline.
+pub const MATRIX_MAX_BACKFILL_PAGES: usize = 4;
+
+/// Maximum events inspected while recovering one limited timeline.
+pub const MATRIX_MAX_BACKFILL_EVENTS: usize = 200;
+
+/// Maximum inbound Matrix message body length in bytes.
+pub const MATRIX_MAX_INBOUND_TEXT_BYTES: usize = 64 * 1024;
+
+/// Maximum accepted `next_batch` cursor length in bytes.
+const MATRIX_MAX_NEXT_BATCH_BYTES: usize = 1_024;
+
+/// Maximum accepted sync long-poll timeout.
+const MATRIX_MAX_SYNC_TIMEOUT_MS: u64 = 300_000;
+
+/// Maximum native Matrix retry interval.
+const MATRIX_MAX_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Validate a Matrix user id of the form `@{localpart}:{server_name}`.
+///
+/// # Errors
+/// Returns a static validation error for empty, oversized, control-bearing,
+/// or malformed user ids; the rejected value is never echoed.
+pub fn validate_matrix_user_id(raw: &str) -> HermesResult<&str> {
+    if raw.is_empty() {
+        return Err(HermesError::Validation(
+            "matrix user id must not be empty".to_owned(),
+        ));
+    }
+    if raw.len() != raw.trim().len() {
+        return Err(HermesError::Validation(
+            "matrix user id must not contain leading or trailing whitespace".to_owned(),
+        ));
+    }
+    if raw.len() > MATRIX_MAX_ROOM_ID_BYTES {
+        return Err(HermesError::Validation(format!(
+            "matrix user id must be at most {MATRIX_MAX_ROOM_ID_BYTES} bytes"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(HermesError::Validation(
+            "matrix user id must not contain control characters".to_owned(),
+        ));
+    }
+    let Some(rest) = raw.strip_prefix('@') else {
+        return Err(HermesError::Validation(
+            "matrix user id must start with '@'".to_owned(),
+        ));
+    };
+    let Some((local, server_name)) = rest.split_once(':') else {
+        return Err(HermesError::Validation(
+            "matrix user id must contain a ':' server-name separator".to_owned(),
+        ));
+    };
+    if local.is_empty()
+        || local.len() > MATRIX_MAX_ROOM_ID_BYTES
+        || !local.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'=' | b'/' | b'+')
+        })
+    {
+        return Err(HermesError::Validation(
+            "matrix user id local part contains unsupported characters".to_owned(),
+        ));
+    }
+    validate_matrix_server_name(server_name)?;
+    Ok(raw)
+}
+
+/// Validate a bounded Matrix `next_batch` cursor.
+fn validate_matrix_next_batch(raw: &str) -> HermesResult<&str> {
+    if raw.is_empty() {
+        return Err(HermesError::Validation(
+            "matrix next_batch cursor must not be empty".to_owned(),
+        ));
+    }
+    if raw.len() > MATRIX_MAX_NEXT_BATCH_BYTES {
+        return Err(HermesError::Validation(format!(
+            "matrix next_batch cursor must be at most {MATRIX_MAX_NEXT_BATCH_BYTES} bytes"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(HermesError::Validation(
+            "matrix next_batch cursor must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(raw)
+}
+
+/// Validate a bounded Matrix event id.
+fn validate_matrix_event_id(raw: &str) -> HermesResult<&str> {
+    if !raw.starts_with('$') || raw.len() < 2 {
+        return Err(HermesError::Validation(
+            "matrix event id must start with '$'".to_owned(),
+        ));
+    }
+    if raw.len() > 512 {
+        return Err(HermesError::Validation(
+            "matrix event id must be at most 512 bytes".to_owned(),
+        ));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(HermesError::Validation(
+            "matrix event id must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(raw)
+}
+
+/// Configuration for [`MatrixNativeLoop`].
+///
+/// The loop syncs only explicitly listed rooms and admits only explicitly
+/// listed sender user ids. An empty sender allowlist therefore denies every
+/// inbound event, so no unapproved sender can ever reach the dispatch handler.
+#[derive(Debug, Clone)]
+pub struct MatrixNativeConfig {
+    room_allowlist: Vec<String>,
+    user_id: String,
+    sender_allowlist: Vec<String>,
+    sync_timeout_ms: u64,
+    retry_interval: Duration,
+}
+
+impl MatrixNativeConfig {
+    /// Build a fail-closed Matrix sync configuration.
+    ///
+    /// # Errors
+    /// Returns a validation error for an empty or oversized room or sender
+    /// allowlist or a malformed own or sender user id.
+    pub fn new(
+        room_allowlist: Vec<String>,
+        user_id: impl AsRef<str>,
+        sender_allowlist: Vec<String>,
+    ) -> HermesResult<Self> {
+        if room_allowlist.is_empty() {
+            return Err(HermesError::Validation(
+                "matrix native loop requires at least one room id".to_owned(),
+            ));
+        }
+        if room_allowlist.len() > MATRIX_MAX_ROOM_ALLOWLIST {
+            return Err(HermesError::Validation(format!(
+                "matrix room allowlist accepts at most {MATRIX_MAX_ROOM_ALLOWLIST} ids"
+            )));
+        }
+        let mut validated_rooms = Vec::with_capacity(room_allowlist.len());
+        for raw in room_allowlist {
+            let valid = validate_matrix_room_id(&raw)?.to_owned();
+            if !validated_rooms.contains(&valid) {
+                validated_rooms.push(valid);
+            }
+        }
+        if sender_allowlist.len() > MATRIX_MAX_SENDER_ALLOWLIST {
+            return Err(HermesError::Validation(format!(
+                "matrix sender allowlist accepts at most {MATRIX_MAX_SENDER_ALLOWLIST} ids"
+            )));
+        }
+        let mut validated_senders = Vec::with_capacity(sender_allowlist.len());
+        for raw in sender_allowlist {
+            let valid = validate_matrix_user_id(&raw)?.to_owned();
+            if !validated_senders.contains(&valid) {
+                validated_senders.push(valid);
+            }
+        }
+        let user_id = validate_matrix_user_id(user_id.as_ref())?.to_owned();
+        Ok(Self {
+            room_allowlist: validated_rooms,
+            user_id,
+            sender_allowlist: validated_senders,
+            sync_timeout_ms: 30_000,
+            retry_interval: Duration::from_millis(250),
+        })
+    }
+
+    /// Set the Matrix sync long-poll timeout.
+    ///
+    /// # Errors
+    /// Returns a validation error for a zero or excessively large timeout.
+    pub fn with_sync_timeout(mut self, timeout: Duration) -> HermesResult<Self> {
+        let millis = u64::try_from(timeout.as_millis())
+            .map_err(|_| HermesError::Validation("matrix sync timeout is too large".to_owned()))?;
+        if millis == 0 {
+            return Err(HermesError::Validation(
+                "matrix sync timeout must be greater than zero".to_owned(),
+            ));
+        }
+        if millis > MATRIX_MAX_SYNC_TIMEOUT_MS {
+            return Err(HermesError::Validation(format!(
+                "matrix sync timeout must be at most {MATRIX_MAX_SYNC_TIMEOUT_MS} ms"
+            )));
+        }
+        self.sync_timeout_ms = millis;
+        Ok(self)
+    }
+
+    /// Set the delay between completed sync passes.
+    ///
+    /// # Errors
+    /// Returns a validation error for a zero or excessively large interval.
+    pub fn with_retry_interval(mut self, interval: Duration) -> HermesResult<Self> {
+        if interval.is_zero() {
+            return Err(HermesError::Validation(
+                "matrix retry interval must be greater than zero".to_owned(),
+            ));
+        }
+        if interval > MATRIX_MAX_RETRY_INTERVAL {
+            return Err(HermesError::Validation(format!(
+                "matrix retry interval must be at most {} seconds",
+                MATRIX_MAX_RETRY_INTERVAL.as_secs()
+            )));
+        }
+        self.retry_interval = interval;
+        Ok(self)
+    }
+
+    /// Allowed Matrix room ids.
+    pub fn room_allowlist(&self) -> &[String] {
+        &self.room_allowlist
+    }
+
+    /// Own Matrix user id ignored to prevent echo loops.
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    /// Allowed inbound sender user ids.
+    pub fn sender_allowlist(&self) -> &[String] {
+        &self.sender_allowlist
+    }
+
+    /// Matrix sync long-poll timeout in milliseconds.
+    pub fn sync_timeout_ms(&self) -> u64 {
+        self.sync_timeout_ms
+    }
+
+    /// Delay between completed sync passes.
+    pub fn retry_interval(&self) -> Duration {
+        self.retry_interval
+    }
+}
+
+/// One Matrix timeline event admitted for dispatch.
+struct MatrixPollEvent {
+    message: InboundMessage,
+    event_id: String,
+}
+
+/// One validated Matrix sync batch.
+struct MatrixSyncBatch {
+    next_batch: String,
+    events: Vec<MatrixPollEvent>,
+    gaps: Vec<MatrixTimelineGap>,
+}
+
+/// One allowlisted room whose incremental timeline omitted older events.
+struct MatrixTimelineGap {
+    room_id: String,
+    prev_batch: Option<String>,
+}
+
+/// Production-grade Matrix Client-Server sync loop with in-memory cursor
+/// advancement, room and sender allowlists, own-user echo suppression, bounded
+/// responses, bounded limited-timeline recovery, and graceful cancellation.
+#[derive(Clone)]
+pub struct MatrixNativeLoop {
+    adapter: MatrixAdapter,
+    config: MatrixNativeConfig,
+    next_batch: Arc<RwLock<Option<String>>>,
+    seen: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl MatrixNativeLoop {
+    /// Construct a native sync loop from a validated adapter and config.
+    pub fn new(adapter: MatrixAdapter, config: MatrixNativeConfig) -> Self {
+        Self {
+            adapter,
+            config,
+            next_batch: Arc::new(RwLock::new(None)),
+            seen: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Current in-memory `next_batch` cursor, which callers may persist.
+    pub fn next_batch(&self) -> Option<String> {
+        match self.next_batch.read() {
+            Ok(guard) => guard.as_ref().cloned(),
+            Err(poisoned) => poisoned.into_inner().as_ref().cloned(),
+        }
+    }
+
+    /// Replace the in-memory `next_batch` cursor after restoring caller state.
+    ///
+    /// # Errors
+    /// Returns a validation error for an empty, oversized, or control-bearing
+    /// cursor.
+    pub fn set_next_batch(&self, next_batch: Option<String>) -> HermesResult<()> {
+        if let Some(value) = next_batch.as_deref() {
+            validate_matrix_next_batch(value)?;
+        }
+        self.store_next_batch(next_batch);
+        Ok(())
+    }
+
+    /// Run the long-poll/dispatch/reply loop until shutdown is signalled.
+    ///
+    /// Every inbound event must pass the room and sender allowlists and must
+    /// not be sent by the configured own user id, so a reply can never feed
+    /// back into the loop and unapproved senders are never dispatched.
+    /// Initial sync establishes a cursor without replaying room history.
+    /// Incremental limited timelines are recovered through a bounded
+    /// `/messages` backfill before their new cursor may advance; every
+    /// recovery room and backfill page request is raced against the shutdown
+    /// channel, so a stalled backfill is cancelled promptly and the cursor
+    /// is left intact.
+    /// In-flight handler and outbound reply futures are raced against the
+    /// shutdown channel, so a stalled handler or send is cancelled promptly.
+    /// `next_batch` advances only after every admitted event has been
+    /// dispatched and replied to, so a failed reply leaves the cursor intact
+    /// for an at-least-once retry on restart.
+    ///
+    /// # Errors
+    /// Returns validation, security, protocol, timeout, or provider errors.
+    /// Dropping or setting the shutdown channel stops the loop with `Ok(())`.
+    pub async fn run<F, Fut>(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+        mut handler: F,
+    ) -> HermesResult<()>
+    where
+        F: FnMut(InboundMessage) -> Fut + Send,
+        Fut: std::future::Future<Output = HermesResult<Option<String>>> + Send,
+    {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let allow_private = self.adapter.config().allow_private();
+        let base = normalize_homeserver_url(self.adapter.config().homeserver_url(), allow_private)?;
+        let token = validate_access_token(self.adapter.config().access_token.as_str())?;
+        let (resolved, addrs) = resolve_and_validate(&base, allow_private).await?;
+        let client = pinned_http_client(resolved.domain(), &addrs)?;
+        let auth_header = native_bearer_header(token)?;
+        loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let since = self.next_batch();
+            let mut batch = tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                batch = self.fetch_sync(&base, &client, &auth_header, since.as_deref()) => batch?,
+            };
+            if let Some(since) = since.as_deref() {
+                let recovered = self
+                    .recover_limited_timelines(
+                        &base,
+                        &client,
+                        &auth_header,
+                        since,
+                        &mut shutdown,
+                        &mut batch,
+                    )
+                    .await?;
+                if !recovered {
+                    return Ok(());
+                }
+            }
+            let mut dispatched_all = true;
+            for event in batch.events {
+                if self.seen_contains(&event.event_id) {
+                    continue;
+                }
+                let message = event.message;
+                let reply = tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return Ok(());
+                        }
+                        dispatched_all = false;
+                        break;
+                    }
+                    reply = handler(message.clone()) => reply?,
+                };
+                if let Some(reply) = reply
+                    && !reply.trim().is_empty()
+                {
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                return Ok(());
+                            }
+                            dispatched_all = false;
+                            break;
+                        }
+                        sent = self.adapter.send_text(&message.channel_id, &reply) => sent?,
+                    }
+                }
+                self.mark_seen(&event.event_id);
+            }
+            if dispatched_all {
+                self.store_next_batch(Some(batch.next_batch));
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+                () = tokio::time::sleep(self.config.retry_interval()) => {}
+            }
+        }
+    }
+
+    /// Fetch and normalize one Matrix sync batch.
+    async fn fetch_sync(
+        &self,
+        base: &str,
+        client: &reqwest::Client,
+        auth_header: &HeaderValue,
+        since: Option<&str>,
+    ) -> HermesResult<MatrixSyncBatch> {
+        let initial = since.is_none();
+        let room_count = self.config.room_allowlist().len();
+        let mut timeline_limit = if initial {
+            0
+        } else {
+            matrix_sync_timeline_limit(room_count)
+        };
+        loop {
+            let result = self
+                .fetch_sync_page(base, client, auth_header, since, initial, timeline_limit)
+                .await;
+            match result {
+                Err(error) if matrix_capacity_error(&error) && timeline_limit > 1 => {
+                    timeline_limit = halve_page_limit(timeline_limit);
+                    tracing::warn!(
+                        "matrix sync response exceeded its intake cap; retrying with a smaller timeline limit"
+                    );
+                }
+                Err(error) if matrix_capacity_error(&error) => {
+                    tracing::warn!(
+                        "matrix sync response exceeded its intake cap at the minimum timeline limit"
+                    );
+                    return Err(error);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Fetch and normalize one Matrix sync response at a fixed timeline limit.
+    async fn fetch_sync_page(
+        &self,
+        base: &str,
+        client: &reqwest::Client,
+        auth_header: &HeaderValue,
+        since: Option<&str>,
+        initial: bool,
+        timeline_limit: usize,
+    ) -> HermesResult<MatrixSyncBatch> {
+        let url = build_sync_url(
+            base,
+            since,
+            self.config.sync_timeout_ms(),
+            self.config.room_allowlist(),
+            since.is_none(),
+            timeline_limit,
+        )?;
+        let response = client
+            .get(url)
+            .header(AUTHORIZATION, auth_header.clone())
+            .send()
+            .await
+            .map_err(|error| {
+                sync_transport_error(error, self.adapter.config().access_token.as_str())
+            })?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(HermesError::Security(
+                "matrix sync rejected the configured access token".to_owned(),
+            ));
+        }
+        if !status.is_success() {
+            return Err(HermesError::Provider(format!(
+                "matrix sync returned HTTP {status}"
+            )));
+        }
+        let body = read_sync_body(response, self.adapter.config().access_token.as_str()).await?;
+        let payload = serde_json::from_slice::<Value>(&body)
+            .map_err(|_| HermesError::Protocol("matrix sync returned invalid JSON".to_owned()))?;
+        if initial {
+            parse_initial_sync_payload(&payload)
+        } else {
+            parse_sync_payload(&payload, &self.config)
+        }
+    }
+
+    /// Recover omitted events for every limited room before dispatching.
+    ///
+    /// Returns `Ok(false)` when the shutdown channel is set or its sender is
+    /// dropped before or during recovery, so the caller stops without
+    /// advancing the cursor.
+    async fn recover_limited_timelines(
+        &self,
+        base: &str,
+        client: &reqwest::Client,
+        auth_header: &HeaderValue,
+        since: &str,
+        shutdown: &mut watch::Receiver<bool>,
+        batch: &mut MatrixSyncBatch,
+    ) -> HermesResult<bool> {
+        let mut recovered = Vec::new();
+        for gap in &batch.gaps {
+            if *shutdown.borrow() {
+                return Ok(false);
+            }
+            let Some(prev_batch) = gap.prev_batch.as_deref() else {
+                tracing::warn!(
+                    "matrix limited timeline omitted prev_batch; advancing after bounded gap"
+                );
+                continue;
+            };
+            let Some(backfill) = self
+                .fetch_backfill(
+                    base,
+                    client,
+                    auth_header,
+                    &gap.room_id,
+                    prev_batch,
+                    since,
+                    shutdown,
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            if backfill.truncated {
+                tracing::warn!(
+                    "matrix limited timeline backfill reached its bounded recovery limit"
+                );
+            }
+            recovered.extend(backfill.events);
+        }
+        recovered.append(&mut batch.events);
+        batch.events = recovered;
+        Ok(true)
+    }
+
+    /// Fetch a bounded backwards history window until a seen event overlaps.
+    ///
+    /// Returns `Ok(None)` when the shutdown channel is set or its sender is
+    /// dropped before or during any page request, cancelling an in-flight
+    /// backfill immediately.
+    async fn fetch_backfill(
+        &self,
+        base: &str,
+        client: &reqwest::Client,
+        auth_header: &HeaderValue,
+        room_id: &str,
+        prev_batch: &str,
+        since: &str,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> HermesResult<Option<MatrixBackfill>> {
+        let mut token = validate_matrix_next_batch(prev_batch)?.to_owned();
+        let mut events = Vec::new();
+        let mut event_ids = HashSet::new();
+        let mut inspected = 0_usize;
+        let mut exhausted = false;
+        let mut overlapped = false;
+        let mut page_limit = MATRIX_TIMELINE_PAGE_LIMIT;
+        for _ in 0..MATRIX_MAX_BACKFILL_PAGES {
+            if *shutdown.borrow() {
+                return Ok(None);
+            }
+            let payload = loop {
+                let result = tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    result = self.fetch_backfill_page(
+                        base,
+                        client,
+                        auth_header,
+                        MatrixBackfillPage {
+                            room_id,
+                            from: &token,
+                            to: since,
+                            limit: page_limit,
+                        },
+                    ) => result,
+                };
+                match result {
+                    Err(error) if matrix_capacity_error(&error) && page_limit > 1 => {
+                        page_limit = halve_page_limit(page_limit);
+                        tracing::warn!(
+                            "matrix backfill response exceeded its intake cap; retrying with a smaller page limit"
+                        );
+                    }
+                    Err(error) if matrix_capacity_error(&error) => {
+                        tracing::warn!(
+                            "matrix backfill response exceeded its intake cap at the minimum page limit"
+                        );
+                        return Err(error);
+                    }
+                    result => break result?,
+                }
+            };
+            let Some(object) = payload.as_object() else {
+                return Err(HermesError::Protocol(
+                    "matrix backfill payload must be an object".to_owned(),
+                ));
+            };
+            let Some(chunk) = object.get("chunk").and_then(Value::as_array) else {
+                return Err(HermesError::Protocol(
+                    "matrix backfill payload is missing a chunk array".to_owned(),
+                ));
+            };
+            if chunk.is_empty() {
+                exhausted = true;
+                break;
+            }
+            for event in chunk {
+                inspected = inspected.saturating_add(1);
+                if inspected > MATRIX_MAX_BACKFILL_EVENTS {
+                    break;
+                }
+                let raw_event_id = event
+                    .get("event_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| validate_matrix_event_id(raw).ok());
+                if raw_event_id.is_some_and(|event_id| self.seen_contains(event_id)) {
+                    overlapped = true;
+                    break;
+                }
+                if let Some(parsed) = parse_sync_event(event, room_id, &self.config)
+                    && event_ids.insert(parsed.event_id.clone())
+                {
+                    events.push(parsed);
+                }
+            }
+            if overlapped || inspected >= MATRIX_MAX_BACKFILL_EVENTS {
+                break;
+            }
+            let Some(end) = object.get("end").and_then(Value::as_str) else {
+                exhausted = true;
+                break;
+            };
+            validate_matrix_next_batch(end)?;
+            if end == since || end == token {
+                exhausted = true;
+                break;
+            }
+            end.clone_into(&mut token);
+        }
+        events.reverse();
+        Ok(Some(MatrixBackfill {
+            events,
+            truncated: !exhausted && !overlapped,
+        }))
+    }
+
+    /// Fetch one Matrix backfill response at a fixed page limit.
+    async fn fetch_backfill_page(
+        &self,
+        base: &str,
+        client: &reqwest::Client,
+        auth_header: &HeaderValue,
+        page: MatrixBackfillPage<'_>,
+    ) -> HermesResult<Value> {
+        let url = build_messages_url(base, page.room_id, page.from, page.to, page.limit)?;
+        let response = client
+            .get(url)
+            .header(AUTHORIZATION, auth_header.clone())
+            .send()
+            .await
+            .map_err(|error| {
+                backfill_transport_error(error, self.adapter.config().access_token.as_str())
+            })?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(HermesError::Security(
+                "matrix backfill rejected the configured access token".to_owned(),
+            ));
+        }
+        if !status.is_success() {
+            return Err(HermesError::Provider(format!(
+                "matrix backfill returned HTTP {status}"
+            )));
+        }
+        let body = read_sync_body(response, self.adapter.config().access_token.as_str()).await?;
+        let payload = serde_json::from_slice::<Value>(&body).map_err(|_| {
+            HermesError::Protocol("matrix backfill returned invalid JSON".to_owned())
+        })?;
+        if payload
+            .get("chunk")
+            .and_then(Value::as_array)
+            .is_some_and(|chunk| chunk.len() > MATRIX_MAX_SYNC_EVENTS)
+        {
+            return Err(HermesError::Validation(format!(
+                "matrix backfill response exceeds {MATRIX_MAX_SYNC_EVENTS} events"
+            )));
+        }
+        Ok(payload)
+    }
+
+    /// Whether an event id was already dispatched.
+    fn seen_contains(&self, event_id: &str) -> bool {
+        let guard = match self.seen.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.iter().any(|seen| seen.as_str() == event_id)
+    }
+
+    /// Remember a dispatched event id in a bounded replay window.
+    fn mark_seen(&self, event_id: &str) {
+        let mut guard = match self.seen.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.push_back(event_id.to_owned());
+        while guard.len() > MATRIX_MAX_SEEN_EVENTS {
+            guard.pop_front();
+        }
+    }
+
+    /// Persist the next cursor after a fully processed sync batch.
+    fn store_next_batch(&self, next_batch: Option<String>) {
+        match self.next_batch.write() {
+            Ok(mut guard) => *guard = next_batch,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                *guard = next_batch;
+            }
+        }
+    }
+}
+
+/// Result of one bounded Matrix room-history recovery.
+struct MatrixBackfill {
+    events: Vec<MatrixPollEvent>,
+    truncated: bool,
+}
+
+/// One fixed-size Matrix backfill request.
+struct MatrixBackfillPage<'a> {
+    room_id: &'a str,
+    from: &'a str,
+    to: &'a str,
+    limit: usize,
+}
+
+impl fmt::Debug for MatrixNativeLoop {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MatrixNativeLoop")
+            .field("adapter", &self.adapter)
+            .field("config", &self.config)
+            .field("next_batch", &self.next_batch())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Build a sensitive Matrix bearer header.
+fn native_bearer_header(token: &str) -> HermesResult<HeaderValue> {
+    let bearer = Zeroizing::new(format!("Bearer {token}"));
+    let mut header = HeaderValue::from_str(bearer.as_str()).map_err(|_| {
+        HermesError::Validation("matrix access token is not valid header text".to_owned())
+    })?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+/// Map a sync transport failure to a bounded, token-free provider error.
+fn sync_transport_error(error: reqwest::Error, token: &str) -> HermesError {
+    let detail = scrub_error_preview(&error.without_url().to_string(), token);
+    HermesError::Provider(format!("matrix sync transport failure: {detail}"))
+}
+
+/// Map a backfill transport failure to a bounded, token-free provider error.
+fn backfill_transport_error(error: reqwest::Error, token: &str) -> HermesError {
+    let detail = scrub_error_preview(&error.without_url().to_string(), token);
+    HermesError::Provider(format!("matrix backfill transport failure: {detail}"))
+}
+
+/// Compute a per-room sync limit whose aggregate cannot exceed the event cap.
+fn matrix_sync_timeline_limit(room_count: usize) -> usize {
+    (MATRIX_MAX_SYNC_EVENTS / room_count.max(1)).clamp(1, MATRIX_MAX_SYNC_TIMELINE_LIMIT)
+}
+
+/// Halve an adaptive request limit without ever reaching zero.
+fn halve_page_limit(limit: usize) -> usize {
+    (limit / 2).max(1)
+}
+
+/// Whether a Matrix failure can be retried with a smaller event request.
+fn matrix_capacity_error(error: &HermesError) -> bool {
+    matches!(
+        error,
+        HermesError::Validation(message)
+            if (message.starts_with("matrix sync response exceeds ")
+                && (message.ends_with(" bytes") || message.ends_with(" events")))
+                || (message.starts_with("matrix backfill response exceeds ")
+                    && message.ends_with(" events"))
+    )
+}
+
+/// Build the v3 sync endpoint with an advancing cursor and compact filter.
+fn build_sync_url(
+    base: &str,
+    since: Option<&str>,
+    timeout_ms: u64,
+    room_allowlist: &[String],
+    initial: bool,
+    timeline_limit: usize,
+) -> HermesResult<Url> {
+    let Ok(mut url) = Url::parse(base) else {
+        return Err(HermesError::Validation(
+            "matrix homeserver URL is invalid".to_owned(),
+        ));
+    };
+    let Ok(mut segments) = url.path_segments_mut() else {
+        return Err(HermesError::Validation(
+            "matrix homeserver URL cannot be a base".to_owned(),
+        ));
+    };
+    segments
+        .pop_if_empty()
+        .extend(["_matrix", "client", "v3", "sync"]);
+    drop(segments);
+    {
+        let mut query = url.query_pairs_mut();
+        if let Some(since) = since {
+            query.append_pair("since", since);
+        }
+        query.append_pair("timeout", &timeout_ms.to_string());
+        let mut room_filter = serde_json::json!({
+            "state": { "types": [] },
+            "account_data": { "types": [] },
+            "ephemeral": { "types": [] },
+            "timeline": {
+                "limit": if initial { 0 } else { timeline_limit },
+                "types": ["m.room.message"]
+            }
+        });
+        if !room_allowlist.is_empty() {
+            room_filter["rooms"] = serde_json::json!(room_allowlist);
+        }
+        let filter = serde_json::json!({
+            "presence": { "types": [] },
+            "account_data": { "types": [] },
+            "room": room_filter
+        });
+        let filter = serde_json::to_string(&filter).map_err(|_| {
+            HermesError::Protocol("matrix sync filter could not be encoded".to_owned())
+        })?;
+        query.append_pair("filter", &filter);
+    }
+    Ok(url)
+}
+
+/// Build a bounded backwards room-history endpoint.
+fn build_messages_url(
+    base: &str,
+    room_id: &str,
+    from: &str,
+    to: &str,
+    page_limit: usize,
+) -> HermesResult<Url> {
+    let Ok(mut url) = Url::parse(base) else {
+        return Err(HermesError::Validation(
+            "matrix homeserver URL is invalid".to_owned(),
+        ));
+    };
+    let Ok(mut segments) = url.path_segments_mut() else {
+        return Err(HermesError::Validation(
+            "matrix homeserver URL cannot be a base".to_owned(),
+        ));
+    };
+    segments
+        .pop_if_empty()
+        .extend(["_matrix", "client", "v3", "rooms", room_id, "messages"]);
+    drop(segments);
+    url.query_pairs_mut()
+        .append_pair("from", from)
+        .append_pair("to", to)
+        .append_pair("dir", "b")
+        .append_pair("limit", &page_limit.to_string())
+        .append_pair("filter", r#"{"types":["m.room.message"]}"#);
+    Ok(url)
+}
+
+/// Read a Matrix sync response with a hard byte cap.
+async fn read_sync_body(mut response: reqwest::Response, token: &str) -> HermesResult<Vec<u8>> {
+    let max_bytes = MATRIX_MAX_SYNC_BODY_BYTES;
+    if let Some(length) = response.content_length() {
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        if length > limit {
+            return Err(HermesError::Validation(format!(
+                "matrix sync response exceeds {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        HermesError::Provider(format!(
+            "matrix sync read failure: {}",
+            scrub_error_preview(&error.without_url().to_string(), token)
+        ))
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HermesError::Validation(format!(
+                "matrix sync response exceeds {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Parse an initial sync only far enough to establish its starting cursor.
+///
+/// Room timelines are deliberately ignored, including `limited` timelines,
+/// so a cold start cannot replay historical messages.
+fn parse_initial_sync_payload(payload: &Value) -> HermesResult<MatrixSyncBatch> {
+    let Some(object) = payload.as_object() else {
+        return Err(HermesError::Protocol(
+            "matrix sync payload must be an object".to_owned(),
+        ));
+    };
+    let Some(next_batch) = object.get("next_batch").and_then(Value::as_str) else {
+        return Err(HermesError::Protocol(
+            "matrix sync payload is missing next_batch".to_owned(),
+        ));
+    };
+    Ok(MatrixSyncBatch {
+        next_batch: validate_matrix_next_batch(next_batch)?.to_owned(),
+        events: Vec::new(),
+        gaps: Vec::new(),
+    })
+}
+
+/// Parse one incremental sync payload into an advancing cursor and events.
+fn parse_sync_payload(
+    payload: &Value,
+    config: &MatrixNativeConfig,
+) -> HermesResult<MatrixSyncBatch> {
+    let Some(object) = payload.as_object() else {
+        return Err(HermesError::Protocol(
+            "matrix sync payload must be an object".to_owned(),
+        ));
+    };
+    let Some(next_batch) = object.get("next_batch").and_then(Value::as_str) else {
+        return Err(HermesError::Protocol(
+            "matrix sync payload is missing next_batch".to_owned(),
+        ));
+    };
+    let next_batch = validate_matrix_next_batch(next_batch)?.to_owned();
+    let mut events = Vec::new();
+    let mut gaps = Vec::new();
+    let Some(rooms) = object.get("rooms") else {
+        return Ok(MatrixSyncBatch {
+            next_batch,
+            events,
+            gaps,
+        });
+    };
+    let Some(rooms) = rooms.as_object() else {
+        return Err(HermesError::Protocol(
+            "matrix sync rooms must be an object".to_owned(),
+        ));
+    };
+    let Some(join) = rooms.get("join") else {
+        return Ok(MatrixSyncBatch {
+            next_batch,
+            events,
+            gaps,
+        });
+    };
+    let Some(join) = join.as_object() else {
+        return Err(HermesError::Protocol(
+            "matrix sync joined rooms must be an object".to_owned(),
+        ));
+    };
+    if join.len() > MATRIX_MAX_SYNC_ROOMS {
+        return Err(HermesError::Validation(format!(
+            "matrix sync response exceeds {MATRIX_MAX_SYNC_ROOMS} joined rooms"
+        )));
+    }
+    let mut inspected = 0_usize;
+    for (room_id, room) in join {
+        let Ok(room_id) = validate_matrix_room_id(room_id) else {
+            continue;
+        };
+        if !config
+            .room_allowlist()
+            .iter()
+            .any(|allowed| allowed.as_str() == room_id)
+        {
+            continue;
+        }
+        let Some(room) = room.as_object() else {
+            continue;
+        };
+        let Some(timeline) = room.get("timeline") else {
+            continue;
+        };
+        let Some(timeline) = timeline.as_object() else {
+            return Err(HermesError::Protocol(
+                "matrix sync timeline must be an object".to_owned(),
+            ));
+        };
+        if timeline.get("limited").and_then(Value::as_bool) == Some(true) {
+            let prev_batch = timeline
+                .get("prev_batch")
+                .and_then(Value::as_str)
+                .map(validate_matrix_next_batch)
+                .transpose()?
+                .map(str::to_owned);
+            gaps.push(MatrixTimelineGap {
+                room_id: room_id.to_owned(),
+                prev_batch,
+            });
+        }
+        let Some(items) = timeline.get("events") else {
+            continue;
+        };
+        let Some(items) = items.as_array() else {
+            return Err(HermesError::Protocol(
+                "matrix sync timeline events must be an array".to_owned(),
+            ));
+        };
+        for event in items {
+            inspected = inspected.saturating_add(1);
+            if inspected > MATRIX_MAX_SYNC_EVENTS {
+                return Err(HermesError::Validation(format!(
+                    "matrix sync response exceeds {MATRIX_MAX_SYNC_EVENTS} events"
+                )));
+            }
+            if let Some(parsed) = parse_sync_event(event, room_id, config) {
+                events.push(parsed);
+            }
+        }
+    }
+    Ok(MatrixSyncBatch {
+        next_batch,
+        events,
+        gaps,
+    })
+}
+
+/// Parse one Matrix room event into zero or one admitted poll event.
+///
+/// The sender must be a structurally valid Matrix user id that is neither the
+/// configured own user id nor outside the sender allowlist, so an unapproved
+/// sender can never be dispatched.
+fn parse_sync_event(
+    event: &Value,
+    room_id: &str,
+    config: &MatrixNativeConfig,
+) -> Option<MatrixPollEvent> {
+    if event.get("type").and_then(Value::as_str) != Some("m.room.message") {
+        return None;
+    }
+    let content = event.get("content")?.as_object()?;
+    if content.get("msgtype").and_then(Value::as_str) != Some("m.text") {
+        return None;
+    }
+    let sender_id = validate_matrix_user_id(event.get("sender")?.as_str()?).ok()?;
+    if sender_id == config.user_id()
+        || !config
+            .sender_allowlist()
+            .iter()
+            .any(|allowed| allowed.as_str() == sender_id)
+    {
+        return None;
+    }
+    let body = content.get("body")?.as_str()?;
+    if body.len() > MATRIX_MAX_INBOUND_TEXT_BYTES {
+        return None;
+    }
+    let text = body.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let event_id = validate_matrix_event_id(event.get("event_id")?.as_str()?).ok()?;
+    let millis = event
+        .get("origin_server_ts")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)?;
+    let timestamp = OffsetDateTime::from_unix_timestamp(millis.checked_div(1_000)?).ok()?;
+    Some(MatrixPollEvent {
+        message: InboundMessage {
+            platform: MATRIX_PLATFORM.to_owned(),
+            channel_id: room_id.to_owned(),
+            sender_id: sender_id.to_owned(),
+            text: text.to_owned(),
+            timestamp,
+        },
+        event_id: event_id.to_owned(),
+    })
+}
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
@@ -1185,6 +2321,69 @@ mod tests {
             url.path(),
             "/sub/matrix/_matrix/client/v3/rooms/!abc123:example.org/send/m.room.message/hermes-1-0"
         );
+    }
+
+    #[test]
+    fn sync_filter_bounds_rooms_and_drops_noisy_sections() {
+        let rooms = vec!["!room:example.org".to_owned()];
+        let initial = build_sync_url("https://example.org", None, 30_000, &rooms, true, 0).unwrap();
+        let filter = initial
+            .query_pairs()
+            .find(|(key, _)| key == "filter")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let filter: Value = serde_json::from_str(&filter).unwrap();
+        assert_eq!(filter["room"]["rooms"], serde_json::json!(rooms));
+        assert_eq!(filter["room"]["timeline"]["limit"], 0);
+        assert_eq!(
+            filter["room"]["timeline"]["types"],
+            serde_json::json!(["m.room.message"])
+        );
+        assert_eq!(filter["presence"]["types"], serde_json::json!([]));
+        assert_eq!(filter["account_data"]["types"], serde_json::json!([]));
+        assert_eq!(filter["room"]["state"]["types"], serde_json::json!([]));
+
+        let incremental = build_sync_url(
+            "https://example.org",
+            Some("s0"),
+            30_000,
+            &rooms,
+            false,
+            matrix_sync_timeline_limit(rooms.len()),
+        )
+        .unwrap();
+        let filter = incremental
+            .query_pairs()
+            .find(|(key, _)| key == "filter")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let filter: Value = serde_json::from_str(&filter).unwrap();
+        assert_eq!(
+            filter["room"]["timeline"]["limit"],
+            MATRIX_MAX_SYNC_TIMELINE_LIMIT
+        );
+
+        let unscoped = build_sync_url(
+            "https://example.org",
+            Some("s0"),
+            30_000,
+            &[],
+            false,
+            matrix_sync_timeline_limit(0),
+        )
+        .unwrap();
+        let filter = unscoped
+            .query_pairs()
+            .find(|(key, _)| key == "filter")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let filter: Value = serde_json::from_str(&filter).unwrap();
+        assert_eq!(filter["room"].get("rooms"), None);
+
+        assert_eq!(matrix_sync_timeline_limit(1), 8);
+        assert_eq!(matrix_sync_timeline_limit(64), 8);
+        assert_eq!(matrix_sync_timeline_limit(128), 4);
+        assert_eq!(matrix_sync_timeline_limit(256), 2);
     }
 
     #[test]

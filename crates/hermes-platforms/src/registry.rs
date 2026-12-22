@@ -17,9 +17,10 @@
 //!
 //! The canonical order groups the four built-in gateway adapters first (with
 //! Telegram as the sole native bidirectional transport), followed by the five
-//! core webhook-routed adapters, followed by the fourteen relay platforms.
-//! [`PlatformRegistry::all`] always returns this order so JSON reports and
-//! generated documentation remain byte-stable.
+//! core webhook-routed adapters, followed by the seven native gateway loops,
+//! followed by the seven relay platforms. [`PlatformRegistry::all`] always
+//! returns this order so JSON reports and generated documentation remain
+//! byte-stable.
 
 use std::fmt;
 
@@ -43,16 +44,22 @@ pub enum PlatformTransportTier {
     /// Core webhook-routed platform adapter (WhatsApp, Microsoft Graph,
     /// Matrix, Mattermost, and Signal).
     CoreWebhook,
+    /// Native platform loop supervised by the gateway (DingTalk, Feishu,
+    /// WeCom, SMS, Email, IRC, and SimpleX): a vendor socket client or a
+    /// signed vendor callback feeds gateway turns and replies leave through
+    /// the vendor API, alongside the platform's relay webhook route.
+    NativeGatewayLoop,
     /// Relay-dispatched platform adapter mounted under `/webhooks`.
     GatewayRelay,
 }
 
 impl PlatformTransportTier {
     /// Every transport tier in canonical order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::NativeBidirectional,
         Self::BuiltinGatewayAdapter,
         Self::CoreWebhook,
+        Self::NativeGatewayLoop,
         Self::GatewayRelay,
     ];
 
@@ -63,6 +70,7 @@ impl PlatformTransportTier {
             Self::NativeBidirectional => "native_bidirectional",
             Self::BuiltinGatewayAdapter => "builtin_gateway_adapter",
             Self::CoreWebhook => "core_webhook",
+            Self::NativeGatewayLoop => "native_gateway_loop",
             Self::GatewayRelay => "gateway_relay",
         }
     }
@@ -307,7 +315,11 @@ pub struct PlatformDescriptor {
     /// optional, and `line` requires both `LINE_CHANNEL_ACCESS_TOKEN` and
     /// `LINE_CHANNEL_SECRET`. A key that the adapter genuinely needs for both
     /// roles (such as `LINE_CHANNEL_SECRET`) appears in this list and in
-    /// [`PlatformDescriptor::required_secret_keys`]. An empty list means the
+    /// [`PlatformDescriptor::required_secret_keys`]. For a
+    /// [`PlatformTransportTier::NativeGatewayLoop`] platform the list is the
+    /// complete key set the gateway requires before it mounts the native
+    /// loop, for example `IRC_SERVER`, `IRC_NICK`, and `IRC_CHANNEL` for
+    /// `irc` or `SIMPLEX_WS_URL` for `simplex`. An empty list means the
     /// platform's outbound adapter is constructed from programmatically
     /// supplied configuration and no environment keys configure its outbound
     /// delivery; only keys the product actually reads are recorded.
@@ -321,13 +333,16 @@ impl PlatformDescriptor {
     /// transport, so it starts at
     /// [`PlatformRuntimeStatus::RoundTripVerified`]. Every other platform
     /// starts at [`PlatformRuntimeStatus::Mounted`] until its configuration,
-    /// enablement, operation, and round trip are observed independently.
+    /// enablement, operation, and round trip are observed independently;
+    /// a native gateway loop is only verified against loopback fixtures, so
+    /// it also starts at [`PlatformRuntimeStatus::Mounted`].
     #[must_use]
     pub const fn default_runtime_status(&self) -> PlatformRuntimeStatus {
         match self.tier {
             PlatformTransportTier::NativeBidirectional => PlatformRuntimeStatus::RoundTripVerified,
             PlatformTransportTier::BuiltinGatewayAdapter
             | PlatformTransportTier::CoreWebhook
+            | PlatformTransportTier::NativeGatewayLoop
             | PlatformTransportTier::GatewayRelay => PlatformRuntimeStatus::Mounted,
         }
     }
@@ -371,7 +386,8 @@ impl PlatformRegistry {
     /// Every registered platform in deterministic canonical order.
     ///
     /// The order is four built-in gateway adapters, five core webhook-routed
-    /// adapters, and fourteen gateway relay adapters.
+    /// adapters, seven native gateway loops, and seven gateway relay
+    /// adapters.
     #[must_use]
     pub fn all() -> &'static [PlatformDescriptor] {
         &PLATFORMS
@@ -410,29 +426,39 @@ impl PlatformRegistry {
             PlatformTransportTier::NativeBidirectional => 0..1,
             PlatformTransportTier::BuiltinGatewayAdapter => 1..4,
             PlatformTransportTier::CoreWebhook => 4..9,
-            PlatformTransportTier::GatewayRelay => 9..PLATFORMS.len(),
+            PlatformTransportTier::NativeGatewayLoop => 9..16,
+            PlatformTransportTier::GatewayRelay => 16..PLATFORMS.len(),
         };
         PLATFORMS[range].iter()
     }
 
-    /// Exact platform counts as `(builtin, core_webhook, gateway_relay, total)`.
+    /// Exact platform counts as
+    /// `(builtin, core_webhook, native_gateway_loop, gateway_relay, total)`.
     ///
     /// Built-in platforms include both the native bidirectional transport and
     /// the built-in gateway adapters.
     #[must_use]
-    pub fn counts() -> (usize, usize, usize, usize) {
+    pub fn counts() -> (usize, usize, usize, usize, usize) {
         let mut builtin = 0;
         let mut core_webhook = 0;
+        let mut native_gateway_loop = 0;
         let mut gateway_relay = 0;
         for descriptor in &PLATFORMS {
             match descriptor.tier {
                 PlatformTransportTier::NativeBidirectional
                 | PlatformTransportTier::BuiltinGatewayAdapter => builtin += 1,
                 PlatformTransportTier::CoreWebhook => core_webhook += 1,
+                PlatformTransportTier::NativeGatewayLoop => native_gateway_loop += 1,
                 PlatformTransportTier::GatewayRelay => gateway_relay += 1,
             }
         }
-        (builtin, core_webhook, gateway_relay, PLATFORMS.len())
+        (
+            builtin,
+            core_webhook,
+            native_gateway_loop,
+            gateway_relay,
+            PLATFORMS.len(),
+        )
     }
 
     /// Default runtime status for a slug or alias, when registered.
@@ -625,6 +651,37 @@ const SIGNAL_OUTBOUND: &[&str] = &["SIGNAL_HTTP_URL", "SIGNAL_ACCOUNT"];
 const NTFY_OUTBOUND: &[&str] = &["NTFY_SERVER_URL"];
 const LINE_OUTBOUND: &[&str] = &["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"];
 
+// Native gateway loop keys: the complete set the gateway requires before it
+// mounts each loop. Optional loop keys (such as `IRC_PORT` or
+// `FEISHU_API_BASE`) stay off these lists.
+const DINGTALK_OUTBOUND: &[&str] = &["DINGTALK_ACCESS_TOKEN", "DINGTALK_SIGNING_SECRET"];
+const FEISHU_OUTBOUND: &[&str] = &[
+    "FEISHU_APP_ID",
+    "FEISHU_APP_SECRET",
+    "FEISHU_VERIFICATION_TOKEN",
+    "FEISHU_ENCRYPT_KEY",
+];
+const WECOM_OUTBOUND: &[&str] = &[
+    "WECOM_CORP_ID",
+    "WECOM_SECRET",
+    "WECOM_AGENT_ID",
+    "WECOM_CALLBACK_TOKEN",
+];
+const SMS_OUTBOUND: &[&str] = &[
+    "TWILIO_ACCOUNT_SID",
+    "TWILIO_AUTH_TOKEN",
+    "TWILIO_PHONE_NUMBER",
+    "SMS_WEBHOOK_URL",
+];
+const EMAIL_OUTBOUND: &[&str] = &[
+    "EMAIL_API_BASE",
+    "EMAIL_API_KEY",
+    "EMAIL_FROM_ADDRESS",
+    "EMAIL_WEBHOOK_TOKEN",
+];
+const IRC_OUTBOUND: &[&str] = &["IRC_SERVER", "IRC_NICK", "IRC_CHANNEL"];
+const SIMPLEX_OUTBOUND: &[&str] = &["SIMPLEX_WS_URL"];
+
 // Platforms whose outbound adapters are constructed from programmatically
 // supplied configuration; no environment keys configure their outbound
 // delivery.
@@ -722,6 +779,76 @@ static PLATFORMS: [PlatformDescriptor; 23] = [
         outbound_config_keys: SIGNAL_OUTBOUND,
     },
     PlatformDescriptor {
+        slug: "dingtalk",
+        display_name: "DingTalk",
+        webhook_path: Some("/webhooks/dingtalk"),
+        tier: PlatformTransportTier::NativeGatewayLoop,
+        capabilities: PUSH_ONLY,
+        default_parity_tier: PlatformParityTier::Ported,
+        required_secret_keys: DINGTALK_SECRETS,
+        outbound_config_keys: DINGTALK_OUTBOUND,
+    },
+    PlatformDescriptor {
+        slug: "feishu",
+        display_name: "Feishu",
+        webhook_path: Some("/webhooks/feishu"),
+        tier: PlatformTransportTier::NativeGatewayLoop,
+        capabilities: PUSH_ONLY,
+        default_parity_tier: PlatformParityTier::Ported,
+        required_secret_keys: FEISHU_SECRETS,
+        outbound_config_keys: FEISHU_OUTBOUND,
+    },
+    PlatformDescriptor {
+        slug: "wecom",
+        display_name: "WeCom",
+        webhook_path: Some("/webhooks/wecom"),
+        tier: PlatformTransportTier::NativeGatewayLoop,
+        capabilities: PUSH_ONLY,
+        default_parity_tier: PlatformParityTier::Ported,
+        required_secret_keys: WECOM_SECRETS,
+        outbound_config_keys: WECOM_OUTBOUND,
+    },
+    PlatformDescriptor {
+        slug: "sms",
+        display_name: "SMS",
+        webhook_path: Some("/webhooks/sms"),
+        tier: PlatformTransportTier::NativeGatewayLoop,
+        capabilities: PUSH_ONLY,
+        default_parity_tier: PlatformParityTier::Ported,
+        required_secret_keys: SMS_SECRETS,
+        outbound_config_keys: SMS_OUTBOUND,
+    },
+    PlatformDescriptor {
+        slug: "email",
+        display_name: "Email",
+        webhook_path: Some("/webhooks/email"),
+        tier: PlatformTransportTier::NativeGatewayLoop,
+        capabilities: THREADS_AND_PUSH,
+        default_parity_tier: PlatformParityTier::Ported,
+        required_secret_keys: EMAIL_SECRETS,
+        outbound_config_keys: EMAIL_OUTBOUND,
+    },
+    PlatformDescriptor {
+        slug: "irc",
+        display_name: "IRC",
+        webhook_path: Some("/webhooks/irc"),
+        tier: PlatformTransportTier::NativeGatewayLoop,
+        capabilities: PUSH_ONLY,
+        default_parity_tier: PlatformParityTier::Ported,
+        required_secret_keys: IRC_SECRETS,
+        outbound_config_keys: IRC_OUTBOUND,
+    },
+    PlatformDescriptor {
+        slug: "simplex",
+        display_name: "SimpleX",
+        webhook_path: Some("/webhooks/simplex"),
+        tier: PlatformTransportTier::NativeGatewayLoop,
+        capabilities: PUSH_ONLY,
+        default_parity_tier: PlatformParityTier::Ported,
+        required_secret_keys: SIMPLEX_SECRETS,
+        outbound_config_keys: SIMPLEX_OUTBOUND,
+    },
+    PlatformDescriptor {
         slug: "google_chat",
         display_name: "Google Chat",
         webhook_path: Some("/webhooks/google_chat"),
@@ -762,36 +889,6 @@ static PLATFORMS: [PlatformDescriptor; 23] = [
         outbound_config_keys: NTFY_OUTBOUND,
     },
     PlatformDescriptor {
-        slug: "dingtalk",
-        display_name: "DingTalk",
-        webhook_path: Some("/webhooks/dingtalk"),
-        tier: PlatformTransportTier::GatewayRelay,
-        capabilities: PUSH_ONLY,
-        default_parity_tier: PlatformParityTier::Ported,
-        required_secret_keys: DINGTALK_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
-    },
-    PlatformDescriptor {
-        slug: "feishu",
-        display_name: "Feishu",
-        webhook_path: Some("/webhooks/feishu"),
-        tier: PlatformTransportTier::GatewayRelay,
-        capabilities: PUSH_ONLY,
-        default_parity_tier: PlatformParityTier::Ported,
-        required_secret_keys: FEISHU_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
-    },
-    PlatformDescriptor {
-        slug: "wecom",
-        display_name: "WeCom",
-        webhook_path: Some("/webhooks/wecom"),
-        tier: PlatformTransportTier::GatewayRelay,
-        capabilities: PUSH_ONLY,
-        default_parity_tier: PlatformParityTier::Ported,
-        required_secret_keys: WECOM_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
-    },
-    PlatformDescriptor {
         slug: "weixin",
         display_name: "Weixin",
         webhook_path: Some("/webhooks/weixin"),
@@ -809,46 +906,6 @@ static PLATFORMS: [PlatformDescriptor; 23] = [
         capabilities: PUSH_ONLY,
         default_parity_tier: PlatformParityTier::Ported,
         required_secret_keys: QQ_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
-    },
-    PlatformDescriptor {
-        slug: "sms",
-        display_name: "SMS",
-        webhook_path: Some("/webhooks/sms"),
-        tier: PlatformTransportTier::GatewayRelay,
-        capabilities: PUSH_ONLY,
-        default_parity_tier: PlatformParityTier::Ported,
-        required_secret_keys: SMS_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
-    },
-    PlatformDescriptor {
-        slug: "email",
-        display_name: "Email",
-        webhook_path: Some("/webhooks/email"),
-        tier: PlatformTransportTier::GatewayRelay,
-        capabilities: THREADS_AND_PUSH,
-        default_parity_tier: PlatformParityTier::Ported,
-        required_secret_keys: EMAIL_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
-    },
-    PlatformDescriptor {
-        slug: "irc",
-        display_name: "IRC",
-        webhook_path: Some("/webhooks/irc"),
-        tier: PlatformTransportTier::GatewayRelay,
-        capabilities: PUSH_ONLY,
-        default_parity_tier: PlatformParityTier::Ported,
-        required_secret_keys: IRC_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
-    },
-    PlatformDescriptor {
-        slug: "simplex",
-        display_name: "SimpleX",
-        webhook_path: Some("/webhooks/simplex"),
-        tier: PlatformTransportTier::GatewayRelay,
-        capabilities: PUSH_ONLY,
-        default_parity_tier: PlatformParityTier::Ported,
-        required_secret_keys: SIMPLEX_SECRETS,
         outbound_config_keys: NO_OUTBOUND_KEYS,
     },
     PlatformDescriptor {
@@ -880,19 +937,19 @@ mod tests {
         "matrix",
         "mattermost",
         "signal",
-        "google_chat",
-        "line",
-        "bluebubbles",
-        "ntfy",
         "dingtalk",
         "feishu",
         "wecom",
-        "weixin",
-        "qq",
         "sms",
         "email",
         "irc",
         "simplex",
+        "google_chat",
+        "line",
+        "bluebubbles",
+        "ntfy",
+        "weixin",
+        "qq",
         "home_assistant",
     ];
 
@@ -906,20 +963,24 @@ mod tests {
         "/webhooks/matrix",
         "/webhooks/mattermost",
         "/webhooks/signal",
-        "/webhooks/google_chat",
-        "/webhooks/line",
-        "/webhooks/bluebubbles",
-        "/webhooks/ntfy",
         "/webhooks/dingtalk",
         "/webhooks/feishu",
         "/webhooks/wecom",
-        "/webhooks/weixin",
-        "/webhooks/qq",
         "/webhooks/sms",
         "/webhooks/email",
         "/webhooks/irc",
         "/webhooks/simplex",
+        "/webhooks/google_chat",
+        "/webhooks/line",
+        "/webhooks/bluebubbles",
+        "/webhooks/ntfy",
+        "/webhooks/weixin",
+        "/webhooks/qq",
         "/webhooks/home_assistant",
+    ];
+
+    const EXPECTED_NATIVE_GATEWAY_LOOPS: [&str; 7] = [
+        "dingtalk", "feishu", "wecom", "sms", "email", "irc", "simplex",
     ];
 
     #[test]
@@ -960,7 +1021,7 @@ mod tests {
 
     #[test]
     fn tier_counts_match_the_mounted_catalog() {
-        assert_eq!(PlatformRegistry::counts(), (4, 5, 14, 23));
+        assert_eq!(PlatformRegistry::counts(), (4, 5, 7, 7, 23));
         assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::NativeBidirectional).len(),
             1
@@ -974,16 +1035,53 @@ mod tests {
             5
         );
         assert_eq!(
+            PlatformRegistry::by_tier(PlatformTransportTier::NativeGatewayLoop).len(),
+            7
+        );
+        assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::GatewayRelay).len(),
-            14
+            7
         );
 
-        let total: usize = PlatformRegistry::by_tier(PlatformTransportTier::NativeBidirectional)
-            .len()
-            + PlatformRegistry::by_tier(PlatformTransportTier::BuiltinGatewayAdapter).len()
-            + PlatformRegistry::by_tier(PlatformTransportTier::CoreWebhook).len()
-            + PlatformRegistry::by_tier(PlatformTransportTier::GatewayRelay).len();
+        let total: usize = PlatformTransportTier::ALL
+            .iter()
+            .map(|tier| PlatformRegistry::by_tier(*tier).len())
+            .sum();
         assert_eq!(total, 23);
+
+        for tier in PlatformTransportTier::ALL {
+            for descriptor in PlatformRegistry::by_tier(tier) {
+                assert_eq!(descriptor.tier, tier, "{}", descriptor.slug);
+            }
+        }
+        let native_loops: Vec<&str> =
+            PlatformRegistry::by_tier(PlatformTransportTier::NativeGatewayLoop)
+                .map(|descriptor| descriptor.slug)
+                .collect();
+        assert_eq!(native_loops, EXPECTED_NATIVE_GATEWAY_LOOPS);
+    }
+
+    #[test]
+    fn native_gateway_loops_name_their_complete_mount_key_set() {
+        for descriptor in PlatformRegistry::by_tier(PlatformTransportTier::NativeGatewayLoop) {
+            assert_ne!(
+                descriptor.outbound_config_keys.len(),
+                0,
+                "{}",
+                descriptor.slug
+            );
+            assert!(
+                descriptor.webhook_path.is_some(),
+                "{} keeps its relay webhook route",
+                descriptor.slug
+            );
+            assert_eq!(
+                descriptor.default_runtime_status(),
+                PlatformRuntimeStatus::Mounted,
+                "{}",
+                descriptor.slug
+            );
+        }
     }
 
     #[test]
@@ -1159,7 +1257,7 @@ mod tests {
             }
         }
         assert_eq!(ingress_keys.len(), 22);
-        assert_eq!(outbound_keys.len(), 17);
+        assert_eq!(outbound_keys.len(), 39);
     }
 
     /// Exact per-platform ingress and outbound key sets, pinned against the
@@ -1206,6 +1304,57 @@ mod tests {
                 &["SIGNAL_WEBHOOK_TOKEN"],
                 &["SIGNAL_HTTP_URL", "SIGNAL_ACCOUNT"],
             ),
+            (
+                "dingtalk",
+                &["DINGTALK_WEBHOOK_TOKEN"],
+                &["DINGTALK_ACCESS_TOKEN", "DINGTALK_SIGNING_SECRET"],
+            ),
+            (
+                "feishu",
+                &["FEISHU_WEBHOOK_TOKEN"],
+                &[
+                    "FEISHU_APP_ID",
+                    "FEISHU_APP_SECRET",
+                    "FEISHU_VERIFICATION_TOKEN",
+                    "FEISHU_ENCRYPT_KEY",
+                ],
+            ),
+            (
+                "wecom",
+                &["WECOM_WEBHOOK_TOKEN"],
+                &[
+                    "WECOM_CORP_ID",
+                    "WECOM_SECRET",
+                    "WECOM_AGENT_ID",
+                    "WECOM_CALLBACK_TOKEN",
+                ],
+            ),
+            (
+                "sms",
+                &["SMS_WEBHOOK_TOKEN"],
+                &[
+                    "TWILIO_ACCOUNT_SID",
+                    "TWILIO_AUTH_TOKEN",
+                    "TWILIO_PHONE_NUMBER",
+                    "SMS_WEBHOOK_URL",
+                ],
+            ),
+            (
+                "email",
+                &["EMAIL_WEBHOOK_TOKEN"],
+                &[
+                    "EMAIL_API_BASE",
+                    "EMAIL_API_KEY",
+                    "EMAIL_FROM_ADDRESS",
+                    "EMAIL_WEBHOOK_TOKEN",
+                ],
+            ),
+            (
+                "irc",
+                &["IRC_WEBHOOK_TOKEN"],
+                &["IRC_SERVER", "IRC_NICK", "IRC_CHANNEL"],
+            ),
+            ("simplex", &["SIMPLEX_WEBHOOK_TOKEN"], &["SIMPLEX_WS_URL"]),
             ("google_chat", &["GOOGLE_CHAT_WEBHOOK_TOKEN"], &[]),
             (
                 "line",
@@ -1214,15 +1363,8 @@ mod tests {
             ),
             ("bluebubbles", &["BLUEBUBBLES_WEBHOOK_TOKEN"], &[]),
             ("ntfy", &["NTFY_WEBHOOK_TOKEN"], &["NTFY_SERVER_URL"]),
-            ("dingtalk", &["DINGTALK_WEBHOOK_TOKEN"], &[]),
-            ("feishu", &["FEISHU_WEBHOOK_TOKEN"], &[]),
-            ("wecom", &["WECOM_WEBHOOK_TOKEN"], &[]),
             ("weixin", &["WEIXIN_WEBHOOK_TOKEN"], &[]),
             ("qq", &["QQ_WEBHOOK_TOKEN"], &[]),
-            ("sms", &["SMS_WEBHOOK_TOKEN"], &[]),
-            ("email", &["EMAIL_WEBHOOK_TOKEN"], &[]),
-            ("irc", &["IRC_WEBHOOK_TOKEN"], &[]),
-            ("simplex", &["SIMPLEX_WEBHOOK_TOKEN"], &[]),
             ("home_assistant", &["HOME_ASSISTANT_WEBHOOK_TOKEN"], &[]),
         ];
         for (slug, ingress, outbound) in expected {
@@ -1342,7 +1484,12 @@ mod tests {
         assert!(PlatformTransportTier::NativeBidirectional.is_builtin());
         assert!(PlatformTransportTier::BuiltinGatewayAdapter.is_builtin());
         assert!(!PlatformTransportTier::CoreWebhook.is_builtin());
+        assert!(!PlatformTransportTier::NativeGatewayLoop.is_builtin());
         assert!(!PlatformTransportTier::GatewayRelay.is_builtin());
+        assert_eq!(
+            PlatformTransportTier::NativeGatewayLoop.as_str(),
+            "native_gateway_loop"
+        );
     }
 
     #[test]
@@ -1367,6 +1514,11 @@ mod tests {
              \"tier\":\"builtin_gateway_adapter\""
         ));
         assert!(first.contains("\"ack_deadline_ms\":3000"));
+        assert!(first.contains(
+            "\"slug\":\"irc\",\"display_name\":\"IRC\",\
+             \"webhook_path\":\"/webhooks/irc\",\
+             \"tier\":\"native_gateway_loop\""
+        ));
         assert!(
             first.ends_with(
                 "\"slug\":\"home_assistant\",\"display_name\":\"Home Assistant\",\

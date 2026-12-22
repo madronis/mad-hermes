@@ -249,3 +249,24 @@ impl<const N: usize> IntoPairingGate for &[u8; N] {
         PairingGate::new(self.to_vec())
     }
 }
+
+/// Maximum tolerated future clock skew between a platform record timestamp
+/// and the local wall clock, in milliseconds.
+///
+/// A record stamped further than this ceiling into the future is treated as
+/// poisoned: it is refused for dispatch and can never advance a poll cursor,
+/// so one forged message cannot jump a cursor past future legitimate messages.
+pub const MAX_RECORD_FUTURE_SKEW_MILLIS: i64 = 600_000;
+
+/// Whether a Unix-millisecond record timestamp is sane against `now`.
+///
+/// Timestamps further than [`MAX_RECORD_FUTURE_SKEW_MILLIS`] ahead of the local
+/// wall clock are rejected so poisoned records cannot advance a poll cursor.
+#[must_use]
+pub fn record_timestamp_within_future_skew(timestamp_millis: i64, now: OffsetDateTime) -> bool {
+    let ceiling = now
+        .unix_timestamp()
+        .saturating_mul(1_000)
+        .saturating_add(MAX_RECORD_FUTURE_SKEW_MILLIS);
+    timestamp_millis <= ceiling
+}

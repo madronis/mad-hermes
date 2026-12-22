@@ -22,14 +22,21 @@
 //!   authorization header; non-2xx responses surface as static provider
 //!   errors that never echo the token, the server URL, or the upstream body.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::{Mutex, RwLock};
+use std::time::Duration;
 
-use crate::adapter::{OutboundMessage, PlatformAdapter};
+use crate::adapter::{
+    InboundMessage, OutboundMessage, PlatformAdapter, record_timestamp_within_future_skew,
+};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::Value;
+use time::OffsetDateTime;
+use tokio::sync::watch;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -496,6 +503,850 @@ fn transport_error(error: reqwest::Error, token: &str) -> HermesError {
     HermesError::Provider(format!("mattermost publish transport failure: {detail}"))
 }
 
+/// Maximum raw bytes read from one Mattermost poll response.
+pub const MATTERMOST_MAX_INBOUND_BODY_BYTES: usize = 512 * 1024;
+
+/// Maximum number of posts accepted from one Mattermost poll response.
+pub const MATTERMOST_MAX_INBOUND_POSTS: usize = 64;
+
+/// Initial Mattermost page size for one bounded newest-first poll.
+const MATTERMOST_QUERY_PAGE_SIZE: usize = 8;
+
+/// Maximum number of channels polled by one native Mattermost loop.
+pub const MATTERMOST_MAX_POLL_CHANNELS: usize = 64;
+
+/// Maximum number of sender ids accepted in the native inbound allowlist.
+pub const MATTERMOST_MAX_ALLOWED_SENDERS: usize = 256;
+
+/// Maximum number of retained post ids used for replay suppression.
+///
+/// This exceeds the maximum number of structurally valid minimal posts that
+/// fit in one bounded 512 KiB response, so equal-timestamp chunk draining
+/// cannot cycle after older ids are evicted.
+pub const MATTERMOST_MAX_SEEN_EVENTS: usize = 16_384;
+
+/// Maximum inbound Mattermost post text length in bytes.
+pub const MATTERMOST_MAX_INBOUND_TEXT_BYTES: usize = 64 * 1024;
+
+/// Maximum native Mattermost poll interval.
+const MATTERMOST_MAX_POLL_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Configuration for [`MattermostNativeLoop`].
+///
+/// The loop polls only explicitly listed channels and admits only explicitly
+/// listed sender user ids. An empty sender allowlist therefore denies every
+/// inbound post, and posts from senders outside the allowlist are refused
+/// without ever reaching the dispatch handler.
+#[derive(Debug, Clone)]
+pub struct MattermostNativeConfig {
+    channel_ids: Vec<String>,
+    bot_user_id: String,
+    sender_allowlist: Vec<String>,
+    poll_interval: Duration,
+}
+
+impl MattermostNativeConfig {
+    /// Build a fail-closed native poll configuration.
+    ///
+    /// # Errors
+    /// Returns a validation error for an empty or oversized channel list, a
+    /// malformed channel/post/user id, or an oversized sender allowlist.
+    pub fn new(
+        channel_ids: Vec<String>,
+        bot_user_id: impl AsRef<str>,
+        sender_allowlist: Vec<String>,
+    ) -> HermesResult<Self> {
+        if channel_ids.is_empty() {
+            return Err(HermesError::Validation(
+                "mattermost native loop requires at least one channel id".to_owned(),
+            ));
+        }
+        if channel_ids.len() > MATTERMOST_MAX_POLL_CHANNELS {
+            return Err(HermesError::Validation(format!(
+                "mattermost native loop accepts at most {MATTERMOST_MAX_POLL_CHANNELS} channels"
+            )));
+        }
+        let mut validated_channels = Vec::with_capacity(channel_ids.len());
+        for raw in channel_ids {
+            let valid = validate_mattermost_channel_id(&raw)?.to_owned();
+            if !validated_channels.contains(&valid) {
+                validated_channels.push(valid);
+            }
+        }
+        let bot_user_id = bot_user_id.as_ref();
+        validate_id_segment("mattermost bot user id", bot_user_id)?;
+        if sender_allowlist.len() > MATTERMOST_MAX_ALLOWED_SENDERS {
+            return Err(HermesError::Validation(format!(
+                "mattermost sender allowlist accepts at most {MATTERMOST_MAX_ALLOWED_SENDERS} ids"
+            )));
+        }
+        let mut validated_senders = Vec::with_capacity(sender_allowlist.len());
+        for raw in sender_allowlist {
+            let valid = validate_id_segment("mattermost sender id", &raw)?.to_owned();
+            if !validated_senders.contains(&valid) {
+                validated_senders.push(valid);
+            }
+        }
+        Ok(Self {
+            channel_ids: validated_channels,
+            bot_user_id: bot_user_id.to_owned(),
+            sender_allowlist: validated_senders,
+            poll_interval: Duration::from_secs(1),
+        })
+    }
+
+    /// Set the delay between completed poll passes.
+    ///
+    /// # Errors
+    /// Returns a validation error for a zero or excessively large interval.
+    pub fn with_poll_interval(mut self, interval: Duration) -> HermesResult<Self> {
+        if interval.is_zero() {
+            return Err(HermesError::Validation(
+                "mattermost poll interval must be greater than zero".to_owned(),
+            ));
+        }
+        if interval > MATTERMOST_MAX_POLL_INTERVAL {
+            return Err(HermesError::Validation(format!(
+                "mattermost poll interval must be at most {} seconds",
+                MATTERMOST_MAX_POLL_INTERVAL.as_secs()
+            )));
+        }
+        self.poll_interval = interval;
+        Ok(self)
+    }
+
+    /// Polled channel ids.
+    pub fn channel_ids(&self) -> &[String] {
+        &self.channel_ids
+    }
+
+    /// Bot user id ignored to prevent reply echo loops.
+    pub fn bot_user_id(&self) -> &str {
+        &self.bot_user_id
+    }
+
+    /// Allowed inbound sender user ids.
+    pub fn sender_allowlist(&self) -> &[String] {
+        &self.sender_allowlist
+    }
+
+    /// Delay between completed poll passes.
+    pub fn poll_interval(&self) -> Duration {
+        self.poll_interval
+    }
+}
+
+/// One post fetched from the Mattermost REST API.
+struct MattermostPollEvent {
+    message: InboundMessage,
+    event_id: String,
+}
+
+/// One channel poll result: admitted events plus the highest `create_at`
+/// timestamp among structurally valid records.
+///
+/// Malformed or far-future posts contribute neither an event nor a cursor
+/// value. Valid deleted, self-authored, or denied posts may advance the cursor
+/// without being dispatched, preventing a permanently repeating poll.
+struct MattermostChannelPoll {
+    events: Vec<MattermostPollEvent>,
+    max_create_at: i64,
+    processed_ids: Vec<String>,
+}
+
+/// Production-grade Mattermost REST poll loop with per-channel cursor state,
+/// bounded responses, sender/channel allowlists, echo suppression, and
+/// graceful cancellation.
+#[derive(Clone)]
+pub struct MattermostNativeLoop {
+    adapter: MattermostAdapter,
+    config: MattermostNativeConfig,
+    cursors: std::sync::Arc<RwLock<HashMap<String, i64>>>,
+    seen: std::sync::Arc<Mutex<VecDeque<String>>>,
+}
+
+impl MattermostNativeLoop {
+    /// Construct a native poll loop from a validated adapter and config.
+    pub fn new(adapter: MattermostAdapter, config: MattermostNativeConfig) -> Self {
+        Self {
+            adapter,
+            config,
+            cursors: std::sync::Arc::new(RwLock::new(HashMap::new())),
+            seen: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Lowest in-memory channel cursor in Unix milliseconds.
+    ///
+    /// Callers may persist this backward-compatible aggregate and restore it
+    /// with [`Self::set_cursor`]. Use [`Self::cursor_for_channel`] when
+    /// preserving independent channel progress.
+    pub fn cursor(&self) -> i64 {
+        let guard = match self.cursors.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.config
+            .channel_ids()
+            .iter()
+            .map(|channel| guard.get(channel).copied().unwrap_or(0))
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Return one channel's in-memory cursor.
+    ///
+    /// # Errors
+    /// Returns a validation error for an invalid or unconfigured channel id.
+    pub fn cursor_for_channel(&self, channel_id: &str) -> HermesResult<Option<i64>> {
+        validate_mattermost_channel_id(channel_id)?;
+        if !self
+            .config
+            .channel_ids()
+            .iter()
+            .any(|configured| configured == channel_id)
+        {
+            return Err(HermesError::Validation(
+                "mattermost cursor channel is not configured".to_owned(),
+            ));
+        }
+        let guard = match self.cursors.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Ok(guard.get(channel_id).copied())
+    }
+
+    /// Replace every channel cursor after restoring caller-managed state.
+    ///
+    /// # Errors
+    /// Returns a validation error for a negative cursor.
+    pub fn set_cursor(&self, cursor_millis: i64) -> HermesResult<()> {
+        if cursor_millis < 0 {
+            return Err(HermesError::Validation(
+                "mattermost poll cursor must not be negative".to_owned(),
+            ));
+        }
+        let mut guard = match self.cursors.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for channel in self.config.channel_ids() {
+            guard.insert(channel.clone(), cursor_millis);
+        }
+        Ok(())
+    }
+
+    /// Replace one configured channel's cursor.
+    ///
+    /// # Errors
+    /// Returns a validation error for a negative cursor or an invalid or
+    /// unconfigured channel id.
+    pub fn set_cursor_for_channel(&self, channel_id: &str, cursor_millis: i64) -> HermesResult<()> {
+        if cursor_millis < 0 {
+            return Err(HermesError::Validation(
+                "mattermost poll cursor must not be negative".to_owned(),
+            ));
+        }
+        validate_mattermost_channel_id(channel_id)?;
+        if !self
+            .config
+            .channel_ids()
+            .iter()
+            .any(|configured| configured == channel_id)
+        {
+            return Err(HermesError::Validation(
+                "mattermost cursor channel is not configured".to_owned(),
+            ));
+        }
+        self.store_channel_cursor(channel_id, cursor_millis);
+        Ok(())
+    }
+
+    /// Run the poll/dispatch/reply loop until shutdown is signalled.
+    ///
+    /// Every inbound post must pass the channel and sender allowlists; posts
+    /// from the configured bot user id are skipped so a reply can never feed
+    /// back into the loop. In-flight handler and outbound reply futures are
+    /// raced against the shutdown channel, so a stalled handler or send is
+    /// cancelled promptly instead of blocking shutdown. Each channel cursor
+    /// advances independently only after that channel's admitted posts have
+    /// completed. A loop with no restored cursor starts at local wall-clock
+    /// time; an explicit `set_cursor(0)` still enables deterministic replay.
+    /// Polling is limited to one newest-first page; when a full page does not
+    /// reach the channel cursor, the loop warns that older burst posts may
+    /// have been omitted by Mattermost.
+    ///
+    /// # Errors
+    /// Returns validation, security, protocol, timeout, or provider errors.
+    /// Dropping or setting the shutdown channel stops the loop with `Ok(())`.
+    pub async fn run<F, Fut>(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+        mut handler: F,
+    ) -> HermesResult<()>
+    where
+        F: FnMut(InboundMessage) -> Fut + Send,
+        Fut: std::future::Future<Output = HermesResult<Option<String>>> + Send,
+    {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        self.initialize_missing_cursors();
+        let allow_private = self.adapter.config().allow_private();
+        let base = normalize_server_url(self.adapter.config().server_url(), allow_private)?;
+        let token = validate_bot_token(self.adapter.config().bot_token.as_str())?;
+        let (resolved, addrs) = resolve_and_validate(&base, allow_private).await?;
+        let client = pinned_http_client(resolved.domain(), &addrs)?;
+        let auth_header = bearer_header(token)?;
+        loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            for channel_id in self.config.channel_ids().to_vec() {
+                if *shutdown.borrow() {
+                    return Ok(());
+                }
+                let since = self.channel_cursor(&channel_id);
+                let seen_ids = self.seen_snapshot();
+                let poll = loop {
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                return Ok(());
+                            }
+                        }
+                        poll = self.fetch_channel(
+                            &client,
+                            &auth_header,
+                            &channel_id,
+                            since,
+                            &seen_ids,
+                        ) => {
+                            break poll?;
+                        }
+                    }
+                };
+                let mut channel_complete = true;
+                for event in poll.events {
+                    if self.seen_contains(&event.event_id) {
+                        continue;
+                    }
+                    let message = event.message;
+                    let reply = tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                return Ok(());
+                            }
+                            channel_complete = false;
+                            break;
+                        }
+                        reply = handler(message.clone()) => reply?,
+                    };
+                    if let Some(reply) = reply
+                        && !reply.trim().is_empty()
+                    {
+                        tokio::select! {
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    return Ok(());
+                                }
+                                channel_complete = false;
+                                break;
+                            }
+                            sent = self.adapter.send_post(&message.channel_id, &reply, None) => sent?,
+                        }
+                    }
+                    self.mark_seen(&event.event_id);
+                }
+                if channel_complete {
+                    for event_id in poll.processed_ids {
+                        self.mark_seen(&event_id);
+                    }
+                    if poll.max_create_at > since {
+                        self.store_channel_cursor(&channel_id, poll.max_create_at);
+                    }
+                }
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+                () = tokio::time::sleep(self.config.poll_interval()) => {}
+            }
+        }
+    }
+
+    /// Fetch and normalize one channel poll response.
+    async fn fetch_channel(
+        &self,
+        client: &reqwest::Client,
+        auth_header: &HeaderValue,
+        channel_id: &str,
+        since: i64,
+        seen_ids: &[String],
+    ) -> HermesResult<MattermostChannelPoll> {
+        let mut per_page = MATTERMOST_QUERY_PAGE_SIZE;
+        loop {
+            let result = self
+                .fetch_channel_page(client, auth_header, channel_id, since, seen_ids, per_page)
+                .await;
+            match result {
+                Err(error) if mattermost_body_capacity_error(&error) && per_page > 1 => {
+                    per_page = (per_page / 2).max(1);
+                    tracing::warn!(
+                        "mattermost poll response exceeded its intake cap; retrying with a smaller page size"
+                    );
+                }
+                Err(error) if mattermost_body_capacity_error(&error) => {
+                    tracing::warn!(
+                        "mattermost poll response exceeded its intake cap at the minimum page size"
+                    );
+                    return Err(error);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Fetch and normalize one channel response at a fixed page size.
+    async fn fetch_channel_page(
+        &self,
+        client: &reqwest::Client,
+        auth_header: &HeaderValue,
+        channel_id: &str,
+        since: i64,
+        seen_ids: &[String],
+        per_page: usize,
+    ) -> HermesResult<MattermostChannelPoll> {
+        let base = normalize_server_url(
+            self.adapter.config().server_url(),
+            self.adapter.config().allow_private(),
+        )?;
+        let url = build_posts_poll_url(&base, channel_id, per_page)?;
+        let response = client
+            .get(url)
+            .header(AUTHORIZATION, auth_header.clone())
+            .send()
+            .await
+            .map_err(|error| {
+                poll_transport_error(error, self.adapter.config().bot_token.as_str())
+            })?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(HermesError::Security(
+                "mattermost poll rejected the configured bot token".to_owned(),
+            ));
+        }
+        if !status.is_success() {
+            return Err(HermesError::Provider(format!(
+                "mattermost poll returned HTTP {status}"
+            )));
+        }
+        let body = read_poll_body(response, self.adapter.config().bot_token.as_str()).await?;
+        let payload = serde_json::from_slice::<Value>(&body).map_err(|_| {
+            HermesError::Protocol("mattermost poll returned invalid JSON".to_owned())
+        })?;
+        if mattermost_page_has_gap(&payload, since, per_page) {
+            tracing::warn!(
+                "mattermost newest-first poll page did not reach the channel cursor; older burst posts may be omitted"
+            );
+        }
+        parse_channel_poll(
+            &payload,
+            channel_id,
+            &self.config,
+            OffsetDateTime::now_utc(),
+            since,
+            seen_ids,
+        )
+    }
+
+    /// Initialize only channels with no caller-restored cursor.
+    fn initialize_missing_cursors(&self) {
+        let now_millis = OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .saturating_mul(1_000)
+            .max(0);
+        let mut guard = match self.cursors.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for channel in self.config.channel_ids() {
+            guard.entry(channel.clone()).or_insert(now_millis);
+        }
+    }
+
+    /// Read one initialized channel cursor.
+    fn channel_cursor(&self, channel_id: &str) -> i64 {
+        let guard = match self.cursors.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(channel_id).copied().unwrap_or(0)
+    }
+
+    /// Store one channel cursor after its poll batch completes.
+    fn store_channel_cursor(&self, channel_id: &str, cursor: i64) {
+        let mut guard = match self.cursors.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(channel_id.to_owned(), cursor);
+    }
+
+    /// Whether an event id was already dispatched.
+    fn seen_contains(&self, event_id: &str) -> bool {
+        let guard = match self.seen.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.iter().any(|seen| seen.as_str() == event_id)
+    }
+
+    /// Snapshot the bounded replay window without holding its lock over I/O.
+    fn seen_snapshot(&self) -> Vec<String> {
+        let guard = match self.seen.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.iter().cloned().collect()
+    }
+
+    /// Remember a dispatched event id in a bounded replay window.
+    fn mark_seen(&self, event_id: &str) {
+        let mut guard = match self.seen.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.iter().any(|seen| seen == event_id) {
+            return;
+        }
+        guard.push_back(event_id.to_owned());
+        while guard.len() > MATTERMOST_MAX_SEEN_EVENTS {
+            guard.pop_front();
+        }
+    }
+}
+
+impl fmt::Debug for MattermostNativeLoop {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MattermostNativeLoop")
+            .field("adapter", &self.adapter)
+            .field("config", &self.config)
+            .field("cursor", &self.cursor())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Build a sensitive Mattermost bearer header.
+fn bearer_header(token: &str) -> HermesResult<HeaderValue> {
+    let bearer = Zeroizing::new(format!("Bearer {token}"));
+    let mut header = HeaderValue::from_str(bearer.as_str()).map_err(|_| {
+        HermesError::Validation("mattermost bot token is not valid header text".to_owned())
+    })?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+/// Map a poll transport failure to a bounded, token-free provider error.
+fn poll_transport_error(error: reqwest::Error, token: &str) -> HermesError {
+    let detail = scrub_error_preview(&error.without_url().to_string(), token);
+    HermesError::Provider(format!("mattermost poll transport failure: {detail}"))
+}
+
+/// Whether a Mattermost poll failed only because its body exceeded the cap.
+fn mattermost_body_capacity_error(error: &HermesError) -> bool {
+    matches!(
+        error,
+        HermesError::Validation(message)
+            if message.starts_with("mattermost poll response exceeds ")
+                && message.ends_with(" bytes")
+    )
+}
+
+/// Build the bounded channel-posts poll endpoint.
+fn build_posts_poll_url(server_url: &str, channel_id: &str, per_page: usize) -> HermesResult<Url> {
+    let Ok(mut url) = Url::parse(server_url) else {
+        return Err(HermesError::Validation(
+            "mattermost server URL is invalid".to_owned(),
+        ));
+    };
+    let Ok(mut segments) = url.path_segments_mut() else {
+        return Err(HermesError::Validation(
+            "mattermost server URL cannot be a base".to_owned(),
+        ));
+    };
+    segments
+        .pop_if_empty()
+        .extend(["api", "v4", "channels", channel_id, "posts"]);
+    drop(segments);
+    url.query_pairs_mut()
+        .append_pair("page", "0")
+        .append_pair("per_page", &per_page.to_string());
+    Ok(url)
+}
+
+/// Read a Mattermost poll response with a hard byte cap.
+async fn read_poll_body(mut response: reqwest::Response, token: &str) -> HermesResult<Vec<u8>> {
+    let max_bytes = MATTERMOST_MAX_INBOUND_BODY_BYTES;
+    if let Some(length) = response.content_length() {
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        if length > limit {
+            return Err(HermesError::Validation(format!(
+                "mattermost poll response exceeds {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        HermesError::Provider(format!(
+            "mattermost poll read failure: {}",
+            scrub_error_preview(&error.without_url().to_string(), token)
+        ))
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HermesError::Validation(format!(
+                "mattermost poll response exceeds {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Select at most one newest-first page from a `GetPostsForChannel` response.
+fn latest_mattermost_poll_records(
+    object: &serde_json::Map<String, Value>,
+) -> HermesResult<Vec<&Value>> {
+    let posts = object.get("posts").ok_or_else(|| {
+        HermesError::Protocol("mattermost poll payload is missing posts".to_owned())
+    })?;
+    let mut records = Vec::new();
+    match posts {
+        Value::Array(items) => records.extend(items.iter()),
+        Value::Object(map) => {
+            if let Some(order) = object.get("order").and_then(Value::as_array) {
+                for id in order {
+                    if let Some(id) = id.as_str()
+                        && let Some(post) = map.get(id)
+                    {
+                        records.push(post);
+                    }
+                }
+            } else {
+                records.extend(map.values());
+            }
+        }
+        _ => {
+            return Err(HermesError::Protocol(
+                "mattermost poll posts must be an object or array".to_owned(),
+            ));
+        }
+    }
+    records.sort_by_key(|post| {
+        post.get("create_at")
+            .and_then(Value::as_i64)
+            .filter(|value| *value >= 0)
+            .unwrap_or(-1)
+    });
+    records.reverse();
+    records.truncate(MATTERMOST_MAX_INBOUND_POSTS);
+    Ok(records)
+}
+
+/// Detect a full newest-first page whose oldest timestamp is past the cursor.
+fn mattermost_page_has_gap(payload: &Value, since: i64, per_page: usize) -> bool {
+    let Some(object) = payload.as_object() else {
+        return false;
+    };
+    let Ok(records) = latest_mattermost_poll_records(object) else {
+        return false;
+    };
+    records.len() >= per_page
+        && records
+            .iter()
+            .filter_map(|post| post.get("create_at").and_then(Value::as_i64))
+            .min()
+            .is_some_and(|oldest| oldest > since)
+}
+
+/// Parse one `GetPostsForChannel` response into admitted poll events.
+///
+/// A post is admitted only when it is structurally valid end to end: a
+/// present, numeric, non-negative `create_at` (missing, negative, non-numeric,
+/// or wrong-typed values reject the post instead of defaulting to the Unix
+/// epoch), no positive `delete_at`, a valid post id, the polled channel id, a
+/// sender on the allowlist other than the bot user, and bounded non-empty
+/// text. `create_at` values beyond the future-skew ceiling reject the post, so
+/// a poisoned timestamp can never jump the cursor past future legitimate
+/// posts. Structurally valid deleted, self-authored, and denied posts may move
+/// `max_create_at`, but malformed records never can.
+fn parse_channel_poll(
+    payload: &Value,
+    expected_channel_id: &str,
+    config: &MattermostNativeConfig,
+    now: OffsetDateTime,
+    since: i64,
+    seen_ids: &[String],
+) -> HermesResult<MattermostChannelPoll> {
+    let object = payload.as_object().ok_or_else(|| {
+        HermesError::Protocol("mattermost poll payload must be an object".to_owned())
+    })?;
+    let mut raw_posts = latest_mattermost_poll_records(object)?;
+    raw_posts.retain(|post| {
+        mattermost_poll_record_is_structurally_valid(post, expected_channel_id, now, since)
+            && post
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|event_id| !seen_ids.iter().any(|seen| seen == event_id))
+    });
+    raw_posts.sort_by_key(|post| post.get("create_at").and_then(Value::as_i64).unwrap_or(0));
+    let mut events = Vec::new();
+    let mut max_create_at = 0_i64;
+    let mut processed_ids = Vec::new();
+    let now_millis = now.unix_timestamp().saturating_mul(1_000).max(0);
+    for post in raw_posts {
+        // A missing, negative, non-numeric, or wrong-typed create_at rejects
+        // the post instead of defaulting it to the Unix epoch.
+        let Some(create_at) = post
+            .get("create_at")
+            .and_then(Value::as_i64)
+            .filter(|value| *value >= 0)
+        else {
+            continue;
+        };
+        if !record_timestamp_within_future_skew(create_at, now) {
+            continue;
+        }
+        if create_at <= since {
+            continue;
+        }
+        let Some(post_id) = post.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(post_id) = validate_id_segment("mattermost post id", post_id) else {
+            continue;
+        };
+        let Some(channel_id) = post.get("channel_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if channel_id != expected_channel_id {
+            continue;
+        }
+        let Some(user_id) = post.get("user_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(user_id) = validate_id_segment("mattermost sender id", user_id) else {
+            continue;
+        };
+        let Some(timestamp) = create_at
+            .checked_div(1_000)
+            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+        else {
+            continue;
+        };
+        let delete_at = match post.get("delete_at") {
+            None => 0,
+            Some(value) => {
+                let Some(value) = value.as_i64().filter(|value| *value >= 0) else {
+                    continue;
+                };
+                value
+            }
+        };
+        processed_ids.push(post_id.to_owned());
+        if delete_at > 0 {
+            max_create_at = max_create_at.max(create_at.min(now_millis));
+            continue;
+        }
+        // Structurally valid but non-dispatchable posts still advance this
+        // channel's cursor so empty, oversized, self, or denied posts cannot
+        // pin the poll forever.
+        max_create_at = max_create_at.max(create_at.min(now_millis));
+        let Some(text) = post.get("message").and_then(Value::as_str) else {
+            continue;
+        };
+        if text.len() > MATTERMOST_MAX_INBOUND_TEXT_BYTES {
+            continue;
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        // Admission filtering happens only after the record is known to be
+        // structurally valid, so denied records cannot pin the poll cursor.
+        if user_id == config.bot_user_id()
+            || !config
+                .sender_allowlist()
+                .iter()
+                .any(|id| id.as_str() == user_id)
+        {
+            continue;
+        }
+        events.push(MattermostPollEvent {
+            message: InboundMessage {
+                platform: MATTERMOST_PLATFORM.to_owned(),
+                channel_id: channel_id.to_owned(),
+                sender_id: user_id.to_owned(),
+                text: text.to_owned(),
+                timestamp,
+            },
+            event_id: post_id.to_owned(),
+        });
+    }
+    Ok(MattermostChannelPoll {
+        events,
+        max_create_at,
+        processed_ids,
+    })
+}
+
+/// Validate enough of a post for bounded chunking and cursor advancement.
+fn mattermost_poll_record_is_structurally_valid(
+    post: &Value,
+    expected_channel_id: &str,
+    now: OffsetDateTime,
+    since: i64,
+) -> bool {
+    let Some(create_at) = post
+        .get("create_at")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)
+    else {
+        return false;
+    };
+    if create_at <= since || !record_timestamp_within_future_skew(create_at, now) {
+        return false;
+    }
+    let post_id_valid = post
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|post_id| validate_id_segment("mattermost post id", post_id).is_ok());
+    let channel_valid = post
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .is_some_and(|channel_id| channel_id == expected_channel_id);
+    let sender_valid = post
+        .get("user_id")
+        .and_then(Value::as_str)
+        .is_some_and(|user_id| validate_id_segment("mattermost sender id", user_id).is_ok());
+    let timestamp_valid = create_at
+        .checked_div(1_000)
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+        .is_some();
+    let delete_at = match post.get("delete_at") {
+        None => Some(0),
+        Some(value) => value.as_i64().filter(|value| *value >= 0),
+    };
+    let message_valid = delete_at
+        .is_some_and(|value| value > 0 || post.get("message").is_some_and(Value::is_string));
+    post_id_valid && channel_valid && sender_valid && timestamp_valid && message_valid
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -890,5 +1741,115 @@ mod tests {
         );
         assert!(!detail.contains(token), "{detail}");
         assert!(detail.contains("[REDACTED]"), "{detail}");
+    }
+
+    #[test]
+    fn oversized_channel_poll_keeps_latest_bounded_page_in_timestamp_order() {
+        let config = MattermostNativeConfig::new(
+            vec!["channel1".to_owned()],
+            "bot",
+            vec!["alice".to_owned()],
+        )
+        .unwrap();
+        let posts: Vec<Value> = (1_i64..=70)
+            .rev()
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("post{index}"),
+                    "channel_id": "channel1",
+                    "user_id": "alice",
+                    "message": format!("message-{index}"),
+                    "create_at": index,
+                    "delete_at": 0
+                })
+            })
+            .collect();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let first = parse_channel_poll(
+            &serde_json::json!({ "posts": posts }),
+            "channel1",
+            &config,
+            now,
+            0,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(first.events.len(), MATTERMOST_MAX_INBOUND_POSTS);
+        assert_eq!(first.max_create_at, 70);
+        assert_eq!(first.events[0].message.text, "message-7");
+        assert_eq!(first.events[63].message.text, "message-70");
+        let seen_ids = first.processed_ids.clone();
+
+        let second_posts: Vec<Value> = (1_i64..=70)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("post{index}"),
+                    "channel_id": "channel1",
+                    "user_id": "alice",
+                    "message": format!("message-{index}"),
+                    "create_at": index,
+                    "delete_at": 0
+                })
+            })
+            .collect();
+        let second = parse_channel_poll(
+            &serde_json::json!({ "posts": second_posts }),
+            "channel1",
+            &config,
+            now,
+            first.max_create_at,
+            &seen_ids,
+        )
+        .unwrap();
+        assert_eq!(second.events.len(), 0);
+        assert_eq!(second.max_create_at, 0);
+    }
+
+    #[test]
+    fn channel_cursors_advance_independently() {
+        let adapter = MattermostAdapter::new(
+            MattermostConfig::new("https://mattermost.example.org", "token").unwrap(),
+        )
+        .unwrap();
+        let config = MattermostNativeConfig::new(
+            vec!["channela".to_owned(), "channelb".to_owned()],
+            "bot",
+            vec!["alice".to_owned()],
+        )
+        .unwrap();
+        let native = MattermostNativeLoop::new(adapter, config);
+        native.set_cursor(10).unwrap();
+        native.set_cursor_for_channel("channela", 20).unwrap();
+        assert_eq!(native.cursor_for_channel("channela").unwrap(), Some(20));
+        assert_eq!(native.cursor_for_channel("channelb").unwrap(), Some(10));
+        assert_eq!(native.cursor(), 10);
+    }
+
+    #[test]
+    fn cold_start_watermarks_missing_cursors_but_preserves_explicit_zero() {
+        let build = || {
+            let adapter = MattermostAdapter::new(
+                MattermostConfig::new("https://mattermost.example.org", "token").unwrap(),
+            )
+            .unwrap();
+            let config = MattermostNativeConfig::new(
+                vec!["channel1".to_owned()],
+                "bot",
+                vec!["alice".to_owned()],
+            )
+            .unwrap();
+            MattermostNativeLoop::new(adapter, config)
+        };
+        let cold = build();
+        let before = OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .saturating_mul(1_000);
+        cold.initialize_missing_cursors();
+        assert!(cold.cursor() >= before);
+
+        let replay = build();
+        replay.set_cursor(0).unwrap();
+        replay.initialize_missing_cursors();
+        assert_eq!(replay.cursor(), 0);
     }
 }

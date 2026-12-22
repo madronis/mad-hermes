@@ -2432,6 +2432,15 @@ impl RuntimeState {
                 .is_some_and(|outbox| outbox.has_transport(descriptor.slug))
     }
 
+    /// Whether a supervised native platform loop is mounted for `slug`.
+    pub(crate) fn native_loop_mounted(&self, slug: &str) -> bool {
+        self.gateway_platforms
+            .get(slug)
+            .and_then(|entry| entry.get("transport"))
+            .and_then(Value::as_str)
+            == Some(crate::native_loops::NATIVE_LOOP_TRANSPORT)
+    }
+
     /// Whether a platform can accept inbound webhook events in this runtime.
     ///
     /// An outbound transport alone (for example LINE with only
@@ -10143,13 +10152,13 @@ struct WebhookMessage {
 }
 
 /// Pins one turn's approval audience and clears it even on early return.
-struct ApprovalAudiencePin {
+pub(crate) struct ApprovalAudiencePin {
     agent: Arc<dyn GatewayAgent>,
     session_id: SessionId,
 }
 
 impl ApprovalAudiencePin {
-    fn new(
+    pub(crate) fn new(
         agent: Arc<dyn GatewayAgent>,
         session_id: SessionId,
         audience: ApprovalAudience,
@@ -11456,7 +11465,7 @@ fn webhook_text(payload: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn webhook_session(
+pub(crate) fn webhook_session(
     platform: &str,
     sender_id: &str,
     chat_id: Option<&str>,
@@ -11646,7 +11655,7 @@ pub async fn serve_with_home(
     hermes_home: Option<PathBuf>,
     shutdown: watch::Receiver<bool>,
 ) -> HermesResult<()> {
-    serve_with_session_mode(state, hermes_home, shutdown, false, None).await
+    serve_with_session_mode(state, hermes_home, shutdown, false, None, None).await
 }
 
 /// Bind and serve the gateway with the opt-in A2A adapter mounted alongside
@@ -11657,7 +11666,7 @@ pub async fn serve_with_home_and_a2a(
     shutdown: watch::Receiver<bool>,
     a2a: crate::a2a::A2ARuntimeConfig,
 ) -> HermesResult<()> {
-    serve_with_session_mode(state, hermes_home, shutdown, false, Some(a2a)).await
+    serve_with_session_mode(state, hermes_home, shutdown, false, Some(a2a), None).await
 }
 
 /// Bind and serve the HTTP and WebSocket gateway with strict `session.create`
@@ -11669,7 +11678,95 @@ pub async fn serve_strict_session_create(
     hermes_home: Option<PathBuf>,
     shutdown: watch::Receiver<bool>,
 ) -> HermesResult<()> {
-    serve_with_session_mode(state, hermes_home, shutdown, true, None).await
+    serve_with_session_mode(state, hermes_home, shutdown, true, None, None).await
+}
+
+const NATIVE_LOOP_SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
+
+enum NativeServeEvent {
+    Shutdown,
+    NativeStopped(Result<HermesResult<()>, tokio::task::JoinError>),
+    ServerStopped(HermesResult<()>),
+}
+
+/// Bind and serve the gateway with supervised native platform loops.
+///
+/// Mounted loops are listed as running in `/api/status` and
+/// `/api/platforms`, and their signed vendor callbacks are served at
+/// `/native/webhooks/{platform}` outside the bearer-token layer. Every loop
+/// stops when `shutdown` becomes true. A loop that fails terminally stops
+/// the gateway, and its redacted error is returned.
+pub async fn serve_with_native_loops(
+    state: Arc<GatewayState>,
+    hermes_home: Option<PathBuf>,
+    shutdown: watch::Receiver<bool>,
+    a2a: Option<crate::a2a::A2ARuntimeConfig>,
+    native: crate::native_loops::NativeLoopSupervisor,
+) -> HermesResult<()> {
+    if native.is_empty() {
+        return serve_with_session_mode(state, hermes_home, shutdown, false, a2a, None).await;
+    }
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let mount = native.gateway_mount();
+    let (stop_sender, stop_receiver) = watch::channel(false);
+    let mut native_task = tokio::spawn(native.run(stop_receiver.clone()));
+    let mut server = Box::pin(serve_with_session_mode(
+        state,
+        hermes_home,
+        stop_receiver,
+        false,
+        a2a,
+        Some(mount),
+    ));
+    let mut external = shutdown;
+    let event = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut external) => NativeServeEvent::Shutdown,
+        joined = &mut native_task => NativeServeEvent::NativeStopped(joined),
+        result = &mut server => NativeServeEvent::ServerStopped(result),
+    };
+    let _ = stop_sender.send(true);
+    match event {
+        NativeServeEvent::Shutdown => {
+            let server_result = server.await;
+            let native_result = join_native_loops(native_task).await;
+            server_result.and(native_result)
+        }
+        NativeServeEvent::NativeStopped(joined) => {
+            let native_result = flatten_native_join(joined);
+            let server_result = server.await;
+            native_result.and(server_result)
+        }
+        NativeServeEvent::ServerStopped(result) => {
+            let native_result = join_native_loops(native_task).await;
+            result.and(native_result)
+        }
+    }
+}
+
+async fn join_native_loops(
+    mut task: tokio::task::JoinHandle<HermesResult<()>>,
+) -> HermesResult<()> {
+    if let Ok(joined) = tokio::time::timeout(NATIVE_LOOP_SHUTDOWN_GRACE, &mut task).await {
+        flatten_native_join(joined)
+    } else {
+        task.abort();
+        Err(HermesError::Timeout(
+            "native platform loops did not stop in time".to_owned(),
+        ))
+    }
+}
+
+fn flatten_native_join(
+    joined: Result<HermesResult<()>, tokio::task::JoinError>,
+) -> HermesResult<()> {
+    joined.map_err(|_| {
+        HermesError::Io(std::io::Error::other(
+            "native platform loop supervisor task failed",
+        ))
+    })?
 }
 
 async fn serve_with_session_mode(
@@ -11678,6 +11775,7 @@ async fn serve_with_session_mode(
     shutdown: watch::Receiver<bool>,
     strict_session_create: bool,
     a2a: Option<crate::a2a::A2ARuntimeConfig>,
+    native: Option<crate::native_loops::NativeLoopMount>,
 ) -> HermesResult<()> {
     let ip: IpAddr = state.config.bind.parse().map_err(|error| {
         HermesError::Config(format!(
@@ -11700,13 +11798,34 @@ async fn serve_with_session_mode(
     let address = SocketAddr::new(ip, state.config.port);
     let listener = TcpListener::bind(address).await?;
     tracing::info!(%address, "Hermes gateway listening");
-    let runtime = runtime_from_gateway(
+    let mut runtime = runtime_from_gateway(
         &state,
         hermes_home,
         Some(shutdown.clone()),
         strict_session_create,
     );
-    serve_runtime(listener, runtime, shutdown, a2a).await
+    let native_router = match native {
+        Some(mount) => {
+            let Some(runtime_state) = Arc::get_mut(&mut runtime) else {
+                return Err(HermesError::Config(
+                    "gateway runtime was shared before native platform loops mounted".to_owned(),
+                ));
+            };
+            for platform in &mount.platforms {
+                runtime_state.gateway_platforms.insert(
+                    platform.slug().to_owned(),
+                    json!({
+                        "state": "running",
+                        "transport": crate::native_loops::NATIVE_LOOP_TRANSPORT,
+                        "needs_attention": false,
+                    }),
+                );
+            }
+            mount.router
+        }
+        None => None,
+    };
+    serve_runtime(listener, runtime, shutdown, a2a, native_router).await
 }
 
 fn reclaim_all_stale_webhook_events(store: &StateStore, lease_secs: i64) -> HermesResult<usize> {
@@ -11814,6 +11933,7 @@ async fn serve_runtime(
     runtime: Arc<RuntimeState>,
     mut shutdown: watch::Receiver<bool>,
     a2a: Option<crate::a2a::A2ARuntimeConfig>,
+    native_router: Option<Router>,
 ) -> HermesResult<()> {
     let reclaimed = {
         let store = Arc::clone(&runtime.store);
@@ -11854,6 +11974,10 @@ async fn serve_runtime(
     let router = match a2a {
         Some(a2a) => router_from_runtime_with_a2a(runtime, a2a),
         None => router_from_runtime(runtime),
+    };
+    let router = match native_router {
+        Some(native_router) => router.merge(native_router),
+        None => router,
     };
     let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
@@ -12245,7 +12369,7 @@ pub(crate) async fn serve_for_test(
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
         ws_read_hook: None,
     });
-    serve_runtime(listener, runtime, shutdown, None).await
+    serve_runtime(listener, runtime, shutdown, None, None).await
 }
 
 #[cfg(test)]

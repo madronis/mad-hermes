@@ -38,6 +38,14 @@ const OPEN_ROOT_KEYWORDS: &[&str] = &["anyOf", "oneOf", "allOf", "$ref", "patter
 /// back unresolved rather than looping.
 const MAX_SCHEMA_REF_DEPTH: usize = 16;
 
+/// Nesting bound for JSON-string normalization; values below it are kept as
+/// received rather than recursed into.
+const MAX_NORMALIZE_DEPTH: usize = 64;
+
+/// Largest decimal shift worth attempting on a non-zero `i64`: `i64::MAX` is
+/// below `10^19`, so any larger power of ten overflows or leaves a remainder.
+const MAX_EXACT_INTEGER_SHIFT: u32 = 19;
+
 /// Declared JSON type of one schema fragment: a scalar kind or a union of kinds.
 enum Expected {
     /// A single plain type name such as `integer`.
@@ -276,7 +284,24 @@ fn schema_accepts_kind(schema: &Value, kind: &str, root: &Value, depth: usize) -
 
 /// Recursively parse JSON-encoded strings where the schema expects an array or
 /// object; strings at positions expecting `string` survive untouched.
+///
+/// Recursion is bounded by [`MAX_NORMALIZE_DEPTH`]; deeper values are kept as
+/// received.
 fn normalize_json_strings_for_schema(value: &Value, schema: &Value, root: &Value) -> Value {
+    normalize_json_strings_for_schema_inner(value, schema, root, MAX_NORMALIZE_DEPTH)
+}
+
+/// One bounded step of [`normalize_json_strings_for_schema`]; `depth` is the
+/// remaining nesting budget.
+fn normalize_json_strings_for_schema_inner(
+    value: &Value,
+    schema: &Value,
+    root: &Value,
+    depth: usize,
+) -> Value {
+    if depth == 0 {
+        return value.clone();
+    }
     let resolved = resolve_local_schema_ref(schema, root);
     let schema = &*resolved;
     if let Some(text) = value.as_str() {
@@ -295,7 +320,7 @@ fn normalize_json_strings_for_schema(value: &Value, schema: &Value, root: &Value
             return value.clone();
         };
         if (parsed.is_array() && expects_array) || (parsed.is_object() && expects_object) {
-            return normalize_json_strings_for_schema(&parsed, schema, root);
+            return normalize_json_strings_for_schema_inner(&parsed, schema, root, depth - 1);
         }
         return value.clone();
     }
@@ -306,7 +331,9 @@ fn normalize_json_strings_for_schema(value: &Value, schema: &Value, root: &Value
         return Value::Array(
             items
                 .iter()
-                .map(|item| normalize_json_strings_for_schema(item, items_schema, root))
+                .map(|item| {
+                    normalize_json_strings_for_schema_inner(item, items_schema, root, depth - 1)
+                })
                 .collect(),
         );
     }
@@ -321,7 +348,12 @@ fn normalize_json_strings_for_schema(value: &Value, schema: &Value, root: &Value
             {
                 normalized.insert(
                     name.clone(),
-                    normalize_json_strings_for_schema(field, property_schema, root),
+                    normalize_json_strings_for_schema_inner(
+                        field,
+                        property_schema,
+                        root,
+                        depth - 1,
+                    ),
                 );
             }
         }
@@ -332,6 +364,10 @@ fn normalize_json_strings_for_schema(value: &Value, schema: &Value, root: &Value
 
 /// The integer `text` spells exactly (`"1e3"`, `"2.0"`), or `None` when it does
 /// not, keeping precision a floating-point round-trip would silently corrupt.
+///
+/// Every zero spelling is exactly `0`, and shifts beyond
+/// [`MAX_EXACT_INTEGER_SHIFT`] are refused up front, so the work is bounded
+/// regardless of the exponent.
 fn exact_integer_literal(text: &str) -> Option<i64> {
     let (negative, rest) = match text.as_bytes().first() {
         Some(b'-') => (true, &text[1..]),
@@ -358,20 +394,24 @@ fn exact_integer_literal(text: &str) -> Option<i64> {
     digits.push_str(integral);
     digits.push_str(fractional);
     let mut value: i64 = digits.parse().ok()?;
+    if value == 0 {
+        return Some(0);
+    }
     let shift = exponent.saturating_sub(i32::try_from(fractional.len()).ok()?);
+    if shift.unsigned_abs() > MAX_EXACT_INTEGER_SHIFT {
+        return None;
+    }
     if shift >= 0 {
         for _ in 0..shift {
             value = value.checked_mul(10)?;
         }
     } else {
-        let mut divisor: i64 = 1;
         for _ in 0..shift.unsigned_abs() {
-            divisor = divisor.checked_mul(10)?;
+            if value % 10 != 0 {
+                return None;
+            }
+            value /= 10;
         }
-        if value % divisor != 0 {
-            return None;
-        }
-        value /= divisor;
     }
     if negative {
         value.checked_neg()
@@ -1504,5 +1544,119 @@ mod tests {
         });
         assert!(resolve_pointer(&document, "/$defs/A~1B").is_some());
         assert!(resolve_pointer(&document, "/$defs/A~0B").is_some());
+    }
+
+    #[test]
+    fn extreme_exponents_resolve_without_scaling_loops() {
+        for zero in [
+            "0e2147483647",
+            "-0.0e2147483647",
+            "-0e2147483647",
+            "0.000e999999999",
+            "0e-2147483647",
+            "0e-2147483648",
+            "-0",
+            "-0.0",
+        ] {
+            assert_eq!(exact_integer_literal(zero), Some(0), "{zero}");
+        }
+        for inexact in [
+            "1e2147483647",
+            "1e-2147483647",
+            "1e-2147483648",
+            "1e20",
+            "1e19",
+            "1e-1",
+            "15e-1",
+        ] {
+            assert_eq!(exact_integer_literal(inexact), None, "{inexact}");
+        }
+        for (text, exact) in [
+            ("1e3", 1_000),
+            ("1500e-2", 15),
+            ("100e-2", 1),
+            ("0.1e1", 1),
+            ("2.0", 2),
+            ("-12e1", -120),
+            ("1e18", 1_000_000_000_000_000_000),
+            ("922337203685477580.7e1", i64::MAX),
+        ] {
+            assert_eq!(exact_integer_literal(text), Some(exact), "{text}");
+        }
+    }
+
+    #[test]
+    fn extreme_exponents_coerce_to_zero_or_keep_the_original() {
+        let parameters = json!({
+            "properties": {
+                "a": {"type": "integer"},
+                "b": {"type": "integer"},
+                "c": {"type": "integer"},
+                "d": {"type": "integer"},
+                "e": {"type": "integer"},
+                "f": {"type": "number"}
+            }
+        });
+        let repaired = coerce_tool_args(
+            &json!({
+                "a": "0e2147483647",
+                "b": "-0.0e2147483647",
+                "c": "0e-2147483647",
+                "d": "1e2147483647",
+                "e": "1e-2147483648",
+                "f": "1e-2147483648"
+            }),
+            &parameters,
+            false,
+        );
+        assert_eq!(
+            repaired,
+            json!({
+                "a": 0,
+                "b": 0,
+                "c": 0,
+                "d": "1e2147483647",
+                "e": "1e-2147483648",
+                "f": 0.0
+            })
+        );
+    }
+
+    #[test]
+    fn json_string_normalization_stops_at_the_depth_cap_under_a_cyclic_ref() {
+        let parameters = json!({
+            "type": "object",
+            "properties": {
+                "child": {"$ref": "#"},
+                "children": {"type": "array", "items": {"$ref": "#"}},
+                "tags": {"type": "array", "items": {"type": "integer"}}
+            }
+        });
+        let levels = MAX_NORMALIZE_DEPTH * 4;
+        let mut node = json!({"tags": "[1,2]"});
+        for level in 0..levels {
+            node = if level.is_multiple_of(2) {
+                json!({"child": node, "tags": "[1,2]"})
+            } else {
+                json!({"children": [node], "tags": "[1,2]"})
+            };
+        }
+        let repaired = coerce_tool_args(&json!({"child": node}), &parameters, true);
+        let mut chain = Vec::with_capacity(levels + 1);
+        let mut current = &repaired["child"];
+        loop {
+            chain.push(current);
+            current = match (current.get("child"), current.get("children")) {
+                (Some(child), _) => child,
+                (None, Some(children)) => &children[0],
+                (None, None) => break,
+            };
+        }
+        assert_eq!(chain.len(), levels + 1);
+        assert_eq!(chain[0]["tags"], json!([1, 2]));
+        assert_eq!(chain[1]["tags"], json!([1, 2]));
+        for kept in &chain[MAX_NORMALIZE_DEPTH..] {
+            assert_eq!(kept["tags"], json!("[1,2]"));
+        }
     }
 }

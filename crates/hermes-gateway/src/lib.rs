@@ -14,6 +14,7 @@ pub mod detached;
 pub mod drain_control;
 pub mod guard;
 pub mod media_upload;
+pub mod native_loops;
 pub mod protocol;
 pub mod public_status;
 pub(crate) mod responses_api;
@@ -43,6 +44,12 @@ pub use media_upload::{
     classify_telegram_media, classify_telegram_media_with_filename, encode_telegram_multipart,
     encode_telegram_multipart_with_boundary, outbound_media_guard_for,
     prepare_telegram_outbound_upload, truncate_telegram_caption,
+};
+pub use native_loops::{
+    DEFAULT_IRC_TLS_PORT, GatewayNativeTurnHandler, IrcLoopConfig, MAX_CONCURRENT_NATIVE_TURNS,
+    MAX_NATIVE_WEBHOOK_BODY_BYTES, NATIVE_INGRESS_QUEUE_CAPACITY, NATIVE_LOOP_TRANSPORT,
+    NATIVE_WEBHOOK_PREFIX, NativeInboundTurn, NativeLoopConfig, NativeLoopPlatform,
+    NativeLoopSupervisor, NativeSenderPolicy, NativeTurnHandler, SimplexLoopConfig,
 };
 pub use protocol::*;
 pub use server::*;

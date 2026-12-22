@@ -15,11 +15,14 @@ version tag has been published yet.
 
 - A 17-crate Edition 2024 Rust workspace pinned to Rust `1.100.1`, with
   `#![forbid(unsafe_code)]` across every first-party crate.
-- 4,938 listed tests across the workspace (1 ignored).
-- 46 deterministic golden parity fixture families covering 1,937 cases, with
+- 5,315 listed tests across the workspace (1 ignored).
+- 47 deterministic golden parity fixture families covering 1,979 cases, with
   provenance checks for the fixtures under `tests/parity/`.
 - A gateway with 23 mounted platform webhook routes: 4 built-in, 5 core routed,
   and 14 relay routes.
+- Supervised native gateway loops for DingTalk, Feishu, WeCom, SMS, Email, IRC,
+  and SimpleX, mounted beside their relay routes when configured and failing
+  startup closed on partial configuration.
 - Pure-Rust `xtask` helpers for deterministic release archive packaging and
   CycloneDX 1.5 SBOM generation and verification.
 - Renovate dependency-update configuration and hardened, SHA-pinned GitHub

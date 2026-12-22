@@ -24,11 +24,13 @@ use hermes_cron::{
 use hermes_ecosystem::import_python_sessions;
 use hermes_gateway::telegram_media::DEFAULT_TELEGRAM_MEDIA_CACHE_BYTES;
 use hermes_gateway::{
-    A2ARuntimeConfig, DEFAULT_MAX_SLACK_SEEN_ENVELOPES, GatewayApprovalBroker, GatewayState,
-    HermesMediaVoiceTranscriber, OutboundMediaGuard, PlatformOutbox, PlatformOutboxCronSink,
-    SessionTurnCoordinator, SlackActionHandler, SlackApprovalActionHandler, SlackClickerAllowlist,
-    SlackSocketDispatcher, SlackSocketRunner, TelegramAdapter, TelegramMediaCache, TelegramPoller,
-    TelegramPollerConfig, TurnControls, outbound_media_guard_for,
+    A2ARuntimeConfig, DEFAULT_MAX_SLACK_SEEN_ENVELOPES, GatewayApprovalBroker,
+    GatewayNativeTurnHandler, GatewayState, HermesMediaVoiceTranscriber, NativeLoopConfig,
+    NativeLoopSupervisor, NativeSenderPolicy, OutboundMediaGuard, PlatformOutbox,
+    PlatformOutboxCronSink, SessionTurnCoordinator, SlackActionHandler, SlackApprovalActionHandler,
+    SlackClickerAllowlist, SlackSocketDispatcher, SlackSocketRunner, TelegramAdapter,
+    TelegramMediaCache, TelegramPoller, TelegramPollerConfig, TurnControls,
+    outbound_media_guard_for,
 };
 use hermes_media::OpenAiSttProvider;
 use hermes_platforms::{SafeProfileExportFile, open_safe_profile_export_files};
@@ -3997,6 +3999,7 @@ async fn serve_gateway_loaded(
         platform_outbox: platform_outbox.clone(),
         config: config.clone(),
     });
+    let native_loops = build_gateway_native_loops(environment, &state, &approval_broker)?;
     let telegram_task = telegram_poller.map(|poller| {
         tracing::info!("starting outbound-only Telegram long-polling");
         tokio::spawn(poller.run(shutdown_rx.clone()))
@@ -4021,7 +4024,7 @@ async fn serve_gateway_loaded(
         &environment.secrets,
     )?;
     let hermes_home = Some(environment.home.root().to_path_buf());
-    let server_task = spawn_gateway_server(state, hermes_home, shutdown_rx, a2a);
+    let server_task = spawn_gateway_server(state, hermes_home, shutdown_rx, a2a, native_loops);
     run_gateway_supervised(
         server_task,
         cron_task,
@@ -4035,14 +4038,45 @@ async fn serve_gateway_loaded(
     .await
 }
 
+/// Load the supervised native platform loops configured in the profile
+/// secrets; a partially configured or invalid loop fails startup closed.
+fn build_gateway_native_loops(
+    environment: &Environment,
+    state: &GatewayState,
+    approval_broker: &Arc<GatewayApprovalBroker>,
+) -> HermesResult<Option<NativeLoopSupervisor>> {
+    let config = NativeLoopConfig::from_secret_scope(environment.secrets.as_ref())?;
+    if config.is_empty() {
+        return Ok(None);
+    }
+    let handler = Arc::new(GatewayNativeTurnHandler::new(
+        Arc::clone(&state.agent),
+        Arc::clone(&state.controls),
+        Arc::clone(approval_broker),
+    ));
+    let senders =
+        NativeSenderPolicy::new(Arc::clone(&state.pairing), state.config.allow_from.clone());
+    Ok(Some(NativeLoopSupervisor::new(config, handler, senders)))
+}
+
 /// Spawn the shared HTTP/WebSocket/Webhook server, attaching the optional A2A
-/// runtime.
+/// runtime and supervised native platform loops.
 fn spawn_gateway_server(
     state: Arc<GatewayState>,
     hermes_home: Option<PathBuf>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     a2a: Option<A2ARuntimeConfig>,
+    native_loops: Option<NativeLoopSupervisor>,
 ) -> GatewayTaskHandle {
+    if let Some(native_loops) = native_loops {
+        return tokio::spawn(hermes_gateway::serve_with_native_loops(
+            state,
+            hermes_home,
+            shutdown,
+            a2a,
+            native_loops,
+        ));
+    }
     match a2a {
         Some(a2a) => tokio::spawn(hermes_gateway::serve_with_home_and_a2a(
             state,

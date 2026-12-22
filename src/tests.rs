@@ -2814,19 +2814,19 @@ mod cli_tests {
         "matrix",
         "mattermost",
         "signal",
-        "google_chat",
-        "line",
-        "bluebubbles",
-        "ntfy",
         "dingtalk",
         "feishu",
         "wecom",
-        "weixin",
-        "qq",
         "sms",
         "email",
         "irc",
         "simplex",
+        "google_chat",
+        "line",
+        "bluebubbles",
+        "ntfy",
+        "weixin",
+        "qq",
         "home_assistant",
     ];
 
@@ -2855,6 +2855,7 @@ mod cli_tests {
         }
         assert!(output.contains("native_bidirectional"), "{output}");
         assert!(output.contains("core_webhook"), "{output}");
+        assert!(output.contains("native_gateway_loop"), "{output}");
         assert!(output.contains("gateway_relay"), "{output}");
     }
 

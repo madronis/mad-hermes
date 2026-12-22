@@ -2193,12 +2193,19 @@ async fn list_platforms(State(state): State<Arc<RuntimeState>>) -> Response {
     let platforms: Vec<Value> = PlatformRegistry::all()
         .iter()
         .map(|descriptor| {
-            let outbound_transport_active =
-                outbox.is_some_and(|outbox| outbox.has_transport(descriptor.slug));
+            let native_loop_active = state.native_loop_mounted(descriptor.slug);
+            let outbound_transport_active = native_loop_active
+                || outbox.is_some_and(|outbox| outbox.has_transport(descriptor.slug));
             let inbound_ready = state.platform_inbound_configured(descriptor);
             let configured = state.platform_configured(descriptor);
             let runtime_status =
                 platform_runtime_status(descriptor, configured, outbound_transport_active);
+            let outbound_transport = if native_loop_active {
+                Some(crate::native_loops::NATIVE_LOOP_TRANSPORT)
+            } else {
+                platform_outbound_transport_label(descriptor.slug)
+                    .filter(|_| outbound_transport_active)
+            };
             json!({
                 "slug": descriptor.slug,
                 "platform": descriptor.slug,
@@ -2217,8 +2224,8 @@ async fn list_platforms(State(state): State<Arc<RuntimeState>>) -> Response {
                 "inbound_ready": inbound_ready,
                 "outbound_ready": outbound_transport_active,
                 "outbound_transport_active": outbound_transport_active,
-                "outbound_transport": platform_outbound_transport_label(descriptor.slug)
-                    .filter(|_| outbound_transport_active),
+                "outbound_transport": outbound_transport,
+                "native_loop_active": native_loop_active,
             })
         })
         .collect();
