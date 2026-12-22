@@ -21,7 +21,10 @@
 //! unit tests without a Docker daemon.
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use hermes_core::{HermesError, HermesResult};
 
@@ -34,10 +37,30 @@ const AGENT_LABEL: &str = "hermes-agent";
 /// Prefix for throwaway ownership-strip containers.
 const HANDBACK_CONTAINER_PREFIX: &str = "hermes-handback-";
 
-/// Script that re-chowns each regular file to its own UID, clearing file
-/// capabilities without changing ownership.
-const SAME_OWNER_CHOWN: &str = "uids=$(\"$@\" -type f -exec stat -c %u -- {} +) || exit; \
-for u in $(printf \"%s\\n\" \"$uids\" | sort -u); do \"$@\" -type f -user \"$u\" -exec chown -h \"$u\" {} + || exit; done";
+/// Maximum time a single Docker CLI invocation may run.
+const DOCKER_CLI_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum captured standard output from one Docker CLI invocation.
+const DOCKER_STDOUT_LIMIT: usize = 1024 * 1024;
+
+/// Maximum captured standard error from one Docker CLI invocation.
+const DOCKER_STDERR_LIMIT: usize = 8 * 1024;
+
+/// Poll interval while waiting for a Docker CLI child process.
+const DOCKER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Grace period for capped stdout/stderr reader threads after the child exits
+/// or is killed. Wedged readers are detached rather than joined.
+const DOCKER_READER_GRACE: Duration = Duration::from_millis(250);
+
+/// Script that clears setuid/setgid bits and re-chowns each regular file to
+/// its own UID. There are deliberately no pipelines: `find -exec ... +`
+/// propagates failures from `find`, `stat`, and `chown`, and `set -e` aborts
+/// immediately so the caller never treats a partial strip as success.
+const SAME_OWNER_CHOWN: &str = "set -e; \
+\"$@\" \\( -type f -o -type d \\) -perm /6000 -exec chmod ug-s -- {} +; \
+\"$@\" -type f -exec sh -c 'for f do u=$(stat -c %u -- \"$f\") || exit 1; \
+chown -h -- \"$u\" \"$f\" || exit 1; done' _ {} +";
 
 /// One host-to-container bind mount used by a sandbox container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,15 +142,113 @@ impl DockerCliRunner for ProcessDockerCli {
                 "Docker command argv must not be empty".to_owned(),
             ));
         };
-        let output = std::process::Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(arguments)
-            .output()
-            .map_err(HermesError::Io)?;
-        Ok(DockerCommandOutput::new(
-            output.status.success(),
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-        ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // A dedicated process group lets the timeout kill descendants that
+        // inherited the stdout/stderr pipes instead of only the direct child.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().map_err(HermesError::Io)?;
+        let stdout_reader = child
+            .stdout
+            .take()
+            .map(|stream| spawn_bounded_reader(stream, DOCKER_STDOUT_LIMIT));
+        let stderr_reader = child
+            .stderr
+            .take()
+            .map(|stream| spawn_bounded_reader(stream, DOCKER_STDERR_LIMIT));
+        let deadline = Instant::now() + DOCKER_CLI_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(HermesError::Io)? {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                terminate_child(&mut child);
+                break None;
+            }
+            std::thread::sleep(DOCKER_POLL_INTERVAL);
+        };
+        // Readers may stay wedged forever if an orphaned descendant still
+        // holds a pipe open, so bound collection with a short grace period and
+        // detach instead of joining.
+        let reader_deadline = Instant::now() + DOCKER_READER_GRACE;
+        let stdout = receive_bounded(stdout_reader, reader_deadline);
+        let stderr = receive_bounded(stderr_reader, reader_deadline);
+        let stderr = String::from_utf8_lossy(&stderr);
+        let stderr = hermes_security::Redactor::redact_text(stderr.as_ref(), None);
+        match status {
+            Some(status) => {
+                if !status.success() && !stderr.is_empty() {
+                    tracing::warn!(stderr = %stderr, "Docker CLI invocation exited non-zero");
+                }
+                Ok(DockerCommandOutput::new(
+                    status.success(),
+                    String::from_utf8_lossy(&stdout).into_owned(),
+                ))
+            }
+            None => Err(HermesError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "Docker CLI invocation timed out after {}s: {stderr}",
+                    DOCKER_CLI_TIMEOUT.as_secs()
+                ),
+            ))),
+        }
     }
+}
+
+fn read_bounded(reader: &mut impl Read, limit: usize) -> Vec<u8> {
+    let mut captured = Vec::with_capacity(limit.min(8192));
+    let mut buffer = [0_u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                let remaining = limit.saturating_sub(captured.len());
+                if remaining > 0 {
+                    captured.extend_from_slice(&buffer[..count.min(remaining)]);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+fn spawn_bounded_reader(
+    mut stream: impl Read + Send + 'static,
+    limit: usize,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = sender.send(read_bounded(&mut stream, limit));
+    });
+    receiver
+}
+
+fn receive_bounded(
+    receiver: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    deadline: Instant,
+) -> Vec<u8> {
+    let Some(receiver) = receiver else {
+        return Vec::new();
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    receiver.recv_timeout(remaining).unwrap_or_default()
+}
+
+fn terminate_child(child: &mut std::process::Child) {
+    crate::process_group::kill_process_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Inputs for one privilege-strip pass over a stopped sandbox container.
@@ -198,18 +319,20 @@ impl StripSandboxPrivileges {
     /// The prune list is always empty here (upstream PR #174336): live-only
     /// mounts are not mounted in the throwaway, so pruning them would skip the
     /// sandbox files underneath those paths.
-    #[must_use]
-    pub fn walk_argv(&self) -> Vec<String> {
-        let mut walk = sandbox_find_argv(&self.mounts, &[], &[]);
+    pub fn walk_argv(&self) -> HermesResult<Vec<String>> {
+        let mut walk = sandbox_find_argv(&self.mounts, &[], &[])?;
         if let Some(program) = walk.first_mut() {
             "find".clone_into(program);
         }
-        walk
+        Ok(walk)
     }
 
     /// Complete argv for the throwaway container, including the walk command.
-    #[must_use]
-    pub fn throwaway_argv(&self, docker_exe: &str) -> Vec<String> {
+    pub fn throwaway_argv(&self, docker_exe: &str) -> HermesResult<Vec<String>> {
+        validate_image(&self.image)?;
+        for mount in &self.mounts {
+            validate_mount(mount)?;
+        }
         let mut argv = vec![
             docker_exe.to_owned(),
             "run".to_owned(),
@@ -266,30 +389,37 @@ impl StripSandboxPrivileges {
             argv.push("-c".to_owned());
             argv.push(SAME_OWNER_CHOWN.to_owned());
             argv.push("sh".to_owned());
-            argv.extend(self.walk_argv());
+            argv.extend(self.walk_argv()?);
         } else {
-            argv.extend(self.walk_argv());
+            argv.extend(self.walk_argv()?);
             argv.extend([
+                "(".to_owned(),
                 "-type".to_owned(),
                 "f".to_owned(),
+                "-o".to_owned(),
+                "-type".to_owned(),
+                "d".to_owned(),
+                ")".to_owned(),
                 "-perm".to_owned(),
                 "/6000".to_owned(),
                 "-exec".to_owned(),
                 "chmod".to_owned(),
                 "ug-s".to_owned(),
+                "--".to_owned(),
                 "{}".to_owned(),
                 "+".to_owned(),
             ]);
         }
-        argv
+        Ok(argv)
     }
 }
 
 /// Strip sandbox privileges for one stopped container.
 ///
-/// Returns `true` when the throwaway container exited successfully and `false`
-/// when Docker reported a nonzero exit. A spawn/transport failure is returned
-/// as an error. An empty mount list performs no work and returns `false`.
+/// Returns `true` when the throwaway container exited successfully. A nonzero
+/// throwaway exit or a spawn/transport failure is returned as an error so
+/// callers cannot mistake a failed strip for a successful one. An empty mount
+/// list performs no work and returns `false`.
 pub fn strip_sandbox_privileges(
     runner: &mut dyn DockerCliRunner,
     docker_exe: &str,
@@ -298,8 +428,13 @@ pub fn strip_sandbox_privileges(
     if request.mounts.is_empty() {
         return Ok(false);
     }
-    let output = runner.run(&request.throwaway_argv(docker_exe))?;
-    Ok(output.succeeded())
+    let output = runner.run(&request.throwaway_argv(docker_exe)?)?;
+    if !output.succeeded() {
+        return Err(HermesError::Security(
+            "throwaway privilege strip exited non-zero".to_owned(),
+        ));
+    }
+    Ok(true)
 }
 
 /// Build a `find` argv that walks sandbox mounts without following symlinks.
@@ -307,29 +442,23 @@ pub fn strip_sandbox_privileges(
 /// `prune_mounts` prunes only mount points nested beneath one of the walked
 /// targets. The privilege-strip path deliberately passes an empty list; this
 /// helper remains public so the distinction is covered directly by tests.
-#[must_use]
 pub fn sandbox_find_argv(
     mounts: &[SandboxMount],
     prune_mounts: &[String],
     tail: &[String],
-) -> Vec<String> {
-    let targets: Vec<String> = mounts
-        .iter()
-        .map(|mount| {
-            let trimmed = mount.target.trim_end_matches('/');
-            if trimmed.is_empty() {
-                "/".to_owned()
-            } else {
-                trimmed.to_owned()
-            }
-        })
-        .collect();
+) -> HermesResult<Vec<String>> {
+    let mut targets = Vec::with_capacity(mounts.len());
+    for mount in mounts {
+        validate_mount(mount)?;
+        targets.push(mount.target.trim_end_matches('/').to_owned());
+    }
     let mut prune_points = BTreeSet::new();
     for point in prune_mounts {
+        validate_prune_mount(point)?;
         let normalized = point.trim_end_matches('/');
         if targets
             .iter()
-            .any(|target| target == "/" || normalized.starts_with(&format!("{target}/")))
+            .any(|target| normalized.starts_with(&format!("{target}/")))
         {
             prune_points.insert(normalized.to_owned());
         }
@@ -352,21 +481,121 @@ pub fn sandbox_find_argv(
         argv.push("-o".to_owned());
     }
     argv.extend(tail.iter().cloned());
-    argv
+    Ok(argv)
+}
+
+fn validate_image(image: &str) -> HermesResult<()> {
+    if image.is_empty() {
+        return Err(HermesError::Validation(
+            "sandbox helper image must not be empty".to_owned(),
+        ));
+    }
+    if image.starts_with('-') {
+        return Err(HermesError::Validation(
+            "sandbox helper image must not start with '-'".to_owned(),
+        ));
+    }
+    if image
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control() || character == '\0')
+    {
+        return Err(HermesError::Validation(
+            "sandbox helper image contains unsafe characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mount(mount: &SandboxMount) -> HermesResult<()> {
+    let source = mount.source.to_str().ok_or_else(|| {
+        HermesError::Validation("sandbox mount source must be valid UTF-8".to_owned())
+    })?;
+    validate_mount_value("source", source)?;
+    validate_mount_value("target", &mount.target)?;
+    if !mount.target.starts_with('/') {
+        return Err(HermesError::Validation(
+            "sandbox mount target must be an absolute path".to_owned(),
+        ));
+    }
+    if mount.target.trim_end_matches('/').is_empty() {
+        return Err(HermesError::Validation(
+            "sandbox mount target must not be the filesystem root".to_owned(),
+        ));
+    }
+    if path_has_dot_component(&mount.target) {
+        return Err(HermesError::Validation(
+            "sandbox mount target must not contain '.' or '..' components".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a path contains a `.` or `..` component, which would let a
+/// root-equivalent target bypass the simple absolute/root checks.
+fn path_has_dot_component(value: &str) -> bool {
+    value
+        .split('/')
+        .any(|component| matches!(component, "." | ".."))
+}
+
+fn validate_mount_value(label: &str, value: &str) -> HermesResult<()> {
+    if value.is_empty() {
+        return Err(HermesError::Validation(format!(
+            "sandbox mount {label} must not be empty"
+        )));
+    }
+    if value
+        .chars()
+        .any(|character| matches!(character, ',' | '"' | '\n' | '\r' | '\0'))
+    {
+        return Err(HermesError::Validation(format!(
+            "sandbox mount {label} contains unsafe mount-value characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_prune_mount(point: &str) -> HermesResult<()> {
+    if !point.starts_with('/') {
+        return Err(HermesError::Validation(
+            "sandbox prune mount must be an absolute path".to_owned(),
+        ));
+    }
+    if point.trim_end_matches('/').is_empty() {
+        return Err(HermesError::Validation(
+            "sandbox prune mount must not be the filesystem root".to_owned(),
+        ));
+    }
+    if path_has_dot_component(point) {
+        return Err(HermesError::Validation(
+            "sandbox prune mount must not contain '.' or '..' components".to_owned(),
+        ));
+    }
+    if point
+        .chars()
+        .any(|character| matches!(character, '\0' | '\n' | '\r'))
+    {
+        return Err(HermesError::Validation(
+            "sandbox prune mount contains unsafe characters".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Remove every Hermes container bound to a recreated workspace.
 ///
 /// For each container ID listed by Docker the sequence is:
 ///
-/// 1. `docker stop -t 0 <cid>`; a failed stop leaves that container untouched
-///    so a concurrently restarted container is not removed mid-write;
-/// 2. `strip` (normally [`strip_sandbox_privileges`]) while the stopped
+/// 1. `docker update --restart=no <cid>` best-effort so a restart policy cannot
+///    race the stop/strip/remove sequence;
+/// 2. `docker stop -t 0 <cid>`; a failed stop leaves that container untouched;
+/// 3. `strip` (normally [`strip_sandbox_privileges`]) while the stopped
 ///    container's binds are still inspectable;
-/// 3. `docker rm -v <cid>` with no `-f`.
+/// 4. `docker rm -v <cid>` with no `-f`, only after the strip succeeds.
 ///
-/// A privilege-strip failure is logged and does not block removal, matching the
-/// best-effort upstream handback. Returns the number of containers removed.
+/// A privilege-strip failure is logged and skips removal so privileged files on
+/// host bind mounts are never orphaned behind a deleted container. Returns the
+/// number of containers removed.
 pub fn remove_workspace_containers(
     runner: &mut dyn DockerCliRunner,
     docker_exe: &str,
@@ -408,6 +637,27 @@ pub fn remove_workspace_containers(
             tracing::debug!(container = container_id, "skipping unsafe container ID");
             continue;
         }
+        match runner.run(&[
+            docker_exe.to_owned(),
+            "update".to_owned(),
+            "--restart=no".to_owned(),
+            container_id.to_owned(),
+        ]) {
+            Ok(output) if output.succeeded() => {}
+            Ok(_) => {
+                tracing::warn!(
+                    container = container_id,
+                    "workspace container restart policy could not be disabled"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    container = container_id,
+                    "workspace container restart policy update failed"
+                );
+            }
+        }
         let stop = match runner.run(&[
             docker_exe.to_owned(),
             "stop".to_owned(),
@@ -426,7 +676,12 @@ pub fn remove_workspace_containers(
             continue;
         }
         if let Err(error) = strip(runner, container_id) {
-            tracing::debug!(%error, container = container_id, "sandbox privilege strip failed");
+            tracing::warn!(
+                %error,
+                container = container_id,
+                "sandbox privilege strip failed; keeping container to avoid orphaning privileged files"
+            );
+            continue;
         }
         let remove = match runner.run(&[
             docker_exe.to_owned(),
@@ -537,7 +792,9 @@ mod tests {
             false,
         );
 
-        let walk = request.walk_argv();
+        let walk = request
+            .walk_argv()
+            .unwrap_or_else(|error| panic!("walk command failed: {error}"));
         assert_eq!(walk.first().map(String::as_str), Some("find"));
         assert_eq!(
             walk.iter().filter(|argument| *argument == "-path").count(),
@@ -553,7 +810,8 @@ mod tests {
 
         // The generic helper still prunes when asked; the regression is that
         // the strip path explicitly asks for an empty prune list.
-        let pruned = sandbox_find_argv(&mounts, &live_only, &[]);
+        let pruned = sandbox_find_argv(&mounts, &live_only, &[])
+            .unwrap_or_else(|error| panic!("pruned walk command failed: {error}"));
         assert_eq!(
             pruned
                 .iter()
@@ -610,6 +868,7 @@ mod tests {
             successful(""),
             successful(""),
             successful(""),
+            successful(""),
         ]);
         let mut stripped = Vec::new();
         let removed = remove_workspace_containers(
@@ -633,7 +892,7 @@ mod tests {
 
         assert_eq!(removed, 1);
         assert_eq!(stripped, vec!["0123456789ab"]);
-        assert_eq!(runner.calls.len(), 4);
+        assert_eq!(runner.calls.len(), 5);
         assert_eq!(
             runner.calls[0],
             vec![
@@ -650,26 +909,30 @@ mod tests {
         );
         assert_eq!(
             runner.calls[1],
+            vec!["docker", "update", "--restart=no", "0123456789ab"]
+        );
+        assert_eq!(
+            runner.calls[2],
             vec!["docker", "stop", "-t", "0", "0123456789ab"]
         );
-        assert_eq!(runner.calls[2].get(1).map(String::as_str), Some("run"));
+        assert_eq!(runner.calls[3].get(1).map(String::as_str), Some("run"));
         assert_eq!(
-            runner.calls[2]
+            runner.calls[3]
                 .iter()
                 .filter(|argument| *argument == "-path")
                 .count(),
             0
         );
         assert_eq!(
-            runner.calls[2]
+            runner.calls[3]
                 .iter()
                 .filter(|argument| *argument == "type=bind,src=/sandbox/home,dst=/root")
                 .count(),
             1
         );
-        assert_eq!(runner.calls[3], vec!["docker", "rm", "-v", "0123456789ab"]);
+        assert_eq!(runner.calls[4], vec!["docker", "rm", "-v", "0123456789ab"]);
         assert_eq!(
-            runner.calls[3]
+            runner.calls[4]
                 .iter()
                 .filter(|argument| *argument == "-f")
                 .count(),
@@ -679,7 +942,7 @@ mod tests {
 
     #[test]
     fn workspace_removal_keeps_container_when_stop_fails() {
-        let mut runner = FakeDocker::new([successful("0123456789ab\n"), failed()]);
+        let mut runner = FakeDocker::new([successful("0123456789ab\n"), successful(""), failed()]);
         let mut stripped = Vec::new();
         let removed = remove_workspace_containers(
             &mut runner,
@@ -694,15 +957,15 @@ mod tests {
 
         assert_eq!(removed, 0);
         assert_eq!(stripped.len(), 0);
-        assert_eq!(runner.calls.len(), 2);
+        assert_eq!(runner.calls.len(), 3);
         assert_eq!(
-            runner.calls[1],
+            runner.calls[2],
             vec!["docker", "stop", "-t", "0", "0123456789ab"]
         );
     }
 
     #[test]
-    fn workspace_removal_still_removes_when_strip_reports_an_error() {
+    fn workspace_removal_keeps_container_when_strip_reports_an_error() {
         let mut runner =
             FakeDocker::new([successful("0123456789ab\n"), successful(""), successful("")]);
         let removed = remove_workspace_containers(
@@ -713,8 +976,167 @@ mod tests {
         )
         .unwrap_or_else(|error| panic!("workspace removal failed: {error}"));
 
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 0);
         assert_eq!(runner.calls.len(), 3);
-        assert_eq!(runner.calls[2], vec!["docker", "rm", "-v", "0123456789ab"]);
+        assert!(
+            runner
+                .calls
+                .iter()
+                .all(|call| call.get(1).map(String::as_str) != Some("rm")),
+            "a failed strip must not remove the container"
+        );
+    }
+
+    #[test]
+    fn strip_fails_closed_when_throwaway_exits_non_zero() {
+        let request = StripSandboxPrivileges::new(
+            "0123456789abcdef",
+            "sha256:example",
+            vec![SandboxMount::new("/sandbox/home", "/root")],
+            Vec::new(),
+            false,
+        );
+        let mut runner = FakeDocker::new([failed()]);
+        let result = strip_sandbox_privileges(&mut runner, "docker", &request);
+        assert!(matches!(result, Err(HermesError::Security(_))));
+    }
+
+    #[test]
+    fn docker_argv_validation_rejects_injection_inputs() {
+        let unsafe_mount = SandboxMount::new("/sandbox/home,type=bind", "/root");
+        let request = StripSandboxPrivileges::new(
+            "0123456789abcdef",
+            "sha256:example",
+            vec![unsafe_mount],
+            Vec::new(),
+            false,
+        );
+        assert!(matches!(
+            request.throwaway_argv("docker"),
+            Err(HermesError::Validation(_))
+        ));
+
+        let root_mount = SandboxMount::new("/sandbox/home", "/");
+        assert!(matches!(
+            sandbox_find_argv(&[root_mount], &[], &[]),
+            Err(HermesError::Validation(_))
+        ));
+
+        let relative_mount = SandboxMount::new("/sandbox/home", "root");
+        assert!(matches!(
+            sandbox_find_argv(&[relative_mount], &[], &[]),
+            Err(HermesError::Validation(_))
+        ));
+
+        let root_prune = vec!["/".to_owned()];
+        assert!(matches!(
+            sandbox_find_argv(
+                &[SandboxMount::new("/sandbox/home", "/root")],
+                &root_prune,
+                &[]
+            ),
+            Err(HermesError::Validation(_))
+        ));
+
+        let request = StripSandboxPrivileges::new(
+            "0123456789abcdef",
+            "--privileged",
+            vec![SandboxMount::new("/sandbox/home", "/root")],
+            Vec::new(),
+            false,
+        );
+        assert!(matches!(
+            request.throwaway_argv("docker"),
+            Err(HermesError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn root_equivalent_dot_components_are_rejected() {
+        for target in ["/./", "/tmp/..", "/workspace/../etc", "/workspace/./etc"] {
+            let mount = SandboxMount::new("/sandbox/home", target);
+            assert!(
+                matches!(
+                    sandbox_find_argv(&[mount], &[], &[]),
+                    Err(HermesError::Validation(_))
+                ),
+                "mount target with dot components must be rejected: {target}"
+            );
+        }
+
+        for prune in ["/root/./skills", "/root/../etc", "/workspace/.."] {
+            assert!(
+                matches!(
+                    sandbox_find_argv(
+                        &[SandboxMount::new("/sandbox/home", "/root")],
+                        &[prune.to_owned()],
+                        &[]
+                    ),
+                    Err(HermesError::Validation(_))
+                ),
+                "prune mount with dot components must be rejected: {prune}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_owner_chown_uses_no_pipeline_and_fails_closed() {
+        let bytes = SAME_OWNER_CHOWN.as_bytes();
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'|' {
+                let adjacent =
+                    (index > 0 && bytes[index - 1] == b'|') || bytes.get(index + 1) == Some(&b'|');
+                assert!(
+                    adjacent,
+                    "SAME_OWNER_CHOWN must not use a pipe that masks a failure: {SAME_OWNER_CHOWN}"
+                );
+            }
+        }
+        assert!(SAME_OWNER_CHOWN.contains("\\( -type f -o -type d \\) -perm /6000"));
+        assert!(SAME_OWNER_CHOWN.contains("chmod ug-s -- {} +"));
+        assert!(SAME_OWNER_CHOWN.contains("-type f -exec sh -c"));
+        assert!(SAME_OWNER_CHOWN.contains("stat -c %u -- \"$f\""));
+        assert!(SAME_OWNER_CHOWN.contains("chown -h -- \"$u\" \"$f\""));
+        assert!(SAME_OWNER_CHOWN.contains("|| exit 1"));
+        assert!(!SAME_OWNER_CHOWN.contains("| sort"));
+        assert!(!SAME_OWNER_CHOWN.contains("while IFS="));
+        assert!(
+            SAME_OWNER_CHOWN.find("chmod ug-s").unwrap()
+                < SAME_OWNER_CHOWN.find("chown -h").unwrap(),
+            "setuid/setgid bits must be stripped before re-owning"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_owner_chown_aborts_when_the_walk_fails() {
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(SAME_OWNER_CHOWN)
+            .arg("sh")
+            .arg("false")
+            .status()
+            .expect("spawn shell for SAME_OWNER_CHOWN");
+        assert!(
+            !status.success(),
+            "a failing find/stat/chown must abort the strip script"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_cli_run_is_bounded_when_descendants_hold_the_pipes() {
+        let started = Instant::now();
+        let result = ProcessDockerCli.run(&[
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "sleep 60 & echo hi".to_owned(),
+        ]);
+        let elapsed = started.elapsed();
+        assert!(result.is_ok(), "docker CLI run failed: {result:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "docker CLI run must not block on a descendant holding stdout/stderr: {elapsed:?}"
+        );
     }
 }

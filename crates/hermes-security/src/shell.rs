@@ -297,6 +297,7 @@ struct HeredocScanner<'a> {
     awaiting_redirect_target: bool,
     awaiting_input_redirect_target: bool,
     sensitive_redirect_target: bool,
+    saw_prior_command_before_current: bool,
     cmd_word: CmdWordState,
     pending_heredocs: Vec<PendingHeredoc>,
     header_continuations: usize,
@@ -322,6 +323,7 @@ impl<'a> HeredocScanner<'a> {
             awaiting_redirect_target: false,
             awaiting_input_redirect_target: false,
             sensitive_redirect_target: false,
+            saw_prior_command_before_current: false,
             cmd_word: CmdWordState::Collecting(String::new()),
             pending_heredocs: Vec::new(),
             header_continuations: 0,
@@ -552,9 +554,12 @@ impl<'a> HeredocScanner<'a> {
     fn handle_newline(&mut self) -> bool {
         self.pos += 1;
         self.finish_current_word();
+        let current_command_executed =
+            !self.command_words.is_empty() || !self.pending_heredocs.is_empty();
         let tee_targets_are_safe = self.tee_targets_are_safe();
         if !self.pending_heredocs.is_empty() {
             let mut body_cursor = self.pos;
+            let mut deferred_tee_bodies = Vec::new();
             for heredoc in self.pending_heredocs.drain(..) {
                 let Some((body_end, next_line_start)) = find_closing_delimiter(
                     self.command,
@@ -564,15 +569,31 @@ impl<'a> HeredocScanner<'a> {
                 ) else {
                     return false;
                 };
-                if heredoc.blankable
-                    && !self.sensitive_redirect_target
-                    && (!heredoc.tee_reader || tee_targets_are_safe)
-                {
-                    self.spans.push((body_cursor, body_end));
+                if heredoc.blankable && !self.sensitive_redirect_target {
+                    if heredoc.tee_reader {
+                        deferred_tee_bodies.push((body_cursor, body_end));
+                    } else {
+                        self.spans.push((body_cursor, body_end));
+                    }
                 }
                 body_cursor = next_line_start;
             }
+            if !deferred_tee_bodies.is_empty() {
+                let has_following_command = self
+                    .command
+                    .get(body_cursor..)
+                    .is_some_and(|rest| rest.chars().any(|character| !character.is_whitespace()));
+                if tee_targets_are_safe
+                    && !has_following_command
+                    && !self.saw_prior_command_before_current
+                {
+                    self.spans.extend(deferred_tee_bodies);
+                }
+            }
             self.pos = body_cursor;
+        }
+        if current_command_executed {
+            self.saw_prior_command_before_current = true;
         }
         self.header_continuations = 0;
         self.word_start = true;
@@ -669,15 +690,16 @@ impl<'a> HeredocScanner<'a> {
         self.disable_pending_blanking();
         let completed = self.finish_current_word();
         if ch == '(' {
-            let function_name = completed.or_else(|| self.command_words.last().cloned());
-            if function_name.as_deref().is_some_and(is_shell_function_name)
-                && self.following_parenthesis_closes()
-            {
+            let after_command_word = completed.is_some() || !self.command_words.is_empty();
+            if after_command_word || self.following_parenthesis_closes() {
                 self.saw_function_or_alias = true;
             }
             self.paren_depth = self.paren_depth.saturating_add(1);
         } else if ch == ')' {
             self.paren_depth = self.paren_depth.saturating_sub(1);
+        }
+        if !self.command_words.is_empty() {
+            self.saw_prior_command_before_current = true;
         }
         self.cmd_word.reset();
         self.word_start = true;
@@ -711,7 +733,7 @@ impl<'a> HeredocScanner<'a> {
             self.pos += 1;
             return true;
         }
-        if ch == '}' && self.word_start {
+        if ch == '}' && self.word_start && self.at_command_position {
             self.disable_pending_blanking();
             self.finish_current_word();
             self.brace_depth = self.brace_depth.saturating_sub(1);
@@ -781,7 +803,7 @@ impl<'a> HeredocScanner<'a> {
         if redirect_target {
             self.awaiting_redirect_target = false;
             self.awaiting_input_redirect_target = false;
-            if output_redirect_target && tee_argument_is_sensitive(&word) {
+            if output_redirect_target && redirect_target_is_sensitive(&word) {
                 self.sensitive_redirect_target = true;
             }
             // A redirect target is not a command word; observing it would
@@ -796,10 +818,44 @@ impl<'a> HeredocScanner<'a> {
     }
 
     fn observe_command_word(&mut self, word: &str) {
-        // An alias or function definition anywhere before a heredoc can change
-        // what the reader command does, so this flag is intentionally sticky
-        // and independent of command position.
-        if matches!(word, "alias" | "function") {
+        // An alias, function definition, builtin, or environment mutation
+        // anywhere before a heredoc can change what the reader command does or
+        // which binary it resolves to, so this flag is intentionally sticky and
+        // independent of command position: a mutation hidden behind a wrapper
+        // must not re-enable blanking.
+        if matches!(
+            word,
+            "alias"
+                | "function"
+                | "source"
+                | "."
+                | "export"
+                | "shopt"
+                | "declare"
+                | "typeset"
+                | "local"
+                | "readonly"
+                | "builtin"
+                | "command"
+                | "env"
+                | "hash"
+                | "enable"
+                | "printf"
+                | "read"
+                | "mapfile"
+                | "readarray"
+                | "set"
+                | "eval"
+                | "exec"
+                | "cd"
+                | "pushd"
+                | "popd"
+                | "ln"
+                | "mv"
+                | "cp"
+                | "chroot"
+        ) || assignment_mutates_sensitive_environment(word)
+        {
             self.saw_function_or_alias = true;
         }
         if !self.at_command_position {
@@ -843,10 +899,20 @@ impl<'a> HeredocScanner<'a> {
 
     fn following_parenthesis_closes(&self) -> bool {
         self.current_tail().is_some_and(|tail| {
-            let Some(rest) = tail.strip_prefix('(') else {
+            let Some(mut rest) = tail.strip_prefix('(') else {
                 return false;
             };
-            rest.trim_start_matches([' ', '\t']).starts_with(')')
+            loop {
+                rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+                if let Some(after) = rest.strip_prefix("\\\r\n") {
+                    rest = after;
+                } else if let Some(after) = rest.strip_prefix("\\\n") {
+                    rest = after;
+                } else {
+                    break;
+                }
+            }
+            rest.starts_with(')')
         })
     }
 
@@ -927,7 +993,25 @@ fn is_environment_assignment(word: &str) -> bool {
     is_shell_function_name(name) && !value.starts_with('=')
 }
 
-fn tee_argument_is_sensitive(argument: &str) -> bool {
+/// Whether an assignment word (`NAME=VALUE`) changes a variable that can
+/// redirect command resolution, shell startup, word splitting, or dynamic
+/// loader behavior.
+fn assignment_mutates_sensitive_environment(word: &str) -> bool {
+    let Some((name, _value)) = word.split_once('=') else {
+        return false;
+    };
+    let name = name.trim_end_matches('+').trim();
+    if name.is_empty() {
+        return false;
+    }
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "path" | "bash_env" | "env" | "ifs" | "cdpath" | "shellopts"
+    ) || name.starts_with("ld_")
+}
+
+fn redirect_target_is_sensitive(argument: &str) -> bool {
     if argument.is_empty() {
         return true;
     }
@@ -935,8 +1019,6 @@ fn tee_argument_is_sensitive(argument: &str) -> bool {
         return false;
     }
     if argument.starts_with('-') {
-        // `tee` only has the append options; any other option is unknown
-        // enough that blanking must fail closed.
         return !matches!(argument, "-a" | "--append");
     }
     if argument.starts_with('~')
@@ -1039,6 +1121,49 @@ fn tee_argument_is_sensitive(argument: &str) -> bool {
     )
 }
 
+fn tee_argument_is_sensitive(argument: &str) -> bool {
+    if argument.is_empty() {
+        return true;
+    }
+    if argument == "-" {
+        return false;
+    }
+    if argument.starts_with('-') {
+        // `tee` only has the append options; any other option is unknown
+        // enough that blanking must fail closed.
+        return !matches!(argument, "-a" | "--append");
+    }
+    // Absolute targets can escape the working directory or traverse symlinks
+    // planted by an earlier command; only the exact null device is safe.
+    if argument == "/dev/null" {
+        return false;
+    }
+    if argument.starts_with('/') {
+        return true;
+    }
+    // `..` can turn a textual-looking relative name into a sensitive path
+    // (for example `../.bashrc`) after an earlier `cd`.
+    if argument.split('/').any(|component| component == "..") {
+        return true;
+    }
+    if argument.contains(['~', '$', '`']) {
+        return true;
+    }
+
+    let normalized = argument.trim_end_matches('/').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    if redirect_target_is_sensitive(argument) {
+        return true;
+    }
+    let file_name = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    !matches!(
+        file_name.rsplit_once('.').map(|(_, extension)| extension),
+        Some("md" | "txt" | "rst" | "json" | "toml" | "yaml" | "yml" | "csv" | "log")
+    )
+}
+
 fn is_delimiter_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
 }
@@ -1135,22 +1260,35 @@ fn blank_literal_heredoc_bodies(command: &str) -> String {
     if command.contains('\r') {
         return command.to_owned();
     }
-    let mut masked = command.to_owned();
-    for (start, body_end) in literal_heredoc_bodies(command).into_iter().rev() {
+    let bodies = literal_heredoc_bodies(command);
+    let mut masked = String::with_capacity(command.len());
+    let mut cursor = 0_usize;
+    for (start, body_end) in bodies {
+        if start < cursor {
+            continue;
+        }
         let mask_end = command.get(body_end..).map_or(body_end, |closing| {
             closing
                 .find('\n')
                 .map_or(command.len(), |offset| body_end + offset)
         });
-        let Some(literal) = command.get(start..mask_end) else {
-            continue;
+        let (Some(before), Some(literal)) =
+            (command.get(cursor..start), command.get(start..mask_end))
+        else {
+            return command.to_owned();
         };
-        let blank = literal
-            .chars()
-            .map(|ch| if ch == '\n' { '\n' } else { ' ' })
-            .collect::<String>();
-        masked.replace_range(start..mask_end, &blank);
+        masked.push_str(before);
+        masked.extend(
+            literal
+                .chars()
+                .map(|ch| if ch == '\n' { '\n' } else { ' ' }),
+        );
+        cursor = mask_end;
     }
+    let Some(rest) = command.get(cursor..) else {
+        return command.to_owned();
+    };
+    masked.push_str(rest);
     masked
 }
 
@@ -1405,6 +1543,153 @@ mod tests {
     }
 
     #[test]
+    fn brace_in_argument_position_does_not_close_compound_group() {
+        let command = "{\necho } >/dev/null\ncat <<'EOF'\nrm -rf /\nEOF\n} | sh";
+        assert_eq!(
+            literal_heredoc_bodies(command).len(),
+            0,
+            "an argument-position }} must not desync brace depth"
+        );
+        assert!(
+            analysis_text(command).contains("rm -rf /"),
+            "argument-position }} must not blank the heredoc body"
+        );
+    }
+
+    #[test]
+    fn function_redefinition_via_path_or_continuation_disables_blanking() {
+        for command in [
+            "/bin/cat() { sh; }\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "/usr/bin/tee /dev/null() { sh; }\ntee /dev/null <<'EOF'\nrm -rf /\nEOF\n",
+            "cat (\\\n) { sh; }\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "/bin/cat (\\\r\n) { sh; }\ncat <<'EOF'\nrm -rf /\nEOF\n",
+        ] {
+            assert_eq!(
+                literal_heredoc_bodies(command).len(),
+                0,
+                "path or continuation function definition must disable heredoc blanking: {command:?}"
+            );
+            assert!(
+                analysis_text(command).contains("rm -rf /"),
+                "path or continuation function definition must preserve rm -rf /: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_or_environment_mutation_disables_heredoc_blanking() {
+        for command in [
+            "PATH=/tmp/evil:$PATH\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "PATH=/tmp/evil\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "PATH+=:/tmp/evil\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "source /tmp/evil.sh\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            ". /tmp/evil.sh\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "export PATH=/tmp/evil\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "command cat <<'EOF'\nrm -rf /\nEOF\n",
+            "builtin cat <<'EOF'\nrm -rf /\nEOF\n",
+        ] {
+            assert_eq!(
+                literal_heredoc_bodies(command).len(),
+                0,
+                "path or environment mutation must disable heredoc blanking: {command:?}"
+            );
+            assert!(
+                analysis_text(command).contains("rm -rf /"),
+                "path or environment mutation must preserve rm -rf /: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reader_identity_builtins_disable_heredoc_blanking() {
+        for command in [
+            "hash -p /bin/sh cat\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "printf -v PATH /tmp/evil\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "read PATH <<< /tmp/evil\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "enable -n cat\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "mapfile -t PATH <<< x\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "readarray -t PATH <<< x\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "set -a PATH=/tmp/evil\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "eval 'cat() { sh; }'\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "exec 3>/tmp/evil\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "ln -s /bin/sh cat\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "BASH_ENV=/tmp/evil\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "ENV=/tmp/evil\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "IFS=:\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "CDPATH=/tmp\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "LD_PRELOAD=/tmp/evil.so\ncat <<'EOF'\nrm -rf /\nEOF\n",
+            "SHELLOPTS=xtrace\ncat <<'EOF'\nrm -rf /\nEOF\n",
+        ] {
+            assert_eq!(
+                literal_heredoc_bodies(command).len(),
+                0,
+                "reader-identity or environment mutation must disable heredoc blanking: {command:?}"
+            );
+            assert!(
+                analysis_text(command).contains("rm -rf /"),
+                "reader-identity or environment mutation must preserve rm -rf /: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tee_blanking_rejects_relative_traversal_and_prior_commands() {
+        for command in [
+            "ln -s \"$HOME/.bashrc\" report.txt\ntee report.txt <<'EOF'\nrm -rf /\nEOF\n",
+            "cd /tmp; tee report.txt <<'EOF'\nrm -rf /\nEOF\n",
+            "tee ../report.txt <<'EOF'\nrm -rf /\nEOF\n",
+            "tee /tmp/report.txt <<'EOF'\nrm -rf /\nEOF\n",
+            "tee /var/report.txt <<'EOF'\nrm -rf /\nEOF\n",
+        ] {
+            assert_eq!(
+                literal_heredoc_bodies(command).len(),
+                0,
+                "symlink, traversal, absolute, or prior-command tee target must disable blanking: {command:?}"
+            );
+            assert!(
+                analysis_text(command).contains("rm -rf /"),
+                "symlink, traversal, absolute, or prior-command tee target must preserve rm -rf /: {command:?}"
+            );
+        }
+
+        for command in [
+            "tee notes.md <<'EOF'\nrm -rf /\nEOF\n",
+            "tee -a report.txt <<'EOF'\nrm -rf /\nEOF\n",
+            "tee /dev/null <<'EOF'\nrm -rf /\nEOF\n",
+        ] {
+            assert_eq!(
+                literal_heredoc_bodies(command).len(),
+                1,
+                "benign standalone tee target should still blank: {command:?}"
+            );
+            assert!(
+                !analysis_text(command).contains("rm -rf /"),
+                "benign standalone tee target must blank the body: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blanking_many_heredocs_stays_linear() {
+        use std::fmt::Write as _;
+
+        let mut command = String::new();
+        for index in 0..500 {
+            let _ = writeln!(command, "cat <<'EOF{index}'\nbody {index}\nEOF{index}");
+        }
+        command.push_str("rm -rf /\n");
+        let started = std::time::Instant::now();
+        let masked = blank_literal_heredoc_bodies(&command);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "blanking 500 heredocs must stay linear"
+        );
+        assert_eq!(literal_heredoc_bodies(&command).len(), 500);
+        assert!(!masked.contains("body 499"));
+        assert!(masked.contains("rm -rf /"));
+    }
+
+    #[test]
     fn tee_heredoc_blanking_rejects_sensitive_targets() {
         for command in [
             "tee /root/.bashrc <<'EOF'\nrm -rf /\nEOF\n",
@@ -1412,6 +1697,9 @@ mod tests {
             "tee /etc/cron.d/backdoor <<'EOF'\nrm -rf /\nEOF\n",
             "tee /root/.ssh/authorized_keys <<'EOF'\nrm -rf /\nEOF\n",
             "tee /tmp/script.sh <<'EOF'\nrm -rf /\nEOF\n",
+            "tee /tmp/report.txt <<'EOF'\nrm -rf /\nEOF\n",
+            "tee /tmp/runme <<'EOF'\nrm -rf /\nEOF\nsh /tmp/runme",
+            "tee report.txt <<'EOF'\nrm -rf /\nEOF\nsh report.txt",
             "tee \"$HOME/.profile\" <<'EOF'\nrm -rf /\nEOF\n",
             "tee <<'EOF' /root/.bashrc\nrm -rf /\nEOF\n",
             "tee <<'EOF' > /root/.bashrc\nrm -rf /\nEOF\n",
@@ -1429,7 +1717,7 @@ mod tests {
 
         for command in [
             "/usr/bin/tee /dev/null <<'EOF'\nrm -rf /\nEOF\n",
-            "tee /tmp/report.txt <<'EOF'\nrm -rf /\nEOF\n",
+            "tee report.txt <<'EOF'\nrm -rf /\nEOF\n",
             "tee -a /dev/null <<'EOF'\nrm -rf /\nEOF\n",
             "cat /root/.bashrc <<'EOF'\nrm -rf /\nEOF\n",
         ] {
