@@ -15,11 +15,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, Notify, broadcast};
 
-use crate::bounded::try_build_clean_env;
 use crate::local::{
     ChildCleanupGuard, DEFAULT_MAX_OUTPUT_BYTES, MAX_TIMEOUT_SECS, OutputStream, RedactScopes,
-    RedactingStream, SharedOutput, char_preview, duration_millis, resolve_spawn_cwd,
-    trim_trailing_incomplete_utf8,
+    RedactingStream, SharedOutput, char_preview, child_spawn_env, duration_millis,
+    resolve_spawn_cwd, scope_payload_argv, trim_trailing_incomplete_utf8,
 };
 use crate::process_group::{kill_optional_process_group, wait_and_cleanup_group};
 use crate::types::{
@@ -406,7 +405,10 @@ impl BackgroundProcessRegistry {
         // wrapper carrying `MemoryMax=effective_worker_memory_max` of the
         // request's profile scope. This spawn path cannot await a probe, so a
         // stale verdict runs this one command unwrapped while a detached
-        // refresh re-probes; fail-soft either way.
+        // refresh re-probes; fail-soft either way. Only the wrapper receives
+        // the user-bus coordinates it needs to reach the user manager: the
+        // payload is relay-wrapped so the command inside the scope cannot
+        // observe them.
         let unit_suffix = format!(
             "background-{}-{}",
             std::process::id(),
@@ -2112,12 +2114,53 @@ fn spawn_background_child(
     pipe_stdin: bool,
     memory_scope: Option<&MemoryScopeSpawn>,
 ) -> HermesResult<Child> {
+    // `wrapped_argv` with an empty payload is exactly the wrapper's own argv
+    // prefix, `--` separator included.
+    let wrapper_argv = memory_scope.map(|scope| scope.wrapped_argv(&[]));
+    let wrapper_env: &[(String, String)] = memory_scope.map_or(&[], MemoryScopeSpawn::env);
+    spawn_wrapped_background_child(
+        command,
+        cwd,
+        cwd_fd,
+        env,
+        pipe_stdin,
+        wrapper_argv.as_deref(),
+        wrapper_env,
+    )
+}
+
+/// Spawn one background worker directly or behind a memory-scope wrapper.
+///
+/// `wrapper_argv` is the `systemd-run` prefix (through its `--` separator) and
+/// `wrapper_env` the user-bus coordinates that wrapper alone needs. The
+/// worker's `sh -c` payload is relay-wrapped with [`scope_payload_argv`]
+/// before the prefix is attached, so the bus coordinates still reach the
+/// `systemd-run` wrapper but are unset again inside the scope, before the
+/// worker's command runs. The seam takes the wrapper as plain data because a
+/// real [`MemoryScopeSpawn`] exists only where a user systemd manager
+/// answered the availability probe; tests drive it with a stand-in wrapper
+/// that execs its payload with the environment it was given, exactly like
+/// `systemd-run` does.
+fn spawn_wrapped_background_child(
+    command: &str,
+    cwd: &Path,
+    cwd_fd: Option<&PinnedCwd>,
+    env: &BTreeMap<String, String>,
+    pipe_stdin: bool,
+    wrapper_argv: Option<&[String]>,
+    wrapper_env: &[(String, String)],
+) -> HermesResult<Child> {
     let spawn_cwd = resolve_spawn_cwd(Some(cwd), cwd_fd)?;
     let argv = vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()];
-    // A decided memory scope only prefixes the argv: the worker's command is
-    // still passed to `sh -c` untouched, behind the wrapper's `--`.
-    let spawn_argv = match memory_scope {
-        Some(scope) => scope.wrapped_argv(&argv),
+    // A decided memory scope prefixes the relay-wrapped argv: the worker's
+    // command is still passed to `sh -c` untouched, behind the wrapper's
+    // `--`, after the relay unsets the bus coordinates the wrapper needed.
+    let spawn_argv = match wrapper_argv {
+        Some(prefix) => {
+            let mut wrapped = prefix.to_vec();
+            wrapped.extend(scope_payload_argv(&argv));
+            wrapped
+        }
         None => argv,
     };
     let (program, program_args) = spawn_argv
@@ -2135,12 +2178,12 @@ fn spawn_background_child(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env_clear()
-        .envs(try_build_clean_env(env)?);
-    if let Some(scope) = memory_scope {
-        // The systemd-run wrapper reaches the user manager through the bus
-        // environment derived when the scope was built.
-        child_command.envs(scope.env().iter().cloned());
-    }
+        .envs(child_spawn_env(env)?);
+    // The systemd-run wrapper reaches the user manager through the bus
+    // environment derived when the scope was built; the relay inside the
+    // scope strips it again from the payload before the worker's command
+    // runs.
+    child_command.envs(wrapper_env.iter().cloned());
     if let Some(directory) = spawn_cwd.as_ref() {
         child_command.current_dir(directory.path());
     }
@@ -2214,6 +2257,100 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("background jobs did not finish terminating");
+    }
+
+    /// Probe asserting that no spelling of the session-bus coordinates —
+    /// canonical or mixed-case — survives into a background worker, while an
+    /// unrelated explicit variable still does.
+    #[cfg(unix)]
+    const SESSION_BUS_PROBE_COMMAND: &str = "if [ -n \"${XDG_RUNTIME_DIR:-}\" ] || [ -n \"${DBUS_SESSION_BUS_ADDRESS:-}\" ] || [ -n \"${Xdg_Runtime_Dir:-}\" ] || [ -n \"${dbus_SESSION_BUS_address:-}\" ]; then printf leak; elif [ \"${BG_KEEP:-}\" != kept-value ]; then printf missing; else printf clean; fi";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_background_spawn_strips_session_bus_coordinates() {
+        let directory = tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("XDG_RUNTIME_DIR".to_owned(), "/run/user/1000".to_owned());
+        env.insert(
+            "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+            "unix:path=/run/user/1000/bus".to_owned(),
+        );
+        env.insert("Xdg_Runtime_Dir".to_owned(), "/run/user/1000".to_owned());
+        env.insert(
+            "dbus_SESSION_BUS_address".to_owned(),
+            "unix:path=/run/user/1000/bus".to_owned(),
+        );
+        env.insert("BG_KEEP".to_owned(), "kept-value".to_owned());
+        let child = super::spawn_wrapped_background_child(
+            SESSION_BUS_PROBE_COMMAND,
+            directory.path(),
+            None,
+            &env,
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "probe command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(stdout, "clean");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scoped_background_spawn_strips_session_bus_coordinates() {
+        let directory = tempdir().unwrap();
+        // Stand-in for the `systemd-run` prefix: skip the `--` separator and
+        // exec the relay payload with the environment this process received,
+        // bus coordinates included — exactly how `systemd-run` starts the
+        // payload of a scope.
+        let wrapper_argv: Vec<String> = [
+            "/bin/sh",
+            "-c",
+            "shift; exec \"$@\"",
+            "fake-systemd-run",
+            "--",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let wrapper_env = vec![
+            ("XDG_RUNTIME_DIR".to_owned(), "/run/user/1000".to_owned()),
+            (
+                "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+                "unix:path=/run/user/1000/bus".to_owned(),
+            ),
+        ];
+        let mut env = BTreeMap::new();
+        env.insert("Xdg_Runtime_Dir".to_owned(), "/run/user/1000".to_owned());
+        env.insert(
+            "dbus_SESSION_BUS_address".to_owned(),
+            "unix:path=/run/user/1000/bus".to_owned(),
+        );
+        env.insert("BG_KEEP".to_owned(), "kept-value".to_owned());
+        let child = super::spawn_wrapped_background_child(
+            SESSION_BUS_PROBE_COMMAND,
+            directory.path(),
+            None,
+            &env,
+            false,
+            Some(wrapper_argv.as_slice()),
+            &wrapper_env,
+        )
+        .unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "probe command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(stdout, "clean");
     }
 
     #[test]

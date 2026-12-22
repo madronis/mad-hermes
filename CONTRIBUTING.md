@@ -24,8 +24,8 @@ cargo build --workspace --locked            # everything
 cargo build --release --locked --bin hermes # the release binary
 ```
 
-`make build` and `make release` wrap the same invocations. The hardened
-three-stage container build is described in `README.md`.
+`make release` wraps the release invocation; `make build` omits `--locked`.
+The hardened three-stage container build is described in `README.md`.
 
 ## Verification before you open a pull request
 

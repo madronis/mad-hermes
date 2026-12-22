@@ -1403,4 +1403,45 @@ mod tests {
         ));
         assert!(queue.is_empty());
     }
+
+    #[test]
+    fn registry_session_cap_refuses_only_new_sessions_and_frees_slots_on_clear() {
+        let registry = DialogRegistry::new();
+        for index in 0..MAX_DIALOG_REGISTRY_SESSIONS {
+            registry
+                .enqueue(
+                    &format!("session-{index}"),
+                    dialog("d-1", "alert", "Queued"),
+                )
+                .unwrap();
+        }
+
+        // A brand-new session is refused once the registry is at capacity.
+        let error = registry
+            .enqueue("session-overflow", dialog("d-1", "alert", "Queued"))
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("dialog registry session limit is full"),
+            "{error}"
+        );
+
+        // Existing sessions keep accepting dialogs: the cap bounds distinct
+        // sessions, never the queue of a session already tracked.
+        registry
+            .enqueue("session-0", dialog("d-2", "confirm", "Second"))
+            .unwrap();
+        assert_eq!(registry.len("session-0"), 2);
+        assert_eq!(registry.len("session-1"), 1);
+
+        // Clearing one session frees exactly one slot for a new session.
+        registry.clear("session-0");
+        registry
+            .enqueue("session-overflow", dialog("d-1", "alert", "Queued"))
+            .unwrap();
+        assert_eq!(registry.len("session-overflow"), 1);
+        assert_eq!(registry.len("session-1"), 1);
+    }
 }

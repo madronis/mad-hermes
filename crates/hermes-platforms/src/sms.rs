@@ -17,7 +17,9 @@
 //! - inbound form and JSON payloads are parsed without media fetches, and
 //!   accepted senders pass through a [`hermes_security::PairingGate`];
 //! - outbound text is split at 1600 characters (at most 32 chunks) and each
-//!   chunk is POST as form-urlencoded `From`, `To`, and `Body` fields.
+//!   chunk is POST as form-urlencoded `From`, `To`, and `Body` fields;
+//! - `twiml_message_response` produces a bounded, XML-escaped TwiML reply
+//!   document for webhook callers that answer Twilio synchronously.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -50,6 +52,12 @@ pub const SMS_MAX_MESSAGE_CHARS: usize = 1_600;
 
 /// Exact Twilio Account SID length, including the `AC` prefix.
 pub const SMS_ACCOUNT_SID_CHARS: usize = 34;
+
+/// Twilio webhook signature header name.
+pub const SMS_SIGNATURE_HEADER: &str = "X-Twilio-Signature";
+
+/// Maximum UTF-8 characters accepted in one TwiML message response.
+pub const SMS_TWIML_MAX_CHARS: usize = 1_600;
 
 /// Maximum outbound text length accepted for one message, in bytes.
 const MAX_OUTBOUND_BYTES: usize = 256 * 1024;
@@ -365,6 +373,57 @@ fn validate_auth_token(raw: &str) -> HermesResult<String> {
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+/// Escape one XML 1.0 text node or attribute value.
+fn escape_twiml_text(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for character in raw.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+/// Build an XML-escaped TwiML `<Response><Message>` document.
+///
+/// The body is bounded to [`SMS_TWIML_MAX_CHARS`] characters and rejects NUL
+/// or control characters other than tab, carriage return, and line feed. The
+/// response escapes `&`, `<`, `>`, `"`, and `'`, so caller text cannot inject
+/// TwiML verbs or attributes.
+///
+/// # Errors
+/// Returns a validation error for empty, oversized, or control-bearing text.
+pub fn twiml_message_response(text: &str) -> HermesResult<String> {
+    if text
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\t' | '\r' | '\n'))
+    {
+        return Err(HermesError::Validation(
+            "SMS TwiML text must not contain NUL or unsupported control characters".to_owned(),
+        ));
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(HermesError::Validation(
+            "SMS TwiML text must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > SMS_TWIML_MAX_CHARS {
+        return Err(HermesError::Validation(format!(
+            "SMS TwiML text must be at most {SMS_TWIML_MAX_CHARS} characters"
+        )));
+    }
+    Ok(format!(
+        "<Response><Message>{}</Message></Response>",
+        escape_twiml_text(trimmed)
+    ))
 }
 
 /// Twilio SMS adapter implementing [`PlatformAdapter`].

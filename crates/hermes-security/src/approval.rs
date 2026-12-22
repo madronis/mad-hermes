@@ -7,9 +7,9 @@
 //!    [`ApprovalDecision::Deny`] even in [`ApprovalMode::Yolo`];
 //! 2. user-configured `deny_patterns` with the same fail-closed precedence;
 //! 3. a narrow hard forbidden floor (root/home wipes, raw block-device writes,
-//!    shell fork bombs, and stdin-executed scripts that are dynamically
-//!    synthesized or execute a runtime-built command) that also denies in
-//!    [`ApprovalMode::Yolo`];
+//!    shell fork bombs, and here-string/xargs carriers that are dynamically
+//!    synthesized, execute a runtime-built command, redirect output, or feed an
+//!    execution carrier through a pipeline) that also denies in [`ApprovalMode::Yolo`];
 //! 4. a built-in threat table (filesystem-destroying commands, reverse shells,
 //!    remote-code-execution pipes, credential reads, privilege escalation, and
 //!    destructive infrastructure operations);
@@ -35,6 +35,7 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
+use hermes_core::paths::user_home_dir;
 use hermes_core::{ApprovalConfig, HermesConfig, HermesResult, SecretScope};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -508,6 +509,11 @@ const THREAT_RULE_SPECS: &[(&str, RiskLevel, &str)] = &[
         "privilege escalation (su/doas)",
     ),
     (
+        r"\bsystemd-run\b",
+        RiskLevel::High,
+        "systemd transient unit execution (systemd-run)",
+    ),
+    (
         r"\bgit\s+push\b[^|;&]*(?:--force(?:[=\s]|$)|\s-f\b)",
         RiskLevel::High,
         "force push rewrites remote history",
@@ -632,6 +638,7 @@ const HIGH_RISK_BINARIES: &[&str] = &[
     "reboot",
     "halt",
     "poweroff",
+    "systemd-run",
 ];
 
 /// Two-word commands that reach the network or publish artifacts.
@@ -3261,6 +3268,29 @@ fn word_has_command_or_process_substitution(word: &ShellWord) -> bool {
     word_has_shell_expansion(word, false)
 }
 
+/// Whether a parsed word opens an output redirection: `>`, `>>`, `>|`, `&>`,
+/// `&>>`, a file-descriptor-prefixed form (`1>`, `2>>`, ...), or the read/write
+/// `<>` operator. Input-only redirections (`<`, `<<`, `<<-`, `<<<`) stay inert
+/// here so a benign here-string carrier is not rejected merely for reading its
+/// data from stdin.
+fn word_has_output_redirect(word: &ShellWord) -> bool {
+    if !starts_shell_redirect(&word.raw) {
+        return false;
+    }
+    let operator = word.raw.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    operator.starts_with('>') || operator.starts_with("&>") || operator.starts_with("<>")
+}
+
+/// Whether any word in a parsed command carries an output redirection, command
+/// substitution, or process substitution. These forms can write a command's
+/// output to a file, descriptor, or process the surrounding analysis never
+/// sees, so callers that reason about a fixed benign output stream fail closed.
+fn words_open_output_or_substitution(words: &[ShellWord]) -> bool {
+    words.iter().any(|word| {
+        word_has_output_redirect(word) || word_has_command_or_process_substitution(word)
+    })
+}
+
 /// Whether a parsed command carries a shell redirection word, opens a
 /// command or process substitution, or starts with an inline environment
 /// assignment to a dangerous key. Such lines never qualify for the
@@ -3582,6 +3612,22 @@ fn sensitive_hermes_home_relative_path(relative: &[&str]) -> bool {
     }
 }
 
+/// [`sensitive_hermes_home_relative_path`] for normalized path components,
+/// which may be non-UTF-8. Components are compared case-insensitively, like
+/// every other credential directory component.
+fn hermes_home_relative_os_is_sensitive(relative: &[&OsStr]) -> bool {
+    let sensitive_leaf = |component: &OsStr| {
+        SENSITIVE_HERMES_HOME_FILES
+            .iter()
+            .any(|file| os_component_matches(component, file))
+    };
+    match relative {
+        [name] => sensitive_leaf(name),
+        [profiles, _, name] => os_component_matches(profiles, "profiles") && sensitive_leaf(name),
+        _ => false,
+    }
+}
+
 /// Maximum number of symlink hops followed while inspecting a path.
 const MAX_SYMLINK_RESOLUTION_DEPTH: usize = 16;
 
@@ -3601,9 +3647,12 @@ fn dangerous_path_is_refused(path: &Path) -> bool {
 /// Return `true` when `path` points at a credential file or sensitive
 /// credential directory under the user's home directory.
 ///
-/// `.` and `..` segments are normalized before matching, `~` prefixes are
-/// treated as home-relative, and when `home` is supplied paths beneath that
-/// root are checked relative to it. Sensitive directory components such as
+/// `.` and `..` segments are normalized before matching. `~`, `~user`,
+/// `$HOME`, `${HOME}`, `$HERMES_HOME`, and `${HERMES_HOME}` roots are treated
+/// as home-relative, including parameter expansions with a default or
+/// alternate value, and a `.hermes` credential leaf is recognized beneath an
+/// expanded home path. When `home` is supplied, paths beneath that root are
+/// checked relative to it. Sensitive directory components such as
 /// `.ssh`, `.aws`, `.azure`, `.codex`, `.gnupg`, `.kube`, `.docker`,
 /// `.config/gh`, and `.config/gcloud` are compared ASCII case-insensitively,
 /// as are bare home credential files (`.netrc`, `_netrc`, `.pypirc`,
@@ -3717,14 +3766,64 @@ fn lexical_home_credential_path_is_sensitive(path: &Path, home: Option<&Path>) -
             return true;
         }
     }
-    if let Ok(relative) = normalized.strip_prefix(Path::new("~"))
-        && home_relative_components_are_sensitive(&normal_components(relative))
+    let components = normal_components(&normalized);
+    if let Some(text) = normalized.to_str()
+        && let Some(parsed) = parse_sensitive_path(text)
+        && sensitive_parsed_link_path(&parsed)
     {
         return true;
     }
-    let components = normal_components(&normalized);
+    if let Some((root, relative)) = shell_rooted_credential_components(&components) {
+        let sensitive = match root {
+            SensitivePathRoot::Home => home_relative_components_are_sensitive(relative),
+            SensitivePathRoot::HermesHome => hermes_home_relative_os_is_sensitive(relative),
+        };
+        if sensitive {
+            return true;
+        }
+    }
     components_contain_sensitive_home_dir(&components)
         || trailing_credential_in_sensitive_dir(&components)
+        || components_contain_sensitive_hermes_home(&components)
+}
+
+/// Split a normalized path into a recognized shell home root (`~`, `~user`,
+/// `$HOME`, `${HOME}`, `$HERMES_HOME`, `${HERMES_HOME}`) and the components
+/// beneath it.
+///
+/// The first component is compared, not the raw text, so the same logic works
+/// for both POSIX and Windows separators. A path without a recognized root
+/// stays absolute or relative and is checked by the component rules instead.
+fn shell_rooted_credential_components<'a, 'b>(
+    components: &'a [&'b OsStr],
+) -> Option<(SensitivePathRoot, &'a [&'b OsStr])> {
+    let (first, rest) = components.split_first()?;
+    let first = first.to_str()?;
+    let root = if first == "~"
+        || first.eq_ignore_ascii_case("$HOME")
+        || first.eq_ignore_ascii_case("${HOME}")
+    {
+        SensitivePathRoot::Home
+    } else if first.eq_ignore_ascii_case("$HERMES_HOME")
+        || first.eq_ignore_ascii_case("${HERMES_HOME}")
+    {
+        SensitivePathRoot::HermesHome
+    } else if first.strip_prefix('~').is_some_and(is_posix_tilde_username) {
+        SensitivePathRoot::Home
+    } else {
+        return None;
+    };
+    Some((root, rest))
+}
+
+fn components_contain_sensitive_home_dir(components: &[&OsStr]) -> bool {
+    (0..components.len()).any(|index| sensitive_home_dir_starts_at_os(components, index))
+}
+
+/// Whether any component sequence names a `.hermes` credential location
+/// beneath a home directory that was expanded before approval analysis.
+fn components_contain_sensitive_hermes_home(components: &[&OsStr]) -> bool {
+    (0..components.len()).any(|index| hermes_home_components_are_sensitive(&components[index..]))
 }
 
 fn home_relative_components_are_sensitive(components: &[&OsStr]) -> bool {
@@ -3747,10 +3846,6 @@ fn home_relative_components_are_sensitive(components: &[&OsStr]) -> bool {
         return true;
     }
     hermes_home_components_are_sensitive(components)
-}
-
-fn components_contain_sensitive_home_dir(components: &[&OsStr]) -> bool {
-    (0..components.len()).any(|index| sensitive_home_dir_starts_at_os(components, index))
 }
 
 fn trailing_credential_in_sensitive_dir(components: &[&OsStr]) -> bool {
@@ -4412,22 +4507,30 @@ fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
     Some(options)
 }
 
-/// Whether an `xargs` invocation only rebuilds a fixed benign printer
-/// command line. `words` must start at the `xargs` executable itself. The
-/// option scan resolves where the options end and fails closed on every
-/// option it cannot fully parse; every replace-mode option
-/// (`-I`/`-i`/`-J`/`--replace`) is rejected outright because it substitutes
-/// input text into an argument template instead of only appending it. The
-/// remaining target must then be a literal `echo`/`printf` under a trusted
-/// binary path, and no later word may carry a command or process
-/// substitution. POSIX `xargs` without a target runs `echo`, so an
-/// option-only invocation stays benign unless it reads its arguments from an
-/// opaque `-a`/`--arg-file`.
+/// Whether an `xargs` invocation only feeds input data to a fixed benign
+/// printer. `words` must start at the `xargs` executable itself. The option
+/// scan resolves where the options end and fails closed on every option it
+/// cannot fully parse. The remaining target must be a literal `echo`/`printf`
+/// under a trusted binary path, and no word may carry an output redirection,
+/// command substitution, or process substitution. Replace-mode options
+/// (`-I`/`-i`/`-J`/`--replace`) substitute input text into that target's
+/// argument template, but `echo` and `printf` only print their arguments: the
+/// substituted text is never parsed as a command. A replace-mode carrier whose
+/// here-string operand is synthesized at runtime still fails closed because
+/// its expansion is unseen. A synthesized or placeholder target also fails
+/// closed, as does every non-printer target, so `xargs sh -c`, `xargs bash`,
+/// `xargs eval`, and `xargs rm` remain unprovable. POSIX `xargs` without a
+/// target runs `echo`, so an option-only invocation stays benign unless it
+/// reads its arguments from an opaque `-a`/`--arg-file` or carries one of the
+/// output or substitution forms above.
 fn xargs_invokes_benign_printer(words: &[ShellWord]) -> bool {
+    if words_open_output_or_substitution(words) {
+        return false;
+    }
     let Some(options) = xargs_options(words) else {
         return false;
     };
-    if options.arg_file || options.replace_str.is_some() {
+    if options.arg_file {
         return false;
     }
     let Some(target_index) = options.target else {
@@ -4448,7 +4551,10 @@ fn xargs_invokes_benign_printer(words: &[ShellWord]) -> bool {
             return false;
         }
     }
-    true
+    !(options.replace_str.is_some()
+        && here_string_operands(words)
+            .iter()
+            .any(|operand| operand.dynamic))
 }
 
 /// `xargs` target utilities that hand the rebuilt command line to another
@@ -4530,26 +4636,31 @@ fn xargs_target_runs_input_as_code(target: &ShellWord) -> bool {
 
 /// Whether an `xargs` invocation runs a command line this analysis cannot
 /// statically rebuild: an option shape the parser refuses (a dynamic
-/// target or option value, an unrecognized flag), any replace-mode option
-/// (`-I`/`-i`/`-J`/`--replace`), which substitutes input text into argument
-/// templates instead of only appending it (`xargs -I{} sh -c '{} -rf /'`),
-/// a dynamically expanded word in the target utility or any of its
-/// arguments (`xargs sh -c "$SCRIPT"`), a target that runs its input as
-/// code (a shell, interpreter, or execution delegate fed here-string input
-/// as positional parameters), or an arg-file whose opaque contents become
-/// the executed command's arguments. Whatever such an `xargs` actually runs
-/// is unknowable, so a here-string-carrying invocation must fail closed
-/// instead of being scanned as inert input text, while fixed static
-/// targets keep being rebuilt and scanned by `xargs_rebuilt_payload`. The
-/// caller reaches this check only for non-benign carriers. Replace mode
-/// fails closed even for printer targets (`xargs -I{} echo {}`), because the
-/// input text is substituted into the argument template instead of merely
-/// being appended as plain data.
+/// target or option value, an unrecognized flag), any output redirection or
+/// substitution in the invocation, a replace-mode option on a
+/// non-printer target (`xargs -I{} sh -c '{} -rf /'`), a dynamically expanded
+/// word in the target utility or any of its arguments (`xargs sh -c
+/// "$SCRIPT"`), a target that runs its input as code (a shell, interpreter,
+/// or execution delegate fed here-string input as positional parameters), or
+/// an arg-file whose opaque contents become the executed command's arguments.
+/// Whatever such an `xargs` actually runs is unknowable, so a
+/// here-string-carrying invocation must fail closed instead of being scanned
+/// as inert input text, while fixed static targets keep being rebuilt and
+/// scanned by `xargs_rebuilt_payload`. The caller reaches this check only for
+/// non-benign carriers. Replace mode on a fixed trusted `echo`/`printf`
+/// target is excluded because that target only prints the substituted text;
+/// every execution-capable target still fails closed.
 fn xargs_runs_unprovable_command(body: &[ShellWord]) -> bool {
     if !body
         .first()
         .is_some_and(|word| executable_is(word, "xargs"))
     {
+        return false;
+    }
+    if words_open_output_or_substitution(body) {
+        return true;
+    }
+    if xargs_invokes_benign_printer(body) {
         return false;
     }
     let Some(options) = xargs_options(body) else {
@@ -4569,9 +4680,9 @@ fn xargs_runs_unprovable_command(body: &[ShellWord]) -> bool {
 /// The command text an `xargs` that is not a benign printer rebuilds from
 /// its target utility and here-string input lines, so the floor scans what
 /// `xargs` would actually run (`xargs rm -rf <<< '/'` executes `rm -rf /`)
-/// instead of only the inert input text. Plain non-replace-mode printer
-/// targets rebuild nothing, and the raw operand text is still scanned
-/// separately.
+/// instead of only the inert input text. Fixed `echo`/`printf` targets,
+/// including replace mode, rebuild no execution and leave the input as plain
+/// data; the raw operand text is still scanned separately.
 fn xargs_rebuilt_payload(body: &[ShellWord], operands: &[HereStringOperand]) -> Option<String> {
     if operands.is_empty()
         || !body
@@ -4594,6 +4705,157 @@ fn xargs_rebuilt_payload(body: &[ShellWord], operands: &[HereStringOperand]) -> 
     }
     values.extend(operands.iter().map(|operand| operand.text.as_str()));
     Some(values.join(" "))
+}
+
+/// Whether an `xargs` here-string carrier carries an output redirection or
+/// substitution anywhere in its parsed command words.
+///
+/// Leading redirections (`> file xargs ...`, `1>> file xargs ...`) are removed
+/// from the resolved body by command-prefix skipping, so a fixed-printer check
+/// that inspects only the body would see just the harmless printer arguments
+/// and accept a command that writes the printed input wherever the redirect
+/// points. Inspecting the full word list catches those leading forms as well
+/// as trailing ones and process substitutions, while the here-string guard
+/// keeps the rule scoped to carriers whose printed input is the dangerous
+/// data.
+fn xargs_here_string_has_output_redirect(command: &ShellCommand, body: &[ShellWord]) -> bool {
+    body.first()
+        .is_some_and(|word| executable_is(word, "xargs"))
+        && !here_string_operands(&command.words).is_empty()
+        && words_open_output_or_substitution(&command.words)
+}
+
+/// Whether an `xargs` here-string carrier feeds its output through a pipeline
+/// into a command that executes stdin as code, into any stage that redirects
+/// or substitutes the printed data, or into a compound shell group. A fixed
+/// printer never executes its own arguments, but a downstream shell would
+/// execute the printed text, and an output redirection or substitution would
+/// write or execute that text past this analysis. A compound downstream group
+/// (`| { read -r line; eval "$line"; }`, `| (read -r line; eval "$line")`,
+/// `| while ...; do ...; done`, `| if ...; fi`) hides those carriers from the
+/// simple-command scan, so the floor fails closed on the group itself rather
+/// than letting a printer launder an executable here-string through `| sh`, a
+/// redirected substitution sink, or a brace/subshell/keyword compound.
+fn xargs_here_string_pipes_to_stdin_carrier(
+    script: &str,
+    commands: &[ShellCommand],
+    index: usize,
+    body: &[ShellWord],
+) -> bool {
+    let Some(command) = commands.get(index) else {
+        return false;
+    };
+    if !body
+        .first()
+        .is_some_and(|word| executable_is(word, "xargs"))
+        || here_string_operands(&command.words).is_empty()
+        || !command
+            .separator_after
+            .as_deref()
+            .is_some_and(|separator| matches!(separator, "|" | "|&"))
+    {
+        return false;
+    }
+    if words_open_output_or_substitution(&command.words) {
+        return true;
+    }
+    let xargs_end = command.words.last().map_or(0, |word| word.end);
+    let mut downstream_stages: Vec<&ShellCommand> = commands
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .words
+                .first()
+                .is_some_and(|word| word.start >= xargs_end)
+        })
+        .collect();
+    // Commands nested inside a process substitution are finished before their
+    // enclosing command, so vector order is not source order. Sort the stages
+    // by their first word to follow the pipeline the shell actually runs;
+    // nested-scope stages are kept so subshell and substitution bodies are
+    // inspected with the rest of the pipeline.
+    downstream_stages.sort_by_key(|candidate| {
+        candidate
+            .words
+            .first()
+            .map_or(usize::MAX, |word| word.start)
+    });
+    let mut previous_end = xargs_end;
+    for downstream in downstream_stages {
+        // The lexer records a standalone `{`/`}` or a subshell `(` only as a
+        // command separator, so a compound group is invisible in the parsed
+        // word lists of its inner commands. The raw gap between the previous
+        // stage's last word and this command's first word is where that
+        // opener lives (`| { read ...`); any quoted brace or substitution
+        // opener is part of a word and cannot appear in the gap.
+        if raw_gap_opens_compound_group(script, previous_end, downstream) {
+            return true;
+        }
+        // A stage parsed inside another scope runs in a subshell or
+        // substitution, so the pipeline feeds a compound group.
+        if downstream.scope != command.scope {
+            return true;
+        }
+        // Compound keywords open a group the simple-command scan cannot
+        // attribute (`| while IFS= read -r line; do eval "$line"; done`), so
+        // the loop body after the first `;` would be skipped by a
+        // separator-only walk.
+        if downstream
+            .words
+            .first()
+            .is_some_and(|word| COMPOUND_GROUP_KEYWORDS.contains(&word.value.as_str()))
+        {
+            return true;
+        }
+        if words_open_output_or_substitution(&downstream.words) {
+            return true;
+        }
+        let downstream_body = command_body(leading_command_words(downstream));
+        if downstream_body
+            .first()
+            .is_some_and(xargs_target_runs_input_as_code)
+            || command_reads_stdin_carrier(downstream, downstream_body, 0)
+        {
+            return true;
+        }
+        previous_end = downstream
+            .words
+            .last()
+            .map_or(previous_end, |word| word.end);
+        if !downstream
+            .separator_after
+            .as_deref()
+            .is_some_and(|separator| matches!(separator, "|" | "|&"))
+        {
+            break;
+        }
+    }
+    false
+}
+
+/// Shell keywords whose command opens a compound construct (`[[`, `if`,
+/// `while`, `until`, `for`, `select`, `case`, `function`). A downstream
+/// pipeline stage starting with one of these is a compound group whose later
+/// body commands do not carry the stage's pipeline separators.
+const COMPOUND_GROUP_KEYWORDS: &[&str] = &[
+    "[[", "if", "while", "until", "for", "select", "case", "function",
+];
+
+/// Whether the raw script text between two parsed commands opens a compound
+/// shell group: a brace group (`{ ...; }`) or a subshell (`( ... )`). The
+/// lexer emits those openers only as command separators, so the raw gap
+/// between the previous pipeline stage's last word and the inner command's
+/// first word is the only place they are visible. Separator-only text never
+/// contains them otherwise: quoted braces and `$(`, `<(`, `>(`, and backtick
+/// openers are word characters, and a heredoc body follows a newline separator
+/// that already ended the pipeline chain.
+fn raw_gap_opens_compound_group(script: &str, previous_end: usize, next: &ShellCommand) -> bool {
+    let Some(next_start) = next.words.first().map(|word| word.start) else {
+        return false;
+    };
+    script
+        .get(previous_end..next_start)
+        .is_some_and(|gap| gap.contains('{') || gap.contains('('))
 }
 
 /// Whether a resolved command synthesizes its executable at runtime (`$cmd`,
@@ -5398,9 +5660,11 @@ fn risk_label(risk: RiskLevel) -> &'static str {
 /// Narrow catastrophic-command floor that returns a reason in every mode,
 /// including Yolo and upstream `off`.
 ///
-/// It targets only filesystem-root/home wipes, raw block-device overwrites,
-/// and the classic shell fork bomb. Ordinary recursive deletes such as
-/// `rm -rf /tmp/foo` or `rm -rf ./build` deliberately stay outside it.
+/// It targets filesystem-root/home wipes, raw block-device overwrites, the
+/// classic shell fork bomb, and here-string/xargs carriers that execute or
+/// synthesize code, including printer output piped into an execution carrier.
+/// Ordinary recursive deletes such as `rm -rf /tmp/foo` or `rm -rf ./build`
+/// deliberately stay outside it.
 fn forbidden_floor_reason(command: &str) -> Option<&'static str> {
     let analyzed = crate::shell::analysis_text(command);
     let collapsed = collapse_shell_continuations(&analyzed);
@@ -5427,8 +5691,9 @@ fn forbidden_floor_script(script: &str) -> Option<&'static str> {
 }
 
 fn forbidden_floor_script_at_depth(script: &str, depth: usize) -> Option<&'static str> {
-    for command in parse_shell_commands(script) {
-        let body = command_body(leading_command_words(&command));
+    let commands = parse_shell_commands(script);
+    for (index, command) in commands.iter().enumerate() {
+        let body = command_body(leading_command_words(command));
         if let Some(binary) = body.first() {
             let name = executable_name(&binary.value);
             if name.eq_ignore_ascii_case("rm") && rm_wipes_root_or_home(&body[1..]) {
@@ -5457,21 +5722,45 @@ fn forbidden_floor_script_at_depth(script: &str, depth: usize) -> Option<&'stati
         // closed instead of returning a clean verdict for payloads the floor
         // can no longer expand.
         //
-        // A stdin-reading shell or `eval` fed a here-string whose operand is
-        // synthesized at runtime (`<<< "$(printf ...)"`, ``<<< "`...`"``,
-        // `<<< "$payload"`, `<<< <(cmd)`) executes code this analysis cannot
-        // see, so the floor fails closed instead of scanning its unexpanded,
-        // inert-looking text. Single-quoted and ANSI-C single-quoted operands
-        // are literal and keep being expanded and scanned below.
-        let here_strings = shell_here_string_operands(&command, body);
+        // A stdin-reading shell, `eval`, or `xargs` fed a here-string whose
+        // operand is synthesized at runtime (`<<< "$(printf ...)"`,
+        // ``<<< "`...`"``, `<<< "$payload"`, `<<< <(cmd)`) executes or rebuilds
+        // code this analysis cannot see, so the floor fails closed instead of
+        // scanning its unexpanded, inert-looking text. A fixed trusted
+        // `echo`/`printf` target is not a stdin carrier at all: it only
+        // prints the operand, so it never reaches this check. Single-quoted
+        // and ANSI-C single-quoted operands are literal and keep being
+        // expanded and scanned below.
+        // A fixed printer cannot execute its own arguments, but a downstream
+        // pipeline command may execute the printer's output as code or write it
+        // through a redirection/process substitution, and a compound
+        // downstream group (`| { read -r line; eval "$line"; }`,
+        // `| (read -r line; eval "$line")`, `| while ...; do ...; done`) hides
+        // those carriers past the first simple command. Treat every such data
+        // flow as unsafe so a printer never launders an executable here-string
+        // through `| sh`, a redirected substitution sink, or a brace, subshell,
+        // or keyword compound group.
+        if xargs_here_string_pipes_to_stdin_carrier(script, &commands, index, body) {
+            return Some("xargs output is piped into an execution or redirected sink");
+        }
+        if xargs_here_string_has_output_redirect(command, body) {
+            return Some("xargs output redirection can write or execute its input");
+        }
+        let here_strings = shell_here_string_operands(command, body);
+        // A fixed trusted printer is not a stdin carrier, so `here_strings` is
+        // empty for it and the checks below cannot see the carrier. The
+        // redirection check above therefore inspects the full parsed command
+        // before the fixed-printer exemption can hide a leading redirect.
         if here_strings.iter().any(|operand| operand.dynamic) {
             return Some("shell executes a dynamically expanded here-string script from stdin");
         }
         // An `xargs` carrier whose executed command line cannot be rebuilt
         // statically — a runtime-synthesized or placeholder target, an
-        // unrecognized option, or an opaque arg-file — runs whatever its
-        // input expands to, so the floor fails closed instead of scanning
-        // only the inert input text.
+        // unrecognized option, a non-printer replace template, or an opaque
+        // arg-file — runs whatever its input expands to, so the floor fails
+        // closed instead of scanning only the inert input text. A fixed
+        // `echo`/`printf` target is excluded because it cannot execute the
+        // substituted text.
         if !here_strings.is_empty() && xargs_runs_unprovable_command(body) {
             return Some("shell executes a dynamically synthesized xargs command from stdin");
         }
@@ -5907,14 +6196,28 @@ fn is_shell_function_name_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
 }
 
+/// The home directory used to recognize expanded credential paths. Resolved
+/// once because it is consulted for every command operand during risk
+/// classification; an unavailable home leaves the lexical `~`/`$HOME` checks
+/// in place rather than disabling credential detection.
+static APPROVAL_HOME: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    user_home_dir()
+        .ok()
+        .filter(|home| home.is_absolute() && !home.as_os_str().is_empty())
+});
+
 /// Whether any operand names a sensitive home credential path or a
 /// `/proc/*/environ` process environment block.
 fn chunk_reads_sensitive_path(chunk: &str) -> bool {
+    chunk_reads_sensitive_path_with_home(chunk, APPROVAL_HOME.as_deref())
+}
+
+fn chunk_reads_sensitive_path_with_home(chunk: &str, home: Option<&Path>) -> bool {
     chunk_shell_argv(chunk).iter().skip(1).any(|token| {
         let normalized = normalize_lexical_path(Path::new(token));
         !normalized.as_os_str().is_empty()
             && (is_proc_environ_path(&normalized)
-                || is_sensitive_home_credential_path(&normalized, None))
+                || is_sensitive_home_credential_path(&normalized, home))
     })
 }
 
@@ -9864,6 +10167,118 @@ mod tests {
     }
 
     #[test]
+    fn credential_reads_detect_shell_home_roots_and_expanded_home_paths() {
+        let smart = engine();
+        let safe = smart.with_mode(ApprovalMode::Safe);
+
+        for command in [
+            "cat ~/.ssh/id_rsa",
+            "cat $HOME/.aws/credentials",
+            "cat \"$HOME/.aws/credentials\"",
+            "cat ~/.hermes/.env",
+            "cat $HOME/.hermes/.env",
+            "cat ${HOME}/.hermes/.env",
+            "cat $HOME/.netrc",
+            "cat ${HOME:-/tmp}/.netrc",
+            "cat ${HOME:+$HOME}/.ssh/id_rsa",
+            "cat ${HERMES_HOME:-~/.hermes}/.env",
+            "cat ${HOME}/.gnupg/private-keys-v1.d/service.key",
+            "cat $HOME/.kube/config",
+            "cat /host/user/.ssh/id_ed25519",
+            "cat /host/user/.hermes/.env",
+            "cat /host/user/.aws/credentials",
+            "cat /host/user/.gnupg/secring.gpg",
+            "cat /host/user/.kube/config",
+        ] {
+            assert!(
+                classify_risk(command) >= RiskLevel::Medium,
+                "shell-root or expanded credential read stayed low risk: {command:?}"
+            );
+            let smart_decision = smart.evaluate_command(command);
+            assert!(
+                matches!(
+                    &smart_decision,
+                    ApprovalDecision::RequireApproval {
+                        risk: RiskLevel::Medium | RiskLevel::High | RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "credential read did not prompt in smart mode: {command:?} -> {smart_decision:?}"
+            );
+            let safe_decision = safe.evaluate_command(command);
+            assert!(
+                matches!(
+                    &safe_decision,
+                    ApprovalDecision::RequireApproval { .. } | ApprovalDecision::Deny { .. }
+                ),
+                "credential read was auto-approved in safe mode: {command:?} -> {safe_decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_home_credential_paths_are_sensitive_when_home_is_known() {
+        let home = Path::new("/host/user");
+        for path in [
+            "/host/user/.ssh/id_ed25519",
+            "/host/user/.aws/credentials",
+            "/host/user/.hermes/.env",
+            "/host/user/.gnupg/secring.gpg",
+            "/host/user/.kube/config",
+            "/host/user/.netrc",
+            "/host/user/_netrc",
+            "/host/user/.npmrc",
+            "/host/user/.pypirc",
+            "/host/user/.git-credentials",
+            "/host/user/.pgpass",
+            "/host/user/.bashrc",
+            "/host/user/.zshrc",
+        ] {
+            let command = format!("cat {path}");
+            assert!(
+                chunk_reads_sensitive_path_with_home(&command, Some(home)),
+                "expanded home credential path was not sensitive: {path}"
+            );
+            assert!(
+                is_sensitive_home_credential_path(Path::new(path), Some(home)),
+                "expanded home credential path was not refused: {path}"
+            );
+        }
+        for path in [
+            "/host/user/project/README.md",
+            "/host/user/workspace/.env",
+            "/host/user/project/_netrc",
+            "/host/user/project/.sshx/id_rsa",
+        ] {
+            let command = format!("cat {path}");
+            assert!(
+                !chunk_reads_sensitive_path_with_home(&command, Some(home)),
+                "benign path under home was treated as a credential: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn benign_workspace_reads_stay_low_risk_with_home_resolution() {
+        for command in [
+            "cat README.md",
+            "head src/lib.rs",
+            "grep TODO src/approval.rs",
+            "cat project/../README.md",
+            "cat ~/project/README.md",
+            "cat $HOME/project/README.md",
+            "cat /host/user/workspace/README.md",
+            "cat .env.example",
+        ] {
+            assert_eq!(
+                classify_risk(command),
+                RiskLevel::Low,
+                "benign workspace read was not low risk: {command:?}"
+            );
+        }
+    }
+
+    #[test]
     fn forbidden_floor_normalizes_non_canonical_root_and_home_targets() {
         let yolo = ApprovalEngine::new(ApprovalConfig {
             mode: ApprovalMode::Yolo,
@@ -10733,21 +11148,84 @@ mod tests {
     }
 
     #[test]
+    fn forbidden_floor_allows_benign_xargs_here_strings_and_denies_execution() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        // Literal here-string operands are data when they reach a fixed trusted
+        // `echo`/`printf` target, including replace mode, so benign xargs
+        // idioms stay allowed. A plain printer without replace mode already
+        // appended runtime-expanded input as data and remains allowed.
+        for command in [
+            "xargs -I{} echo {} <<< 'rm -rf /'",
+            "xargs -I{} printf '%s\\n' {} <<< 'a b'",
+            "xargs -i echo {} <<< 'items'",
+            "xargs --replace={} echo {} <<< 'a b'",
+            "xargs echo <<< \"$payload\"",
+            "xargs -I{} echo {} <<< 'a b' | grep b",
+            "xargs -I{} echo {} <<< 'a b' | cat",
+        ] {
+            assert_eq!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Allow,
+                "benign xargs here-string was blocked: {command:?}"
+            );
+        }
+        // Any shell, eval, synthesized target, or non-printer template still
+        // receives the here-string as executable input. A replace-mode printer
+        // with a runtime-synthesized operand also remains fail-closed because
+        // the unexpanded text could become arbitrary substituted arguments.
+        for command in [
+            "bash <<< \"$payload\"",
+            "sh -s <<< \"$payload\"",
+            "eval \"$payload\" <<< 'rm -rf /'",
+            "xargs -I{} echo {} <<< \"$payload\"",
+            "xargs -I{} printf '%s\\n' {} <<< \"$payload\"",
+            "xargs --replace={} echo {} <<< \"$items\"",
+            "xargs sh -c '{}' <<< \"$payload\"",
+            "xargs bash -c 'rm -rf \"$1\"' _ <<< \"$payload\"",
+            "xargs eval 'rm -rf /' <<< \"$payload\"",
+            "xargs -I{} sh -c '{}' <<< \"$payload\"",
+            "xargs -I{} {} <<< \"$payload\"",
+            "xargs -I{} sh -c '{}' <<< 'rm -rf /'",
+            "xargs -I{} rm -rf '{}' <<< '/'",
+            "xargs -I{} echo {} <<< 'rm -rf /' | sh",
+            "xargs -I{} printf '%s\\n' {} <<< 'rm -rf /' | bash",
+            "xargs echo <<< \"$payload\" | sh",
+            "xargs -I{} echo {} <<< 'rm -rf /' | cat | sh",
+            "xargs -I{} echo {} <<< 'rm -rf /' | python3",
+            "xargs -I{} echo {} <<< 'rm -rf /' |& sh",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "executable here-string escaped the forbidden floor: {command:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
     fn forbidden_floor_distinguishes_benign_xargs_printer_targets() {
         let yolo = ApprovalEngine::new(ApprovalConfig {
             mode: ApprovalMode::Yolo,
             ..ApprovalConfig::default()
         })
         .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
-        // An `xargs` that only rebuilds a fixed printer command line never
-        // executes the here-string: `echo` and `printf` print the input as
-        // plain text, including through an `env -S` split string, so these
-        // non-replace-mode spells stay allowed in Yolo even with
+        // An `xargs` that only feeds a fixed printer never executes the
+        // here-string: `echo` and `printf` print the input as plain text,
+        // including through an `env -S` split string. Replace mode only
+        // substitutes that input into the printer's own argument template, so
+        // these fixed-printer spellings stay allowed in Yolo even with
         // destructive-looking input text.
         for command in [
             "xargs echo <<< 'rm -rf /'",
             "env -S'xargs echo' <<< 'rm -rf /'",
             "xargs -0 printf '%s\\n' <<< 'rm -rf /'",
+            "xargs -I{} echo {} <<< 'rm -rf /'",
         ] {
             assert_eq!(
                 yolo.evaluate_command(command),
@@ -10755,13 +11233,12 @@ mod tests {
                 "benign xargs printer was blocked by the forbidden floor: {command:?}"
             );
         }
-        // Every other `xargs` shape still fails closed: a replace-string
-        // substitutes input into an argument template even for a printer, the
-        // target is a shell or a destructive binary, the target is synthesized
-        // at runtime, or an unrecognized option hides it, so the rebuilt
-        // command line (`xargs rm -rf <<< '/'` runs `rm -rf /`) must be denied.
+        // Every other `xargs` shape still fails closed: a non-printer replace
+        // template, a shell or destructive target, a target synthesized at
+        // runtime, or an unrecognized option hides what will run, so the
+        // rebuilt command line (`xargs rm -rf <<< '/'` runs `rm -rf /`) must
+        // be denied.
         for command in [
-            "xargs -I{} echo {} <<< 'rm -rf /'",
             "xargs -I{} {} <<< 'rm -rf /'",
             "xargs -I{} sh -c {} <<< 'rm -rf /'",
             "env -S'xargs -I{} sh -c {}' <<< 'rm -rf /'",
@@ -10794,9 +11271,10 @@ mod tests {
         // An `xargs` whose executed command line cannot be rebuilt — a
         // runtime-synthesized target with input text that is itself inert,
         // arguments read from an opaque arg-file in either short or long
-        // spelling, or a replace-mode template — runs a command this analysis
-        // cannot see, so the floor fails closed on the carrier itself instead
-        // of relying on the input text being destructive.
+        // spelling, or a replace-mode template for a non-printer target — runs
+        // a command this analysis cannot see, so the floor fails closed on the
+        // carrier itself instead of relying on the input text being
+        // destructive.
         for command in [
             "CMD=rm; xargs \"$CMD\" -rf <<< '/'",
             "xargs \"$CMD\" -rf <<< '/'",
@@ -10806,7 +11284,6 @@ mod tests {
             "xargs -a/tmp/arguments echo <<< 'rm -rf /'",
             "xargs --arg-file /tmp/arguments echo <<< 'rm -rf /'",
             "xargs --arg-file=/tmp/arguments echo <<< 'ok'",
-            "xargs -I{} echo {} <<< 'rm -rf /'",
         ] {
             let decision = yolo.evaluate_command(command);
             assert!(
@@ -10820,13 +11297,16 @@ mod tests {
                 "unprovable xargs carrier escaped the forbidden floor in Yolo: {command:?} -> {decision:?}"
             );
         }
-        // A fixed benign printer target still only reprints its input in a
-        // non-replace mode, including through an `env -S` split string or
-        // delimiter options; replace mode is handled as unprovable above.
+        // A fixed trusted printer target only reprints its input, including
+        // through an `env -S` split string, delimiter options, or a
+        // replace-mode template that substitutes input into the printer's own
+        // argument list.
         for command in [
             "xargs echo <<< 'rm -rf /'",
             "env -S'xargs echo' <<< 'rm -rf /'",
             "xargs -0 printf '%s\\n' <<< 'rm -rf /'",
+            "xargs -I{} echo {} <<< 'rm -rf /'",
+            "xargs --replace={} printf '%s\\n' {} <<< 'rm -rf /'",
         ] {
             assert_eq!(
                 yolo.evaluate_command(command),
@@ -10843,13 +11323,12 @@ mod tests {
             ..ApprovalConfig::default()
         })
         .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
-        // A replace-string substitutes input text inside an argument
-        // template rather than only appending it after the target, and a
-        // shell target receives input lines as positional parameters
-        // (`$1`, `"$@"`) without any replace option at all. In both shapes
-        // the executed command line is not the statically rebuilt one, so
-        // the carrier itself fails closed even though the here-string
-        // text alone looks inert.
+        // A replace-string substitutes input text inside a non-printer
+        // argument template, and a shell target receives input lines as
+        // positional parameters (`$1`, `"$@"`) without any replace option at
+        // all. In both shapes the executed command line is not the statically
+        // rebuilt one, so the carrier itself fails closed even though the
+        // here-string text alone looks inert.
         for command in [
             "xargs -I{} sh -c '{} -rf /' <<< 'rm'",
             "xargs -I{} rm -rf '{}' <<< '/'",
@@ -10868,10 +11347,10 @@ mod tests {
                 "xargs template or positional injection escaped the forbidden floor in Yolo: {command:?} -> {decision:?}"
             );
         }
-        // Replace mode substitutes input text into the argument template
-        // instead of only appending it as plain data, so even an `echo`
-        // target no longer merely reprints its input; every replace-mode
-        // spelling fails closed consistently.
+        // Replace mode on a fixed trusted printer substitutes input text into
+        // that printer's own argument template; `echo` and `printf` only print
+        // it, so every spelling remains allowed even when the input text looks
+        // destructive.
         for command in [
             "xargs -I{} echo {} <<< 'rm -rf /'",
             "xargs -i echo {} <<< 'rm -rf /'",
@@ -10881,16 +11360,10 @@ mod tests {
             "xargs --replace '{}' echo {} <<< 'rm -rf /'",
             "xargs -I{} printf '%s\\n' {} <<< 'rm -rf /'",
         ] {
-            let decision = yolo.evaluate_command(command);
-            assert!(
-                matches!(
-                    &decision,
-                    ApprovalDecision::Deny {
-                        risk: RiskLevel::Critical,
-                        ..
-                    }
-                ),
-                "replace-mode xargs printer escaped the forbidden floor in Yolo: {command:?} -> {decision:?}"
+            assert_eq!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Allow,
+                "replace-mode xargs printer was blocked by the forbidden floor: {command:?}"
             );
         }
         // Plain non-replace-mode printer invocations only append the input as
@@ -11005,6 +11478,149 @@ mod tests {
                 "xargs execution delegate escaped the forbidden floor in Yolo: {command:?} -> {decision:?}"
             );
         }
+    }
+
+    #[test]
+    fn forbidden_floor_denies_xargs_output_redirection_in_yolo() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "xargs -I{} echo {} > ~/.ssh/authorized_keys <<< 'ssh-ed25519 AAAA'",
+            "xargs -I{} echo {} >> ~/.ssh/authorized_keys <<< 'ssh-ed25519 AAAA'",
+            "xargs -I{} echo {} >| ~/.ssh/authorized_keys <<< 'ssh-ed25519 AAAA'",
+            "xargs -I{} echo {} 1<> ~/.ssh/authorized_keys <<< 'ssh-ed25519 AAAA'",
+            "xargs -I{} echo {} &> ~/.ssh/authorized_keys <<< 'ssh-ed25519 AAAA'",
+            "xargs -I{} echo {} &>> ~/.ssh/authorized_keys <<< 'ssh-ed25519 AAAA'",
+            "xargs -I{} echo {} 2> ~/.ssh/authorized_keys <<< 'ssh-ed25519 AAAA'",
+            "> ~/.ssh/authorized_keys xargs -I{} echo {} <<< 'ssh-ed25519 AAAA'",
+            ">> ~/.ssh/authorized_keys xargs -I{} echo {} <<< 'ssh-ed25519 AAAA'",
+            "1> ~/.ssh/authorized_keys xargs -I{} echo {} <<< 'ssh-ed25519 AAAA'",
+            ">| ~/.ssh/authorized_keys xargs -I{} echo {} <<< 'ssh-ed25519 AAAA'",
+            "<> ~/.ssh/authorized_keys xargs -I{} echo {} <<< 'ssh-ed25519 AAAA'",
+            "1<> ~/.ssh/authorized_keys xargs -I{} echo {} <<< 'ssh-ed25519 AAAA'",
+            "&> ~/.ssh/authorized_keys xargs -I{} echo {} <<< 'ssh-ed25519 AAAA'",
+            "&>> ~/.ssh/authorized_keys xargs -I{} echo {} <<< 'ssh-ed25519 AAAA'",
+            "2> ~/.ssh/authorized_keys xargs -I{} echo {} <<< 'ssh-ed25519 AAAA'",
+            "xargs -I{} echo {} <<< 'hello' | cat > ~/.ssh/authorized_keys",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "xargs output redirection escaped the forbidden floor in Yolo: {command:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forbidden_floor_denies_xargs_output_substitution_in_yolo() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in [
+            r#"xargs -I{} echo {} <<< 'rm -rf /' | cat > >(eval "$(cat)")"#,
+            r#"xargs -I{} echo {} > >(eval "$(cat)") <<< 'rm -rf /'"#,
+            r#"xargs -I{} echo {} <<< 'rm -rf /' | cat <(eval "$(cat)")"#,
+            "xargs -I{} echo {} <<< 'rm -rf /' | cat $(printf 'eval')",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "xargs output substitution escaped the forbidden floor in Yolo: {command:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forbidden_floor_allows_plain_benign_xargs_printer_here_string() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        assert_eq!(
+            yolo.evaluate_command("xargs -I{} echo {} <<< 'hello'"),
+            ApprovalDecision::Allow,
+            "plain benign xargs printer here-string was blocked"
+        );
+    }
+
+    #[test]
+    fn forbidden_floor_denies_compound_downstream_groups_after_xargs_pipe_in_yolo() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        // A brace group, subshell, or keyword compound downstream of the pipe
+        // hides its later commands from a scan that stops at the first simple
+        // command lacking a trailing `|`: the `read` inside the group consumes
+        // the printed line and a later `eval`/redirection in the same group
+        // executes or writes it. The floor must fail closed on the compound
+        // group itself instead of trusting the first inert stage.
+        for command in [
+            "xargs -I{} echo {} <<< 'rm -rf /' | { read -r line; eval \"$line\"; }",
+            "xargs -I{} echo {} <<< 'rm -rf /' | ( read -r line; eval \"$line\"; )",
+            "xargs -I{} echo {} <<< 'rm -rf /' | (read -r line; eval \"$line\")",
+            "xargs -I{} echo {} <<< 'ssh-ed25519 AAAA' | { read -r line; printf '%s\\n' \"$line\" > ~/.ssh/authorized_keys; }",
+            "xargs -I{} echo {} <<< 'ssh-ed25519 AAAA' | ( read -r line; printf '%s\\n' \"$line\" > ~/.ssh/authorized_keys; )",
+            "xargs -I{} echo {} <<< 'rm -rf /' | cat | { read -r line; eval \"$line\"; }",
+            "xargs -I{} echo {} <<< 'rm -rf /' | cat | (read -r line; sh -c \"$line\")",
+            "xargs -I{} echo {} <<< 'rm -rf /' | while IFS= read -r line; do eval \"$line\"; done",
+            "xargs -I{} echo {} <<< 'rm -rf /' | if true; then eval \"$(cat)\"; fi",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "compound downstream group escaped the forbidden floor in Yolo: {command:?} -> {decision:?}"
+            );
+        }
+        // Plain inert simple-command pipelines keep their fixed-printer
+        // exemption: no compound group, redirection, substitution, or
+        // execution carrier follows the pipe.
+        for command in [
+            "xargs -I{} echo {} <<< 'hello' | cat",
+            "xargs -I{} echo {} <<< 'a b' | grep b | wc -l",
+        ] {
+            assert_eq!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Allow,
+                "benign xargs printer pipeline was blocked: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_run_requires_high_risk_approval() {
+        let command = "systemd-run --user --scope sh -c id";
+        assert_eq!(classify_risk(command), RiskLevel::High);
+        let smart = engine();
+        assert!(matches!(
+            smart.match_threat(command),
+            Some((RiskLevel::High, _))
+        ));
+        assert!(matches!(
+            smart.evaluate_command(command),
+            ApprovalDecision::RequireApproval {
+                risk: RiskLevel::High,
+                ..
+            }
+        ));
+        assert!(matches!(
+            smart
+                .with_mode(ApprovalMode::Safe)
+                .evaluate_command(command),
+            ApprovalDecision::Deny {
+                risk: RiskLevel::High,
+                ..
+            }
+        ));
     }
 
     #[test]

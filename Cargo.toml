@@ -24,10 +24,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
-# TODO(owner):repo-slug: this still names the tracked upstream repository;
-# replace it with this port's own repository URL once the final repository
-# slug is approved (see docs/OWNER_ACTIONS.md). Keep cargo parsing intact.
-repository = "https://github.com/NousResearch/hermes-agent"
+repository = "https://github.com/madronis/mad-hermes"
 authors = ["Hermes Agent contributors"]
 publish = false
 description = "An unofficial Rust port of Hermes Agent: agent runtime, HTTP/WebSocket gateway, and terminal UI"

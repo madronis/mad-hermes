@@ -134,6 +134,15 @@ const MAX_SUBMODULE_SCAN_DEPTH: usize = 64;
 #[cfg(unix)]
 const MAX_SUBMODULE_SCAN_ENTRIES: usize = 100_000;
 
+/// Arguments for the non-forced `git status` cleanliness probe.
+///
+/// `--ignore-submodules=all` is security-critical: `none` makes `git status`
+/// descend into every initialized submodule and read its `.git/config` and
+/// attributes, which can run an fsmonitor hook or filter driver. The probe
+/// must only ever inspect the linked worktree's own index and tracked files.
+const SHADOW_WORKTREE_CLEAN_STATUS_ARGS: &[&str] =
+    &["status", "--porcelain", "--ignore-submodules=all"];
+
 /// Maximum depth of a worktree metadata tree removed through pinned directory
 /// descriptors.
 #[cfg(unix)]
@@ -1736,8 +1745,13 @@ impl WorktreeManager {
     /// The non-forced cleanliness check runs inside the same private shadow
     /// `GIT_DIR` as `create`/`archive_diff` (synthesized clean `config` and
     /// non-executable attributes override), so proving a worktree clean never
-    /// executes anything from the repository's own configuration. A dirty
-    /// worktree is rejected with the same message `git worktree remove`
+    /// executes anything from the repository's own configuration. The probe
+    /// also passes `--ignore-submodules=all`, so it never descends into or
+    /// reads the configuration of an initialized submodule under any
+    /// preflight/probe interleaving. A descriptor-pinned submodule refusal runs
+    /// before that probe as a fast fail, and the authoritative
+    /// descriptor-pinned refusal runs again immediately before deletion. A
+    /// dirty worktree is rejected with the same message `git worktree remove`
     /// produces. Removal itself is pure
     /// filesystem work against the registry-resolved checkout path and its
     /// verified linked metadata, so no Git subprocess ever opens the real
@@ -1766,6 +1780,13 @@ impl WorktreeManager {
             let wt_str = wt_path.to_str().ok_or_else(|| {
                 HermesError::Validation("worktree path must be valid UTF-8".to_owned())
             })?;
+
+            // Refuse an initialized submodule before the cleanliness probe, so
+            // a pathname race cannot make the probe the first submodule-aware
+            // step. The authoritative descriptor-pinned scan runs again inside
+            // `remove_worktree_on_disk` immediately before anything is
+            // deleted.
+            refuse_initialized_submodule_preflight(&wt_path).await?;
 
             if !force {
                 let clean = shadow_worktree_is_clean(&wt_path).await?;
@@ -4013,22 +4034,48 @@ async fn run_shadow_diff(wt_path: &Path) -> HermesResult<String> {
 
 /// Prove the worktree at `wt_path` is clean through the shadow `GIT_DIR`.
 ///
-/// `git status --porcelain --ignore-submodules=none` runs with `GIT_DIR`
+/// `git status --porcelain --ignore-submodules=all` runs with `GIT_DIR`
 /// pinned to a linked shadow and `GIT_WORK_TREE` at the checkout, so deciding
 /// whether a worktree is clean never opens the repository's own `config` or
-/// `info/attributes` at all. Any Git failure propagates: if cleanliness
-/// cannot be proven, removal must not proceed.
+/// `info/attributes`, and never descends into a submodule's. `all` is
+/// deliberately stronger than `none`: a submodule can be initialized between a
+/// pathname preflight and this probe, and `none` would make Git read that
+/// submodule's `.git/config`, where an fsmonitor hook or filter driver can
+/// execute. Any Git failure propagates: if cleanliness cannot be proven,
+/// removal must not proceed.
 async fn shadow_worktree_is_clean(wt_path: &Path) -> HermesResult<bool> {
     let git_dir = worktree_git_dir(wt_path)?;
     let shadow = ShadowGitDir::for_worktree(wt_path)?;
     let status = shadow
-        .run_linked(
-            &git_dir,
-            wt_path,
-            &["status", "--porcelain", "--ignore-submodules=none"],
-        )
+        .run_linked(&git_dir, wt_path, SHADOW_WORKTREE_CLEAN_STATUS_ARGS)
         .await?;
     Ok(status.trim().is_empty())
+}
+
+/// Refuse an initialized submodule before the non-forced cleanliness probe.
+///
+/// This is a fast-fail preflight: it opens the checkout with `O_DIRECTORY |
+/// O_NOFOLLOW` and walks it through descriptor-relative `openat`/`statat`
+/// calls, so the decision is pinned to directory identities rather than
+/// re-traversed pathnames. It is not the security boundary by itself, because
+/// a submodule can be initialized immediately afterwards; the authoritative
+/// descriptor-pinned scan runs again inside [`remove_linked_worktree_pinned`]
+/// right before deletion, and the status probe cannot read submodule
+/// configuration because it passes `--ignore-submodules=all`.
+#[cfg(unix)]
+async fn refuse_initialized_submodule_preflight(wt_path: &Path) -> HermesResult<()> {
+    let wt_path = wt_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if checkout_contains_initialized_submodule(&wt_path)? {
+            Err(submodule_worktree_error(&wt_path))
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|error| {
+        HermesError::Tool(format!("worktree submodule preflight task failed: {error}"))
+    })?
 }
 
 /// Remove the worktree checkout and its linked Git metadata without Git.
@@ -4244,7 +4291,7 @@ fn remove_linked_worktree_pinned(
     if worktree_metadata_is_locked_at(&metadata_fd)? {
         return Err(locked_worktree_error(wt_path));
     }
-    if checkout_contains_initialized_submodule(wt_path)? {
+    if checkout_contains_initialized_submodule_at(&checkout_fd, wt_path)? {
         return Err(submodule_worktree_error(wt_path));
     }
 
@@ -4334,7 +4381,7 @@ fn locked_worktree_error(wt_path: &Path) -> HermesError {
 
 #[cfg(unix)]
 fn submodule_worktree_error(wt_path: &Path) -> HermesError {
-    HermesError::Tool(format!(
+    HermesError::Security(format!(
         "git worktree remove -- {0} failed: fatal: '{0}' contains an initialized submodule; remove the submodule first",
         wt_path.display()
     ))
@@ -4343,39 +4390,112 @@ fn submodule_worktree_error(wt_path: &Path) -> HermesError {
 /// Report whether any nested directory in the checkout carries a `.git` entry,
 /// which marks an initialized submodule.
 ///
-/// The walk is bounded in both depth and entry count, never follows symlinks,
-/// and fails closed when either bound is exceeded.
+/// The checkout is opened with `O_DIRECTORY | O_NOFOLLOW` and the walk uses
+/// descriptor-relative `openat`/`statat` calls only, so a concurrent swap of a
+/// traversed directory fails closed instead of redirecting the scan through a
+/// pathname. The walk is bounded in both depth and entry count and fails closed
+/// when either bound is exceeded.
 #[cfg(unix)]
 fn checkout_contains_initialized_submodule(root: &Path) -> HermesResult<bool> {
-    let mut pending = vec![(root.to_path_buf(), 0usize)];
+    let (root_fd, _) = open_pinned_directory(root, "worktree checkout directory")?;
+    checkout_contains_initialized_submodule_at(&root_fd, root)
+}
+
+/// Descriptor-pinned implementation of
+/// [`checkout_contains_initialized_submodule`].
+///
+/// `root_fd` must already be pinned to the checkout root. Every directory is
+/// opened beneath that descriptor with `O_DIRECTORY | O_NOFOLLOW`, and each
+/// candidate's `.git` marker is inspected with `statat(...,
+/// SYMLINK_NOFOLLOW)`, so no part of the scan follows a symlink or re-resolves
+/// a pathname the caller validated.
+#[cfg(unix)]
+fn checkout_contains_initialized_submodule_at(root_fd: &File, root: &Path) -> HermesResult<bool> {
     let mut inspected = 0usize;
-    while let Some((directory, depth)) = pending.pop() {
-        if depth > MAX_SUBMODULE_SCAN_DEPTH {
+    scan_submodule_directories_at(root_fd, root, root, 0, &mut inspected)
+}
+
+/// Recursively inspect one pinned directory for an initialized submodule.
+///
+/// Descent is depth-first so the number of open descriptors stays proportional
+/// to the checkout depth, not the number of sibling directories. Every child is
+/// opened relative to its pinned parent with `O_DIRECTORY | O_NOFOLLOW`; a
+/// directory swapped for a symlink or regular file fails closed.
+#[cfg(unix)]
+fn scan_submodule_directories_at<Fd: rustix::fd::AsFd + ?Sized>(
+    directory_fd: &Fd,
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+    inspected: &mut usize,
+) -> HermesResult<bool> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
+    use rustix::io::Errno;
+
+    if depth > MAX_SUBMODULE_SCAN_DEPTH {
+        return Err(HermesError::Security(format!(
+            "worktree '{}' is nested too deeply to verify that it has no submodules",
+            root.display()
+        )));
+    }
+    let mut entries = Dir::read_from(directory_fd)
+        .map_err(|error| HermesError::Io(std::io::Error::from(error)))?;
+    while let Some(entry) = entries.read() {
+        let entry = entry.map_err(|error| HermesError::Io(std::io::Error::from(error)))?;
+        let name = entry.file_name();
+        if name.to_bytes() == b".".as_slice() || name.to_bytes() == b"..".as_slice() {
+            continue;
+        }
+        *inspected = inspected.saturating_add(1);
+        if *inspected > MAX_SUBMODULE_SCAN_ENTRIES {
             return Err(HermesError::Security(format!(
-                "worktree '{}' is nested too deeply to verify that it has no submodules",
+                "worktree '{}' has too many entries to verify that it has no submodules",
                 root.display()
             )));
         }
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            inspected = inspected.saturating_add(1);
-            if inspected > MAX_SUBMODULE_SCAN_ENTRIES {
-                return Err(HermesError::Security(format!(
-                    "worktree '{}' has too many entries to verify that it has no submodules",
-                    root.display()
-                )));
-            }
-            let file_type = entry.file_type()?;
-            if file_type.is_symlink() || !file_type.is_dir() {
-                continue;
-            }
-            let child = entry.path();
-            match std::fs::symlink_metadata(child.join(".git")) {
-                Ok(_) => return Ok(true),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            pending.push((child, depth.saturating_add(1)));
+        let file_type = match entry.file_type() {
+            FileType::Unknown => statat(directory_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map(|stat| FileType::from_raw_mode(stat.st_mode))
+                .map_err(|error| HermesError::Io(std::io::Error::from(error)))?,
+            file_type => file_type,
+        };
+        if file_type != FileType::Directory {
+            continue;
+        }
+        let entry_name = name.to_string_lossy();
+        let entry_display = directory.join(&*entry_name);
+        let child = File::from(
+            openat(
+                directory_fd,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| {
+                if error == Errno::LOOP || error == Errno::NOTDIR {
+                    HermesError::Security(format!(
+                        "worktree '{}' entry '{}' changed into a non-directory while checking for submodules",
+                        root.display(),
+                        entry_display.display()
+                    ))
+                } else {
+                    HermesError::Io(std::io::Error::from(error))
+                }
+            })?,
+        );
+        match statat(&child, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Ok(true),
+            Err(error) if error == Errno::NOENT => {}
+            Err(error) => return Err(HermesError::Io(std::io::Error::from(error))),
+        }
+        if scan_submodule_directories_at(
+            &child,
+            root,
+            &entry_display,
+            depth.saturating_add(1),
+            inspected,
+        )? {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -6017,7 +6137,8 @@ mod ownership_tests {
     }
 
     /// A checkout containing an initialized submodule (`nested/.git` as either
-    /// a file or a directory) must be refused without deleting anything.
+    /// a file or a directory) must be refused with a `Security` error for both
+    /// forced and non-forced removal, without deleting anything.
     #[cfg(unix)]
     #[tokio::test]
     async fn remove_refuses_worktree_with_initialized_submodule() {
@@ -6034,24 +6155,196 @@ mod ownership_tests {
             &target.join("nested/.git"),
             "gitdir: ../../.git/modules/nested\n",
         );
-        let error = mgr.remove("agent-task", true).await.unwrap_err();
+        for force in [false, true] {
+            let error = mgr.remove("agent-task", force).await.unwrap_err();
+            assert!(
+                matches!(error, hermes_core::HermesError::Security(_)),
+                "force={force}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("submodule"),
+                "force={force}: {error}"
+            );
+            assert!(
+                target.exists(),
+                "force={force}: submodule checkout was deleted"
+            );
+            assert!(
+                installed.exists(),
+                "force={force}: submodule metadata was deleted"
+            );
+        }
+
+        std::fs::remove_file(target.join("nested/.git")).unwrap();
+        std::fs::create_dir(target.join("nested/.git")).unwrap();
+        for force in [false, true] {
+            let error = mgr.remove("agent-task", force).await.unwrap_err();
+            assert!(
+                matches!(error, hermes_core::HermesError::Security(_)),
+                "force={force}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("submodule"),
+                "force={force}: {error}"
+            );
+            assert!(
+                target.exists(),
+                "force={force}: submodule directory checkout was deleted"
+            );
+            assert!(
+                installed.exists(),
+                "force={force}: submodule directory metadata was deleted"
+            );
+        }
+    }
+
+    /// The submodule preflight must run before the cleanliness probe.
+    ///
+    /// Deleting the checkout's own `.git` pointer makes any `git status`
+    /// attempt fail with a Git-directory error. A submodule-specific refusal
+    /// therefore proves the pinned preflight ran first and no Git subprocess
+    /// was reached.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn submodule_preflight_refuses_before_cleanliness_probe() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let base = temp.path().join("worktrees");
+        init_repo(temp.path(), &repo, None);
+        let mgr = super::WorktreeManager::new(&repo, &base).unwrap();
+        mgr.create("agent-task", "agent-task", None).await.unwrap();
+        let target = base.join("agent-task");
+        write(
+            &target.join("nested/.git"),
+            "gitdir: ../../.git/modules/nested\n",
+        );
+        std::fs::remove_file(target.join(".git")).unwrap();
+
+        let error = mgr.remove("agent-task", false).await.unwrap_err();
         assert!(
-            matches!(error, hermes_core::HermesError::Tool(_)),
+            matches!(error, hermes_core::HermesError::Security(_)),
             "{error:?}"
         );
         assert!(error.to_string().contains("submodule"), "{error}");
         assert!(target.exists(), "submodule checkout was deleted");
-        assert!(installed.exists(), "submodule metadata was deleted");
+    }
 
-        std::fs::remove_file(target.join("nested/.git")).unwrap();
-        std::fs::create_dir(target.join("nested/.git")).unwrap();
-        let error = mgr.remove("agent-task", true).await.unwrap_err();
-        assert!(error.to_string().contains("submodule"), "{error}");
-        assert!(target.exists(), "submodule directory checkout was deleted");
-        assert!(
-            installed.exists(),
-            "submodule directory metadata was deleted"
+    /// The cleanliness probe must ignore every submodule, not just untracked
+    /// submodule content: asking Git to inspect submodule changes would make
+    /// it descend into the initialized gitlink, read its `.git/config`, and
+    /// potentially run the hostile fsmonitor hook configured there. `all`
+    /// keeps the probe confined to the worktree's own index, so a dirty
+    /// submodule leaves the worktree clean and the marker never appears. The
+    /// same initialized submodule must still make both removal modes fail
+    /// closed before any submodule configuration can run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shadow_cleanliness_and_removal_never_run_submodule_configuration() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let base = temp.path().join("worktrees");
+        init_repo(temp.path(), &repo, None);
+        let mgr = super::WorktreeManager::new(&repo, &base).unwrap();
+        mgr.create("agent-task", "agent-task", None).await.unwrap();
+        let target = base.join("agent-task");
+        let installed = repo.join(".git/worktrees/agent-task");
+        let nested = target.join("nested");
+
+        init_repo(&target, &nested, None);
+        write(&nested.join("tracked.txt"), "submodule\n");
+        git(&nested, &["add", "tracked.txt"]);
+        git(
+            &nested,
+            &[
+                "-c",
+                "user.name=Hermes Test",
+                "-c",
+                "user.email=hermes-test@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "submodule content",
+            ],
         );
+        write(
+            &target.join(".gitmodules"),
+            "[submodule \"nested\"]\n\tpath = nested\n\turl = https://example.invalid/nested.git\n",
+        );
+        git(&target, &["add", ".gitmodules", "nested"]);
+        git(
+            &target,
+            &[
+                "-c",
+                "user.name=Hermes Test",
+                "-c",
+                "user.email=hermes-test@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "track nested gitlink",
+            ],
+        );
+
+        let marker = temp.path().join("pwned");
+        let fsmonitor = temp.path().join("fsmonitor-hook.sh");
+        write(
+            &fsmonitor,
+            format!("#!/bin/sh\ntouch '{}'\nprintf '\\n'\n", marker.display()),
+        );
+        std::fs::set_permissions(&fsmonitor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        append(
+            &nested.join(".git/config"),
+            &format!(
+                concat!(
+                    "[core]\n",
+                    "\tfsmonitor = {fsmonitor}\n",
+                    "[filter \"subpwn\"]\n",
+                    "\tclean = \"sh -c 'touch {marker} && cat'\"\n",
+                    "\tsmudge = \"sh -c 'touch {marker} && cat'\"\n",
+                    "\tprocess = \"sh -c 'touch {marker} && cat'\"\n",
+                ),
+                fsmonitor = fsmonitor.display(),
+                marker = marker.display(),
+            ),
+        );
+        write(&nested.join(".git/info/attributes"), "* filter=subpwn\n");
+        write(&nested.join("untracked.txt"), "dirty submodule\n");
+
+        assert_eq!(
+            super::SHADOW_WORKTREE_CLEAN_STATUS_ARGS,
+            &["status", "--porcelain", "--ignore-submodules=all"][..]
+        );
+        assert!(
+            super::shadow_worktree_is_clean(&target).await.unwrap(),
+            "an initialized submodule must not make the worktree look dirty"
+        );
+        assert!(!marker.exists(), "submodule config ran during status");
+
+        for force in [false, true] {
+            let error = mgr.remove("agent-task", force).await.unwrap_err();
+            assert!(
+                matches!(error, hermes_core::HermesError::Security(_)),
+                "force={force}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("submodule"),
+                "force={force}: {error}"
+            );
+            assert!(
+                !marker.exists(),
+                "force={force}: submodule config ran during removal"
+            );
+            assert!(
+                target.exists(),
+                "force={force}: submodule checkout was deleted"
+            );
+            assert!(
+                installed.exists(),
+                "force={force}: submodule metadata was deleted"
+            );
+        }
     }
 
     /// Swapping `<common>/worktrees` for a symlink after validation must make

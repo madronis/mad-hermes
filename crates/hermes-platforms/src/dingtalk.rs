@@ -4,7 +4,8 @@
 //! chunked text through a custom robot webhook:
 //!
 //! - timestamps are bounded to `DINGTALK_MAX_CLOCK_SKEW_SECS` seconds so a
-//!   captured signature cannot be replayed indefinitely;
+//!   captured signature cannot be replayed indefinitely, and verified
+//!   callbacks are deduplicated through a bounded replay cache;
 //! - signatures are compared with [`Redactor::constant_time_eq`], while the
 //!   robot token and signing secret live in [`zeroize::Zeroizing`] buffers;
 //! - conversation and staff identifiers are restricted to a strict ASCII
@@ -13,8 +14,10 @@
 //!   and address-pinned with redirects disabled;
 //! - inbound senders are admitted only through a [`hermes_security::PairingGate`].
 
+use std::collections::HashMap;
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
@@ -24,7 +27,7 @@ use hermes_security::{Redactor, SsrfPolicy};
 use hmac::{Hmac, Mac};
 use reqwest::header::HeaderValue;
 use serde_json::Value;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use url::Url;
 use zeroize::Zeroizing;
@@ -65,6 +68,12 @@ const MAX_SECRET_CHARS: usize = 1_024;
 
 /// Maximum signature-header length, in characters.
 const MAX_SIGNATURE_CHARS: usize = 512;
+
+/// Maximum verified callback digests retained for replay defense.
+const MAX_REPLAY_CACHE_ENTRIES: usize = 4_096;
+
+/// How long a verified callback digest blocks replays (twice the skew window).
+const REPLAY_CACHE_TTL: Duration = Duration::from_secs(7_200);
 
 /// Configuration for the DingTalk custom robot adapter.
 ///
@@ -307,6 +316,60 @@ fn signature_for_timestamp(secret: &str, timestamp: &str) -> HermesResult<String
     Ok(base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()))
 }
 
+/// Bounded TTL cache of verified callback digests for replay defense.
+struct ReplayCache {
+    /// Verified digests with their recording time.
+    seen: HashMap<[u8; 32], Instant>,
+}
+
+impl ReplayCache {
+    /// Record a digest, evicting expired and oldest entries beyond capacity.
+    fn record(&mut self, digest: [u8; 32]) {
+        let now = Instant::now();
+        self.seen
+            .retain(|_, recorded| now.saturating_duration_since(*recorded) < REPLAY_CACHE_TTL);
+        while self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
+            let Some(oldest) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, recorded)| **recorded)
+                .map(|(digest, _)| *digest)
+            else {
+                break;
+            };
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(digest, now);
+    }
+
+    /// Whether a digest was recorded and is still inside the TTL.
+    fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.seen.get(digest).is_some_and(|recorded| {
+            Instant::now().saturating_duration_since(*recorded) < REPLAY_CACHE_TTL
+        })
+    }
+}
+
+/// SHA-256 replay digest over the normalized fields of a verified callback.
+///
+/// Each field is length-prefixed so distinct tuples cannot collide by
+/// concatenation.
+fn replay_digest(timestamp: &str, signature: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for part in [timestamp, signature] {
+        hasher.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let mut digest = [0_u8; 32];
+    digest.copy_from_slice(&hasher.finalize());
+    digest
+}
+
+/// Lock the replay cache, recovering from lock poisoning.
+fn lock_replay_cache(cache: &Mutex<ReplayCache>) -> std::sync::MutexGuard<'_, ReplayCache> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// DingTalk custom robot adapter implementing [`PlatformAdapter`].
 #[derive(Clone)]
 pub struct DingTalkAdapter {
@@ -314,6 +377,8 @@ pub struct DingTalkAdapter {
     config: DingTalkConfig,
     /// Inbound sender authorization.
     auth: PairingAuth,
+    /// Verified callback replay digests.
+    replay_cache: Arc<Mutex<ReplayCache>>,
 }
 
 impl DingTalkAdapter {
@@ -329,12 +394,26 @@ impl DingTalkAdapter {
         Ok(Self {
             config,
             auth: PairingAuth::new(pairing)?,
+            replay_cache: Arc::new(Mutex::new(ReplayCache {
+                seen: HashMap::new(),
+            })),
         })
     }
 
     /// Validated adapter configuration.
     pub fn config(&self) -> &DingTalkConfig {
         &self.config
+    }
+
+    /// Record a verified callback, returning false when it is a replay.
+    fn accept_callback(&self, timestamp: &str, signature: &str) -> bool {
+        let digest = replay_digest(timestamp, signature);
+        let mut cache = lock_replay_cache(&self.replay_cache);
+        if cache.contains(&digest) {
+            return false;
+        }
+        cache.record(digest);
+        true
     }
 
     /// Generate the request signature for an explicit millisecond timestamp.
@@ -388,6 +467,54 @@ impl DingTalkAdapter {
     /// Alias for [`DingTalkAdapter::verify_webhook_signature`].
     pub fn verify_signature(&self, timestamp: &str, signature: &str) -> bool {
         self.verify_webhook_signature(timestamp, signature)
+    }
+
+    /// Verify a timestamped callback signature and parse its events at an
+    /// explicit `now`.
+    ///
+    /// This is the native signed-webhook entry point: the `timestamp` and
+    /// `sign` values are verified first (constant-time digest comparison
+    /// bounded to [`DINGTALK_MAX_CLOCK_SKEW_SECS`]), the verified
+    /// `(timestamp, signature)` tuple is recorded in a bounded replay cache,
+    /// and only a verified, non-replayed payload is parsed into inbound
+    /// messages.
+    ///
+    /// # Errors
+    /// Returns a security refusal when the signature does not verify or the
+    /// callback replays an already-verified tuple.
+    pub fn verify_and_parse_webhook_at(
+        &self,
+        payload: &Value,
+        timestamp: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<Vec<InboundMessage>> {
+        if !self.verify_signature_at(timestamp, signature, now) {
+            return Err(HermesError::Security(
+                "dingtalk callback signature verification failed".to_owned(),
+            ));
+        }
+        if !self.accept_callback(timestamp.trim(), signature.trim()) {
+            return Err(HermesError::Security(
+                "dingtalk callback was already verified and cannot be replayed".to_owned(),
+            ));
+        }
+        self.parse_inbound_events(payload)
+    }
+
+    /// Verify a timestamped callback signature and parse its events using the
+    /// current clock.
+    ///
+    /// # Errors
+    /// Returns a security refusal when the signature does not verify or the
+    /// callback replays an already-verified tuple.
+    pub fn verify_and_parse_webhook(
+        &self,
+        payload: &Value,
+        timestamp: &str,
+        signature: &str,
+    ) -> HermesResult<Vec<InboundMessage>> {
+        self.verify_and_parse_webhook_at(payload, timestamp, signature, OffsetDateTime::now_utc())
     }
 
     /// Parse DingTalk callback payloads into inbound text messages.
@@ -863,6 +990,35 @@ mod tests {
         assert!(adapter.verify_signature_at(&millis, &millis_signature, now));
         assert!(adapter.sign_timestamp(&timestamp).is_err());
         assert!(adapter.sign_timestamp("170000000000").is_err());
+    }
+
+    #[test]
+    fn verified_webhooks_parse_once_and_reject_replays() {
+        let adapter = default_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = now.unix_timestamp().to_string();
+        let secret = test_secret("secret");
+        let signature = signature_for_timestamp(&secret, &timestamp).unwrap();
+        let payload = serde_json::json!({
+            "conversationId": "cid-1",
+            "senderStaffId": "staff-1",
+            "text": { "content": "hello" },
+        });
+        let messages = adapter
+            .verify_and_parse_webhook_at(&payload, &timestamp, &signature, now)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        let replay = adapter
+            .verify_and_parse_webhook_at(&payload, &timestamp, &signature, now)
+            .unwrap_err();
+        assert!(matches!(replay, HermesError::Security(_)), "{replay}");
+        // A signature minted for a different timestamp is not a replay.
+        let later = (now.unix_timestamp() + 1).to_string();
+        let later_signature = signature_for_timestamp(&secret, &later).unwrap();
+        let messages = adapter
+            .verify_and_parse_webhook_at(&payload, &later, &later_signature, now)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
     }
 
     #[test]

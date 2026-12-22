@@ -178,7 +178,9 @@ impl TerminalBackend for LocalTerminal {
         // `MemoryMax=effective_worker_memory_max` of the request's profile
         // scope. Fail-soft by construction: without a wrapper the direct argv
         // still runs, and the OOM-score marking in `spawn_with_pipes` applies
-        // either way.
+        // either way. Only the wrapper receives the user-bus coordinates it
+        // needs to reach the user manager: `scope_payload_argv` wraps the
+        // payload so the command inside the scope cannot observe them.
         let unit_suffix = format!(
             "terminal-{}-{}",
             std::process::id(),
@@ -187,7 +189,7 @@ impl TerminalBackend for LocalTerminal {
         let memory_scope =
             wrap_with_systemd_memory_scope(&unit_suffix, req.secrets.as_deref()).await;
         let argv = match &memory_scope {
-            Some(scope) => scope.wrapped_argv(&argv),
+            Some(scope) => scope.wrapped_argv(&scope_payload_argv(&argv)),
             None => argv,
         };
         let cwd = req.cwd.as_deref().unwrap_or(self.default_cwd.as_path());
@@ -400,14 +402,98 @@ fn wait_result_confirms_reaped(result: &std::io::Result<std::process::ExitStatus
     }
 }
 
+/// Environment variables naming this user's session-bus coordinates.
+///
+/// `systemd-run --user` needs both to reach the user manager, which is exactly
+/// why a spawned command must never observe them: a confined child holding
+/// them could contact the user's D-Bus session or start its own
+/// `systemd-run --user` units outside the `MemoryMax` scope this backend wraps
+/// workers in. Matching is ASCII case-insensitive, like
+/// `hermes_security::is_dangerous_env_key`, so a differently-cased spelling
+/// cannot smuggle the same variable through on hosts where environment lookup
+/// ignores case.
+const SESSION_BUS_ENV_KEYS: &[&str] = &["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+
+/// Whether `key` names one of [`SESSION_BUS_ENV_KEYS`].
+fn is_session_bus_env_key(key: &str) -> bool {
+    SESSION_BUS_ENV_KEYS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(key))
+}
+
+/// Build the environment a spawned child command runs with.
+///
+/// Starts from the [`try_build_clean_env`] allowlist (host basics plus the
+/// request's explicit entries) and then removes [`SESSION_BUS_ENV_KEYS`]
+/// fail-closed, explicit user-configured overrides included. The one consumer
+/// that legitimately needs the bus coordinates — the `systemd-run` wrapper of
+/// a memory scope — receives them only for itself in [`spawn_with_pipes`], and
+/// [`scope_payload_argv`] strips them again inside the scope before the
+/// payload runs, so no spawned command can ever inherit them. Shared by every
+/// spawn site in this crate, foreground and background, so no path can
+/// reintroduce the coordinates the wrapper alone needs.
+pub(crate) fn child_spawn_env(
+    extra: &BTreeMap<String, String>,
+) -> HermesResult<Vec<(String, String)>> {
+    let mut entries = try_build_clean_env(extra)?;
+    let inherited = entries.len();
+    entries.retain(|(key, _)| !is_session_bus_env_key(key));
+    if entries.len() != inherited {
+        tracing::debug!("stripped session-bus coordinates from the child environment");
+    }
+    Ok(entries)
+}
+
+/// Wrap the payload of a `systemd-run` memory scope so the command inside the
+/// scope cannot observe the user-bus coordinates the wrapper itself needs.
+///
+/// `systemd-run` execs the payload with its own environment, which
+/// [`spawn_with_pipes`] extends with [`SESSION_BUS_ENV_KEYS`] so the wrapper
+/// can reach the user manager; without this wrap the confined payload would
+/// inherit them. The payload argv is never re-parsed or re-quoted: it becomes
+/// the positional parameters of a `/bin/sh` relay whose script unsets the two
+/// variables and then `exec`s `"$@"`, preserving the payload's argv, exit
+/// status, and process group exactly. `/bin/sh` is absolute, so the relay never
+/// depends on the request's `PATH`.
+///
+/// The dispatch on the payload's first element guards `exec` option parsing,
+/// which is not portable: bash's `exec -a NAME CMD` would silently rebrand the
+/// payload while dash would look for a program named `-a`. A first element
+/// starting with `-` plus more characters is therefore re-dispatched through
+/// `env --`, which takes it as a plain command name; an element that is
+/// exactly `-` stays on the plain `exec` path, because `env` reads that lone
+/// spelling as its obsolete ignore-environment option. The detour resolves
+/// `env` through `PATH` and costs one process only in that leading-dash
+/// case; the normal `sh -c` payload still execs directly.
+pub(crate) fn scope_payload_argv(payload: &[String]) -> Vec<String> {
+    let relay = format!(
+        "unset {}; case \"$1\" in -?*) exec env -- \"$@\" ;; *) exec \"$@\" ;; esac",
+        SESSION_BUS_ENV_KEYS.join(" ")
+    );
+    let mut wrapped = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        relay,
+        "sh".to_owned(),
+    ];
+    wrapped.extend(payload.iter().cloned());
+    wrapped
+}
+
 /// Spawn an argv with null stdin, piped output, a clean environment, and
 /// kill-on-drop semantics.
+///
+/// The clean environment never carries [`SESSION_BUS_ENV_KEYS`]: the
+/// coordinates only a memory-scope wrapper needs are re-added for that
+/// wrapper alone, and the relay [`scope_payload_argv`] installs strips them
+/// again before the payload runs.
 fn spawn_with_pipes(
     program: &str,
     program_args: &[String],
     options: &RunOptions<'_>,
 ) -> HermesResult<Child> {
     let spawn_cwd = resolve_spawn_cwd(options.cwd, options.cwd_fd)?;
+    let child_env = child_spawn_env(options.env)?;
     let mut command = Command::new(program);
     command
         .args(program_args)
@@ -416,11 +502,13 @@ fn spawn_with_pipes(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env_clear()
-        .envs(try_build_clean_env(options.env)?);
+        .envs(child_env);
     if let Some(scope) = options.memory_scope {
         // The systemd-run wrapper reaches the user manager through the bus
-        // environment derived when the scope was built; the worker inside the
-        // scope inherits it too.
+        // environment derived when the scope was built. Only the wrapper sees
+        // it: the payload was wrapped with `scope_payload_argv` before the
+        // scope wrapped it, so the command inside the scope unsets exactly
+        // these variables before it runs.
         command.envs(scope.env().iter().cloned());
     }
     if let Some(directory) = spawn_cwd.as_ref() {
@@ -2910,6 +2998,133 @@ mod tests {
         assert_eq!(io_error.kind(), std::io::ErrorKind::NotFound);
         let message = error.to_string();
         assert!(!message.contains(secret), "leaked secret in {message}");
+    }
+
+    #[test]
+    fn child_spawn_env_strips_session_bus_coordinates_fail_closed() {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("XDG_RUNTIME_DIR".to_owned(), "/run/user/1000".to_owned());
+        extra.insert(
+            "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+            "unix:path=/run/user/1000/bus".to_owned(),
+        );
+        extra.insert("xdg_runtime_dir".to_owned(), "/run/user/1000".to_owned());
+        extra.insert("KEEP".to_owned(), "value".to_owned());
+        let env = super::child_spawn_env(&extra).unwrap();
+        let keys: Vec<&str> = env.iter().map(|(key, _)| key.as_str()).collect();
+        assert!(
+            keys.contains(&"KEEP"),
+            "harmless explicit entries must survive"
+        );
+        for (key, value) in &env {
+            assert!(
+                !super::is_session_bus_env_key(key),
+                "session-bus coordinate {key}={value} leaked into the child environment"
+            );
+        }
+    }
+
+    #[test]
+    fn scope_payload_relay_strips_session_bus_coordinates_before_the_payload() {
+        let payload = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "printf payload-ran".to_owned(),
+        ];
+        let relayed = super::scope_payload_argv(&payload);
+        assert_eq!(relayed[0], "/bin/sh");
+        assert_eq!(relayed[1], "-c");
+        assert_eq!(
+            relayed[2],
+            "unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; case \"$1\" in -?*) exec env -- \"$@\" ;; *) exec \"$@\" ;; esac"
+        );
+        for key in super::SESSION_BUS_ENV_KEYS {
+            assert!(
+                relayed[2].contains(*key),
+                "relay script dropped the session-bus coordinate {key}"
+            );
+        }
+        // The payload argv survives untouched as the relay's positional
+        // parameters: the fourth element is the $0 placeholder, and $@ is
+        // exactly the payload.
+        assert_eq!(relayed[3], "sh");
+        assert_eq!(&relayed[4..], payload.as_slice());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_payload_relay_executes_leading_dash_programs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let probe = directory.path().join("-relay-probe");
+        std::fs::write(
+            &probe,
+            "#!/bin/sh\nif [ -n \"${XDG_RUNTIME_DIR:-}\" ] || [ -n \"${DBUS_SESSION_BUS_ADDRESS:-}\" ]; then printf leak; elif [ \"${RELAY_KEEP:-}\" != kept ]; then printf missing; else printf clean; fi\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&probe).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&probe, permissions).unwrap();
+        // The `env --` detour resolves the leading-dash program through
+        // PATH, so the probe directory must lead the inherited one.
+        let probe_path = format!(
+            "{}:{}",
+            directory.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let payload = vec!["-relay-probe".to_owned()];
+        let relayed = super::scope_payload_argv(&payload);
+        let output = std::process::Command::new(&relayed[0])
+            .args(&relayed[1..])
+            .env_clear()
+            .env("PATH", &probe_path)
+            .env("XDG_RUNTIME_DIR", "/run/user/1000")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+            .env("RELAY_KEEP", "kept")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "relay did not run the leading-dash probe: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(stdout, "clean");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawned_child_environment_never_carries_session_bus_coordinates() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("XDG_RUNTIME_DIR".to_owned(), "/run/user/1000".to_owned());
+        env.insert(
+            "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+            "unix:path=/run/user/1000/bus".to_owned(),
+        );
+        env.insert("CUSTOM_MARKER".to_owned(), "kept-value".to_owned());
+        let secrets = RedactScopes::default();
+        let output = run_argv_with_options(
+            &[
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "if [ -n \"${XDG_RUNTIME_DIR:-}\" ] || [ -n \"${DBUS_SESSION_BUS_ADDRESS:-}\" ]; then printf leak; elif [ \"${CUSTOM_MARKER:-}\" != \"kept-value\" ]; then printf missing; else printf clean; fi".to_owned(),
+            ],
+            RunOptions {
+                cwd: None,
+                cwd_fd: None,
+                env: &env,
+                timeout_secs: 30,
+                max_output_bytes: 4096,
+                backend_label: "local",
+                secrets: &secrets,
+                memory_scope: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.exit_code, 0, "child failed: {}", output.stderr);
+        assert_eq!(output.stdout, "clean");
     }
 
     #[test]

@@ -14,9 +14,22 @@
 //!   [`zeroize::Zeroizing`] buffers, omitted from [`Debug`] output, and scrubbed from
 //!   bounded provider error previews;
 //! - webhook secrets are compared with [`Redactor::constant_time_eq`], and
-//!   inbound senders are admitted only through a [`hermes_security::PairingGate`].
+//!   inbound senders are admitted only through a [`hermes_security::PairingGate`];
+//! - `parse_irc_frame` handles bounded IRCv3 message tags, including the
+//!   `\r`/`\n`/`\s`/`\:`/`\\` escapes and vendor-prefixed keys, and rejects
+//!   raw CR, LF, and NUL on the wire;
+//! - `NOTICE` is treated as non-replyable telemetry and is never converted
+//!   into an agent prompt, so an automatic reply can never be triggered by it;
+//! - `IrcNativeClient` negotiates IRCv3 SASL 3.1 interactively, uses
+//!   `tokio-rustls` with WebPKI roots for every non-loopback connection, and
+//!   permits plaintext TCP only through the explicit
+//!   `allow_insecure_plaintext_loopback` opt-in for strict loopback peers.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
@@ -24,8 +37,14 @@ use base64::Engine as _;
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::header::HeaderValue;
+use rustls_pki_types::ServerName;
 use serde_json::Value;
 use time::OffsetDateTime;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::crypto;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -43,6 +62,15 @@ pub const IRC_MAX_MESSAGE_BYTES: usize = 400;
 /// Maximum complete IRC protocol line length, excluding CRLF.
 pub const IRC_MAX_LINE_BYTES: usize = 510;
 
+/// Maximum complete IRC frame length including the CRLF terminator.
+pub const IRC_MAX_FRAME_BYTES: usize = 512;
+
+/// Maximum encoded IRCv3 message-tags length, excluding the leading `@`.
+pub const IRC_MAX_TAGS_BYTES: usize = 4_096;
+
+/// Maximum number of IRCv3 message tags accepted in one frame.
+pub const IRC_MAX_TAGS: usize = 64;
+
 /// Maximum nickname length in bytes.
 pub const IRC_MAX_NICK_BYTES: usize = 32;
 
@@ -58,6 +86,21 @@ const MAX_SECRET_CHARS: usize = 1_024;
 /// Maximum webhook payload size for direct JSON parsing, in characters.
 const MAX_WEBHOOK_TEXT_CHARS: usize = 16 * 1024;
 
+/// Maximum buffered bytes while reading one native IRC frame.
+const IRC_NATIVE_MAX_BUFFER_BYTES: usize = IRC_MAX_FRAME_BYTES + IRC_MAX_TAGS_BYTES + 8;
+
+/// Timeout applied to one native IRC socket operation.
+const IRC_NATIVE_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum number of frames inspected while waiting for one text message.
+const IRC_NATIVE_MAX_FRAMES: usize = 64;
+
+/// Maximum encoded SASL payload bytes carried by one `AUTHENTICATE` frame.
+const IRC_SASL_MAX_CHUNK_BYTES: usize = 400;
+
+/// Maximum DNS hostname length in bytes.
+const IRC_MAX_HOST_BYTES: usize = 253;
+
 /// One parsed IRC protocol line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrcMessage {
@@ -67,6 +110,22 @@ pub struct IrcMessage {
     pub command: String,
     /// Middle parameters followed by an optional trailing parameter.
     pub params: Vec<String>,
+    /// Decoded IRCv3 message tags in deterministic key order.
+    pub tags: BTreeMap<String, String>,
+}
+
+impl IrcMessage {
+    /// Compare the command case-insensitively.
+    #[must_use]
+    pub fn is_command(&self, command: &str) -> bool {
+        self.command.eq_ignore_ascii_case(command)
+    }
+
+    /// Return the trailing parameter, if present.
+    #[must_use]
+    pub fn trailing(&self) -> Option<&str> {
+        self.params.last().map(String::as_str)
+    }
 }
 
 /// Configuration for the IRC relay adapter.
@@ -207,6 +266,45 @@ impl IrcConfig {
     pub fn has_sasl_password(&self) -> bool {
         !self.sasl_password.is_empty()
     }
+
+    /// Build bounded non-interactive registration lines for a relay that does
+    /// not use SASL.
+    ///
+    /// IRCv3 SASL requires an interactive challenge/response exchange. This
+    /// helper therefore fails closed when a SASL password is configured instead
+    /// of handing an external relay an unauthenticated registration sequence.
+    /// Use [`IrcNativeClient::register`] for interactive SASL 3.1.
+    ///
+    /// # Errors
+    /// Returns a security refusal when SASL is configured, and a validation
+    /// error if a configured password, nickname, or channel no longer passes
+    /// validation.
+    pub fn registration_lines(&self) -> HermesResult<Vec<String>> {
+        ensure_relay_has_no_sasl(self)?;
+        let nick = validate_nick(&self.nick)?;
+        validate_channel(&self.channel)?;
+        let mut lines = Vec::new();
+        if !self.server_password.is_empty() {
+            let password = Zeroizing::new(validate_irc_secret(
+                "IRC server password",
+                self.server_password.as_str(),
+            )?);
+            lines.push(format!("PASS :{}", password.as_str()));
+        }
+        lines.push(format!("NICK {nick}"));
+        lines.push(format!("USER {nick} 0 * :IRC relay"));
+        Ok(lines)
+    }
+}
+
+/// Refuse stateless relay registration when interactive SASL is configured.
+fn ensure_relay_has_no_sasl(config: &IrcConfig) -> HermesResult<()> {
+    if config.has_sasl_password() {
+        return Err(HermesError::Security(
+            "IRC relay registration cannot perform interactive SASL authentication; use the native IRC client (IrcNativeClient) or remove the SASL password before relay sends".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 impl fmt::Debug for IrcConfig {
@@ -433,6 +531,256 @@ pub fn parse_irc_line(raw: &str) -> HermesResult<IrcMessage> {
         prefix,
         command: command.to_owned(),
         params,
+        tags: BTreeMap::new(),
+    })
+}
+
+/// Parse one complete IRC frame, including optional IRCv3 message tags.
+///
+/// The frame may carry no terminator, one trailing CRLF, or one trailing LF.
+/// Embedded NUL, CR, or LF bytes are rejected. The tag block is bounded to
+/// [`IRC_MAX_TAGS_BYTES`] and [`IRC_MAX_TAGS`], the line is bounded to
+/// [`IRC_MAX_LINE_BYTES`], and the complete tagged frame is bounded to
+/// [`IRC_MAX_FRAME_BYTES`] plus the tag allowance. Valid tag keys and values
+/// are decoded with the spec-defined `\:`/`\s`/`\\`/`\r`/`\n` escapes; unknown
+/// escapes safely drop the backslash, tag keys outside the IRCv3 grammar are
+/// skipped without rejecting the frame, well-formed unknown tags are retained,
+/// and duplicate keys retain the final occurrence. Raw control characters are
+/// rejected on the wire.
+///
+/// # Errors
+/// Returns a validation error for oversized, control-bearing, or structurally
+/// malformed frames, or when the message-tag count bound is exceeded.
+pub fn parse_irc_frame(raw: &[u8]) -> HermesResult<IrcMessage> {
+    if raw.is_empty() {
+        return Err(HermesError::Validation(
+            "IRC frame must not be empty".to_owned(),
+        ));
+    }
+    let total_limit = IRC_MAX_FRAME_BYTES.saturating_add(IRC_MAX_TAGS_BYTES);
+    if raw.len() > total_limit.saturating_add(4) {
+        return Err(HermesError::Validation(
+            "IRC frame exceeds the message-tags and line bounds".to_owned(),
+        ));
+    }
+    if raw.contains(&0) {
+        return Err(HermesError::Validation(
+            "IRC frame must not contain NUL bytes".to_owned(),
+        ));
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| HermesError::Validation("IRC frame must be valid UTF-8".to_owned()))?;
+    let text = if let Some(stripped) = text.strip_suffix("\r\n") {
+        stripped
+    } else if let Some(stripped) = text.strip_suffix('\n') {
+        stripped
+    } else {
+        text
+    };
+    if text.contains(['\r', '\n']) {
+        return Err(HermesError::Validation(
+            "IRC frame must not contain embedded CR or LF bytes".to_owned(),
+        ));
+    }
+    let (tags, line) = if let Some(tagged) = text.strip_prefix('@') {
+        let Some((tag_block, line)) = tagged.split_once(' ') else {
+            return Err(HermesError::Validation(
+                "IRC tagged frame must contain a command after the tag block".to_owned(),
+            ));
+        };
+        (parse_irc_tags(tag_block)?, line)
+    } else {
+        (BTreeMap::new(), text)
+    };
+    if line.is_empty() {
+        return Err(HermesError::Validation(
+            "IRC frame must contain a command".to_owned(),
+        ));
+    }
+    let mut message = parse_irc_line(line)?;
+    message.tags = tags;
+    Ok(message)
+}
+
+/// Parse one bounded IRCv3 message-tags block.
+///
+/// Tag keys outside the IRCv3 grammar are skipped without rejecting the frame,
+/// well-formed unknown keys are retained, and duplicate keys overwrite earlier
+/// values so the final occurrence wins. The block length, control characters,
+/// and total tag count remain strict denial-of-service bounds.
+fn parse_irc_tags(raw: &str) -> HermesResult<BTreeMap<String, String>> {
+    if raw.is_empty() {
+        return Err(HermesError::Validation(
+            "IRC message-tags block must not be empty".to_owned(),
+        ));
+    }
+    if raw.len() > IRC_MAX_TAGS_BYTES {
+        return Err(HermesError::Validation(format!(
+            "IRC message-tags block must be at most {IRC_MAX_TAGS_BYTES} bytes"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(HermesError::Validation(
+            "IRC message-tags block must not contain control characters".to_owned(),
+        ));
+    }
+    let mut tags = BTreeMap::new();
+    let mut tag_count = 0_usize;
+    for pair in raw.split(';') {
+        tag_count = tag_count.saturating_add(1);
+        if tag_count > IRC_MAX_TAGS {
+            return Err(HermesError::Validation(format!(
+                "IRC message-tags block must contain at most {IRC_MAX_TAGS} tags"
+            )));
+        }
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, encoded) = pair.split_once('=').unwrap_or((pair, ""));
+        if !valid_tag_key(key) {
+            continue;
+        }
+        let value = decode_tag_value(encoded)?;
+        tags.insert(key.to_owned(), value);
+    }
+    Ok(tags)
+}
+
+/// Return whether a tag key follows the IRCv3
+/// `[+][vendor/]key` grammar.
+///
+/// The optional leading `+` marks a client-only tag. A vendor prefix is a
+/// dotted hostname-like token (for example `example.com/msgid`), and the final
+/// key is a non-empty run of ASCII letters, digits, and `-`.
+fn valid_tag_key(key: &str) -> bool {
+    let key = key.strip_prefix('+').unwrap_or(key);
+    let mut parts = key.split('/');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let second = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    match second {
+        Some(key_name) => valid_tag_vendor(first) && valid_tag_name(key_name),
+        None => valid_tag_name(first),
+    }
+}
+
+/// Return whether a tag key name is a non-empty ASCII alphanumeric/hyphen run.
+fn valid_tag_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Return whether a tag vendor prefix is a bounded hostname-like token.
+fn valid_tag_vendor(vendor: &str) -> bool {
+    if vendor.is_empty() || vendor.len() > IRC_MAX_HOST_BYTES {
+        return false;
+    }
+    vendor.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
+/// Decode IRCv3 tag escapes.
+///
+/// The spec-defined `\:`, `\s`, `\\`, `\r`, and `\n` escapes are decoded.
+/// Unknown escapes drop the escaping backslash and retain the following
+/// character, while a trailing backslash is ignored. Raw control characters
+/// never reach this function because the surrounding frame and tag block are
+/// validated first, so decoded CR/LF cannot become wire-level injection.
+fn decode_tag_value(encoded: &str) -> HermesResult<String> {
+    let mut decoded = String::with_capacity(encoded.len());
+    let mut characters = encoded.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            match characters.next() {
+                Some(':') => decoded.push(';'),
+                Some('s') => decoded.push(' '),
+                Some('\\') => decoded.push('\\'),
+                Some('r') => decoded.push('\r'),
+                Some('n') => decoded.push('\n'),
+                Some(other) => decoded.push(other),
+                None => {}
+            }
+        } else if character.is_control() {
+            return Err(HermesError::Validation(
+                "IRC message tag value must not contain raw control characters".to_owned(),
+            ));
+        } else {
+            decoded.push(character);
+        }
+    }
+    Ok(decoded)
+}
+
+/// Format a `PONG` response for a `PING` token.
+///
+/// # Errors
+/// Returns a validation error for an empty, oversized, or control-bearing
+/// token.
+pub fn format_pong(token: &str) -> HermesResult<String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(HermesError::Validation(
+            "IRC PING token must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(HermesError::Validation(
+            "IRC PING token must not contain control characters".to_owned(),
+        ));
+    }
+    let line = format!("PONG :{trimmed}");
+    if line.len() > IRC_MAX_LINE_BYTES {
+        return Err(HermesError::Validation(
+            "IRC PONG line exceeds the protocol limit".to_owned(),
+        ));
+    }
+    Ok(line)
+}
+
+/// Build one inbound message from a parsed `PRIVMSG`.
+///
+/// IRC `NOTICE` is intentionally ignored: RFC 2812 §3.3.2 prohibits automatic
+/// replies to notices, so telemetry must never become an agent prompt.
+fn inbound_message_from_irc(message: &IrcMessage, own_nick: &str) -> Option<InboundMessage> {
+    if !message.is_command("PRIVMSG") || message.params.len() < 2 {
+        return None;
+    }
+    let prefix = message.prefix.as_deref()?;
+    let sender = prefix.split_once('!').map_or(prefix, |(nick, _)| nick);
+    let sender = validate_nick(sender).ok()?;
+    if sender.eq_ignore_ascii_case(own_nick) {
+        return None;
+    }
+    let target = message.params.first()?;
+    let target = validate_irc_target(target).ok()?;
+    let text = message.params.get(1)?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let is_channel = target.starts_with('#') || target.starts_with('&');
+    Some(InboundMessage {
+        platform: IRC_PLATFORM.to_owned(),
+        channel_id: if is_channel {
+            target.to_owned()
+        } else {
+            sender.to_owned()
+        },
+        sender_id: sender.to_owned(),
+        text: text.to_owned(),
+        timestamp: OffsetDateTime::now_utc(),
     })
 }
 
@@ -616,83 +964,47 @@ impl IrcAdapter {
         !expected.is_empty() && Redactor::constant_time_eq(expected, provided)
     }
 
-    /// Build the RFC-compatible registration lines for the stateless relay.
+    /// Build the non-interactive registration lines for the stateless relay.
+    ///
+    /// SASL negotiation is handled interactively by
+    /// [`IrcNativeClient::register`] and cannot be replayed by a relay, so this
+    /// method fails closed when a SASL password is configured.
     ///
     /// # Errors
-    /// Returns a validation error if a configured password or nickname no
-    /// longer passes validation.
+    /// Returns a security refusal when SASL is configured, and a validation
+    /// error if a configured password, nickname, or channel no longer passes
+    /// validation.
     pub fn registration_lines(&self) -> HermesResult<Vec<String>> {
-        let nick = validate_nick(&self.config.nick)?;
-        let mut lines = Vec::new();
-        if !self.config.server_password.is_empty() {
-            let password =
-                validate_irc_secret("IRC server password", self.config.server_password.as_str())?;
-            lines.push(format!("PASS :{password}"));
-        }
-        if !self.config.sasl_password.is_empty() {
-            lines.push("CAP REQ :sasl".to_owned());
-            lines.push("AUTHENTICATE PLAIN".to_owned());
-            let password =
-                validate_irc_secret("IRC SASL password", self.config.sasl_password.as_str())?;
-            let joined = Zeroizing::new(format!("\0{nick}\0{password}"));
-            let encoded = Zeroizing::new(
-                base64::engine::general_purpose::STANDARD.encode(joined.as_str().as_bytes()),
-            );
-            lines.push(format!("AUTHENTICATE {}", encoded.as_str()));
-            lines.push("AUTHENTICATE +".to_owned());
-            lines.push("CAP END".to_owned());
-        }
-        lines.push(format!("NICK {nick}"));
-        lines.push(format!("USER {nick} 0 * :IRC relay"));
-        Ok(lines)
+        self.config.registration_lines()
     }
 
     /// Parse one inbound IRC line into an optional text message.
     ///
-    /// Non-`PRIVMSG` lines return `Ok(None)`. Echoes from the configured nick,
-    /// malformed prefixes, and malformed targets are skipped.
+    /// Only `PRIVMSG` lines become text messages. `NOTICE` is non-replyable
+    /// telemetry and is always skipped, as are other commands, echoes from the
+    /// configured nick, malformed prefixes, and malformed targets.
     ///
     /// # Errors
     /// Returns the parser's validation error for a malformed protocol line.
     pub fn parse_inbound_line(&self, raw: &str) -> HermesResult<Option<InboundMessage>> {
         let message = parse_irc_line(raw)?;
-        if !message.command.eq_ignore_ascii_case("PRIVMSG") || message.params.len() < 2 {
-            return Ok(None);
-        }
-        let Some(prefix) = message.prefix.as_deref() else {
-            return Ok(None);
-        };
-        let sender = prefix.split('!').next().unwrap_or(prefix);
-        let Ok(sender) = validate_nick(sender) else {
-            return Ok(None);
-        };
-        if sender.eq_ignore_ascii_case(self.config.nick.as_str()) {
-            return Ok(None);
-        }
-        let Some(target) = message.params.first() else {
-            return Ok(None);
-        };
-        let Ok(target) = validate_irc_target(target) else {
-            return Ok(None);
-        };
-        let Some(text) = message.params.get(1) else {
-            return Ok(None);
-        };
-        if text.trim().is_empty() {
-            return Ok(None);
-        }
-        let is_channel = target.starts_with('#') || target.starts_with('&');
-        Ok(Some(InboundMessage {
-            platform: IRC_PLATFORM.to_owned(),
-            channel_id: if is_channel {
-                target.to_owned()
-            } else {
-                sender.to_owned()
-            },
-            sender_id: sender.to_owned(),
-            text: text.to_owned(),
-            timestamp: OffsetDateTime::now_utc(),
-        }))
+        Ok(inbound_message_from_irc(
+            &message,
+            self.config.nick.as_str(),
+        ))
+    }
+
+    /// Parse one inbound IRC frame, including IRCv3 message tags.
+    ///
+    /// # Errors
+    /// Returns the parser's validation error for a malformed or oversized
+    /// frame.
+    pub fn parse_inbound_frame(&self, raw: &[u8]) -> HermesResult<Option<InboundMessage>> {
+        let message = parse_irc_frame(raw)?;
+        Ok(inbound_message_from_irc(
+            &message,
+            self.config.nick.as_str(),
+        ))
     }
 
     /// Parse a JSON relay webhook for an already-parsed inbound message.
@@ -796,13 +1108,16 @@ impl IrcAdapter {
     ///
     /// Newlines become separate `PRIVMSG` lines, each bounded to 400 UTF-8
     /// payload bytes. The relay URL is resolved, SSRF-validated, and
-    /// address-pinned before the request.
+    /// address-pinned before the request. SASL-configured adapters fail closed
+    /// because a stateless relay cannot perform interactive authentication.
     ///
     /// # Errors
-    /// Returns validation errors for malformed targets, disallowed text, or an
-    /// overlong body, a security refusal for an unvetted destination, and
-    /// provider errors for transport failures or non-2xx responses.
+    /// Returns a security refusal when SASL is configured, validation errors
+    /// for malformed targets, disallowed text, or an overlong body, a security
+    /// refusal for an unvetted destination, and provider errors for transport
+    /// failures or non-2xx responses.
     pub async fn send_message(&self, target: &str, text: &str) -> HermesResult<()> {
+        ensure_relay_has_no_sasl(&self.config)?;
         let base = normalize_relay_url(&self.config.relay_url, self.config.allow_private)?;
         validate_nick(&self.config.nick)?;
         let lines = format_privmsg(target, text)?;
@@ -849,6 +1164,697 @@ impl IrcAdapter {
     /// Returns the same errors as [`IrcAdapter::send_message`].
     pub async fn send_to_configured_channel(&self, text: &str) -> HermesResult<()> {
         self.send_message(&self.config.channel, text).await
+    }
+}
+
+/// Transport selected for a native IRC conversation.
+enum IrcNativeTransport {
+    /// Opt-in plaintext TCP for strict loopback test peers.
+    Plain(TcpStream),
+    /// TLS with WebPKI root validation for every other peer.
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl IrcNativeTransport {
+    /// Read from the selected transport.
+    async fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buffer).await,
+            Self::Tls(stream) => stream.read(buffer).await,
+        }
+    }
+
+    /// Write all bytes to the selected transport.
+    async fn write_all(&mut self, buffer: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.write_all(buffer).await,
+            Self::Tls(stream) => stream.write_all(buffer).await,
+        }
+    }
+
+    /// Flush the selected transport.
+    async fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush().await,
+            Self::Tls(stream) => stream.flush().await,
+        }
+    }
+}
+
+/// Native IRC client that is TLS-only unless plaintext loopback is explicitly
+/// enabled.
+///
+/// [`IrcNativeClient::connect`] resolves the host, validates every resolved
+/// address with [`SsrfPolicy::validate_ip`] unless `allow_private_addresses`
+/// is set for loopback tests, and then connects by address. Non-loopback
+/// connections always use `tokio-rustls` with WebPKI roots and a validated
+/// [`ServerName`]. Plaintext TCP is selected only when
+/// `allow_insecure_plaintext_loopback` is `true` and both the resolved and
+/// actual peer addresses are strictly `127.0.0.1` or `::1`.
+///
+/// Frame reads and writes are bounded by [`IRC_MAX_FRAME_BYTES`] and
+/// [`IRC_MAX_TAGS_BYTES`], and every socket operation has a fixed timeout.
+pub struct IrcNativeClient {
+    /// Connected TLS or explicit-loopback transport.
+    transport: IrcNativeTransport,
+    /// Bytes read ahead for one CRLF-delimited frame.
+    read_buffer: Vec<u8>,
+}
+
+impl IrcNativeClient {
+    /// Resolve, SSRF-validate, and connect to an IRC server.
+    ///
+    /// `host` is also used as the TLS [`ServerName`]. Pass `false` (the
+    /// default) for `allow_insecure_plaintext_loopback`; only strict loopback
+    /// tests may explicitly pass `true`, and any non-loopback peer fails
+    /// closed with [`HermesError::Security`]. Set `allow_private_addresses`
+    /// only for loopback tests that must bypass the public-address SSRF check.
+    ///
+    /// # Errors
+    /// Returns a validation error for an invalid host or port, a security
+    /// error for a disallowed address, plaintext non-loopback target, invalid
+    /// TLS server name, or failed TLS handshake, a timeout error when
+    /// resolution or connection stalls, and an I/O error when resolution or
+    /// connection fails.
+    pub async fn connect(
+        host: &str,
+        port: u16,
+        allow_insecure_plaintext_loopback: bool,
+        allow_private_addresses: bool,
+    ) -> HermesResult<Self> {
+        let host = normalize_native_host(host)?;
+        if port == 0 {
+            return Err(HermesError::Validation(
+                "IRC native port must be non-zero".to_owned(),
+            ));
+        }
+        let lookup = tokio::time::timeout(
+            IRC_NATIVE_OPERATION_TIMEOUT,
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| HermesError::Timeout("IRC native DNS resolution timed out".to_owned()))??;
+        let addresses: Vec<SocketAddr> = lookup.collect();
+        if addresses.is_empty() {
+            return Err(HermesError::Security(
+                "IRC native server host resolved to no addresses".to_owned(),
+            ));
+        }
+        for address in &addresses {
+            validate_native_address(
+                *address,
+                allow_private_addresses,
+                allow_insecure_plaintext_loopback,
+            )?;
+        }
+        let mut last_error = None;
+        for address in addresses {
+            match Self::open_transport(
+                address,
+                host.as_str(),
+                allow_insecure_plaintext_loopback,
+                allow_private_addresses,
+            )
+            .await
+            {
+                Ok(client) => return Ok(client),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        match last_error {
+            Some(error) => Err(error),
+            None => Err(HermesError::Io(std::io::Error::other(
+                "IRC native connection failed",
+            ))),
+        }
+    }
+
+    /// Validate and connect to an already resolved socket address.
+    ///
+    /// The numeric address is still passed through [`SsrfPolicy::validate_ip`]
+    /// unless `allow_private_addresses` is explicitly set for loopback tests,
+    /// and non-loopback plaintext is refused before any connection attempt.
+    /// `server_name` is validated as a TLS [`ServerName`] for secure
+    /// connections.
+    ///
+    /// # Errors
+    /// Returns a security error for a disallowed address, plaintext
+    /// non-loopback target, invalid TLS server name, or failed TLS handshake,
+    /// a timeout error when the connection or handshake stalls, and an I/O
+    /// error when the connection fails.
+    pub async fn connect_addr(
+        address: SocketAddr,
+        server_name: &str,
+        allow_insecure_plaintext_loopback: bool,
+        allow_private_addresses: bool,
+    ) -> HermesResult<Self> {
+        validate_native_address(
+            address,
+            allow_private_addresses,
+            allow_insecure_plaintext_loopback,
+        )?;
+        let server_name = normalize_native_host(server_name)?;
+        Self::open_transport(
+            address,
+            server_name.as_str(),
+            allow_insecure_plaintext_loopback,
+            allow_private_addresses,
+        )
+        .await
+    }
+
+    /// Open the validated transport for one address.
+    async fn open_transport(
+        address: SocketAddr,
+        server_name: &str,
+        allow_insecure_plaintext_loopback: bool,
+        allow_private_addresses: bool,
+    ) -> HermesResult<Self> {
+        let stream =
+            tokio::time::timeout(IRC_NATIVE_OPERATION_TIMEOUT, TcpStream::connect(address))
+                .await
+                .map_err(|_| {
+                    HermesError::Timeout("IRC native connect attempt timed out".to_owned())
+                })??;
+        let peer = stream.peer_addr().map_err(|_| {
+            HermesError::Protocol("IRC native peer address is unavailable".to_owned())
+        })?;
+        validate_native_address(
+            peer,
+            allow_private_addresses,
+            allow_insecure_plaintext_loopback,
+        )?;
+        let transport = if allow_insecure_plaintext_loopback {
+            IrcNativeTransport::Plain(stream)
+        } else {
+            let server_name = tls_server_name(server_name)?;
+            let connector = TlsConnector::from(tls_client_config()?);
+            let stream = tokio::time::timeout(
+                IRC_NATIVE_OPERATION_TIMEOUT,
+                connector.connect(server_name, stream),
+            )
+            .await
+            .map_err(|_| HermesError::Timeout("IRC native TLS handshake timed out".to_owned()))?
+            .map_err(|_| HermesError::Security("IRC native TLS handshake failed".to_owned()))?;
+            IrcNativeTransport::Tls(Box::new(stream))
+        };
+        Ok(Self {
+            transport,
+            read_buffer: Vec::new(),
+        })
+    }
+
+    /// Validate and send one CRLF-terminated IRC frame.
+    ///
+    /// # Errors
+    /// Returns a validation error for an unsafe frame, a timeout error when the
+    /// write stalls, and an I/O error when the socket fails.
+    pub async fn send_line(&mut self, line: &str) -> HermesResult<()> {
+        let line = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line);
+        parse_irc_frame(line.as_bytes())?;
+        let mut frame = Zeroizing::new(String::with_capacity(line.len().saturating_add(2)));
+        frame.push_str(line);
+        frame.push_str("\r\n");
+        tokio::time::timeout(
+            IRC_NATIVE_OPERATION_TIMEOUT,
+            self.transport.write_all(frame.as_str().as_bytes()),
+        )
+        .await
+        .map_err(|_| HermesError::Timeout("IRC native write timed out".to_owned()))??;
+        tokio::time::timeout(IRC_NATIVE_OPERATION_TIMEOUT, self.transport.flush())
+            .await
+            .map_err(|_| HermesError::Timeout("IRC native flush timed out".to_owned()))??;
+        Ok(())
+    }
+
+    /// Read one bounded CRLF-delimited frame from the server.
+    ///
+    /// # Errors
+    /// Returns a protocol error for an oversized buffer, an early disconnect,
+    /// or a malformed frame, a timeout error when no frame arrives, and an I/O
+    /// error when the socket fails.
+    pub async fn next_frame(&mut self) -> HermesResult<IrcMessage> {
+        loop {
+            if let Some(index) = self
+                .read_buffer
+                .windows(2)
+                .position(|window| window == b"\r\n")
+            {
+                let drained: Vec<u8> = self.read_buffer.drain(..index.saturating_add(2)).collect();
+                let content = drained.get(..index).ok_or_else(|| {
+                    HermesError::Protocol("IRC native frame boundary is invalid".to_owned())
+                })?;
+                if content.is_empty() {
+                    continue;
+                }
+                return parse_irc_frame(content);
+            }
+            if self.read_buffer.len() > IRC_NATIVE_MAX_BUFFER_BYTES {
+                return Err(HermesError::Protocol(format!(
+                    "IRC native read buffer exceeded {IRC_NATIVE_MAX_BUFFER_BYTES} bytes"
+                )));
+            }
+            let mut chunk = [0_u8; 1_024];
+            let read = tokio::time::timeout(
+                IRC_NATIVE_OPERATION_TIMEOUT,
+                self.transport.read(&mut chunk),
+            )
+            .await
+            .map_err(|_| HermesError::Timeout("IRC native read timed out".to_owned()))??;
+            if read == 0 {
+                return Err(HermesError::Protocol(
+                    "IRC server closed the connection".to_owned(),
+                ));
+            }
+            let bytes = chunk.get(..read).ok_or_else(|| {
+                HermesError::Protocol("IRC native read returned an invalid length".to_owned())
+            })?;
+            self.read_buffer.extend_from_slice(bytes);
+        }
+    }
+
+    /// Negotiate registration, optional IRCv3 SASL 3.1, and the channel join.
+    ///
+    /// SASL is performed interactively: the client advertises `CAP LS 302`,
+    /// requires a `CAP ACK` that includes `sasl`, waits for the server's
+    /// `AUTHENTICATE +` challenge, chunks the base64 PLAIN payload into
+    /// 400-byte `AUTHENTICATE` frames, waits for numeric `903`, and only then
+    /// sends `CAP END`. A `NAK`, a missing `sasl` capability, or any of
+    /// numerics `904`/`905`/`906`/`907` fails closed with
+    /// [`HermesError::Security`].
+    ///
+    /// # Errors
+    /// Returns a validation error when the stored configuration no longer
+    /// validates, a security error for a failed SASL negotiation, and the same
+    /// write/read errors as [`IrcNativeClient::send_line`] and
+    /// [`IrcNativeClient::next_frame`].
+    pub async fn register(&mut self, config: &IrcConfig) -> HermesResult<()> {
+        let nick = validate_nick(config.nick())?;
+        let channel = validate_channel(config.channel())?;
+        if config.has_server_password() {
+            let password = Zeroizing::new(validate_irc_secret(
+                "IRC server password",
+                config.server_password.as_str(),
+            )?);
+            let line = Zeroizing::new(format!("PASS :{}", password.as_str()));
+            self.send_line(line.as_str()).await?;
+        }
+        let sasl_password = if config.has_sasl_password() {
+            Some(Zeroizing::new(validate_irc_secret(
+                "IRC SASL password",
+                config.sasl_password.as_str(),
+            )?))
+        } else {
+            None
+        };
+        if sasl_password.is_some() {
+            self.send_line("CAP LS 302").await?;
+        }
+        self.send_line(&format!("NICK {nick}")).await?;
+        self.send_line(&format!("USER {nick} 0 * :IRC relay"))
+            .await?;
+        if let Some(password) = sasl_password {
+            self.negotiate_sasl(nick, password.as_str()).await?;
+        }
+        self.send_line(&format!("JOIN {channel}")).await
+    }
+
+    /// Run the IRCv3 SASL 3.1 PLAIN handshake.
+    async fn negotiate_sasl(&mut self, nick: &str, password: &str) -> HermesResult<()> {
+        self.wait_for_cap_ls().await?;
+        self.send_line("CAP REQ :sasl").await?;
+        self.wait_for_cap_ack().await?;
+        self.send_line("AUTHENTICATE PLAIN").await?;
+        self.wait_for_authenticate_challenge().await?;
+        let payload = sasl_plain_payload(nick, password)?;
+        self.send_sasl_payload(payload.as_str()).await?;
+        self.wait_for_sasl_success().await?;
+        self.send_line("CAP END").await
+    }
+
+    /// Read one registration frame, answering `PING` automatically.
+    async fn next_registration_frame(&mut self) -> HermesResult<Option<IrcMessage>> {
+        let message = self.next_frame().await?;
+        if message.is_command("PING") {
+            self.answer_ping(&message).await?;
+            return Ok(None);
+        }
+        Ok(Some(message))
+    }
+
+    /// Wait for a complete `CAP LS` reply and require `sasl`.
+    async fn wait_for_cap_ls(&mut self) -> HermesResult<()> {
+        let mut advertised = false;
+        for _ in 0..IRC_NATIVE_MAX_FRAMES {
+            let Some(message) = self.next_registration_frame().await? else {
+                continue;
+            };
+            let Some((subcommand, capabilities, continuation)) = cap_parameters(&message) else {
+                if let Some(error) = sasl_failure(&message) {
+                    return Err(error);
+                }
+                continue;
+            };
+            if subcommand.eq_ignore_ascii_case("LS") {
+                advertised |= capabilities_include_sasl(capabilities);
+                if !continuation {
+                    if advertised {
+                        return Ok(());
+                    }
+                    return Err(HermesError::Security(
+                        "IRC server did not advertise the sasl capability".to_owned(),
+                    ));
+                }
+            } else if subcommand.eq_ignore_ascii_case("NAK") {
+                return Err(HermesError::Security(
+                    "IRC server rejected capability negotiation".to_owned(),
+                ));
+            }
+        }
+        Err(HermesError::Security(
+            "IRC server did not advertise the sasl capability".to_owned(),
+        ))
+    }
+
+    /// Wait for `CAP ACK` and require the `sasl` capability.
+    async fn wait_for_cap_ack(&mut self) -> HermesResult<()> {
+        for _ in 0..IRC_NATIVE_MAX_FRAMES {
+            let Some(message) = self.next_registration_frame().await? else {
+                continue;
+            };
+            if let Some((subcommand, capabilities, _)) = cap_parameters(&message) {
+                if subcommand.eq_ignore_ascii_case("NAK") {
+                    return Err(HermesError::Security(
+                        "IRC server rejected the sasl capability".to_owned(),
+                    ));
+                }
+                if subcommand.eq_ignore_ascii_case("ACK") {
+                    if capabilities_include_sasl(capabilities) {
+                        return Ok(());
+                    }
+                    return Err(HermesError::Security(
+                        "IRC CAP ACK did not include the sasl capability".to_owned(),
+                    ));
+                }
+            }
+            if let Some(error) = sasl_failure(&message) {
+                return Err(error);
+            }
+        }
+        Err(HermesError::Security(
+            "IRC server did not acknowledge the sasl capability".to_owned(),
+        ))
+    }
+
+    /// Wait for the server's `AUTHENTICATE +` PLAIN challenge.
+    async fn wait_for_authenticate_challenge(&mut self) -> HermesResult<()> {
+        for _ in 0..IRC_NATIVE_MAX_FRAMES {
+            let Some(message) = self.next_registration_frame().await? else {
+                continue;
+            };
+            if message.is_command("AUTHENTICATE") {
+                if message.trailing() == Some("+") {
+                    return Ok(());
+                }
+                return Err(HermesError::Security(
+                    "IRC SASL server sent an unexpected challenge".to_owned(),
+                ));
+            }
+            if let Some(error) = sasl_failure(&message) {
+                return Err(error);
+            }
+        }
+        Err(HermesError::Security(
+            "IRC SASL server did not send an AUTHENTICATE + challenge".to_owned(),
+        ))
+    }
+
+    /// Wait for numeric `903` (RPL_SASLSUCCESS).
+    async fn wait_for_sasl_success(&mut self) -> HermesResult<()> {
+        for _ in 0..IRC_NATIVE_MAX_FRAMES {
+            let Some(message) = self.next_registration_frame().await? else {
+                continue;
+            };
+            if message.is_command("903") {
+                return Ok(());
+            }
+            if let Some(error) = sasl_failure(&message) {
+                return Err(error);
+            }
+        }
+        Err(HermesError::Security(
+            "IRC SASL authentication did not return numeric 903".to_owned(),
+        ))
+    }
+
+    /// Send the base64 SASL payload in 400-byte `AUTHENTICATE` frames.
+    async fn send_sasl_payload(&mut self, encoded: &str) -> HermesResult<()> {
+        if encoded.is_empty() {
+            return Err(HermesError::Validation(
+                "IRC SASL payload must not be empty".to_owned(),
+            ));
+        }
+        for chunk in encoded.as_bytes().chunks(IRC_SASL_MAX_CHUNK_BYTES) {
+            let chunk = std::str::from_utf8(chunk).map_err(|_| {
+                HermesError::Validation("IRC SASL payload must be ASCII".to_owned())
+            })?;
+            let line = Zeroizing::new(format!("AUTHENTICATE {chunk}"));
+            self.send_line(line.as_str()).await?;
+        }
+        if encoded.len().is_multiple_of(IRC_SASL_MAX_CHUNK_BYTES) {
+            self.send_line("AUTHENTICATE +").await?;
+        }
+        Ok(())
+    }
+
+    /// Send text to a channel or nickname with safe `PRIVMSG` framing.
+    ///
+    /// # Errors
+    /// Returns a validation error for a malformed target or text and the same
+    /// write errors as [`IrcNativeClient::send_line`].
+    pub async fn send_privmsg(&mut self, target: &str, text: &str) -> HermesResult<()> {
+        for line in format_privmsg(target, text)? {
+            self.send_line(&line).await?;
+        }
+        Ok(())
+    }
+
+    /// Send a `PONG` for one `PING` token.
+    ///
+    /// # Errors
+    /// Returns a validation error for a malformed token and the same write
+    /// errors as [`IrcNativeClient::send_line`].
+    pub async fn send_pong(&mut self, token: &str) -> HermesResult<()> {
+        self.send_line(&format_pong(token)?).await
+    }
+
+    /// Answer a `PING` frame and report whether a response was sent.
+    ///
+    /// # Errors
+    /// Returns a validation error for a tokenless `PING` and the same write
+    /// errors as [`IrcNativeClient::send_pong`].
+    pub async fn answer_ping(&mut self, message: &IrcMessage) -> HermesResult<bool> {
+        if !message.is_command("PING") {
+            return Ok(false);
+        }
+        let token = message.trailing().ok_or_else(|| {
+            HermesError::Validation("IRC PING frame must contain a token".to_owned())
+        })?;
+        self.send_pong(token).await?;
+        Ok(true)
+    }
+
+    /// Read frames until a `PRIVMSG` becomes an inbound message.
+    ///
+    /// `PING` frames are answered automatically, `NOTICE` frames are ignored
+    /// as non-replyable telemetry, and all other frames are bounded by
+    /// `IRC_NATIVE_MAX_FRAMES`.
+    ///
+    /// # Errors
+    /// Returns a timeout error when the frame budget is exhausted and the same
+    /// read/write errors as [`IrcNativeClient::next_frame`].
+    pub async fn await_privmsg(&mut self, config: &IrcConfig) -> HermesResult<InboundMessage> {
+        for _ in 0..IRC_NATIVE_MAX_FRAMES {
+            let message = self.next_frame().await?;
+            if message.is_command("PING") {
+                self.answer_ping(&message).await?;
+                continue;
+            }
+            if message.is_command("NOTICE") {
+                continue;
+            }
+            if let Some(inbound) = inbound_message_from_irc(&message, config.nick()) {
+                return Ok(inbound);
+            }
+        }
+        Err(HermesError::Timeout(format!(
+            "IRC native conversation did not yield a text message within {IRC_NATIVE_MAX_FRAMES} frames"
+        )))
+    }
+}
+
+/// Validate and normalize a native IRC host used for DNS and TLS SNI.
+fn normalize_native_host(raw: &str) -> HermesResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HermesError::Validation(
+            "IRC native host must not be empty".to_owned(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(HermesError::Validation(
+            "IRC native host must not contain controls or whitespace".to_owned(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|character| matches!(character, '/' | '\\' | '@' | '#' | '?'))
+    {
+        return Err(HermesError::Validation(
+            "IRC native host must be a bare hostname or IP address".to_owned(),
+        ));
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return Ok(unbracketed.to_owned());
+    }
+    let host = unbracketed.strip_suffix('.').unwrap_or(unbracketed);
+    if host.is_empty() || host.len() > IRC_MAX_HOST_BYTES {
+        return Err(HermesError::Validation(format!(
+            "IRC native hostname must be 1 to {IRC_MAX_HOST_BYTES} bytes"
+        )));
+    }
+    if host.split('.').any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || label.starts_with('-')
+            || label.ends_with('-')
+    }) {
+        return Err(HermesError::Validation(
+            "IRC native hostname contains an invalid label".to_owned(),
+        ));
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+/// Reject plaintext non-loopback targets and apply the SSRF address policy.
+fn validate_native_address(
+    address: SocketAddr,
+    allow_private_addresses: bool,
+    allow_insecure_plaintext_loopback: bool,
+) -> HermesResult<()> {
+    if allow_insecure_plaintext_loopback && !is_strict_loopback(address.ip()) {
+        return Err(HermesError::Security(
+            "IRC plaintext transport is only permitted for strict loopback peers".to_owned(),
+        ));
+    }
+    if !allow_private_addresses {
+        SsrfPolicy::validate_ip(address.ip())?;
+    }
+    Ok(())
+}
+
+/// Return whether an IP is strictly `127.0.0.1` or `::1`.
+fn is_strict_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(address) => address == Ipv4Addr::LOCALHOST,
+        IpAddr::V6(address) => address == Ipv6Addr::LOCALHOST,
+    }
+}
+
+/// Validate a TLS server name from a host or IP literal.
+fn tls_server_name(host: &str) -> HermesResult<ServerName<'static>> {
+    ServerName::try_from(host.to_owned())
+        .map_err(|_| HermesError::Security("IRC native TLS server name is invalid".to_owned()))
+}
+
+/// Build a TLS client with Mozilla WebPKI roots and the ring provider.
+fn tls_client_config() -> HermesResult<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // Workspace intentionally pins rustls to the ring backend without aws-lc-rs.
+    #[allow(deprecated)]
+    let provider = crypto::ring::default_provider();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| HermesError::Security("IRC native TLS configuration is invalid".to_owned()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Return one CAP subcommand and its capability list.
+fn cap_parameters(message: &IrcMessage) -> Option<(&str, &[String], bool)> {
+    if !message.is_command("CAP") || message.params.len() < 2 {
+        return None;
+    }
+    let subcommand = message.params.get(1)?.as_str();
+    let mut parameters = message.params.get(2..)?;
+    let continuation = parameters
+        .first()
+        .is_some_and(|value| value.as_str() == "*");
+    if continuation {
+        parameters = parameters.get(1..)?;
+    }
+    Some((subcommand, parameters, continuation))
+}
+
+/// Return whether a CAP LS/ACK list contains `sasl`.
+fn capabilities_include_sasl(capabilities: &[String]) -> bool {
+    capabilities
+        .iter()
+        .flat_map(|value| value.split_whitespace())
+        .any(|token| {
+            token
+                .split_once('=')
+                .map_or(token, |(name, _)| name)
+                .eq_ignore_ascii_case("sasl")
+        })
+}
+
+/// Map a SASL failure numeric to a fail-closed security error.
+fn sasl_failure(message: &IrcMessage) -> Option<HermesError> {
+    matches!(message.command.as_str(), "904" | "905" | "906" | "907").then(|| {
+        HermesError::Security(format!(
+            "IRC SASL authentication failed with numeric {}",
+            message.command
+        ))
+    })
+}
+
+/// Build the base64 IRCv3 SASL PLAIN payload.
+fn sasl_plain_payload(nick: &str, password: &str) -> HermesResult<Zeroizing<String>> {
+    let nick = validate_nick(nick)?;
+    let password = Zeroizing::new(validate_irc_secret("IRC SASL password", password)?);
+    let joined = Zeroizing::new(format!("\0{nick}\0{}", password.as_str()));
+    let encoded = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD.encode(joined.as_str().as_bytes()),
+    );
+    if encoded.is_empty() {
+        return Err(HermesError::Validation(
+            "IRC SASL payload must not be empty".to_owned(),
+        ));
+    }
+    Ok(encoded)
+}
+
+impl fmt::Debug for IrcNativeClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IrcNativeClient")
+            .finish_non_exhaustive()
     }
 }
 
@@ -1031,8 +2037,6 @@ mod tests {
         )
         .unwrap()
         .with_server_password(test_secret("server"))
-        .unwrap()
-        .with_sasl_password(test_secret("sasl"))
         .unwrap();
         IrcAdapter::new(config, test_secret("pairing")).unwrap()
     }
@@ -1048,8 +2052,6 @@ mod tests {
         )
         .unwrap()
         .with_server_password(test_secret("server"))
-        .unwrap()
-        .with_sasl_password(test_secret("sasl"))
         .unwrap();
         IrcAdapter::new(config, test_secret("pairing")).unwrap()
     }
@@ -1180,7 +2182,10 @@ mod tests {
         for bad_text in ["bad\rtext", "bad\0text", "bad\u{7}text"] {
             assert!(format_privmsg(target, bad_text).is_err());
         }
-        assert!(format_privmsg(target, "\n\n").unwrap().is_empty());
+        assert_eq!(
+            format_privmsg(target, "\n\n").unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -1264,7 +2269,20 @@ mod tests {
         assert!(!adapter.verify_webhook_secret(""));
         let registration = adapter.registration_lines().unwrap();
         assert!(registration.iter().any(|line| line.starts_with("PASS :")));
-        assert!(registration.iter().any(|line| line == "AUTHENTICATE PLAIN"));
+        assert_eq!(
+            registration
+                .iter()
+                .filter(|line| line.starts_with("AUTHENTICATE"))
+                .count(),
+            0
+        );
+        assert_eq!(
+            registration
+                .iter()
+                .filter(|line| line.starts_with("CAP "))
+                .count(),
+            0
+        );
         assert!(registration.iter().any(|line| line.starts_with("NICK ")));
         assert!(registration.iter().all(|line| !line.contains('\r')));
         assert!(registration.iter().all(|line| !line.contains('\n')));
@@ -1275,6 +2293,11 @@ mod tests {
         assert_eq!(inbound.sender_id, "visitor");
         assert_eq!(inbound.channel_id, "#operations");
         assert_eq!(inbound.text, "hello");
+        let notice = format!(
+            ":{} NOTICE #operations :notice text",
+            test_prefix("visitor")
+        );
+        assert!(adapter.parse_inbound_line(&notice).unwrap().is_none());
         let echo = format!(":{} PRIVMSG #operations :self echo", test_prefix("bridge"));
         assert!(adapter.parse_inbound_line(&echo).unwrap().is_none());
         assert_eq!(
@@ -1397,7 +2420,7 @@ mod tests {
                 "{error}"
             );
         }
-        assert!(server.captured().is_empty());
+        assert_eq!(server.captured().len(), 0);
     }
 
     #[tokio::test]
@@ -1409,7 +2432,7 @@ mod tests {
             .encode(format!("\0bridge\0{sasl}").as_bytes());
         let body: &'static str = Box::leak(
             format!(
-                "upstream echoed {webhook}, {server}, {sasl}, {sasl_encoded}, plus {{ \"password\": \"{sasl}\" }} {}",
+                "upstream echoed {webhook}, {server}, plus {{ \"password\": \"{server}\" }} {}",
                 "Z".repeat(65_536)
             )
             .into_boxed_str(),
@@ -1424,9 +2447,8 @@ mod tests {
         )
         .unwrap()
         .with_server_password(&server)
-        .unwrap()
-        .with_sasl_password(&sasl)
         .unwrap();
+        let sasl_config = config.clone().with_sasl_password(&sasl).unwrap();
         let adapter = IrcAdapter::new(config, test_secret("pairing")).unwrap();
 
         let error = adapter
@@ -1436,11 +2458,19 @@ mod tests {
         assert!(matches!(error, HermesError::Provider(_)), "{error}");
         let rendered = error.to_string();
         assert!(rendered.contains("500"), "{rendered}");
-        for secret in [&webhook, &server, &sasl] {
+        for secret in [&webhook, &server] {
             assert!(!rendered.contains(secret), "{rendered}");
         }
-        assert!(!rendered.contains(&sasl_encoded), "{rendered}");
         assert!(rendered.chars().count() <= crate::MAX_ERROR_BODY_CHARS + 128);
+
+        let scrubbed = scrub_irc_error(
+            &format!("upstream echoed {webhook}, {server}, {sasl}, {sasl_encoded}"),
+            &sasl_config,
+        );
+        for secret in [&webhook, &server, &sasl] {
+            assert!(!scrubbed.contains(secret), "{scrubbed}");
+        }
+        assert!(!scrubbed.contains(&sasl_encoded), "{scrubbed}");
     }
 
     #[test]

@@ -6,14 +6,18 @@
 //! - `X-Lark-Signature` is the lowercase SHA-256 digest of timestamp, nonce,
 //!   encrypt key, and raw body, compared with [`Redactor::constant_time_eq`];
 //! - a verification-token check and a bounded timestamp window protect
-//!   `url_verification` challenges and event callbacks from replay;
+//!   `url_verification` challenges and event callbacks from replay, and
+//!   verified callbacks are deduplicated through a bounded replay cache;
 //! - `receive_id_type` is restricted to the four documented values, and every
 //!   recipient identifier has a strict bounded grammar;
 //! - the API base is SSRF-validated, resolved, and address-pinned with
 //!   redirects disabled; the app secret and tenant token are [`zeroize::Zeroizing`];
 //! - inbound senders are admitted only through a [`hermes_security::PairingGate`].
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
@@ -68,6 +72,15 @@ const MAX_OUTBOUND_CHUNKS: usize = 32;
 
 /// Maximum challenge length, in bytes.
 const MAX_CHALLENGE_BYTES: usize = 4_096;
+
+/// Maximum webhook body accepted for verified parsing, in bytes.
+const MAX_WEBHOOK_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum verified callback digests retained for replay defense.
+const MAX_REPLAY_CACHE_ENTRIES: usize = 4_096;
+
+/// How long a verified callback digest blocks replays (twice the skew window).
+const REPLAY_CACHE_TTL: Duration = Duration::from_secs(7_200);
 
 /// Supported `receive_id_type` values.
 const RECEIVE_ID_TYPES: [&str; 4] = ["open_id", "user_id", "union_id", "chat_id"];
@@ -376,6 +389,60 @@ fn callback_signature(encrypt_key: &str, timestamp: &str, nonce: &str, body: &[u
     hex::encode(digest.finalize())
 }
 
+/// Bounded TTL cache of verified callback digests for replay defense.
+struct ReplayCache {
+    /// Verified digests with their recording time.
+    seen: HashMap<[u8; 32], Instant>,
+}
+
+impl ReplayCache {
+    /// Record a digest, evicting expired and oldest entries beyond capacity.
+    fn record(&mut self, digest: [u8; 32]) {
+        let now = Instant::now();
+        self.seen
+            .retain(|_, recorded| now.saturating_duration_since(*recorded) < REPLAY_CACHE_TTL);
+        while self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
+            let Some(oldest) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, recorded)| **recorded)
+                .map(|(digest, _)| *digest)
+            else {
+                break;
+            };
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(digest, now);
+    }
+
+    /// Whether a digest was recorded and is still inside the TTL.
+    fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.seen.get(digest).is_some_and(|recorded| {
+            Instant::now().saturating_duration_since(*recorded) < REPLAY_CACHE_TTL
+        })
+    }
+}
+
+/// SHA-256 replay digest over the normalized fields of a verified callback.
+///
+/// Each field is length-prefixed so distinct tuples cannot collide by
+/// concatenation.
+fn replay_digest(timestamp: &str, nonce: &str, signature: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for part in [timestamp, nonce, signature] {
+        hasher.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let mut digest = [0_u8; 32];
+    digest.copy_from_slice(&hasher.finalize());
+    digest
+}
+
+/// Lock the replay cache, recovering from lock poisoning.
+fn lock_replay_cache(cache: &Mutex<ReplayCache>) -> std::sync::MutexGuard<'_, ReplayCache> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Feishu / Lark adapter implementing [`PlatformAdapter`].
 #[derive(Clone)]
 pub struct FeishuAdapter {
@@ -383,6 +450,8 @@ pub struct FeishuAdapter {
     config: FeishuConfig,
     /// Inbound sender authorization.
     auth: PairingAuth,
+    /// Verified callback replay digests.
+    replay_cache: Arc<Mutex<ReplayCache>>,
 }
 
 impl FeishuAdapter {
@@ -411,12 +480,26 @@ impl FeishuAdapter {
         Ok(Self {
             config,
             auth: PairingAuth::new(pairing)?,
+            replay_cache: Arc::new(Mutex::new(ReplayCache {
+                seen: HashMap::new(),
+            })),
         })
     }
 
     /// Validated adapter configuration.
     pub fn config(&self) -> &FeishuConfig {
         &self.config
+    }
+
+    /// Record a verified callback, returning false when it is a replay.
+    fn accept_callback(&self, timestamp: &str, nonce: &str, signature: &str) -> bool {
+        let digest = replay_digest(timestamp, nonce, signature);
+        let mut cache = lock_replay_cache(&self.replay_cache);
+        if cache.contains(&digest) {
+            return false;
+        }
+        cache.record(digest);
+        true
     }
 
     /// Verify a Lark callback signature against the raw request body at an
@@ -531,6 +614,75 @@ impl FeishuAdapter {
     /// Alias for [`FeishuAdapter::handle_url_verification`].
     pub fn url_verification_challenge(&self, payload: &Value) -> HermesResult<Option<String>> {
         self.handle_url_verification(payload)
+    }
+
+    /// Verify a Lark callback signature over the raw body and parse its
+    /// events at an explicit clock value.
+    ///
+    /// This is the native signed-webhook entry point: the
+    /// `X-Lark-Signature` digest over `timestamp + nonce + encrypt_key +
+    /// body` is verified first, the verified `(timestamp, nonce, signature)`
+    /// tuple is recorded in a bounded replay cache, and only a verified,
+    /// non-replayed, bounded, UTF-8 JSON body is parsed into inbound
+    /// messages. `url_verification` challenges yield no messages here;
+    /// answer them with [`FeishuAdapter::handle_url_verification`].
+    ///
+    /// # Errors
+    /// Returns a security refusal when the signature does not verify or the
+    /// callback replays an already-verified tuple, and a validation refusal
+    /// for malformed or oversized bodies.
+    pub fn verify_and_parse_webhook_at(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<Vec<InboundMessage>> {
+        if body.len() > MAX_WEBHOOK_BODY_BYTES {
+            return Err(HermesError::Validation(format!(
+                "feishu callback body must be at most {MAX_WEBHOOK_BODY_BYTES} bytes"
+            )));
+        }
+        if !self.verify_webhook_signature_at(timestamp, nonce, body, signature, now) {
+            return Err(HermesError::Security(
+                "feishu callback signature verification failed".to_owned(),
+            ));
+        }
+        if !self.accept_callback(timestamp.trim(), nonce.trim(), signature.trim()) {
+            return Err(HermesError::Security(
+                "feishu callback was already verified and cannot be replayed".to_owned(),
+            ));
+        }
+        let text = std::str::from_utf8(body)
+            .map_err(|_| HermesError::Validation("feishu callback body is not UTF-8".to_owned()))?;
+        let payload = serde_json::from_str::<Value>(text).map_err(|_| {
+            HermesError::Validation("feishu callback body is not valid JSON".to_owned())
+        })?;
+        self.parse_inbound_events(&payload)
+    }
+
+    /// Verify a Lark callback signature over the raw body and parse its
+    /// events using the current clock.
+    ///
+    /// # Errors
+    /// Returns a security refusal when the signature does not verify or the
+    /// callback replays an already-verified tuple, and a validation refusal
+    /// for malformed or oversized bodies.
+    pub fn verify_and_parse_webhook(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+    ) -> HermesResult<Vec<InboundMessage>> {
+        self.verify_and_parse_webhook_at(
+            body,
+            timestamp,
+            nonce,
+            signature,
+            OffsetDateTime::now_utc(),
+        )
     }
 
     /// Parse Feishu v2 `im.message.receive_v1` text callbacks.
@@ -694,11 +846,13 @@ impl FeishuAdapter {
                 .json(&payload)
                 .send()
                 .await
-                .map_err(|error| feishu_transport_error(error, &self.config))?;
+                .map_err(|error| {
+                    feishu_transport_error(error, &self.config, tenant_token.as_str())
+                })?;
             let status = response.status();
             if !status.is_success() {
                 let body = read_error_body_bounded(response, MAX_ERROR_BODY_BYTES).await;
-                let preview = scrub_feishu_error(&body, &self.config);
+                let preview = scrub_feishu_error(&body, &self.config, tenant_token.as_str());
                 return Err(HermesError::Provider(format!(
                     "feishu message send returned HTTP {status}: {preview}"
                 )));
@@ -728,16 +882,17 @@ impl FeishuAdapter {
             "app_id": self.config.app_id,
             "app_secret": self.config.app_secret.as_str(),
         });
+        let empty_token = Zeroizing::new(String::new());
         let response = client
             .post(url.as_str())
             .json(&payload)
             .send()
             .await
-            .map_err(|error| feishu_transport_error(error, &self.config))?;
+            .map_err(|error| feishu_transport_error(error, &self.config, empty_token.as_str()))?;
         let status = response.status();
         let body = read_error_body_bounded(response, MAX_ERROR_BODY_BYTES).await;
         if !status.is_success() {
-            let preview = scrub_feishu_error(&body, &self.config);
+            let preview = scrub_feishu_error(&body, &self.config, empty_token.as_str());
             return Err(HermesError::Provider(format!(
                 "feishu tenant token returned HTTP {status}: {preview}"
             )));
@@ -833,18 +988,31 @@ fn bearer_header(token: &str) -> HermesResult<HeaderValue> {
 }
 
 /// Map a transport failure to a bounded, credential-free provider error.
-fn feishu_transport_error(error: reqwest::Error, config: &FeishuConfig) -> HermesError {
-    let detail = scrub_feishu_error(&error.without_url().to_string(), config);
+///
+/// `tenant_token` is the token actually used for the failing request, so a
+/// dynamically fetched token is redacted even though it never appears in
+/// [`FeishuConfig`].
+fn feishu_transport_error(
+    error: reqwest::Error,
+    config: &FeishuConfig,
+    tenant_token: &str,
+) -> HermesError {
+    let detail = scrub_feishu_error(&error.without_url().to_string(), config, tenant_token);
     HermesError::Provider(format!("feishu transport failure: {detail}"))
 }
 
-/// Scrub app secrets and tokens from a bounded error preview.
-fn scrub_feishu_error(raw: &str, config: &FeishuConfig) -> String {
+/// Scrub app secrets and tenant tokens from a bounded error preview.
+///
+/// Both the configured tenant token and the `tenant_token` passed by the
+/// caller — which may be a freshly fetched dynamic token absent from
+/// [`FeishuConfig`] — are exact-value redacted before the preview is bounded.
+fn scrub_feishu_error(raw: &str, config: &FeishuConfig, tenant_token: &str) -> String {
     let mut stripped = raw.to_owned();
     for secret in [
         config.app_secret.as_str(),
         config.verification_token.as_str(),
         config.encrypt_key.as_str(),
+        tenant_token,
     ] {
         if !secret.is_empty() {
             stripped = stripped.replace(secret, "[REDACTED]");
@@ -1197,6 +1365,76 @@ mod tests {
         assert!(adapter.verify_webhook_token(&verification));
         assert!(!adapter.verify_verification_token(""));
         assert!(!adapter.verify_verification_token(&format!("{verification}x")));
+    }
+
+    #[test]
+    fn verified_webhooks_parse_once_and_reject_replays() {
+        let adapter = default_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = now.unix_timestamp().to_string();
+        let nonce = "nonce-1";
+        let body = br#"{"header":{"event_type":"im.message.receive_v1","create_time":"1700000000000"},"event":{"sender":{"sender_id":{"open_id":"ou_sender_1"}},"message":{"message_type":"text","chat_id":"oc_chat_1","content":"{\"text\":\"hello\"}"}}}"#;
+        let signature =
+            callback_signature(test_secret("encrypt").as_str(), &timestamp, nonce, body);
+        let messages = adapter
+            .verify_and_parse_webhook_at(body, &timestamp, nonce, &signature, now)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        let replay = adapter
+            .verify_and_parse_webhook_at(body, &timestamp, nonce, &signature, now)
+            .unwrap_err();
+        assert!(matches!(replay, HermesError::Security(_)), "{replay}");
+        // A fresh nonce over the same body is not a replay.
+        let fresh_nonce = "nonce-2";
+        let fresh_signature = callback_signature(
+            test_secret("encrypt").as_str(),
+            &timestamp,
+            fresh_nonce,
+            body,
+        );
+        let messages = adapter
+            .verify_and_parse_webhook_at(body, &timestamp, fresh_nonce, &fresh_signature, now)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn error_scrubbing_redacts_dynamically_fetched_tenant_tokens() {
+        let config = FeishuConfig::new(
+            "cli_test_app",
+            test_secret("app-secret"),
+            test_secret("verification"),
+            test_secret("encrypt"),
+        )
+        .unwrap();
+        assert!(!config.has_tenant_access_token());
+        let dynamic = test_secret("dynamic-tenant");
+        let scrubbed = scrub_feishu_error(
+            &format!("upstream echoed tenant token {dynamic}"),
+            &config,
+            &dynamic,
+        );
+        assert!(
+            !scrubbed.contains(&dynamic),
+            "dynamic token leaked: {scrubbed}"
+        );
+        assert!(scrubbed.contains("[REDACTED]"), "{scrubbed}");
+        for secret in [
+            test_secret("app-secret"),
+            test_secret("verification"),
+            test_secret("encrypt"),
+        ] {
+            let scrubbed = scrub_feishu_error(
+                &format!("upstream echoed secret {secret} and token {dynamic}"),
+                &config,
+                &dynamic,
+            );
+            assert!(!scrubbed.contains(&secret), "secret leaked: {scrubbed}");
+            assert!(
+                !scrubbed.contains(&dynamic),
+                "dynamic token leaked: {scrubbed}"
+            );
+        }
     }
 
     #[test]

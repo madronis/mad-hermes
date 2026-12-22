@@ -19,7 +19,10 @@
 //!   senders pass through a [`hermes_security::PairingGate`], and attachment-bearing events are
 //!   skipped rather than fetched;
 //! - long bodies are split at 50,000 characters (at most 32 chunks) and POST
-//!   as JSON with optional subject and threading headers.
+//!   as JSON with optional subject, `In-Reply-To`, and `References` headers;
+//! - `parse_rfc5322_message` bounds and validates raw RFC 5322 envelopes and
+//!   headers, refuses obsolete folding, and fails closed unless
+//!   `EMAIL_TRUST_FROM_HEADER_ENV` is exactly `true`.
 
 use std::fmt;
 
@@ -56,6 +59,21 @@ pub const EMAIL_MAX_SUBJECT_CHARS: usize = 512;
 
 /// Maximum accepted threading-header length, in characters.
 pub const EMAIL_MAX_MESSAGE_ID_CHARS: usize = 998;
+
+/// Environment variable that opts in to trusting the RFC 5322 `From` header.
+pub const EMAIL_TRUST_FROM_HEADER_ENV: &str = "EMAIL_TRUST_FROM_HEADER";
+
+/// Maximum accepted raw RFC 5322 message size, in bytes.
+pub const EMAIL_MAX_RAW_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Maximum number of message identifiers retained from `References`.
+pub const EMAIL_MAX_REFERENCES: usize = 32;
+
+/// Maximum number of header fields accepted in one raw message.
+const EMAIL_MAX_HEADER_FIELDS: usize = 128;
+
+/// Maximum bytes in one unfolded RFC 5322 header line.
+const EMAIL_MAX_HEADER_LINE_BYTES: usize = 998;
 
 /// Maximum outbound text length accepted for one message, in bytes.
 const MAX_OUTBOUND_BYTES: usize = 256 * 1024;
@@ -212,6 +230,317 @@ pub struct EmailInbound {
     pub message_id: Option<String>,
     /// Optional validated reply-threading header.
     pub in_reply_to: Option<String>,
+}
+
+/// One bounded RFC 5322 inbound message with threading metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailRfc5322Message {
+    /// Lowercased bare sender address from the trusted `From` header.
+    pub from: String,
+    /// Optional lowercased recipient address from the `To` header.
+    pub to: Option<String>,
+    /// Optional validated subject.
+    pub subject: Option<String>,
+    /// Plain-text body with CRLF normalized to LF.
+    pub text: String,
+    /// Optional validated `Message-ID`.
+    pub message_id: Option<String>,
+    /// Optional validated `In-Reply-To` message identifier.
+    pub in_reply_to: Option<String>,
+    /// Zero or more validated identifiers from all `References` headers.
+    pub references: Vec<String>,
+}
+
+impl EmailRfc5322Message {
+    /// Build a reply subject without repeating an existing `Re:` prefix.
+    #[must_use]
+    pub fn reply_subject(&self) -> Option<String> {
+        self.subject.as_deref().map(|subject| {
+            let already_reply = subject
+                .get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("re:"));
+            if already_reply {
+                subject.to_owned()
+            } else {
+                format!("Re: {subject}")
+            }
+        })
+    }
+
+    /// Return a bounded `References` list ending with this message's id.
+    #[must_use]
+    pub fn reply_references(&self) -> Vec<String> {
+        let mut references = self.references.clone();
+        if let Some(message_id) = self.message_id.as_deref() {
+            references.retain(|existing| existing.as_str() != message_id);
+            references.truncate(EMAIL_MAX_REFERENCES.saturating_sub(1));
+            references.push(message_id.to_owned());
+        }
+        references.truncate(EMAIL_MAX_REFERENCES);
+        references
+    }
+}
+
+/// Interpret an `EMAIL_TRUST_FROM_HEADER` value with fail-closed semantics.
+///
+/// Only the ASCII case-insensitive value `true` opts in. Missing, empty,
+/// malformed, or non-UTF-8 values are treated as untrusted.
+#[must_use]
+pub fn email_trust_from_header(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| raw.trim().eq_ignore_ascii_case("true"))
+}
+
+/// Return whether the process environment explicitly opts in to the `From`
+/// header as the sender identity.
+#[must_use]
+pub fn trust_from_header_enabled() -> bool {
+    match std::env::var(EMAIL_TRUST_FROM_HEADER_ENV) {
+        Ok(value) => email_trust_from_header(Some(value.as_str())),
+        Err(_) => false,
+    }
+}
+
+/// Parse one bounded RFC 5322 message into a validated envelope and body.
+///
+/// The parser accepts CRLF or LF line endings, rejects NUL and bare CR bytes,
+/// rejects obsolete header folding and duplicate single-value headers, and
+/// bounds the raw message, header count, header-line length, references, and
+/// body controls. The `From` header is used only when `trust_from_header` is
+/// true; otherwise parsing fails closed with a security refusal.
+///
+/// # Errors
+/// Returns a security refusal when the `From` header is untrusted, and a
+/// validation error for malformed, oversized, or control-bearing input.
+pub fn parse_rfc5322_message(
+    raw: &[u8],
+    trust_from_header: bool,
+) -> HermesResult<EmailRfc5322Message> {
+    if raw.is_empty() {
+        return Err(HermesError::Validation(
+            "email raw message must not be empty".to_owned(),
+        ));
+    }
+    if raw.len() > EMAIL_MAX_RAW_MESSAGE_BYTES {
+        return Err(HermesError::Validation(format!(
+            "email raw message must be at most {EMAIL_MAX_RAW_MESSAGE_BYTES} bytes"
+        )));
+    }
+    if raw.contains(&0) {
+        return Err(HermesError::Validation(
+            "email raw message must not contain NUL bytes".to_owned(),
+        ));
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| HermesError::Validation("email raw message must be valid UTF-8".to_owned()))?;
+    let (header_block, body) = split_rfc5322_sections(text)?;
+    let headers = parse_rfc5322_headers(header_block)?;
+    if !trust_from_header {
+        return Err(HermesError::Security(format!(
+            "email RFC 5322 ingress requires {EMAIL_TRUST_FROM_HEADER_ENV}=true to trust the From header"
+        )));
+    }
+    let from = parse_mailbox(required_single_header(&headers, "from")?)?.to_ascii_lowercase();
+    let to = optional_single_header(&headers, "to")?
+        .map(|value| parse_mailbox(value))
+        .transpose()?
+        .map(str::to_ascii_lowercase);
+    let subject = optional_single_header(&headers, "subject")?
+        .map(|value| {
+            validate_header_value("email subject", value, EMAIL_MAX_SUBJECT_CHARS)
+                .map(str::to_owned)
+        })
+        .transpose()?;
+    let message_id = optional_single_header(&headers, "message-id")?
+        .map(|value| validate_message_id_header("email message_id", value).map(str::to_owned))
+        .transpose()?;
+    let in_reply_to = optional_single_header(&headers, "in-reply-to")?
+        .map(|value| validate_message_id_header("email in_reply_to", value).map(str::to_owned))
+        .transpose()?;
+    let references = parse_rfc5322_references(&headers)?;
+    let text = normalize_rfc5322_body(body)?;
+    Ok(EmailRfc5322Message {
+        from,
+        to,
+        subject,
+        text,
+        message_id,
+        in_reply_to,
+        references,
+    })
+}
+
+/// Split a raw message at its first header/body separator.
+fn split_rfc5322_sections(text: &str) -> HermesResult<(&str, &str)> {
+    if let Some(index) = text.find("\r\n\r\n") {
+        let body_start = index.saturating_add(4);
+        return Ok((&text[..index], &text[body_start..]));
+    }
+    if let Some(index) = text.find("\n\n") {
+        let body_start = index.saturating_add(2);
+        return Ok((&text[..index], &text[body_start..]));
+    }
+    Err(HermesError::Validation(
+        "email raw message must contain a header/body separator".to_owned(),
+    ))
+}
+
+/// Parse and validate the folded-free RFC 5322 header block.
+fn parse_rfc5322_headers(block: &str) -> HermesResult<Vec<(String, String)>> {
+    if block.trim().is_empty() {
+        return Err(HermesError::Validation(
+            "email raw message must contain headers".to_owned(),
+        ));
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for raw_line in block.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() || line.contains('\r') {
+            return Err(HermesError::Validation(
+                "email raw message contains a malformed header line".to_owned(),
+            ));
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(HermesError::Validation(
+                "email raw message must not use obsolete header folding".to_owned(),
+            ));
+        }
+        if line.len() > EMAIL_MAX_HEADER_LINE_BYTES {
+            return Err(HermesError::Validation(format!(
+                "email header line must be at most {EMAIL_MAX_HEADER_LINE_BYTES} bytes"
+            )));
+        }
+        if line.chars().any(char::is_control) {
+            return Err(HermesError::Validation(
+                "email header line must not contain control characters".to_owned(),
+            ));
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(HermesError::Validation(
+                "email header line must contain a colon".to_owned(),
+            ));
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(HermesError::Validation(
+                "email header name contains an unsupported character".to_owned(),
+            ));
+        }
+        if headers.len() >= EMAIL_MAX_HEADER_FIELDS {
+            return Err(HermesError::Validation(format!(
+                "email raw message must contain at most {EMAIL_MAX_HEADER_FIELDS} headers"
+            )));
+        }
+        let name = name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "from" | "to" | "subject" | "message-id" | "in-reply-to"
+        ) && headers.iter().any(|(existing, _)| existing == &name)
+        {
+            return Err(HermesError::Validation(format!(
+                "email raw message contains duplicate '{name}' headers"
+            )));
+        }
+        headers.push((name, value.trim().to_owned()));
+    }
+    Ok(headers)
+}
+
+/// Return the one value of a required single-value header.
+fn required_single_header<'a>(
+    headers: &'a [(String, String)],
+    name: &str,
+) -> HermesResult<&'a str> {
+    optional_single_header(headers, name)?.ok_or_else(|| {
+        HermesError::Validation(format!("email raw message is missing the '{name}' header"))
+    })
+}
+
+/// Return the optional single value of a header, rejecting duplicates.
+fn optional_single_header<'a>(
+    headers: &'a [(String, String)],
+    name: &str,
+) -> HermesResult<Option<&'a str>> {
+    let mut matched = headers
+        .iter()
+        .filter(|(existing, _)| existing.as_str() == name)
+        .map(|(_, value)| value.as_str());
+    let first = matched.next();
+    if matched.next().is_some() {
+        return Err(HermesError::Validation(format!(
+            "email raw message contains duplicate '{name}' headers"
+        )));
+    }
+    Ok(first)
+}
+
+/// Parse and bound every message identifier from all `References` headers.
+fn parse_rfc5322_references(headers: &[(String, String)]) -> HermesResult<Vec<String>> {
+    let mut references = Vec::new();
+    for (_, value) in headers
+        .iter()
+        .filter(|(name, _)| name.as_str() == "references")
+    {
+        if value.trim().is_empty() {
+            return Err(HermesError::Validation(
+                "email References header must not be empty".to_owned(),
+            ));
+        }
+        for token in value.split_ascii_whitespace() {
+            if references.len() >= EMAIL_MAX_REFERENCES {
+                return Err(HermesError::Validation(format!(
+                    "email References header must contain at most {EMAIL_MAX_REFERENCES} identifiers"
+                )));
+            }
+            references.push(validate_message_id_header("email references", token)?.to_owned());
+        }
+    }
+    Ok(references)
+}
+
+/// Normalize a bounded body to LF and reject unsafe controls.
+fn normalize_rfc5322_body(body: &str) -> HermesResult<String> {
+    if body.trim().is_empty() {
+        return Err(HermesError::Validation(
+            "email raw message body must not be empty".to_owned(),
+        ));
+    }
+    let mut normalized = String::with_capacity(body.len());
+    let mut characters = body.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\0' => {
+                return Err(HermesError::Validation(
+                    "email raw message body must not contain NUL".to_owned(),
+                ));
+            }
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                    normalized.push('\n');
+                } else {
+                    return Err(HermesError::Validation(
+                        "email raw message body must not contain a bare carriage return".to_owned(),
+                    ));
+                }
+            }
+            '\n' => normalized.push('\n'),
+            control if control.is_control() && control != '\t' => {
+                return Err(HermesError::Validation(
+                    "email raw message body must not contain control characters".to_owned(),
+                ));
+            }
+            other => normalized.push(other),
+        }
+    }
+    if normalized.trim().is_empty() {
+        return Err(HermesError::Validation(
+            "email raw message body must not be blank".to_owned(),
+        ));
+    }
+    Ok(normalized)
 }
 
 /// Normalize and SSRF-validate the HTTP gateway base URL.
@@ -667,6 +996,39 @@ impl EmailAdapter {
         self.auth.pair(EMAIL_PLATFORM, sender_id, code)
     }
 
+    /// Parse one bounded RFC 5322 message with the process trust policy.
+    ///
+    /// When `EMAIL_TRUST_FROM_HEADER_ENV` is not exactly `true`, this method
+    /// fails closed before the `From` header can become a sender identity.
+    ///
+    /// # Errors
+    /// Returns a security refusal for untrusted `From` headers and validation
+    /// errors for malformed raw input or a message sent by this adapter.
+    pub fn parse_inbound_rfc5322(&self, raw: &[u8]) -> HermesResult<EmailRfc5322Message> {
+        self.parse_inbound_rfc5322_with_trust(raw, trust_from_header_enabled())
+    }
+
+    /// Parse one bounded RFC 5322 message with an explicit trust decision.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`EmailAdapter::parse_inbound_rfc5322`].
+    pub fn parse_inbound_rfc5322_with_trust(
+        &self,
+        raw: &[u8],
+        trust_from_header: bool,
+    ) -> HermesResult<EmailRfc5322Message> {
+        let message = parse_rfc5322_message(raw, trust_from_header)?;
+        if message
+            .from
+            .eq_ignore_ascii_case(self.config.from_address.as_str())
+        {
+            return Err(HermesError::Validation(
+                "email raw message sender matches the configured sender".to_owned(),
+            ));
+        }
+        Ok(message)
+    }
+
     /// Send plain text to one validated recipient.
     ///
     /// Long bodies are split at [`EMAIL_MAX_MESSAGE_CHARS`] characters (at most
@@ -685,6 +1047,29 @@ impl EmailAdapter {
         subject: Option<&str>,
         in_reply_to: Option<&str>,
     ) -> HermesResult<()> {
+        self.send_threaded_email(to, text, subject, in_reply_to, &[])
+            .await
+    }
+
+    /// Send plain text with optional `In-Reply-To` and `References` metadata.
+    ///
+    /// Every reference is validated with the same message-id rules as
+    /// `in_reply_to`, and at most [`EMAIL_MAX_REFERENCES`] identifiers are
+    /// accepted before any network I/O.
+    ///
+    /// # Errors
+    /// Returns validation errors for malformed recipients, headers, or
+    /// references and oversized text, a security refusal for an unvetted
+    /// destination, and provider errors for transport failures or non-2xx
+    /// responses.
+    pub async fn send_threaded_email(
+        &self,
+        to: &str,
+        text: &str,
+        subject: Option<&str>,
+        in_reply_to: Option<&str>,
+        references: &[String],
+    ) -> HermesResult<()> {
         let target = validate_email_address(to)?.to_owned();
         let subject = subject
             .map(|value| validate_header_value("email subject", value, EMAIL_MAX_SUBJECT_CHARS))
@@ -692,6 +1077,16 @@ impl EmailAdapter {
         let in_reply_to = in_reply_to
             .map(|value| validate_message_id_header("email in_reply_to", value))
             .transpose()?;
+        if references.len() > EMAIL_MAX_REFERENCES {
+            return Err(HermesError::Validation(format!(
+                "email references must contain at most {EMAIL_MAX_REFERENCES} identifiers"
+            )));
+        }
+        let mut validated_references = Vec::with_capacity(references.len());
+        for reference in references {
+            validated_references
+                .push(validate_message_id_header("email reference", reference)?.to_owned());
+        }
         let base = normalize_api_base(&self.config.api_base, self.config.allow_private)?;
         validate_email_address(&self.config.from_address)?;
         validate_header_secret("email API key", self.config.api_key.as_str())?;
@@ -735,6 +1130,18 @@ impl EmailAdapter {
                     Value::String(in_reply_to.to_owned()),
                 );
             }
+            if !validated_references.is_empty() {
+                payload.insert(
+                    "references".to_owned(),
+                    Value::Array(
+                        validated_references
+                            .iter()
+                            .cloned()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
+            }
             let response = client
                 .post(url.as_str())
                 .header(AUTHORIZATION, authorization.clone())
@@ -752,6 +1159,38 @@ impl EmailAdapter {
             }
         }
         Ok(())
+    }
+
+    /// Send a threaded reply to a parsed RFC 5322 message.
+    ///
+    /// The reply targets the parsed sender, reuses or adds a `Re:` subject,
+    /// sets `In-Reply-To` to the parsed message id, and appends that id to a
+    /// bounded `References` list. The message must carry a `Message-ID` before
+    /// it can be threaded.
+    ///
+    /// # Errors
+    /// Returns a validation error when the parsed message has no `Message-ID`
+    /// and the same send errors as [`EmailAdapter::send_threaded_email`].
+    pub async fn send_thread_reply(
+        &self,
+        inbound: &EmailRfc5322Message,
+        text: &str,
+    ) -> HermesResult<()> {
+        let Some(message_id) = inbound.message_id.as_deref() else {
+            return Err(HermesError::Validation(
+                "email reply requires an inbound Message-ID".to_owned(),
+            ));
+        };
+        let subject = inbound.reply_subject();
+        let references = inbound.reply_references();
+        self.send_threaded_email(
+            inbound.from.as_str(),
+            text,
+            subject.as_deref(),
+            Some(message_id),
+            &references,
+        )
+        .await
     }
 
     /// Alias for [`EmailAdapter::send_email`] without optional headers.

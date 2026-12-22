@@ -939,6 +939,84 @@ impl WecomAdapter {
         self.verify_webhook_signature(timestamp, nonce, encrypted, signature)
     }
 
+    /// Verify a callback URL-verification (`echostr`) handshake signature at
+    /// an explicit clock value.
+    ///
+    /// The GET handshake carries `msg_signature`, `timestamp`, `nonce`, and
+    /// `echostr`; the signature is the sorted SHA-1 digest over the callback
+    /// token, timestamp, nonce, and echo string. On success the verified
+    /// echo string is returned so the caller can decrypt it with the
+    /// encoding AES key and answer the challenge with the plaintext random
+    /// message.
+    ///
+    /// The handshake intentionally does not consume the message replay
+    /// cache: it is an idempotent challenge, and a retried handshake must
+    /// keep succeeding.
+    ///
+    /// # Errors
+    /// Returns a security refusal when the signature does not verify or any
+    /// parameter is malformed.
+    pub fn verify_callback_echo_at(
+        &self,
+        timestamp: &str,
+        nonce: &str,
+        echostr: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<String> {
+        let signature = signature.trim();
+        let nonce = nonce.trim();
+        let timestamp = timestamp.trim();
+        if signature.is_empty()
+            || signature.len() > MAX_SIGNATURE_CHARS
+            || nonce.is_empty()
+            || nonce.len() > MAX_SIGNATURE_CHARS
+            || nonce.chars().any(char::is_control)
+            || echostr.is_empty()
+            || echostr.len() > MAX_ENCRYPTED_CHARS
+            || echostr.chars().any(char::is_control)
+            || !timestamp_is_fresh(timestamp, now)
+        {
+            return Err(HermesError::Security(
+                "wecom callback echo verification failed".to_owned(),
+            ));
+        }
+        let expected = callback_signature(
+            self.config.callback_token.as_str(),
+            timestamp,
+            nonce,
+            echostr,
+        );
+        if !Redactor::constant_time_eq(expected.as_bytes(), signature.as_bytes()) {
+            return Err(HermesError::Security(
+                "wecom callback echo verification failed".to_owned(),
+            ));
+        }
+        Ok(echostr.to_owned())
+    }
+
+    /// Verify a callback URL-verification (`echostr`) handshake signature
+    /// using the current clock.
+    ///
+    /// # Errors
+    /// Returns a security refusal when the signature does not verify or any
+    /// parameter is malformed.
+    pub fn verify_callback_echo(
+        &self,
+        timestamp: &str,
+        nonce: &str,
+        echostr: &str,
+        signature: &str,
+    ) -> HermesResult<String> {
+        self.verify_callback_echo_at(
+            timestamp,
+            nonce,
+            echostr,
+            signature,
+            OffsetDateTime::now_utc(),
+        )
+    }
+
     /// Verify and parse an encrypted callback body.
     ///
     /// After signature verification, the envelope must be bound to the

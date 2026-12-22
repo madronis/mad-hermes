@@ -436,13 +436,13 @@ Each release carries, per target:
 
 | File | Purpose |
 |---|---|
-| `hermes-X.Y.Z-<target>.tar.gz` or `.zip` | release archive: the `hermes` binary (`hermes.exe` on Windows), `LICENSE`, `README.md`, and the runtime assets under `share/hermes/` (`skills/`, `optional-skills/`, `locales/`, and `web/dist/` when built) |
+| `hermes-X.Y.Z-<target>.tar.gz` or `.zip` | release archive: the `hermes` binary (`hermes.exe` on Windows), `LICENSE`, `NOTICE`, `README.md`, the generated `THIRD_PARTY_LICENSES.txt` inventory, `UPSTREAM_ATTRIBUTION.md`, and the runtime assets under `share/hermes/` (`skills/`, `optional-skills/`, `locales/`, and `web/dist/` when built) |
 | `sbom-<target>.cdx.json` | CycloneDX 1.5 SBOM of the target's resolved runtime dependencies, generated deterministically from `Cargo.lock` and per-target `cargo metadata` |
 | `SHA256SUMS-<target>` | SHA-256 checksums for that target's archive and SBOM |
 | `*.bundle` | Sigstore bundle (keyless signature, certificate, and transparency-log entry) for each file above |
 
-`NOTICE` and `UPSTREAM_ATTRIBUTION.md` are not archive members; they are
-distributed with the source repository.
+`THIRD_PARTY_LICENSES.txt` is generated per target by `xtask
+third-party-licenses` from the same resolved dependency graph as the SBOM.
 
 The supported targets are `x86_64-unknown-linux-gnu`,
 `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and

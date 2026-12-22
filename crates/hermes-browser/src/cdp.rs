@@ -2018,6 +2018,18 @@ pub trait CdpTransport: Send + Sync {
     /// The command explicitly pins `allowUnsafeEvalBlockedByCSP` to `false`
     /// because CDP defaults the flag to `true`, which would let the
     /// evaluation bypass a page's content security policy.
+    ///
+    /// The command also pins `returnByValue` and `awaitPromise`, so the
+    /// response carries only the expression's own plain JSON value. A page
+    /// answer that cannot be serialized by value — a live object handle,
+    /// function, or unresolvable remote object — refuses with the
+    /// missing-return-value protocol error instead of returning a non-plain
+    /// value, matching the upstream `PageValue` contract that callers refuse
+    /// anything but plain JSON data. The expression text itself never
+    /// appears in transport diagnostics: failures carry the method name and
+    /// the peer's sanitized, bounded error message, and every string in the
+    /// response is credential-redacted before it reaches callers, so a
+    /// secret-bearing expression can never leak through either path.
     async fn evaluate_js(&self, expression: &str) -> HermesResult<Value> {
         let mut response = self
             .command(
@@ -6131,5 +6143,270 @@ mod tests {
         let rendered = error.to_string();
         assert!(rendered.contains("[REDACTED]"), "{rendered}");
         assert!(!rendered.contains("sk-abcdefghijklmnop"), "{rendered}");
+    }
+
+    #[test]
+    fn redirect_url_extraction_is_scoped_to_3xx_location_headers() {
+        // Non-3xx responses and 3xx responses without headers contribute no
+        // redirect targets.
+        assert_eq!(
+            extract_redirect_urls(
+                &json!({
+                    "responseStatusCode": 200,
+                    "responseHeaders": [{"name": "Location", "value": "https://8.8.8.8/next"}],
+                }),
+                Some("https://8.8.8.8/hop"),
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_redirect_urls(
+                &json!({"responseStatusCode": 302}),
+                Some("https://8.8.8.8/hop")
+            ),
+            Vec::<String>::new()
+        );
+
+        // An absolute Location is kept as-is, a relative Location resolves
+        // against the paused request URL, and the header name matches
+        // case-insensitively.
+        let redirected = |value: &str| {
+            json!({
+                "responseStatusCode": 302,
+                "responseHeaders": [{"name": "lOcAtIoN", "value": value}],
+            })
+        };
+        assert_eq!(
+            extract_redirect_urls(
+                &redirected("http://169.254.169.254/latest"),
+                Some("https://8.8.8.8/hop"),
+            ),
+            vec!["http://169.254.169.254/latest".to_owned()]
+        );
+        assert_eq!(
+            extract_redirect_urls(&redirected("/next"), Some("https://8.8.8.8/hop")),
+            vec!["https://8.8.8.8/next".to_owned()]
+        );
+        // Without a parsable request URL a relative Location is carried raw so
+        // the caller still validates it fail-closed.
+        assert_eq!(
+            extract_redirect_urls(&redirected("/next"), None),
+            vec!["/next".to_owned()]
+        );
+
+        // Every Location header is collected in order; other headers and empty
+        // values are skipped.
+        assert_eq!(
+            extract_redirect_urls(
+                &json!({
+                    "responseStatusCode": 307,
+                    "responseHeaders": [
+                        {"name": "Content-Type", "value": "text/html"},
+                        {"name": "Location", "value": ""},
+                        {"name": "Location", "value": "/a"},
+                        {"name": "location", "value": "b"},
+                    ],
+                }),
+                Some("https://8.8.8.8/hop"),
+            ),
+            vec![
+                "https://8.8.8.8/a".to_owned(),
+                "https://8.8.8.8/b".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn inbound_message_bounds_fail_closed_above_the_configured_limit() {
+        assert!(ensure_bounded(0, 4).is_ok());
+        assert!(ensure_bounded(4, 4).is_ok());
+        let error = ensure_bounded(5, 4).unwrap_err();
+        assert!(matches!(error, HermesError::Protocol(_)), "{error}");
+        assert!(
+            error.to_string().contains("exceeds 4-byte limit"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn attached_child_session_cap_refuses_only_new_children() {
+        let shared = shared_for_dialog_routing();
+        for index in 0..MAX_CHILD_SESSIONS_PER_TARGET {
+            shared.record_attached_session(Some("parent"), &format!("child-{index}"));
+        }
+        // Re-recording an already-tracked child keeps it tracked without
+        // growth.
+        shared.record_attached_session(Some("parent"), "child-0");
+        {
+            let sessions = shared.attached_sessions.lock().unwrap();
+            let children = sessions.get("parent").unwrap();
+            assert_eq!(children.len(), MAX_CHILD_SESSIONS_PER_TARGET);
+            assert!(children.contains("child-0"));
+        }
+        // A new child beyond the cap is refused instead of evicting a tracked
+        // sibling, so dialog routing for live children stays exact.
+        shared.record_attached_session(Some("parent"), "child-overflow");
+        {
+            let sessions = shared.attached_sessions.lock().unwrap();
+            let children = sessions.get("parent").unwrap();
+            assert_eq!(children.len(), MAX_CHILD_SESSIONS_PER_TARGET);
+            assert!(!children.contains("child-overflow"));
+        }
+        // The cap is per parent: a second parent still tracks its own child.
+        shared.record_attached_session(Some("parent-2"), "child-a");
+        let sessions = shared.attached_sessions.lock().unwrap();
+        assert!(
+            sessions
+                .get("parent-2")
+                .is_some_and(|children| children.contains("child-a"))
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn in_flight_command_cap_fails_closed_and_recovers_after_drain() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        #[derive(Clone, Default)]
+        struct HangState {
+            commands: Arc<Mutex<Vec<String>>>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        async fn upgrade(
+            State(state): State<HangState>,
+            websocket: WebSocketUpgrade,
+        ) -> impl IntoResponse {
+            websocket.on_upgrade(move |socket| serve(socket, state))
+        }
+
+        async fn serve(mut socket: WebSocket, state: HangState) {
+            let mut hung: Vec<u64> = Vec::new();
+            loop {
+                let inbound;
+                tokio::select! {
+                    () = state.release.notified() => {
+                        for id in std::mem::take(&mut hung) {
+                            let reply = json!({"id": id, "result": {}});
+                            if socket
+                                .send(WsMessage::Text(reply.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                    received = socket.next() => {
+                        let Some(Ok(WsMessage::Text(text))) = received else {
+                            return;
+                        };
+                        inbound = text;
+                    }
+                }
+                let Ok(request) = serde_json::from_str::<Value>(&inbound) else {
+                    continue;
+                };
+                let Some(id) = request["id"].as_u64() else {
+                    continue;
+                };
+                let method = request["method"].as_str().unwrap_or_default().to_owned();
+                state.commands.lock().await.push(method.clone());
+                if method == "Hermes.hang" {
+                    hung.push(id);
+                    continue;
+                }
+                let reply = json!({"id": id, "result": {}});
+                if socket
+                    .send(WsMessage::Text(reply.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+
+        let state = HangState::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/ws", get(upgrade))
+            .with_state(state.clone());
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = CdpConfig::new(format!("http://{address}"));
+        config.timeout = Duration::from_secs(30);
+        let client = Arc::new(
+            CdpClient::connect_websocket(config, &format!("ws://{address}/ws"))
+                .await
+                .unwrap(),
+        );
+        state.commands.lock().await.clear();
+
+        let mut handles = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT_COMMANDS {
+            let client = Arc::clone(&client);
+            handles.push(tokio::spawn(async move {
+                client.command("Hermes.hang", json!({})).await
+            }));
+        }
+        // The peer records a hung command only after its pending slot was
+        // reserved, so the cap below is hit deterministically.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let recorded = state
+                    .commands
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|method| method.as_str() == "Hermes.hang")
+                    .count();
+                if recorded >= MAX_IN_FLIGHT_COMMANDS {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let error = client
+            .command("Page.stopLoading", json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("too many concurrent CDP commands"),
+            "{error}"
+        );
+        assert!(
+            !client.is_closed(),
+            "the in-flight cap must not close the shared socket"
+        );
+
+        // Draining the in-flight commands restores full capacity over the same
+        // socket, without a reconnect.
+        state.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for handle in handles {
+                handle.await.unwrap().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        client.command("Page.stopLoading", json!({})).await.unwrap();
+        assert!(!client.is_closed());
+        client.close().await.unwrap();
+        server_task.abort();
     }
 }

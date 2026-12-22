@@ -1594,3 +1594,70 @@ async fn overflow_dialog_is_dismissed_without_evicting_queued_dialogs() {
     assert_eq!(dismissals, 1, "{commands:?}");
     client.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn inbound_oversized_message_fails_pending_and_marks_client_closed() {
+    async fn oversized_upgrade(websocket: WebSocketUpgrade) -> impl IntoResponse {
+        websocket.on_upgrade(|mut socket| async move {
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let Ok(request) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(id) = request.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                // The browser-level security setup is answered normally; every
+                // other command receives one oversized text frame.
+                let reply = if matches!(
+                    method,
+                    "Fetch.enable" | "Target.setAutoAttach" | "Browser.setDownloadBehavior"
+                ) {
+                    json!({"id": id, "result": {}})
+                } else {
+                    json!({"id": id, "result": {"blob": "x".repeat(5 * 1024 * 1024)}})
+                };
+                if socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new().route("/ws", get(oversized_upgrade));
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Default `max_payload_bytes` is 4 MiB, so the 5 MiB reply above exceeds
+    // both the transport's WebSocket limit and the reader's explicit bound.
+    let config = CdpConfig::new(format!("http://{address}"));
+    let client = CdpClient::connect_websocket(config, &format!("ws://{address}/ws"))
+        .await
+        .unwrap();
+
+    let error = client
+        .command("Runtime.evaluate", json!({"expression": "1"}))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HermesError::Protocol(_)), "{error}");
+    assert!(CdpTransport::is_closed(&client));
+
+    // Later callers fail cleanly instead of hanging on the dead socket.
+    let error = client
+        .command("Page.stopLoading", json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HermesError::Cancelled(_)), "{error}");
+    client.close().await.unwrap();
+    server_task.abort();
+}

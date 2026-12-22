@@ -16,7 +16,10 @@
 //!   `newChatItem`/`rcvMsgContent` events are parsed without attachment
 //!   fetches, and senders are admitted only through a [`hermes_security::PairingGate`];
 //! - outbound text is split at 8000 characters (at most 32 chunks) and POST as
-//!   JSON to the bridge send endpoint.
+//!   JSON to the bridge send endpoint;
+//! - [`SimpleXAdapter::parse_jsonrpc_frame`] consumes bounded native CLI and
+//!   WebSocket JSON-RPC text frames, and `build_simplex_jsonrpc_send` builds
+//!   single-line CLI replies that cannot inject another command.
 
 use std::fmt;
 
@@ -44,6 +47,18 @@ pub const SIMPLEX_MAX_MESSAGE_CHARS: usize = 8_000;
 
 /// Maximum contact or group identifier length in bytes.
 pub const SIMPLEX_MAX_TARGET_BYTES: usize = 128;
+
+/// Maximum native JSON-RPC/WebSocket text frame size, in bytes.
+pub const SIMPLEX_MAX_RPC_FRAME_BYTES: usize = 64 * 1024;
+
+/// Maximum number of messages accepted from one JSON-RPC frame.
+pub const SIMPLEX_MAX_RPC_MESSAGES: usize = 128;
+
+/// Maximum native CLI correlation-id length, in characters.
+pub const SIMPLEX_MAX_CORR_ID_CHARS: usize = 128;
+
+/// Native SimpleX CLI send command prefix.
+pub const SIMPLEX_CLI_SEND_PREFIX: &str = "/s";
 
 /// Maximum outbound text length accepted for one message, in bytes.
 const MAX_OUTBOUND_BYTES: usize = 256 * 1024;
@@ -354,6 +369,82 @@ fn validate_simplex_text(text: &str) -> HermesResult<()> {
     Ok(())
 }
 
+/// Validate text that will be embedded in one native CLI command.
+fn validate_simplex_cli_text(text: &str) -> HermesResult<&str> {
+    if text.len() > MAX_OUTBOUND_BYTES {
+        return Err(HermesError::Validation(format!(
+            "SimpleX CLI text must be at most {MAX_OUTBOUND_BYTES} bytes"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(HermesError::Validation(
+            "SimpleX CLI text must not contain any control characters".to_owned(),
+        ));
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(HermesError::Validation(
+            "SimpleX CLI text must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(HermesError::Validation(
+            "SimpleX CLI text must not begin with a command prefix".to_owned(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Build a command-smuggling-safe SimpleX CLI send command.
+///
+/// The target must be a validated `@contact` or `#group`, and the text must be
+/// single-line, control-free, and not begin with `/` or `\`. The returned
+/// command always starts with the fixed [`SIMPLEX_CLI_SEND_PREFIX`] verb, so
+/// caller text cannot introduce a second command.
+///
+/// # Errors
+/// Returns a validation error for a malformed target, empty or control-bearing
+/// text, a command-shaped text prefix, or an overlong command.
+pub fn format_simplex_cli_send(target: &str, text: &str) -> HermesResult<String> {
+    let target = validate_simplex_target(target)?;
+    let text = validate_simplex_cli_text(text)?;
+    let command = format!("{SIMPLEX_CLI_SEND_PREFIX} {target} {text}");
+    if command.len() > MAX_OUTBOUND_BYTES {
+        return Err(HermesError::Validation(
+            "SimpleX CLI command is too long".to_owned(),
+        ));
+    }
+    Ok(command)
+}
+
+/// Build a native SimpleX JSON-RPC request for one CLI send command.
+///
+/// The returned object has `corrId` and `cmd` members in the shape accepted by
+/// the terminal client. Correlation ids are bounded to ASCII letters, digits,
+/// `-`, `_`, and `.`.
+///
+/// # Errors
+/// Returns a validation error for a malformed correlation id or send command.
+pub fn build_simplex_jsonrpc_send(corr_id: &str, target: &str, text: &str) -> HermesResult<Value> {
+    let corr_id = corr_id.trim();
+    if corr_id.is_empty()
+        || corr_id.chars().count() > SIMPLEX_MAX_CORR_ID_CHARS
+        || !corr_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(HermesError::Validation(
+            "SimpleX JSON-RPC correlation id must be bounded ASCII letters, digits, '-', '_', or '.'"
+                .to_owned(),
+        ));
+    }
+    let command = format_simplex_cli_send(target, text)?;
+    Ok(serde_json::json!({
+        "corrId": corr_id,
+        "cmd": command,
+    }))
+}
+
 /// SimpleX bridge adapter implementing [`PlatformAdapter`].
 #[derive(Clone)]
 pub struct SimpleXAdapter {
@@ -447,6 +538,83 @@ impl SimpleXAdapter {
     /// Returns the same validation errors as the aliased method.
     pub fn parse_webhook_payload(&self, payload: &Value) -> HermesResult<Vec<InboundMessage>> {
         self.parse_webhook_event(payload)
+    }
+
+    /// Parse one native SimpleX CLI/WebSocket JSON-RPC text frame.
+    ///
+    /// JSON-RPC notifications with `method` set to `newChatItem` or
+    /// `newChatItems` are converted into the bridge event shape by copying
+    /// `params` and adding the method as `type` when absent. Direct
+    /// `newChatItem` objects and CLI `{"corrId": ..., "resp": ...}` envelopes
+    /// are also accepted. Frames are bounded by
+    /// [`SIMPLEX_MAX_RPC_FRAME_BYTES`], the `jsonrpc` version must be `2.0`
+    /// when present, and error responses are refused without echoing input.
+    ///
+    /// # Errors
+    /// Returns a validation error for oversized or non-UTF-8 frames, malformed
+    /// JSON, non-object frames, version mismatches, error responses, or more
+    /// than [`SIMPLEX_MAX_RPC_MESSAGES`] parsed messages.
+    pub fn parse_jsonrpc_frame(&self, frame: &[u8]) -> HermesResult<Vec<InboundMessage>> {
+        if frame.len() > SIMPLEX_MAX_RPC_FRAME_BYTES {
+            return Err(HermesError::Validation(format!(
+                "SimpleX JSON-RPC frame must be at most {SIMPLEX_MAX_RPC_FRAME_BYTES} bytes"
+            )));
+        }
+        let text = std::str::from_utf8(frame).map_err(|_| {
+            HermesError::Validation("SimpleX JSON-RPC frame must be valid UTF-8".to_owned())
+        })?;
+        let payload: Value = serde_json::from_str(text).map_err(|_| {
+            HermesError::Validation("SimpleX JSON-RPC frame is not valid JSON".to_owned())
+        })?;
+        if !payload.is_object() {
+            return Err(HermesError::Validation(
+                "SimpleX JSON-RPC frame must be a JSON object".to_owned(),
+            ));
+        }
+        if let Some(version) = payload.get("jsonrpc")
+            && version.as_str() != Some("2.0")
+        {
+            return Err(HermesError::Validation(
+                "SimpleX JSON-RPC version must be '2.0'".to_owned(),
+            ));
+        }
+        if payload.get("error").is_some() {
+            return Err(HermesError::Validation(
+                "SimpleX JSON-RPC error responses are not inbound messages".to_owned(),
+            ));
+        }
+        let event = if let Some(params) = payload.get("params") {
+            let method = payload
+                .get("method")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    HermesError::Validation(
+                        "SimpleX JSON-RPC notification must carry a method".to_owned(),
+                    )
+                })?;
+            if !matches!(method, "newChatItem" | "newChatItems") {
+                return Ok(Vec::new());
+            }
+            let Some(params) = params.as_object() else {
+                return Err(HermesError::Validation(
+                    "SimpleX JSON-RPC params must be a JSON object".to_owned(),
+                ));
+            };
+            let mut event = params.clone();
+            event
+                .entry("type".to_owned())
+                .or_insert_with(|| Value::String(method.to_owned()));
+            Value::Object(event)
+        } else {
+            payload
+        };
+        let messages = self.parse_webhook_event(&event)?;
+        if messages.len() > SIMPLEX_MAX_RPC_MESSAGES {
+            return Err(HermesError::Validation(format!(
+                "SimpleX JSON-RPC frame must contain at most {SIMPLEX_MAX_RPC_MESSAGES} messages"
+            )));
+        }
+        Ok(messages)
     }
 
     /// Authorize an inbound SimpleX message through the pairing gate.
