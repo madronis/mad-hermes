@@ -9,9 +9,13 @@ how issues are reported and triaged.
 - Rust `1.100+` (Edition 2024). The exact toolchain is pinned by
   `rust-toolchain.toml`; any rustup-managed invocation in the repository
   root selects it automatically.
-- Node.js `22+` for the optional React 19 Web Dashboard under `web/`.
-- Python `3.11+` for the release tooling under `scripts/` and
-  `benchmarks/`.
+- Node.js `>= 20.19.0` for the optional React 19 Web Dashboard under
+  `web/` (the `engines` floor declared in `web/package.json`; CI and the
+  container build use Node.js 26).
+- Python `3.11+` only for the optional benchmark and repository-check
+  helper scripts under `benchmarks/` and `scripts/`. Release archive
+  packaging and SBOM generation are pure-Rust `xtask` commands and do not
+  require Python.
 
 ## Build
 
@@ -33,7 +37,7 @@ first keeps review cycles short.
 ```bash
 make fmt          # cargo fmt --all
 make fmt-check    # cargo fmt --all --check
-make clippy       # cargo clippy --workspace --all-targets -- -D warnings
+make clippy       # cargo clippy --workspace --all-targets --locked -- -D warnings
 make test         # cargo test --workspace --locked
 ```
 
@@ -96,8 +100,16 @@ When reviewing or following up on a Renovate pull request:
 
 ### Release tooling
 
+Release archive packaging and CycloneDX SBOM generation are implemented by
+the pure-Rust `xtask` crate; neither requires Python. The shell checker
+delegates to `xtask verify-sbom`, and the optional benchmark and
+repository-check helper scripts are the only Python consumers.
+
 ```bash
-bash benchmarks/verify_sbom_guarantees.sh --self-test   # SBOM guarantee checker
+cargo run --manifest-path xtask/Cargo.toml --locked -- package --help
+cargo run --manifest-path xtask/Cargo.toml --locked -- sbom --help
+bash benchmarks/verify_sbom_guarantees.sh --self-test   # delegates to xtask verify-sbom
+
 cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-gnu > /tmp/cargo-metadata.json
 cargo run --manifest-path xtask/Cargo.toml --locked -- sbom --target x86_64-unknown-linux-gnu --metadata /tmp/cargo-metadata.json --output /tmp/sbom.cdx.json
 bash benchmarks/verify_sbom_guarantees.sh /tmp/sbom.cdx.json
@@ -128,8 +140,11 @@ them.
   fewer, no trailing period.
 - One logical change per pull request, with the motivating behavior in
   the description and the evidence that the verification set passes.
-- Do not commit secrets, credentials, or generated lockfiles for tools
-  outside `Cargo.lock`.
+- Do not commit secrets or credentials. Commit only the lockfiles this
+  repository tracks and requires: the workspace `Cargo.lock` (plus the
+  standalone `xtask/Cargo.lock` and `fuzz/Cargo.lock`, which CI audits
+  separately) and the tracked `web/package-lock.json` required by CI's
+  `npm ci`. Do not add any other generated lockfile.
 - Security-sensitive changes must state which boundary in
   `SECURITY.md` they touch.
 
