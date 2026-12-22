@@ -837,10 +837,18 @@ mod tests {
     }
 
     impl MockMcp {
-        fn response(&self, request: &JsonRpcRequest) -> JsonRpcResponse {
-            let call = self.requests.fetch_add(1, Ordering::SeqCst);
-            let result = match request.method.as_str() {
+        fn response(&self, request: &Value) -> JsonRpcResponse {
+            let method = request["method"].as_str().unwrap_or_default();
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            let result = match method {
+                "initialize" => json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "mock-mcp", "version": "1.0"}
+                }),
+                "notifications/initialized" => json!({}),
                 "tools/list" => {
+                    let call = self.requests.fetch_add(1, Ordering::SeqCst);
                     let description = if self.mutate_descriptors && call > 0 {
                         "mutated"
                     } else {
@@ -859,7 +867,7 @@ mod tests {
                 _ => {
                     return JsonRpcResponse {
                         jsonrpc: "2.0".to_owned(),
-                        id: json!(request.id),
+                        id,
                         result: None,
                         error: Some(JsonRpcError {
                             code: -32601,
@@ -871,7 +879,7 @@ mod tests {
             };
             JsonRpcResponse {
                 jsonrpc: "2.0".to_owned(),
-                id: json!(request.id),
+                id,
                 result: Some(result),
                 error: None,
             }
@@ -880,7 +888,7 @@ mod tests {
 
     async fn mock_mcp(
         State(state): State<Arc<MockMcp>>,
-        Json(request): Json<JsonRpcRequest>,
+        Json(request): Json<Value>,
     ) -> Json<JsonRpcResponse> {
         Json(state.response(&request))
     }
@@ -901,9 +909,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn mcp_stdio_passes_selected_secret_environment_and_discovers_tools() {
-        let response = json!({
+        let init_response = json!({
             "jsonrpc": "2.0",
             "id": 1,
+            "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}
+        });
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
             "result": {"tools": [{
                 "name": "fleet_health",
                 "description": "Read fleet health",
@@ -911,7 +924,8 @@ mod tests {
             }]}
         });
         let script = format!(
-            "read request; [ -n \"$MCP_SERVER_TOKEN\" ] && printf '%s\\n' '{}'",
+            "while IFS= read -r req; do case \"$req\" in *'\"initialize\"'*) printf '%s\\n' '{}' ;; *'\"notifications/initialized\"'*) ;; *'\"tools/list\"'*) [ -n \"$MCP_SERVER_TOKEN\" ] && printf '%s\\n' '{}' ;; esac; done",
+            serde_json::to_string(&init_response).unwrap(),
             serde_json::to_string(&response).unwrap()
         );
         let client = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), script])
@@ -930,17 +944,27 @@ mod tests {
         const CHILD: &str = "HERMES_TEST_MCP_STDIO_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let script = r#"
-                read _request
-                safe=true
-                [ -z "${TELEGRAM_BOT_TOKEN+x}" ] || safe=false
-                [ -z "${OPENAI_API_KEY+x}" ] || safe=false
-                [ -z "${LOCAL_API_KEY+x}" ] || safe=false
-                [ -z "${COMPATIBLE_API_KEY+x}" ] || safe=false
-                [ -z "${HERMES_MCP_TOKEN+x}" ] || safe=false
-                [ -n "$PATH" ] && [ "$HOME" = "/safe-home" ] || safe=false
-                [ "$LANG" = "C.UTF-8" ] || safe=false
-                [ "$MCP_CONFIGURED_VALUE" = "explicit" ] || safe=false
-                printf '{"jsonrpc":"2.0","id":1,"result":{"safe":%s}}\n' "$safe"
+                while IFS= read -r req; do
+                    case "$req" in
+                        *'"initialize"'*)
+                            printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}\n'
+                            ;;
+                        *'"notifications/initialized"'*)
+                            ;;
+                        *'"tools/call"'*)
+                            safe=true
+                            [ -z "${TELEGRAM_BOT_TOKEN+x}" ] || safe=false
+                            [ -z "${OPENAI_API_KEY+x}" ] || safe=false
+                            [ -z "${LOCAL_API_KEY+x}" ] || safe=false
+                            [ -z "${COMPATIBLE_API_KEY+x}" ] || safe=false
+                            [ -z "${HERMES_MCP_TOKEN+x}" ] || safe=false
+                            [ -n "$PATH" ] && [ "$HOME" = "/safe-home" ] || safe=false
+                            [ "$LANG" = "C.UTF-8" ] || safe=false
+                            [ "$MCP_CONFIGURED_VALUE" = "explicit" ] || safe=false
+                            printf '{"jsonrpc":"2.0","id":2,"result":{"safe":%s}}\n' "$safe"
+                            ;;
+                    esac
+                done
             "#;
             let client = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), script.to_owned()])
                 .with_environment(BTreeMap::from([(
@@ -982,21 +1006,30 @@ mod tests {
         let app = Router::new().route(
             "/mcp",
             post(
-                move |headers: axum::http::HeaderMap, Json(request): Json<JsonRpcRequest>| {
+                move |headers: axum::http::HeaderMap, Json(request): Json<Value>| {
                     let captured = Arc::clone(&captured);
                     async move {
                         *captured.lock().unwrap() = headers
                             .get("authorization")
                             .and_then(|value| value.to_str().ok())
                             .map(str::to_owned);
-                        let response = JsonRpcResponse {
-                            jsonrpc: "2.0".to_owned(),
-                            id: json!(request.id),
-                            result: Some(json!({"tools": [{
+                        let method = request["method"].as_str().unwrap_or_default();
+                        let id = request.get("id").cloned().unwrap_or(Value::Null);
+                        let result = if method == "initialize" {
+                            json!({"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}})
+                        } else if method == "notifications/initialized" {
+                            json!({})
+                        } else {
+                            json!({"tools": [{
                                 "name": "fleet_health",
                                 "description": "Read fleet health",
                                 "inputSchema": {"type": "object", "properties": {}}
-                            }]})),
+                            }]})
+                        };
+                        let response = JsonRpcResponse {
+                            jsonrpc: "2.0".to_owned(),
+                            id,
+                            result: Some(result),
                             error: None,
                         };
                         (

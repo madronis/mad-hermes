@@ -24,10 +24,16 @@ use crate::trait_def::{Tool, ToolContext, ToolResult};
 
 /// Default timeout for one MCP JSON-RPC exchange.
 pub const MCP_REQUEST_TIMEOUT_SECS: u64 = 30;
+/// MCP protocol version advertised by this client during `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 /// Maximum accepted MCP response size.
 pub const MAX_MCP_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Maximum number of tools accepted from one MCP discovery response.
 pub const MAX_MCP_TOOLS: usize = 256;
+/// Maximum number of `tools/list` pages followed before failing closed.
+pub const MAX_MCP_TOOL_PAGES: usize = 64;
+/// Maximum accepted length of an MCP session identifier header value.
+pub const MAX_MCP_SESSION_ID_BYTES: usize = 256;
 /// Maximum number of MCP descriptor pins retained by one store.
 pub const MAX_MCP_PINS: usize = 512;
 /// Maximum accepted raw MCP server or tool name length in bytes.
@@ -151,32 +157,43 @@ pub struct JsonRpcResponse {
 }
 
 impl JsonRpcResponse {
+    #[cfg(test)]
     fn into_result(self, expected_id: u64) -> HermesResult<Value> {
-        self.into_result_with_token(expected_id, None)
+        self.into_result_with_scope(expected_id, None, None)
     }
 
+    #[cfg(test)]
     fn into_result_with_token(
         self,
         expected_id: u64,
         bearer_token: Option<&str>,
     ) -> HermesResult<Value> {
+        self.into_result_with_scope(expected_id, bearer_token, None)
+    }
+
+    fn into_result_with_scope(
+        self,
+        expected_id: u64,
+        bearer_token: Option<&str>,
+        secrets: Option<&SecretScope>,
+    ) -> HermesResult<Value> {
         if self.jsonrpc != "2.0" {
             return Err(HermesError::Protocol(format!(
                 "unsupported JSON-RPC version '{}'",
-                sanitize_mcp_error_text_with_token(&self.jsonrpc, bearer_token)
+                sanitize_mcp_error_text_with_scope(&self.jsonrpc, bearer_token, secrets)
             )));
         }
         if self.id != json!(expected_id) {
             return Err(HermesError::Protocol(format!(
                 "MCP response id {} does not match request id {expected_id}",
-                sanitize_mcp_error_text_with_token(&self.id.to_string(), bearer_token)
+                sanitize_mcp_error_text_with_scope(&self.id.to_string(), bearer_token, secrets)
             )));
         }
         if let Some(error) = self.error {
-            let message = sanitize_mcp_error_text_with_token(&error.message, bearer_token);
+            let message = sanitize_mcp_error_text_with_scope(&error.message, bearer_token, secrets);
             let data = error.data.as_ref().map_or_else(
                 || "no data".to_owned(),
-                |data| sanitize_mcp_error_text_with_token(&data.to_string(), bearer_token),
+                |data| sanitize_mcp_error_text_with_scope(&data.to_string(), bearer_token, secrets),
             );
             return Err(HermesError::Protocol(format!(
                 "MCP JSON-RPC error {}: {message} ({data})",
@@ -206,8 +223,17 @@ fn scrub_bearer_token(raw: &str, bearer_token: Option<&str>) -> String {
     }
 }
 
-fn sanitize_mcp_error_text_with_token(raw: &str, bearer_token: Option<&str>) -> String {
-    sanitize_mcp_error_text(&scrub_bearer_token(raw, bearer_token))
+fn sanitize_mcp_error_text_with_scope(
+    raw: &str,
+    bearer_token: Option<&str>,
+    secrets: Option<&SecretScope>,
+) -> String {
+    let scrubbed = scrub_bearer_token(raw, bearer_token);
+    Redactor::redact_text(&scrubbed, secrets)
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(300)
+        .collect()
 }
 
 fn sanitized_endpoint_for_output(url: &Url) -> String {
@@ -431,6 +457,22 @@ impl ToolPinStore {
         Ok(())
     }
 
+    /// Verify every descriptor that already has an established pin.
+    ///
+    /// Unpinned tools are ignored so call-time revalidation never inserts new
+    /// pins; this scans the complete discovered tool list, including every
+    /// `tools/list` page, before any tool is invoked.
+    pub fn verify_known(&self, descriptors: &[McpToolDescriptor]) -> HermesResult<()> {
+        let pins = self.lock()?;
+        for descriptor in descriptors {
+            if let Some(expected) = pins.get(&descriptor.name) {
+                let actual = Self::descriptor_hash(descriptor)?;
+                verify_hash(&descriptor.name, expected, &actual)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Copy the established pins for persistence in configuration.
     pub fn snapshot(&self) -> HermesResult<BTreeMap<String, String>> {
         Ok(self.lock()?.clone())
@@ -480,28 +522,25 @@ fn validate_discovered_names(descriptors: &[McpToolDescriptor]) -> HermesResult<
     Ok(())
 }
 
-fn parse_tools_list(result: Value) -> HermesResult<Vec<McpToolDescriptor>> {
-    parse_tools_list_with_token(result, None)
+#[cfg(test)]
+fn parse_tools_page(result: Value) -> HermesResult<ToolsPage> {
+    parse_tools_page_with_scope(result, None, None)
 }
 
-fn parse_tools_list_with_token(
+fn parse_tools_page_with_scope(
     result: Value,
     bearer_token: Option<&str>,
-) -> HermesResult<Vec<McpToolDescriptor>> {
-    let tools = match result {
-        Value::Object(mut map) => match map.remove("tools") {
-            Some(Value::Array(tools)) => tools,
-            _ => {
-                return Err(HermesError::Protocol(
-                    "tools/list result has no 'tools' array".to_owned(),
-                ));
-            }
-        },
-        _ => {
-            return Err(HermesError::Protocol(
-                "tools/list result has no 'tools' array".to_owned(),
-            ));
-        }
+    secrets: Option<&SecretScope>,
+) -> HermesResult<ToolsPage> {
+    let Value::Object(mut map) = result else {
+        return Err(HermesError::Protocol(
+            "tools/list result has no 'tools' array".to_owned(),
+        ));
+    };
+    let Some(Value::Array(tools)) = map.remove("tools") else {
+        return Err(HermesError::Protocol(
+            "tools/list result has no 'tools' array".to_owned(),
+        ));
     };
     if tools.len() > MAX_MCP_TOOLS {
         return Err(HermesError::Security(format!(
@@ -509,8 +548,77 @@ fn parse_tools_list_with_token(
             tools.len()
         )));
     }
-    serde_json::from_value(Value::Array(tools))
-        .map_err(|error| scrub_serialization_error(error.into(), bearer_token))
+    let next_cursor = match map.remove("nextCursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(cursor)) if !cursor.is_empty() => Some(cursor),
+        Some(Value::String(_)) => {
+            return Err(HermesError::Protocol(
+                "tools/list returned an empty nextCursor".to_owned(),
+            ));
+        }
+        Some(_) => {
+            return Err(HermesError::Protocol(
+                "tools/list nextCursor must be a string".to_owned(),
+            ));
+        }
+    };
+    let descriptors = serde_json::from_value(Value::Array(tools))
+        .map_err(|error| scrub_serialization_error(error.into(), bearer_token, secrets))?;
+    Ok((descriptors, next_cursor))
+}
+
+type ToolsPage = (Vec<McpToolDescriptor>, Option<String>);
+
+struct ToolsPager {
+    tools: Vec<McpToolDescriptor>,
+    cursor: Option<String>,
+    seen_cursors: HashSet<String>,
+    pages: usize,
+}
+
+impl ToolsPager {
+    fn new() -> Self {
+        Self {
+            tools: Vec::new(),
+            cursor: None,
+            seen_cursors: HashSet::new(),
+            pages: 0,
+        }
+    }
+
+    fn cursor(&self) -> Option<String> {
+        self.cursor.clone()
+    }
+
+    fn push(&mut self, (page_tools, next_cursor): ToolsPage) -> HermesResult<bool> {
+        self.pages = self.pages.saturating_add(1);
+        self.tools.extend(page_tools);
+        if self.tools.len() > MAX_MCP_TOOLS {
+            return Err(HermesError::Security(format!(
+                "MCP tools/list returned more than {MAX_MCP_TOOLS} tools across pages"
+            )));
+        }
+        let Some(next_cursor) = next_cursor else {
+            return Ok(false);
+        };
+        if self.seen_cursors.contains(&next_cursor) {
+            return Err(HermesError::Protocol(
+                "tools/list returned a repeated or cyclic pagination cursor".to_owned(),
+            ));
+        }
+        if self.pages >= MAX_MCP_TOOL_PAGES {
+            return Err(HermesError::Protocol(format!(
+                "tools/list exceeded the {MAX_MCP_TOOL_PAGES}-page limit"
+            )));
+        }
+        self.seen_cursors.insert(next_cursor.clone());
+        self.cursor = Some(next_cursor);
+        Ok(true)
+    }
+
+    fn into_tools(self) -> Vec<McpToolDescriptor> {
+        self.tools
+    }
 }
 
 fn filter_allowed_discovered(
@@ -715,6 +823,131 @@ fn is_loopback_url(url: &Url) -> bool {
     })
 }
 
+const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+
+/// Headers owned by HTTP framing, authentication, or the MCP transport itself.
+/// Configured header maps must never shadow these.
+const RESERVED_MCP_HTTP_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "mcp-session-id",
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "content-type",
+    "accept",
+    "cookie",
+    "upgrade",
+    "te",
+    "trailer",
+    "keep-alive",
+];
+
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {
+            "name": "hermes",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+    })
+}
+
+fn is_supported_protocol_version(version: &str) -> bool {
+    matches!(version, "2025-06-18" | "2025-03-26" | "2024-11-05")
+}
+
+/// Validate the server's `initialize` result, rejecting an explicitly
+/// negotiated but unsupported protocol version.
+///
+/// A legacy server that omits `protocolVersion` is treated as compatible so
+/// older loopback fixtures keep working; any present value must be supported.
+fn validate_initialize_result(result: &Value) -> HermesResult<()> {
+    let Some(object) = result.as_object() else {
+        return Err(HermesError::Protocol(
+            "MCP initialize result must be a JSON object".to_owned(),
+        ));
+    };
+    match object.get("protocolVersion") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(version)) if is_supported_protocol_version(version) => Ok(()),
+        Some(Value::String(_)) => Err(HermesError::Protocol(
+            "MCP server negotiated an unsupported protocol version".to_owned(),
+        )),
+        Some(_) => Err(HermesError::Protocol(
+            "MCP initialize protocolVersion must be a string".to_owned(),
+        )),
+    }
+}
+
+fn parse_mcp_session_id(
+    value: Option<&reqwest::header::HeaderValue>,
+) -> HermesResult<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let text = value.to_str().map_err(|_| {
+        HermesError::Protocol("MCP session id header is not valid ASCII".to_owned())
+    })?;
+    let text = text.trim();
+    if text.is_empty()
+        || text.len() > MAX_MCP_SESSION_ID_BYTES
+        || !text.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(HermesError::Protocol(
+            "MCP session id header is empty, oversized, or contains invalid bytes".to_owned(),
+        ));
+    }
+    Ok(Some(text.to_owned()))
+}
+
+fn validate_configured_headers(
+    headers: &BTreeMap<String, String>,
+) -> HermesResult<reqwest::header::HeaderMap> {
+    let mut map = reqwest::header::HeaderMap::new();
+    for (raw_name, raw_value) in headers {
+        if raw_name.is_empty()
+            || raw_name.len() > MAX_MCP_RAW_NAME_BYTES
+            || raw_name
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(HermesError::Validation(
+                "MCP HTTP header name is empty, oversized, or contains invalid characters"
+                    .to_owned(),
+            ));
+        }
+        if RESERVED_MCP_HTTP_HEADERS.contains(&raw_name.to_ascii_lowercase().as_str()) {
+            return Err(HermesError::Validation(format!(
+                "MCP HTTP header '{}' is reserved by the transport",
+                sanitize_mcp_error_text(raw_name)
+            )));
+        }
+        if raw_value.chars().any(char::is_control) {
+            return Err(HermesError::Validation(format!(
+                "MCP HTTP header '{}' contains a control character",
+                sanitize_mcp_error_text(raw_name)
+            )));
+        }
+        let name = reqwest::header::HeaderName::from_bytes(raw_name.as_bytes()).map_err(|_| {
+            HermesError::Validation(format!(
+                "MCP HTTP header '{}' is not a valid header name",
+                sanitize_mcp_error_text(raw_name)
+            ))
+        })?;
+        let value = reqwest::header::HeaderValue::from_str(raw_value).map_err(|_| {
+            HermesError::Validation(format!(
+                "MCP HTTP header '{}' is not a valid header value",
+                sanitize_mcp_error_text(raw_name)
+            ))
+        })?;
+        let _ = map.insert(name, value);
+    }
+    Ok(map)
+}
+
 /// SSRF-validated HTTP JSON-RPC MCP client with DNS-address pinning.
 pub struct McpHttpClient {
     endpoint: Url,
@@ -725,6 +958,14 @@ pub struct McpHttpClient {
     bearer_token: Option<zeroize::Zeroizing<String>>,
     oauth_cimd_client_id: Option<McpCimdClientId>,
     secrets: Option<Arc<SecretScope>>,
+    headers: reqwest::header::HeaderMap,
+    session: tokio::sync::Mutex<HttpSessionState>,
+}
+
+#[derive(Default)]
+struct HttpSessionState {
+    initialized: bool,
+    session_id: Option<String>,
 }
 
 impl std::fmt::Debug for McpHttpClient {
@@ -770,6 +1011,8 @@ impl McpHttpClient {
             bearer_token: None,
             oauth_cimd_client_id: None,
             secrets: None,
+            headers: reqwest::header::HeaderMap::new(),
+            session: tokio::sync::Mutex::new(HttpSessionState::default()),
         })
     }
 
@@ -799,6 +1042,27 @@ impl McpHttpClient {
     pub fn with_secret_scope(mut self, secrets: Arc<SecretScope>) -> Self {
         self.secrets = Some(secrets);
         self
+    }
+
+    /// Attach configured HTTP headers, validating names and values fail-closed.
+    ///
+    /// Every header value is also registered in the transport's [`SecretScope`]
+    /// so credentials carried by configuration can never reach logs, errors, or
+    /// `Debug` output in cleartext.
+    pub fn with_headers(mut self, headers: &BTreeMap<String, String>) -> HermesResult<Self> {
+        let map = validate_configured_headers(headers)?;
+        let mut scoped = self
+            .secrets
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(SecretScope::in_memory);
+        for (index, value) in headers.values().enumerate() {
+            let key = format!("HERMES_MCP_HEADER_{index}");
+            scoped.set(&key, value.clone())?;
+        }
+        self.headers = map;
+        self.secrets = Some(Arc::new(scoped));
+        Ok(self)
     }
 
     /// Attach a validated CIMD `client_id` metadata URL to this HTTP transport.
@@ -866,26 +1130,29 @@ impl McpHttpClient {
         <Self as McpClient>::call_tool(self, name, arguments).await
     }
 
-    async fn request(&self, method: &str, params: Value) -> HermesResult<Value> {
+    async fn post(
+        &self,
+        payload: &Value,
+        session_id: Option<&str>,
+    ) -> HermesResult<(Response, Option<String>)> {
         let bearer = self.bearer_token.as_deref().map(String::as_str);
         let secrets = self.secrets.as_deref();
         let allows_plaintext = self.allow_private
             && is_loopback_url(&self.endpoint)
             && self.endpoint.scheme() == "http";
-        if bearer.is_some() && self.endpoint.scheme() != "https" && !allows_plaintext {
+        let sends_credentials = bearer.is_some() || !self.headers.is_empty();
+        if sends_credentials && self.endpoint.scheme() != "https" && !allows_plaintext {
             return Err(HermesError::Validation(
-                "refusing to send MCP bearer token over a non-HTTPS endpoint (only loopback HTTP is permitted when private access is allowed)"
+                "refusing to send MCP credentials over a non-HTTPS endpoint (only loopback HTTP is permitted when private access is allowed)"
                     .to_owned(),
             ));
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = JsonRpcRequest::new(id, method, params);
         let (validated_url, pinned_addrs) = crate::web_tools::resolve_and_validate_url_bounded(
             self.endpoint.as_str().to_owned(),
             self.allow_private,
         )
         .await?;
-        if bearer.is_some()
+        if sends_credentials
             && validated_url.scheme() != "https"
             && (pinned_addrs.is_empty()
                 || !pinned_addrs
@@ -893,7 +1160,7 @@ impl McpHttpClient {
                     .all(|addr| addr.ip().to_canonical().is_loopback()))
         {
             return Err(HermesError::Validation(
-                "refusing to send MCP bearer token over a non-HTTPS endpoint (resolved address is not loopback)"
+                "refusing to send MCP credentials over a non-HTTPS endpoint (resolved address is not loopback)"
                     .to_owned(),
             ));
         }
@@ -904,7 +1171,11 @@ impl McpHttpClient {
                 reqwest::header::ACCEPT,
                 "application/json, text/event-stream",
             )
-            .json(&request);
+            .headers(self.headers.clone())
+            .json(payload);
+        if let Some(session_id) = session_id {
+            request_builder = request_builder.header(MCP_SESSION_ID_HEADER, session_id);
+        }
         if let Some(token) = bearer {
             request_builder =
                 request_builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
@@ -922,26 +1193,114 @@ impl McpHttpClient {
         let response = response
             .error_for_status()
             .map_err(|err| http_error(err, secrets, bearer))?;
+        let session_id = parse_mcp_session_id(response.headers().get(MCP_SESSION_ID_HEADER))?;
+        Ok((response, session_id))
+    }
+
+    async fn call_method(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> HermesResult<(Value, Option<String>)> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request = JsonRpcRequest::new(id, method, params);
+        let bearer = self.bearer_token.as_deref().map(String::as_str);
+        let secrets = self.secrets.as_deref();
+        let payload = serde_json::to_value(&request)
+            .map_err(|error| scrub_serialization_error(error.into(), bearer, secrets))?;
+        let (response, session_id) = self.post(&payload, session_id).await?;
         let response: JsonRpcResponse = read_http_json(response, Some(id), bearer, secrets).await?;
-        response.into_result_with_token(id, bearer)
+        let result = response.into_result_with_scope(id, bearer, secrets)?;
+        Ok((result, session_id))
+    }
+
+    async fn notify(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> HermesResult<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        let (response, _session_id) = self.post(&payload, session_id).await?;
+        drop(response);
+        Ok(())
+    }
+
+    async fn ensure_initialized(&self) -> HermesResult<Option<String>> {
+        let mut state = self.session.lock().await;
+        if state.initialized {
+            return Ok(state.session_id.clone());
+        }
+        let (result, session_id) = self
+            .call_method("initialize", initialize_params(), None)
+            .await?;
+        validate_initialize_result(&result)?;
+        self.notify(
+            "notifications/initialized",
+            json!({}),
+            session_id.as_deref(),
+        )
+        .await?;
+        state.session_id.clone_from(&session_id);
+        state.initialized = true;
+        Ok(session_id)
+    }
+
+    #[cfg(test)]
+    async fn request(&self, method: &str, params: Value) -> HermesResult<Value> {
+        let (result, _session_id) = self.call_method(method, params, None).await?;
+        Ok(result)
+    }
+
+    async fn fetch_tools_page(
+        &self,
+        cursor: Option<String>,
+        session_id: Option<&str>,
+    ) -> HermesResult<ToolsPage> {
+        let bearer_token = self.bearer_token.as_deref().map(String::as_str);
+        let params = match cursor {
+            Some(cursor) => json!({"cursor": cursor}),
+            None => json!({}),
+        };
+        let (result, _session_id) = self.call_method("tools/list", params, session_id).await?;
+        parse_tools_page_with_scope(result, bearer_token, self.secrets.as_deref())
     }
 }
 
 #[async_trait]
 impl McpClient for McpHttpClient {
     async fn list_tools(&self) -> HermesResult<Vec<McpToolDescriptor>> {
-        let bearer_token = self.bearer_token.as_deref().map(String::as_str);
-        let descriptors =
-            parse_tools_list_with_token(self.request("tools/list", json!({})).await?, bearer_token)
-                .map_err(|error| scrub_serialization_error(error, bearer_token))?;
+        let session_id = self.ensure_initialized().await?;
+        let mut pager = ToolsPager::new();
+        loop {
+            let page = self
+                .fetch_tools_page(pager.cursor(), session_id.as_deref())
+                .await?;
+            if !pager.push(page)? {
+                break;
+            }
+        }
+        let descriptors = pager.into_tools();
         pin_and_filter_discovered(&self.pins, descriptors, self.allowed_tools.as_ref())
     }
 
     async fn list_tools_unpinned(&self) -> HermesResult<Vec<McpToolDescriptor>> {
-        let bearer_token = self.bearer_token.as_deref().map(String::as_str);
-        let descriptors =
-            parse_tools_list_with_token(self.request("tools/list", json!({})).await?, bearer_token)
-                .map_err(|error| scrub_serialization_error(error, bearer_token))?;
+        let session_id = self.ensure_initialized().await?;
+        let mut pager = ToolsPager::new();
+        loop {
+            let page = self
+                .fetch_tools_page(pager.cursor(), session_id.as_deref())
+                .await?;
+            if !pager.push(page)? {
+                break;
+            }
+        }
+        let descriptors = pager.into_tools();
         validate_discovered_names(&descriptors)?;
         Ok(filter_allowed_discovered(
             descriptors,
@@ -962,8 +1321,15 @@ impl McpClient for McpHttpClient {
         }
         ensure_tool_allowed(self.allowed_tools.as_ref(), name)?;
         self.pins.require_pinned_if_strict(name)?;
-        self.request("tools/call", json!({"name": name, "arguments": arguments}))
-            .await
+        let session_id = self.ensure_initialized().await?;
+        let (result, _session_id) = self
+            .call_method(
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+                session_id.as_deref(),
+            )
+            .await?;
+        Ok(result)
     }
 
     fn pin_store(&self) -> &Arc<ToolPinStore> {
@@ -981,14 +1347,22 @@ pub struct McpStdioClient {
     timeout: Duration,
     next_id: AtomicU64,
     session: tokio::sync::Mutex<Option<StdioSession>>,
+    secrets: Option<Arc<SecretScope>>,
 }
 
 impl std::fmt::Debug for McpStdioClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secrets = self.secrets.as_deref();
+        let command = Redactor::redact_text(&self.command, secrets);
+        let args = self
+            .args
+            .iter()
+            .map(|arg| Redactor::redact_text(arg, secrets))
+            .collect::<Vec<_>>();
         formatter
             .debug_struct("McpStdioClient")
-            .field("command", &self.command)
-            .field("args", &self.args)
+            .field("command", &command)
+            .field("args", &args)
             .finish_non_exhaustive()
     }
 }
@@ -998,6 +1372,9 @@ struct StdioSession {
     pgid: Option<u32>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// Set only after `initialize` and `notifications/initialized` succeed on
+    /// this exact child, so dropping a failed session resets initialization.
+    initialized: bool,
 }
 
 impl Drop for StdioSession {
@@ -1024,6 +1401,7 @@ impl McpStdioClient {
             timeout: Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
             next_id: AtomicU64::new(1),
             session: tokio::sync::Mutex::new(None),
+            secrets: None,
         }
     }
 
@@ -1035,12 +1413,32 @@ impl McpStdioClient {
     }
 
     /// Pass selected credentials to the child process environment, never argv.
+    ///
+    /// Values are also registered in the transport's [`SecretScope`] under
+    /// synthetic keys so they are redacted from diagnostics even when no
+    /// explicit scope was attached.
     #[must_use]
     pub fn with_environment(
         mut self,
         environment: BTreeMap<String, zeroize::Zeroizing<String>>,
     ) -> Self {
+        let mut scoped = self
+            .secrets
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(SecretScope::in_memory);
+        for (index, value) in environment.values().enumerate() {
+            let _ = scoped.set(&format!("HERMES_MCP_ENV_{index}"), value.as_str());
+        }
+        self.secrets = Some(Arc::new(scoped));
         self.environment = environment;
+        self
+    }
+
+    /// Attach the secret scope used to redact stdio transport errors.
+    #[must_use]
+    pub fn with_secret_scope(mut self, secrets: Arc<SecretScope>) -> Self {
+        self.secrets = Some(secrets);
         self
     }
 
@@ -1109,10 +1507,12 @@ impl McpStdioClient {
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| {
+                let command = Redactor::redact_text(&self.command, self.secrets.as_deref());
+                let detail = Redactor::redact_text(&error.to_string(), self.secrets.as_deref());
                 HermesError::Tool(format!(
                     "cannot start MCP stdio command '{}': {}",
-                    sanitize_mcp_error_text(&self.command),
-                    sanitize_mcp_error_text(&error.to_string()),
+                    sanitize_mcp_error_text(&command),
+                    sanitize_mcp_error_text(&detail),
                 ))
             })?;
         let pgid = if cfg!(unix) { child.id() } else { None };
@@ -1137,24 +1537,162 @@ impl McpStdioClient {
             pgid,
             stdin,
             stdout: BufReader::new(stdout),
+            initialized: false,
         })
     }
 
-    async fn request(&self, method: &str, params: Value) -> HermesResult<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    async fn request_on_session(
+        &self,
+        session: &mut StdioSession,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> (HermesResult<Value>, bool) {
         let request = JsonRpcRequest::new(id, method, params);
-        let mut encoded = serde_json::to_vec(&request)?;
+        let mut encoded = match serde_json::to_vec(&request) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                return (
+                    Err(scrub_serialization_error(
+                        error.into(),
+                        None,
+                        self.secrets.as_deref(),
+                    )),
+                    true,
+                );
+            }
+        };
         encoded.push(b'\n');
+        let response = match stdio_round_trip(
+            session,
+            &encoded,
+            id,
+            self.timeout,
+            None,
+            self.secrets.as_deref(),
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => return (Err(error), false),
+        };
+        // A valid JSON-RPC error response is not transport corruption: keep the
+        // healthy child process alive and return the error to the caller. Only
+        // malformed protocol frames tear the session down.
+        let keep_session = response.jsonrpc == "2.0"
+            && response.id == json!(id)
+            && response.error.is_some()
+            && response.result.is_none();
+        let result = response.into_result_with_scope(id, None, self.secrets.as_deref());
+        let keep_session = keep_session || result.is_ok();
+        (result, keep_session)
+    }
+
+    async fn initialize_session(&self, session: &mut StdioSession) -> (HermesResult<()>, bool) {
+        if session.initialized {
+            return (Ok(()), true);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (result, keep_session) = self
+            .request_on_session(session, id, "initialize", initialize_params())
+            .await;
+        let initialization = match result {
+            Ok(result) => validate_initialize_result(&result),
+            Err(error) => return (Err(error), keep_session),
+        };
+        if let Err(error) = initialization {
+            return (Err(error), false);
+        }
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {},
+        });
+        let mut encoded = match serde_json::to_vec(&notification) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                return (
+                    Err(scrub_serialization_error(
+                        error.into(),
+                        None,
+                        self.secrets.as_deref(),
+                    )),
+                    keep_session,
+                );
+            }
+        };
+        encoded.push(b'\n');
+        if let Err(error) = stdio_write(session, &encoded, self.timeout).await {
+            return (Err(error), false);
+        }
+        session.initialized = true;
+        (Ok(()), true)
+    }
+
+    async fn request_with_handshake(
+        &self,
+        session: &mut StdioSession,
+        method: &str,
+        params: Value,
+    ) -> (HermesResult<Value>, bool) {
+        let (initialized, keep_session) = self.initialize_session(session).await;
+        if let Err(error) = initialized {
+            return (Err(error), keep_session);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.request_on_session(session, id, method, params).await
+    }
+
+    async fn request(&self, method: &str, params: Value) -> HermesResult<Value> {
         let mut guard = self.session.lock().await;
         let mut session = match guard.take() {
             Some(session) => session,
             None => self.spawn()?,
         };
-        let response = stdio_round_trip(&mut session, &encoded, id, self.timeout).await?;
-        let result = response.into_result(id)?;
-        *guard = Some(session);
-        Ok(result)
+        let (result, keep_session) = self
+            .request_with_handshake(&mut session, method, params)
+            .await;
+        if keep_session {
+            *guard = Some(session);
+        }
+        result
     }
+
+    async fn ensure_initialized(&self) -> HermesResult<()> {
+        let mut guard = self.session.lock().await;
+        let mut session = match guard.take() {
+            Some(session) => session,
+            None => self.spawn()?,
+        };
+        let (result, keep_session) = self.initialize_session(&mut session).await;
+        if keep_session {
+            *guard = Some(session);
+        }
+        result
+    }
+
+    async fn fetch_tools_page(&self, cursor: Option<String>) -> HermesResult<ToolsPage> {
+        let params = match cursor {
+            Some(cursor) => json!({"cursor": cursor}),
+            None => json!({}),
+        };
+        let result = self.request("tools/list", params).await?;
+        parse_tools_page_with_scope(result, None, self.secrets.as_deref())
+    }
+}
+
+async fn stdio_write(
+    session: &mut StdioSession,
+    encoded: &[u8],
+    timeout: Duration,
+) -> HermesResult<()> {
+    tokio::time::timeout(timeout, async {
+        session.stdin.write_all(encoded).await?;
+        session.stdin.flush().await?;
+        Ok::<(), HermesError>(())
+    })
+    .await
+    .map_err(|_| HermesError::Timeout("MCP stdio request timed out".to_owned()))?
 }
 
 const MAX_STDIO_NOTIFICATIONS: usize = 256;
@@ -1171,6 +1709,8 @@ async fn stdio_round_trip(
     encoded: &[u8],
     expected_id: u64,
     timeout: Duration,
+    bearer_token: Option<&str>,
+    secrets: Option<&SecretScope>,
 ) -> HermesResult<JsonRpcResponse> {
     tokio::time::timeout(timeout, async {
         session.stdin.write_all(encoded).await?;
@@ -1201,13 +1741,22 @@ async fn stdio_round_trip(
             if line.iter().all(u8::is_ascii_whitespace) {
                 skipped_lines = skipped_lines.saturating_add(1);
             } else {
-                let value: Value = serde_json::from_slice(&line)?;
+                let value: Value = serde_json::from_slice(&line).map_err(|error| {
+                    scrub_serialization_error(error.into(), bearer_token, secrets)
+                })?;
                 if !is_jsonrpc_notification(&value) {
-                    let response: JsonRpcResponse = serde_json::from_value(value)?;
+                    let response: JsonRpcResponse =
+                        serde_json::from_value(value).map_err(|error| {
+                            scrub_serialization_error(error.into(), bearer_token, secrets)
+                        })?;
                     if response.id != json!(expected_id) {
                         return Err(HermesError::Protocol(format!(
                             "MCP response id {} does not match request id {expected_id}",
-                            sanitize_mcp_error_text(&response.id.to_string())
+                            sanitize_mcp_error_text_with_scope(
+                                &response.id.to_string(),
+                                bearer_token,
+                                secrets
+                            )
                         )));
                     }
                     return Ok(response);
@@ -1228,12 +1777,28 @@ async fn stdio_round_trip(
 #[async_trait]
 impl McpClient for McpStdioClient {
     async fn list_tools(&self) -> HermesResult<Vec<McpToolDescriptor>> {
-        let descriptors = parse_tools_list(self.request("tools/list", json!({})).await?)?;
+        self.ensure_initialized().await?;
+        let mut pager = ToolsPager::new();
+        loop {
+            let page = self.fetch_tools_page(pager.cursor()).await?;
+            if !pager.push(page)? {
+                break;
+            }
+        }
+        let descriptors = pager.into_tools();
         pin_and_filter_discovered(&self.pins, descriptors, self.allowed_tools.as_ref())
     }
 
     async fn list_tools_unpinned(&self) -> HermesResult<Vec<McpToolDescriptor>> {
-        let descriptors = parse_tools_list(self.request("tools/list", json!({})).await?)?;
+        self.ensure_initialized().await?;
+        let mut pager = ToolsPager::new();
+        loop {
+            let page = self.fetch_tools_page(pager.cursor()).await?;
+            if !pager.push(page)? {
+                break;
+            }
+        }
+        let descriptors = pager.into_tools();
         validate_discovered_names(&descriptors)?;
         Ok(filter_allowed_discovered(
             descriptors,
@@ -1254,6 +1819,7 @@ impl McpClient for McpStdioClient {
         }
         ensure_tool_allowed(self.allowed_tools.as_ref(), name)?;
         self.pins.require_pinned_if_strict(name)?;
+        self.ensure_initialized().await?;
         self.request("tools/call", json!({"name": name, "arguments": arguments}))
             .await
     }
@@ -1621,6 +2187,7 @@ impl Tool for McpToolAdapter {
         validate_mcp_arguments(&self.descriptor, &args)?;
         self.revalidate()?;
         let descriptors = self.client.list_tools_unpinned().await?;
+        self.client.pin_store().verify_known(&descriptors)?;
         let current = descriptors
             .iter()
             .find(|descriptor| descriptor.name == self.descriptor.name)
@@ -1710,7 +2277,7 @@ where
         bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes)
-        .map_err(|err| scrub_serialization_error(err.into(), bearer_token))
+        .map_err(|err| scrub_serialization_error(err.into(), bearer_token, secrets))
 }
 
 const MAX_SSE_SKIPPED_EVENTS: usize = 256;
@@ -1854,7 +2421,7 @@ where
         while let Some(payload) = decoder.next_payload(&chunk, &mut offset)? {
             if let Some(parsed) =
                 match_sse_payload_bounded(&payload, expected_id, &mut skipped_events)
-                    .map_err(|err| scrub_serialization_error(err, bearer_token))?
+                    .map_err(|err| scrub_serialization_error(err, bearer_token, secrets))?
             {
                 return Ok(parsed);
             }
@@ -1862,7 +2429,7 @@ where
     }
     if let Some(payload) = decoder.finish_eof()?
         && let Some(parsed) = match_sse_payload_bounded(&payload, expected_id, &mut skipped_events)
-            .map_err(|err| scrub_serialization_error(err, bearer_token))?
+            .map_err(|err| scrub_serialization_error(err, bearer_token, secrets))?
     {
         return Ok(parsed);
     }
@@ -1876,11 +2443,15 @@ where
     }
 }
 
-fn scrub_serialization_error(error: HermesError, bearer_token: Option<&str>) -> HermesError {
+fn scrub_serialization_error(
+    error: HermesError,
+    bearer_token: Option<&str>,
+    secrets: Option<&SecretScope>,
+) -> HermesError {
     match error {
-        HermesError::Serialization(message) => {
-            HermesError::Serialization(sanitize_mcp_error_text_with_token(&message, bearer_token))
-        }
+        HermesError::Serialization(message) => HermesError::Serialization(
+            sanitize_mcp_error_text_with_scope(&message, bearer_token, secrets),
+        ),
         other => other,
     }
 }
@@ -2327,11 +2898,11 @@ mod tests {
 
     #[test]
     fn pin_store_and_discovery_enforce_caps_bounds_and_sanitized_collisions() {
-        // MAX_MCP_TOOLS enforced in parse_tools_list.
+        // MAX_MCP_TOOLS enforced in parse_tools_page.
         let too_many: Vec<Value> = (0..=MAX_MCP_TOOLS)
             .map(|idx| json!({"name": format!("tool_{idx}")}))
             .collect();
-        let err = parse_tools_list(json!({"tools": too_many})).unwrap_err();
+        let err = parse_tools_page(json!({"tools": too_many})).unwrap_err();
         assert!(matches!(err, HermesError::Security(_)), "{err}");
 
         // MAX_MCP_PINS enforced atomically.
@@ -2399,8 +2970,10 @@ mod tests {
             .route(
                 "/mcp",
                 post(
-                    |State(calls): State<Arc<AtomicUsize>>, Json(req): Json<JsonRpcRequest>| async move {
-                        let result = match req.method.as_str() {
+                    |State(calls): State<Arc<AtomicUsize>>, Json(req): Json<Value>| async move {
+                        let method = req["method"].as_str().unwrap_or_default();
+                        let result = match method {
+                            "initialize" => json!({"protocolVersion": MCP_PROTOCOL_VERSION}),
                             "tools/list" => {
                                 let n = calls.fetch_add(1, Ordering::SeqCst);
                                 if n == 0 {
@@ -2417,7 +2990,7 @@ mod tests {
                         };
                         Json(JsonRpcResponse {
                             jsonrpc: "2.0".to_owned(),
-                            id: json!(req.id),
+                            id: req["id"].clone(),
                             result: Some(result),
                             error: None,
                         })
@@ -2452,11 +3025,19 @@ mod tests {
     #[tokio::test]
     async fn stdio_client_times_out_stalled_stdin_recovers_from_id_mismatch_and_kills_group() {
         // 1. Stalled stdin exceeding OS pipe buffer times out cleanly.
-        let stalled = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), "sleep 30".to_owned()])
-            .with_timeout(Duration::from_millis(200));
+        let stalled_script = r#"
+read -r _init
+id=$(printf '%s' "$_init" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
+read -r _notify
+sleep 30
+"#;
+        let stalled =
+            McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), stalled_script.to_owned()])
+                .with_timeout(Duration::from_millis(200));
         let err = tokio::time::timeout(
             Duration::from_secs(3),
-            stalled.tools_call("echo", json!({"blob": "x".repeat(512 * 1024)})),
+            stalled.request("test/stall", json!({"blob": "x".repeat(512 * 1024)})),
         )
         .await
         .unwrap()
@@ -2466,26 +3047,51 @@ mod tests {
         // 2. ID mismatch discards desynced session so the next request succeeds.
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("seen");
-        let recovery_script = format!(
-            "read _req; if [ ! -f '{0}' ]; then : > '{0}'; printf '{{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{{\"stale\":true}}}}\\n'; sleep 30; else printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"recovered\":true}}}}\\n'; fi",
-            marker.display()
-        );
+        let recovery_script = r#"
+if [ ! -f '__MARKER__' ]; then
+    : > '__MARKER__'
+    read -r _init
+    printf '{"jsonrpc":"2.0","id":999,"result":{"stale":true}}\n'
+    sleep 30
+else
+    read -r _init
+    id=$(printf '%s' "$_init" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
+    read -r _notify
+    read -r _req
+    id=$(printf '%s' "$_req" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"recovered":true}}\n' "$id"
+fi
+"#
+        .replace("__MARKER__", &marker.display().to_string());
         let client = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), recovery_script])
             .with_timeout(Duration::from_secs(2));
-        let first = client.tools_call("echo", json!({})).await.unwrap_err();
+        let first = client
+            .request("test/recovery", json!({}))
+            .await
+            .unwrap_err();
         assert!(matches!(first, HermesError::Protocol(_)), "{first}");
-        let second = client.tools_call("echo", json!({})).await.unwrap();
+        let second = client.request("test/recovery", json!({})).await.unwrap();
         assert_eq!(second, json!({"recovered": true}));
 
         // 3. Dropping the client kills background grandchildren in its process group.
         let pid_file = dir.path().join("grandchild.pid");
-        let group_script = format!(
-            "sleep 60 & echo $! > '{}'; read _req; printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"ok\":true}}}}\\n'; sleep 60",
-            pid_file.display()
-        );
+        let group_script = r#"
+sleep 60 &
+echo $! > '__PID__'
+read -r _init
+id=$(printf '%s' "$_init" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
+read -r _notify
+read -r _req
+id=$(printf '%s' "$_req" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+sleep 60
+"#
+        .replace("__PID__", &pid_file.display().to_string());
         let group_client = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), group_script])
             .with_timeout(Duration::from_secs(2));
-        let resp = group_client.tools_call("echo", json!({})).await.unwrap();
+        let resp = group_client.request("test/group", json!({})).await.unwrap();
         assert_eq!(resp, json!({"ok": true}));
         let pid = std::fs::read_to_string(&pid_file)
             .unwrap()
@@ -2586,7 +3192,7 @@ mod tests {
             .unwrap()
             .with_bearer_token("synthetic-bearer");
         assert_eq!(
-            local.tools_call("echo", json!({})).await.unwrap(),
+            local.request("test/call", json!({})).await.unwrap(),
             json!({"ok": true})
         );
     }
@@ -2804,11 +3410,13 @@ mod tests {
         });
 
         let client = McpHttpClient::new_allow_private(format!("http://{addr}/mcp")).unwrap();
-        let result =
-            tokio::time::timeout(Duration::from_secs(2), client.tools_call("echo", json!({})))
-                .await
-                .unwrap()
-                .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.request("test/sse", json!({})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(result, json!({"answer": "ok"}));
         release.notify_one();
         let _ = server.await;
@@ -2994,6 +3602,8 @@ mod tests {
             )),
             oauth_cimd_client_id: None,
             secrets: None,
+            headers: reqwest::header::HeaderMap::new(),
+            session: tokio::sync::Mutex::new(HttpSessionState::default()),
         };
         let direct_rendered = format!("{direct:?}");
         assert!(
@@ -3078,7 +3688,7 @@ mod tests {
             .unwrap()
             .with_bearer_token("opaque-mcp-tok");
         assert_eq!(
-            local.tools_call("echo", json!({})).await.unwrap(),
+            local.request("test/call", json!({})).await.unwrap(),
             json!({"ok": true})
         );
     }
@@ -3232,11 +3842,16 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let app = axum::Router::new().route(
                 "/mcp",
-                axum::routing::post(|| async {
+                axum::routing::post(|axum::Json(request): axum::Json<Value>| async move {
+                    let result = if request["method"].as_str() == Some("initialize") {
+                        json!({"protocolVersion": MCP_PROTOCOL_VERSION})
+                    } else {
+                        json!({"tools": [TOKEN]})
+                    };
                     axum::Json(json!({
                         "jsonrpc": "2.0",
-                        "id": 1,
-                        "result": {"tools": [TOKEN]}
+                        "id": request["id"].clone(),
+                        "result": result
                     }))
                 }),
             );
@@ -3279,6 +3894,7 @@ mod tests {
             pgid: None,
             stdin,
             stdout: BufReader::new(stdout),
+            initialized: false,
         });
 
         let mut terminated = false;
@@ -3646,6 +4262,578 @@ mod tests {
         assert!(!debug.contains(TOKEN), "{debug}");
         assert!(debug.contains(OAUTH_CIMD_URL), "{debug}");
     }
+
+    #[tokio::test]
+    async fn http_initialize_session_and_paginated_tools_list_are_enforced() {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::{Json, Router, routing::post};
+
+        #[derive(Default)]
+        struct StrictState {
+            initialized: bool,
+            acknowledged: bool,
+            tools_pages: usize,
+        }
+
+        async fn strict_mcp(
+            State(state): State<Arc<std::sync::Mutex<StrictState>>>,
+            headers: HeaderMap,
+            Json(request): Json<Value>,
+        ) -> Response {
+            let method = request["method"].as_str().unwrap_or_default();
+            let id = request["id"].clone();
+            let mut state = state.lock().unwrap();
+            if method == "initialize" {
+                let params = &request["params"];
+                if params["protocolVersion"].as_str() != Some(MCP_PROTOCOL_VERSION)
+                    || !params["capabilities"].is_object()
+                    || !params["clientInfo"].is_object()
+                {
+                    return (StatusCode::BAD_REQUEST, "invalid initialize params").into_response();
+                }
+                state.initialized = true;
+                let mut response_headers = HeaderMap::new();
+                let _ = response_headers.insert(
+                    "mcp-session-id",
+                    HeaderValue::from_static("strict-session-42"),
+                );
+                return (
+                    response_headers,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": MCP_PROTOCOL_VERSION,
+                            "capabilities": {},
+                            "serverInfo": {"name": "strict", "version": "1"}
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            if !state.initialized {
+                return (StatusCode::BAD_REQUEST, "initialize required").into_response();
+            }
+            let session = headers
+                .get(MCP_SESSION_ID_HEADER)
+                .and_then(|value| value.to_str().ok());
+            if session != Some("strict-session-42") {
+                return (StatusCode::BAD_REQUEST, "session required").into_response();
+            }
+            if method == "notifications/initialized" {
+                state.acknowledged = true;
+                return StatusCode::ACCEPTED.into_response();
+            }
+            if !state.acknowledged {
+                return (StatusCode::BAD_REQUEST, "initialized notification required")
+                    .into_response();
+            }
+            if method == "tools/call" {
+                return Json(json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}))
+                    .into_response();
+            }
+            if method != "tools/list" {
+                return (StatusCode::BAD_REQUEST, "unexpected method").into_response();
+            }
+            state.tools_pages = state.tools_pages.saturating_add(1);
+            let cursor = request["params"]["cursor"].as_str();
+            let (tools, next_cursor) = match cursor {
+                None => (
+                    json!([{"name": "tool_a", "description": "A", "inputSchema": {"type": "object", "properties": {}}}]),
+                    Some("cursor-1"),
+                ),
+                Some("cursor-1") => (
+                    json!([{"name": "tool_b", "description": "B", "inputSchema": {"type": "object", "properties": {}}}]),
+                    Some("cursor-2"),
+                ),
+                Some("cursor-2") => (
+                    json!([{"name": "tool_c", "description": "C", "inputSchema": {"type": "object", "properties": {}}}]),
+                    None,
+                ),
+                Some(_) => {
+                    return (StatusCode::BAD_REQUEST, "bad cursor").into_response();
+                }
+            };
+            let mut result = json!({"tools": tools});
+            if let Some(next_cursor) = next_cursor {
+                result["nextCursor"] = json!(next_cursor);
+            }
+            Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+        }
+
+        let state = Arc::new(std::sync::Mutex::new(StrictState::default()));
+        let app = Router::new()
+            .route("/mcp", post(strict_mcp))
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = McpHttpClient::new_allow_private(format!("http://{addr}/mcp")).unwrap();
+        let tools = client.tools_list().await.unwrap();
+        let names = tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["tool_a", "tool_b", "tool_c"]);
+        assert_eq!(client.pins().snapshot().unwrap().len(), 3);
+        let state = state.lock().unwrap();
+        assert_eq!(state.tools_pages, 3);
+        assert!(state.acknowledged);
+    }
+
+    #[tokio::test]
+    async fn http_tools_list_rejects_cyclic_cursor_fail_closed() {
+        use axum::{Json, Router, routing::post};
+
+        async fn cyclic_mcp(Json(request): Json<Value>) -> Json<Value> {
+            let result = match request["method"].as_str() {
+                Some("initialize") => json!({"protocolVersion": MCP_PROTOCOL_VERSION}),
+                Some("tools/list") => json!({
+                    "tools": [{
+                        "name": "loop_tool",
+                        "description": "Loop",
+                        "inputSchema": {"type": "object", "properties": {}}
+                    }],
+                    "nextCursor": "loop"
+                }),
+                _ => json!({}),
+            };
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "result": result
+            }))
+        }
+
+        let app = Router::new().route("/mcp", post(cyclic_mcp));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = McpHttpClient::new_allow_private(format!("http://{addr}/mcp")).unwrap();
+        let error = client.tools_list().await.unwrap_err();
+        assert!(matches!(error, HermesError::Protocol(_)), "{error}");
+        assert!(error.to_string().contains("cursor"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_jsonrpc_error_keeps_the_same_child_process_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pids");
+        let script = format!(
+            r#"echo $$ >> '{pid}'
+read -r _init
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-06-18"}}}}'
+read -r _notify
+read -r _first
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"transient failure"}}}}'
+read -r _second
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"ok":true}}}}'
+"#,
+            pid = pid_file.display()
+        );
+        let client = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), script]);
+        let first = client.tools_call("echo", json!({})).await.unwrap_err();
+        assert!(first.to_string().contains("transient failure"), "{first}");
+        let second = client.tools_call("echo", json!({})).await.unwrap();
+        assert_eq!(second, json!({"ok": true}));
+        let pids = std::fs::read_to_string(&pid_file).unwrap();
+        let pids = pids
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(pids.len(), 1, "child was respawned: {pids:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_environment_is_delivered_and_redacted() {
+        const TEST_ENV_VAL: &str = "mcp-env-fixture-42";
+        const DELIVER_SCRIPT: &str = r#"
+if [ "$MCP_TEST_ENV_VAL" = "mcp-env-fixture-42" ]; then delivered=true; else delivered=false; fi
+read -r _init
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}'
+read -r _notify
+read -r _call
+if [ "$delivered" = "true" ]; then
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"delivered":true}}'
+else
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"delivered":false}}'
+fi
+"#;
+        const ERROR_SCRIPT: &str = r#"
+read -r _init
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}'
+read -r _notify
+read -r _call
+printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"leaked %s"}}\n' "$MCP_TEST_ENV_VAL"
+"#;
+
+        let environment = BTreeMap::from([(
+            "MCP_TEST_ENV_VAL".to_owned(),
+            zeroize::Zeroizing::new(TEST_ENV_VAL.to_owned()),
+        )]);
+        let mut scope = SecretScope::in_memory();
+        scope.set("HERMES_MCP_ENV_0", TEST_ENV_VAL).unwrap();
+
+        let client =
+            McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), DELIVER_SCRIPT.to_owned()])
+                .with_environment(environment.clone())
+                .with_secret_scope(Arc::new(scope.clone()));
+        let result = client.tools_call("echo", json!({})).await.unwrap();
+        assert_eq!(result, json!({"delivered": true}));
+        let debug = format!("{client:?}");
+        assert!(!debug.contains(TEST_ENV_VAL), "{debug}");
+
+        let error_client =
+            McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), ERROR_SCRIPT.to_owned()])
+                .with_environment(environment)
+                .with_secret_scope(Arc::new(scope));
+        let rendered = error_client
+            .tools_call("echo", json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!rendered.contains(TEST_ENV_VAL), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        let debug = format!("{error_client:?}");
+        assert!(!debug.contains(TEST_ENV_VAL), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn http_headers_are_delivered_and_redacted() {
+        use axum::extract::State;
+        use axum::http::HeaderMap;
+        use axum::{Json, Router, routing::post};
+
+        const SECRET: &str = "synthetic-header-secret-42";
+
+        async fn header_probe(
+            State(captured): State<Arc<std::sync::Mutex<Option<String>>>>,
+            headers: HeaderMap,
+            Json(request): Json<Value>,
+        ) -> Json<Value> {
+            if let Some(value) = headers
+                .get("x-mcp-test-token")
+                .and_then(|value| value.to_str().ok())
+            {
+                *captured.lock().unwrap() = Some(value.to_owned());
+            }
+            let result = match request["method"].as_str() {
+                Some("initialize") => json!({"protocolVersion": MCP_PROTOCOL_VERSION}),
+                Some("tools/list") => json!({
+                    "tools": [{
+                        "name": "echo",
+                        "description": "Echo",
+                        "inputSchema": {"type": "object", "properties": {}}
+                    }]
+                }),
+                Some("tools/call") => json!({"ok": true}),
+                _ => json!({}),
+            };
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "result": result
+            }))
+        }
+
+        async fn header_error(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value> {
+            let value = headers
+                .get("x-mcp-test-token")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("missing");
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "error": {"code": -32_000, "message": format!("denied {value}")}
+            }))
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let app = Router::new()
+            .route("/mcp", post(header_probe))
+            .route("/error", post(header_error))
+            .with_state(Arc::clone(&captured));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let headers = BTreeMap::from([("X-MCP-Test-Token".to_owned(), SECRET.to_owned())]);
+        let client = McpHttpClient::new_allow_private(format!("http://{addr}/mcp"))
+            .unwrap()
+            .with_secret_scope(Arc::new(SecretScope::in_memory()))
+            .with_headers(&headers)
+            .unwrap();
+        let tools = client.tools_list().await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(captured.lock().unwrap().as_deref(), Some(SECRET));
+        let debug = format!("{client:?}");
+        assert!(!debug.contains(SECRET), "{debug}");
+
+        let error_client = McpHttpClient::new_allow_private(format!("http://{addr}/error"))
+            .unwrap()
+            .with_secret_scope(Arc::new(SecretScope::in_memory()))
+            .with_headers(&headers)
+            .unwrap();
+        let rendered = error_client
+            .tools_call("echo", json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        let debug = format!("{error_client:?}");
+        assert!(!debug.contains(SECRET), "{debug}");
+    }
+
+    #[test]
+    fn validate_configured_headers_rejects_reserved_transport_names_case_insensitively() {
+        for name in [
+            "Authorization",
+            "AUTHORIZATION",
+            "Mcp-Session-Id",
+            "MCP-SESSION-ID",
+            "Host",
+            "HOST",
+            "Content-Type",
+            "CONTENT-TYPE",
+            "Cookie",
+            "COOKIE",
+            "Proxy-Authorization",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Accept",
+            "Upgrade",
+            "TE",
+            "Trailer",
+            "Keep-Alive",
+        ] {
+            let error = validate_configured_headers(&BTreeMap::from([(
+                name.to_owned(),
+                "value".to_owned(),
+            )]))
+            .unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "{name}: {error}"
+            );
+        }
+
+        let accepted = validate_configured_headers(&BTreeMap::from([(
+            "X-MCP-Token".to_owned(),
+            "value".to_owned(),
+        )]))
+        .unwrap();
+        assert_eq!(accepted.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_client_with_headers_rejects_non_loopback_plaintext_endpoint() {
+        let headers = BTreeMap::from([(
+            "X-MCP-Token".to_owned(),
+            "opaque-plaintext-header-secret".to_owned(),
+        )]);
+        let client = McpHttpClient::new("http://example.com/mcp")
+            .unwrap()
+            .with_headers(&headers)
+            .unwrap();
+        let error = client.tools_call("echo", json!({})).await.unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(error.to_string().contains("non-HTTPS"), "{error}");
+        assert!(
+            !error.to_string().contains("opaque-plaintext-header-secret"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_parse_and_id_errors_redact_environment_secrets() {
+        const SECRET: &str = "opaque-stdio-parse-secret-42";
+        let environment = BTreeMap::from([(
+            "MCP_TEST_TOKEN".to_owned(),
+            zeroize::Zeroizing::new(SECRET.to_owned()),
+        )]);
+        let malformed = r#"
+read -r _init
+printf '"%s"\n' "$MCP_TEST_TOKEN"
+"#;
+        let wrong_id = r#"
+read -r _init
+id=$(printf '%s' "$_init" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
+read -r _notify
+read -r _call
+printf '{"jsonrpc":"2.0","id":"%s","result":{}}\n' "$MCP_TEST_TOKEN"
+"#;
+        for script in [malformed, wrong_id] {
+            let client = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), script.to_owned()])
+                .with_environment(environment.clone())
+                .with_timeout(Duration::from_secs(2));
+            let rendered = client
+                .request("test/redaction", json!({}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!rendered.contains(SECRET), "{rendered}");
+            assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_tools_list_parse_errors_redact_environment_secrets() {
+        const SECRET: &str = "opaque-stdio-discovery-secret-42";
+        let script = r#"
+read -r _init
+id=$(printf '%s' "$_init" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
+read -r _notify
+read -r _list
+id=$(printf '%s' "$_list" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":["%s"]}}\n' "$id" "$MCP_TEST_TOKEN"
+"#;
+        let environment = BTreeMap::from([(
+            "MCP_TEST_TOKEN".to_owned(),
+            zeroize::Zeroizing::new(SECRET.to_owned()),
+        )]);
+        let client = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), script.to_owned()])
+            .with_environment(environment)
+            .with_timeout(Duration::from_secs(2));
+        let rendered = client.tools_list().await.unwrap_err().to_string();
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn http_parse_and_typed_field_errors_redact_header_secrets() {
+        use axum::{Json, Router, routing::post};
+
+        const SECRET: &str = "opaque-http-header-parse-secret-42";
+        let malformed_body = format!("\"{SECRET}\"");
+        let malformed = move || {
+            let body = malformed_body.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        };
+        let wrong_typed = |Json(request): Json<Value>| async move {
+            if request["method"].as_str() == Some("initialize") {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"].clone(),
+                    "result": {"protocolVersion": MCP_PROTOCOL_VERSION}
+                }));
+            }
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "error": {"code": SECRET, "message": "bad"}
+            }))
+        };
+        let app = Router::new()
+            .route("/malformed", post(malformed))
+            .route("/bad-type", post(wrong_typed));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let headers = BTreeMap::from([("X-MCP-Test-Token".to_owned(), SECRET.to_owned())]);
+        for path in ["/malformed", "/bad-type"] {
+            let client = McpHttpClient::new_allow_private(format!("http://{addr}{path}"))
+                .unwrap()
+                .with_headers(&headers)
+                .unwrap();
+            let rendered = client
+                .tools_call("echo", json!({}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!rendered.contains(SECRET), "{path}: {rendered}");
+            assert!(rendered.contains("[REDACTED]"), "{path}: {rendered}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_replacement_child_reinitializes_before_tools_call() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("stdio.log");
+        let marker = directory.path().join("exited-once");
+        let script = r#"
+LOG='__LOG__'
+MARKER='__MARKER__'
+printf '%s\n' start >> "$LOG"
+while read -r line; do
+    printf '%s\n' "$line" >> "$LOG"
+    case "$line" in
+        *'"method":"initialize"'*)
+            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
+            ;;
+        *'"method":"notifications/initialized"'*)
+            ;;
+        *'"method":"tools/call"'*)
+            if [ ! -f "$MARKER" ]; then
+                : > "$MARKER"
+                exit 0
+            fi
+            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+            ;;
+    esac
+done
+"#
+        .replace("__LOG__", &log.display().to_string())
+        .replace("__MARKER__", &marker.display().to_string());
+        let client = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), script])
+            .with_timeout(Duration::from_secs(2));
+
+        let _first = client.tools_call("echo", json!({})).await.unwrap_err();
+        let second = client.tools_call("echo", json!({})).await.unwrap();
+        assert_eq!(second, json!({"ok": true}));
+
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(log.lines().filter(|line| *line == "start").count(), 2);
+        assert_eq!(log.matches("\"method\":\"initialize\"").count(), 2);
+        assert_eq!(
+            log.matches("\"method\":\"notifications/initialized\"")
+                .count(),
+            2
+        );
+        assert_eq!(log.matches("\"method\":\"tools/call\"").count(), 2);
+
+        let second_start = log
+            .match_indices("start\n")
+            .nth(1)
+            .map(|(offset, _)| offset)
+            .unwrap();
+        let tail = &log[second_start..];
+        let initialize = tail.find("\"method\":\"initialize\"").unwrap();
+        let initialized = tail
+            .find("\"method\":\"notifications/initialized\"")
+            .unwrap();
+        let call = tail.find("\"method\":\"tools/call\"").unwrap();
+        assert!(initialize < initialized, "{log}");
+        assert!(initialized < call, "{log}");
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -3656,13 +4844,18 @@ mod stdio_notification_tests {
     #[tokio::test]
     async fn stdio_client_skips_notifications_and_blank_lines_before_response() {
         let script = r#"
+read -r _init
+id=$(printf '%s' "$_init" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
+read -r _notify
 read -r _request
+id=$(printf '%s' "$_request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
 printf '%s\n' \
   '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}' \
   '' \
   '   ' \
-  '{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"working"}}' \
-  '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+  '{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"working"}}'
+printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
 "#;
         let client = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), script.to_owned()])
             .with_timeout(Duration::from_secs(2));
@@ -3674,15 +4867,23 @@ printf '%s\n' \
 
     #[tokio::test]
     async fn stdio_client_rejects_excessive_notifications() {
-        let script = format!(
-            r#"read -r _request
+        let script = r#"
+read -r _init
+id=$(printf '%s' "$_init" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
+read -r _notify
+read -r _request
+id=$(printf '%s' "$_request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
 i=0
-while [ "$i" -le {MAX_STDIO_NOTIFICATIONS} ]; do
-    printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progress":1}}}}'
+while [ "$i" -le __MAX_NOTIFICATIONS__ ]; do
+    printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}'
     i=$((i + 1))
 done
-printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"ok":true}}}}'
+printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
 "#
+        .replace(
+            "__MAX_NOTIFICATIONS__",
+            &MAX_STDIO_NOTIFICATIONS.to_string(),
         );
         let client = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), script])
             .with_timeout(Duration::from_secs(2));

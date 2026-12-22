@@ -1063,6 +1063,50 @@ pub(crate) async fn register_mcp_tools(
     }
 }
 
+/// Resolve `${VAR}` / `${env:VAR}` secret references in an MCP config value.
+///
+/// Literal text is preserved. Every reference must name a scoped secret; a
+/// missing or malformed reference fails closed instead of passing the literal
+/// template to a child process or HTTP header.
+fn resolve_mcp_config_value(raw: &str, secrets: &SecretScope) -> HermesResult<String> {
+    let mut resolved = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        resolved.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            return Err(HermesError::Config(
+                "MCP server value has an unterminated secret reference".to_owned(),
+            ));
+        };
+        let reference = after[..end].trim();
+        let reference = reference.strip_prefix("env:").unwrap_or(reference).trim();
+        let valid_reference = reference
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+            && reference
+                .bytes()
+                .skip(1)
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && reference.len() <= 128;
+        if !valid_reference {
+            return Err(HermesError::Config(
+                "MCP server value has an invalid secret reference".to_owned(),
+            ));
+        }
+        let value = secrets.get(reference).ok_or_else(|| {
+            HermesError::Config(format!(
+                "MCP server references missing secret '{reference}'"
+            ))
+        })?;
+        resolved.push_str(value.as_str());
+        rest = &after[end + 1..];
+    }
+    resolved.push_str(rest);
+    Ok(resolved)
+}
+
 /// Build the transport client for one enabled MCP server.
 ///
 /// The bearer credential is resolved from the profile secret scope: stdio
@@ -1116,15 +1160,27 @@ fn build_mcp_transport_client(
             let command = server.command.clone().ok_or_else(|| {
                 HermesError::Config(format!("MCP stdio server '{name}' has no command"))
             });
-            command.map(|command| {
-                let mut client = McpStdioClient::new(command, server.args.clone())
-                    .with_pin_store(pins)
-                    .with_allowed_tools(allowed_tools);
-                if let Some((key, token)) = credential {
-                    client =
-                        client.with_environment(std::collections::BTreeMap::from([(key, token)]));
+            command.and_then(|command| {
+                let mut environment = std::collections::BTreeMap::new();
+                for (key, value) in &server.env {
+                    environment.insert(
+                        key.clone(),
+                        zeroize::Zeroizing::new(resolve_mcp_config_value(value, secrets)?),
+                    );
                 }
-                Arc::new(client) as Arc<dyn McpClient>
+                if let Some((key, token)) = credential {
+                    environment.insert(key, token);
+                }
+                let mut scoped_secrets = SecretScope::in_memory();
+                for (index, value) in environment.values().enumerate() {
+                    scoped_secrets.set(&format!("HERMES_MCP_ENV_{index}"), value.as_str())?;
+                }
+                let client = McpStdioClient::new(command, server.args.clone())
+                    .with_pin_store(pins)
+                    .with_allowed_tools(allowed_tools)
+                    .with_environment(environment)
+                    .with_secret_scope(Arc::new(scoped_secrets));
+                Ok(Arc::new(client) as Arc<dyn McpClient>)
             })
         }
         "http" | "https" | "sse" => {
@@ -1145,11 +1201,19 @@ fn build_mcp_transport_client(
                         .map(|(key, token)| (key.as_str(), token.as_str())),
                     oauth_cimd.as_deref(),
                 )?;
+                let mut headers = std::collections::BTreeMap::new();
+                for (header_name, header_value) in &server.headers {
+                    headers.insert(
+                        header_name.clone(),
+                        resolve_mcp_config_value(header_value, secrets)?,
+                    );
+                }
                 let mut client = client
                     .with_pin_store(pins)
                     .with_allowed_tools(allowed_tools)
                     .with_sse(transport == "sse")
-                    .with_secret_scope(Arc::new(scoped_secrets));
+                    .with_secret_scope(Arc::new(scoped_secrets))
+                    .with_headers(&headers)?;
                 if let Some(cimd) = oauth_cimd.as_ref() {
                     client = client.with_cimd_client_id(cimd.as_str())?;
                 }
