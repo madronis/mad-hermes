@@ -92,6 +92,122 @@ impl PluginCapability {
         Self::ReadWorkspace,
         Self::Network,
     ];
+
+    /// Canonical lowercase identifier matching the manifest's `snake_case` form.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tools => "tools",
+            Self::Hooks => "hooks",
+            Self::Providers => "providers",
+            Self::Channels => "channels",
+            Self::SecretStore => "secret_store",
+            Self::ReadWorkspace => "read_workspace",
+            Self::Network => "network",
+        }
+    }
+}
+
+/// Canonical name of the read-only model HTTP response observation hook.
+///
+/// Ported from upstream `19bc33670d1` ("feat(plugins): observe model HTTP response
+/// metadata"). The hook fires on the `hermes-providers` HTTP transports when the
+/// headers of a model HTTP response arrive — before the body is parsed or streamed,
+/// covering error statuses and every retry — and is dispatched from
+/// `hermes_providers::llm_http_response` as a typed, bounded, secret-redacted event.
+/// The name must stay in sync with `hermes_providers::LLM_HTTP_RESPONSE_HOOK`; the
+/// two crates are independent, so each pins its own spelling by test.
+pub const LLM_HTTP_RESPONSE_HOOK: &str = "llm_http_response";
+
+/// Isolation regime a plugin hook registration is audited against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginHookIsolation {
+    /// In-process dispatch on the thread or task that produced the event.
+    InProcess,
+    /// Host-isolated plugin process (upstream `plugins.isolation: host`).
+    HostProcess,
+    /// Out-of-process shell-hook dispatch.
+    Shell,
+}
+
+/// Registration and dispatch policy enforced for one supported plugin lifecycle hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PluginHookPolicy {
+    /// Canonical hook name.
+    pub hook: &'static str,
+    /// One-line summary of when the hook fires.
+    pub description: &'static str,
+    /// Capability a plugin manifest must declare to register the hook.
+    pub required_capability: PluginCapability,
+    /// Observer-only hook: results are ignored and it can never alter control flow.
+    pub read_only_observer: bool,
+    /// Payload is bounded and secret-redacted before crossing the plugin boundary.
+    pub bounded_payload: bool,
+    /// Hook errors are non-fatal and never abort the observed operation.
+    pub non_fatal: bool,
+    /// Observers run inline on the thread or task that produced the event, so only
+    /// synchronous callbacks may register.
+    pub caller_thread: bool,
+}
+
+/// Every supported plugin lifecycle hook, keyed by canonical name.
+pub const PLUGIN_HOOK_POLICIES: &[PluginHookPolicy] = &[PluginHookPolicy {
+    hook: LLM_HTTP_RESPONSE_HOOK,
+    description: "model HTTP response headers arrive, before body parsing or streaming",
+    required_capability: PluginCapability::Hooks,
+    read_only_observer: true,
+    bounded_payload: true,
+    non_fatal: true,
+    caller_thread: true,
+}];
+
+/// Return the enforced policy for `hook`, or `None` when no such hook is supported.
+#[must_use]
+pub fn plugin_hook_policy(hook: &str) -> Option<&'static PluginHookPolicy> {
+    PLUGIN_HOOK_POLICIES
+        .iter()
+        .find(|policy| policy.hook == hook)
+}
+
+/// Validate that a plugin whose manifest declared `capabilities` may register `hook`.
+///
+/// Fails with [`HermesError::Validation`] for an unsupported hook name and
+/// [`HermesError::Security`] when the manifest did not declare the hook's required
+/// capability, mirroring the capability gate applied to manifest declarations at
+/// install time.
+pub fn validate_plugin_hook_registration(
+    hook: &str,
+    capabilities: &[PluginCapability],
+) -> HermesResult<()> {
+    let policy = plugin_hook_policy(hook)
+        .ok_or_else(|| HermesError::Validation(format!("plugin hook '{hook}' is not supported")))?;
+    if !capabilities.contains(&policy.required_capability) {
+        return Err(HermesError::Security(format!(
+            "plugin hook '{hook}' requires the '{}' capability",
+            policy.required_capability.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Audit whether `hook` can be dispatched under `isolation` without breaking its
+/// contract. Fails closed for unknown hook names.
+pub fn audit_plugin_hook_isolation(hook: &str, isolation: PluginHookIsolation) -> HermesResult<()> {
+    let policy = plugin_hook_policy(hook)
+        .ok_or_else(|| HermesError::Validation(format!("plugin hook '{hook}' is not supported")))?;
+    match isolation {
+        PluginHookIsolation::InProcess => Ok(()),
+        PluginHookIsolation::HostProcess => Err(HermesError::Security(format!(
+            "plugin hook '{}' cannot run in the host-isolated plugin process: \
+             the bounded payload and active model-call context stay in the gateway process",
+            policy.hook
+        ))),
+        PluginHookIsolation::Shell => Err(HermesError::Security(format!(
+            "plugin hook '{}' cannot be dispatched to shell hooks: \
+             synchronous in-process observers only",
+            policy.hook
+        ))),
+    }
 }
 
 /// Declarative manifest describing a Hermes plugin package.
@@ -269,6 +385,31 @@ impl PluginGuard {
     /// Return the configured capability allowlist.
     pub fn allowed_capabilities(&self) -> &BTreeSet<PluginCapability> {
         &self.allowed_capabilities
+    }
+
+    /// Validate a plugin's registration of `hook` against its granted capabilities.
+    ///
+    /// Enforces [`validate_plugin_hook_registration`] on top of this guard's own
+    /// allowlist: a hook whose required capability was never granted to this guard
+    /// is refused here even if the manifest in hand managed to declare it.
+    pub fn validate_hook_registration(
+        &self,
+        hook: &str,
+        capabilities: &[PluginCapability],
+    ) -> HermesResult<()> {
+        let policy = plugin_hook_policy(hook).ok_or_else(|| {
+            HermesError::Validation(format!("plugin hook '{hook}' is not supported"))
+        })?;
+        if !self
+            .allowed_capabilities
+            .contains(&policy.required_capability)
+        {
+            return Err(HermesError::Security(format!(
+                "plugin hook '{hook}' requires the '{}' capability, which this guard does not allow",
+                policy.required_capability.as_str()
+            )));
+        }
+        validate_plugin_hook_registration(hook, capabilities)
     }
 
     /// Validate a [`PluginManifest`] schema, path hygiene, digest format, and capability allowlist.
@@ -1420,9 +1561,11 @@ mod tests {
     use time::{Duration as TimeDuration, OffsetDateTime};
 
     use super::{
-        MAX_PLUGIN_ENTRIES, MAX_PLUGIN_FILES, MAX_PLUGIN_WALK_DEPTH, PLUGIN_LOCK_SCHEMA_VERSION,
-        PLUGIN_STAGING_PREFIX, PluginCapability, PluginGuard, PluginLockFile, PluginManager,
-        PluginManifest, copy_directory_confined_with_limits, load_manifest_from_dir,
+        LLM_HTTP_RESPONSE_HOOK, MAX_PLUGIN_ENTRIES, MAX_PLUGIN_FILES, MAX_PLUGIN_WALK_DEPTH,
+        PLUGIN_HOOK_POLICIES, PLUGIN_LOCK_SCHEMA_VERSION, PLUGIN_STAGING_PREFIX, PluginCapability,
+        PluginGuard, PluginHookIsolation, PluginLockFile, PluginManager, PluginManifest,
+        audit_plugin_hook_isolation, copy_directory_confined_with_limits, load_manifest_from_dir,
+        plugin_hook_policy, validate_plugin_hook_registration,
     };
 
     fn write_plugin_with_capabilities(
@@ -2353,5 +2496,88 @@ mod tests {
             PluginLockFile::load(&path).unwrap_err(),
             HermesError::Security(_)
         ));
+    }
+
+    #[test]
+    fn llm_http_response_hook_policy_is_a_bounded_read_only_observer() {
+        let policy =
+            plugin_hook_policy(LLM_HTTP_RESPONSE_HOOK).expect("llm_http_response is registered");
+        assert_eq!(policy.hook, "llm_http_response");
+        assert_eq!(policy.required_capability, PluginCapability::Hooks);
+        assert!(policy.read_only_observer);
+        assert!(policy.bounded_payload);
+        assert!(policy.non_fatal);
+        assert!(policy.caller_thread);
+        assert_ne!(policy.description, "");
+
+        // Every registered read-only observer stays bounded and non-fatal so a hook
+        // can never corrupt or abort the observed LLM call, and every hook runs
+        // inline on its caller thread.
+        for policy in PLUGIN_HOOK_POLICIES {
+            if policy.read_only_observer {
+                assert!(policy.bounded_payload, "{policy:?}");
+                assert!(policy.non_fatal, "{policy:?}");
+            }
+            assert!(policy.caller_thread, "{policy:?}");
+        }
+
+        // Only registered hooks resolve: upstream hooks not yet ported to Rust must
+        // not silently validate.
+        assert!(plugin_hook_policy("not-a-hook").is_none());
+        assert!(plugin_hook_policy("pre_api_request").is_none());
+        assert!(plugin_hook_policy("post_api_request").is_none());
+    }
+
+    #[test]
+    fn llm_http_response_registration_requires_the_hooks_capability() {
+        let tools_only = vec![PluginCapability::Tools];
+        let error =
+            validate_plugin_hook_registration(LLM_HTTP_RESPONSE_HOOK, &tools_only).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("hooks")),
+            "{error:?}"
+        );
+        let unknown = validate_plugin_hook_registration("not-a-hook", &tools_only).unwrap_err();
+        assert!(matches!(unknown, HermesError::Validation(_)));
+
+        validate_plugin_hook_registration(
+            LLM_HTTP_RESPONSE_HOOK,
+            &[PluginCapability::Tools, PluginCapability::Hooks],
+        )
+        .unwrap();
+
+        // The guard gates the same registration on its own capability allowlist.
+        let hooks_guard = PluginGuard::new([PluginCapability::Hooks]);
+        hooks_guard
+            .validate_hook_registration(LLM_HTTP_RESPONSE_HOOK, &[PluginCapability::Hooks])
+            .unwrap();
+        let tools_guard = PluginGuard::new([PluginCapability::Tools]);
+        let denied = tools_guard
+            .validate_hook_registration(LLM_HTTP_RESPONSE_HOOK, &[PluginCapability::Hooks])
+            .unwrap_err();
+        assert!(
+            matches!(&denied, HermesError::Security(message) if message.contains("does not allow")),
+            "{denied:?}"
+        );
+        let unknown_hook = hooks_guard
+            .validate_hook_registration("not-a-hook", &[PluginCapability::Hooks])
+            .unwrap_err();
+        assert!(matches!(unknown_hook, HermesError::Validation(_)));
+    }
+
+    #[test]
+    fn llm_http_response_is_in_process_only_for_isolation_parity() {
+        audit_plugin_hook_isolation(LLM_HTTP_RESPONSE_HOOK, PluginHookIsolation::InProcess)
+            .unwrap();
+        for isolation in [PluginHookIsolation::HostProcess, PluginHookIsolation::Shell] {
+            let error = audit_plugin_hook_isolation(LLM_HTTP_RESPONSE_HOOK, isolation).unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Security(message) if message.contains("llm_http_response")),
+                "{error:?}"
+            );
+        }
+        let unknown =
+            audit_plugin_hook_isolation("not-a-hook", PluginHookIsolation::InProcess).unwrap_err();
+        assert!(matches!(unknown, HermesError::Validation(_)));
     }
 }

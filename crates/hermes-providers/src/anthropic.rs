@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, Message, Role, TokenUsage, ToolCall};
@@ -15,6 +15,7 @@ use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
 use crate::diagnostics::{ApiAttemptTiming, FirstOutputKind};
+use crate::llm_http_response::{LlmHttpResponseObserver, notify_llm_http_response};
 use crate::pool::{
     CredentialPool, LIVE_RETRY_WAIT_CAP, RetryConfig, compute_backoff, is_retryable_status,
     retry_after_delay,
@@ -45,6 +46,7 @@ pub struct AnthropicProvider {
     retry: RetryConfig,
     cache_ttl: CacheTtl,
     credential_reload: Option<Arc<dyn CredentialReload>>,
+    http_response_observer: Option<LlmHttpResponseObserver>,
 }
 
 impl AnthropicProvider {
@@ -91,6 +93,7 @@ impl AnthropicProvider {
             retry,
             cache_ttl: CacheTtl::Default,
             credential_reload: None,
+            http_response_observer: None,
         })
     }
 
@@ -109,6 +112,17 @@ impl AnthropicProvider {
     /// Enable live credential lookup without permitting route changes.
     pub fn with_credential_reload(mut self, reload: Arc<dyn CredentialReload>) -> Self {
         self.credential_reload = Some(reload);
+        self
+    }
+
+    /// Observe `llm_http_response` metadata for every HTTP response this provider
+    /// completes, including error statuses and each retry.
+    ///
+    /// The observer runs inline, is read-only, and can never alter or fail the
+    /// provider call; see [`crate::llm_http_response`] for the event contract.
+    #[must_use]
+    pub fn with_llm_http_response_observer(mut self, observer: LlmHttpResponseObserver) -> Self {
+        self.http_response_observer = Some(observer);
         self
     }
 
@@ -172,6 +186,7 @@ impl AnthropicProvider {
         if let Some(credential) = active_credential {
             request = request.header("x-api-key", credential);
         }
+        let request_started = Instant::now();
         let response = send_request_with_timeout(request, |error| {
             transport_error(
                 &format!("Anthropic request failed: {}", error.without_url()),
@@ -181,6 +196,17 @@ impl AnthropicProvider {
         .await?;
         timing.headers();
         let status = response.status();
+        // Fired before body consumption and the status check so observers see error
+        // statuses and every retry; hook failures never abort the call.
+        notify_llm_http_response(
+            self.http_response_observer.as_ref(),
+            "anthropic",
+            model,
+            status.as_u16(),
+            request_started,
+            response.headers(),
+            active_credential.as_slice(),
+        );
         if !status.is_success() {
             if matches!(status.as_u16(), 429 | 503 | 529) {
                 timing.advertised_reset(response.headers());
@@ -1537,11 +1563,13 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use axum::http::HeaderValue;
     use axum::{Router, extract::State, http::HeaderMap, response::IntoResponse, routing::post};
     use tokio::sync::Notify;
     use zeroize::Zeroizing;
 
     use crate::credential_reload::FileCredentialReload;
+    use crate::llm_http_response::LlmHttpResponseEvent;
 
     use super::*;
 
@@ -2858,5 +2886,72 @@ mod tests {
             Some("visible planopaque-datafallback-thinking")
         );
         assert_eq!(parsed.message.content, "answer");
+    }
+
+    #[tokio::test]
+    async fn llm_http_response_scrubs_opaque_active_credential_echoed_in_safe_headers() {
+        const OPAQUE_ACTIVE_CREDENTIAL: &str = concat!("opaque", "-live-", "cred", "-", "9911");
+        let app = Router::new().route(
+            "/v1/messages",
+            post(|| async move {
+                let mut response = (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    MESSAGE_BODY,
+                )
+                    .into_response();
+                let headers = response.headers_mut();
+                let echoed_id = format!("req-{OPAQUE_ACTIVE_CREDENTIAL}-tail");
+                let echoed_model = format!("model-{OPAQUE_ACTIVE_CREDENTIAL}");
+                headers.insert("x-request-id", HeaderValue::from_str(&echoed_id).unwrap());
+                headers.insert(
+                    "x-litellm-model-id",
+                    HeaderValue::from_str(&echoed_model).unwrap(),
+                );
+                response
+            }),
+        );
+        let base_url = spawn_server(app).await;
+
+        let events: Arc<Mutex<Vec<LlmHttpResponseEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let provider = AnthropicProvider::new(
+            &base_url,
+            true,
+            CredentialPool::new(vec![Zeroizing::new(OPAQUE_ACTIVE_CREDENTIAL.to_owned())]),
+            RetryConfig {
+                max_retries: 0,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+            },
+        )
+        .unwrap()
+        .with_llm_http_response_observer(LlmHttpResponseObserver::new(move |event| {
+            if event.provider == "anthropic" {
+                recorded.lock().unwrap().push(event.clone());
+            }
+        }));
+
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(event.request_id.as_deref(), Some("req-[REDACTED]-tail"));
+        assert_eq!(
+            event.headers.get("x-request-id").map(String::as_str),
+            Some("req-[REDACTED]-tail")
+        );
+        assert_eq!(
+            event.headers.get("x-litellm-model-id").map(String::as_str),
+            Some("model-[REDACTED]")
+        );
+        for value in event.headers.values() {
+            assert!(
+                !value.contains(OPAQUE_ACTIVE_CREDENTIAL),
+                "credential leaked in {value}"
+            );
+        }
     }
 }

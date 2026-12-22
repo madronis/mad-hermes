@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, Message, Role, TokenUsage, ToolCall};
@@ -14,6 +14,7 @@ use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
 use crate::diagnostics::{ApiAttemptTiming, FirstOutputKind};
+use crate::llm_http_response::{LlmHttpResponseObserver, notify_llm_http_response};
 use crate::pool::{
     CredentialPool, LIVE_RETRY_WAIT_CAP, RetryConfig, compute_backoff, is_retryable_status,
     retry_after_delay,
@@ -43,6 +44,7 @@ pub struct OpenAiCompatibleProvider {
     pool: Arc<CredentialPool>,
     retry: RetryConfig,
     credential_reload: Option<Arc<dyn CredentialReload>>,
+    http_response_observer: Option<LlmHttpResponseObserver>,
 }
 
 impl OpenAiCompatibleProvider {
@@ -70,6 +72,7 @@ impl OpenAiCompatibleProvider {
             pool: Arc::new(pool),
             retry,
             credential_reload: None,
+            http_response_observer: None,
         })
     }
 
@@ -86,6 +89,17 @@ impl OpenAiCompatibleProvider {
     /// Enable live credential lookup without permitting route changes.
     pub fn with_credential_reload(mut self, reload: Arc<dyn CredentialReload>) -> Self {
         self.credential_reload = Some(reload);
+        self
+    }
+
+    /// Observe `llm_http_response` metadata for every HTTP response this provider
+    /// completes, including error statuses and each retry.
+    ///
+    /// The observer runs inline, is read-only, and can never alter or fail the
+    /// provider call; see [`crate::llm_http_response`] for the event contract.
+    #[must_use]
+    pub fn with_llm_http_response_observer(mut self, observer: LlmHttpResponseObserver) -> Self {
+        self.http_response_observer = Some(observer);
         self
     }
 
@@ -146,6 +160,7 @@ impl OpenAiCompatibleProvider {
         if let Some(credential) = active_credential {
             request = request.bearer_auth(credential);
         }
+        let request_started = Instant::now();
         let response = send_request_with_timeout(request, |error| {
             transport_error(
                 &format!("{} request failed: {}", self.name, error.without_url()),
@@ -155,6 +170,17 @@ impl OpenAiCompatibleProvider {
         .await?;
         timing.headers();
         let status = response.status();
+        // Fired before body consumption and the status check so observers see error
+        // statuses and every retry; hook failures never abort the call.
+        notify_llm_http_response(
+            self.http_response_observer.as_ref(),
+            &self.name,
+            model,
+            status.as_u16(),
+            request_started,
+            response.headers(),
+            active_credential.as_slice(),
+        );
         if !status.is_success() {
             if matches!(status.as_u16(), 429 | 503 | 529) {
                 timing.advertised_reset(response.headers());
@@ -1047,11 +1073,16 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use axum::http::HeaderValue;
     use axum::{Router, extract::State, http::HeaderMap, response::IntoResponse, routing::post};
     use tokio::sync::Notify;
     use zeroize::Zeroizing;
 
     use crate::credential_reload::FileCredentialReload;
+    use crate::llm_http_response::{
+        LLM_HTTP_RESPONSE_HOOK, LlmHttpResponseEvent, MAX_RESPONSE_HEADER_VALUE_BYTES,
+        MAX_RESPONSE_HEADERS, register_llm_http_response_observer,
+    };
 
     use super::*;
 
@@ -1650,5 +1681,340 @@ mod tests {
         assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
         assert_eq!(provider.pool.summary().dead, 0);
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn llm_http_response_event_strips_secret_headers_and_bounds_the_safe_subset() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in [
+            ("authorization", "Bearer sk-abcdefghijklmnopqrstuv"),
+            ("set-cookie", "session=xoxd-leaked-cookie-value"),
+            ("cookie", "a=b"),
+            ("x-api-key", "sk-abcdefghijklmnopqrstuv"),
+            ("proxy-authenticate", "Basic realm=gateway"),
+            ("www-authenticate", "Bearer realm=cluster"),
+            ("x-session-token", "leaked-session-token"),
+            ("x-model-secret", "leaked-model-secret"),
+            ("x-litellm-api-key", "leaked-litellm-key"),
+            ("openai-token", "leaked-openai-token"),
+            ("x-provider-debug", "trace-enabled"),
+            ("x-custom-note", "not-allowlisted"),
+            ("location", "https://example.invalid/next"),
+            ("authentication-info", "nextnonce=abc"),
+            ("proxy-authentication-info", "nextnonce=def"),
+            ("request-id", "req-abc-123"),
+            ("retry-after", "7"),
+            ("x-litellm-model-id", "gpt-4o-mini"),
+            ("x-ratelimit-limit-tokens", "1000000"),
+            ("x-ratelimit-remaining-tokens", "999999"),
+            ("x-ratelimit-remaining-requests", "120"),
+        ] {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        // A credential shape embedded in an otherwise safe header value is masked
+        // by the redactor, and a repeated header is dropped entirely.
+        headers.insert(
+            "x-litellm-routing-note",
+            HeaderValue::from_static("routed via Bearer sk-abcdefghijklmnopqrstuv today"),
+        );
+        headers.append("x-correlation-id", HeaderValue::from_static("first"));
+        headers.append("x-correlation-id", HeaderValue::from_static("second"));
+        // Oversized and non-visible-ASCII values are dropped entirely.
+        headers.insert(
+            "x-litellm-oversized",
+            HeaderValue::from_str(&"a".repeat(MAX_RESPONSE_HEADER_VALUE_BYTES + 1)).unwrap(),
+        );
+        headers.insert(
+            "x-litellm-binary",
+            HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+
+        let event =
+            LlmHttpResponseEvent::from_response("openai-test", "test-model", 200, 12, &headers);
+
+        // The hook name is mirrored by the `hermes-ecosystem` plugin hook registry;
+        // each crate pins its own spelling by test.
+        assert_eq!(LLM_HTTP_RESPONSE_HOOK, "llm_http_response");
+        assert_eq!(event.provider, "openai-test");
+        assert_eq!(event.model, "test-model");
+        assert_eq!(event.status_code, 200);
+        assert_eq!(event.duration_ms, 12);
+        assert_eq!(event.request_id.as_deref(), Some("req-abc-123"));
+        for denied in [
+            "authorization",
+            "set-cookie",
+            "cookie",
+            "x-api-key",
+            "proxy-authenticate",
+            "www-authenticate",
+            "x-session-token",
+            "x-model-secret",
+            "x-litellm-api-key",
+            "openai-token",
+            "x-provider-debug",
+            "x-custom-note",
+            "location",
+            "authentication-info",
+            "proxy-authentication-info",
+            "x-correlation-id",
+            "x-litellm-oversized",
+            "x-litellm-binary",
+        ] {
+            assert!(!event.headers.contains_key(denied), "{denied} leaked");
+        }
+        for name in event.headers.keys() {
+            let exact_token_name = matches!(
+                name.as_str(),
+                "x-ratelimit-limit-tokens"
+                    | "x-ratelimit-remaining-tokens"
+                    | "x-ratelimit-reset-tokens"
+            );
+            for fragment in [
+                "authorization",
+                "authenticate",
+                "cookie",
+                "token",
+                "secret",
+                "api-key",
+                "password",
+                "credential",
+                "signature",
+                "private",
+            ] {
+                if exact_token_name && fragment == "token" {
+                    continue;
+                }
+                assert!(!name.contains(fragment), "header {name} carries {fragment}");
+            }
+        }
+        assert_eq!(
+            event.headers.get("x-litellm-model-id").map(String::as_str),
+            Some("gpt-4o-mini")
+        );
+        assert_eq!(
+            event
+                .headers
+                .get("x-ratelimit-limit-tokens")
+                .map(String::as_str),
+            Some("1000000")
+        );
+        assert_eq!(
+            event
+                .headers
+                .get("x-ratelimit-remaining-tokens")
+                .map(String::as_str),
+            Some("999999")
+        );
+        assert_eq!(
+            event.headers.get("retry-after").map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(
+            event
+                .headers
+                .get("x-litellm-routing-note")
+                .map(String::as_str),
+            Some("routed via Bearer [REDACTED] today")
+        );
+
+        // The header count is bounded to the first safe names in sorted order.
+        for index in 0..(MAX_RESPONSE_HEADERS + 8) {
+            let name = reqwest::header::HeaderName::from_bytes(
+                format!("x-ratelimit-fill-{index:02}").as_bytes(),
+            )
+            .unwrap();
+            headers.insert(name, HeaderValue::from_static("filler"));
+        }
+        let bounded =
+            LlmHttpResponseEvent::from_response("openai-test", "test-model", 200, 12, &headers);
+        assert_eq!(bounded.headers.len(), MAX_RESPONSE_HEADERS);
+        assert!(bounded.headers.contains_key("request-id"));
+        assert!(bounded.headers.contains_key("x-ratelimit-fill-27"));
+        assert!(!bounded.headers.contains_key("x-ratelimit-fill-28"));
+        assert!(
+            !bounded
+                .headers
+                .contains_key("x-ratelimit-remaining-requests")
+        );
+
+        // Without a request-id header the dedicated field stays `None`.
+        let bare = LlmHttpResponseEvent::from_response(
+            "openai-test",
+            "test-model",
+            500,
+            0,
+            &reqwest::header::HeaderMap::new(),
+        );
+        assert_eq!(bare.request_id, None);
+        assert!(bare.headers.is_empty());
+        assert_eq!(bare.status_code, 500);
+    }
+
+    #[tokio::test]
+    async fn llm_http_response_observer_failures_never_abort_the_provider_call() {
+        let (server, base_url) = mock_pool(vec![StatusCode::OK]).await;
+        let provider = pool_provider(&base_url, &["sk-observer-abcdefghijklmnop"])
+            .with_llm_http_response_observer(LlmHttpResponseObserver::new(|_| {
+                panic!("per-provider llm_http_response observer panicked");
+            }));
+        let global = register_llm_http_response_observer(LlmHttpResponseObserver::new(|_| {
+            panic!("global llm_http_response observer panicked");
+        }));
+
+        // A panicking per-provider and process-wide observer must never fail the
+        // LLM call: both are caught and the response is delivered normally.
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+
+        drop(global);
+    }
+
+    #[tokio::test]
+    async fn llm_http_response_observes_loopback_mock_responses_including_retries() {
+        let replies = Arc::new(Mutex::new(VecDeque::from([
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::OK,
+        ])));
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let replies = Arc::clone(&replies);
+                async move {
+                    let status = replies
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or(StatusCode::OK);
+                    let mut response = (
+                        status,
+                        [("content-type", "application/json")],
+                        CHAT_COMPLETION_BODY,
+                    )
+                        .into_response();
+                    let headers = response.headers_mut();
+                    headers.insert("x-request-id", HeaderValue::from_static("req-loopback-7"));
+                    headers.insert(
+                        "x-litellm-model-id",
+                        HeaderValue::from_static("gpt-4o-mini"),
+                    );
+                    headers.insert(
+                        "set-cookie",
+                        HeaderValue::from_static("session=never-leaked-cookie"),
+                    );
+                    response
+                }
+            }),
+        );
+        let base_url = spawn_server(app).await;
+
+        let events: Arc<Mutex<Vec<LlmHttpResponseEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let provider = OpenAiCompatibleProvider::new(
+            "openai-hook-loopback",
+            &base_url,
+            true,
+            CredentialPool::new(Vec::new()),
+            RetryConfig {
+                max_retries: 1,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+            },
+        )
+        .unwrap()
+        .with_llm_http_response_observer(LlmHttpResponseObserver::new(move |event| {
+            // The registry and observers are process-wide; only this provider's
+            // responses belong to this test.
+            if event.provider == "openai-hook-loopback" {
+                recorded.lock().unwrap().push(event.clone());
+            }
+        }));
+
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].status_code, 429);
+        assert_eq!(events[1].status_code, 200);
+        for event in events.iter() {
+            assert_eq!(event.provider, "openai-hook-loopback");
+            assert_eq!(event.model, "test-model");
+            assert_eq!(event.request_id.as_deref(), Some("req-loopback-7"));
+            assert_eq!(
+                event.headers.get("x-litellm-model-id").map(String::as_str),
+                Some("gpt-4o-mini")
+            );
+            assert!(!event.headers.contains_key("set-cookie"));
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_http_response_scrubs_opaque_active_credential_echoed_in_safe_headers() {
+        const OPAQUE_ACTIVE_CREDENTIAL: &str = concat!("opaque", "-live-", "cred", "-", "9911");
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async move {
+                let mut response = (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    CHAT_COMPLETION_BODY,
+                )
+                    .into_response();
+                let headers = response.headers_mut();
+                let echoed_id = format!("req-{OPAQUE_ACTIVE_CREDENTIAL}-tail");
+                let echoed_model = format!("model-{OPAQUE_ACTIVE_CREDENTIAL}");
+                headers.insert("x-request-id", HeaderValue::from_str(&echoed_id).unwrap());
+                headers.insert(
+                    "x-litellm-model-id",
+                    HeaderValue::from_str(&echoed_model).unwrap(),
+                );
+                response
+            }),
+        );
+        let base_url = spawn_server(app).await;
+
+        let events: Arc<Mutex<Vec<LlmHttpResponseEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let provider = OpenAiCompatibleProvider::new(
+            "openai-hook-opaque",
+            &base_url,
+            true,
+            CredentialPool::new(vec![Zeroizing::new(OPAQUE_ACTIVE_CREDENTIAL.to_owned())]),
+            RetryConfig {
+                max_retries: 0,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+            },
+        )
+        .unwrap()
+        .with_llm_http_response_observer(LlmHttpResponseObserver::new(move |event| {
+            if event.provider == "openai-hook-opaque" {
+                recorded.lock().unwrap().push(event.clone());
+            }
+        }));
+
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(event.request_id.as_deref(), Some("req-[REDACTED]-tail"));
+        assert_eq!(
+            event.headers.get("x-request-id").map(String::as_str),
+            Some("req-[REDACTED]-tail")
+        );
+        assert_eq!(
+            event.headers.get("x-litellm-model-id").map(String::as_str),
+            Some("model-[REDACTED]")
+        );
+        for value in event.headers.values() {
+            assert!(
+                !value.contains(OPAQUE_ACTIVE_CREDENTIAL),
+                "credential leaked in {value}"
+            );
+        }
     }
 }

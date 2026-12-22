@@ -1252,7 +1252,7 @@ fn rpc_error(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::assert_is_empty, clippy::too_many_lines)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use hermes_core::TokenUsage;
@@ -1281,6 +1281,7 @@ mod tests {
         model_failure: Arc<Mutex<Option<ModelFailure>>>,
         plan_mode: Arc<AtomicBool>,
         mode_failure: Arc<Mutex<Option<ModeFailure>>>,
+        execute_calls: Arc<AtomicUsize>,
         started: Option<Arc<Notify>>,
         hold_prompt: Option<String>,
         emit_delta: Option<String>,
@@ -1294,6 +1295,7 @@ mod tests {
                 model_failure: Arc::new(Mutex::new(None)),
                 plan_mode: Arc::new(AtomicBool::new(false)),
                 mode_failure: Arc::new(Mutex::new(None)),
+                execute_calls: Arc::new(AtomicUsize::new(0)),
                 started: None,
                 hold_prompt: None,
                 emit_delta: None,
@@ -1310,6 +1312,7 @@ mod tests {
             events: Option<EventSender>,
             mut cancel: watch::Receiver<bool>,
         ) -> HermesResult<TurnOutput> {
+            self.execute_calls.fetch_add(1, Ordering::SeqCst);
             if self.hold_prompt.as_deref() == Some(prompt) {
                 if let (Some(delta), Some(tx)) = (&self.emit_delta, &events) {
                     let _ = tx
@@ -1392,7 +1395,7 @@ mod tests {
         active_sessions: ActiveSessions,
         controls: Arc<TurnControls>,
         outgoing: mpsc::Sender<Value>,
-        _outgoing_rx: mpsc::Receiver<Value>,
+        outgoing_rx: mpsc::Receiver<Value>,
         tasks: JoinSet<()>,
         initialized: bool,
         secrets: Option<Arc<SecretScope>>,
@@ -1407,7 +1410,7 @@ mod tests {
                 active_sessions: Arc::new(Mutex::new(HashMap::new())),
                 controls: Arc::new(TurnControls::default()),
                 outgoing,
-                _outgoing_rx: outgoing_rx,
+                outgoing_rx,
                 tasks: JoinSet::new(),
                 initialized: false,
                 secrets: None,
@@ -2088,6 +2091,125 @@ mod tests {
 
         c_write.shutdown().await.unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_cancel_without_active_claim_does_not_latch_a_pending_stop() {
+        // Upstream `2cfcf478bdb` parity: a pending Stop must only match an actively
+        // claimed turn. Cancelling with nothing running still reaches lineage
+        // cancellation (`stop_session`), but the controls match no claim, so nothing
+        // is latched that a later prompt could settle as `cancelled`.
+        let agent = Arc::new(RecordingAgent::new());
+        let execute_calls = Arc::clone(&agent.execute_calls);
+        let stopped = Arc::clone(&agent.stopped);
+        let mut context = AcpTestContext::new(agent);
+        let session_id = context.initialize_and_create_session().await;
+
+        let cancelled = context
+            .request(
+                Some(2),
+                "session/cancel",
+                json!({ "sessionId": session_id }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled["result"], json!({}));
+        assert_eq!(
+            stopped.lock().unwrap().as_slice(),
+            std::slice::from_ref(&session_id)
+        );
+        assert!(
+            !context
+                .controls
+                .has_active_turn(&SessionId(session_id.clone()))
+        );
+
+        let prompt = context
+            .request(
+                Some(3),
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "run" }]
+                }),
+            )
+            .await;
+        assert!(prompt.is_none());
+        while let Some(result) = context.tasks.join_next().await {
+            result.unwrap();
+        }
+
+        // The next turn executes normally and settles `end_turn`: the earlier Stop
+        // left no pending latch behind. Session-update notifications may precede
+        // the response, so drain until the prompt reply arrives.
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 1);
+        let response = context.outgoing_rx.recv().await.unwrap();
+        let response = skip_session_updates(&mut context, response).await;
+        assert_eq!(response["result"]["stopReason"], "end_turn");
+    }
+
+    #[tokio::test]
+    async fn stop_latched_for_claimed_turn_before_execution_interrupts_the_turn() {
+        // Upstream `6809a32bba1` parity: a Stop latched while a deferred-cancel
+        // turn is claimed, but not yet executing, must interrupt that turn.
+        // `session/prompt` claims its turn slot synchronously before the prompt
+        // task is spawned, and `handle_request` never yields in between, so the
+        // spawned task has not been polled yet when the request returns. Mirroring
+        // `handle_cancel`'s `cancel_session` (lineage stop + claim-scoped latch)
+        // here reproduces the deferred-cancel window deterministically.
+        let agent = Arc::new(RecordingAgent::new());
+        let execute_calls = Arc::clone(&agent.execute_calls);
+        let stopped = Arc::clone(&agent.stopped);
+        let mut context = AcpTestContext::new(agent);
+        let session_id = context.initialize_and_create_session().await;
+
+        let prompt = context
+            .request(
+                Some(2),
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "run" }]
+                }),
+            )
+            .await;
+        assert!(prompt.is_none());
+
+        assert!(
+            cancel_session(
+                &context.agent,
+                &context.controls,
+                &SessionId(session_id.clone())
+            )
+            .unwrap()
+        );
+        assert_eq!(stopped.lock().unwrap().as_slice(), &[session_id]);
+
+        while let Some(result) = context.tasks.join_next().await {
+            result.unwrap();
+        }
+
+        // The latched Stop interrupted the claimed turn before execution: the agent
+        // never saw the prompt, and the turn settles `cancelled` instead of
+        // `end_turn`.
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 0);
+        let response = context.outgoing_rx.recv().await.unwrap();
+        let response = skip_session_updates(&mut context, response).await;
+        assert_eq!(response["result"]["stopReason"], "cancelled");
+    }
+
+    /// Drain buffered `session/update` notifications until the prompt reply arrives.
+    async fn skip_session_updates(context: &mut AcpTestContext, message: Value) -> Value {
+        let mut message = message;
+        while message
+            .pointer("/result/stopReason")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            assert_eq!(message["method"], "session/update", "{message}");
+            message = context.outgoing_rx.recv().await.unwrap();
+        }
+        message
     }
 
     #[tokio::test]

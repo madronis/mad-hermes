@@ -32,8 +32,10 @@ pub use oauth::{
     clear_tokens, is_supported_mcp_cimd_url, load_tokens, persist_tokens,
 };
 pub use plugins::{
-    DiscoveredPlugin, PluginCapability, PluginGuard, PluginLockEntry, PluginLockFile,
-    PluginManager, PluginManifest,
+    DiscoveredPlugin, LLM_HTTP_RESPONSE_HOOK, PLUGIN_HOOK_POLICIES, PluginCapability, PluginGuard,
+    PluginHookIsolation, PluginHookPolicy, PluginLockEntry, PluginLockFile, PluginManager,
+    PluginManifest, audit_plugin_hook_isolation, plugin_hook_policy,
+    validate_plugin_hook_registration,
 };
 pub use secret_store::ExclusiveSecretStoreLoader;
 pub use skills_hub::{

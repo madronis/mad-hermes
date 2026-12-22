@@ -5975,6 +5975,7 @@ mod tests {
 
     struct HungVoiceTranscriber {
         calls: Arc<AtomicUsize>,
+        entered: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait::async_trait]
@@ -5986,6 +5987,7 @@ mod tests {
             _bytes: &[u8],
         ) -> HermesResult<String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
             std::future::pending::<HermesResult<String>>().await
         }
     }
@@ -6197,10 +6199,12 @@ mod tests {
         let (mut fixture, prompts) = recording_fixture().await;
         enable_media_cache(&mut fixture);
         let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
         {
             let config = &mut Arc::get_mut(&mut fixture.poller).unwrap().config;
             config.voice_transcriber = Some(Arc::new(HungVoiceTranscriber {
                 calls: Arc::clone(&calls),
+                entered: Arc::clone(&entered),
             }));
             config.voice_transcribe_timeout = Duration::from_millis(10);
         }
@@ -6208,15 +6212,26 @@ mod tests {
             .api
             .set_media("voice-hung", "voice/hung.ogg", b"voice");
 
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            fixture
-                .poller
-                .process_update(&voice_update(40, "voice-hung")),
-        )
-        .await
-        .expect("hung transcriber was not bounded")
-        .unwrap();
+        // Drive the update on its own task so the test can deterministically wait
+        // for the hung transcriber to be entered before relying on the 10 ms bound:
+        // under heavy CI load, merely reaching the transcription can take far longer
+        // than the timeout itself, which used to flake the tight outer wait.
+        let poller = Arc::clone(&fixture.poller);
+        let update = voice_update(40, "voice-hung");
+        let turn = tokio::spawn(async move { poller.process_update(&update).await });
+
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("hung transcriber was never entered");
+
+        // The real `voice_transcribe_timeout` (10 ms) must bound the hang; the
+        // generous outer wait only covers prompt completion under load, never the
+        // hang itself.
+        tokio::time::timeout(Duration::from_secs(10), turn)
+            .await
+            .expect("hung transcriber was not bounded")
+            .unwrap()
+            .unwrap();
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(

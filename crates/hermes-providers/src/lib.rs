@@ -20,6 +20,7 @@ pub mod catalog;
 pub mod credential_reload;
 pub mod diagnostics;
 pub mod failure;
+pub mod llm_http_response;
 pub mod openai;
 pub mod pool;
 pub mod prompt_caching;
@@ -42,6 +43,11 @@ pub use credential_reload::{CredentialReload, FileCredentialReload, SecretStoreC
 pub use failure::{
     ProviderFailureClass, ProviderFailureVerdict, ProviderTurnTracker, RouteAttemptTally,
     TurnFailureFields,
+};
+pub use llm_http_response::{
+    LLM_HTTP_RESPONSE_HOOK, LlmHttpResponseEvent, LlmHttpResponseObserver,
+    LlmHttpResponseObserverGuard, dispatch_llm_http_response, register_llm_http_response_observer,
+    safe_response_headers,
 };
 pub use openai::OpenAiCompatibleProvider;
 pub use pool::{
