@@ -1,4 +1,4 @@
-import type { KanbanCardItem, MemoryEntry, ToolDescriptor } from "@/api/types";
+import type { MemoryEntry, ToolDescriptor } from "@/api/types";
 
 export const DEFAULT_TOOL_CATALOG: ToolDescriptor[] = [
   {
@@ -65,36 +65,5 @@ export const DEFAULT_MEMORY_PREVIEW: MemoryEntry[] = [
     key: "security.approvals",
     summary: "High-risk tool invocations require interactive Approve Once / Session / Deny.",
     updatedAt: "Local preview",
-  },
-];
-
-export const DEFAULT_KANBAN_PREVIEW: KanbanCardItem[] = [
-  {
-    id: "kb-1",
-    title: "Verify gateway /healthz and bearer auth policy",
-    column: "done",
-    owner: "hermes-gateway",
-    priority: "high",
-  },
-  {
-    id: "kb-2",
-    title: "Stream live agent turns & reasoning traces",
-    column: "in_progress",
-    owner: "hermes-web",
-    priority: "high",
-  },
-  {
-    id: "kb-3",
-    title: "Review pending cron schedule runs",
-    column: "review",
-    owner: "hermes-cron",
-    priority: "medium",
-  },
-  {
-    id: "kb-4",
-    title: "Audit installed workspace skills and triggers",
-    column: "backlog",
-    owner: "hermes-skills",
-    priority: "low",
   },
 ];

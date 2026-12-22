@@ -1,10 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  asRecordArray,
+  asRecordArrayField,
   clearSessionBearerToken,
   GatewayApiError,
   HermesGatewayClient,
+  normalizeCronJob,
+  normalizeDashboardMemoryEntry,
   normalizeGatewayBaseUrl,
+  normalizeKanbanCard,
+  normalizeMemoryEntry,
+  normalizeModelEntry,
   normalizeRiskTier,
+  normalizeSessionMetadata,
+  normalizeSkillSummary,
+  normalizeToolDescriptor,
+  normalizeToolsetSummary,
   readSessionBearerToken,
   readStoredGatewayUrl,
   writeSessionBearerToken,
@@ -40,11 +51,7 @@ import type {
   UndoSessionResponse,
   UpsertMemoryRequest,
 } from "@/api/types";
-import {
-  DEFAULT_KANBAN_PREVIEW,
-  DEFAULT_MEMORY_PREVIEW,
-  DEFAULT_TOOL_CATALOG,
-} from "./offlineCatalog";
+import { DEFAULT_MEMORY_PREVIEW, DEFAULT_TOOL_CATALOG } from "./offlineCatalog";
 
 export type ChatTransportMode = "ws" | "sse" | "http";
 
@@ -146,16 +153,41 @@ export interface GatewayDashboardState {
   dismissError: () => void;
 }
 
-function toMemoryEntry(entry: DashboardMemoryEntry): MemoryEntry {
+function toMemoryEntry(entry: unknown): MemoryEntry {
+  const normalized = normalizeDashboardMemoryEntry(entry);
   return {
-    id: entry.id,
-    scope: entry.scope,
-    key: entry.key,
-    summary: entry.content,
-    content: entry.content,
-    tags: entry.tags,
-    updatedAt: entry.updated_at,
+    id: normalized.id,
+    scope: normalized.scope,
+    key: normalized.key,
+    summary: normalized.content,
+    content: normalized.content,
+    tags: normalized.tags,
+    updatedAt: normalized.updated_at,
   };
+}
+
+function normalizeToolsetsResponse(value: unknown): ToolsetsResponse | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const rec = value as Record<string, unknown>;
+  const groups = asRecordArray<unknown>(rec.toolsets).map(normalizeToolsetSummary);
+  const count = typeof rec.count === "number" ? rec.count : groups.length;
+  const totalTools =
+    typeof rec.total_tools === "number"
+      ? rec.total_tools
+      : groups.reduce((total, group) => total + group.tools.length, 0);
+  return { toolsets: groups, count, total_tools: totalTools };
+}
+
+function normalizeSkillsResponse(value: unknown): SkillsResponse | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const rec = value as Record<string, unknown>;
+  const skills = asRecordArray<unknown>(rec.skills).map(normalizeSkillSummary);
+  const count = typeof rec.count === "number" ? rec.count : skills.length;
+  return { skills, count };
 }
 
 function isSameApproval(item: PendingApproval, sessionId: string, callId: string): boolean {
@@ -216,7 +248,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [memory, setMemory] = useState<MemoryEntry[]>(DEFAULT_MEMORY_PREVIEW);
   const [memoryDisabled, setMemoryDisabled] = useState(false);
-  const [kanban, setKanban] = useState<KanbanCardItem[]>(DEFAULT_KANBAN_PREVIEW);
+  const [kanban, setKanban] = useState<KanbanCardItem[]>([]);
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatusResponse | null>(null);
   const [gatewayConfig, setGatewayConfig] = useState<GatewayConfigResponse | null>(null);
   const [pairingStatus, setPairingStatus] = useState<PairingStatusResponse | null>(null);
@@ -301,7 +333,10 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     }
     setLoadingSessions(true);
     try {
-      const list = await client.listSessions({ limit: 50, offset: 0 });
+      const list = asRecordArrayField<unknown>(
+        await client.listSessions({ limit: 50, offset: 0 }),
+        "sessions",
+      ).map(normalizeSessionMetadata);
       setSessions(list);
       if (!activeSessionRef.current && list[0]) {
         const firstId = list[0].id;
@@ -310,7 +345,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         setLoadingHistory(false);
         activeSessionRef.current = firstId;
         setActiveSessionId(firstId);
-        const history = await client.getSessionHistory(firstId);
+        const history = asRecordArrayField<Message>(
+          await client.getSessionHistory(firstId),
+          "messages",
+          "history",
+        );
         if (sessionRequestSeqRef.current === requestSeq && activeSessionRef.current === firstId) {
           setMessages(history);
         }
@@ -333,7 +372,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     memoryRequestSeqRef.current += 1;
     const reqSeq = memoryRequestSeqRef.current;
     try {
-      const entries = await client.listMemory(scope, limit);
+      const entries = asRecordArrayField<unknown>(
+        await client.listMemory(scope, limit),
+        "memories",
+        "entries",
+      );
       if (connectionEpochRef.current !== epoch || memoryRequestSeqRef.current !== reqSeq) {
         return;
       }
@@ -369,7 +412,9 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           return false;
         }
         setMemoryDisabled(false);
-        setMemory(result.entries.map(toMemoryEntry));
+        setMemory(
+          asRecordArrayField<unknown>(result.entries, "entries", "memories").map(toMemoryEntry),
+        );
         setUsingOfflineCatalog(false);
         setLastError(null);
         return true;
@@ -411,7 +456,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       if (connectionEpochRef.current !== epoch || toolsetsSeqRef.current !== reqSeq) {
         return false;
       }
-      setToolsets(result);
+      setToolsets(normalizeToolsetsResponse(result));
       setToolsetsLoading(false);
       setToolsetsError(null);
       return true;
@@ -443,7 +488,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       if (connectionEpochRef.current !== epoch || skillsSeqRef.current !== reqSeq) {
         return false;
       }
-      setSkills(result);
+      setSkills(normalizeSkillsResponse(result));
       setSkillsLoading(false);
       setSkillsError(null);
       return true;
@@ -534,9 +579,19 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       if (connectionEpochRef.current !== epoch || operationsRequestSeqRef.current !== opsSeq) {
         return;
       }
-      setCronJobs(jobs);
-      setTools(remoteTools ?? DEFAULT_TOOL_CATALOG);
-      setKanban(remoteKanban ?? DEFAULT_KANBAN_PREVIEW);
+      setCronJobs(asRecordArrayField<unknown>(jobs, "jobs", "cron_jobs").map(normalizeCronJob));
+      setTools(
+        remoteTools === null
+          ? DEFAULT_TOOL_CATALOG
+          : asRecordArrayField<unknown>(remoteTools, "tools").map(normalizeToolDescriptor),
+      );
+      setKanban(
+        remoteKanban === null
+          ? []
+          : asRecordArrayField<unknown>(remoteKanban, "kanban", "cards", "items").map(
+              normalizeKanbanCard,
+            ),
+      );
       setGatewayStatus(status);
       setPairingStatus(pairing);
       setGatewayConfig(config);
@@ -552,7 +607,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       if (toolsetsSeqRef.current === tsSeq) {
         setToolsetsLoading(false);
         if (toolsetsOutcome.kind === "ok") {
-          setToolsets(toolsetsOutcome.data);
+          setToolsets(normalizeToolsetsResponse(toolsetsOutcome.data));
           setToolsetsError(null);
         } else {
           setToolsetsError(toolsetsOutcome.message);
@@ -561,7 +616,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       if (skillsSeqRef.current === skillsSeq) {
         setSkillsLoading(false);
         if (skillsOutcome.kind === "ok") {
-          setSkills(skillsOutcome.data);
+          setSkills(normalizeSkillsResponse(skillsOutcome.data));
           setSkillsError(null);
         } else {
           setSkillsError(skillsOutcome.message);
@@ -572,7 +627,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       if (memoryRequestSeqRef.current === memSeq) {
         if (memoryOutcome.kind === "ok") {
           setMemoryDisabled(false);
-          setMemory(memoryOutcome.entries.map(toMemoryEntry));
+          setMemory(
+            asRecordArrayField<unknown>(memoryOutcome.entries, "memories", "entries").map(
+              toMemoryEntry,
+            ),
+          );
         } else if (memoryOutcome.kind === "disabled") {
           setMemoryDisabled(true);
           setMemory([]);
@@ -583,7 +642,13 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           }
           if (memoryRequestSeqRef.current === memSeq) {
             setMemoryDisabled(false);
-            setMemory(legacyMemory ?? DEFAULT_MEMORY_PREVIEW);
+            setMemory(
+              legacyMemory === null
+                ? DEFAULT_MEMORY_PREVIEW
+                : asRecordArrayField<unknown>(legacyMemory, "memories", "entries").map(
+                    normalizeMemoryEntry,
+                  ),
+            );
           }
         }
       }
@@ -837,7 +902,10 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       setHealth(rpcHealth);
       modelsSeqRef.current += 1;
       const modelsSeq = modelsSeqRef.current;
-      const models = await client.listModels().catch(() => []);
+      const models = asRecordArrayField<unknown>(
+        await client.listModels().catch(() => []),
+        "data",
+      ).map(normalizeModelEntry);
       if (connectionEpochRef.current !== epoch) {
         return;
       }
@@ -960,7 +1028,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     }
     setLoadingHistory(true);
     try {
-      const history = await client.getSessionHistory(sessionId);
+      const history = asRecordArrayField<Message>(
+        await client.getSessionHistory(sessionId),
+        "messages",
+        "history",
+      );
       if (sessionRequestSeqRef.current !== requestSeq || activeSessionRef.current !== sessionId) {
         return;
       }
@@ -1031,7 +1103,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         setStreamText("");
         setStreamReasoning("");
         setLiveTools([]);
-        const history = await client.getSessionHistory(created.id).catch(() => [] as Message[]);
+        const history = asRecordArrayField<Message>(
+          await client.getSessionHistory(created.id).catch(() => [] as Message[]),
+          "messages",
+          "history",
+        );
         if (
           sessionRequestSeqRef.current === sessionSeq &&
           activeSessionRef.current === created.id
@@ -1071,7 +1147,10 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         setLastError(null);
         modelsSeqRef.current += 1;
         const modelsSeq = modelsSeqRef.current;
-        const refreshed = await client.listModels().catch(() => []);
+        const refreshed = asRecordArrayField<unknown>(
+          await client.listModels().catch(() => []),
+          "data",
+        ).map(normalizeModelEntry);
         if (connectionEpochRef.current !== epoch || modelSwitchSeqRef.current !== reqSeq) {
           return null;
         }
@@ -1135,7 +1214,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           return null;
         }
         if (refreshedSessions !== null) {
-          setSessions(refreshedSessions);
+          setSessions(
+            asRecordArrayField<unknown>(refreshedSessions, "sessions").map(
+              normalizeSessionMetadata,
+            ),
+          );
         }
         if (
           refreshHistorySeq !== null &&
@@ -1143,7 +1226,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           activeSessionRef.current === sessionId &&
           sessionRequestSeqRef.current === refreshHistorySeq
         ) {
-          setMessages(refreshedHistory);
+          setMessages(asRecordArrayField<Message>(refreshedHistory, "messages", "history"));
         }
         return result;
       } catch (error) {
@@ -1211,7 +1294,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         setStreamText("");
         setStreamReasoning("");
         setLiveTools([]);
-        const history = await client.getSessionHistory(forked.id).catch(() => [] as Message[]);
+        const history = asRecordArrayField<Message>(
+          await client.getSessionHistory(forked.id).catch(() => [] as Message[]),
+          "messages",
+          "history",
+        );
         if (
           connectionEpochRef.current !== epoch ||
           sessionRequestSeqRef.current !== sessionSeq ||

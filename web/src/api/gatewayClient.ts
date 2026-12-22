@@ -326,10 +326,58 @@ function isNonNegativeSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
+  return isRecord(value) ? value : null;
+}
+
+/**
+ * Return `value` as an array, or an empty array when the gateway sends
+ * `null`, `undefined`, an object wrapper, or any other non-array payload.
+ */
+export function asArray<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
+/**
+ * Return only the non-null plain-object elements of `value`. Primitive,
+ * `null`, and nested array elements are dropped instead of being cast to a
+ * record type the renderer would later dereference.
+ */
+export function asRecordArray<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value.filter(isRecord) as T[]) : [];
+}
+
+/**
+ * Normalize a list payload that may be a bare array or an object wrapper such
+ * as `{ jobs: [...] }`. Only known container keys are inspected.
+ */
+export function asArrayField<T>(value: unknown, ...keys: string[]): T[] {
+  return asRecordArrayField<T>(value, ...keys);
+}
+
+/**
+ * Like {@link asArrayField}, but drops every element that is not a non-null
+ * plain object record so malformed payloads cannot crash field access.
+ */
+export function asRecordArrayField<T>(value: unknown, ...keys: string[]): T[] {
+  if (Array.isArray(value)) {
+    return asRecordArray<T>(value);
+  }
+  const rec = asRecord(value);
+  if (!rec) {
+    return [];
+  }
+  for (const key of keys) {
+    const candidate = rec[key];
+    if (Array.isArray(candidate)) {
+      return asRecordArray<T>(candidate);
+    }
+  }
+  return [];
 }
 
 function asString(value: unknown, fallback = ""): string {
@@ -340,6 +388,16 @@ function asNumber(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+function asNullableString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
 function asUsage(value: unknown): TokenUsage {
   const rec = asRecord(value);
   return {
@@ -348,6 +406,192 @@ function asUsage(value: unknown): TokenUsage {
     cache_read_tokens: asNumber(rec?.cache_read_tokens),
     cache_write_tokens: asNumber(rec?.cache_write_tokens),
     reasoning_tokens: asNumber(rec?.reasoning_tokens),
+  };
+}
+
+export function normalizeToolDescriptor(value: unknown): ToolDescriptor {
+  const rec = asRecord(value) ?? {};
+  const enabled = typeof rec.enabled === "boolean" ? rec.enabled : true;
+  const requiresApproval =
+    typeof rec.requiresApproval === "boolean"
+      ? rec.requiresApproval
+      : rec.requires_approval === true;
+  return {
+    name: asString(rec.name),
+    toolset: asString(rec.toolset),
+    description: asString(rec.description),
+    risk: normalizeRiskTier(typeof rec.risk === "string" ? rec.risk : undefined),
+    requiresApproval,
+    enabled,
+  };
+}
+
+export function normalizeKanbanCard(value: unknown): KanbanCardItem {
+  const rec = asRecord(value) ?? {};
+  const column =
+    rec.column === "backlog" ||
+    rec.column === "in_progress" ||
+    rec.column === "review" ||
+    rec.column === "done"
+      ? rec.column
+      : "backlog";
+  const priority =
+    rec.priority === "low" || rec.priority === "medium" || rec.priority === "high"
+      ? rec.priority
+      : "medium";
+  const card: KanbanCardItem = {
+    id: asString(rec.id),
+    title: asString(rec.title),
+    column,
+    owner: asString(rec.owner),
+    priority,
+  };
+  if (typeof rec.sessionId === "string") {
+    card.sessionId = rec.sessionId;
+  }
+  return card;
+}
+
+export function normalizeCronJob(value: unknown): CronJobRecord {
+  const rec = asRecord(value) ?? {};
+  const job: CronJobRecord = {
+    id: asString(rec.id),
+    name: asString(rec.name),
+    schedule: asString(rec.schedule),
+    prompt: asString(rec.prompt),
+    platform: asString(rec.platform),
+    enabled: typeof rec.enabled === "boolean" ? rec.enabled : false,
+    created_at: asString(rec.created_at),
+  };
+  if (typeof rec.target === "string") {
+    job.target = rec.target;
+  }
+  if (typeof rec.next_run_at === "string") {
+    job.next_run_at = rec.next_run_at;
+  }
+  if (typeof rec.last_run_at === "string") {
+    job.last_run_at = rec.last_run_at;
+  }
+  if (typeof rec.last_status === "string") {
+    job.last_status = rec.last_status;
+  }
+  return job;
+}
+
+export function normalizeCronRun(value: unknown): CronRunRecord {
+  const rec = asRecord(value) ?? {};
+  const run: CronRunRecord = {
+    id: asNumber(rec.id),
+    job_id: asString(rec.job_id),
+    started_at: asString(rec.started_at),
+    status: asString(rec.status),
+    summary: asString(rec.summary),
+  };
+  if (typeof rec.finished_at === "string") {
+    run.finished_at = rec.finished_at;
+  }
+  return run;
+}
+
+export function normalizeMemoryEntry(value: unknown): MemoryEntry {
+  const rec = asRecord(value) ?? {};
+  const scope =
+    rec.scope === "user" ||
+    rec.scope === "session" ||
+    rec.scope === "project" ||
+    rec.scope === "agent"
+      ? rec.scope
+      : "agent";
+  const content = typeof rec.content === "string" ? rec.content : undefined;
+  const entry: MemoryEntry = {
+    id: asString(rec.id),
+    scope,
+    key: asString(rec.key),
+    summary: asString(rec.summary, content ?? ""),
+    updatedAt: asString(rec.updatedAt, asString(rec.updated_at)),
+  };
+  if (content !== undefined) {
+    entry.content = content;
+  }
+  if (Array.isArray(rec.tags)) {
+    entry.tags = asStringArray(rec.tags);
+  }
+  return entry;
+}
+
+export function normalizeDashboardMemoryEntry(value: unknown): DashboardMemoryEntry {
+  const rec = asRecord(value) ?? {};
+  return {
+    id: asString(rec.id),
+    scope: rec.scope === "user" ? "user" : "agent",
+    key: asString(rec.key),
+    content: asString(rec.content),
+    tags: asStringArray(rec.tags),
+    updated_at: asString(rec.updated_at, asString(rec.updatedAt)),
+  };
+}
+
+export function normalizeSkillSummary(value: unknown): SkillSummary {
+  const rec = asRecord(value) ?? {};
+  return {
+    name: asString(rec.name),
+    description: asString(rec.description),
+    category: asNullableString(rec.category),
+  };
+}
+
+export function normalizeToolsetSummary(value: unknown): ToolsetSummary {
+  const rec = asRecord(value) ?? {};
+  return {
+    name: asString(rec.name),
+    tool_count: asNumber(rec.tool_count),
+    tools: asStringArray(rec.tools),
+  };
+}
+
+function asSessionUsage(value: unknown): TokenUsage {
+  const rec = asRecord(value);
+  const usage: TokenUsage = {
+    input_tokens: asNumber(rec?.input_tokens),
+    output_tokens: asNumber(rec?.output_tokens),
+  };
+  const optionalKeys = ["cache_read_tokens", "cache_write_tokens", "reasoning_tokens"] as const;
+  for (const key of optionalKeys) {
+    const candidate = rec?.[key];
+    if (typeof candidate === "number" && Number.isFinite(candidate)) {
+      usage[key] = candidate;
+    }
+  }
+  return usage;
+}
+
+export function normalizeSessionMetadata(value: unknown): SessionMetadata {
+  const rec = asRecord(value) ?? {};
+  const session: SessionMetadata = {
+    id: asString(rec.id),
+    title: asString(rec.title),
+    platform: asString(rec.platform),
+    provider: asString(rec.provider),
+    model: asString(rec.model),
+    cwd: asString(rec.cwd),
+    usage: asSessionUsage(rec.usage),
+    message_count: asNumber(rec.message_count),
+    created_at: asString(rec.created_at),
+    updated_at: asString(rec.updated_at),
+  };
+  if (typeof rec.parent_session_id === "string") {
+    session.parent_session_id = rec.parent_session_id;
+  }
+  return session;
+}
+
+export function normalizeModelEntry(value: unknown): OpenAiModelEntry {
+  const rec = asRecord(value) ?? {};
+  return {
+    id: asString(rec.id),
+    object: asString(rec.object, "model"),
+    created: asNumber(rec.created),
+    owned_by: asString(rec.owned_by),
   };
 }
 
@@ -683,7 +927,7 @@ export class HermesGatewayClient {
       throw new Error(`Failed to fetch models (${response.status})`);
     }
     const payload = (await response.json()) as OpenAiModelList;
-    return Array.isArray(payload.data) ? payload.data : [];
+    return asRecordArrayField<unknown>(payload, "data").map(normalizeModelEntry);
   }
 
   async chatCompletions(
@@ -1139,7 +1383,7 @@ export class HermesGatewayClient {
     if (!Array.isArray(rec.runs)) {
       throw new GatewayApiError(response.status, "Invalid job runs response");
     }
-    return rec.runs as CronRunRecord[];
+    return asRecordArray<unknown>(rec.runs).map(normalizeCronRun);
   }
 
   async listMemory(
@@ -1162,7 +1406,7 @@ export class HermesGatewayClient {
     if (!Array.isArray(rec.memories)) {
       throw new GatewayApiError(response.status, "Invalid memory list response");
     }
-    return rec.memories as DashboardMemoryEntry[];
+    return asRecordArray<unknown>(rec.memories).map(normalizeDashboardMemoryEntry);
   }
 
   async searchMemory(
@@ -1188,7 +1432,7 @@ export class HermesGatewayClient {
       throw new GatewayApiError(response.status, "Invalid memory search response");
     }
     return {
-      entries: rec.entries as DashboardMemoryEntry[],
+      entries: asRecordArray<unknown>(rec.entries).map(normalizeDashboardMemoryEntry),
       count: rec.count,
     };
   }
@@ -1636,12 +1880,14 @@ export class HermesGatewayClient {
     return this.request<SessionMetadata>("session.create", params);
   }
 
-  listSessions(params: { limit?: number; offset?: number } = {}): Promise<SessionMetadata[]> {
-    return this.request<SessionMetadata[]>("session.list", params);
+  async listSessions(params: { limit?: number; offset?: number } = {}): Promise<SessionMetadata[]> {
+    const result = await this.request<unknown>("session.list", params);
+    return asRecordArrayField<unknown>(result, "sessions").map(normalizeSessionMetadata);
   }
 
-  getSessionHistory(sessionId: string): Promise<Message[]> {
-    return this.request<Message[]>("session.history", { session_id: sessionId });
+  async getSessionHistory(sessionId: string): Promise<Message[]> {
+    const result = await this.request<unknown>("session.history", { session_id: sessionId });
+    return asRecordArrayField<Message>(result, "messages", "history");
   }
 
   sendTurn(sessionId: string, prompt: string): Promise<TurnSendResult> {
@@ -1676,20 +1922,33 @@ export class HermesGatewayClient {
     return this.request<ApprovalRespondResult>("approval.respond", params);
   }
 
-  listCronJobs(): Promise<CronJobRecord[]> {
-    return this.request<CronJobRecord[]>("cron.list", {});
+  async listCronJobs(): Promise<CronJobRecord[]> {
+    const result = await this.request<unknown>("cron.list", {});
+    return asRecordArrayField<unknown>(result, "jobs", "cron_jobs").map(normalizeCronJob);
   }
 
   async listToolsOptional(): Promise<ToolDescriptor[] | null> {
-    return this.#optionalRpc<ToolDescriptor[]>("tools.list");
+    const result = await this.#optionalRpc<unknown>("tools.list");
+    if (result === null) {
+      return null;
+    }
+    return asRecordArrayField<unknown>(result, "tools").map(normalizeToolDescriptor);
   }
 
   async listMemoryOptional(): Promise<MemoryEntry[] | null> {
-    return this.#optionalRpc<MemoryEntry[]>("memory.list");
+    const result = await this.#optionalRpc<unknown>("memory.list");
+    if (result === null) {
+      return null;
+    }
+    return asRecordArrayField<unknown>(result, "memories", "entries").map(normalizeMemoryEntry);
   }
 
   async listKanbanOptional(): Promise<KanbanCardItem[] | null> {
-    return this.#optionalRpc<KanbanCardItem[]>("kanban.list");
+    const result = await this.#optionalRpc<unknown>("kanban.list");
+    if (result === null) {
+      return null;
+    }
+    return asRecordArrayField<unknown>(result, "kanban", "cards", "items").map(normalizeKanbanCard);
   }
 
   async #optionalRpc<T>(method: string): Promise<T | null> {

@@ -22,7 +22,18 @@ import {
 } from "lucide-react";
 import type React from "react";
 import { useEffect, useId, useRef, useState } from "react";
-import { hasControlChars, MAX_MEMORY_QUERY_BYTES } from "@/api/gatewayClient";
+import {
+  asRecordArray,
+  hasControlChars,
+  MAX_MEMORY_QUERY_BYTES,
+  normalizeCronJob,
+  normalizeCronRun,
+  normalizeKanbanCard,
+  normalizeMemoryEntry,
+  normalizeSkillSummary,
+  normalizeToolDescriptor,
+  normalizeToolsetSummary,
+} from "@/api/gatewayClient";
 import type {
   ConnectionState,
   CronJobRecord,
@@ -161,6 +172,19 @@ export function OperationsView({
   const isConnected = connectionState === "connected";
   const mutationsDisabled = !isConnected || managedLocked;
 
+  const safeTools = asRecordArray<unknown>(tools).map(normalizeToolDescriptor);
+  const safeMemory = asRecordArray<unknown>(memory).map(normalizeMemoryEntry);
+  const safeCronJobs = asRecordArray<unknown>(cronJobs).map(normalizeCronJob);
+  const safeKanban = asRecordArray<unknown>(kanban).map(normalizeKanbanCard);
+  const skillEntries = asRecordArray<unknown>(skills?.skills).map(normalizeSkillSummary);
+  const skillCount = typeof skills?.count === "number" ? skills.count : skillEntries.length;
+  const toolsetGroups = asRecordArray<unknown>(toolsets?.toolsets).map(normalizeToolsetSummary);
+  const toolsetCount = typeof toolsets?.count === "number" ? toolsets.count : toolsetGroups.length;
+  const toolsetTotal =
+    typeof toolsets?.total_tools === "number"
+      ? toolsets.total_tools
+      : toolsetGroups.reduce((total, group) => total + group.tools.length, 0);
+
   // Cron job UI state
   const [showNewJobForm, setShowNewJobForm] = useState(false);
   const [jobName, setJobName] = useState("");
@@ -232,15 +256,14 @@ export function OperationsView({
   }, [isConnected, managedLocked]);
 
   const visibleMemory =
-    scopeFilter === "all" ? memory : memory.filter((entry) => entry.scope === scopeFilter);
+    scopeFilter === "all" ? safeMemory : safeMemory.filter((entry) => entry.scope === scopeFilter);
 
   const normalizedSkillFilter = skillFilter.trim().toLowerCase();
-  const skillEntries = skills?.skills ?? [];
   const filteredSkills = normalizedSkillFilter
     ? skillEntries.filter(
         (skill) =>
-          skill.name.toLowerCase().includes(normalizedSkillFilter) ||
-          skill.description.toLowerCase().includes(normalizedSkillFilter) ||
+          (skill.name ?? "").toLowerCase().includes(normalizedSkillFilter) ||
+          (skill.description ?? "").toLowerCase().includes(normalizedSkillFilter) ||
           (skill.category ?? "").toLowerCase().includes(normalizedSkillFilter),
       )
     : skillEntries;
@@ -464,7 +487,7 @@ export function OperationsView({
     setMemScope(entry.scope);
     setMemKey(entry.key);
     setMemContent(entry.content ?? entry.summary);
-    setMemTags((entry.tags ?? []).join(", "));
+    setMemTags(Array.isArray(entry.tags) ? entry.tags.join(", ") : "");
     setMemFormError(null);
     setShowMemoryForm(true);
   };
@@ -620,37 +643,37 @@ export function OperationsView({
           <TabsTrigger value="tools">
             <span className="inline-flex items-center gap-1.5">
               <Wrench aria-hidden="true" className="h-3.5 w-3.5" />
-              <span>Tools ({tools.length})</span>
+              <span>Tools ({safeTools.length})</span>
             </span>
           </TabsTrigger>
           <TabsTrigger value="skills">
             <span className="inline-flex items-center gap-1.5">
               <BookOpen aria-hidden="true" className="h-3.5 w-3.5" />
-              <span>Skills{isConnected && skills ? ` (${skills.count})` : ""}</span>
+              <span>Skills{isConnected && skills ? ` (${skillCount})` : ""}</span>
             </span>
           </TabsTrigger>
           <TabsTrigger value="memory">
             <span className="inline-flex items-center gap-1.5">
               <Database aria-hidden="true" className="h-3.5 w-3.5" />
-              <span>Memory ({memory.length})</span>
+              <span>Memory ({safeMemory.length})</span>
             </span>
           </TabsTrigger>
           <TabsTrigger value="cron">
             <span className="inline-flex items-center gap-1.5">
               <CalendarClock aria-hidden="true" className="h-3.5 w-3.5" />
-              <span>Cron ({cronJobs.length})</span>
+              <span>Cron ({safeCronJobs.length})</span>
             </span>
           </TabsTrigger>
           <TabsTrigger value="kanban">
             <span className="inline-flex items-center gap-1.5">
               <Columns3 aria-hidden="true" className="h-3.5 w-3.5" />
-              <span>Kanban ({kanban.length})</span>
+              <span>Kanban ({safeKanban.length})</span>
             </span>
           </TabsTrigger>
           <TabsTrigger value="toolsets">
             <span className="inline-flex items-center gap-1.5">
               <Layers aria-hidden="true" className="h-3.5 w-3.5" />
-              <span>Toolsets{isConnected && toolsets ? ` (${toolsets.count})` : ""}</span>
+              <span>Toolsets{isConnected && toolsets ? ` (${toolsetCount})` : ""}</span>
             </span>
           </TabsTrigger>
           <TabsTrigger value="config">
@@ -663,7 +686,7 @@ export function OperationsView({
 
         <TabsContent className="hermes-scroll mt-3 flex-1 overflow-y-auto" value="tools">
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {tools.map((tool) => (
+            {safeTools.map((tool) => (
               <Card key={tool.name} surface="surface">
                 <CardHeader className="pb-2">
                   <div className="flex items-start justify-between gap-2">
@@ -711,10 +734,10 @@ export function OperationsView({
                   <>
                     <Badge tone="neutral">
                       <span className="tabular-nums">
-                        {skills.count} {skills.count === 1 ? "skill" : "skills"}
+                        {skillCount} {skillCount === 1 ? "skill" : "skills"}
                       </span>
                     </Badge>
-                    {normalizedSkillFilter && skills.count > 0 ? (
+                    {normalizedSkillFilter && skillCount > 0 ? (
                       <Badge tone="info">
                         <span className="tabular-nums">{filteredSkills.length} matching</span>
                       </Badge>
@@ -750,7 +773,7 @@ export function OperationsView({
               {isConnected && skillsError ? (
                 <Alert description={skillsError} tone="danger" />
               ) : null}
-              {isConnected && skills && skills.skills.length > 0 ? (
+              {isConnected && skills && skillEntries.length > 0 ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <label className="sr-only" htmlFor={skillFilterId}>
                     Filter skills
@@ -797,7 +820,7 @@ export function OperationsView({
                     Skill catalog is unavailable on this server.
                   </div>
                 )
-              ) : skills.skills.length === 0 ? (
+              ) : skillEntries.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-line-subtle p-6 text-center text-xs text-content-muted">
                   No skills are registered on this gateway.
                 </div>
@@ -808,8 +831,11 @@ export function OperationsView({
               ) : (
                 <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
                   {filteredSkills.map((skill) => {
-                    const category = skill.category?.trim() ?? "";
-                    const hasDescription = skill.description.trim().length > 0;
+                    const category =
+                      typeof skill.category === "string" ? skill.category.trim() : "";
+                    const description =
+                      typeof skill.description === "string" ? skill.description : "";
+                    const hasDescription = description.trim().length > 0;
                     return (
                       <section
                         aria-label={`Skill ${skill.name}`}
@@ -827,7 +853,7 @@ export function OperationsView({
                             hasDescription ? "text-content-secondary" : "text-content-muted"
                           }`}
                         >
-                          {hasDescription ? skill.description : "No description"}
+                          {hasDescription ? description : "No description"}
                         </p>
                       </section>
                     );
@@ -1069,7 +1095,7 @@ export function OperationsView({
                       <p className="m-0 text-xs leading-relaxed text-content-secondary">
                         {entry.content ?? entry.summary}
                       </p>
-                      {entry.tags && entry.tags.length > 0 ? (
+                      {Array.isArray(entry.tags) && entry.tags.length > 0 ? (
                         <div className="flex flex-wrap items-center gap-1">
                           {entry.tags.map((tag) => (
                             <Badge key={tag} tone="neutral">
@@ -1259,7 +1285,7 @@ export function OperationsView({
             </Card>
           ) : null}
 
-          {cronJobs.length === 0 ? (
+          {safeCronJobs.length === 0 ? (
             <Card surface="surface">
               <CardContent className="py-10 text-center text-sm text-content-muted">
                 {isConnected
@@ -1269,11 +1295,12 @@ export function OperationsView({
             </Card>
           ) : (
             <div className="grid gap-3 md:grid-cols-2">
-              {cronJobs.map((job) => {
+              {safeCronJobs.map((job) => {
                 const isBusy = busyJobId === job.id || runningJobId === job.id;
                 const confirming = confirmDeleteJobId === job.id;
                 const isExpanded = expandedRunsJobId === job.id;
                 const runsState = jobRunsById[job.id];
+                const runs = asRecordArray<unknown>(runsState?.runs).map(normalizeCronRun);
                 return (
                   <Card key={job.id} surface="surface">
                     <CardHeader className="pb-2">
@@ -1401,10 +1428,10 @@ export function OperationsView({
                             <p className="m-0 text-content-muted">Loading recent runs…</p>
                           ) : runsState?.error ? (
                             <p className="m-0 text-content-secondary">{runsState.error}</p>
-                          ) : !runsState || runsState.runs.length === 0 ? (
+                          ) : runs.length === 0 ? (
                             <p className="m-0 text-content-muted">No recorded runs yet.</p>
                           ) : (
-                            runsState.runs.map((run) => (
+                            runs.map((run) => (
                               <div
                                 className="flex flex-col gap-1 border-b border-line-subtle/60 pb-1.5 last:border-b-0 last:pb-0"
                                 key={run.id}
@@ -1439,7 +1466,7 @@ export function OperationsView({
         <TabsContent className="hermes-scroll mt-3 flex-1 overflow-y-auto" value="kanban">
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
             {KANBAN_COLUMNS.map((col) => {
-              const items = kanban.filter((card) => card.column === col.id);
+              const items = safeKanban.filter((card) => card.column === col.id);
               return (
                 <section
                   aria-label={`${col.label} column`}
@@ -1500,12 +1527,12 @@ export function OperationsView({
                   <>
                     <Badge tone="neutral">
                       <span className="tabular-nums">
-                        {toolsets.count} {toolsets.count === 1 ? "toolset" : "toolsets"}
+                        {toolsetCount} {toolsetCount === 1 ? "toolset" : "toolsets"}
                       </span>
                     </Badge>
                     <Badge tone="info">
                       <span className="tabular-nums">
-                        {toolsets.total_tools} total {toolsets.total_tools === 1 ? "tool" : "tools"}
+                        {toolsetTotal} total {toolsetTotal === 1 ? "tool" : "tools"}
                       </span>
                     </Badge>
                   </>
@@ -1553,48 +1580,51 @@ export function OperationsView({
                     Toolset catalog is unavailable on this server.
                   </div>
                 )
-              ) : toolsets.toolsets.length === 0 ? (
+              ) : toolsetGroups.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-line-subtle p-6 text-center text-xs text-content-muted">
                   No toolsets are registered on this gateway.
                 </div>
               ) : (
                 <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-                  {toolsets.toolsets.map((group) => (
-                    <section
-                      aria-label={`Toolset ${group.name}`}
-                      className="rounded-lg border border-line-subtle bg-inset p-3"
-                      key={group.name}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <h3 className="m-0 truncate font-mono text-xs font-semibold text-content">
-                          {group.name}
-                        </h3>
-                        <Badge tone="neutral">
-                          <span className="tabular-nums">
-                            {group.tool_count} {group.tool_count === 1 ? "tool" : "tools"}
-                          </span>
-                        </Badge>
-                      </div>
-                      {group.tools.length === 0 ? (
-                        <p className="mt-2 mb-0 text-[11px] text-content-muted">
-                          No tool names enumerated
-                        </p>
-                      ) : (
-                        <ul
-                          aria-label={`Tools in ${group.name}`}
-                          className="m-0 mt-2 flex list-none flex-wrap gap-1.5 p-0"
-                        >
-                          {group.tools.map((toolName) => (
-                            <li key={toolName}>
-                              <Badge tone="accent">
-                                <code className="text-[11px]">{toolName}</code>
-                              </Badge>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </section>
-                  ))}
+                  {toolsetGroups.map((group) => {
+                    const groupTools = Array.isArray(group.tools) ? group.tools : [];
+                    return (
+                      <section
+                        aria-label={`Toolset ${group.name}`}
+                        className="rounded-lg border border-line-subtle bg-inset p-3"
+                        key={group.name}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <h3 className="m-0 truncate font-mono text-xs font-semibold text-content">
+                            {group.name}
+                          </h3>
+                          <Badge tone="neutral">
+                            <span className="tabular-nums">
+                              {group.tool_count} {group.tool_count === 1 ? "tool" : "tools"}
+                            </span>
+                          </Badge>
+                        </div>
+                        {groupTools.length === 0 ? (
+                          <p className="mt-2 mb-0 text-[11px] text-content-muted">
+                            No tool names enumerated
+                          </p>
+                        ) : (
+                          <ul
+                            aria-label={`Tools in ${group.name}`}
+                            className="m-0 mt-2 flex list-none flex-wrap gap-1.5 p-0"
+                          >
+                            {groupTools.map((toolName) => (
+                              <li key={toolName}>
+                                <Badge tone="accent">
+                                  <code className="text-[11px]">{toolName}</code>
+                                </Badge>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </section>
+                    );
+                  })}
                 </div>
               )}
             </CardContent>

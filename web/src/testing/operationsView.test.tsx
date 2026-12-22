@@ -1,7 +1,15 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type React from "react";
 import { describe, expect, it, vi } from "vitest";
-import type { CronJobRecord, MemoryEntry, SessionMetadata } from "@/api/types";
+import type {
+  CronJobRecord,
+  KanbanCardItem,
+  MemoryEntry,
+  SessionMetadata,
+  SkillsResponse,
+  ToolDescriptor,
+  ToolsetsResponse,
+} from "@/api/types";
 import { ThemeAttributesBridge } from "@/theme/ThemeAttributesBridge";
 import { OperationsView } from "@/views/OperationsView";
 import { SessionsView } from "@/views/SessionsView";
@@ -1225,5 +1233,143 @@ describe("OperationsView admin parity", () => {
     );
     expect(screen.getByRole("button", { name: /Compact session Local Draft/i })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Undo session Local Draft/i })).toBeDisabled();
+  });
+});
+
+describe("OperationsView defensive normalization", () => {
+  it("renders an honest empty kanban with no fabricated sample cards", () => {
+    const { rerender } = renderWithProviders(
+      <OperationsView
+        connectionState="connected"
+        cronJobs={[]}
+        kanban={[]}
+        memory={[]}
+        onRefresh={vi.fn()}
+        tools={[]}
+        usingOfflineCatalog={false}
+      />,
+    );
+
+    expect(screen.getByRole("tab", { name: /Kanban \(0\)/i })).toBeInTheDocument();
+    openTab(/Kanban \(0\)/i);
+    expect(screen.getAllByText("No items")).toHaveLength(4);
+    expect(screen.queryByText(/Verify gateway \/healthz/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Stream live agent turns/i)).not.toBeInTheDocument();
+
+    // Legacy gateways may send null instead of an array; it must stay empty.
+    rerender(
+      <OperationsView
+        connectionState="connected"
+        cronJobs={[]}
+        kanban={null as unknown as KanbanCardItem[]}
+        memory={[]}
+        onRefresh={vi.fn()}
+        tools={[]}
+        usingOfflineCatalog={false}
+      />,
+    );
+    expect(screen.getByRole("tab", { name: /Kanban \(0\)/i })).toBeInTheDocument();
+    expect(screen.getAllByText("No items")).toHaveLength(4);
+  });
+
+  it("does not crash on malformed non-array payloads or missing nested arrays", () => {
+    const malformedSkills = { skills: null, count: 0 } as unknown as SkillsResponse;
+    const malformedToolsets = {
+      toolsets: "not-an-array",
+      count: 0,
+      total_tools: 0,
+    } as unknown as ToolsetsResponse;
+    const malformedMemory = [
+      {
+        id: "m-malformed",
+        scope: "agent",
+        key: "malformed.key",
+        summary: "still renders",
+        tags: "not-an-array",
+        updatedAt: "2026-12-17T00:00:00Z",
+      },
+    ] as unknown as MemoryEntry[];
+
+    expect(() =>
+      renderWithProviders(
+        <OperationsView
+          connectionState="connected"
+          cronJobs={{} as unknown as CronJobRecord[]}
+          kanban={{} as unknown as KanbanCardItem[]}
+          memory={malformedMemory}
+          onRefresh={vi.fn()}
+          skills={malformedSkills}
+          tools={null as unknown as ToolDescriptor[]}
+          toolsets={malformedToolsets}
+          usingOfflineCatalog={false}
+        />,
+      ),
+    ).not.toThrow();
+
+    expect(screen.getByRole("tab", { name: /Tools \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Skills \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Memory \(1\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Cron \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Kanban \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Toolsets \(0\)/i })).toBeInTheDocument();
+
+    openTab(/Memory \(1\)/i);
+    expect(screen.getByText("malformed.key")).toBeInTheDocument();
+    expect(screen.getByText("still renders")).toBeInTheDocument();
+
+    openTab(/Cron \(0\)/i);
+    expect(screen.getByText(/No scheduled cron jobs/i)).toBeInTheDocument();
+
+    openTab(/Kanban \(0\)/i);
+    expect(screen.getAllByText("No items")).toHaveLength(4);
+
+    openTab(/Skills \(0\)/i);
+    expect(screen.getByText(/No skills are registered/i)).toBeInTheDocument();
+
+    openTab(/Toolsets \(0\)/i);
+    expect(screen.getByText(/No toolsets are registered/i)).toBeInTheDocument();
+  });
+});
+
+describe("OperationsView malformed element hardening", () => {
+  it("drops null and non-object elements instead of crashing render", () => {
+    expect(() =>
+      renderWithProviders(
+        <OperationsView
+          connectionState="connected"
+          cronJobs={[null, {}] as unknown as CronJobRecord[]}
+          kanban={[null, "bad", 42] as unknown as KanbanCardItem[]}
+          memory={[null, "bad"] as unknown as MemoryEntry[]}
+          onRefresh={vi.fn()}
+          skills={{ skills: [null] } as unknown as SkillsResponse}
+          tools={[null] as unknown as ToolDescriptor[]}
+          toolsets={{ toolsets: [null] } as unknown as ToolsetsResponse}
+          usingOfflineCatalog={false}
+        />,
+      ),
+    ).not.toThrow();
+
+    expect(screen.getByRole("tab", { name: /Tools \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Skills \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Memory \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Cron \(1\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Kanban \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Toolsets \(0\)/i })).toBeInTheDocument();
+
+    openTab(/Cron \(1\)/i);
+    // The empty object survives as a sanitized job with no undefined dereference.
+    expect(screen.getByText("Paused")).toBeInTheDocument();
+
+    openTab(/Kanban \(0\)/i);
+    expect(screen.getAllByText("No items")).toHaveLength(4);
+
+    openTab(/Memory \(0\)/i);
+    expect(screen.getByText(/No memory records indexed/i)).toBeInTheDocument();
+
+    openTab(/Skills \(0\)/i);
+    expect(screen.getByText(/No skills are registered/i)).toBeInTheDocument();
+
+    openTab(/Toolsets \(0\)/i);
+    expect(screen.getByText(/No toolsets are registered/i)).toBeInTheDocument();
   });
 });

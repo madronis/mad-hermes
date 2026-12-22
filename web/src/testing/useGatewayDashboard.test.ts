@@ -15,6 +15,7 @@ import type {
   GatewayEventNotification,
   GatewayStatusResponse,
   JobToggleResponse,
+  KanbanCardItem,
   MemoryScope,
   MemorySearchResponse,
   Message,
@@ -23,6 +24,7 @@ import type {
   SessionMetadata,
   SetSessionModelResponse,
   SkillsResponse,
+  ToolDescriptor,
   ToolsetsResponse,
   TurnSendResult,
   UndoSessionResponse,
@@ -1622,5 +1624,108 @@ describe("useGatewayDashboard session isolation and approvals", () => {
       expect(await result.current.compactSession("sess-1")).toBeNull();
     });
     expect(fake.compactSession).toHaveBeenCalledTimes(callsBefore);
+  });
+});
+
+describe("useGatewayDashboard defensive operations normalization", () => {
+  it("starts with no fabricated kanban cards and normalizes wrapped or empty lists", async () => {
+    const fake = createFakeClient("disconnected");
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    // Production default state must never contain sample/demo cards.
+    expect(result.current.kanban).toEqual([]);
+
+    const card: KanbanCardItem = {
+      id: "kb-real",
+      title: "Real backend card",
+      column: "backlog",
+      owner: "ops",
+      priority: "low",
+    };
+    const job: CronJobRecord = {
+      id: "job-real",
+      name: "Real job",
+      schedule: "0 * * * *",
+      prompt: "Ping",
+      platform: "cli",
+      enabled: true,
+      created_at: "2026-12-17T00:00:00Z",
+    };
+
+    vi.mocked(fake.client.listKanbanOptional).mockResolvedValueOnce([card]);
+    vi.mocked(fake.client.listCronJobs).mockResolvedValueOnce([job]);
+
+    await act(async () => {
+      await result.current.connectGateway();
+    });
+    expect(result.current.kanban).toEqual([card]);
+    expect(result.current.cronJobs).toEqual([job]);
+
+    // Object-wrapped containers are unwrapped instead of crashing the view.
+    vi.mocked(fake.client.listKanbanOptional).mockResolvedValueOnce({
+      kanban: [card],
+    } as unknown as KanbanCardItem[]);
+    vi.mocked(fake.client.listCronJobs).mockResolvedValueOnce({
+      jobs: [job],
+    } as unknown as CronJobRecord[]);
+    await act(async () => {
+      await result.current.refreshOperations();
+    });
+    expect(result.current.kanban).toEqual([card]);
+    expect(result.current.cronJobs).toEqual([job]);
+
+    // Missing/empty kanban payloads fall back to an honest empty list.
+    vi.mocked(fake.client.listKanbanOptional).mockResolvedValueOnce(null);
+    vi.mocked(fake.client.listCronJobs).mockResolvedValueOnce({} as unknown as CronJobRecord[]);
+    await act(async () => {
+      await result.current.refreshOperations();
+    });
+    expect(result.current.kanban).toEqual([]);
+    expect(result.current.cronJobs).toEqual([]);
+  });
+});
+
+describe("useGatewayDashboard malformed element hardening", () => {
+  it("filters null and non-object elements out of every operations list", async () => {
+    const fake = createFakeClient("disconnected");
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    vi.mocked(fake.client.listKanbanOptional).mockResolvedValueOnce([
+      null,
+      "bad",
+      42,
+    ] as unknown as KanbanCardItem[]);
+    vi.mocked(fake.client.listCronJobs).mockResolvedValueOnce([
+      null,
+      {},
+    ] as unknown as CronJobRecord[]);
+    fake.listMemory.mockResolvedValueOnce([null, "bad"] as unknown as DashboardMemoryEntry[]);
+    vi.mocked(fake.client.listToolsOptional).mockResolvedValueOnce([
+      null,
+    ] as unknown as ToolDescriptor[]);
+    fake.listSkills.mockResolvedValueOnce({ skills: [null] } as unknown as SkillsResponse);
+    fake.listToolsets.mockResolvedValueOnce({ toolsets: [null] } as unknown as ToolsetsResponse);
+
+    await act(async () => {
+      await result.current.connectGateway();
+    });
+
+    expect(result.current.kanban).toEqual([]);
+    expect(result.current.cronJobs).toHaveLength(1);
+    expect(result.current.cronJobs[0]).toMatchObject({
+      id: "",
+      name: "",
+      schedule: "",
+      prompt: "",
+      enabled: false,
+    });
+    expect(result.current.memory).toEqual([]);
+    expect(result.current.tools).toEqual([]);
+    expect(result.current.skills).toEqual({ skills: [], count: 0 });
+    expect(result.current.toolsets).toEqual({ toolsets: [], count: 0, total_tools: 0 });
   });
 });
