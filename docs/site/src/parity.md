@@ -43,9 +43,8 @@ family-to-test mapping.
 
 ## The machine-checked inventory ledger
 
-> **Status:** `UNVERIFIED` until it lands in your checkout — the ledger and
-> its check are planned additions (`docs/parity/inventory_ledger.json`
-> validated by `tests/parity_ledger.rs`).
+The checked-in inventory ledger (`docs/parity/inventory_ledger.json`) is
+validated in CI by `tests/parity_ledger.rs` alongside `tests/parity_provenance.rs`.
 
 The matrix and fixtures say *what* is implemented; the inventory ledger says
 *where it is reachable*. For every upstream feature it records one of:
