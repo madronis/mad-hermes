@@ -7,6 +7,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use hermes_core::{AgentEvent, HermesError, HermesResult, SecretScope, SessionId}
 use hermes_security::Redactor;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::server::{
@@ -29,6 +30,16 @@ const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
 const MAX_ACP_PROMPT_BYTES: usize = 256 * 1024;
 /// Maximum number of sessions created on a single ACP connection.
 const MAX_ACP_SESSIONS: usize = 128;
+/// Maximum concurrently pending blocking control workers per ACP connection.
+const MAX_ACP_CONTROL_WORKERS: usize = 32;
+/// Maximum bytes held back while redacting a streaming text or reasoning delta.
+const MAX_ACP_DELTA_OVERLAP_BYTES: usize = 4096;
+/// Minimum lookback while waiting for a split secret to complete.
+const MIN_ACP_DELTA_OVERLAP_BYTES: usize = 64;
+/// Hard cap on a single delta stream's pending redaction buffer.
+const MAX_ACP_DELTA_BUFFER_BYTES: usize = 64 * 1024;
+/// Longest built-in trigger suffix that can still grow into a full pattern.
+const MAX_ACP_SECRET_TRIGGER_BYTES: usize = 32;
 /// Maximum UTF-8 bytes accepted for an ACP model identifier.
 const MAX_ACP_MODEL_ID_BYTES: usize = 128;
 /// ACP mode identifier for normal read/write agent operation.
@@ -41,6 +52,12 @@ const ACP_OUTGOING_CHANNEL_CAPACITY: usize = 256;
 const ACP_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum time waited for active-session cancellation tasks on EOF/error teardown.
 const ACP_EOF_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum time a control-loop request waits on a backend control operation.
+const ACP_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time spent on best-effort cleanup after a failed session creation.
+const ACP_SESSION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+/// Maximum time orphan cleanup waits for a saturated control slot.
+const ACP_SESSION_CLEANUP_SLOT_WAIT: Duration = Duration::from_millis(250);
 
 /// Serve Agent Client Protocol JSON-RPC over arbitrary asynchronous I/O.
 ///
@@ -96,8 +113,11 @@ async fn serve_acp_io_inner<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     let mut writer = BufWriter::new(writer);
     let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Value>(ACP_OUTGOING_CHANNEL_CAPACITY);
     let sessions = Arc::new(Mutex::new(HashSet::<SessionId>::new()));
+    let pending_sessions: PendingSessions = Arc::new(Mutex::new(HashSet::new()));
     let active_sessions: ActiveSessions = Arc::new(Mutex::new(HashMap::new()));
     let controls = Arc::new(TurnControls::default());
+    let control_slots: ControlSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
+    let cancel_slots: CancelSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
     let mut tasks = JoinSet::new();
     let mut initialized = false;
     let mut loop_error: Option<HermesError> = None;
@@ -134,8 +154,11 @@ async fn serve_acp_io_inner<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                         &value,
                         &agent,
                         &sessions,
+                        &pending_sessions,
                         &active_sessions,
                         &controls,
+                        &control_slots,
+                        &cancel_slots,
                         &outgoing_tx,
                         secrets.as_ref(),
                         &mut tasks,
@@ -169,6 +192,8 @@ async fn serve_acp_io_inner<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                 if let Some(Err(error)) = completed
                     && !error.is_cancelled()
                 {
+                    let error =
+                        Redactor::redact_text(&error.to_string(), secrets.as_deref());
                     tracing::warn!(%error, "ACP prompt task failed");
                 }
             }
@@ -179,7 +204,14 @@ async fn serve_acp_io_inner<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     // waking on `SendError` cannot drop its guard and hide an in-flight turn.
     let pending = drain_active_sessions(&active_sessions);
     drop(outgoing_rx);
-    cancel_active_sessions_on_shutdown(&agent, &controls, pending).await;
+    cancel_active_sessions_on_shutdown(
+        &agent,
+        &controls,
+        &cancel_slots,
+        pending,
+        secrets.as_deref(),
+    )
+    .await;
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     if let Some(error) = loop_error {
@@ -256,6 +288,40 @@ fn decode_line_buffer(buf: &mut Vec<u8>) -> HermesResult<String> {
 }
 
 type ActiveSessions = Arc<Mutex<HashMap<SessionId, usize>>>;
+type PendingSessions = Arc<Mutex<HashSet<SessionId>>>;
+type ControlSlots = Arc<Semaphore>;
+type CancelSlots = Arc<Semaphore>;
+
+#[derive(Debug)]
+enum AcpControlError {
+    Busy,
+    TimedOut,
+    Backend(HermesError),
+    /// The session creation task panicked or was cancelled. The detached
+    /// supervisor joins the failed task and removes any uncommitted durable
+    /// state before this variant reaches the caller.
+    TaskFailed(HermesError),
+    /// The detached creation supervisor itself ended without delivering a
+    /// verdict, so uncommitted state may remain and the caller must clean
+    /// it up.
+    SupervisorFailed(HermesError),
+}
+
+const fn control_busy_error() -> AcpError {
+    (-32029, "Too many pending ACP control operations")
+}
+
+fn acp_control_error_text(error: &AcpControlError, secrets: Option<&SecretScope>) -> String {
+    match error {
+        AcpControlError::Busy => "too many pending ACP control operations".to_owned(),
+        AcpControlError::TimedOut => "ACP control operation timed out".to_owned(),
+        AcpControlError::Backend(error)
+        | AcpControlError::TaskFailed(error)
+        | AcpControlError::SupervisorFailed(error) => {
+            Redactor::redact_text(&error.to_string(), secrets)
+        }
+    }
+}
 
 struct ActiveSessionGuard {
     active_sessions: ActiveSessions,
@@ -292,6 +358,79 @@ impl Drop for ActiveSessionGuard {
     }
 }
 
+struct SessionReservation {
+    pending_sessions: PendingSessions,
+    session_id: SessionId,
+    committed: bool,
+}
+
+impl SessionReservation {
+    fn acquire(
+        sessions: &Arc<Mutex<HashSet<SessionId>>>,
+        active_sessions: &ActiveSessions,
+        pending_sessions: &PendingSessions,
+        tasks_len: usize,
+        session_id: SessionId,
+    ) -> Result<Self, AcpError> {
+        if tasks_len >= MAX_ACP_SESSIONS {
+            return Err(too_many_sessions());
+        }
+        let sessions = sessions
+            .lock()
+            .map_err(|_| (-32603, "Session registry is unavailable"))?;
+        let active = active_sessions
+            .lock()
+            .map_err(|_| (-32603, "Session registry is unavailable"))?;
+        let mut pending = pending_sessions
+            .lock()
+            .map_err(|_| (-32603, "Session registry is unavailable"))?;
+        let detached = active
+            .keys()
+            .filter(|session_id| !sessions.contains(*session_id))
+            .count();
+        let tracked = sessions
+            .len()
+            .saturating_add(detached)
+            .saturating_add(pending.len());
+        if tracked >= MAX_ACP_SESSIONS {
+            return Err(too_many_sessions());
+        }
+        pending.insert(session_id.clone());
+        Ok(Self {
+            pending_sessions: Arc::clone(pending_sessions),
+            session_id,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self, sessions: &Arc<Mutex<HashSet<SessionId>>>) -> Result<(), AcpError> {
+        let mut sessions = sessions
+            .lock()
+            .map_err(|_| (-32603, "Session registry is unavailable"))?;
+        let mut pending = self
+            .pending_sessions
+            .lock()
+            .map_err(|_| (-32603, "Session registry is unavailable"))?;
+        sessions.insert(self.session_id.clone());
+        pending.remove(&self.session_id);
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for SessionReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut pending = self
+            .pending_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.remove(&self.session_id);
+    }
+}
+
 fn drain_active_sessions(active_sessions: &ActiveSessions) -> Vec<SessionId> {
     let mut guard = active_sessions
         .lock()
@@ -299,37 +438,226 @@ fn drain_active_sessions(active_sessions: &ActiveSessions) -> Vec<SessionId> {
     guard.drain().map(|(id, _)| id).collect()
 }
 
+/// Cleanup policy applied when a bounded session creation attempt fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateFailureCleanup {
+    /// Keep durable state; the session is already established and owned.
+    None,
+    /// Delete durable state left behind by an uncommitted creation attempt.
+    DeleteUncommitted,
+}
+
+/// Remove any state left behind by a failed or abandoned session creation.
+///
+/// Runs after creation has finished, so it cannot race ahead of the persisted
+/// session it is meant to delete. Cleanup failures are logged with redacted
+/// detail instead of being swallowed silently.
+fn cleanup_abandoned_session(
+    agent: &Arc<dyn GatewayAgent>,
+    session_id: &SessionId,
+    secrets: Option<&SecretScope>,
+) {
+    if let Err(error) = agent.stop_session(session_id, "acp_create_failed") {
+        let error = Redactor::redact_text(&error.to_string(), secrets);
+        tracing::warn!(%error, session_id = %session_id, "ACP abandoned session stop failed");
+    }
+    if let Err(error) = agent.delete_session_sync(session_id) {
+        let error = Redactor::redact_text(&error.to_string(), secrets);
+        tracing::warn!(
+            %error,
+            session_id = %session_id,
+            "ACP abandoned session deletion failed"
+        );
+    }
+}
+
+/// Convert a panicked or cancelled session creation task into a distinct
+/// control error.
+///
+/// The detached supervisor observes the failed join and runs the bounded
+/// uncommitted-state cleanup itself, so this variant reaching the caller
+/// means that cleanup has already completed.
+fn create_task_failed(error: &tokio::task::JoinError) -> AcpControlError {
+    AcpControlError::TaskFailed(HermesError::Io(std::io::Error::other(format!(
+        "ACP session creation task failed: {error}"
+    ))))
+}
+
+/// Run abandoned-session cleanup on the blocking pool and report a failed
+/// cleanup task instead of ignoring it.
+///
+/// The control permit held across this call by the creation supervisor keeps
+/// the cleanup bounded, and the joined result is inspected so a panicked
+/// cleanup cannot vanish silently.
+async fn cleanup_abandoned_session_bounded(
+    agent: &Arc<dyn GatewayAgent>,
+    session_id: &SessionId,
+    secrets: Option<&SecretScope>,
+) {
+    let cleanup_agent = Arc::clone(agent);
+    let cleanup_session_id = session_id.clone();
+    let cleanup_secrets = secrets.cloned();
+    let cleanup = tokio::task::spawn_blocking(move || {
+        cleanup_abandoned_session(
+            &cleanup_agent,
+            &cleanup_session_id,
+            cleanup_secrets.as_ref(),
+        );
+    });
+    if let Err(error) = cleanup.await {
+        let error = Redactor::redact_text(&error.to_string(), secrets);
+        tracing::warn!(
+            %error,
+            session_id = %session_id,
+            "ACP abandoned session cleanup task failed"
+        );
+    }
+}
+
+/// Supervise a bounded session-creation attempt.
+///
+/// The caller races a detached supervisor against `ACP_CONTROL_OP_TIMEOUT`
+/// over a oneshot channel. The supervisor holds the control permit for the
+/// entire creation lifecycle, spawns the inner creation task, and always
+/// joins that task to completion even after the caller has timed out and
+/// dropped its receiver. A panic in the inner task at any point, before or
+/// after the caller's timeout, therefore still triggers the bounded
+/// stop-and-delete cleanup under the same permit, with no duplicate
+/// deletion and no second permit.
+async fn create_session_bounded(
+    agent: &Arc<dyn GatewayAgent>,
+    session_id: &SessionId,
+    control_slots: &ControlSlots,
+    abandoned: &Arc<AtomicBool>,
+    cleanup: CreateFailureCleanup,
+    secrets: Option<&Arc<SecretScope>>,
+) -> Result<(), AcpControlError> {
+    let permit = Arc::clone(control_slots)
+        .try_acquire_owned()
+        .map_err(|_| AcpControlError::Busy)?;
+    let (outcome_tx, outcome_rx) = oneshot::channel::<Result<(), AcpControlError>>();
+    let supervisor_agent = Arc::clone(agent);
+    let supervisor_session_id = session_id.clone();
+    let supervisor_abandoned = Arc::clone(abandoned);
+    let supervisor_secrets = secrets.cloned();
+    tokio::spawn(async move {
+        let inner: tokio::task::JoinHandle<HermesResult<()>> =
+            if supervisor_agent.uses_blocking_create_session() {
+                let agent = Arc::clone(&supervisor_agent);
+                let session_id = supervisor_session_id.clone();
+                tokio::task::spawn_blocking(move || agent.create_session_sync(&session_id, "acp"))
+            } else {
+                let agent = Arc::clone(&supervisor_agent);
+                let session_id = supervisor_session_id.clone();
+                tokio::spawn(async move { agent.create_session(&session_id, "acp").await })
+            };
+        let outcome = match inner.await {
+            Ok(result) => result.map_err(AcpControlError::Backend),
+            Err(error) => Err(create_task_failed(&error)),
+        };
+        match outcome {
+            Ok(()) => {
+                // The creation only commits while the caller keeps waiting,
+                // so the flag is re-checked after delivery: a send that races
+                // the caller's timeout leaves the session uncommitted.
+                if !supervisor_abandoned.load(Ordering::Acquire)
+                    && outcome_tx.send(Ok(())).is_ok()
+                    && !supervisor_abandoned.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                if cleanup == CreateFailureCleanup::DeleteUncommitted {
+                    cleanup_abandoned_session_bounded(
+                        &supervisor_agent,
+                        &supervisor_session_id,
+                        supervisor_secrets.as_deref(),
+                    )
+                    .await;
+                }
+            }
+            Err(error) => {
+                if cleanup == CreateFailureCleanup::DeleteUncommitted {
+                    cleanup_abandoned_session_bounded(
+                        &supervisor_agent,
+                        &supervisor_session_id,
+                        supervisor_secrets.as_deref(),
+                    )
+                    .await;
+                }
+                // Release the permit before delivering so a caller never
+                // observes a still-held permit after the failure response.
+                drop(permit);
+                if !supervisor_abandoned.load(Ordering::Acquire) {
+                    // A failed send only means the caller timed out while the
+                    // cleanup above ran; the timeout response it already
+                    // returned covers this attempt.
+                    let _ = outcome_tx.send(Err(error));
+                }
+            }
+        }
+    });
+    match tokio::time::timeout(ACP_CONTROL_OP_TIMEOUT, outcome_rx).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => Err(AcpControlError::SupervisorFailed(HermesError::Io(
+            std::io::Error::other("ACP session creation supervisor ended without a verdict"),
+        ))),
+        Err(_) => {
+            abandoned.store(true, Ordering::Release);
+            Err(AcpControlError::TimedOut)
+        }
+    }
+}
+
 async fn cancel_session_blocking(
     agent: &Arc<dyn GatewayAgent>,
     controls: &Arc<TurnControls>,
+    cancel_slots: &CancelSlots,
     session_id: &SessionId,
-) -> HermesResult<bool> {
+) -> Result<bool, AcpControlError> {
+    // Signal the running turn before waiting for a blocking worker slot or the
+    // backend's lineage stop, so latency in `stop_session` cannot delay a
+    // cancellation that is already live.
+    let _ = controls.cancel(session_id);
+    let permit = Arc::clone(cancel_slots)
+        .try_acquire_owned()
+        .map_err(|_| AcpControlError::Busy)?;
     let agent = Arc::clone(agent);
     let controls = Arc::clone(controls);
     let session_id = session_id.clone();
-    tokio::task::spawn_blocking(move || cancel_session(&agent, &controls, &session_id))
-        .await
-        .map_err(|error| {
-            HermesError::Io(std::io::Error::other(format!(
-                "ACP cancellation task failed: {error}"
-            )))
-        })?
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        cancel_session(&agent, &controls, &session_id).map_err(AcpControlError::Backend)
+    })
+    .await
+    .map_err(|error| {
+        AcpControlError::Backend(HermesError::Io(std::io::Error::other(format!(
+            "ACP cancellation task failed: {error}"
+        ))))
+    })?
 }
 
 async fn cancel_active_sessions_on_shutdown(
     agent: &Arc<dyn GatewayAgent>,
     controls: &Arc<TurnControls>,
+    cancel_slots: &CancelSlots,
     pending: Vec<SessionId>,
+    secrets: Option<&SecretScope>,
 ) {
     if pending.is_empty() {
         return;
     }
     let mut cancels = JoinSet::new();
     for session_id in pending {
+        let _ = controls.cancel(&session_id);
         let agent = Arc::clone(agent);
         let controls = Arc::clone(controls);
+        let cancel_slots = Arc::clone(cancel_slots);
+        let secrets = secrets.cloned();
         cancels.spawn(async move {
-            if let Err(error) = cancel_session_blocking(&agent, &controls, &session_id).await {
+            if let Err(error) =
+                cancel_session_blocking(&agent, &controls, &cancel_slots, &session_id).await
+            {
+                let error = acp_control_error_text(&error, secrets.as_ref());
                 tracing::warn!(%error, session_id = %session_id, "ACP EOF session cancellation failed");
             }
         });
@@ -352,10 +680,24 @@ async fn send_outgoing(outgoing: &mpsc::Sender<Value>, message: Value, timeout: 
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn send_updates(
+    outgoing: &mpsc::Sender<Value>,
+    notifications: Vec<Value>,
+    timeout: Duration,
+) -> bool {
+    for notification in notifications {
+        if !send_outgoing(outgoing, notification, timeout).await {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_prompt_task(
     agent: Arc<dyn GatewayAgent>,
     controls: Arc<TurnControls>,
+    cancel_slots: CancelSlots,
     session_id: SessionId,
     prompt: String,
     prebooked: (
@@ -363,6 +705,7 @@ async fn run_prompt_task(
         crate::server::ActiveTurn,
     ),
     request_id: Value,
+    has_response_id: bool,
     outgoing: mpsc::Sender<Value>,
     task_secrets: Option<Arc<SecretScope>>,
     active_guard: ActiveSessionGuard,
@@ -372,6 +715,7 @@ async fn run_prompt_task(
     let (events_tx, mut events_rx) =
         mpsc::channel::<AgentEvent>(crate::server::TURN_EVENT_CHANNEL_CAPACITY);
     let mut reply_stream = ReplySegmentTracker::default();
+    let mut updates = AcpSessionUpdates::new(task_secrets.as_deref());
     let reply_prefix = uuid::Uuid::new_v4().to_string();
     let mut events_closed = false;
     let mut writer_stalled = false;
@@ -390,9 +734,14 @@ async fn run_prompt_task(
                 event = events_rx.recv(), if !events_closed => {
                     match event {
                         Some(event) => {
-                            if let Some(notification) = session_update(&session_id, &event, &mut reply_stream, &reply_prefix)
-                                && !send_outgoing(&outgoing, notification, send_timeout).await
-                            {
+                            let notifications = updates.push(
+                                &session_id,
+                                &event,
+                                &mut reply_stream,
+                                &reply_prefix,
+                                task_secrets.as_deref(),
+                            );
+                            if !send_updates(&outgoing, notifications, send_timeout).await {
                                 writer_stalled = true;
                                 let _ = controls.cancel(&session_id);
                                 break Err(HermesError::Cancelled(
@@ -411,25 +760,40 @@ async fn run_prompt_task(
         if !outgoing.is_closed()
             && let Ok(Err(error)) = tokio::time::timeout(
                 ACP_EOF_CANCEL_TIMEOUT,
-                cancel_session_blocking(&task_agent, &controls, &session_id),
+                cancel_session_blocking(&task_agent, &controls, &cancel_slots, &session_id),
             )
             .await
         {
+            let error = acp_control_error_text(&error, task_secrets.as_deref());
             tracing::warn!(%error, session_id = %session_id, "ACP stalled-writer cancellation failed");
         }
         return;
     }
-    drop(active_guard);
     while let Ok(event) = events_rx.try_recv() {
-        if let Some(notification) =
-            session_update(&session_id, &event, &mut reply_stream, &reply_prefix)
-            && !send_outgoing(&outgoing, notification, send_timeout).await
-        {
+        let notifications = updates.push(
+            &session_id,
+            &event,
+            &mut reply_stream,
+            &reply_prefix,
+            task_secrets.as_deref(),
+        );
+        if !send_updates(&outgoing, notifications, send_timeout).await {
             writer_stalled = true;
             break;
         }
     }
     if !writer_stalled {
+        let notifications = updates.finish(
+            &session_id,
+            &mut reply_stream,
+            &reply_prefix,
+            task_secrets.as_deref(),
+        );
+        if !send_updates(&outgoing, notifications, send_timeout).await {
+            writer_stalled = true;
+        }
+    }
+    if !writer_stalled && has_response_id {
         let response = match result {
             Ok(_) => rpc_result(request_id, json!({ "stopReason": "end_turn" })),
             Err(HermesError::Cancelled(_)) => {
@@ -445,17 +809,21 @@ async fn run_prompt_task(
         };
         let _ = send_outgoing(&outgoing, response, send_timeout).await;
     }
+    drop(active_guard);
 }
 
 type AcpError = (i64, &'static str);
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_request(
     value: &Value,
     agent: &Arc<dyn GatewayAgent>,
     sessions: &Arc<Mutex<HashSet<SessionId>>>,
+    pending_sessions: &PendingSessions,
     active_sessions: &ActiveSessions,
     controls: &Arc<TurnControls>,
+    control_slots: &ControlSlots,
+    cancel_slots: &CancelSlots,
     outgoing: &mpsc::Sender<Value>,
     secrets: Option<&Arc<SecretScope>>,
     tasks: &mut JoinSet<()>,
@@ -463,33 +831,88 @@ async fn handle_request(
 ) -> Option<Value> {
     let secret_ref = secrets.map(Arc::as_ref);
     let id = value.get("id").cloned();
+    if let Some(id) = id.as_ref()
+        && !matches!(id, Value::Null | Value::Number(_) | Value::String(_))
+    {
+        return Some(rpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request",
+            Some(json!("id must be null, a number, or a string")),
+            secret_ref,
+        ));
+    }
+    if let Some(Value::String(id_text)) = id.as_ref() {
+        let redacted_id = Redactor::redact_text(id_text, secret_ref);
+        if redacted_id.as_str() != id_text.as_str() {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request",
+                Some(json!("id must not contain secrets")),
+                secret_ref,
+            ));
+        }
+    }
     let response_id = id.clone().unwrap_or(Value::Null);
     let has_response_id = id.is_some();
 
     if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return has_response_id.then(|| {
-            rpc_error(
-                response_id,
-                -32600,
-                "Invalid Request",
-                Some(json!("jsonrpc must be '2.0'")),
-                secret_ref,
-            )
-        });
+        return Some(rpc_error(
+            response_id,
+            -32600,
+            "Invalid Request",
+            Some(json!("jsonrpc must be '2.0'")),
+            secret_ref,
+        ));
     }
     let Some(method) = value.get("method").and_then(Value::as_str) else {
-        return has_response_id
-            .then(|| rpc_error(response_id, -32600, "Invalid Request", None, secret_ref));
+        return Some(rpc_error(
+            response_id,
+            -32600,
+            "Invalid Request",
+            None,
+            secret_ref,
+        ));
     };
     let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
 
     match method {
         "initialize" => {
+            if let Some(params) = value.get("params")
+                && !params.is_null()
+                && !params.is_object()
+            {
+                return has_response_id.then(|| {
+                    rpc_error(
+                        response_id,
+                        -32602,
+                        "params must be a JSON object",
+                        None,
+                        secret_ref,
+                    )
+                });
+            }
             *initialized = true;
-            Some(rpc_result(response_id, initialize_result()))
+            has_response_id.then(|| rpc_result(response_id, initialize_result()))
         }
         "session/new" => {
-            Some(handle_new_session(agent, sessions, *initialized, response_id, secret_ref).await)
+            handle_new_session(
+                agent,
+                sessions,
+                pending_sessions,
+                active_sessions,
+                controls,
+                control_slots,
+                cancel_slots,
+                tasks.len(),
+                *initialized,
+                &params,
+                response_id,
+                has_response_id,
+                secrets,
+            )
+            .await
         }
         "session/prompt" => {
             handle_prompt(
@@ -497,12 +920,15 @@ async fn handle_request(
                 sessions,
                 active_sessions,
                 controls,
+                control_slots,
+                cancel_slots,
                 outgoing,
                 secrets,
                 tasks,
                 *initialized,
                 &params,
                 response_id,
+                has_response_id,
             )
             .await
         }
@@ -526,6 +952,7 @@ async fn handle_request(
         "session/set_model" => handle_set_model(
             agent,
             sessions,
+            active_sessions,
             *initialized,
             &params,
             response_id,
@@ -556,6 +983,7 @@ async fn handle_request(
                 agent,
                 sessions,
                 controls,
+                cancel_slots,
                 *initialized,
                 &params,
                 response_id,
@@ -569,6 +997,7 @@ async fn handle_request(
                 agent,
                 sessions,
                 controls,
+                cancel_slots,
                 *initialized,
                 &params,
                 response_id,
@@ -577,13 +1006,15 @@ async fn handle_request(
             )
             .await
         }
-        _ => Some(rpc_error(
-            response_id,
-            -32601,
-            "Method not found",
-            Some(json!(method)),
-            secret_ref,
-        )),
+        _ => has_response_id.then(|| {
+            rpc_error(
+                response_id,
+                -32601,
+                "Method not found",
+                Some(json!(method)),
+                secret_ref,
+            )
+        }),
     }
 }
 
@@ -608,146 +1039,474 @@ fn initialize_result() -> Value {
     })
 }
 
+const fn too_many_sessions() -> AcpError {
+    (-32029, "Too many ACP sessions")
+}
+
+fn session_capacity_data(code: i64) -> Option<Value> {
+    (code == -32029).then(|| json!(format!("maximum of {MAX_ACP_SESSIONS} sessions reached")))
+}
+
+async fn cleanup_orphaned_session(
+    agent: &Arc<dyn GatewayAgent>,
+    controls: &Arc<TurnControls>,
+    control_slots: &ControlSlots,
+    cancel_slots: &CancelSlots,
+    session_id: &SessionId,
+    secrets: Option<&SecretScope>,
+) {
+    match tokio::time::timeout(
+        ACP_SESSION_CLEANUP_TIMEOUT,
+        cancel_session_blocking(agent, controls, cancel_slots, session_id),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            let error = acp_control_error_text(&error, secrets);
+            tracing::warn!(
+                %error,
+                session_id = %session_id,
+                "ACP orphaned session cleanup failed"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                session_id = %session_id,
+                "ACP orphaned session cleanup timed out"
+            );
+        }
+    }
+    // The deletion worker is gated on a control permit so a burst of commit
+    // failures can never spawn unbounded blocking deletions. A short bounded
+    // wait absorbs transient saturation without extending the cleanup budget.
+    let permit = if let Ok(permit) = Arc::clone(control_slots).try_acquire_owned() {
+        permit
+    } else {
+        match tokio::time::timeout(
+            ACP_SESSION_CLEANUP_SLOT_WAIT,
+            Arc::clone(control_slots).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    "ACP orphaned session deletion skipped: control slots closed"
+                );
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    "ACP orphaned session deletion skipped: control workers busy"
+                );
+                return;
+            }
+        }
+    };
+    let delete_agent = Arc::clone(agent);
+    let delete_session_id = session_id.clone();
+    let deletion = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        delete_agent.delete_session_sync(&delete_session_id)
+    });
+    match tokio::time::timeout(ACP_SESSION_CLEANUP_TIMEOUT, deletion).await {
+        Ok(Ok(Ok(_))) => {}
+        Ok(Ok(Err(error))) => {
+            let error = Redactor::redact_text(&error.to_string(), secrets);
+            tracing::warn!(
+                %error,
+                session_id = %session_id,
+                "ACP orphaned session deletion failed"
+            );
+        }
+        Ok(Err(error)) => {
+            let error = Redactor::redact_text(&error.to_string(), secrets);
+            tracing::warn!(
+                %error,
+                session_id = %session_id,
+                "ACP orphaned session deletion task failed"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                session_id = %session_id,
+                "ACP orphaned session deletion timed out"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_new_session(
     agent: &Arc<dyn GatewayAgent>,
     sessions: &Arc<Mutex<HashSet<SessionId>>>,
+    pending_sessions: &PendingSessions,
+    active_sessions: &ActiveSessions,
+    controls: &Arc<TurnControls>,
+    control_slots: &ControlSlots,
+    cancel_slots: &CancelSlots,
+    tasks_len: usize,
     initialized: bool,
+    params: &Value,
     response_id: Value,
-    secrets: Option<&SecretScope>,
-) -> Value {
+    has_response_id: bool,
+    secrets: Option<&Arc<SecretScope>>,
+) -> Option<Value> {
+    let secret_ref = secrets.map(Arc::as_ref);
     if !initialized {
-        return rpc_error(response_id, -32002, "ACP is not initialized", None, secrets);
-    }
-    let session_count = match sessions.lock() {
-        Ok(guard) => guard.len(),
-        Err(_) => {
-            return rpc_error(
+        return has_response_id.then(|| {
+            rpc_error(
                 response_id,
-                -32603,
-                "Session registry is unavailable",
+                -32002,
+                "ACP is not initialized",
                 None,
-                secrets,
-            );
-        }
-    };
-    if session_count >= MAX_ACP_SESSIONS {
-        return rpc_error(
-            response_id,
-            -32029,
-            "Too many ACP sessions",
-            Some(json!(format!(
-                "maximum of {MAX_ACP_SESSIONS} sessions reached"
-            ))),
-            secrets,
-        );
+                secret_ref,
+            )
+        });
+    }
+    if let Err((code, message)) = ensure_object_params(params, &["cwd", "mcpServers"]) {
+        return has_response_id.then(|| rpc_error(response_id, code, message, None, secret_ref));
+    }
+    if let Some(cwd) = params.get("cwd")
+        && !cwd.is_null()
+        && !cwd.is_string()
+    {
+        return has_response_id.then(|| {
+            rpc_error(
+                response_id,
+                -32602,
+                "cwd must be a string",
+                None,
+                secret_ref,
+            )
+        });
+    }
+    if let Some(mcp_servers) = params.get("mcpServers")
+        && !mcp_servers.is_null()
+        && !mcp_servers.is_array()
+    {
+        return has_response_id.then(|| {
+            rpc_error(
+                response_id,
+                -32602,
+                "mcpServers must be an array",
+                None,
+                secret_ref,
+            )
+        });
     }
     let session_id = SessionId::generate();
-    if let Err(error) = agent.create_session(&session_id, "acp").await {
-        return rpc_error(
-            response_id,
-            -32603,
-            "Agent session creation failed",
-            Some(json!(error.to_string())),
-            secrets,
-        );
-    }
-    match sessions.lock() {
-        Ok(mut sessions) => {
-            if sessions.len() >= MAX_ACP_SESSIONS {
-                return rpc_error(
+    let reservation = match SessionReservation::acquire(
+        sessions,
+        active_sessions,
+        pending_sessions,
+        tasks_len,
+        session_id.clone(),
+    ) {
+        Ok(reservation) => reservation,
+        Err((code, message)) => {
+            return has_response_id.then(|| {
+                rpc_error(
                     response_id,
-                    -32029,
-                    "Too many ACP sessions",
-                    Some(json!(format!(
-                        "maximum of {MAX_ACP_SESSIONS} sessions reached"
-                    ))),
-                    secrets,
-                );
-            }
-            sessions.insert(session_id.clone());
+                    code,
+                    message,
+                    session_capacity_data(code),
+                    secret_ref,
+                )
+            });
         }
-        Err(_) => {
-            return rpc_error(
-                response_id,
-                -32603,
-                "Session registry is unavailable",
-                None,
-                secrets,
+    };
+    let abandoned = Arc::new(AtomicBool::new(false));
+    match create_session_bounded(
+        agent,
+        &session_id,
+        control_slots,
+        &abandoned,
+        CreateFailureCleanup::DeleteUncommitted,
+        secrets,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(AcpControlError::Busy) => {
+            drop(reservation);
+            let (code, message) = control_busy_error();
+            return has_response_id
+                .then(|| rpc_error(response_id, code, message, None, secret_ref));
+        }
+        Err(AcpControlError::TimedOut) => {
+            // The detached creation supervisor still owns cleanup after the
+            // inner task finishes; deleting here could run before the
+            // session exists.
+            drop(reservation);
+            return has_response_id.then(|| {
+                rpc_error(
+                    response_id,
+                    -32603,
+                    "Agent session creation timed out",
+                    None,
+                    secret_ref,
+                )
+            });
+        }
+        Err(AcpControlError::Backend(error)) => {
+            // The creation supervisor already removed any uncommitted durable
+            // state while holding its control permit.
+            drop(reservation);
+            let detail = Redactor::redact_text(&error.to_string(), secret_ref);
+            return has_response_id.then(|| {
+                rpc_error(
+                    response_id,
+                    -32603,
+                    "Agent session creation failed",
+                    Some(json!(detail)),
+                    secret_ref,
+                )
+            });
+        }
+        Err(AcpControlError::TaskFailed(error)) => {
+            // The creation supervisor joined the failed task and already
+            // removed any uncommitted durable state while holding its
+            // control permit, so no caller-side cleanup is needed here.
+            drop(reservation);
+            let detail = Redactor::redact_text(&error.to_string(), secret_ref);
+            tracing::warn!(
+                error = %detail.as_str(),
+                session_id = %session_id,
+                "ACP session creation task failed after supervisor cleanup"
             );
+            return has_response_id.then(|| {
+                rpc_error(
+                    response_id,
+                    -32603,
+                    "Agent session creation failed",
+                    Some(json!(detail)),
+                    secret_ref,
+                )
+            });
+        }
+        Err(AcpControlError::SupervisorFailed(error)) => {
+            // The supervisor itself ended without a verdict, so uncommitted
+            // state may remain; remove it here before responding.
+            drop(reservation);
+            let detail = Redactor::redact_text(&error.to_string(), secret_ref);
+            tracing::warn!(
+                error = %detail.as_str(),
+                session_id = %session_id,
+                "ACP session creation supervisor failed; cleaning up uncommitted session"
+            );
+            cleanup_orphaned_session(
+                agent,
+                controls,
+                control_slots,
+                cancel_slots,
+                &session_id,
+                secret_ref,
+            )
+            .await;
+            return has_response_id.then(|| {
+                rpc_error(
+                    response_id,
+                    -32603,
+                    "Agent session creation failed",
+                    Some(json!(detail)),
+                    secret_ref,
+                )
+            });
         }
     }
-    rpc_result(response_id, json!({ "sessionId": session_id.as_str() }))
+    if let Err((code, message)) = reservation.commit(sessions) {
+        cleanup_orphaned_session(
+            agent,
+            controls,
+            control_slots,
+            cancel_slots,
+            &session_id,
+            secret_ref,
+        )
+        .await;
+        return has_response_id.then(|| rpc_error(response_id, code, message, None, secret_ref));
+    }
+    has_response_id.then(|| rpc_result(response_id, json!({ "sessionId": session_id.as_str() })))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_prompt(
     agent: &Arc<dyn GatewayAgent>,
     sessions: &Arc<Mutex<HashSet<SessionId>>>,
     active_sessions: &ActiveSessions,
     controls: &Arc<TurnControls>,
+    control_slots: &ControlSlots,
+    cancel_slots: &CancelSlots,
     outgoing: &mpsc::Sender<Value>,
     secrets: Option<&Arc<SecretScope>>,
     tasks: &mut JoinSet<()>,
     initialized: bool,
     params: &Value,
     response_id: Value,
+    has_response_id: bool,
 ) -> Option<Value> {
     let secret_ref = secrets.map(Arc::as_ref);
     if !initialized {
-        return Some(rpc_error(
-            response_id,
-            -32002,
-            "ACP is not initialized",
-            None,
-            secret_ref,
-        ));
+        return has_response_id.then(|| {
+            rpc_error(
+                response_id,
+                -32002,
+                "ACP is not initialized",
+                None,
+                secret_ref,
+            )
+        });
+    }
+    if let Err((code, message)) = ensure_object_params(params, &["sessionId", "prompt"]) {
+        return has_response_id.then(|| rpc_error(response_id, code, message, None, secret_ref));
+    }
+    if tasks.len() >= MAX_ACP_SESSIONS {
+        return has_response_id.then(|| {
+            rpc_error(
+                response_id,
+                -32029,
+                "Too many active ACP turns",
+                Some(json!(format!(
+                    "maximum of {MAX_ACP_SESSIONS} active turns reached"
+                ))),
+                secret_ref,
+            )
+        });
     }
     let session_id = match required_session(params, sessions) {
         Ok(session_id) => session_id,
         Err((code, message)) => {
-            return Some(rpc_error(response_id, code, message, None, secret_ref));
+            return has_response_id
+                .then(|| rpc_error(response_id, code, message, None, secret_ref));
         }
     };
     let prompt = match prompt_text(params) {
         Ok(prompt) => prompt,
         Err(message) => {
-            return Some(rpc_error(response_id, -32602, &message, None, secret_ref));
+            return has_response_id
+                .then(|| rpc_error(response_id, -32602, &message, None, secret_ref));
         }
     };
-    if let Err(error) = agent.create_session(&session_id, "acp").await {
-        return Some(rpc_error(
-            response_id,
-            -32603,
-            "Agent session persistence failed",
-            Some(json!(error.to_string())),
-            secret_ref,
-        ));
+    let already_active = match active_sessions.lock() {
+        Ok(active) => active.contains_key(&session_id),
+        Err(_) => {
+            return has_response_id.then(|| {
+                rpc_error(
+                    response_id,
+                    -32603,
+                    "Session registry is unavailable",
+                    None,
+                    secret_ref,
+                )
+            });
+        }
+    };
+    if already_active {
+        return has_response_id.then(|| {
+            rpc_error(
+                response_id,
+                -32009,
+                "Session already has an active turn",
+                None,
+                secret_ref,
+            )
+        });
+    }
+    let abandoned = Arc::new(AtomicBool::new(false));
+    match create_session_bounded(
+        agent,
+        &session_id,
+        control_slots,
+        &abandoned,
+        CreateFailureCleanup::None,
+        secrets,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(AcpControlError::Busy) => {
+            let (code, message) = control_busy_error();
+            return has_response_id
+                .then(|| rpc_error(response_id, code, message, None, secret_ref));
+        }
+        Err(AcpControlError::TimedOut) => {
+            // The session stays owned: a transient persistence timeout must
+            // never erase an established session or its transcript.
+            return has_response_id.then(|| {
+                rpc_error(
+                    response_id,
+                    -32603,
+                    "Agent session persistence timed out",
+                    None,
+                    secret_ref,
+                )
+            });
+        }
+        Err(
+            AcpControlError::Backend(error)
+            | AcpControlError::TaskFailed(error)
+            | AcpControlError::SupervisorFailed(error),
+        ) => {
+            // The session stays owned: a transient persistence failure, a
+            // crashed persistence task, or a failed supervisor must never
+            // erase an established session or its transcript.
+            let detail = Redactor::redact_text(&error.to_string(), secret_ref);
+            return has_response_id.then(|| {
+                rpc_error(
+                    response_id,
+                    -32603,
+                    "Agent session persistence failed",
+                    Some(json!(detail)),
+                    secret_ref,
+                )
+            });
+        }
     }
     let prebooked = match controls.begin(session_id.clone()) {
         Ok(pair) => pair,
+        Err(HermesError::Validation(_)) => {
+            return has_response_id.then(|| {
+                rpc_error(
+                    response_id,
+                    -32009,
+                    "Session already has an active turn",
+                    None,
+                    secret_ref,
+                )
+            });
+        }
         Err(error) => {
-            return Some(rpc_error(
-                response_id,
-                -32603,
-                "Agent turn failed",
-                Some(json!(error.to_string())),
-                secret_ref,
-            ));
+            return has_response_id.then(|| {
+                rpc_error(
+                    response_id,
+                    -32603,
+                    "Agent turn failed",
+                    Some(json!(error.to_string())),
+                    secret_ref,
+                )
+            });
         }
     };
     let request_id = response_id.clone();
     let agent = Arc::clone(agent);
     let controls = Arc::clone(controls);
+    let cancel_slots = Arc::clone(cancel_slots);
     let outgoing = outgoing.clone();
     let task_secrets = secrets.cloned();
     let active_guard = ActiveSessionGuard::acquire(active_sessions, session_id.clone());
     tasks.spawn(run_prompt_task(
         agent,
         controls,
+        cancel_slots,
         session_id,
         prompt,
         prebooked,
         request_id,
+        has_response_id,
         outgoing,
         task_secrets,
         active_guard,
@@ -761,6 +1520,7 @@ async fn handle_cancel(
     agent: &Arc<dyn GatewayAgent>,
     sessions: &Arc<Mutex<HashSet<SessionId>>>,
     controls: &Arc<TurnControls>,
+    cancel_slots: &CancelSlots,
     initialized: bool,
     params: &Value,
     response_id: Value,
@@ -770,6 +1530,9 @@ async fn handle_cancel(
     if !initialized {
         return has_response_id
             .then(|| rpc_error(response_id, -32002, "ACP is not initialized", None, secrets));
+    }
+    if let Err((code, message)) = ensure_object_params(params, &["sessionId"]) {
+        return has_response_id.then(|| rpc_error(response_id, code, message, None, secrets));
     }
     let session_id = match required_session(params, sessions) {
         Ok(session_id) => session_id,
@@ -777,30 +1540,64 @@ async fn handle_cancel(
             return has_response_id.then(|| rpc_error(response_id, code, message, None, secrets));
         }
     };
-    if let Err(error) = cancel_session_blocking(agent, controls, &session_id).await {
-        return has_response_id.then(|| {
-            rpc_error(
-                response_id,
-                -32603,
-                "Agent session cancellation failed",
-                Some(json!(error.to_string())),
-                secrets,
-            )
-        });
+    match tokio::time::timeout(
+        ACP_CONTROL_OP_TIMEOUT,
+        cancel_session_blocking(agent, controls, cancel_slots, &session_id),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(AcpControlError::Busy)) => {
+            let (code, message) = control_busy_error();
+            return has_response_id.then(|| rpc_error(response_id, code, message, None, secrets));
+        }
+        Ok(Err(error)) => {
+            return has_response_id.then(|| {
+                rpc_error(
+                    response_id,
+                    -32603,
+                    "Agent session cancellation failed",
+                    Some(json!(acp_control_error_text(&error, secrets))),
+                    secrets,
+                )
+            });
+        }
+        Err(_) => {
+            return has_response_id.then(|| {
+                rpc_error(
+                    response_id,
+                    -32603,
+                    "Agent session cancellation timed out",
+                    None,
+                    secrets,
+                )
+            });
+        }
     }
     has_response_id.then(|| rpc_result(response_id, json!({})))
 }
 
+fn remove_owned_session(
+    sessions: &Arc<Mutex<HashSet<SessionId>>>,
+    session_id: &SessionId,
+) -> Result<bool, AcpError> {
+    let mut registry = sessions
+        .lock()
+        .map_err(|_| (-32603, "Session registry is unavailable"))?;
+    Ok(registry.remove(session_id))
+}
+
 /// Handle `session/close`, which is idempotent for unknown session IDs.
 ///
-/// A session is only cancelled when this connection owns it: ownership is
-/// proven by removing the ID from the connection registry, and that registry
-/// lock is released before the cancellation await.
+/// A session is only cancelled when this connection owns it. Ownership is
+/// checked before cancellation and released only after the cancellation slot
+/// was acquired, so a `Busy` retry can still restore durable lineage stopping.
 #[allow(clippy::too_many_arguments)]
 async fn handle_close(
     agent: &Arc<dyn GatewayAgent>,
     sessions: &Arc<Mutex<HashSet<SessionId>>>,
     controls: &Arc<TurnControls>,
+    cancel_slots: &CancelSlots,
     initialized: bool,
     params: &Value,
     response_id: Value,
@@ -810,6 +1607,11 @@ async fn handle_close(
     if !initialized {
         return has_response_id
             .then(|| rpc_error(response_id, -32002, "ACP is not initialized", None, secrets));
+    }
+    if params.is_object()
+        && let Err((code, message)) = ensure_object_params(params, &["sessionId"])
+    {
+        return has_response_id.then(|| rpc_error(response_id, code, message, None, secrets));
     }
     let session_id = match required_session_id(params) {
         Ok(session_id) => session_id,
@@ -818,7 +1620,7 @@ async fn handle_close(
         }
     };
     let owned = {
-        let Ok(mut registry) = sessions.lock() else {
+        let Ok(registry) = sessions.lock() else {
             return has_response_id.then(|| {
                 rpc_error(
                     response_id,
@@ -829,23 +1631,52 @@ async fn handle_close(
                 )
             });
         };
-        registry.remove(&session_id)
+        registry.contains(&session_id)
     };
-    if owned && let Err(error) = cancel_session_blocking(agent, controls, &session_id).await {
-        // Closing is best-effort and idempotent: the registry entry is already
-        // gone, so report success while recording the cancellation failure.
-        tracing::warn!(
-            %error,
-            session_id = %session_id,
-            "ACP session close cancellation failed"
-        );
+    if owned {
+        match tokio::time::timeout(
+            ACP_CONTROL_OP_TIMEOUT,
+            cancel_session_blocking(agent, controls, cancel_slots, &session_id),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(AcpControlError::Busy)) => {
+                // Keep ownership so the client's retry can durably stop the
+                // lineage once a cancellation slot is available.
+                let (code, message) = control_busy_error();
+                return has_response_id
+                    .then(|| rpc_error(response_id, code, message, None, secrets));
+            }
+            Ok(Err(error)) => {
+                // The cancellation slot was acquired; closing is best-effort
+                // and idempotent, so record the failure but release ownership.
+                let error = acp_control_error_text(&error, secrets);
+                tracing::warn!(
+                    %error,
+                    session_id = %session_id,
+                    "ACP session close cancellation failed"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    "ACP session close cancellation timed out"
+                );
+            }
+        }
+        if let Err((code, message)) = remove_owned_session(sessions, &session_id) {
+            return has_response_id.then(|| rpc_error(response_id, code, message, None, secrets));
+        }
     }
     has_response_id.then(|| rpc_result(response_id, json!({})))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_set_model(
     agent: &Arc<dyn GatewayAgent>,
     sessions: &Arc<Mutex<HashSet<SessionId>>>,
+    active_sessions: &ActiveSessions,
     initialized: bool,
     params: &Value,
     response_id: Value,
@@ -861,6 +1692,15 @@ fn handle_set_model(
             .and_then(Value::as_str)
             .ok_or((-32602, "modelId is required"))?;
         let model_id = validate_acp_model_id(raw_id).map_err(|message| (-32602, message))?;
+        let has_active_turn = {
+            let guard = active_sessions
+                .lock()
+                .map_err(|_| (-32603, "Session registry is unavailable"))?;
+            !guard.is_empty()
+        };
+        if has_active_turn {
+            return Err((-32009, "Model switch conflicts with active turn"));
+        }
         agent.set_model(&model_id).map_err(|error| match error {
             HermesError::Validation(_) => (-32602, "Invalid or unsupported modelId"),
             HermesError::Conflict(_) => (-32009, "Model switch conflict"),
@@ -1134,43 +1974,409 @@ fn prompt_text(params: &Value) -> Result<String, String> {
     Ok(text)
 }
 
-fn session_update(
+const ACP_BUILTIN_SECRET_TRIGGERS: &[&str] = &[
+    "-----begin ",
+    "sk-",
+    "aizasy",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "akia",
+    "xox",
+    "sk_live_",
+    "rk_live_",
+    "glpat-",
+    "npm_",
+    "hf_",
+    "eyj",
+    "bearer",
+];
+
+const ACP_ASSIGNMENT_SECRET_TRIGGERS: &[&str] = &[
+    "aws_secret_access_key",
+    "private_key",
+    "private-key",
+    "access_key",
+    "access-key",
+    "api_key",
+    "api-key",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "credential",
+    "cookie",
+    "key",
+    "pass",
+    "pw",
+];
+
+const ACP_AUTH_SECRET_TRIGGERS: &[&str] = &["authorization:", "bearer", "basic"];
+
+fn incomplete_pem_block_start(pending: &str) -> Option<usize> {
+    let mut search = 0;
+    while let Some(relative_begin) = pending[search..].find("-----BEGIN ") {
+        let begin = search + relative_begin;
+        let block = &pending[begin..];
+        let mut cursor = 0;
+        let mut closed = false;
+        while let Some(relative_end) = block[cursor..].find("-----END ") {
+            let end = cursor + relative_end;
+            if block[end + "-----END ".len()..].contains("-----") {
+                closed = true;
+                break;
+            }
+            cursor = end + "-----END ".len();
+        }
+        if !closed {
+            return Some(begin);
+        }
+        search = begin + "-----BEGIN ".len();
+    }
+    None
+}
+
+fn unterminated_value_tail(value: &str) -> bool {
+    let value = value.trim_start();
+    let Some(quote) = value
+        .chars()
+        .next()
+        .filter(|character| matches!(character, '"' | '\''))
+    else {
+        return value.is_empty() || !value.chars().next_back().is_some_and(char::is_whitespace);
+    };
+    let mut escaped = false;
+    for character in value.chars().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == quote {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_telegram_token_prefix(token: &str) -> bool {
+    let Some((prefix, suffix)) = token.split_once(':') else {
+        return false;
+    };
+    (8..=12).contains(&prefix.len())
+        && prefix.bytes().all(|byte| byte.is_ascii_digit())
+        && (suffix.starts_with("AA") || "AA".starts_with(suffix))
+}
+
+fn token_contains_secret_trigger(lowercase: &str) -> bool {
+    ACP_BUILTIN_SECRET_TRIGGERS
+        .iter()
+        .chain(ACP_ASSIGNMENT_SECRET_TRIGGERS)
+        .chain(ACP_AUTH_SECRET_TRIGGERS)
+        .any(|trigger| lowercase.contains(trigger))
+}
+
+fn token_is_secret_trigger_prefix(lowercase: &str) -> bool {
+    ACP_BUILTIN_SECRET_TRIGGERS
+        .iter()
+        .chain(ACP_ASSIGNMENT_SECRET_TRIGGERS)
+        .chain(ACP_AUTH_SECRET_TRIGGERS)
+        .any(|trigger| trigger.starts_with(lowercase))
+}
+
+fn token_may_extend_secret(token: &str) -> bool {
+    let lowercase = token.to_ascii_lowercase();
+    if token_contains_secret_trigger(&lowercase) || token_is_secret_trigger_prefix(&lowercase) {
+        return true;
+    }
+    let search_start = lowercase.len().saturating_sub(MAX_ACP_SECRET_TRIGGER_BYTES);
+    lowercase
+        .char_indices()
+        .filter(|(index, _)| *index >= search_start)
+        .any(|(index, _)| {
+            let suffix = &lowercase[index..];
+            suffix.len() >= 2 && token_is_secret_trigger_prefix(suffix)
+        })
+}
+
+fn acp_secret_tail_start(pending: &str) -> Option<usize> {
+    if let Some(start) = incomplete_pem_block_start(pending) {
+        return Some(start);
+    }
+    let token_start = pending
+        .char_indices()
+        .rev()
+        .find_map(|(index, character)| {
+            character
+                .is_whitespace()
+                .then_some(index + character.len_utf8())
+        })
+        .unwrap_or(0);
+    let token = &pending[token_start..];
+    if !token.is_empty() && (token_may_extend_secret(token) || has_telegram_token_prefix(token)) {
+        return Some(token_start);
+    }
+
+    let line_start = pending.rfind('\n').map_or(0, |index| index + 1);
+    let line = pending[line_start..].to_ascii_lowercase();
+    let mut tail_start = None;
+    for trigger in ACP_AUTH_SECRET_TRIGGERS {
+        let Some(offset) = line.rfind(trigger) else {
+            continue;
+        };
+        if !unterminated_value_tail(&line[offset + trigger.len()..]) {
+            continue;
+        }
+        tail_start = Some(tail_start.map_or(line_start + offset, |current: usize| {
+            current.min(line_start + offset)
+        }));
+    }
+    for trigger in ACP_ASSIGNMENT_SECRET_TRIGGERS {
+        let Some(offset) = line.rfind(trigger) else {
+            continue;
+        };
+        let after = &line[offset + trigger.len()..];
+        let Some(separator) = after.find([':', '=']) else {
+            continue;
+        };
+        if !unterminated_value_tail(&after[separator + 1..]) {
+            continue;
+        }
+        tail_start = Some(tail_start.map_or(line_start + offset, |current: usize| {
+            current.min(line_start + offset)
+        }));
+    }
+    tail_start
+}
+
+struct AcpDeltaRedactor {
+    pending: String,
+    overlap: usize,
+    overflowed: bool,
+}
+
+impl AcpDeltaRedactor {
+    fn new(secrets: Option<&SecretScope>) -> Self {
+        let overlap = secrets.map_or(MIN_ACP_DELTA_OVERLAP_BYTES, |scope| {
+            scope
+                .max_secret_len()
+                .clamp(MIN_ACP_DELTA_OVERLAP_BYTES, MAX_ACP_DELTA_OVERLAP_BYTES)
+        });
+        Self {
+            pending: String::new(),
+            overlap,
+            overflowed: false,
+        }
+    }
+
+    fn push(&mut self, delta: &str, secrets: Option<&SecretScope>) -> Option<String> {
+        if delta.is_empty() || self.overflowed {
+            return None;
+        }
+        self.pending.push_str(delta);
+        // Replace every complete credential before choosing a split point. A
+        // complete match can otherwise be cut into frames that individually no
+        // longer resemble a secret.
+        let redacted = Redactor::redact_text(&self.pending, secrets);
+        if redacted != self.pending {
+            self.pending = redacted;
+        }
+        // Always retain a full overlap so an incomplete credential split across
+        // deltas remains inspectable, and never cut a multi-byte character.
+        let mut split = self
+            .pending
+            .floor_char_boundary(self.pending.len().saturating_sub(self.overlap));
+        if let Some(secrets) = secrets {
+            split = secrets.clamp_split_for_secrets(&self.pending, split);
+        }
+        if let Some(tail_start) = acp_secret_tail_start(&self.pending) {
+            split = split.min(tail_start);
+        }
+        if self.pending.len() > MAX_ACP_DELTA_BUFFER_BYTES
+            && (split == 0 || self.pending.len().saturating_sub(split) > MAX_ACP_DELTA_BUFFER_BYTES)
+        {
+            // No safe bounded prefix exists. Drop the unsafe bytes and suppress
+            // the rest of this segment instead of emitting raw secret material.
+            self.pending.clear();
+            self.overflowed = true;
+            return Some("[REDACTED]".to_owned());
+        }
+        if split == 0 {
+            return None;
+        }
+        let split = self.pending.floor_char_boundary(split);
+        if split == 0 {
+            return None;
+        }
+        let tail = self.pending.split_off(split);
+        let head = std::mem::replace(&mut self.pending, tail);
+        let redacted = Redactor::redact_text(&head, secrets);
+        (!redacted.is_empty()).then_some(redacted)
+    }
+
+    fn finish(&mut self, secrets: Option<&SecretScope>) -> Option<String> {
+        let pending = std::mem::take(&mut self.pending);
+        if std::mem::take(&mut self.overflowed) {
+            return None;
+        }
+        if pending.is_empty() {
+            None
+        } else {
+            let redacted = Redactor::redact_text(&pending, secrets);
+            (!redacted.is_empty()).then_some(redacted)
+        }
+    }
+}
+
+struct AcpSessionUpdates {
+    text: AcpDeltaRedactor,
+    reasoning: AcpDeltaRedactor,
+}
+
+impl AcpSessionUpdates {
+    fn new(secrets: Option<&SecretScope>) -> Self {
+        Self {
+            text: AcpDeltaRedactor::new(secrets),
+            reasoning: AcpDeltaRedactor::new(secrets),
+        }
+    }
+
+    fn push(
+        &mut self,
+        session_id: &SessionId,
+        event: &AgentEvent,
+        stream: &mut ReplySegmentTracker,
+        reply_prefix: &str,
+        secrets: Option<&SecretScope>,
+    ) -> Vec<Value> {
+        let mut notifications = Vec::new();
+        match event {
+            AgentEvent::TextDelta { delta } => {
+                if let Some(reasoning) = self.flush_reasoning(session_id, secrets) {
+                    notifications.push(reasoning);
+                }
+                if let Some(text) = self.text.push(delta, secrets) {
+                    notifications.push(text_notification(session_id, &text, stream, reply_prefix));
+                }
+            }
+            AgentEvent::ReasoningDelta { delta } => {
+                if let Some(text) = self.flush_text(session_id, stream, reply_prefix, secrets) {
+                    notifications.push(text);
+                }
+                if let Some(reasoning) = self.reasoning.push(delta, secrets) {
+                    notifications.push(reasoning_notification(session_id, &reasoning));
+                }
+            }
+            AgentEvent::ReplySegmentSealed { next_segment, .. } => {
+                if let Some(text) = self.flush_text(session_id, stream, reply_prefix, secrets) {
+                    notifications.push(text);
+                }
+                if let Some(reasoning) = self.flush_reasoning(session_id, secrets) {
+                    notifications.push(reasoning);
+                }
+                if let Some(sealed) = stream.seal_before_follow_up(*next_segment) {
+                    notifications.push(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id.as_str(),
+                            "update": {
+                                "sessionUpdate": "agent_message_complete",
+                                "messageId": format!("{reply_prefix}-reply-{}", sealed.sealed_segment),
+                                "segment": sealed.sealed_segment,
+                                "nextSegment": sealed.next_segment
+                            }
+                        }
+                    }));
+                }
+            }
+            _ => {
+                if let Some(text) = self.flush_text(session_id, stream, reply_prefix, secrets) {
+                    notifications.push(text);
+                }
+                if let Some(reasoning) = self.flush_reasoning(session_id, secrets) {
+                    notifications.push(reasoning);
+                }
+            }
+        }
+        notifications
+    }
+
+    fn finish(
+        &mut self,
+        session_id: &SessionId,
+        stream: &mut ReplySegmentTracker,
+        reply_prefix: &str,
+        secrets: Option<&SecretScope>,
+    ) -> Vec<Value> {
+        let mut notifications = Vec::new();
+        if let Some(text) = self.flush_text(session_id, stream, reply_prefix, secrets) {
+            notifications.push(text);
+        }
+        if let Some(reasoning) = self.flush_reasoning(session_id, secrets) {
+            notifications.push(reasoning);
+        }
+        notifications
+    }
+
+    fn flush_text(
+        &mut self,
+        session_id: &SessionId,
+        stream: &mut ReplySegmentTracker,
+        reply_prefix: &str,
+        secrets: Option<&SecretScope>,
+    ) -> Option<Value> {
+        let text = self.text.finish(secrets)?;
+        Some(text_notification(session_id, &text, stream, reply_prefix))
+    }
+
+    fn flush_reasoning(
+        &mut self,
+        session_id: &SessionId,
+        secrets: Option<&SecretScope>,
+    ) -> Option<Value> {
+        let reasoning = self.reasoning.finish(secrets)?;
+        Some(reasoning_notification(session_id, &reasoning))
+    }
+}
+
+fn text_notification(
     session_id: &SessionId,
-    event: &AgentEvent,
+    text: &str,
     stream: &mut ReplySegmentTracker,
     reply_prefix: &str,
-) -> Option<Value> {
-    let update = match event {
-        AgentEvent::TextDelta { delta } => {
-            let streamed = stream.record_delta(delta);
-            json!({
+) -> Value {
+    let streamed = stream.record_delta(text);
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id.as_str(),
+            "update": {
                 "sessionUpdate": "agent_message_chunk",
                 "messageId": format!("{reply_prefix}-reply-{}", streamed.segment),
                 "segment": streamed.segment,
                 "offset": streamed.offset,
-                "content": { "type": "text", "text": delta }
-            })
+                "content": { "type": "text", "text": text }
+            }
         }
-        AgentEvent::ReplySegmentSealed { next_segment, .. } => {
-            let sealed = stream.seal_before_follow_up(*next_segment)?;
-            json!({
-                "sessionUpdate": "agent_message_complete",
-                "messageId": format!("{reply_prefix}-reply-{}", sealed.sealed_segment),
-                "segment": sealed.sealed_segment,
-                "nextSegment": sealed.next_segment
-            })
-        }
-        AgentEvent::ReasoningDelta { delta } => json!({
-            "sessionUpdate": "agent_thought_chunk",
-            "content": { "type": "text", "text": delta }
-        }),
-        _ => return None,
-    };
-    Some(json!({
+    })
+}
+
+fn reasoning_notification(session_id: &SessionId, reasoning: &str) -> Value {
+    json!({
         "jsonrpc": "2.0",
         "method": "session/update",
-        "params": { "sessionId": session_id.as_str(), "update": update }
-    }))
+        "params": {
+            "sessionId": session_id.as_str(),
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": reasoning }
+            }
+        }
+    })
 }
 
 async fn write_json_line<W: AsyncWrite + Unpin>(
@@ -1244,6 +2450,8 @@ fn rpc_error(
     }
     let mut map = serde_json::Map::with_capacity(3);
     map.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
+    // Ingress rejects secret-bearing string IDs before dispatch, so accepted IDs
+    // are echoed verbatim to preserve JSON-RPC correlation on success and error.
     map.insert("id".to_owned(), id);
     map.insert("error".to_owned(), error);
     Value::Object(map)
@@ -1252,7 +2460,7 @@ fn rpc_error(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::assert_is_empty, clippy::too_many_lines)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use async_trait::async_trait;
     use hermes_core::TokenUsage;
@@ -1285,6 +2493,8 @@ mod tests {
         started: Option<Arc<Notify>>,
         hold_prompt: Option<String>,
         emit_delta: Option<String>,
+        delay_cancel: bool,
+        release: Option<Arc<Notify>>,
     }
 
     impl RecordingAgent {
@@ -1299,6 +2509,8 @@ mod tests {
                 started: None,
                 hold_prompt: None,
                 emit_delta: None,
+                delay_cancel: false,
+                release: None,
             }
         }
     }
@@ -1323,6 +2535,12 @@ mod tests {
                 }
                 if let Some(started) = &self.started {
                     started.notify_one();
+                }
+                if self.delay_cancel {
+                    if let Some(release) = &self.release {
+                        release.notified().await;
+                    }
+                    return Err(HermesError::Cancelled("cancelled".to_owned()));
                 }
                 loop {
                     if *cancel.borrow() || cancel.changed().await.is_err() {
@@ -1392,8 +2610,11 @@ mod tests {
     struct AcpTestContext {
         agent: Arc<dyn GatewayAgent>,
         sessions: Arc<Mutex<HashSet<SessionId>>>,
+        pending_sessions: PendingSessions,
         active_sessions: ActiveSessions,
         controls: Arc<TurnControls>,
+        control_slots: ControlSlots,
+        cancel_slots: CancelSlots,
         outgoing: mpsc::Sender<Value>,
         outgoing_rx: mpsc::Receiver<Value>,
         tasks: JoinSet<()>,
@@ -1407,8 +2628,11 @@ mod tests {
             Self {
                 agent,
                 sessions: Arc::new(Mutex::new(HashSet::new())),
+                pending_sessions: Arc::new(Mutex::new(HashSet::new())),
                 active_sessions: Arc::new(Mutex::new(HashMap::new())),
                 controls: Arc::new(TurnControls::default()),
+                control_slots: Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS)),
+                cancel_slots: Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS)),
                 outgoing,
                 outgoing_rx,
                 tasks: JoinSet::new(),
@@ -1426,12 +2650,19 @@ mod tests {
             if let Some(id) = id {
                 request["id"] = json!(id);
             }
+            self.request_value(request).await
+        }
+
+        async fn request_value(&mut self, request: Value) -> Option<Value> {
             handle_request(
                 &request,
                 &self.agent,
                 &self.sessions,
+                &self.pending_sessions,
                 &self.active_sessions,
                 &self.controls,
+                &self.control_slots,
+                &self.cancel_slots,
                 &self.outgoing,
                 self.secrets.as_ref(),
                 &mut self.tasks,
@@ -1472,6 +2703,399 @@ mod tests {
                 content: String::new(),
                 usage: TokenUsage::default(),
             })
+        }
+    }
+
+    struct BufferedEventAgent {
+        started: Arc<Notify>,
+        delta: String,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for BufferedEventAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            if let Some(events) = events {
+                let _ = events
+                    .send(AgentEvent::TextDelta {
+                        delta: self.delta.clone(),
+                    })
+                    .await;
+            }
+            self.started.notify_one();
+            Ok(TurnOutput {
+                content: self.delta.clone(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        fn streams_events(&self) -> bool {
+            true
+        }
+    }
+
+    struct StalledControlAgent {
+        stall_create: Arc<AtomicBool>,
+        stall_cancel: Arc<AtomicBool>,
+        release_cancel: Arc<AtomicBool>,
+        cancel_finished: Arc<AtomicBool>,
+    }
+
+    impl StalledControlAgent {
+        fn new() -> Self {
+            Self {
+                stall_create: Arc::new(AtomicBool::new(false)),
+                stall_cancel: Arc::new(AtomicBool::new(false)),
+                release_cancel: Arc::new(AtomicBool::new(false)),
+                cancel_finished: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl GatewayAgent for StalledControlAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: String::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        async fn create_session(
+            &self,
+            _session_id: &SessionId,
+            _platform: &str,
+        ) -> HermesResult<()> {
+            if self.stall_create.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+
+        fn stop_session(&self, _session_id: &SessionId, _reason: &str) -> HermesResult<usize> {
+            if self.stall_cancel.load(Ordering::Acquire) {
+                while !self.release_cancel.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.cancel_finished.store(true, Ordering::Release);
+            }
+            Ok(1)
+        }
+    }
+
+    struct BlockingCreateAgent {
+        fail_create: Arc<AtomicBool>,
+        block_create: Arc<AtomicBool>,
+        release_create: Arc<AtomicBool>,
+        block_delete: Arc<AtomicBool>,
+        release_delete: Arc<AtomicBool>,
+        create_started: Arc<AtomicUsize>,
+        create_finished: Arc<AtomicUsize>,
+        stop_calls: Arc<AtomicUsize>,
+        delete_calls: Arc<AtomicUsize>,
+        cleanup_before_create_finished: Arc<AtomicBool>,
+    }
+
+    impl BlockingCreateAgent {
+        fn new() -> Self {
+            Self {
+                fail_create: Arc::new(AtomicBool::new(false)),
+                block_create: Arc::new(AtomicBool::new(false)),
+                release_create: Arc::new(AtomicBool::new(false)),
+                block_delete: Arc::new(AtomicBool::new(false)),
+                release_delete: Arc::new(AtomicBool::new(false)),
+                create_started: Arc::new(AtomicUsize::new(0)),
+                create_finished: Arc::new(AtomicUsize::new(0)),
+                stop_calls: Arc::new(AtomicUsize::new(0)),
+                delete_calls: Arc::new(AtomicUsize::new(0)),
+                cleanup_before_create_finished: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn note_cleanup(&self) {
+            if self.create_finished.load(Ordering::Acquire) == 0 {
+                self.cleanup_before_create_finished
+                    .store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Drop for BlockingCreateAgent {
+        fn drop(&mut self) {
+            self.release_create.store(true, Ordering::Release);
+            self.release_delete.store(true, Ordering::Release);
+        }
+    }
+
+    #[async_trait]
+    impl GatewayAgent for BlockingCreateAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: String::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        fn uses_blocking_create_session(&self) -> bool {
+            true
+        }
+
+        fn create_session_sync(
+            &self,
+            _session_id: &SessionId,
+            _platform: &str,
+        ) -> HermesResult<()> {
+            self.create_started.fetch_add(1, Ordering::SeqCst);
+            if self.block_create.load(Ordering::Acquire) {
+                while !self.release_create.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            self.create_finished.fetch_add(1, Ordering::SeqCst);
+            if self.fail_create.load(Ordering::Acquire) {
+                Err(HermesError::Storage(
+                    "synthetic session creation failure".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn delete_session_sync(&self, _session_id: &SessionId) -> HermesResult<bool> {
+            self.note_cleanup();
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
+            if self.block_delete.load(Ordering::Acquire) {
+                while !self.release_delete.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(true)
+        }
+
+        fn stop_session(&self, _session_id: &SessionId, _reason: &str) -> HermesResult<usize> {
+            self.note_cleanup();
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        }
+    }
+
+    struct AsyncCreateAgent {
+        fail_create: Arc<AtomicBool>,
+        stop_calls: Arc<AtomicUsize>,
+        delete_calls: Arc<AtomicUsize>,
+    }
+
+    impl AsyncCreateAgent {
+        fn new() -> Self {
+            Self {
+                fail_create: Arc::new(AtomicBool::new(false)),
+                stop_calls: Arc::new(AtomicUsize::new(0)),
+                delete_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl GatewayAgent for AsyncCreateAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: String::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        async fn create_session(
+            &self,
+            _session_id: &SessionId,
+            _platform: &str,
+        ) -> HermesResult<()> {
+            if self.fail_create.load(Ordering::Acquire) {
+                Err(HermesError::Storage(
+                    "synthetic async session creation failure".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn stop_session(&self, _session_id: &SessionId, _reason: &str) -> HermesResult<usize> {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        }
+
+        fn delete_session_sync(&self, _session_id: &SessionId) -> HermesResult<bool> {
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    /// Persists a session and then unwinds, leaving cleanup to the transport.
+    /// An optional stall holds the persist-and-panic until released, which
+    /// lets tests unwind the task only after the caller has timed out.
+    struct PanickingCreateAgent {
+        blocking: bool,
+        stall_create: Arc<AtomicBool>,
+        release_create: Arc<AtomicBool>,
+        persisted: Arc<Mutex<HashSet<SessionId>>>,
+        stopped: Arc<Mutex<Vec<SessionId>>>,
+        deleted: Arc<Mutex<Vec<SessionId>>>,
+    }
+
+    impl PanickingCreateAgent {
+        fn new(blocking: bool) -> Self {
+            Self {
+                blocking,
+                stall_create: Arc::new(AtomicBool::new(false)),
+                release_create: Arc::new(AtomicBool::new(false)),
+                persisted: Arc::new(Mutex::new(HashSet::new())),
+                stopped: Arc::new(Mutex::new(Vec::new())),
+                deleted: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn persist(&self, session_id: &SessionId) {
+            self.persisted.lock().unwrap().insert(session_id.clone());
+        }
+
+        fn wait_until_released(&self) {
+            while self.stall_create.load(Ordering::Acquire)
+                && !self.release_create.load(Ordering::Acquire)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    impl Drop for PanickingCreateAgent {
+        fn drop(&mut self) {
+            self.release_create.store(true, Ordering::Release);
+        }
+    }
+
+    #[async_trait]
+    impl GatewayAgent for PanickingCreateAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: String::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        fn uses_blocking_create_session(&self) -> bool {
+            self.blocking
+        }
+
+        async fn create_session(
+            &self,
+            session_id: &SessionId,
+            _platform: &str,
+        ) -> HermesResult<()> {
+            while self.stall_create.load(Ordering::Acquire)
+                && !self.release_create.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            self.persist(session_id);
+            panic!("synthetic session creation panic");
+        }
+
+        fn create_session_sync(&self, session_id: &SessionId, _platform: &str) -> HermesResult<()> {
+            self.wait_until_released();
+            self.persist(session_id);
+            panic!("synthetic session creation panic");
+        }
+
+        fn stop_session(&self, session_id: &SessionId, _reason: &str) -> HermesResult<usize> {
+            self.stopped.lock().unwrap().push(session_id.clone());
+            Ok(0)
+        }
+
+        fn delete_session_sync(&self, session_id: &SessionId) -> HermesResult<bool> {
+            self.deleted.lock().unwrap().push(session_id.clone());
+            Ok(true)
+        }
+    }
+
+    struct BlockingCancelAgent {
+        cancel: Mutex<Option<watch::Receiver<bool>>>,
+        stop_started: Arc<AtomicUsize>,
+        release_stop: Arc<AtomicBool>,
+        stop_finished: Arc<AtomicUsize>,
+        signal_seen: Arc<AtomicBool>,
+    }
+
+    impl BlockingCancelAgent {
+        fn new() -> Self {
+            Self {
+                cancel: Mutex::new(None),
+                stop_started: Arc::new(AtomicUsize::new(0)),
+                release_stop: Arc::new(AtomicBool::new(false)),
+                stop_finished: Arc::new(AtomicUsize::new(0)),
+                signal_seen: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl GatewayAgent for BlockingCancelAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: String::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        fn stop_session(&self, _session_id: &SessionId, _reason: &str) -> HermesResult<usize> {
+            self.stop_started.fetch_add(1, Ordering::SeqCst);
+            if self
+                .cancel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|cancel| *cancel.borrow())
+            {
+                self.signal_seen.store(true, Ordering::Release);
+            }
+            while !self.release_stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.stop_finished.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
         }
     }
 
@@ -1800,8 +3424,11 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "id": 24, "method": "session/get_mode" }),
             &context.agent,
             &context.sessions,
+            &context.pending_sessions,
             &context.active_sessions,
             &context.controls,
+            &context.control_slots,
+            &context.cancel_slots,
             &context.outgoing,
             context.secrets.as_ref(),
             &mut context.tasks,
@@ -1831,10 +3458,16 @@ mod tests {
         let failure = Arc::clone(&mock.model_failure);
         let agent: Arc<dyn GatewayAgent> = Arc::new(mock);
         let sessions = Arc::new(Mutex::new(HashSet::new()));
+        let pending_sessions: PendingSessions = Arc::new(Mutex::new(HashSet::new()));
+        let active_sessions: ActiveSessions = Arc::new(Mutex::new(HashMap::new()));
+        let controls = Arc::new(TurnControls::default());
+        let control_slots: ControlSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
+        let cancel_slots: CancelSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
         let set = |initialized, params: &Value, id: Value, respond: bool| {
             handle_set_model(
                 &agent,
                 &sessions,
+                &active_sessions,
                 initialized,
                 params,
                 id,
@@ -1894,7 +3527,23 @@ mod tests {
         assert_eq!(empty["result"]["sessions"].as_array().unwrap().len(), 0);
         let mut session_ids = Vec::new();
         for id in 7..9 {
-            let created = handle_new_session(&agent, &sessions, true, json!(id), None).await;
+            let created = handle_new_session(
+                &agent,
+                &sessions,
+                &pending_sessions,
+                &active_sessions,
+                &controls,
+                &control_slots,
+                &cancel_slots,
+                0,
+                true,
+                &json!({}),
+                json!(id),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
             session_ids.push(created["result"]["sessionId"].as_str().unwrap().to_owned());
         }
         let owned = session_ids[0].clone();
@@ -1990,6 +3639,48 @@ mod tests {
         assert!(list(true, &json!({}), Value::Null, false).is_none());
         let current = get(true, &json!({ "sessionId": owned }), json!(50), true).unwrap();
         assert_eq!(current["result"]["modelId"], "notification-model");
+    }
+
+    #[tokio::test]
+    async fn set_model_rejects_active_turn_and_succeeds_once_idle() {
+        let mut context = AcpTestContext::new(Arc::new(RecordingAgent::new()));
+        let first_session = context.initialize_and_create_session().await;
+        let second_session = context
+            .request(Some(2), "session/new", json!({}))
+            .await
+            .unwrap()["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let guard = ActiveSessionGuard::acquire(&context.active_sessions, SessionId(first_session));
+        let conflict = context
+            .request(
+                Some(10),
+                "session/set_model",
+                json!({ "sessionId": second_session, "modelId": "next-model" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict["error"]["code"], -32009, "{conflict}");
+        assert_eq!(
+            conflict["error"]["message"],
+            "Model switch conflicts with active turn"
+        );
+        assert_eq!(context.agent.current_model(), "hermes");
+
+        drop(guard);
+        let updated = context
+            .request(
+                Some(11),
+                "session/set_model",
+                json!({ "sessionId": second_session, "modelId": "next-model" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["result"]["modelId"], "next-model");
+        assert_eq!(updated["result"]["scope"], "agent");
+        assert_eq!(context.agent.current_model(), "next-model");
     }
 
     #[tokio::test]
@@ -2290,12 +3981,119 @@ mod tests {
             std::slice::from_ref(&session_id)
         );
 
+        while let Some(result) = context.tasks.join_next().await {
+            result.unwrap();
+        }
+        assert!(context.active_sessions.lock().unwrap().is_empty());
+
         let replacement = context
             .request(Some(5), "session/new", json!({}))
             .await
             .unwrap();
         assert!(replacement.get("result").is_some(), "{replacement}");
         assert_eq!(context.sessions.lock().unwrap().len(), MAX_ACP_SESSIONS);
+    }
+
+    #[tokio::test]
+    async fn closed_sessions_with_in_flight_turns_keep_the_session_cap() {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut agent = RecordingAgent::new();
+        agent.started = Some(Arc::clone(&started));
+        agent.hold_prompt = Some("park".to_owned());
+        agent.delay_cancel = true;
+        agent.release = Some(Arc::clone(&release));
+        let mut context = AcpTestContext::new(Arc::new(agent));
+        let session_id = context.initialize_and_create_session().await;
+        let session_key = SessionId(session_id.clone());
+
+        {
+            let mut registry = context.sessions.lock().unwrap();
+            for index in 0..(MAX_ACP_SESSIONS - registry.len()) {
+                registry.insert(SessionId(format!("filler-{index}")));
+            }
+        }
+        let prompt = context
+            .request(
+                Some(2),
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "park" }]
+                }),
+            )
+            .await;
+        assert!(prompt.is_none());
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+
+        let closed = context
+            .request(Some(3), "session/close", json!({ "sessionId": session_id }))
+            .await
+            .unwrap();
+        assert_eq!(closed["result"], json!({}));
+        assert_eq!(context.sessions.lock().unwrap().len(), MAX_ACP_SESSIONS - 1);
+        assert_eq!(
+            context.active_sessions.lock().unwrap().get(&session_key),
+            Some(&1)
+        );
+        assert_eq!(context.tasks.len(), 1);
+
+        let rejected = context
+            .request(Some(4), "session/new", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(rejected["error"]["code"], -32029, "{rejected}");
+
+        release.notify_one();
+        while let Some(result) = context.tasks.join_next().await {
+            result.unwrap();
+        }
+        assert!(context.active_sessions.lock().unwrap().is_empty());
+
+        let replacement = context
+            .request(Some(5), "session/new", json!({}))
+            .await
+            .unwrap();
+        assert!(replacement.get("result").is_some(), "{replacement}");
+        assert_eq!(context.sessions.lock().unwrap().len(), MAX_ACP_SESSIONS);
+    }
+
+    #[tokio::test]
+    async fn task_capacity_rejects_new_sessions_and_prompts() {
+        let mut context = AcpTestContext::new(Arc::new(RecordingAgent::new()));
+        let session_id = context.initialize_and_create_session().await;
+        for _ in 0..MAX_ACP_SESSIONS {
+            context.tasks.spawn(async {});
+        }
+        assert_eq!(context.tasks.len(), MAX_ACP_SESSIONS);
+
+        let rejected_session = context
+            .request(Some(2), "session/new", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            rejected_session["error"]["code"], -32029,
+            "{rejected_session}"
+        );
+
+        let rejected_turn = context
+            .request(
+                Some(3),
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "blocked" }]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected_turn["error"]["code"], -32029, "{rejected_turn}");
+        assert_eq!(
+            rejected_turn["error"]["message"],
+            "Too many active ACP turns"
+        );
 
         while let Some(result) = context.tasks.join_next().await {
             result.unwrap();
@@ -2439,6 +4237,47 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains(&SessionId(session_id))
+        );
+    }
+
+    #[tokio::test]
+    async fn session_close_retains_ownership_when_cancellation_slots_are_exhausted() {
+        let agent = RecordingAgent::new();
+        let stopped = Arc::clone(&agent.stopped);
+        let mut context = AcpTestContext::new(Arc::new(agent));
+        context.cancel_slots = Arc::new(Semaphore::new(1));
+        let session_id = context.initialize_and_create_session().await;
+        let session_key = SessionId(session_id.clone());
+        let held = Arc::clone(&context.cancel_slots)
+            .try_acquire_owned()
+            .unwrap();
+
+        let busy = context
+            .request(
+                Some(2),
+                "session/close",
+                json!({ "sessionId": session_id.as_str() }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(busy["error"]["code"], -32029, "{busy}");
+        assert!(context.sessions.lock().unwrap().contains(&session_key));
+        assert!(stopped.lock().unwrap().is_empty());
+
+        drop(held);
+        let closed = context
+            .request(
+                Some(3),
+                "session/close",
+                json!({ "sessionId": session_id.as_str() }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(closed["result"], json!({}));
+        assert!(!context.sessions.lock().unwrap().contains(&session_key));
+        assert_eq!(
+            stopped.lock().unwrap().as_slice(),
+            std::slice::from_ref(&session_id)
         );
     }
 
@@ -2702,10 +4541,11 @@ mod tests {
     async fn writer_stall_during_in_flight_turn_calls_stop_session() {
         let mut agent = RecordingAgent::new();
         agent.hold_prompt = Some("stall".to_owned());
-        agent.emit_delta = Some("chunk".to_owned());
+        agent.emit_delta = Some("streamed chunk ".repeat(8));
         let stopped = Arc::clone(&agent.stopped);
         let agent: Arc<dyn GatewayAgent> = Arc::new(agent);
         let controls = Arc::new(TurnControls::default());
+        let cancel_slots: CancelSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
         let active: ActiveSessions = Arc::new(Mutex::new(HashMap::new()));
         let sid = SessionId("s-stall".to_owned());
 
@@ -2721,10 +4561,12 @@ mod tests {
             run_prompt_task(
                 Arc::clone(&agent),
                 Arc::clone(&controls),
+                Arc::clone(&cancel_slots),
                 sid.clone(),
                 "stall".to_owned(),
                 prebooked,
                 json!(1),
+                true,
                 outgoing_tx,
                 None,
                 active_guard,
@@ -2756,10 +4598,12 @@ mod tests {
             run_prompt_task(
                 agent,
                 controls,
+                cancel_slots,
                 sid,
                 "stall".to_owned(),
                 prebooked,
                 json!(2),
+                true,
                 closed_tx,
                 None,
                 active_guard,
@@ -2769,5 +4613,1052 @@ mod tests {
         .await
         .unwrap();
         assert!(stopped.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_updates_redact_text_and_reasoning_deltas() {
+        let secret = "acp_stream_secret_token_4242";
+        let mut scope = SecretScope::in_memory();
+        scope.set("ACP_STREAM_SECRET", secret).unwrap();
+        let session_id = SessionId("s-stream".to_owned());
+        let mut stream = ReplySegmentTracker::default();
+        let mut updates = AcpSessionUpdates::new(Some(&scope));
+
+        let mut notifications = updates.push(
+            &session_id,
+            &AgentEvent::TextDelta {
+                delta: format!("before {secret} after"),
+            },
+            &mut stream,
+            "reply",
+            Some(&scope),
+        );
+        notifications.extend(updates.finish(&session_id, &mut stream, "reply", Some(&scope)));
+        let mut text = String::new();
+        for notification in &notifications {
+            if notification["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                && let Some(content) = notification["params"]["update"]["content"]["text"].as_str()
+            {
+                text.push_str(content);
+            }
+        }
+        assert!(text.contains("[REDACTED]"), "{text}");
+        assert!(!text.contains(secret), "{text}");
+
+        let mut notifications = updates.push(
+            &session_id,
+            &AgentEvent::ReasoningDelta {
+                delta: format!("thought {secret} tail"),
+            },
+            &mut stream,
+            "reply",
+            Some(&scope),
+        );
+        notifications.extend(updates.finish(&session_id, &mut stream, "reply", Some(&scope)));
+        let mut reasoning = String::new();
+        for notification in &notifications {
+            if notification["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+                && let Some(content) = notification["params"]["update"]["content"]["text"].as_str()
+            {
+                reasoning.push_str(content);
+            }
+        }
+        assert!(reasoning.contains("[REDACTED]"), "{reasoning}");
+        assert!(!reasoning.contains(secret), "{reasoning}");
+    }
+
+    #[tokio::test]
+    async fn split_secret_across_text_and_reasoning_deltas_is_redacted() {
+        let secret = "acp_stream_secret_token_4242";
+        let mut scope = SecretScope::in_memory();
+        scope.set("ACP_STREAM_SECRET", secret).unwrap();
+        let session_id = SessionId("s-split-stream".to_owned());
+        let mut stream = ReplySegmentTracker::default();
+        let mut updates = AcpSessionUpdates::new(Some(&scope));
+        let mut notifications = Vec::new();
+
+        for delta in ["hello ", "acp_stream_secret_", "token_4242", " world"] {
+            notifications.extend(updates.push(
+                &session_id,
+                &AgentEvent::TextDelta {
+                    delta: delta.to_owned(),
+                },
+                &mut stream,
+                "reply",
+                Some(&scope),
+            ));
+        }
+        notifications.extend(updates.finish(&session_id, &mut stream, "reply", Some(&scope)));
+
+        for delta in ["thought ", "acp_stream_secret_", "token_4242", " tail"] {
+            notifications.extend(updates.push(
+                &session_id,
+                &AgentEvent::ReasoningDelta {
+                    delta: delta.to_owned(),
+                },
+                &mut stream,
+                "reply",
+                Some(&scope),
+            ));
+        }
+        notifications.extend(updates.finish(&session_id, &mut stream, "reply", Some(&scope)));
+
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        for notification in &notifications {
+            let Some(content) = notification["params"]["update"]["content"]["text"].as_str() else {
+                continue;
+            };
+            if notification["params"]["update"]["sessionUpdate"] == "agent_message_chunk" {
+                text.push_str(content);
+            } else if notification["params"]["update"]["sessionUpdate"] == "agent_thought_chunk" {
+                reasoning.push_str(content);
+            }
+        }
+
+        assert_eq!(text, "hello [REDACTED] world");
+        assert_eq!(reasoning, "thought [REDACTED] tail");
+        for streamed in [&text, &reasoning] {
+            assert!(!streamed.contains(secret), "{streamed}");
+            assert!(!streamed.contains("acp_stream_secret"), "{streamed}");
+            assert!(streamed.contains("[REDACTED]"), "{streamed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn split_builtin_assignment_secret_is_redacted() {
+        let secret = "synthetic_value";
+        let session_id = SessionId("s-split-assignment".to_owned());
+        let mut stream = ReplySegmentTracker::default();
+        let mut updates = AcpSessionUpdates::new(None);
+        let mut notifications = Vec::new();
+
+        for delta in ["api_key", ": ", secret, " done"] {
+            notifications.extend(updates.push(
+                &session_id,
+                &AgentEvent::TextDelta {
+                    delta: delta.to_owned(),
+                },
+                &mut stream,
+                "reply",
+                None,
+            ));
+        }
+        notifications.extend(updates.finish(&session_id, &mut stream, "reply", None));
+
+        let text = notifications
+            .iter()
+            .filter_map(|notification| notification["params"]["update"]["content"]["text"].as_str())
+            .collect::<String>();
+        assert_eq!(text, "api_key: [REDACTED] done");
+        assert!(!text.contains(secret), "{text}");
+    }
+
+    fn redacted_delta_stream(chunks: &[&str], secrets: Option<&SecretScope>) -> String {
+        let mut redactor = AcpDeltaRedactor::new(secrets);
+        let mut output = String::new();
+        for chunk in chunks {
+            if let Some(part) = redactor.push(chunk, secrets) {
+                output.push_str(&part);
+            }
+        }
+        if let Some(part) = redactor.finish(secrets) {
+            output.push_str(&part);
+        }
+        output
+    }
+
+    #[test]
+    fn complete_builtin_secrets_are_never_split_across_delta_frames() {
+        let credential = format!("x sk-abcdefghijklmnop {}", "y".repeat(46));
+        let streamed = redacted_delta_stream(&[credential.as_str()], None);
+        assert_eq!(streamed, format!("x [REDACTED] {}", "y".repeat(46)));
+        assert!(!streamed.contains("x sk"), "{streamed}");
+        assert!(!streamed.contains("sk-abcdefghijklmnop"), "{streamed}");
+
+        let suffix = "y".repeat(46);
+        let streamed = redacted_delta_stream(&["x sk-abcdefghijklmnop ", suffix.as_str()], None);
+        assert_eq!(streamed, format!("x [REDACTED] {suffix}"));
+        assert!(!streamed.contains("x sk"), "{streamed}");
+
+        let pem_body = "A".repeat(80);
+        let pem_begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let pem_end = concat!("-----END ", "PRIVATE KEY-----");
+        let pem = format!("pre {pem_begin}\n{pem_body}\n{pem_end} post");
+        let streamed = redacted_delta_stream(&[pem.as_str()], None);
+        assert_eq!(streamed, "pre [REDACTED] post");
+        assert!(!streamed.contains("PRIVATE KEY"), "{streamed}");
+        assert!(!streamed.contains(pem_body.as_str()), "{streamed}");
+
+        let assignment_value = "z".repeat(60);
+        let assignment = format!("lead password = '{assignment_value}' tail");
+        let streamed = redacted_delta_stream(&[assignment.as_str()], None);
+        assert_eq!(streamed, "lead password = [REDACTED] tail");
+        assert!(!streamed.contains(assignment_value.as_str()), "{streamed}");
+    }
+
+    #[test]
+    fn oversized_unsafe_delta_buffers_fail_closed() {
+        let pem_body = "A".repeat(MAX_ACP_DELTA_BUFFER_BYTES + 1024);
+        let pem_begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let pem = format!("{pem_begin}\n{pem_body}");
+        let mut redactor = AcpDeltaRedactor::new(None);
+        let mut output = String::new();
+        if let Some(part) = redactor.push(&pem, None) {
+            output.push_str(&part);
+        }
+        assert_eq!(output, "[REDACTED]");
+        let continuation = "body ".repeat(1024);
+        assert!(redactor.push(&continuation, None).is_none());
+        assert!(redactor.finish(None).is_none());
+        assert!(!output.contains("BEGIN"), "{output}");
+        assert!(!output.contains("AAAA"), "{output}");
+
+        let secret = "supersecret".repeat(7000);
+        let mut scope = SecretScope::in_memory();
+        scope.set("ACP_OVERFLOW_SECRET", secret.clone()).unwrap();
+        let partial = &secret[..MAX_ACP_DELTA_BUFFER_BYTES + 512];
+        let streamed = redacted_delta_stream(&[partial], Some(&scope));
+        assert_eq!(streamed, "[REDACTED]");
+        assert!(!streamed.contains("supersecret"), "{streamed}");
+
+        let assignment_value = "a ".repeat((MAX_ACP_DELTA_BUFFER_BYTES / 2) + 1024);
+        let assignment = format!("password = {assignment_value}tail");
+        let streamed = redacted_delta_stream(&[assignment.as_str()], None);
+        assert_eq!(streamed, "[REDACTED]");
+        assert!(!streamed.contains("password"), "{streamed}");
+        assert!(!streamed.contains("a a a"), "{streamed}");
+    }
+
+    #[tokio::test]
+    async fn buffered_events_and_final_response_keep_active_guard() {
+        let started = Arc::new(Notify::new());
+        let agent: Arc<dyn GatewayAgent> = Arc::new(BufferedEventAgent {
+            started: Arc::clone(&started),
+            delta: "buffered".to_owned(),
+        });
+        let controls = Arc::new(TurnControls::default());
+        let cancel_slots: CancelSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
+        let active: ActiveSessions = Arc::new(Mutex::new(HashMap::new()));
+        let session_id = SessionId("s-guard".to_owned());
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(2);
+        outgoing_tx.send(json!({ "filler": true })).await.unwrap();
+
+        let prebooked = controls.begin(session_id.clone()).unwrap();
+        let active_guard = ActiveSessionGuard::acquire(&active, session_id.clone());
+        let task = tokio::spawn(run_prompt_task(
+            Arc::clone(&agent),
+            Arc::clone(&controls),
+            cancel_slots,
+            session_id.clone(),
+            "buffered prompt".to_owned(),
+            prebooked,
+            json!(7),
+            true,
+            outgoing_tx,
+            None,
+            active_guard,
+            Duration::from_secs(2),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !task.is_finished(),
+            "prompt task should be blocked on output"
+        );
+        assert_eq!(
+            active.lock().unwrap().get(&session_id),
+            Some(&1),
+            "guard must remain held while events and the response are sent"
+        );
+
+        let filler = outgoing_rx.recv().await.unwrap();
+        assert_eq!(filler["filler"], true);
+        task.await.unwrap();
+        assert!(active.lock().unwrap().is_empty());
+
+        let mut messages = Vec::new();
+        while let Ok(message) = outgoing_rx.try_recv() {
+            messages.push(message);
+        }
+        assert!(messages.iter().any(|message| {
+            message["method"] == "session/update"
+                && message["params"]["update"]["content"]["text"] == "buffered"
+        }));
+        assert!(messages.iter().any(|message| {
+            message["id"] == json!(7) && message["result"]["stopReason"] == "end_turn"
+        }));
+    }
+
+    #[tokio::test]
+    async fn invalid_ids_are_rejected_and_secret_ids_are_redacted() {
+        let secret = "acp_id_secret_token_5151";
+        let mut scope = SecretScope::in_memory();
+        scope.set("ACP_ID_SECRET", secret).unwrap();
+        let mut context = AcpTestContext::new(Arc::new(RecordingAgent::new()));
+        context.secrets = Some(Arc::new(scope));
+
+        for id in [json!(true), json!({ "nested": 1 }), json!([1, 2])] {
+            let response = context
+                .request_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "session/list",
+                    "params": {}
+                }))
+                .await
+                .unwrap();
+            assert_eq!(response["id"], Value::Null);
+            assert_eq!(response["error"]["code"], -32600, "{response}");
+        }
+
+        context
+            .request(Some(1), "initialize", json!({}))
+            .await
+            .unwrap();
+        for (method, params) in [
+            ("initialize", json!({})),
+            ("session/list", json!({})),
+            ("session/get_mode", json!({ "sessionId": "missing" })),
+            ("does/not/exist", json!({})),
+        ] {
+            let response = context
+                .request_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": secret,
+                    "method": method,
+                    "params": params
+                }))
+                .await
+                .unwrap();
+            assert_eq!(response["id"], Value::Null, "{response}");
+            assert_eq!(response["error"]["code"], -32600, "{response}");
+            assert!(!response.to_string().contains(secret), "{response}");
+        }
+
+        let builtin = "sk-abcdefghijklmnop";
+        let response = context
+            .request_value(json!({
+                "jsonrpc": "2.0",
+                "id": builtin,
+                "method": "session/list",
+                "params": {}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(response["id"], Value::Null, "{response}");
+        assert_eq!(response["error"]["code"], -32600, "{response}");
+        assert!(!response.to_string().contains(builtin), "{response}");
+
+        for id in [json!("client-request-9"), json!(9), json!(null)] {
+            let response = context
+                .request_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": id.clone(),
+                    "method": "session/list",
+                    "params": {}
+                }))
+                .await
+                .unwrap();
+            assert_eq!(response["id"], id, "{response}");
+            assert!(response.get("result").is_some(), "{response}");
+        }
+
+        let error_response = context
+            .request_value(json!({
+                "jsonrpc": "2.0",
+                "id": "client-request-10",
+                "method": "session/get_mode",
+                "params": { "sessionId": "missing" }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(error_response["id"], "client-request-10");
+        assert_eq!(error_response["error"]["code"], -32602, "{error_response}");
+    }
+
+    #[tokio::test]
+    async fn notification_requests_do_not_emit_responses() {
+        let mut context = AcpTestContext::new(Arc::new(RecordingAgent::new()));
+        assert!(
+            context
+                .request(None, "initialize", json!({}))
+                .await
+                .is_none()
+        );
+        assert!(context.initialized);
+        assert!(
+            context
+                .request(None, "session/new", json!({}))
+                .await
+                .is_none()
+        );
+        assert_eq!(context.sessions.lock().unwrap().len(), 1);
+        let session_id = context
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .next()
+            .cloned()
+            .unwrap();
+
+        assert!(
+            context
+                .request(
+                    None,
+                    "session/prompt",
+                    json!({
+                        "sessionId": session_id.as_str(),
+                        "prompt": [{ "type": "text", "text": "notify" }]
+                    }),
+                )
+                .await
+                .is_none()
+        );
+        while let Some(result) = context.tasks.join_next().await {
+            result.unwrap();
+        }
+        while let Ok(message) = context.outgoing_rx.try_recv() {
+            assert_eq!(message["method"], "session/update", "{message}");
+        }
+        assert!(
+            context
+                .request(None, "does/not/exist", json!({}))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_requests_without_ids_receive_invalid_request_errors() {
+        let mut context = AcpTestContext::new(Arc::new(RecordingAgent::new()));
+        for request in [
+            json!({ "jsonrpc": "2.0" }),
+            json!({ "method": "initialize" }),
+            json!({ "jsonrpc": "2.0", "method": 7 }),
+            json!({ "jsonrpc": "1.0", "method": "initialize" }),
+        ] {
+            let response = context.request_value(request).await.unwrap();
+            assert_eq!(response["id"], Value::Null, "{response}");
+            assert_eq!(response["error"]["code"], -32600, "{response}");
+        }
+
+        let with_id = context
+            .request_value(json!({
+                "jsonrpc": "1.0",
+                "id": "keep-me",
+                "method": "initialize"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(with_id["id"], "keep-me", "{with_id}");
+        assert_eq!(with_id["error"]["code"], -32600, "{with_id}");
+    }
+
+    #[tokio::test]
+    async fn initialize_and_session_new_validate_param_types() {
+        let mut context = AcpTestContext::new(Arc::new(RecordingAgent::new()));
+        for (id, params) in (1_i64..).zip([json!([]), json!("bad"), json!(3)]) {
+            let response = context
+                .request_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "initialize",
+                    "params": params
+                }))
+                .await
+                .unwrap();
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            assert_eq!(
+                response["error"]["message"], "params must be a JSON object",
+                "{response}"
+            );
+            assert!(!context.initialized);
+        }
+
+        let initialized = context
+            .request_value(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": null
+            }))
+            .await
+            .unwrap();
+        assert!(initialized.get("result").is_some(), "{initialized}");
+
+        let sessions_before = context.sessions.lock().unwrap().len();
+        for (id, params, message) in [
+            (11_i64, json!({ "cwd": 7 }), "cwd must be a string"),
+            (12, json!({ "cwd": ["/"] }), "cwd must be a string"),
+            (
+                13,
+                json!({ "mcpServers": {} }),
+                "mcpServers must be an array",
+            ),
+            (
+                14,
+                json!({ "mcpServers": "none" }),
+                "mcpServers must be an array",
+            ),
+        ] {
+            let response = context
+                .request(Some(id), "session/new", params)
+                .await
+                .unwrap();
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            assert_eq!(response["error"]["message"], message, "{response}");
+        }
+        assert_eq!(context.sessions.lock().unwrap().len(), sessions_before);
+
+        let allowed = context
+            .request(
+                Some(15),
+                "session/new",
+                json!({ "cwd": null, "mcpServers": null }),
+            )
+            .await
+            .unwrap();
+        assert!(allowed.get("result").is_some(), "{allowed}");
+        assert_eq!(context.sessions.lock().unwrap().len(), sessions_before + 1);
+    }
+
+    #[tokio::test]
+    async fn strict_params_reject_unknown_keys_on_session_methods() {
+        let mut context = AcpTestContext::new(Arc::new(RecordingAgent::new()));
+        let session_id = context.initialize_and_create_session().await;
+
+        let allowed = context
+            .request(
+                Some(2),
+                "session/new",
+                json!({ "cwd": "/", "mcpServers": [] }),
+            )
+            .await
+            .unwrap();
+        assert!(allowed.get("result").is_some(), "{allowed}");
+
+        for (id, method, params) in [
+            (
+                3,
+                "session/new",
+                json!({ "cwd": "/", "mcpServers": [], "extra": true }),
+            ),
+            (
+                4,
+                "session/prompt",
+                json!({
+                    "sessionId": session_id.as_str(),
+                    "prompt": [{ "type": "text", "text": "hi" }],
+                    "extra": true
+                }),
+            ),
+            (
+                5,
+                "session/cancel",
+                json!({ "sessionId": session_id.as_str(), "extra": true }),
+            ),
+            (
+                6,
+                "session/close",
+                json!({ "sessionId": session_id.as_str(), "extra": true }),
+            ),
+        ] {
+            let response = context.request(Some(id), method, params).await.unwrap();
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            assert_eq!(
+                response["error"]["message"], "params contain unknown keys",
+                "{response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_control_operations_return_bounded_errors() {
+        let agent = Arc::new(StalledControlAgent::new());
+        agent.stall_create.store(true, Ordering::Release);
+        agent.stall_cancel.store(true, Ordering::Release);
+        let backend: Arc<dyn GatewayAgent> = agent.clone();
+
+        let mut new_context = AcpTestContext::new(Arc::clone(&backend));
+        new_context.initialized = true;
+        let mut cancel_context = AcpTestContext::new(backend);
+        cancel_context.initialized = true;
+        let owned = SessionId("owned-stalled".to_owned());
+        cancel_context
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(owned.clone());
+
+        let started = std::time::Instant::now();
+        let (created, cancelled) = tokio::time::timeout(Duration::from_secs(9), async {
+            tokio::join!(
+                new_context.request(Some(1), "session/new", json!({})),
+                cancel_context.request(
+                    Some(2),
+                    "session/cancel",
+                    json!({ "sessionId": owned.as_str() })
+                )
+            )
+        })
+        .await
+        .unwrap();
+        agent.release_cancel.store(true, Ordering::Release);
+        assert!(started.elapsed() < Duration::from_secs(9));
+
+        let created = created.unwrap();
+        assert_eq!(created["error"]["code"], -32603, "{created}");
+        assert_eq!(
+            created["error"]["message"],
+            "Agent session creation timed out"
+        );
+        let cancelled = cancelled.unwrap();
+        assert_eq!(cancelled["error"]["code"], -32603, "{cancelled}");
+        assert_eq!(
+            cancelled["error"]["message"],
+            "Agent session cancellation timed out"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !agent.cancel_finished.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_cancel_signal_precedes_stalled_stop_session() {
+        let agent = Arc::new(BlockingCancelAgent::new());
+        let controls = Arc::new(TurnControls::default());
+        let cancel_slots: CancelSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
+        let session_id = SessionId("s-ordered-cancel".to_owned());
+        let (cancel, active) = controls.begin(session_id.clone()).unwrap();
+        *agent.cancel.lock().unwrap() = Some(cancel.clone());
+        let backend: Arc<dyn GatewayAgent> = agent.clone();
+
+        let task = tokio::spawn({
+            let backend = Arc::clone(&backend);
+            let controls = Arc::clone(&controls);
+            let cancel_slots = Arc::clone(&cancel_slots);
+            let session_id = session_id.clone();
+            async move { cancel_session_blocking(&backend, &controls, &cancel_slots, &session_id).await }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while agent.stop_started.load(Ordering::Acquire) == 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        assert!(*cancel.borrow());
+        assert!(agent.signal_seen.load(Ordering::Acquire));
+        agent.release_stop.store(true, Ordering::Release);
+        assert!(task.await.unwrap().unwrap());
+        assert_eq!(agent.stop_finished.load(Ordering::Acquire), 1);
+        drop(active);
+    }
+
+    #[tokio::test]
+    async fn timed_out_cancellations_hit_bounded_worker_ceiling() {
+        let agent = Arc::new(BlockingCancelAgent::new());
+        let backend: Arc<dyn GatewayAgent> = agent.clone();
+        let controls = Arc::new(TurnControls::default());
+        let cancel_slots: CancelSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
+        let session_id = SessionId("s-bounded-cancel".to_owned());
+        let mut tasks = JoinSet::new();
+
+        for _ in 0..MAX_ACP_CONTROL_WORKERS {
+            let backend = Arc::clone(&backend);
+            let controls = Arc::clone(&controls);
+            let cancel_slots = Arc::clone(&cancel_slots);
+            let session_id = session_id.clone();
+            tasks.spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_millis(20),
+                    cancel_session_blocking(&backend, &controls, &cancel_slots, &session_id),
+                )
+                .await
+            });
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while agent.stop_started.load(Ordering::Acquire) < MAX_ACP_CONTROL_WORKERS {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        while let Some(result) = tasks.join_next().await {
+            assert!(result.unwrap().is_err());
+        }
+        assert_eq!(cancel_slots.available_permits(), 0);
+
+        let rejected = tokio::time::timeout(
+            Duration::from_secs(1),
+            cancel_session_blocking(&backend, &controls, &cancel_slots, &session_id),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(rejected, Err(AcpControlError::Busy)));
+        assert_eq!(
+            agent.stop_started.load(Ordering::Acquire),
+            MAX_ACP_CONTROL_WORKERS
+        );
+
+        agent.release_stop.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while agent.stop_finished.load(Ordering::Acquire) < MAX_ACP_CONTROL_WORKERS
+                || cancel_slots.available_permits() != MAX_ACP_CONTROL_WORKERS
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            agent.stop_finished.load(Ordering::Acquire),
+            MAX_ACP_CONTROL_WORKERS
+        );
+    }
+
+    #[tokio::test]
+    async fn session_reservation_rolls_back_on_create_failure_and_timeout() {
+        let agent = Arc::new(BlockingCreateAgent::new());
+        let backend: Arc<dyn GatewayAgent> = agent.clone();
+        let mut context = AcpTestContext::new(backend);
+        context.initialized = true;
+        {
+            let mut sessions = context.sessions.lock().unwrap();
+            for index in 0..(MAX_ACP_SESSIONS - 1) {
+                sessions.insert(SessionId(format!("existing-{index}")));
+            }
+            assert_eq!(sessions.len(), MAX_ACP_SESSIONS - 1);
+        }
+
+        agent.fail_create.store(true, Ordering::Release);
+        let failed = context
+            .request(Some(1), "session/new", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(failed["error"]["code"], -32603, "{failed}");
+        assert_eq!(failed["error"]["message"], "Agent session creation failed");
+        assert_eq!(context.sessions.lock().unwrap().len(), MAX_ACP_SESSIONS - 1);
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+        assert_eq!(agent.create_finished.load(Ordering::Acquire), 1);
+        assert_eq!(agent.stop_calls.load(Ordering::Acquire), 1);
+        assert_eq!(agent.delete_calls.load(Ordering::Acquire), 1);
+
+        agent.fail_create.store(false, Ordering::Release);
+        agent.block_create.store(true, Ordering::Release);
+        let started = std::time::Instant::now();
+        let timed_out = context
+            .request(Some(2), "session/new", json!({}))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(7), "{elapsed:?}");
+        assert_eq!(timed_out["error"]["code"], -32603, "{timed_out}");
+        assert_eq!(
+            timed_out["error"]["message"],
+            "Agent session creation timed out"
+        );
+        assert_eq!(context.sessions.lock().unwrap().len(), MAX_ACP_SESSIONS - 1);
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+        assert_eq!(agent.create_started.load(Ordering::Acquire), 2);
+        assert_eq!(agent.create_finished.load(Ordering::Acquire), 1);
+        // The timed-out request must not clean up before the worker finishes.
+        assert_eq!(agent.stop_calls.load(Ordering::Acquire), 1);
+        assert_eq!(agent.delete_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            context.control_slots.available_permits(),
+            MAX_ACP_CONTROL_WORKERS - 1
+        );
+
+        agent.release_create.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while agent.create_finished.load(Ordering::Acquire) < 2
+                || context.control_slots.available_permits() != MAX_ACP_CONTROL_WORKERS
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The detached worker itself stops and deletes the abandoned session
+        // only after creation has completed.
+        assert_eq!(agent.stop_calls.load(Ordering::Acquire), 2);
+        assert_eq!(agent.delete_calls.load(Ordering::Acquire), 2);
+        assert!(!agent.cleanup_before_create_finished.load(Ordering::Acquire));
+        assert_eq!(context.sessions.lock().unwrap().len(), MAX_ACP_SESSIONS - 1);
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+
+        let replacement = context
+            .request(Some(3), "session/new", json!({}))
+            .await
+            .unwrap();
+        assert!(replacement.get("result").is_some(), "{replacement}");
+        assert_eq!(context.sessions.lock().unwrap().len(), MAX_ACP_SESSIONS);
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn prompt_persistence_failures_keep_owned_session() {
+        let agent = Arc::new(BlockingCreateAgent::new());
+        let backend: Arc<dyn GatewayAgent> = agent.clone();
+        let mut context = AcpTestContext::new(backend);
+        context.initialized = true;
+        let owned = SessionId("owned-persistence".to_owned());
+        context.sessions.lock().unwrap().insert(owned.clone());
+        let prompt = json!([{ "type": "text", "text": "hello" }]);
+
+        // A failing persistence check must only surface the error.
+        agent.fail_create.store(true, Ordering::Release);
+        let failed = context
+            .request(
+                Some(1),
+                "session/prompt",
+                json!({ "sessionId": owned.as_str(), "prompt": prompt }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed["error"]["code"], -32603, "{failed}");
+        assert_eq!(
+            failed["error"]["message"],
+            "Agent session persistence failed"
+        );
+        assert!(context.sessions.lock().unwrap().contains(&owned));
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+        assert_eq!(agent.stop_calls.load(Ordering::Acquire), 0);
+        assert_eq!(agent.delete_calls.load(Ordering::Acquire), 0);
+
+        // A stalled persistence check must only surface the timeout.
+        agent.fail_create.store(false, Ordering::Release);
+        agent.block_create.store(true, Ordering::Release);
+        let started = std::time::Instant::now();
+        let timed_out = context
+            .request(
+                Some(2),
+                "session/prompt",
+                json!({ "sessionId": owned.as_str(), "prompt": prompt }),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(7), "{elapsed:?}");
+        assert_eq!(timed_out["error"]["code"], -32603, "{timed_out}");
+        assert_eq!(
+            timed_out["error"]["message"],
+            "Agent session persistence timed out"
+        );
+        assert!(context.sessions.lock().unwrap().contains(&owned));
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+        assert_eq!(agent.stop_calls.load(Ordering::Acquire), 0);
+        assert_eq!(agent.delete_calls.load(Ordering::Acquire), 0);
+        assert_eq!(
+            context.control_slots.available_permits(),
+            MAX_ACP_CONTROL_WORKERS - 1
+        );
+
+        // Even once the stalled worker completes, the owned session and its
+        // transcript must survive untouched.
+        agent.release_create.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while agent.create_finished.load(Ordering::Acquire) < 2
+                || context.control_slots.available_permits() != MAX_ACP_CONTROL_WORKERS
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(context.sessions.lock().unwrap().contains(&owned));
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+        assert_eq!(agent.stop_calls.load(Ordering::Acquire), 0);
+        assert_eq!(agent.delete_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn timed_out_creation_failure_cleans_up_under_control_permit() {
+        let agent = Arc::new(BlockingCreateAgent::new());
+        let backend: Arc<dyn GatewayAgent> = agent.clone();
+        let mut context = AcpTestContext::new(backend);
+        context.initialized = true;
+
+        agent.fail_create.store(true, Ordering::Release);
+        agent.block_create.store(true, Ordering::Release);
+        agent.block_delete.store(true, Ordering::Release);
+        let timed_out = context
+            .request(Some(1), "session/new", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(timed_out["error"]["code"], -32603, "{timed_out}");
+        assert_eq!(
+            timed_out["error"]["message"],
+            "Agent session creation timed out"
+        );
+        assert!(context.sessions.lock().unwrap().is_empty());
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+        assert_eq!(
+            context.control_slots.available_permits(),
+            MAX_ACP_CONTROL_WORKERS - 1
+        );
+
+        // The worker eventually fails its timed-out creation; the cleanup it
+        // then runs must stop and delete the uncommitted session while the
+        // control permit is still held.
+        agent.release_create.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while agent.delete_calls.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(agent.create_finished.load(Ordering::Acquire), 1);
+        assert_eq!(agent.stop_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            context.control_slots.available_permits(),
+            MAX_ACP_CONTROL_WORKERS - 1
+        );
+
+        agent.release_delete.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while context.control_slots.available_permits() != MAX_ACP_CONTROL_WORKERS {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(agent.stop_calls.load(Ordering::Acquire), 1);
+        assert_eq!(agent.delete_calls.load(Ordering::Acquire), 1);
+        assert!(!agent.cleanup_before_create_finished.load(Ordering::Acquire));
+        assert!(context.sessions.lock().unwrap().is_empty());
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_uncommitted_async_creation_cleans_up_under_control_permit() {
+        let agent = Arc::new(AsyncCreateAgent::new());
+        agent.fail_create.store(true, Ordering::Release);
+        let backend: Arc<dyn GatewayAgent> = agent.clone();
+        let mut context = AcpTestContext::new(backend);
+        context.initialized = true;
+
+        let failed = context
+            .request(Some(1), "session/new", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(failed["error"]["code"], -32603, "{failed}");
+        assert_eq!(failed["error"]["message"], "Agent session creation failed");
+        assert!(context.sessions.lock().unwrap().is_empty());
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+        // The offloaded cleanup finishes before the failure response, so the
+        // uncommitted state is gone and the control permit was already
+        // released again.
+        assert_eq!(agent.stop_calls.load(Ordering::Acquire), 1);
+        assert_eq!(agent.delete_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            context.control_slots.available_permits(),
+            MAX_ACP_CONTROL_WORKERS
+        );
+    }
+
+    async fn assert_panicking_creation_cleans_orphaned_session(blocking: bool) {
+        let agent = Arc::new(PanickingCreateAgent::new(blocking));
+        let backend: Arc<dyn GatewayAgent> = agent.clone();
+        let mut context = AcpTestContext::new(backend);
+        context.initialized = true;
+
+        let failed = context
+            .request(Some(1), "session/new", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(failed["error"]["code"], -32603, "{failed}");
+        assert_eq!(failed["error"]["message"], "Agent session creation failed");
+        assert!(context.sessions.lock().unwrap().is_empty());
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+        assert_eq!(
+            context.control_slots.available_permits(),
+            MAX_ACP_CONTROL_WORKERS
+        );
+
+        let persisted = agent.persisted.lock().unwrap().clone();
+        let stopped = agent.stopped.lock().unwrap().clone();
+        let deleted = agent.deleted.lock().unwrap().clone();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped, deleted);
+        assert_eq!(persisted.iter().next(), stopped.first());
+    }
+
+    #[tokio::test]
+    async fn panicking_creation_task_cleans_orphaned_session() {
+        assert_panicking_creation_cleans_orphaned_session(false).await;
+        assert_panicking_creation_cleans_orphaned_session(true).await;
+    }
+
+    async fn assert_post_timeout_panicking_creation_cleans_orphaned_session(blocking: bool) {
+        let agent = Arc::new(PanickingCreateAgent::new(blocking));
+        let backend: Arc<dyn GatewayAgent> = agent.clone();
+        let mut context = AcpTestContext::new(backend);
+        context.initialized = true;
+
+        agent.stall_create.store(true, Ordering::Release);
+        let timed_out = context
+            .request(Some(1), "session/new", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(timed_out["error"]["code"], -32603, "{timed_out}");
+        assert_eq!(
+            timed_out["error"]["message"],
+            "Agent session creation timed out"
+        );
+        assert!(context.sessions.lock().unwrap().is_empty());
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+        assert_eq!(
+            context.control_slots.available_permits(),
+            MAX_ACP_CONTROL_WORKERS - 1
+        );
+
+        // Releasing the stalled creation lets it persist and unwind after
+        // the caller already gave up; the supervisor must still join the
+        // panicked task and run the bounded stop-and-delete cleanup under
+        // the same control permit.
+        agent.release_create.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while agent.stopped.lock().unwrap().is_empty()
+                || context.control_slots.available_permits() != MAX_ACP_CONTROL_WORKERS
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let persisted = agent.persisted.lock().unwrap().clone();
+        let stopped = agent.stopped.lock().unwrap().clone();
+        let deleted = agent.deleted.lock().unwrap().clone();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped, deleted);
+        assert_eq!(persisted.iter().next(), stopped.first());
+        assert!(context.sessions.lock().unwrap().is_empty());
+        assert!(context.pending_sessions.lock().unwrap().is_empty());
+        assert_eq!(
+            context.control_slots.available_permits(),
+            MAX_ACP_CONTROL_WORKERS
+        );
+    }
+
+    #[tokio::test]
+    async fn post_timeout_panicking_creation_task_cleans_orphaned_session() {
+        assert_post_timeout_panicking_creation_cleans_orphaned_session(false).await;
+        assert_post_timeout_panicking_creation_cleans_orphaned_session(true).await;
     }
 }

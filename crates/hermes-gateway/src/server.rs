@@ -2588,6 +2588,11 @@ pub(crate) trait GatewayAgent: Send + Sync {
         Ok(())
     }
 
+    /// Delete a persisted session from synchronous cleanup paths.
+    fn delete_session_sync(&self, _session_id: &SessionId) -> HermesResult<bool> {
+        Ok(false)
+    }
+
     /// Stop delegation admission and interrupt children for one parent session.
     fn stop_session(&self, _session_id: &SessionId, _reason: &str) -> HermesResult<usize> {
         Ok(0)
@@ -2986,7 +2991,18 @@ impl GatewayAgent for AIAgent {
     }
 
     async fn create_session(&self, session_id: &SessionId, platform: &str) -> HermesResult<()> {
-        AIAgent::ensure_session(self, session_id, platform).map(|_| ())
+        let agent = self.clone();
+        let session_id = session_id.clone();
+        let platform = platform.to_owned();
+        tokio::task::spawn_blocking(move || {
+            AIAgent::ensure_session(&agent, &session_id, &platform).map(|_| ())
+        })
+        .await
+        .map_err(|error| {
+            HermesError::Io(std::io::Error::other(format!(
+                "agent session creation task failed: {error}"
+            )))
+        })?
     }
 
     fn uses_blocking_create_session(&self) -> bool {
@@ -2995,6 +3011,10 @@ impl GatewayAgent for AIAgent {
 
     fn create_session_sync(&self, session_id: &SessionId, platform: &str) -> HermesResult<()> {
         AIAgent::ensure_session(self, session_id, platform).map(|_| ())
+    }
+
+    fn delete_session_sync(&self, session_id: &SessionId) -> HermesResult<bool> {
+        AIAgent::delete_session(self, session_id)
     }
 
     fn stop_session(&self, session_id: &SessionId, reason: &str) -> HermesResult<usize> {
@@ -3713,18 +3733,19 @@ impl TurnControls {
     }
 }
 
-/// Commit lineage cancellation before signalling the live root turn.
+/// Signal the live root turn before committing lineage cancellation.
 ///
-/// Live cancellation is attempted even when the durable write fails. Returning
-/// the original error lets RPC callers report that durability was not proven
-/// without allowing the running turn and its children to continue.
+/// A stalled backend `stop_session` must never delay interrupting the turn that
+/// is already running. Returning the original lineage error still tells RPC
+/// callers that durability was not proven, even though live cancellation was
+/// attempted first.
 pub(crate) fn cancel_session(
     agent: &Arc<dyn GatewayAgent>,
     controls: &TurnControls,
     session_id: &SessionId,
 ) -> HermesResult<bool> {
-    let lineage = agent.stop_session(session_id, "session stop requested");
     let active = controls.cancel(session_id);
+    let lineage = agent.stop_session(session_id, "session stop requested");
     match lineage {
         Ok(children) => Ok(active || children > 0),
         Err(HermesError::NotFound(_)) => Ok(active),
@@ -12462,7 +12483,7 @@ mod turn_control_tests {
     }
 
     #[test]
-    fn lineage_stop_commits_before_live_root_cancellation() {
+    fn live_root_cancellation_precedes_lineage_stop() {
         let controls = Arc::new(TurnControls::default());
         let session_id = SessionId("ordered-stop".to_owned());
         let (cancel, active) = controls.begin(session_id.clone()).unwrap();
@@ -12472,7 +12493,7 @@ mod turn_control_tests {
 
         assert!(cancel_session(&backend, &controls, &session_id).unwrap());
         assert!(
-            !agent
+            agent
                 .root_was_active_during_lineage_stop
                 .load(Ordering::SeqCst)
         );
