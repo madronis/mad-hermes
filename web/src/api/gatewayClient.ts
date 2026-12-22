@@ -638,7 +638,7 @@ export function normalizeAgentEvent(raw: unknown): AgentEvent | null {
     return null;
   }
   const rawType = asString(rec.type);
-  const canonicalType = Object.prototype.hasOwnProperty.call(EVENT_TYPE_ALIASES, rawType)
+  const canonicalType = Object.hasOwn(EVENT_TYPE_ALIASES, rawType)
     ? EVENT_TYPE_ALIASES[rawType]
     : undefined;
   if (!canonicalType) {
@@ -738,9 +738,7 @@ export interface ParsedSseFrame {
 }
 
 function isJsonWhitespace(character: string | undefined): boolean {
-  return (
-    character === " " || character === "\n" || character === "\r" || character === "\t"
-  );
+  return character === " " || character === "\n" || character === "\r" || character === "\t";
 }
 
 function skipJsonWhitespace(data: string, index: number): number {

@@ -17,11 +17,7 @@ import {
   type RpcRequest,
   GatewayApiError as TypesGatewayApiError,
 } from "@/api/types";
-import {
-  ERROR_TEXT_FALLBACK,
-  ERROR_TEXT_TOO_LARGE,
-  MAX_ERROR_TEXT_BYTES,
-} from "@/lib/errorText";
+import { ERROR_TEXT_FALLBACK, ERROR_TEXT_TOO_LARGE, MAX_ERROR_TEXT_BYTES } from "@/lib/errorText";
 
 class MockWebSocket implements WebSocketLike {
   readyState = 0;

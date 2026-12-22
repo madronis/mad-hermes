@@ -29,10 +29,7 @@ export function isErrorTextTooLarge(text: unknown): boolean {
 }
 
 /** Return bounded error text suitable for rendering, even for malformed payloads. */
-export function boundedErrorText(
-  text: unknown,
-  fallback: string = ERROR_TEXT_FALLBACK,
-): string {
+export function boundedErrorText(text: unknown, fallback: string = ERROR_TEXT_FALLBACK): string {
   const fallbackText =
     typeof fallback === "string" && fallback.length > 0 ? fallback : ERROR_TEXT_FALLBACK;
   const normalized = normalizeErrorText(text, fallbackText);
