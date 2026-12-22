@@ -161,9 +161,10 @@ fn run_workspace_version(command: &WorkspaceVersionCommand) -> Result<(), CiErro
 /// checksum file. `workflow_dispatch` dry-runs produce no signature
 /// bundles.
 const DRY_RUN_ASSET_COUNT: usize = 13;
-/// Asset count of a verified tag-push tree: the dry-run set plus twelve
-/// Sigstore signature bundles.
-const RELEASE_ASSET_COUNT: usize = 25;
+/// Asset count of a verified tag-push tree: thirteen primary artifacts plus
+/// thirteen Sigstore signature bundles (13 + 13 = 26). The manifest excludes
+/// itself from `assets` and is uploaded separately as the 27th release file.
+const RELEASE_ASSET_COUNT: usize = 26;
 /// File name of the release manifest inside the dist directory.
 const MANIFEST_NAME: &str = "RELEASE-MANIFEST.json";
 
@@ -2076,14 +2077,61 @@ serde = "1.0"
                 panic!("expected a count failure")
             }
         }
-        let full = write_dist(&scratch, RELEASE_ASSET_COUNT)?;
+
+        let release_scratch = Scratch::new("manifest-release-layout")?;
+        let full = release_scratch.mkdir("dist")?;
+        let targets = [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+        ];
+        let mut primary = Vec::with_capacity(DRY_RUN_ASSET_COUNT);
+        for target in targets {
+            let extension = if target == "x86_64-pc-windows-msvc" {
+                "zip"
+            } else {
+                "tar.gz"
+            };
+            primary.push(format!("hermes-1.2.3-{target}.{extension}"));
+            primary.push(format!("sbom-{target}.cdx.json"));
+            primary.push(format!("SHA256SUMS-{target}"));
+        }
+        primary.push("SHA256SUMS".to_owned());
+        assert_eq!(primary.len(), DRY_RUN_ASSET_COUNT);
+        for name in primary {
+            let contents = format!("payload-{name}");
+            fs::write(full.join(&name), contents.as_bytes())
+                .map_err(|error| format!("cannot write {name}: {error}"))?;
+            let bundle_name = format!("{name}.bundle");
+            let bundle = format!("signature-{name}");
+            fs::write(full.join(&bundle_name), bundle.as_bytes())
+                .map_err(|error| format!("cannot write {bundle_name}: {error}"))?;
+        }
+
         let Ok((rendered, count)) =
-            build_release_manifest(&manifest_command(&full, &scratch, false))
+            build_release_manifest(&manifest_command(&full, &release_scratch, false))
         else {
             panic!("expected the release asset set to verify");
         };
-        assert_eq!(count, RELEASE_ASSET_COUNT);
+        assert_eq!(count, 26);
         assert!(rendered.contains("\"tag\": \"v1.2.3\""));
+        assert!(rendered.contains("\"name\": \"SHA256SUMS.bundle\""));
+
+        fs::remove_file(full.join("SHA256SUMS.bundle"))
+            .map_err(|error| format!("cannot remove SHA256SUMS.bundle: {error}"))?;
+        match build_release_manifest(&manifest_command(&full, &release_scratch, false)) {
+            Err(CiError::Fatal(message)) => assert_eq!(
+                message,
+                format!(
+                    "expected {RELEASE_ASSET_COUNT} release assets, found {}",
+                    RELEASE_ASSET_COUNT - 1
+                )
+            ),
+            Ok(_) | Err(CiError::Usage(_) | CiError::Retryable(_)) => {
+                panic!("expected a missing signature bundle to fail the asset count")
+            }
+        }
         Ok(())
     }
 

@@ -14,14 +14,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ci-gate:
+    name: CI gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Set up Node.js for dashboard test fixture
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Build dashboard bundle
+        working-directory: web
+        run: |
+          npm ci
+          npx vite build
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --locked
+
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     permissions:
       contents: read
-      id-token: write # Mint keyless Sigstore certificates through GitHub OIDC.
-      attestations: write # Publish SLSA build-provenance attestations.
     strategy:
       fail-fast: false
       matrix:
@@ -213,27 +248,71 @@ jobs:
             --target "$TARGET" \
             --version "$VERSION" \
             --dist dist
-          if [[ "$TARGET" == *-msvc || "$TARGET" == *-windows-* ]]; then
-            echo "ARCHIVE=dist/hermes-${VERSION}-${TARGET}.zip" >> "$GITHUB_ENV"
-          else
-            echo "ARCHIVE=dist/hermes-${VERSION}-${TARGET}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Upload unsigned target artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: sign
+    needs: [ci-gate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # Mint keyless Sigstore certificates through GitHub OIDC.
+      attestations: write # Publish SLSA build-provenance attestations.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download all unsigned target artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unsigned-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify target checksums before signing
+        run: |
+          set -euo pipefail
+          (cd dist && for sums in SHA256SUMS-*; do sha256sum -c "$sums"; done)
+
+      - name: Assemble and verify aggregate SHA256SUMS
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(dist/hermes-*)
+          sboms=(dist/sbom-*.cdx.json)
+          target_sums=(dist/SHA256SUMS-*)
+          if [ "${#archives[@]}" -ne 4 ] || [ "${#sboms[@]}" -ne 4 ] || [ "${#target_sums[@]}" -ne 4 ]; then
+            echo "::error::expected four archives, four SBOMs, and four per-target checksum files"
+            exit 1
           fi
+          (cd dist && sha256sum hermes-* sbom-*.cdx.json SHA256SUMS-* > SHA256SUMS && sha256sum -c SHA256SUMS)
 
       - name: Install cosign
+        if: github.event_name == 'push'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: 'v3.1.5'
 
-      - name: Keyless-sign archive, SBOM, and checksums (Sigstore OIDC)
+      - name: Keyless-sign all release artifacts (Sigstore OIDC)
         # Only a real tag push writes to the public Rekor transparency log;
-        # workflow_dispatch dry-runs build and package without signing.
+        # workflow_dispatch dry-runs package and aggregate without signing.
         if: github.event_name == 'push'
         run: |
-          files=(
-            "$ARCHIVE"
-            "dist/sbom-${TARGET}.cdx.json"
-            "dist/SHA256SUMS-${TARGET}"
-          )
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/hermes-*.tar.gz dist/hermes-*.zip dist/sbom-*.cdx.json dist/SHA256SUMS-* dist/SHA256SUMS)
+          if [ "${#files[@]}" -ne 13 ]; then
+            echo "::error::expected 13 release artifacts, found ${#files[@]}"
+            exit 1
+          fi
           for file in "${files[@]}"; do
             if [ ! -f "$file" ]; then
               echo "::error::missing artifact ${file}"
@@ -249,21 +328,26 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            ${{ env.ARCHIVE }}
-            dist/sbom-${{ env.TARGET }}.cdx.json
-            dist/SHA256SUMS-${{ env.TARGET }}
+            dist/hermes-*.tar.gz
+            dist/hermes-*.zip
+            dist/sbom-*.cdx.json
+            dist/SHA256SUMS-x86_64-unknown-linux-gnu
+            dist/SHA256SUMS-aarch64-unknown-linux-gnu
+            dist/SHA256SUMS-aarch64-apple-darwin
+            dist/SHA256SUMS-x86_64-pc-windows-msvc
+            dist/SHA256SUMS
 
-      - name: Upload target artifacts
+      - name: Upload signed release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.target }}
+          name: release-signed
           path: dist/
           if-no-files-found: error
           retention-days: 7
 
   verify:
     name: verify
-    needs: build
+    needs: sign
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -323,16 +407,16 @@ jobs:
           echo "Release tag ${tag} is bound to commit ${run_commit}."
 
       - name: Install cosign
+        if: github.event_name == 'push'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: 'v3.1.5'
 
-      - name: Download all target artifacts
+      - name: Download signed release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
+          name: release-signed
           path: dist
-          merge-multiple: true
 
       - name: Read workspace version
         run: |
@@ -383,10 +467,16 @@ jobs:
               done
             done
           done
+          for suffix in '' "${bundle_suffixes[@]}"; do
+            if [ ! -f "dist/SHA256SUMS${suffix}" ]; then
+              echo "::error::missing dist/SHA256SUMS${suffix}"
+              exit 1
+            fi
+          done
           if [ "${#bundle_suffixes[@]}" -eq 0 ]; then
-            echo "All expected archives, SBOMs, and checksums are present (dry-run: no signature bundles)."
+            echo "All expected archives, SBOMs, per-target checksums, and aggregate SHA256SUMS are present (dry-run: no signature bundles)."
           else
-            echo "All expected archives, SBOMs, checksums, and signature bundles are present."
+            echo "All expected archives, SBOMs, checksums, aggregate SHA256SUMS, and signature bundles are present."
           fi
 
       - name: Enforce SBOM guarantees (fail-closed)
@@ -407,8 +497,8 @@ jobs:
               *) primary+=("$entry") ;;
             esac
           done
-          if [ "${#primary[@]}" -ne 12 ]; then
-            echo "::error::expected 12 primary artifacts, found ${#primary[@]}"
+          if [ "${#primary[@]}" -ne 13 ]; then
+            echo "::error::expected 13 primary artifacts, found ${#primary[@]}"
             exit 1
           fi
           for file in "${primary[@]}"; do
@@ -450,7 +540,7 @@ jobs:
       - name: Verify aggregate checksums and write release manifest
         run: |
           set -euo pipefail
-          (cd dist && sha256sum hermes-* sbom-* SHA256SUMS-* > SHA256SUMS && sha256sum -c SHA256SUMS)
+          (cd dist && sha256sum -c SHA256SUMS)
           manifest_args=()
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             manifest_args=(--dry-run)
@@ -473,11 +563,11 @@ jobs:
 
   publish:
     name: publish
-    needs: [build, verify]
-    # workflow_dispatch runs are dry-runs: the build and verify jobs
-    # reconstruct and fully check every archive, SBOM, and checksum, while
-    # signatures and attestations are only produced and verified for real
-    # tag pushes. No GitHub Release is created and no tag or repository
+    needs: [sign, verify]
+    # workflow_dispatch runs are dry-runs: the build, sign, and verify jobs
+    # package, aggregate, and fully check every archive, SBOM, and checksum,
+    # while signatures and attestations are only produced and verified for
+    # real tag pushes. No GitHub Release is created and no tag or repository
     # state is mutated. Only a pushed v*.*.* tag publishes.
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
