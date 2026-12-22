@@ -3526,8 +3526,7 @@ fn build_gateway_slack_socket_inner(
             );
             let bot_user_id = secrets
                 .get_respecting_empty("SLACK_BOT_USER_ID")
-                .map(|value| value.trim().to_owned())
-                .unwrap_or_default();
+                .map_or_default(|value| value.trim().to_owned());
             dispatcher =
                 dispatcher.with_native_turns(Arc::new(handler), Arc::new(delivery), bot_user_id)?;
             tracing::info!("enabled native Slack events and slash commands");
@@ -3586,6 +3585,29 @@ pub(crate) async fn serve_gateway(
         .map_err(|err| redact_cli_error(err, &environment.secrets))
 }
 
+fn resolve_gateway_listen_config(
+    gateway: hermes_core::GatewayConfig,
+    secrets: &SecretScope,
+    bind: Option<&str>,
+    port: Option<u16>,
+) -> HermesResult<hermes_core::GatewayConfig> {
+    let mut config = apply_gateway_env_settings(gateway, secrets);
+    if let Some(bind) = bind {
+        if bind.trim().is_empty() {
+            return Err(HermesError::Validation(
+                "gateway bind address must not be empty".to_owned(),
+            ));
+        }
+        bind.clone_into(&mut config.bind);
+    }
+    if let Some(port) = port {
+        config.port = port;
+    }
+    config_port_is_valid(config.port)?;
+    validate_gateway_bind_auth(&config, secrets)?;
+    Ok(config)
+}
+
 async fn serve_gateway_loaded(
     cli: &Cli,
     bind: Option<&str>,
@@ -3595,23 +3617,12 @@ async fn serve_gateway_loaded(
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
     let effective_config = environment.effective_config(cli)?;
-    let mut config = apply_gateway_env_settings(
+    let config = resolve_gateway_listen_config(
         effective_config.gateway.clone(),
         environment.secrets.as_ref(),
-    );
-    if let Some(bind) = bind {
-        if bind.trim().is_empty() {
-            return Err(HermesError::Validation(
-                "gateway bind address must not be empty".to_owned(),
-            ));
-        }
-        config.bind = bind.to_owned();
-    }
-    if let Some(port) = port {
-        config.port = port;
-    }
-    config_port_is_valid(config.port)?;
-    validate_gateway_bind_auth(&config, environment.secrets.as_ref())?;
+        bind,
+        port,
+    )?;
     let approval_broker = Arc::new(GatewayApprovalBroker::new());
     let approval_handler: Arc<dyn ApprovalHandler> =
         if effective_config.approval.mode == ApprovalMode::Yolo {
