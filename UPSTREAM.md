@@ -2,8 +2,8 @@
 
 This repository is a Rust port of [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent).
 The `upstream/main` remote carries the original implementation this port tracks.
-The current synced upstream commit is `0ce8cd7912a`
-(`0ce8cd7912a0c270cd4f9327d3ed0bf535451175`, `2026-12-21`).
+The current synced upstream commit is `05c4b8c8030`
+(`05c4b8c8030fb4787fdbfdb7714df3bdd7e52973`, `2026-12-22`).
 
 ## How this branch relates to upstream
 
@@ -19,6 +19,7 @@ The current synced upstream commit is `0ce8cd7912a`
 
 | Upstream range | Commits / files | Disposition | Summary and Rust exposure note |
 |---|---|---|---|
+| `0ce8cd7912a..05c4b8c8030` | 33 commits, 95 files (`apps/desktop/*`, `hermes_cli/*`, `environments/*`, `plugins/*`, `pm/signed-artifacts.json`, `tests/*`) | `ported` / `tracked` / `N/A` | Docker live-only mount cleanup and privilege-stripping security hardening (`#174334` + `#174336`) is ported into `crates/hermes-terminal/src/docker.rs`; strict plugin manifest validation (`#174349`, refusing `.example` synthesis and unparseable manifests) is verified against `crates/hermes-ecosystem/src/plugins.rs`; Electron desktop task folding (`#174311`), desktop perf CI (`#174211`), and Windows `llama.cpp` artifact hashes (`05c4b8c8030`) are `N/A`, while remote native OAuth sign-out (`#172663`) is tracked for follow-up; zero Python runtime files added. |
 | `7945d567ccb..0ce8cd7912a` | 4 commits, 60 files (`agent/prompt_builder.py`, `apps/desktop/*`, `tools/connectors/*`, `tests/*`) | `ported` / `N/A` | Clean startup context-file prompt-injection scanning with Unicode NFKC normalization and a 128-entry SHA-256 LRU digest cache across fresh sessions (`3cfa0e09936` + `50610585a74`) is ported into `crates/hermes-security/src/context_scan.rs` and `crates/hermes-agent/src/prompt.rs`; desktop Connect/Install chat cards and excluded desktop shared-metrics (`3f021e84b86`, #174238) and the desktop narrow-window header (`0ce8cd7912a`, #174305) are `N/A` (Electron desktop / zero-telemetry excluded; zero Python runtime files added). |
 | `b938355219d..7945d567ccb` | 73 commits, 124 files (`apps/desktop/*`, `hermes_cli/*`, `gateway/*`, `agent/*`, `tests/*`) | `ported` / `tracked` / `N/A` | Provider auth-health OAuth core (`crates/hermes-providers/src/auth_health.rs`), home-credential file media skip (`00a2a374317`), Claude Opus/Sonnet 5.6 catalog with mandatory-thinking omission (`f586bcb245c`), and `input_id` cancel with principal-isolated pre-admission tombstones (`8d1d4914d52`) are ported; Docker attachment pinning and partial `DeliveryOutcome::DeliveredIncomplete` reporting (`56f4a4363a3`) and manual plus automatic carry-aware session compression (`2d1afdef788`) are now ported; only the `llm_http_response` plugin hook observer (`19bc33670d1`) remains tracked for Rust follow-up in `PARITY.md`; Electron desktop (`0e2ea7f77a7`, `03c0e52ea2a`, `7945d567ccb`), Python bare-`rg` caching (`32287442bf4`), and the external plugin catalog bump (`d02acbd7034`) are `N/A` with zero Python runtime files added. |
 | `6d7a800b0cf..b938355219d` | 8 commits, 48 files (`apps/desktop/*`, `scripts/run_tests_parallel.py`) | `N/A` | Electron/React desktop Playwright E2E and desktop store commits (47 files under `apps/desktop/*`) plus Python test-runner harness (`scripts/run_tests_parallel.py`). None touch the Rust workspace runtime; zero Rust exposure and zero Python runtime files added. |

@@ -30,7 +30,7 @@ these statuses:
 | `diverged` | An intentional, documented contract difference from upstream. |
 | `todo` | Remaining work. |
 
-Current snapshot: **67 rows — 59 `verified`, 2 `ported`, 3 `diverged`, 3 `todo`.** The
+Current snapshot: **72 rows — 58 `verified`, 8 `ported`, 3 `diverged`, 3 `todo`.** The
 file also carries the script-derived upstream inventory (990 inventoried symbols across
 tools, toolsets, CLI commands, config keys, gateway methods, web routes, prompt/error/
 contract modules, and platforms) with per-category accounting of what is string-matched
@@ -38,7 +38,7 @@ in the Rust workspace.
 
 ### 3. `tests/parity/*.json` — golden fixture contracts
 
-Item-level anchors. **45 checked-in fixture families hold 1,786 cases**; the contract is
+Item-level anchors. **45 checked-in fixture families hold 1,787 cases**; the contract is
 fixed by [`tests/parity/README.md`](../../tests/parity/README.md):
 
 - One UTF-8 JSON object per family with `upstream_sha`, `family`, `description`, and an
@@ -51,7 +51,7 @@ fixed by [`tests/parity/README.md`](../../tests/parity/README.md):
   `crates/hermes-*/tests/parity_golden*.rs`, or by
   `tests/parity_golden_cli_commands.rs` for the root CLI command contract, evaluated
   **twice** with byte-identical results.
-- [`tests/parity_provenance.rs`](../../tests/parity_provenance.rs) (15 tests) validates
+- [`tests/parity_provenance.rs`](../../tests/parity_provenance.rs) (18 tests) validates
   provenance metadata, derivation descriptions, and filesystem hygiene for every
   fixture; `parity_counts_match_tree` keeps the documented counts from drifting.
 
@@ -112,7 +112,7 @@ When porting or changing a tracked surface:
 
 See [`docs/AUDIT.md`](../AUDIT.md) for the claim-by-claim audit of the baseline snapshot
 (43 fixtures / 1,673 cases at the audited baseline; live [`PARITY.md`](../../PARITY.md) and
-[`tests/parity/README.md`](../../tests/parity/README.md) hold 45 fixtures / 1,786 cases), and
+[`tests/parity/README.md`](../../tests/parity/README.md) hold 45 fixtures / 1,787 cases), and
 [`docs/llms.txt`](../llms.txt) for the full documentation map.
 
 ## Generated parity row views
