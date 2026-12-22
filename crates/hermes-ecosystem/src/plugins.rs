@@ -432,7 +432,15 @@ impl PluginGuard {
         let _ = normalize_sha256_hex(&manifest.sha256)?;
         let _ = normalize_plugin_extra_files(&manifest.extra_files_sha256, &manifest.name)?;
 
+        let mut declared_capabilities = BTreeSet::new();
         for capability in &manifest.capabilities {
+            if !declared_capabilities.insert(*capability) {
+                return Err(HermesError::Validation(format!(
+                    "plugin '{}' declares duplicate capability '{}'",
+                    manifest.name,
+                    capability.as_str()
+                )));
+            }
             if !self.allowed_capabilities.contains(capability) {
                 return Err(HermesError::Security(format!(
                     "plugin '{}' requests disallowed capability '{capability:?}'",
@@ -731,9 +739,9 @@ fn normalize_plugin_extra_files(
     let mut normalized = BTreeMap::new();
     for (raw_path, raw_digest) in files {
         let path = normalize_bundle_relative_path(raw_path, "plugin bundle file")?;
-        if path == PLUGIN_MANIFEST_JSON {
+        if path == PLUGIN_MANIFEST_JSON || path == PLUGIN_MANIFEST_YAML {
             return Err(HermesError::Security(format!(
-                "plugin '{plugin_name}' bundle digest map must not pin reserved manifest '{PLUGIN_MANIFEST_JSON}'"
+                "plugin '{plugin_name}' bundle digest map must not pin reserved manifest '{path}'"
             )));
         }
         let digest = normalize_sha256_hex(raw_digest)?;
@@ -777,9 +785,10 @@ pub const MAX_SWEEP_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
 /// * Once one sweep has finished successfully, every later delivery takes a lock-free fast path,
 ///   including while a force reload runs: a later reload never holds up hook delivery.
 /// * A wait that times out marks only *this* coordinator's [`Self::wait_abandoned`], so a stalled
-///   plugin registration costs one wait on this manager while its sweep stays in flight. Once that
-///   sweep ends without success a later delivery runs a fresh sweep. Other managers keep their own
-///   state and keep waiting.
+///   plugin registration costs one wait on this manager while its sweep stays in flight. The mark
+///   belongs to that sweep alone: it clears when the sweep exits or a fresh sweep is claimed, so
+///   once that sweep ends without success a later delivery runs a recovery sweep that concurrent
+///   deliveries can wait for. Other managers keep their own state and keep waiting.
 /// * A first sweep that fails (returns `Err` or panics) leaves the manager unfinished, and the
 ///   waiter runs its own fallback sweep instead of observing an empty registry.
 /// * Re-entrant calls from the sweeping thread return immediately, so a registration that fires a
@@ -797,7 +806,9 @@ pub struct PluginSweepCoordinator {
 struct SweepInner {
     /// Set once a sweep has completed successfully; sticky across later force reloads.
     sweep_finished: AtomicBool,
-    /// Set once a delivery has waited the full budget for this manager's in-flight sweep.
+    /// Set once a delivery has waited the full budget for this manager's in-flight sweep;
+    /// cleared when that sweep exits or a fresh sweep is claimed so later deliveries can
+    /// wait for the recovery sweep.
     wait_abandoned: AtomicBool,
     /// Plugin discovery is disabled for this manager (`HERMES_SAFE_MODE`).
     safe_mode: bool,
@@ -812,6 +823,9 @@ struct SweepInner {
 struct SweepState {
     /// Thread running the sweep, if any.
     in_flight_thread: Option<ThreadId>,
+    /// Monotonic identifier for the sweep currently claiming (or last claiming) the slot, so a
+    /// waiter can tell that its observed sweep exited and a fresh one took over.
+    sweep_generation: u64,
     /// Bounded wait budget for a delivery racing an in-flight first sweep, already clamped to
     /// [`MAX_SWEEP_WAIT_TIMEOUT`].
     wait_timeout: Duration,
@@ -837,6 +851,10 @@ impl Drop for SweepCompletion<'_> {
     fn drop(&mut self) {
         let mut state = self.inner.lock_state();
         state.in_flight_thread = None;
+        // The abandoned-wait latch belongs to the sweep ending here and no further: once
+        // this sweep has exited, later deliveries must be able to wait for whichever sweep
+        // runs next instead of skipping it on stale evidence.
+        self.inner.wait_abandoned.store(false, Ordering::Release);
         drop(state);
         self.inner.settled.notify_all();
     }
@@ -879,6 +897,13 @@ impl SweepInner {
             return DeliveryClaim::FastPath;
         }
         let mut state = self.lock_state();
+        // The generation this delivery is waiting against. A changed generation means the
+        // sweep it observed exited and a fresh one claimed the slot, so evidence gathered
+        // against the old sweep must not be recorded against the new one.
+        let observed_generation = state
+            .in_flight_thread
+            .is_some()
+            .then_some(state.sweep_generation);
         // One monotonic deadline per delivery, taken before the first park: spurious
         // wakeups and chained notifications from unsuccessful sweeps consume the same
         // budget instead of restarting it, so the wait cannot outlive the configured
@@ -886,7 +911,11 @@ impl SweepInner {
         // range) cannot be enforced, so this delivery fails closed and abandons the wait
         // instead of parking unbounded.
         let Some(deadline) = now().checked_add(state.wait_timeout) else {
-            self.wait_abandoned.store(true, Ordering::Release);
+            if state.in_flight_thread.is_some()
+                && observed_generation == Some(state.sweep_generation)
+            {
+                self.wait_abandoned.store(true, Ordering::Release);
+            }
             return DeliveryClaim::FastPath;
         };
         loop {
@@ -897,6 +926,11 @@ impl SweepInner {
             match in_flight_thread {
                 None => {
                     state.in_flight_thread = Some(thread::current().id());
+                    state.sweep_generation = state.sweep_generation.wrapping_add(1);
+                    // Claiming a fresh sweep also retires any latch recorded against the
+                    // sweep that exited before this claim, so concurrent deliveries can
+                    // wait for this one.
+                    self.wait_abandoned.store(false, Ordering::Release);
                     return DeliveryClaim::Sweep;
                 }
                 Some(running) if running == thread::current().id() => {
@@ -913,7 +947,9 @@ impl SweepInner {
                     // wait.
                     let remaining = deadline.saturating_duration_since(now());
                     if remaining.is_zero() {
-                        self.wait_abandoned.store(true, Ordering::Release);
+                        if observed_generation == Some(state.sweep_generation) {
+                            self.wait_abandoned.store(true, Ordering::Release);
+                        }
                         return DeliveryClaim::FastPath;
                     }
                     state.parked += 1;
@@ -923,8 +959,10 @@ impl SweepInner {
                         .unwrap_or_else(PoisonError::into_inner);
                     state = guard;
                     state.parked -= 1;
-                    if status.timed_out() {
-                        self.wait_abandoned.store(true, Ordering::Release);
+                    if status.timed_out() && state.in_flight_thread.is_some() {
+                        if observed_generation == Some(state.sweep_generation) {
+                            self.wait_abandoned.store(true, Ordering::Release);
+                        }
                         return DeliveryClaim::FastPath;
                     }
                 }
@@ -936,25 +974,60 @@ impl SweepInner {
     where
         F: FnOnce() -> HermesResult<()>,
     {
+        self.run_sweep_with_timeout(sweep, MAX_SWEEP_WAIT_TIMEOUT)
+    }
+
+    fn run_sweep_with_timeout<F>(&self, sweep: F, wait_timeout: Duration) -> HermesResult<()>
+    where
+        F: FnOnce() -> HermesResult<()>,
+    {
         if self.safe_mode {
             return Ok(());
         }
         let current = thread::current().id();
         let mut state = self.lock_state();
+        // One monotonic deadline per force sweep: spurious wakeups and chained
+        // notifications from unsuccessful sweeps consume the same budget instead of
+        // restarting it, and a budget with no representable deadline fails closed
+        // instead of parking unbounded.
+        let Some(deadline) = Instant::now().checked_add(wait_timeout) else {
+            return Err(HermesError::Timeout(
+                "sweep wait deadline is not representable on this clock".to_owned(),
+            ));
+        };
         loop {
             let in_flight_thread = state.in_flight_thread;
             match in_flight_thread {
                 None => {
                     state.in_flight_thread = Some(current);
+                    state.sweep_generation = state.sweep_generation.wrapping_add(1);
+                    // Claiming a fresh sweep also retires any latch recorded against the
+                    // sweep that exited before this claim, so concurrent deliveries can
+                    // wait for this one.
+                    self.wait_abandoned.store(false, Ordering::Release);
                     drop(state);
                     return self.run_claimed_sweep(sweep);
                 }
                 Some(running) if running == current => return Ok(()),
                 Some(_) => {
-                    state = self
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(HermesError::Timeout(
+                            "sweep wait timed out waiting for the in-flight sweep to settle"
+                                .to_owned(),
+                        ));
+                    }
+                    let (guard, status) = self
                         .settled
-                        .wait(state)
+                        .wait_timeout(state, remaining)
                         .unwrap_or_else(PoisonError::into_inner);
+                    state = guard;
+                    if status.timed_out() && state.in_flight_thread.is_some() {
+                        return Err(HermesError::Timeout(
+                            "sweep wait timed out waiting for the in-flight sweep to settle"
+                                .to_owned(),
+                        ));
+                    }
                 }
             }
         }
@@ -995,6 +1068,7 @@ impl PluginSweepCoordinator {
                 safe_mode,
                 state: Mutex::new(SweepState {
                     in_flight_thread: None,
+                    sweep_generation: 0,
                     wait_timeout: wait_timeout.min(MAX_SWEEP_WAIT_TIMEOUT),
                     parked: 0,
                 }),
@@ -1077,7 +1151,9 @@ impl PluginSweepCoordinator {
 
     /// Run an explicit (force) sweep on this manager.
     ///
-    /// Waits for an already in-flight sweep on another thread to settle first. A force reload does
+    /// Waits for an already in-flight sweep on another thread to settle first; that wait is
+    /// bounded by [`MAX_SWEEP_WAIT_TIMEOUT`] and fails with [`HermesError::Timeout`] once the
+    /// budget elapses or its deadline cannot be represented on the clock. A force reload does
     /// not clear a previously recorded success, so later deliveries keep their fast path while it
     /// runs. Re-entrant calls from the sweeping thread are no-ops.
     pub fn run_sweep<F>(&self, sweep: F) -> HermesResult<()>
@@ -1159,10 +1235,9 @@ impl PluginManager {
     }
 
     fn acquire_lock(&self) -> HermesResult<File> {
-        acquire_exclusive_lock(
-            &self.plugins_root.join(PLUGIN_LOCK_MUTEX_FILENAME),
-            "plugin lockfile mutex",
-        )
+        let mutex_path = self.plugins_root.join(PLUGIN_LOCK_MUTEX_FILENAME);
+        reject_symlink(&mutex_path)?;
+        acquire_exclusive_lock(&mutex_path, "plugin lockfile mutex")
     }
 
     fn root_exists_checked(&self) -> HermesResult<bool> {
@@ -1949,10 +2024,11 @@ mod tests {
     use super::{
         DEFAULT_SWEEP_WAIT_TIMEOUT, HERMES_SAFE_MODE_ENV, LLM_HTTP_RESPONSE_HOOK,
         MAX_PLUGIN_ENTRIES, MAX_PLUGIN_FILES, MAX_PLUGIN_WALK_DEPTH, MAX_SWEEP_WAIT_TIMEOUT,
-        PLUGIN_HOOK_POLICIES, PLUGIN_LOCK_SCHEMA_VERSION, PLUGIN_STAGING_PREFIX, PluginCapability,
+        PLUGIN_HOOK_POLICIES, PLUGIN_LOCK_MUTEX_FILENAME, PLUGIN_LOCK_SCHEMA_VERSION,
+        PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML, PLUGIN_STAGING_PREFIX, PluginCapability,
         PluginGuard, PluginHookIsolation, PluginLockFile, PluginManager, PluginManifest,
         PluginSweepCoordinator, audit_plugin_hook_isolation, copy_directory_confined_with_limits,
-        env_flag_enabled, load_manifest_from_dir, plugin_hook_policy,
+        env_flag_enabled, load_manifest_from_dir, normalize_plugin_extra_files, plugin_hook_policy,
         validate_plugin_hook_registration,
     };
 
@@ -2109,6 +2185,26 @@ mod tests {
             })
             .collect();
         assert!(staging_leftovers.is_empty(), "{staging_leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_plugin_lock_mutex_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let plugins_root = dir.path().join("plugins");
+        std::fs::create_dir_all(&plugins_root).unwrap();
+        let target = dir.path().join("mutex-target");
+        std::fs::write(&target, b"not a lock").unwrap();
+        symlink(&target, plugins_root.join(PLUGIN_LOCK_MUTEX_FILENAME)).unwrap();
+
+        let mgr = PluginManager::new(plugins_root, PluginGuard::strict_default());
+        let error = mgr.discover().unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("symlink")),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -2652,6 +2748,77 @@ mod tests {
             mgr.verify("declared-plug").unwrap_err(),
             HermesError::Security(_)
         ));
+    }
+
+    #[test]
+    fn bundle_digest_map_cannot_pin_reserved_manifest_filenames() {
+        let digest = Redactor::sha256_hex(b"manifest-bytes");
+        for reserved in [PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML] {
+            let files = BTreeMap::from([(reserved.to_owned(), digest.clone())]);
+            let error = normalize_plugin_extra_files(&files, "demo").unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Security(message) if message.contains(reserved)),
+                "{error:?}"
+            );
+        }
+
+        // Ordinary bundle files stay accepted, including below a reserved filename.
+        let extra = BTreeMap::from([(
+            "assets/data.txt".to_owned(),
+            Redactor::sha256_hex(b"trusted-data"),
+        )]);
+        assert!(normalize_plugin_extra_files(&extra, "demo").is_ok());
+
+        // Manifest validation refuses a digest map pinning either reserved manifest.
+        for reserved in [PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML] {
+            let manifest = PluginManifest {
+                name: "demo".to_owned(),
+                version: "1.0.0".to_owned(),
+                description: "Test plugin".to_owned(),
+                entry: "entry.wasm".to_owned(),
+                sha256: Redactor::sha256_hex(b"payload"),
+                capabilities: vec![PluginCapability::Tools],
+                extra_files_sha256: BTreeMap::from([(
+                    reserved.to_owned(),
+                    Redactor::sha256_hex(b"sibling"),
+                )]),
+            };
+            let error = PluginGuard::strict_default()
+                .validate_manifest(&manifest)
+                .unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Security(message) if message.contains(reserved)),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_validation_rejects_duplicate_capabilities() {
+        let guard = PluginGuard::allow_all();
+        let manifest = PluginManifest {
+            name: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Test plugin".to_owned(),
+            entry: "entry.wasm".to_owned(),
+            sha256: Redactor::sha256_hex(b"payload"),
+            capabilities: vec![
+                PluginCapability::Tools,
+                PluginCapability::Hooks,
+                PluginCapability::Tools,
+            ],
+            extra_files_sha256: BTreeMap::new(),
+        };
+        let error = guard.validate_manifest(&manifest).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Validation(message) if message.contains("duplicate")),
+            "{error:?}"
+        );
+
+        // The same capabilities without duplication stay accepted.
+        let mut distinct = manifest.clone();
+        distinct.capabilities = vec![PluginCapability::Hooks, PluginCapability::Tools];
+        guard.validate_manifest(&distinct).unwrap();
     }
 
     #[test]
@@ -3491,6 +3658,261 @@ mod tests {
             .unwrap();
         assert_eq!(sweeps.load(Ordering::SeqCst), sweeps_before + 1);
         assert!(registered.load(Ordering::SeqCst));
+        assert!(coordinator.sweep_finished());
+    }
+
+    #[test]
+    fn an_abandoned_wait_is_reset_when_the_stalled_sweep_exits() {
+        let coordinator = PluginSweepCoordinator::with_options(false, Duration::from_millis(100));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let sweeps = Arc::new(AtomicUsize::new(0));
+        let registered = Arc::new(AtomicBool::new(false));
+
+        let sweeper = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let sweeps = Arc::clone(&sweeps);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    started.wait();
+                    release.wait();
+                    Err(HermesError::Validation("first sweep failed".to_owned()))
+                })
+            })
+        };
+        started.wait();
+        assert!(coordinator.in_flight());
+
+        let waiter = {
+            let coordinator = coordinator.clone();
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| -> HermesResult<()> {
+                    panic!("a delivery must not sweep behind the stalled first sweep");
+                })
+            })
+        };
+        wait_for_waiter(&coordinator);
+        waiter.join().unwrap().unwrap();
+        assert!(coordinator.wait_abandoned());
+        assert!(!coordinator.sweep_finished());
+
+        // While the stalled sweep stays in flight, the latch keeps later deliveries from
+        // parking behind it again: with a long budget re-parking would outlive the bound.
+        coordinator.set_wait_timeout(Duration::from_secs(600));
+        let skipped = run_with_deadline("a delivery parked on the stalled sweep again", {
+            let coordinator = coordinator.clone();
+            move || {
+                coordinator.prepare_delivery(|| -> HermesResult<()> {
+                    panic!("a delivery must not sweep behind the stalled first sweep");
+                })
+            }
+        });
+        skipped.unwrap();
+
+        release.wait();
+        assert!(sweeper.join().unwrap().is_err());
+        assert!(!coordinator.sweep_finished());
+        assert!(!coordinator.wait_abandoned());
+
+        // A recovery sweep claimed after the failed one is waited for like a first sweep:
+        // the latch belonged to the failed sweep alone.
+        let recovery_started = Arc::new(Barrier::new(2));
+        let recovery_release = Arc::new(Barrier::new(2));
+        let recovery = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&recovery_started);
+            let release = Arc::clone(&recovery_release);
+            let sweeps = Arc::clone(&sweeps);
+            let registered = Arc::clone(&registered);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    started.wait();
+                    release.wait();
+                    registered.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+        };
+        recovery_started.wait();
+        assert!(coordinator.in_flight());
+
+        let follower = {
+            let coordinator = coordinator.clone();
+            let registered = Arc::clone(&registered);
+            thread::spawn(move || {
+                let result = coordinator.prepare_delivery(|| -> HermesResult<()> {
+                    panic!("a delivery must wait for the recovery sweep instead of skipping it");
+                });
+                (result, registered.load(Ordering::SeqCst))
+            })
+        };
+        wait_for_waiter(&coordinator);
+        assert!(!coordinator.wait_abandoned());
+
+        recovery_release.wait();
+        recovery.join().unwrap().unwrap();
+        let (result, saw_registered) = follower.join().unwrap();
+        result.unwrap();
+        assert!(saw_registered);
+        assert_eq!(sweeps.load(Ordering::SeqCst), 2);
+        assert!(coordinator.sweep_finished());
+    }
+
+    #[test]
+    fn a_stale_waiter_cannot_abandon_a_fresh_recovery_sweep() {
+        let wait_budget = Duration::from_secs(60);
+        let coordinator = PluginSweepCoordinator::with_options(false, wait_budget);
+        let t0 = Instant::now();
+        let offset_secs = Arc::new(AtomicU64::new(0));
+
+        // Hold the slot for sweep A under a generation the waiter will observe.
+        {
+            let mut state = coordinator.inner.lock_state();
+            state.in_flight_thread = Some(thread::current().id());
+            state.sweep_generation = 1;
+        }
+
+        let (delivered, mailbox) = mpsc::channel();
+        let waiter = {
+            let coordinator = coordinator.clone();
+            let offset_secs = Arc::clone(&offset_secs);
+            thread::spawn(move || {
+                let result = coordinator.inner.prepare_delivery_with_clock(
+                    || -> HermesResult<()> {
+                        panic!("a stale delivery must not run a fallback sweep");
+                    },
+                    move || t0 + Duration::from_secs(offset_secs.load(Ordering::Acquire)),
+                );
+                delivered.send(result).unwrap();
+            })
+        };
+        wait_for_waiter(&coordinator);
+        assert_eq!(coordinator.waiting_deliveries(), 1);
+        assert!(!coordinator.wait_abandoned());
+
+        // Sweep A exits without notifying the waiter, then a fresh recovery sweep C
+        // claims the slot at a new generation.
+        {
+            let mut state = coordinator.inner.lock_state();
+            state.in_flight_thread = None;
+        }
+        let recovery_started = Arc::new(Barrier::new(2));
+        let recovery_release = Arc::new(Barrier::new(2));
+        let recovery = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&recovery_started);
+            let release = Arc::clone(&recovery_release);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    started.wait();
+                    release.wait();
+                    Ok(())
+                })
+            })
+        };
+        recovery_started.wait();
+        assert!(coordinator.in_flight());
+
+        // The waiter's single deadline elapses while recovery sweep C is in flight; the
+        // stale waiter must return on the fast path without poisoning C's latch.
+        offset_secs.store(wait_budget.as_secs(), Ordering::Release);
+        nudge_parked_deliveries(&coordinator);
+        let result = mailbox
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stale delivery never returned");
+        waiter.join().unwrap();
+        result.unwrap();
+        assert!(!coordinator.wait_abandoned());
+        assert!(!coordinator.sweep_finished());
+
+        recovery_release.wait();
+        recovery.join().unwrap().unwrap();
+        assert!(coordinator.sweep_finished());
+    }
+
+    #[test]
+    fn run_sweep_with_timeout_reports_a_timeout_behind_a_stalled_sweep() {
+        let coordinator = PluginSweepCoordinator::with_options(false, Duration::from_secs(60));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let sweeper = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    started.wait();
+                    release.wait();
+                    Ok(())
+                })
+            })
+        };
+        started.wait();
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let result = coordinator.inner.run_sweep_with_timeout(
+            {
+                let runs = Arc::clone(&runs);
+                move || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            Duration::from_millis(50),
+        );
+        assert!(matches!(result, Err(HermesError::Timeout(_))), "{result:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert!(coordinator.in_flight());
+
+        release.wait();
+        sweeper.join().unwrap().unwrap();
+        assert!(coordinator.sweep_finished());
+    }
+
+    #[test]
+    fn run_sweep_with_timeout_hands_off_when_the_in_flight_sweep_settles() {
+        let coordinator = PluginSweepCoordinator::with_options(false, Duration::from_secs(60));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let sweeper = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    started.wait();
+                    release.wait();
+                    Ok(())
+                })
+            })
+        };
+        started.wait();
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let recovery = {
+            let coordinator = coordinator.clone();
+            let runs = Arc::clone(&runs);
+            thread::spawn(move || {
+                coordinator.inner.run_sweep_with_timeout(
+                    || {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    Duration::from_secs(5),
+                )
+            })
+        };
+
+        // Settle the in-flight sweep while the force sweep is waiting, so the handoff
+        // runs cleanly instead of reporting a timeout.
+        release.wait();
+        sweeper.join().unwrap().unwrap();
+        recovery.join().unwrap().unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert!(coordinator.sweep_finished());
     }
 
