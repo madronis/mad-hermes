@@ -11,21 +11,38 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hermes_core::{HermesError, HermesResult, TerminalBackendKind};
-use hermes_security::{is_dangerous_env_key, validate_env_entry};
+use hermes_core::{HermesError, HermesResult, SecretScope, TerminalBackendKind};
+use hermes_security::{Redactor, is_dangerous_env_key, validate_env_entry};
 use hermes_terminal::background::{
     MAX_STDIN_WRITE_BYTES, MAX_WAIT_TIMEOUT_MS, MIN_WAIT_TIMEOUT_MS, ProcessClose, ProcessLog,
     ProcessPoll, ProcessWait, ProcessWrite,
 };
-use hermes_terminal::{ExecOutput, ExecRequest, MAX_TIMEOUT_SECS, PinnedCwd, ProcessState};
+use hermes_terminal::{
+    BackgroundProcessInfo, ExecOutput, ExecRequest, MAX_TIMEOUT_SECS, PinnedCwd, ProcessState,
+};
 use serde_json::{Value, json};
 
 use crate::trait_def::{Tool, ToolContext, ToolError, ToolResult};
 
 const HARD_MAX_OUTPUT_BYTES: usize = 1_048_576;
 
-/// Default bytes returned by one `process_manage` log slice.
+/// Default and maximum bytes returned by one `process_manage` log slice.
 const DEFAULT_LOG_LIMIT: usize = 64 * 1024;
+
+/// Maximum number of background jobs serialized by one list response.
+const MAX_LISTED_JOBS: usize = 64;
+
+/// Maximum serialized bytes of one background job list response.
+const MAX_LIST_OUTPUT_BYTES: usize = DEFAULT_LOG_LIMIT;
+
+/// Maximum echoed bytes of one listed job command.
+const MAX_JOB_COMMAND_BYTES: usize = 256;
+
+/// Maximum echoed bytes of one listed job output preview.
+const MAX_JOB_PREVIEW_BYTES: usize = 512;
+
+/// Maximum echoed bytes of one listed job working directory.
+const MAX_JOB_CWD_BYTES: usize = 1024;
 
 /// Execute commands in the foreground or manage background processes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -69,11 +86,11 @@ impl Tool for TerminalTool {
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Optional workspace-confined working directory."
+                    "description": "Optional workspace-confined working directory; must be trimmed and contain no NUL or control characters."
                 },
                 "workdir": {
                     "type": "string",
-                    "description": "Alias for 'cwd': optional workspace-confined working directory."
+                    "description": "Alias for 'cwd': optional workspace-confined working directory; must be trimmed and contain no NUL or control characters."
                 },
                 "timeout_secs": {
                     "type": "integer",
@@ -83,7 +100,7 @@ impl Tool for TerminalTool {
                 "env": {
                     "type": "object",
                     "additionalProperties": { "type": "string" },
-                    "description": "Additional environment variables for the child process."
+                    "description": "Additional environment variables for the child process; keys that differ only by letter case are rejected."
                 },
                 "max_output_bytes": {
                     "type": "integer",
@@ -93,6 +110,10 @@ impl Tool for TerminalTool {
                 "id": {
                     "type": "string",
                     "description": "Background process identifier for 'bg_kill'."
+                },
+                "process_id": {
+                    "type": "string",
+                    "description": "Optional alias for 'id' on 'bg_kill'."
                 },
                 "stdin": {
                     "type": "boolean",
@@ -133,6 +154,12 @@ impl Tool for TerminalTool {
 }
 
 /// Poll, inspect, feed, await, list, kill, or close session-owned background processes.
+///
+/// Approval policy is enforced by the agent engine before [`Tool::execute`] is
+/// called: `process_manage` is a per-call-approval tool, and the approval
+/// engine evaluates `write`/`submit` stdin injection at high risk. This tool
+/// therefore only validates and bounds its own inputs; it never treats
+/// caller-supplied arguments as evidence of approval.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessManageTool;
 
@@ -194,7 +221,7 @@ impl Tool for ProcessManageTool {
                     "type": "integer",
                     "minimum": 1,
                     "default": DEFAULT_LOG_LIMIT,
-                    "description": "Maximum bytes returned by 'log', capped at 64 KiB."
+                    "description": "Maximum bytes returned by 'log'; values above 64 KiB are clamped and 0 is rejected."
                 },
                 "timeout_ms": {
                     "type": "integer",
@@ -205,7 +232,7 @@ impl Tool for ProcessManageTool {
                 },
                 "data": {
                     "type": "string",
-                    "description": "UTF-8 data for 'write' or 'submit'; submit appends one newline. Capped at 64 KiB."
+                    "description": "UTF-8 data for 'write' or 'submit'; submit appends one newline. Capped at 64 KiB, and NUL or control characters other than tab, newline, and carriage return are rejected."
                 },
                 "close_stdin": {
                     "type": "boolean",
@@ -243,8 +270,11 @@ impl Tool for ProcessManageTool {
 }
 
 /// Reject a caller-supplied session id unless it is the current session.
+///
+/// Explicit `null` is treated as an omitted argument so it cannot shadow a
+/// valid value or fail an otherwise session-scoped call.
 fn validate_session_argument(args: &Value, ctx: &ToolContext) -> HermesResult<()> {
-    let Some(value) = args.get("session_id") else {
+    let Some(value) = args.get("session_id").filter(|value| !value.is_null()) else {
         return Ok(());
     };
     let requested = value
@@ -258,22 +288,46 @@ fn validate_session_argument(args: &Value, ctx: &ToolContext) -> HermesResult<()
     Ok(())
 }
 
+/// Select the single non-null value among a primary argument and its aliases.
+///
+/// Explicit `null` counts as omitted (matching `cwd`/`workdir` handling) rather
+/// than shadowing a valid alias. Supplying more than one non-null spelling is
+/// ambiguous and rejected fail-closed.
+fn select_alias<'a>(
+    args: &'a Value,
+    keys: &[&str],
+) -> Result<Option<(String, &'a Value)>, ToolError> {
+    let mut selected: Option<(String, &'a Value)> = None;
+    for key in keys {
+        let Some(value) = args.get(*key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        if let Some((previous, _)) = &selected {
+            return Err(ToolError::InvalidArguments(format!(
+                "specify only one of '{previous}' or '{key}'"
+            )));
+        }
+        selected = Some(((*key).to_owned(), value));
+    }
+    Ok(selected)
+}
+
 /// Resolve a job identifier from its documented aliases.
 fn process_job_id(args: &Value) -> Result<String, ToolError> {
-    for key in ["job_id", "id", "process_id"] {
-        if args.get(key).is_some() {
-            let id = required_string(args, key)?;
-            if id.trim().is_empty() {
-                return Err(ToolError::InvalidArguments(format!(
-                    "'{key}' must not be empty"
-                )));
-            }
-            return Ok(id);
-        }
+    let Some((key, value)) = select_alias(args, &["job_id", "id", "process_id"])? else {
+        return Err(ToolError::InvalidArguments(
+            "'job_id' must be a string".to_owned(),
+        ));
+    };
+    let id = value
+        .as_str()
+        .ok_or_else(|| ToolError::InvalidArguments(format!("'{key}' must be a string")))?;
+    if id.trim().is_empty() {
+        return Err(ToolError::InvalidArguments(format!(
+            "'{key}' must not be empty"
+        )));
     }
-    Err(ToolError::InvalidArguments(
-        "'job_id' must be a string".to_owned(),
-    ))
+    Ok(id.to_owned())
 }
 
 fn poll_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -282,15 +336,25 @@ fn poll_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> 
     Ok(render_poll(&snapshot))
 }
 
+/// Clamp a requested log slice to the documented 64 KiB ceiling.
+///
+/// Zero is rejected (rather than silently defaulted) so a malformed request
+/// never looks like a successful empty read, and excessive values are clamped
+/// before the registry allocates a slice.
+fn effective_log_limit(requested: Option<usize>) -> Result<usize, ToolError> {
+    match requested {
+        None => Ok(DEFAULT_LOG_LIMIT),
+        Some(0) => Err(ToolError::InvalidArguments(
+            "'limit' must be greater than zero".to_owned(),
+        )),
+        Some(limit) => Ok(limit.min(DEFAULT_LOG_LIMIT)),
+    }
+}
+
 fn log_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
     let id = process_job_id(args)?;
     let offset = optional_usize(args, "offset")?.unwrap_or(0);
-    let limit = optional_usize(args, "limit")?.unwrap_or(DEFAULT_LOG_LIMIT);
-    if limit == 0 {
-        return Err(
-            ToolError::InvalidArguments("'limit' must be greater than zero".to_owned()).into(),
-        );
-    }
+    let limit = effective_log_limit(optional_usize(args, "limit")?)?;
     let snapshot = ctx
         .bg_processes
         .log(ctx.session_id.as_str(), &id, offset, limit)?;
@@ -323,12 +387,36 @@ async fn write_background(
         ))
         .into());
     }
+    validate_stdin_data(&data)?;
     let payload = if submit { format!("{data}\n") } else { data };
     let snapshot = ctx
         .bg_processes
         .write(ctx.session_id.as_str(), &id, &payload, close_stdin)
         .await?;
     Ok(render_write(&snapshot, submit))
+}
+
+/// Reject stdin payloads that could smuggle binary or terminal-control bytes
+/// into a running child process.
+///
+/// Tab, newline, and carriage return remain accepted because they are the
+/// documented line-editing and TUI submission characters.
+fn validate_stdin_data(data: &str) -> Result<(), ToolError> {
+    if data.contains('\0') {
+        return Err(ToolError::InvalidArguments(
+            "'data' must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if data
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\t' | '\n' | '\r'))
+    {
+        return Err(ToolError::InvalidArguments(
+            "'data' must not contain control characters other than tab, newline, and carriage return"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn close_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -349,15 +437,7 @@ fn close_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult>
 
 fn list_managed_background(ctx: &ToolContext) -> HermesResult<ToolResult> {
     let processes = ctx.bg_processes.list_for_session(ctx.session_id.as_str());
-    let count = processes.len();
-    Ok(ToolResult {
-        output: serde_json::to_string_pretty(&processes)?,
-        is_error: false,
-        metadata: json!({
-            "action": "list",
-            "count": count
-        }),
-    })
+    render_background_list(&processes, &ctx.secrets, "list")
 }
 
 fn kill_managed_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -401,8 +481,12 @@ fn render_poll(snapshot: &ProcessPoll) -> ToolResult {
 }
 
 fn render_log(snapshot: &ProcessLog) -> ToolResult {
+    // The registry already bounds slices; re-bound locally so a backend change
+    // can never expand this response past the documented 64 KiB ceiling.
+    let mut output = snapshot.output.clone();
+    let clamped = truncate_string_to_boundary(&mut output, snapshot.limit.min(DEFAULT_LOG_LIMIT));
     ToolResult {
-        output: snapshot.output.clone(),
+        output,
         is_error: false,
         metadata: json!({
             "action": "log",
@@ -415,7 +499,7 @@ fn render_log(snapshot: &ProcessLog) -> ToolResult {
             "captured_bytes": snapshot.captured_bytes,
             "captured_lines": snapshot.captured_lines,
             "total_bytes": snapshot.total_bytes,
-            "truncated": snapshot.truncated
+            "truncated": snapshot.truncated || clamped
         }),
     }
 }
@@ -530,7 +614,7 @@ async fn run_foreground(args: &Value, ctx: &ToolContext) -> HermesResult<ToolRes
         ));
     }
     let output = ctx.terminal.execute(&request).await?;
-    let rendered = render_exec_output(&output);
+    let (rendered, render_truncated) = render_exec_output(&output);
     Ok(ToolResult {
         output: rendered,
         is_error: output.exit_code != 0 || output.timed_out,
@@ -538,7 +622,7 @@ async fn run_foreground(args: &Value, ctx: &ToolContext) -> HermesResult<ToolRes
             "action": "run",
             "exit_code": output.exit_code,
             "duration_ms": output.duration_ms,
-            "truncated": output.truncated,
+            "truncated": output.truncated || render_truncated,
             "timed_out": output.timed_out
         }),
     })
@@ -552,6 +636,8 @@ fn start_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult>
         .map_or(HARD_MAX_OUTPUT_BYTES, |limit| {
             limit.min(HARD_MAX_OUTPUT_BYTES)
         });
+    // Background jobs are spawned by the registry, so its configured ceiling
+    // (not the foreground terminal backend's) is the effective per-job limit.
     let bg_max = ctx
         .bg_processes
         .max_timeout_secs()
@@ -567,6 +653,7 @@ fn start_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult>
     };
     let pipe_stdin = optional_bool(args, "stdin", false)?;
     let request = build_request(args, ctx, limits)?;
+    let timeout_secs = request.timeout_secs.unwrap_or(bg_default).min(bg_max);
     let id = ctx.bg_processes.spawn_for_session_with_stdin(
         request,
         ctx.session_id.as_str(),
@@ -578,24 +665,130 @@ fn start_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult>
         metadata: json!({
             "action": "bg_start",
             "id": id,
-            "stdin": pipe_stdin
+            "stdin": pipe_stdin,
+            "timeout_secs": timeout_secs,
+            "max_timeout_secs": bg_max
         }),
     })
 }
 
-/// List the caller's managed background process snapshots as pretty-printed JSON.
+/// List the caller's managed background process snapshots as bounded JSON.
 fn list_background(ctx: &ToolContext) -> HermesResult<ToolResult> {
     let processes = ctx.bg_processes.list_for_session(ctx.session_id.as_str());
+    render_background_list(&processes, &ctx.secrets, "bg_list")
+}
+
+/// Serialize a bounded, redacted background job list.
+///
+/// At most [`MAX_LISTED_JOBS`] jobs are echoed, each command/preview is
+/// truncated on a UTF-8 boundary, and whole trailing jobs are dropped until the
+/// pretty-printed JSON fits [`MAX_LIST_OUTPUT_BYTES`]. Dropping whole jobs keeps
+/// the response valid JSON while the summary fields report every omission.
+fn render_background_list(
+    processes: &[BackgroundProcessInfo],
+    secrets: &SecretScope,
+    action: &str,
+) -> HermesResult<ToolResult> {
     let count = processes.len();
-    let output = serde_json::to_string_pretty(&processes)?;
-    Ok(ToolResult {
-        output,
-        is_error: false,
-        metadata: json!({
-            "action": "bg_list",
-            "count": count
-        }),
-    })
+    // Surface active jobs first and then the most recently started jobs. Both
+    // the job cap and the byte budget drop entries from the tail, so this
+    // ordering keeps running jobs and the newest snapshots from being hidden
+    // behind stale completed jobs when either cap triggers.
+    let mut ordered: Vec<&BackgroundProcessInfo> = processes.iter().collect();
+    ordered.sort_by(|left, right| {
+        let left_running = matches!(left.state, ProcessState::Running);
+        let right_running = matches!(right.state, ProcessState::Running);
+        right_running
+            .cmp(&left_running)
+            .then_with(|| right.started_at.cmp(&left.started_at))
+            .then_with(|| right.id.cmp(&left.id))
+    });
+    let mut listed = Vec::with_capacity(count.min(MAX_LISTED_JOBS));
+    let mut text_truncated = false;
+    for info in ordered.into_iter().take(MAX_LISTED_JOBS) {
+        let (job, job_truncated) = bounded_background_job(info, secrets);
+        text_truncated |= job_truncated;
+        listed.push(job);
+    }
+    loop {
+        // `listed` is always a prefix of the priority-ordered jobs and holds at
+        // most MAX_LISTED_JOBS entries, so this is the exact number of jobs the
+        // response omits.
+        let omitted_count = count.saturating_sub(listed.len());
+        let truncated = text_truncated || omitted_count > 0;
+        let mut payload = serde_json::Map::new();
+        payload.insert("processes".to_owned(), serde_json::to_value(&listed)?);
+        payload.insert("count".to_owned(), json!(count));
+        payload.insert("listed".to_owned(), json!(listed.len()));
+        payload.insert("truncated".to_owned(), json!(truncated));
+        payload.insert("omitted_count".to_owned(), json!(omitted_count));
+        let output = serde_json::to_string_pretty(&Value::Object(payload))?;
+        if output.len() <= MAX_LIST_OUTPUT_BYTES || listed.is_empty() {
+            return Ok(ToolResult {
+                output,
+                is_error: false,
+                metadata: json!({
+                    "action": action,
+                    "count": count,
+                    "listed": listed.len(),
+                    "truncated": truncated,
+                    "omitted_count": omitted_count,
+                }),
+            });
+        }
+        listed.pop();
+    }
+}
+
+/// Clone one job snapshot with redacted, UTF-8-bounded echoed strings.
+fn bounded_background_job(
+    info: &BackgroundProcessInfo,
+    secrets: &SecretScope,
+) -> (BackgroundProcessInfo, bool) {
+    let mut job = info.clone();
+    let (command, command_truncated) =
+        bounded_redacted_text(&info.command, MAX_JOB_COMMAND_BYTES, secrets);
+    let (preview, preview_truncated) =
+        bounded_redacted_text(&info.output_preview, MAX_JOB_PREVIEW_BYTES, secrets);
+    let cwd_display = info.cwd.to_string_lossy();
+    let (cwd, cwd_truncated) = bounded_redacted_text(&cwd_display, MAX_JOB_CWD_BYTES, secrets);
+    job.command = command;
+    job.output_preview = preview;
+    job.cwd = PathBuf::from(cwd);
+    (job, command_truncated || preview_truncated || cwd_truncated)
+}
+
+/// Redact a string before truncating it so a secret is never bisected into a
+/// partially redacted echo.
+fn bounded_redacted_text(text: &str, max_bytes: usize, secrets: &SecretScope) -> (String, bool) {
+    let redacted = Redactor::redact_text(text, Some(secrets));
+    let (bounded, truncated) = truncate_utf8(&redacted, max_bytes);
+    (bounded.to_owned(), truncated)
+}
+
+/// Truncate `text` to at most `max_bytes` without splitting a UTF-8 character.
+fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    (&text[..end], true)
+}
+
+/// In-place variant of [`truncate_utf8`] returning whether it removed bytes.
+fn truncate_string_to_boundary(text: &mut String, max_bytes: usize) -> bool {
+    if text.len() <= max_bytes {
+        return false;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    text.truncate(end);
+    true
 }
 
 /// Request termination of a managed background process.
@@ -668,11 +861,12 @@ fn build_request(
 /// Extract the optional working directory from `cwd` or its `workdir` alias.
 ///
 /// Supplying both keys is rejected. Explicit `null` counts as omitted, and a
-/// non-string value is rejected under whichever key supplied it.
+/// non-string value is rejected under whichever key supplied it. Accepted
+/// paths must already be trimmed and must not contain NUL or control bytes.
 fn resolve_optional_cwd(args: &Value) -> Result<Option<String>, ToolError> {
     let cwd = args.get("cwd").filter(|value| !value.is_null());
     let workdir = args.get("workdir").filter(|value| !value.is_null());
-    if let (Some(_), Some(_)) = (cwd, workdir) {
+    if cwd.is_some() && workdir.is_some() {
         return Err(ToolError::InvalidArguments(
             "specify only one of 'cwd' or 'workdir'".to_owned(),
         ));
@@ -683,11 +877,36 @@ fn resolve_optional_cwd(args: &Value) -> Result<Option<String>, ToolError> {
         // Supplying both is rejected above; both absent means no directory.
         _ => return Ok(None),
     };
-    value
+    let path = value
         .as_str()
-        .map(str::to_owned)
-        .map(Some)
-        .ok_or_else(|| ToolError::InvalidArguments(format!("'{key}' must be a string")))
+        .ok_or_else(|| ToolError::InvalidArguments(format!("'{key}' must be a string")))?;
+    validate_working_directory_argument(key, path)?;
+    Ok(Some(path.to_owned()))
+}
+
+/// Validate one caller-supplied working directory argument.
+fn validate_working_directory_argument(key: &str, path: &str) -> Result<(), ToolError> {
+    if path.trim().is_empty() {
+        return Err(ToolError::InvalidArguments(format!(
+            "'{key}' must not be empty"
+        )));
+    }
+    if path.trim() != path {
+        return Err(ToolError::InvalidArguments(format!(
+            "'{key}' must not have leading or trailing whitespace"
+        )));
+    }
+    if path.contains('\0') {
+        return Err(ToolError::InvalidArguments(format!(
+            "'{key}' must not contain NUL bytes"
+        )));
+    }
+    if path.chars().any(char::is_control) {
+        return Err(ToolError::InvalidArguments(format!(
+            "'{key}' must not contain control characters"
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve and validate the command working directory.
@@ -702,10 +921,9 @@ fn resolve_cwd(
     args: &Value,
     ctx: &ToolContext,
 ) -> HermesResult<(Option<PathBuf>, Option<PinnedCwd>)> {
-    let requested = resolve_optional_cwd(args)?.unwrap_or_default();
-    let trimmed = requested.trim();
+    let requested = resolve_optional_cwd(args)?;
     if ctx.terminal.kind() != TerminalBackendKind::Local {
-        if !trimmed.is_empty() {
+        if requested.is_some() {
             return Err(HermesError::Security(
                 "custom working directories are only supported on the local terminal backend; refusing to apply a host path to a remote isolation backend".to_owned(),
             ));
@@ -714,10 +932,9 @@ fn resolve_cwd(
     }
     #[cfg(unix)]
     {
-        let target = if trimmed.is_empty() {
-            Path::new(".")
-        } else {
-            Path::new(&requested)
+        let target = match requested.as_deref() {
+            Some(path) => Path::new(path),
+            None => Path::new("."),
         };
         let (dir_fd, resolved) = ctx.path_policy.open_dir(target).map_err(|error| {
             if matches!(
@@ -751,10 +968,9 @@ fn resolve_cwd(
     }
     #[cfg(not(unix))]
     {
-        let cwd = if trimmed.is_empty() {
-            ctx.path_policy.root().to_path_buf()
-        } else {
-            ctx.path_policy.check_read(Path::new(&requested))?
+        let cwd = match requested.as_deref() {
+            Some(path) => ctx.path_policy.check_read(Path::new(path))?,
+            None => ctx.path_policy.root().to_path_buf(),
         };
         if !cwd.is_dir() {
             return Err(ToolError::InvalidArguments(format!(
@@ -768,6 +984,10 @@ fn resolve_cwd(
 }
 
 /// Parse an optional string-to-string environment map.
+///
+/// Keys that differ only by ASCII letter case are rejected: POSIX environments
+/// are case-sensitive while Windows treats them case-insensitively, so echoing
+/// both spellings would make child-process environment resolution ambiguous.
 fn parse_env(args: &Value) -> HermesResult<BTreeMap<String, String>> {
     let Some(value) = args.get("env") else {
         return Ok(BTreeMap::new());
@@ -776,6 +996,7 @@ fn parse_env(args: &Value) -> HermesResult<BTreeMap<String, String>> {
         ToolError::InvalidArguments("'env' must be an object of string values".to_owned())
     })?;
     let mut env = BTreeMap::new();
+    let mut case_folded_keys: BTreeMap<String, String> = BTreeMap::new();
     for (key, value) in object {
         let value = value.as_str().ok_or_else(|| {
             ToolError::InvalidArguments(format!("environment variable '{key}' must be a string"))
@@ -786,6 +1007,13 @@ fn parse_env(args: &Value) -> HermesResult<BTreeMap<String, String>> {
                 "environment variable '{key}' is forbidden because it can alter process loading or command execution"
             )));
         }
+        let case_folded = key.to_ascii_uppercase();
+        if let Some(previous) = case_folded_keys.get(&case_folded) {
+            return Err(HermesError::Security(format!(
+                "environment variable keys '{previous}' and '{key}' differ only in letter case; refusing an ambiguous environment"
+            )));
+        }
+        case_folded_keys.insert(case_folded, key.clone());
         env.insert(key.clone(), value.to_owned());
     }
     Ok(env)
@@ -793,7 +1021,23 @@ fn parse_env(args: &Value) -> HermesResult<BTreeMap<String, String>> {
 
 /// Render stdout, stderr, and terminal-state markers without losing either
 /// captured stream.
-fn render_exec_output(output: &ExecOutput) -> String {
+///
+/// The returned text is guaranteed to be at most [`HARD_MAX_OUTPUT_BYTES`]; the
+/// boolean reports whether this renderer (rather than the backend) truncated
+/// the body to enforce that hard cap.
+fn render_exec_output(output: &ExecOutput) -> (String, bool) {
+    const TRUNCATION_MARKER: &str = "[output truncated]";
+    let mut markers = String::new();
+    if output.timed_out {
+        append_marker(&mut markers, "[command timed out]");
+    }
+    if output.exit_code != 0 {
+        append_marker(&mut markers, &format!("[exit code {}]", output.exit_code));
+    }
+    if output.truncated {
+        append_marker(&mut markers, "[output truncated]");
+    }
+
     let mut rendered = output.stdout.clone();
     if !output.stderr.is_empty() {
         if !rendered.is_empty() && !rendered.ends_with('\n') {
@@ -802,16 +1046,31 @@ fn render_exec_output(output: &ExecOutput) -> String {
         rendered.push_str("[stderr]\n");
         rendered.push_str(&output.stderr);
     }
-    if output.timed_out {
-        append_marker(&mut rendered, "[command timed out]");
+    // When the backend did not already flag truncation, reserve budget for a
+    // renderer-local `[output truncated]` marker (plus its separator) so it can
+    // be appended if the hard cap clamps the body.
+    let local_marker = !output.truncated;
+    let reserved_marker_len = if local_marker {
+        TRUNCATION_MARKER.len() + 1
+    } else {
+        0
+    };
+    // Reserve room for every marker plus the separating newline `append_marker`
+    // may insert, then apply a final fail-safe clamp to the finished string.
+    let separator = usize::from(!rendered.is_empty() && !markers.is_empty());
+    let body_budget = HARD_MAX_OUTPUT_BYTES
+        .saturating_sub(markers.len())
+        .saturating_sub(reserved_marker_len)
+        .saturating_sub(separator);
+    let mut clamped = truncate_string_to_boundary(&mut rendered, body_budget);
+    if clamped && local_marker {
+        append_marker(&mut markers, TRUNCATION_MARKER);
     }
-    if output.exit_code != 0 {
-        append_marker(&mut rendered, &format!("[exit code {}]", output.exit_code));
+    if !markers.is_empty() {
+        append_marker(&mut rendered, &markers);
     }
-    if output.truncated {
-        append_marker(&mut rendered, "[output truncated]");
-    }
-    rendered
+    clamped |= truncate_string_to_boundary(&mut rendered, HARD_MAX_OUTPUT_BYTES);
+    (rendered, clamped)
 }
 
 /// Append a marker line, preserving line separation.
@@ -831,12 +1090,19 @@ fn required_string(args: &Value, key: &str) -> Result<String, ToolError> {
 }
 
 /// Extract a required string field or its alias.
+///
+/// Explicit `null` counts as omitted, and two non-null spellings are rejected
+/// as ambiguous instead of silently preferring the primary key.
 fn required_string_or_alias(args: &Value, key: &str, alias: &str) -> Result<String, ToolError> {
-    if args.get(key).is_some() {
-        required_string(args, key)
-    } else {
-        required_string(args, alias)
-    }
+    let Some((selected, value)) = select_alias(args, &[key, alias])? else {
+        return Err(ToolError::InvalidArguments(format!(
+            "'{key}' must be a string"
+        )));
+    };
+    value
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ToolError::InvalidArguments(format!("'{selected}' must be a string")))
 }
 
 /// Extract an optional string field, falling back to `default`.
@@ -886,7 +1152,7 @@ fn optional_bool(args: &Value, key: &str, default: bool) -> Result<bool, ToolErr
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -898,12 +1164,17 @@ mod tests {
     use hermes_skills::SkillManager;
     use hermes_storage::StateStore;
     use hermes_terminal::{
-        BackgroundProcessRegistry, ExecOutput, ExecRequest, LocalTerminal, TerminalBackend,
+        BackgroundProcessInfo, BackgroundProcessRegistry, ExecOutput, ExecRequest, LocalTerminal,
+        ProcessState, TerminalBackend,
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
+    use time::OffsetDateTime;
 
-    use super::{HARD_MAX_OUTPUT_BYTES, ProcessManageTool, TerminalTool};
+    use super::{
+        DEFAULT_LOG_LIMIT, HARD_MAX_OUTPUT_BYTES, MAX_JOB_COMMAND_BYTES, MAX_JOB_PREVIEW_BYTES,
+        MAX_LIST_OUTPUT_BYTES, MAX_LISTED_JOBS, ProcessManageTool, TerminalTool,
+    };
     use crate::trait_def::{Tool, ToolContext};
 
     struct StubTerminal {
@@ -1616,5 +1887,642 @@ mod tests {
             .unwrap();
         assert_eq!(timed_out.metadata["state"], "timed_out");
         assert!(!timed_out.output.contains("too-late"));
+    }
+
+    fn synthetic_process(index: usize, command: String, preview: String) -> BackgroundProcessInfo {
+        BackgroundProcessInfo {
+            id: format!("job-{index:03}"),
+            session_id: "session-a".to_owned(),
+            command,
+            cwd: PathBuf::from("/workspace"),
+            state: ProcessState::Running,
+            started_at: OffsetDateTime::now_utc(),
+            finished_at: None,
+            output_preview: preview,
+        }
+    }
+
+    #[test]
+    fn effective_log_limit_clamps_and_rejects_zero() {
+        assert_eq!(
+            super::effective_log_limit(None).unwrap(),
+            DEFAULT_LOG_LIMIT,
+            "omitted limit must default to the documented ceiling"
+        );
+        assert_eq!(super::effective_log_limit(Some(1024)).unwrap(), 1024);
+        assert_eq!(
+            super::effective_log_limit(Some(DEFAULT_LOG_LIMIT * 4)).unwrap(),
+            DEFAULT_LOG_LIMIT
+        );
+        assert_eq!(
+            super::effective_log_limit(Some(usize::MAX)).unwrap(),
+            DEFAULT_LOG_LIMIT,
+            "excessive limits must clamp before allocating"
+        );
+        let error = super::effective_log_limit(Some(0)).unwrap_err();
+        assert!(error.to_string().contains("greater than zero"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn log_background_clamps_excessive_limit_to_default() {
+        let dir = TempDir::new().unwrap();
+        let terminal: Arc<dyn TerminalBackend> =
+            Arc::new(LocalTerminal::new(dir.path().to_path_buf()));
+        let ctx = make_context(dir.path(), terminal);
+        let started = TerminalTool::new()
+            .execute(
+                json!({"action": "bg_start", "command": "printf logged-output"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let id = started.metadata["id"].as_str().unwrap().to_owned();
+        let manager = ProcessManageTool::new();
+        manager
+            .execute(
+                json!({"action": "wait", "job_id": &id, "timeout_ms": 5_000}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        let logged = manager
+            .execute(
+                json!({"action": "log", "job_id": &id, "limit": usize::MAX}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            logged.metadata["limit"].as_u64(),
+            Some(u64::try_from(DEFAULT_LOG_LIMIT).unwrap())
+        );
+        assert!(logged.output.len() <= DEFAULT_LOG_LIMIT);
+        assert!(logged.output.contains("logged-output"));
+
+        let error = manager
+            .execute(json!({"action": "log", "job_id": &id, "limit": 0}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("greater than zero"), "{error}");
+
+        manager
+            .execute(json!({"action": "close", "job_id": &id}), &ctx)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn background_list_bounds_job_count_and_reports_omissions() {
+        let secrets = SecretScope::default();
+        let processes: Vec<BackgroundProcessInfo> = (0..MAX_LISTED_JOBS + 6)
+            .map(|index| synthetic_process(index, "echo tiny".to_owned(), String::new()))
+            .collect();
+        let total = processes.len();
+        let result = super::render_background_list(&processes, &secrets, "bg_list").unwrap();
+
+        assert!(
+            result.output.len() <= MAX_LIST_OUTPUT_BYTES,
+            "list output was {} bytes",
+            result.output.len()
+        );
+        let payload: Value = serde_json::from_str(&result.output).unwrap();
+        let jobs = payload["processes"].as_array().unwrap();
+        assert_eq!(jobs.len(), MAX_LISTED_JOBS);
+        assert_eq!(payload["count"], json!(total));
+        assert_eq!(payload["listed"], json!(MAX_LISTED_JOBS));
+        assert_eq!(payload["truncated"], json!(true));
+        assert_eq!(payload["omitted_count"], json!(total - MAX_LISTED_JOBS));
+        assert_eq!(
+            result.metadata["omitted_count"],
+            json!(total - MAX_LISTED_JOBS)
+        );
+    }
+
+    #[test]
+    fn background_list_prioritizes_running_and_newest_jobs() {
+        let secrets = SecretScope::default();
+        let base = OffsetDateTime::now_utc();
+        let mut processes: Vec<BackgroundProcessInfo> = (0..MAX_LISTED_JOBS)
+            .map(|index| {
+                let mut info =
+                    synthetic_process(index, format!("echo completed-{index:03}"), String::new());
+                info.state = ProcessState::Exited { exit_code: 0 };
+                info.started_at = base + time::Duration::seconds(i64::try_from(index).unwrap());
+                info.finished_at = Some(info.started_at);
+                info
+            })
+            .collect();
+        let mut running_ids = Vec::new();
+        for offset in 0..2 {
+            let index = MAX_LISTED_JOBS + offset;
+            let mut info = synthetic_process(index, format!("sleep {index}"), String::new());
+            info.started_at = base + time::Duration::seconds(i64::try_from(index).unwrap());
+            running_ids.push(info.id.clone());
+            processes.push(info);
+        }
+        let total = processes.len();
+        assert_eq!(total, MAX_LISTED_JOBS + 2);
+
+        for action in ["list", "bg_list"] {
+            let result = super::render_background_list(&processes, &secrets, action).unwrap();
+            assert!(
+                result.output.len() <= MAX_LIST_OUTPUT_BYTES,
+                "list output was {} bytes",
+                result.output.len()
+            );
+            let payload: Value = serde_json::from_str(&result.output).unwrap();
+            let jobs = payload["processes"].as_array().unwrap();
+            let expected_omitted = total - MAX_LISTED_JOBS;
+            assert_eq!(payload["count"], json!(total));
+            assert_eq!(payload["listed"], json!(MAX_LISTED_JOBS));
+            assert_eq!(payload["omitted_count"], json!(expected_omitted));
+            assert_eq!(payload["truncated"], json!(true));
+            assert_eq!(result.metadata["count"], json!(total));
+            assert_eq!(result.metadata["listed"], json!(MAX_LISTED_JOBS));
+            assert_eq!(result.metadata["omitted_count"], json!(expected_omitted));
+            assert_eq!(result.metadata["truncated"], json!(true));
+
+            let listed_ids: Vec<&str> =
+                jobs.iter().map(|job| job["id"].as_str().unwrap()).collect();
+            for id in &running_ids {
+                assert!(
+                    listed_ids.contains(&id.as_str()),
+                    "{action} omitted newly running job {id}"
+                );
+            }
+            for job in jobs.iter().take(running_ids.len()) {
+                assert_eq!(job["state"], json!("running"));
+            }
+            for index in 0..expected_omitted {
+                let stale = format!("job-{index:03}");
+                assert!(
+                    !listed_ids.contains(&stale.as_str()),
+                    "{action} listed stale completed job {stale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn background_list_redacts_and_utf8_bounds_echoed_text() {
+        let mut secrets = SecretScope::in_memory();
+        let sentinel = concat!("list-demo-", "value-98765");
+        secrets.set("LIST_TOKEN_FIXTURE", sentinel).unwrap();
+        let long_command = format!("echo {}{}", "a".repeat(MAX_JOB_COMMAND_BYTES), sentinel);
+        let long_preview = format!("{}{}", "🙂".repeat(MAX_JOB_PREVIEW_BYTES / 2), sentinel);
+        let processes = vec![synthetic_process(0, long_command, long_preview)];
+
+        for action in ["list", "bg_list"] {
+            let result = super::render_background_list(&processes, &secrets, action).unwrap();
+            assert!(
+                result.output.len() <= MAX_LIST_OUTPUT_BYTES,
+                "list output was {} bytes",
+                result.output.len()
+            );
+            assert!(
+                !result.output.contains(sentinel),
+                "secret leaked into {action}"
+            );
+            assert!(
+                !result.output.contains("98765"),
+                "secret fragment leaked into {action}"
+            );
+
+            let payload: Value = serde_json::from_str(&result.output).unwrap();
+            let job = &payload["processes"][0];
+            let command = job["command"].as_str().unwrap();
+            let preview = job["output_preview"].as_str().unwrap();
+            assert!(command.len() <= MAX_JOB_COMMAND_BYTES);
+            assert!(preview.len() <= MAX_JOB_PREVIEW_BYTES);
+            assert_eq!(payload["truncated"], json!(true));
+            assert_eq!(payload["omitted_count"], json!(0));
+            assert_eq!(result.metadata["truncated"], json!(true));
+        }
+    }
+
+    #[test]
+    fn background_list_empty_reports_no_omissions() {
+        let result = super::render_background_list(&[], &SecretScope::default(), "list").unwrap();
+        let payload: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(payload["processes"], json!([]));
+        assert_eq!(payload["count"], json!(0));
+        assert_eq!(payload["listed"], json!(0));
+        assert_eq!(payload["truncated"], json!(false));
+        assert_eq!(payload["omitted_count"], json!(0));
+    }
+
+    #[test]
+    fn null_aliases_are_omitted_and_conflicting_aliases_are_rejected() {
+        assert_eq!(
+            super::process_job_id(&json!({"job_id": null, "id": "job-1"})).unwrap(),
+            "job-1",
+            "a null primary must not shadow a valid alias"
+        );
+        assert_eq!(
+            super::process_job_id(&json!({"job_id": null, "id": null, "process_id": "job-2"}))
+                .unwrap(),
+            "job-2"
+        );
+        assert_eq!(
+            super::process_job_id(&json!({"id": "job-3", "process_id": null})).unwrap(),
+            "job-3"
+        );
+        assert_eq!(
+            super::required_string_or_alias(
+                &json!({"id": null, "process_id": "job-4"}),
+                "id",
+                "process_id"
+            )
+            .unwrap(),
+            "job-4"
+        );
+
+        for args in [
+            json!({"job_id": "a", "id": "b"}),
+            json!({"job_id": "a", "process_id": "b"}),
+            json!({"id": "a", "process_id": "b"}),
+        ] {
+            let error = super::process_job_id(&args).unwrap_err();
+            assert!(
+                error.to_string().contains("specify only one of"),
+                "{args}: {error}"
+            );
+        }
+        let error = super::required_string_or_alias(
+            &json!({"id": "a", "process_id": "b"}),
+            "id",
+            "process_id",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("specify only one of"), "{error}");
+
+        let error = super::process_job_id(&json!({"job_id": 42, "id": null})).unwrap_err();
+        assert!(
+            error.to_string().contains("'job_id' must be a string"),
+            "{error}"
+        );
+        assert!(super::process_job_id(&json!({"job_id": null, "id": null})).is_err());
+    }
+
+    #[tokio::test]
+    async fn process_manage_treats_null_aliases_and_session_as_omitted() {
+        let dir = TempDir::new().unwrap();
+        let stub = Arc::new(StubTerminal::new(
+            TerminalBackendKind::Local,
+            15,
+            Some(8192),
+        ));
+        let ctx = make_context(dir.path(), stub);
+        let started = TerminalTool::new()
+            .execute(
+                json!({"action": "bg_start", "command": "printf alias-ok"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let id = started.metadata["id"].as_str().unwrap().to_owned();
+        let manager = ProcessManageTool::new();
+
+        let polled = manager
+            .execute(json!({"action": "poll", "job_id": null, "id": &id}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(polled.metadata["id"], json!(id.as_str()));
+
+        let conflict = manager
+            .execute(
+                json!({"action": "poll", "job_id": &id, "process_id": &id}),
+                &ctx,
+            )
+            .await;
+        assert!(
+            conflict.is_err(),
+            "two non-null job aliases must be rejected as ambiguous"
+        );
+
+        let listed = manager
+            .execute(json!({"action": "list", "session_id": null}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(listed.metadata["count"], json!(1));
+
+        let closed = manager
+            .execute(json!({"action": "close", "job_id": &id}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(closed.metadata["removed"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn process_manage_enforces_local_backend_check_after_null_session() {
+        let dir = TempDir::new().unwrap();
+        let stub = Arc::new(StubTerminal::new(
+            TerminalBackendKind::Docker,
+            30,
+            Some(1024),
+        ));
+        let ctx = make_context(dir.path(), stub);
+
+        for args in [
+            json!({"action": "list", "session_id": null}),
+            json!({"action": "poll", "job_id": "job", "session_id": null}),
+        ] {
+            let error = ProcessManageTool::new()
+                .execute(args, &ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(&error, HermesError::Security(_)), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("only supported on the local terminal backend"),
+                "{error}"
+            );
+        }
+
+        let error = ProcessManageTool::new()
+            .execute(json!({"action": "list", "session_id": 42}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Tool(_)), "{error}");
+        assert!(
+            error.to_string().contains("'session_id' must be a string"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_case_insensitive_duplicate_env_keys() {
+        let dir = TempDir::new().unwrap();
+        let stub = Arc::new(StubTerminal::new(TerminalBackendKind::Local, 15, Some(256)));
+        let ctx = make_context(dir.path(), stub.clone());
+
+        for env in [
+            json!({"FOO": "a", "foo": "b"}),
+            json!({"FOO": "a", "Foo": "b"}),
+            json!({"Mixed_Case": "a", "mixed_case": "b"}),
+        ] {
+            let error = TerminalTool::new()
+                .execute(json!({"command": "echo hi", "env": env}), &ctx)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Security(_)),
+                "env={env}: {error}"
+            );
+            assert!(
+                error.to_string().contains("differ only in letter case"),
+                "env={env}: {error}"
+            );
+        }
+        assert!(stub.recorded.lock().unwrap().is_none());
+
+        TerminalTool::new()
+            .execute(
+                json!({"command": "echo hi", "env": {"FOO": "a", "bar": "b"}}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let request = stub.recorded.lock().unwrap().clone().unwrap();
+        assert_eq!(request.env.get("FOO").map(String::as_str), Some("a"));
+        assert_eq!(request.env.get("bar").map(String::as_str), Some("b"));
+    }
+
+    #[tokio::test]
+    async fn rejects_untrimmed_whitespace_only_and_control_character_cwd() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let stub = Arc::new(StubTerminal::new(TerminalBackendKind::Local, 15, Some(256)));
+        let ctx = make_context(dir.path(), stub.clone());
+
+        for (cwd, expected) in [
+            ("", "must not be empty"),
+            ("   ", "must not be empty"),
+            ("\t", "must not be empty"),
+            (" sub", "leading or trailing whitespace"),
+            ("sub ", "leading or trailing whitespace"),
+            ("sub\u{0}", "NUL bytes"),
+            ("sub\u{1b}", "control characters"),
+        ] {
+            let error = TerminalTool::new()
+                .execute(json!({"command": "pwd", "cwd": cwd}), &ctx)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Tool(_)),
+                "cwd={cwd:?}: {error}"
+            );
+            assert!(error.to_string().contains(expected), "cwd={cwd:?}: {error}");
+        }
+        let error = TerminalTool::new()
+            .execute(json!({"command": "pwd", "workdir": " sub "}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("'workdir' must not have leading or trailing whitespace"),
+            "{error}"
+        );
+        assert!(stub.recorded.lock().unwrap().is_none());
+
+        TerminalTool::new()
+            .execute(json!({"command": "pwd", "cwd": "sub"}), &ctx)
+            .await
+            .unwrap();
+        let request = stub.recorded.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            request.cwd,
+            Some(std::fs::canonicalize(dir.path().join("sub")).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn process_manage_rejects_control_character_and_oversized_stdin() {
+        let dir = TempDir::new().unwrap();
+        let stub = Arc::new(StubTerminal::new(
+            TerminalBackendKind::Local,
+            15,
+            Some(8192),
+        ));
+        let ctx = make_context(dir.path(), stub);
+        let started = TerminalTool::new()
+            .execute(
+                json!({"action": "bg_start", "command": "cat", "stdin": true}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let id = started.metadata["id"].as_str().unwrap().to_owned();
+        let manager = ProcessManageTool::new();
+
+        for data in ["bad\u{0}data", "bad\u{1b}data"] {
+            for action in ["write", "submit"] {
+                let error = manager
+                    .execute(json!({"action": action, "job_id": &id, "data": data}), &ctx)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(&error, HermesError::Tool(_)), "{action}: {error}");
+                assert!(
+                    error.to_string().contains("must not contain"),
+                    "{action}: {error}"
+                );
+            }
+        }
+
+        let oversized = "a".repeat(super::MAX_STDIN_WRITE_BYTES + 1);
+        let error = manager
+            .execute(
+                json!({"action": "write", "job_id": &id, "data": oversized}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "{error}");
+
+        let accepted = "ok\tline\r\n";
+        let written = manager
+            .execute(
+                json!({"action": "write", "job_id": &id, "data": accepted}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            written.metadata["bytes_written"].as_u64(),
+            Some(u64::try_from(accepted.len()).unwrap())
+        );
+
+        let closed = manager
+            .execute(json!({"action": "close", "job_id": &id}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(closed.metadata["removed"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn bg_start_clamps_requested_timeout_to_background_max() {
+        let dir = TempDir::new().unwrap();
+        let stub = Arc::new(StubTerminal::new(
+            TerminalBackendKind::Local,
+            30,
+            Some(4096),
+        ));
+        let mut ctx = make_context(dir.path(), stub);
+        ctx.bg_processes =
+            Arc::new(BackgroundProcessRegistry::new(dir.path().to_path_buf()).with_timeout(2));
+
+        let started = TerminalTool::new()
+            .execute(
+                json!({
+                    "action": "bg_start",
+                    "command": "printf timeout-clamped",
+                    "timeout_secs": u64::MAX
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.metadata["timeout_secs"], json!(2));
+        assert_eq!(started.metadata["max_timeout_secs"], json!(2));
+        assert!(
+            started.metadata["timeout_secs"].as_u64().unwrap() <= hermes_terminal::MAX_TIMEOUT_SECS
+        );
+
+        let id = started.metadata["id"].as_str().unwrap().to_owned();
+        let closed = ProcessManageTool::new()
+            .execute(json!({"action": "close", "job_id": &id}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(closed.metadata["removed"], json!(true));
+
+        // A registry configured with an excessive ceiling is still capped by
+        // the workspace-wide MAX_TIMEOUT_SECS limit.
+        ctx.bg_processes = Arc::new(
+            BackgroundProcessRegistry::new(dir.path().to_path_buf())
+                .with_timeout(1)
+                .with_max_timeout(u64::MAX),
+        );
+        let capped = TerminalTool::new()
+            .execute(
+                json!({
+                    "action": "bg_start",
+                    "command": "printf global-cap",
+                    "timeout_secs": u64::MAX
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            capped.metadata["timeout_secs"],
+            json!(hermes_terminal::MAX_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            capped.metadata["max_timeout_secs"],
+            json!(hermes_terminal::MAX_TIMEOUT_SECS)
+        );
+        let capped_id = capped.metadata["id"].as_str().unwrap().to_owned();
+        ProcessManageTool::new()
+            .execute(json!({"action": "close", "job_id": &capped_id}), &ctx)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn render_exec_output_never_exceeds_hard_cap_and_keeps_markers() {
+        let output = ExecOutput {
+            exit_code: 7,
+            stdout: "🙂".repeat(HARD_MAX_OUTPUT_BYTES / 4 + 16),
+            stderr: "e".repeat(4096),
+            truncated: true,
+            timed_out: true,
+            duration_ms: 0,
+        };
+        let (rendered, clamped) = super::render_exec_output(&output);
+        assert!(clamped, "oversized output must report local clamping");
+        assert!(
+            rendered.len() <= HARD_MAX_OUTPUT_BYTES,
+            "rendered output was {} bytes",
+            rendered.len()
+        );
+        assert!(rendered.contains("[command timed out]"));
+        assert!(rendered.contains("[exit code 7]"));
+        assert!(rendered.ends_with("[output truncated]"));
+
+        let small = ExecOutput {
+            exit_code: 0,
+            stdout: "ok".to_owned(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            duration_ms: 0,
+        };
+        assert_eq!(super::render_exec_output(&small), ("ok".to_owned(), false));
+    }
+
+    #[test]
+    fn render_exec_output_marks_renderer_local_truncation() {
+        let output = ExecOutput {
+            exit_code: 0,
+            stdout: "a".repeat(HARD_MAX_OUTPUT_BYTES - 8),
+            stderr: "b".repeat(64),
+            truncated: false,
+            timed_out: false,
+            duration_ms: 0,
+        };
+        let (rendered, clamped) = super::render_exec_output(&output);
+        assert!(clamped, "renderer must report local truncation");
+        assert!(
+            rendered.len() <= HARD_MAX_OUTPUT_BYTES,
+            "rendered output was {} bytes",
+            rendered.len()
+        );
+        assert!(
+            rendered.ends_with("[output truncated]"),
+            "renderer-local truncation needs a textual marker"
+        );
     }
 }
