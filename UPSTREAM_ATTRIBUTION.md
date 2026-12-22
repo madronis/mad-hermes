@@ -125,9 +125,11 @@ counterpart are documented as such in `PARITY.md` and `UPSTREAM.md`.
   owner must supply a project-owned replacement
   (`TODO(owner):oauth-cimd-url`), consistent with the fork notice in
   `LICENSE`.
-- Named maintainers for this port's own copyright line in `NOTICE` are
-  pending (`TODO(owner):maintainers`), as are the final project name
-  (`TODO(owner):project-name`) and repository slug
+- Copyright for the Rust reimplementation, web dashboard, tests, tooling,
+  and documentation is held by Madronis (`Copyright (c) 2026 Madronis` in
+  `LICENSE` and `NOTICE`); named individual maintainers for `GOVERNANCE.md`
+  and `CODEOWNERS` remain tracked under `TODO(owner):maintainers`, alongside
+  the final project name (`TODO(owner):project-name`) and repository slug
   (`TODO(owner):repo-slug`).
 
 Every `TODO(owner):...` token used above is enumerated in

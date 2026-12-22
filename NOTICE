@@ -1,5 +1,5 @@
 Hermes — an unofficial Rust port of Hermes Agent
-Copyright (c) 2026 TODO(owner):maintainers
+Copyright (c) 2026 Madronis
 
 This product is an unofficial Rust port of Hermes Agent. It is not the
 official Hermes Agent project, and it is not affiliated with, endorsed by,
@@ -8,11 +8,13 @@ or sponsored by the upstream authors. It must never be presented as such.
 Upstream attribution (MIT License)
 ==================================
 
-This port is derived from Hermes Agent by Nous Research
-(https://github.com/NousResearch/hermes-agent), which is distributed under
-the MIT License. The upstream copyright and permission notice are preserved
-verbatim in the LICENSE file of this repository and are reproduced here as
-required by that license:
+This port is an independent Rust reimplementation derived in design from
+Hermes Agent by Nous Research (https://github.com/NousResearch/hermes-agent),
+which is distributed under the MIT License. The Rust workspace, web dashboard,
+tests, packaging, and documentation in this repository are Copyright (c) 2026
+Madronis under the MIT License. The upstream copyright and permission notice
+for the mirrored upstream asset trees (skills/, optional-skills/, locales/)
+are preserved in LICENSE and reproduced here as required by that license:
 
     Copyright (c) 2025 Nous Research
 

@@ -1,9 +1,12 @@
 # Mad Hermes Rust port of Hermes Agent
 
 > **Independent Rust port of
-> [Hermes Agent](https://github.com/NousResearch/hermes-agent).** Preserving the upstream
-> project's MIT license and copyright in [`LICENSE`](LICENSE),
-> with the porting relationship documented in [`UPSTREAM.md`](UPSTREAM.md).
+> [Hermes Agent](https://github.com/NousResearch/hermes-agent) by Madronis.**
+> Licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 Madronis` for the
+> Rust rewrite, web dashboard, tests, and tooling; preserved upstream MIT notices
+> for mirrored skills and locales in [`NOTICE`](NOTICE) and
+> [`UPSTREAM_ATTRIBUTION.md`](UPSTREAM_ATTRIBUTION.md)), with upstream tracking in
+> [`UPSTREAM.md`](UPSTREAM.md).
 
 [![Rust workspace](https://github.com/madronis/mad-hermes/actions/workflows/rust-workspace.yml/badge.svg?branch=main)](https://github.com/madronis/mad-hermes/actions/workflows/rust-workspace.yml)
 [![Workflow security](https://github.com/madronis/mad-hermes/actions/workflows/zizmor.yml/badge.svg?branch=main)](https://github.com/madronis/mad-hermes/actions/workflows/zizmor.yml)
@@ -14,7 +17,7 @@
 ![Unsafe Code: forbidden](https://img.shields.io/badge/Unsafe%20Code-forbidden-6D28D9?style=flat-square)
 ![17-Crate Acyclic Workspace](https://img.shields.io/badge/Workspace-17%20Acyclic%20Crates-6D28D9?style=flat-square)
 ![Zero Runtime Python](https://img.shields.io/badge/Runtime%20Python-0%20files-3B0764?style=flat-square)
-[![License: MIT](https://img.shields.io/badge/License-MIT-5B21B6?style=flat-square)](LICENSE)
+[![License: MIT (Madronis)](https://img.shields.io/badge/License-MIT%20%E2%80%94%20Madronis-5B21B6?style=flat-square)](LICENSE)
 [![Support on Ko-fi](https://img.shields.io/badge/Support-Ko--fi-6D28D9?style=flat-square&logo=kofi&logoColor=white)](https://ko-fi.com/madronis)
 
 `hermes` is a single Edition 2024 Rust binary that unifies an agent runtime, an Axum
@@ -552,6 +555,10 @@ until taken at a tagged release.
 
 ## License
 
-MIT. This port preserves the upstream project's MIT license and copyright notice; see
-[`LICENSE`](LICENSE) and [`UPSTREAM.md`](UPSTREAM.md). This project is an independent,
-unofficial port and is not affiliated with or endorsed by Nous Research.
+MIT — Copyright (c) 2026 Madronis for the Rust rewrite (`src/`, `crates/`, `xtask/`,
+`tests/`, `fuzz/`), web dashboard (`web/`), packaging, and documentation. Mirrored
+upstream asset trees (`skills/`, `optional-skills/`, `locales/`) retain their
+upstream MIT copyright notices; see [`LICENSE`](LICENSE), [`NOTICE`](NOTICE),
+[`UPSTREAM_ATTRIBUTION.md`](UPSTREAM_ATTRIBUTION.md), and [`UPSTREAM.md`](UPSTREAM.md).
+This project is an independent, unofficial Rust port and is not affiliated with or
+endorsed by Nous Research.

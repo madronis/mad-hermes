@@ -1,6 +1,17 @@
 MIT License
 
+Copyright (c) 2026 Madronis
 Copyright (c) 2025 Nous Research
+
+The Rust workspace (Cargo.toml, src/, crates/, xtask/, fuzz/, tests/), web
+dashboard (web/), packaging and CI tooling (scripts/, .github/), and
+documentation in this repository are original Rust reimplementations and works
+authored by Madronis (Copyright (c) 2026 Madronis) under the MIT License below.
+
+Mirrored upstream asset trees (skills/, optional-skills/, and locales/,
+excluding locales/_keys.desktop.json) preserve the verbatim upstream notice
+above (Copyright (c) 2025 Nous Research) and respective skill authors' notices
+under the MIT License; see NOTICE and UPSTREAM_ATTRIBUTION.md for provenance.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
