@@ -12,7 +12,7 @@ use std::sync::Arc;
 use hermes_core::{HermesResult, SecretScope, ToolsetsConfig};
 use hermes_security::{ApprovalDecision, Redactor};
 
-use crate::trait_def::{Tool, ToolContext, ToolError, ToolResult};
+use crate::trait_def::{Tool, ToolContext, ToolError, ToolOutputClass, ToolResult};
 
 /// Canonical upstream tool-name aliases mapped to Rust builtin names.
 ///
@@ -951,7 +951,12 @@ impl ToolRegistry {
         if serialized_metadata.as_deref() == Some(result.output.as_str()) {
             result.output = serde_json::to_string_pretty(&result.metadata)?;
         } else {
-            result.output = Redactor::redact_text(&result.output, secrets);
+            result.output = match tool.output_class() {
+                ToolOutputClass::FileContent => {
+                    Redactor::redact_file_content(&result.output, secrets)
+                }
+                ToolOutputClass::GeneralOutput => Redactor::redact_text(&result.output, secrets),
+            };
         }
         Ok(result)
     }
@@ -1273,6 +1278,52 @@ mod error_redaction_tests {
             assert!(!error.to_string().contains(TEST_SECRET));
             assert!(error.to_string().contains("[REDACTED]"));
         }
+    }
+
+    #[tokio::test]
+    async fn read_file_preserves_source_while_redacting_real_secrets() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = concat!(
+            "struct Credentials {\n",
+            "    password: String,\n",
+            "    token: Option<String>,\n",
+            "}\n",
+        );
+        let stripe = format!("sk_live_{}", "A".repeat(24));
+        let content = format!(
+            "{source}const LEAK: &str = \"{TEST_SECRET}\";\nconst STRIPE: &str = \"{stripe}\";\n"
+        );
+        std::fs::write(directory.path().join("demo.rs"), &content).unwrap();
+
+        let mut ctx = test_context(directory.path());
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("FILE_SECRET", TEST_SECRET).unwrap();
+        ctx.secrets = Arc::new(secrets);
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(crate::fs_tools::ReadFileTool::new()));
+        let result = registry
+            .execute("read_file", json!({"path": "demo.rs"}), &ctx)
+            .await
+            .unwrap();
+
+        let output_lines: Vec<&str> = result.output.lines().collect();
+        for (index, expected) in source.lines().enumerate() {
+            assert_eq!(
+                output_lines[index].to_owned(),
+                format!("{}\t{expected}", index + 1),
+                "{}",
+                result.output
+            );
+        }
+        assert!(!result.output.contains(TEST_SECRET), "{}", result.output);
+        assert!(!result.output.contains(&stripe), "{}", result.output);
+        assert_eq!(
+            result.output.matches("[REDACTED]").count(),
+            2,
+            "{}",
+            result.output
+        );
     }
 }
 

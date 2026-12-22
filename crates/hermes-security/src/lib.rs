@@ -1811,7 +1811,7 @@ mod tests {
         // and admins can still issue fresh codes.
         assert!(!gate.is_sender_locked_at("telegram", "99", now));
         assert!(!gate.is_sender_locked_at("discord", "42", now));
-        let fresh_code = gate.issue_code().unwrap();
+        let _ = gate.issue_code().unwrap();
         gate.pair_at("telegram", "99", &code, now).unwrap();
         assert!(gate.is_authorized("telegram", "99"));
 
@@ -1831,6 +1831,7 @@ mod tests {
 
         // Once expired, successful pairing resets the sender's failure state.
         now += Duration::from_secs(prev_secs);
+        let fresh_code = gate.issue_code_at(now).unwrap();
         gate.pair_at("telegram", "42", &fresh_code, now).unwrap();
         assert!(gate.is_authorized("telegram", "42"));
         assert!(!gate.is_sender_locked_at("telegram", "42", now));
@@ -1942,7 +1943,8 @@ mod tests {
             .is_err()
         );
 
-        // When all tracked senders are actively locked, the earliest-expiring is evicted.
+        // Sybil resistance: when every tracked slot holds an active lockout, new
+        // senders are rejected fail-closed rather than evicting a live lockout.
         let mut full = PairingGate::with_policy(b"gate-secret-full", 300, 1).unwrap();
         assert!(full.pair_at("telegram", "earliest", "bad", now).is_err());
         let later = now + Duration::from_secs(10);
@@ -1954,9 +1956,20 @@ mod tests {
         }
         assert_eq!(full.tracked_sender_count(), MAX_TRACKED_SENDERS);
         assert!(full.pair_at("telegram", "newest", "bad", later).is_err());
+        assert!(full.is_sender_locked_at("telegram", "earliest", later));
         assert_eq!(full.tracked_sender_count(), MAX_TRACKED_SENDERS);
-        assert!(!full.is_sender_locked_at("telegram", "earliest", later));
-        assert!(full.is_sender_locked_at("telegram", "newest", later));
+        assert!(!full.is_sender_locked_at("telegram", "newest", later));
+
+        // Once the earliest lockout expires, the full table makes room by evicting
+        // that single stale entry so the new sender can be tracked.
+        let after_expiry = later + Duration::from_secs(60);
+        assert!(
+            full.pair_at("telegram", "after-expiry", "bad", after_expiry)
+                .is_err()
+        );
+        assert!(full.is_sender_locked_at("telegram", "after-expiry", after_expiry));
+        assert!(!full.is_sender_locked_at("telegram", "earliest", after_expiry));
+        assert!(full.tracked_sender_count() <= MAX_TRACKED_SENDERS);
     }
 
     #[test]

@@ -51,6 +51,15 @@ const MAX_OUTSTANDING_CODES: usize = 16;
 /// Length of a pairing code in characters.
 const CODE_LENGTH: usize = 8;
 
+/// Maximum number of HMAC blocks examined when deriving one code.
+const MAX_CODE_DERIVATION_BLOCKS: u64 = 64;
+
+/// Largest byte value that maps uniformly onto the 62-character alphabet.
+///
+/// `248 = 4 * 62`; bytes at or above it are discarded so every character has
+/// exactly four preimages instead of the biased `byte % 62` mapping.
+const UNBIASED_BYTE_LIMIT: u8 = 248;
+
 /// Alphabet for pairing codes: digits followed by upper- and lower-case letters.
 const ALPHANUMERIC: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -58,7 +67,9 @@ const ALPHANUMERIC: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij
 struct OutstandingCode {
     /// Hex HMAC-SHA256 digest of the code under the gate secret (never the code).
     digest: String,
-    /// Instant after which the code no longer verifies.
+    /// Monotonic instant after which the code no longer verifies.
+    expires_at_instant: Instant,
+    /// Wall-clock expiry retained for display only; never used for enforcement.
     expires_at: OffsetDateTime,
 }
 
@@ -206,12 +217,23 @@ impl PairingGate {
 
     /// Issue a fresh 8-character alphanumeric pairing code valid for the gate TTL.
     ///
-    /// Codes are derived from `HMAC-SHA256(secret, "hermes-pairing-issue:<counter>:<now>")`
-    /// and only their verification digest is retained. Individual sender lockouts
-    /// do not block code issuance; only exceeding `MAX_OUTSTANDING_CODES` fails closed.
+    /// Codes are derived from counter blocks of
+    /// `HMAC-SHA256(secret, "hermes-pairing-issue:<counter>:<now>:block:<index>")`,
+    /// using rejection sampling for an unbiased character distribution, and only
+    /// their verification digest is retained. Individual sender lockouts do not
+    /// block code issuance; only exceeding `MAX_OUTSTANDING_CODES` fails closed.
     pub fn issue_code(&mut self) -> HermesResult<String> {
-        let now = OffsetDateTime::now_utc();
-        self.outstanding.retain(|code| code.expires_at > now);
+        self.issue_code_at(Instant::now())
+    }
+
+    /// Issue a fresh pairing code whose monotonic expiry is anchored at `now`.
+    ///
+    /// This is the injected-clock counterpart to [`PairingGate::issue_code`], for
+    /// tests and callers that advance a simulated monotonic clock.
+    pub fn issue_code_at(&mut self, now: Instant) -> HermesResult<String> {
+        let wall_now = OffsetDateTime::now_utc();
+        self.outstanding
+            .retain(|code| code.expires_at_instant > now);
         if self.outstanding.len() >= MAX_OUTSTANDING_CODES {
             return Err(SecurityViolation::Pairing(format!(
                 "too many outstanding pairing codes (max {MAX_OUTSTANDING_CODES})"
@@ -221,21 +243,26 @@ impl PairingGate {
         let nonce = format!(
             "{}:{}",
             self.counter,
-            now.unix_timestamp_nanos().div_euclid(1_000)
+            wall_now.unix_timestamp_nanos().div_euclid(1_000)
         );
         self.counter = self.counter.wrapping_add(1);
-        let tag = hmac_digest(&self.secret, &format!("hermes-pairing-issue:{nonce}"))?;
-        let mut code = String::with_capacity(CODE_LENGTH);
-        for byte in tag.iter().take(CODE_LENGTH) {
-            code.push(ALPHANUMERIC[usize::from(*byte) % ALPHANUMERIC.len()] as char);
-        }
+        let context = format!("hermes-pairing-issue:{nonce}");
+        let code = derive_code(|block_index| {
+            hmac_digest(&self.secret, &format!("{context}:block:{block_index}"))
+        })?;
         let digest = hex::encode(hmac_digest(
             &self.secret,
             &format!("hermes-pairing-verify:{code}"),
         )?);
+        let ttl = StdDuration::from_secs(self.ttl_secs.unsigned_abs());
+        let monotonic_expiry = now.checked_add(ttl).unwrap_or(now);
+        let display_expiry = wall_now
+            .checked_add(Duration::seconds(self.ttl_secs))
+            .unwrap_or(wall_now);
         self.outstanding.push(OutstandingCode {
             digest,
-            expires_at: now + Duration::seconds(self.ttl_secs),
+            expires_at_instant: monotonic_expiry,
+            expires_at: display_expiry,
         });
         Ok(code)
     }
@@ -251,8 +278,8 @@ impl PairingGate {
         self.pair_at(platform, sender_id, code, Instant::now())
     }
 
-    /// Verify `code` using an explicit monotonic `now` for deterministic lockout
-    /// evaluation in tests and callers with an injected clock.
+    /// Verify `code` using an explicit monotonic `now` for deterministic code
+    /// expiration and lockout evaluation in tests and callers with an injected clock.
     pub fn pair_at(
         &mut self,
         platform: &str,
@@ -277,9 +304,8 @@ impl PairingGate {
             .into());
         }
 
-        let wall_now = OffsetDateTime::now_utc();
         self.outstanding
-            .retain(|issued| issued.expires_at > wall_now);
+            .retain(|issued| issued.expires_at_instant > now);
         let presented = hex::encode(hmac_digest(
             &self.secret,
             &format!("hermes-pairing-verify:{code}"),
@@ -293,7 +319,17 @@ impl PairingGate {
         }
 
         let Some(index) = matched_index else {
-            let attempts = self.record_failure(key, now);
+            let Some(attempts) = self.record_failure(key, now) else {
+                tracing::warn!(
+                    platform,
+                    "pairing failure table saturated; rejecting attempt"
+                );
+                return Err(SecurityViolation::Pairing(
+                    "pairing attempt rate-limited: sender tracking is saturated by locked-out senders"
+                        .to_owned(),
+                )
+                .into());
+            };
             tracing::warn!(attempt = attempts, platform, "pairing code rejected");
             if attempts >= self.max_attempts {
                 tracing::warn!(
@@ -404,9 +440,9 @@ impl PairingGate {
         false
     }
 
-    fn record_failure(&mut self, key: (String, String), now: Instant) -> u32 {
-        if !self.failures.contains_key(&key) {
-            self.prune_and_evict_if_full(now);
+    fn record_failure(&mut self, key: (String, String), now: Instant) -> Option<u32> {
+        if !self.failures.contains_key(&key) && !self.prune_and_evict_if_full(now) {
+            return None;
         }
         let next_attempts = self
             .failures
@@ -430,7 +466,7 @@ impl PairingGate {
                 last_attempt_at: now,
             },
         );
-        next_attempts
+        Some(next_attempts)
     }
 
     fn lockout_duration(&self, failed_attempts: u32) -> StdDuration {
@@ -445,42 +481,32 @@ impl PairingGate {
         delay
     }
 
-    fn prune_and_evict_if_full(&mut self, now: Instant) {
-        // Evict incrementally so a single new sender at capacity drops only the
-        // stalest unlocked record (preserving active lockouts and recent
-        // near-threshold counters). Only if every slot is actively locked do we
-        // evict the earliest-expiring timed lockout (indefinite lockouts last).
+    /// Evict one unlocked or expired failure record while the table is full.
+    ///
+    /// Returns `false` when every retained sender is actively locked, in which case
+    /// capacity is unavailable and the caller must fail closed rather than discard a
+    /// live lockout.
+    fn prune_and_evict_if_full(&mut self, now: Instant) -> bool {
         while self.failures.len() >= MAX_TRACKED_SENDERS {
             let victim = self
                 .failures
                 .iter()
+                .filter(|(_, state)| !state.lockout.is_active(now))
                 .min_by_key(|(key, state)| {
-                    let (tier, expiry, attempts) = match state.lockout {
-                        Lockout::Until(until) if until > now => {
-                            (1_u8, until, state.failed_attempts)
-                        }
-                        Lockout::Indefinite => (2_u8, state.last_attempt_at, state.failed_attempts),
-                        Lockout::None | Lockout::Until(_) => {
-                            (0_u8, state.last_attempt_at, state.failed_attempts)
-                        }
-                    };
                     (
-                        tier,
-                        expiry,
-                        attempts,
                         state.last_attempt_at,
+                        state.failed_attempts,
                         key.0.as_str(),
                         key.1.as_str(),
                     )
                 })
                 .map(|(key, _)| key.clone());
-            match victim {
-                Some(key) => {
-                    self.failures.remove(&key);
-                }
-                None => break,
-            }
+            let Some(key) = victim else {
+                return false;
+            };
+            self.failures.remove(&key);
         }
+        true
     }
 }
 
@@ -492,6 +518,8 @@ impl fmt::Debug for PairingGate {
             .values()
             .filter(|state| state.lockout.is_active(now))
             .count();
+        let next_outstanding_display_expiry =
+            self.outstanding.iter().map(|code| code.expires_at).min();
         f.debug_struct("PairingGate")
             .field("ttl_secs", &self.ttl_secs)
             .field("max_attempts", &self.max_attempts)
@@ -500,6 +528,10 @@ impl fmt::Debug for PairingGate {
             .field("tracked_senders", &self.failures.len())
             .field("active_lockouts", &active_lockouts)
             .field("outstanding", &self.outstanding.len())
+            .field(
+                "next_outstanding_display_expiry",
+                &next_outstanding_display_expiry,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -512,6 +544,33 @@ fn hmac_digest(secret: &[u8], context: &str) -> HermesResult<Vec<u8>> {
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
+/// Derive a pairing code from successive HMAC blocks using rejection sampling.
+///
+/// `next_block` receives a monotonically increasing block index. Bytes at or above
+/// [`UNBIASED_BYTE_LIMIT`] are discarded, and additional blocks are requested until
+/// [`CODE_LENGTH`] unbiased characters have been collected or the block budget is
+/// exhausted.
+fn derive_code(mut next_block: impl FnMut(u64) -> HermesResult<Vec<u8>>) -> HermesResult<String> {
+    let mut code = String::with_capacity(CODE_LENGTH);
+    for block_index in 0..MAX_CODE_DERIVATION_BLOCKS {
+        let block = next_block(block_index)?;
+        for byte in block {
+            if byte >= UNBIASED_BYTE_LIMIT {
+                continue;
+            }
+            let index = usize::from(byte) % ALPHANUMERIC.len();
+            code.push(char::from(ALPHANUMERIC[index]));
+            if code.len() == CODE_LENGTH {
+                return Ok(code);
+            }
+        }
+    }
+    Err(SecurityViolation::Pairing(format!(
+        "pairing code derivation produced fewer than {CODE_LENGTH} unbiased bytes"
+    ))
+    .into())
+}
+
 /// Reject empty, oversized, or control-character pairing identities.
 fn validate_identity(kind: &str, value: &str) -> HermesResult<()> {
     if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
@@ -521,4 +580,118 @@ fn validate_identity(kind: &str, value: &str) -> HermesResult<()> {
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn lock_senders(gate: &mut PairingGate, prefix: &str, count: usize, now: Instant) {
+        for index in 0..count {
+            let sender = format!("{prefix}-{index:04}");
+            assert!(
+                gate.pair_at("telegram", &sender, "bad", now).is_err(),
+                "{sender}"
+            );
+        }
+    }
+
+    #[test]
+    fn outstanding_code_expiration_is_monotonic_independent_of_wall_clock() {
+        let mut gate = PairingGate::with_policy(b"pairing-monotonic", 300, 2).unwrap();
+        let code = gate.issue_code().unwrap();
+        let now = Instant::now();
+        if let Some(issued) = gate.outstanding.last_mut() {
+            issued.expires_at = OffsetDateTime::now_utc() - Duration::days(1);
+        }
+        gate.pair_at("telegram", "monotonic-sender", &code, now)
+            .unwrap();
+        assert!(gate.is_authorized("telegram", "monotonic-sender"));
+
+        let mut expired = PairingGate::with_policy(b"pairing-monotonic-expired", 0, 2).unwrap();
+        let expired_code = expired.issue_code().unwrap();
+        if let Some(issued) = expired.outstanding.last_mut() {
+            issued.expires_at = OffsetDateTime::now_utc() + Duration::days(1);
+        }
+        let error = expired
+            .pair_at("telegram", "expired-sender", &expired_code, Instant::now())
+            .unwrap_err();
+        assert!(error.to_string().contains("expired"), "{error}");
+    }
+
+    #[test]
+    fn code_derivation_rejects_biased_bytes_and_advances_blocks() {
+        assert_eq!(
+            usize::from(UNBIASED_BYTE_LIMIT),
+            (256 / ALPHANUMERIC.len()) * ALPHANUMERIC.len()
+        );
+
+        let mut requested = Vec::new();
+        let code = derive_code(|block_index| {
+            requested.push(block_index);
+            if block_index == 0 {
+                Ok(vec![0xFF; 32])
+            } else {
+                Ok(vec![0; 32])
+            }
+        })
+        .unwrap();
+        assert_eq!(requested, vec![0, 1]);
+        assert_eq!(code, "00000000");
+
+        let code = derive_code(|_| Ok(vec![247; 32])).unwrap();
+        assert_eq!(code, "zzzzzzzz");
+
+        assert!(derive_code(|_| Ok(vec![248; 32])).is_err());
+    }
+
+    #[test]
+    fn issued_codes_are_fixed_length_alphanumeric() {
+        let mut gate = PairingGate::with_policy(b"pairing-code-shape", 0, 3).unwrap();
+        for _ in 0..256 {
+            let code = gate.issue_code().unwrap();
+            assert_eq!(code.len(), CODE_LENGTH);
+            assert!(code.bytes().all(|byte| ALPHANUMERIC.contains(&byte)));
+        }
+        assert_eq!(gate.outstanding.len(), 1);
+    }
+
+    #[test]
+    fn saturation_rejects_new_sender_without_evicting_active_lockouts() {
+        let now = Instant::now();
+        let mut gate = PairingGate::with_policy(b"pairing-saturation", 300, 1).unwrap();
+        lock_senders(&mut gate, "locked", MAX_TRACKED_SENDERS, now);
+        assert_eq!(gate.tracked_sender_count(), MAX_TRACKED_SENDERS);
+        assert!(gate.is_sender_locked_at("telegram", "locked-0000", now));
+
+        let error = gate
+            .pair_at("telegram", "overflow", "bad", now)
+            .unwrap_err();
+        assert!(error.to_string().contains("rate-limited"), "{error}");
+        assert_eq!(gate.tracked_sender_count(), MAX_TRACKED_SENDERS);
+        assert!(gate.is_sender_locked_at("telegram", "locked-0000", now));
+        assert!(!gate.is_sender_locked_at("telegram", "overflow", now));
+    }
+
+    #[test]
+    fn saturation_evicts_expired_entries_but_preserves_active_lockouts() {
+        let start = Instant::now();
+        let mut gate = PairingGate::with_policy(b"pairing-saturation-expiry", 300, 1).unwrap();
+        lock_senders(&mut gate, "expired", MAX_TRACKED_SENDERS - 1, start);
+
+        let anchor_at = start + StdDuration::from_secs(60);
+        assert!(
+            gate.pair_at("telegram", "anchor", "bad", anchor_at)
+                .is_err()
+        );
+        assert_eq!(gate.tracked_sender_count(), MAX_TRACKED_SENDERS);
+        assert!(gate.is_sender_locked_at("telegram", "anchor", anchor_at));
+
+        let after = anchor_at + StdDuration::from_secs(1);
+        assert!(gate.pair_at("telegram", "fresh", "bad", after).is_err());
+        assert_eq!(gate.tracked_sender_count(), MAX_TRACKED_SENDERS);
+        assert!(gate.is_sender_locked_at("telegram", "anchor", after));
+        assert!(gate.is_sender_locked_at("telegram", "fresh", after));
+    }
 }

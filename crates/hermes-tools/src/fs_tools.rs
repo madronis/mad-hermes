@@ -20,7 +20,10 @@ use hermes_security::{OutboundPathDenial, OutboundSafetyPolicy, PathPolicy, chec
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
-use crate::trait_def::{Tool, ToolContext, ToolError, ToolResult};
+use crate::trait_def::{Tool, ToolContext, ToolError, ToolOutputClass, ToolResult};
+
+/// Redaction placeholder that must never be newly introduced into a written file.
+const REDACTED_PLACEHOLDER: &[u8] = b"[REDACTED]";
 
 /// Maximum number of bytes read from a single file for one completed output page.
 const READ_FILE_MAX_BYTES: usize = 64 * 1024;
@@ -212,6 +215,29 @@ fn file_safety_error(denial: OutboundPathDenial) -> HermesError {
     HermesError::Security(format!("file-safety guard refused path: {denial}"))
 }
 
+/// Count literal `[REDACTED]` placeholders in `bytes`.
+fn count_redacted_placeholders(bytes: &[u8]) -> usize {
+    bytes
+        .windows(REDACTED_PLACEHOLDER.len())
+        .filter(|window| *window == REDACTED_PLACEHOLDER)
+        .count()
+}
+
+/// Refuse content that increases the number of literal redaction placeholders.
+fn refuse_new_redacted_placeholder(
+    resolved: &Path,
+    previous: &[u8],
+    updated: &[u8],
+) -> HermesResult<()> {
+    if count_redacted_placeholders(updated) > count_redacted_placeholders(previous) {
+        return Err(HermesError::Validation(format!(
+            "refusing to write a new '[REDACTED]' placeholder to '{}'; redacted values must never reach disk",
+            resolved.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Read a UTF-8 text file with stable line numbers.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReadFileTool;
@@ -235,6 +261,10 @@ impl Tool for ReadFileTool {
 
     fn toolset(&self) -> &str {
         "filesystem"
+    }
+
+    fn output_class(&self) -> ToolOutputClass {
+        ToolOutputClass::FileContent
     }
 
     fn parameters_schema(&self) -> Value {
@@ -563,6 +593,21 @@ impl Tool for WriteFileTool {
         safety_policy
             .check_write_path(&resolved_target)
             .map_err(file_safety_error)?;
+        if count_redacted_placeholders(content.as_bytes()) > 0 {
+            let previous = match ctx.path_policy.open_read(Path::new(&requested_path)) {
+                Ok(file) => {
+                    let mut buf = Vec::new();
+                    std::io::Read::take(file, 16 * 1024 * 1024).read_to_end(&mut buf)?;
+                    buf
+                }
+                Err(HermesError::Io(ref error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Vec::new()
+                }
+                Err(HermesError::NotFound(_)) => Vec::new(),
+                Err(error) => return Err(error),
+            };
+            refuse_new_redacted_placeholder(&resolved_target, &previous, content.as_bytes())?;
+        }
         let outcome = ctx.path_policy.write_atomic_with_status(
             Path::new(&requested_path),
             content.as_bytes(),
@@ -676,6 +721,7 @@ impl Tool for PatchFileTool {
                     .map_err(file_safety_error)?;
                 let (updated, replacements, fuzzy) =
                     patch_contents(resolved, raw_bytes, &old_text, &new_text, replace_all)?;
+                refuse_new_redacted_placeholder(resolved, raw_bytes, &updated)?;
                 summary = Some((replacements, fuzzy));
                 Ok(updated)
             },
@@ -1554,6 +1600,72 @@ mod tests {
             max_delegation_depth: 2,
             subagent_runner: None,
         }
+    }
+
+    #[tokio::test]
+    async fn write_file_refuses_newly_introduced_redacted_placeholders() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let target = directory.path().join("out.txt");
+
+        let error = WriteFileTool::new()
+            .execute(
+                json!({"path": "out.txt", "content": "api_key=[REDACTED]\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Validation(message) if message.contains("[REDACTED]")),
+            "{error}"
+        );
+        assert!(!target.exists());
+
+        std::fs::write(&target, "keep [REDACTED]\n").unwrap();
+        let error = WriteFileTool::new()
+            .execute(
+                json!({"path": "out.txt", "content": "keep [REDACTED] and [REDACTED]\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Validation(_)), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "keep [REDACTED]\n"
+        );
+
+        WriteFileTool::new()
+            .execute(
+                json!({"path": "out.txt", "content": "keep [REDACTED]\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn patch_file_refuses_newly_introduced_redacted_placeholders() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let target = directory.path().join("out.txt");
+        std::fs::write(&target, "api_key=placeholder\n").unwrap();
+
+        let error = PatchFileTool::new()
+            .execute(
+                json!({"path": "out.txt", "old_text": "placeholder", "new_text": "[REDACTED]"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Validation(message) if message.contains("[REDACTED]")),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "api_key=placeholder\n"
+        );
     }
 
     #[tokio::test]

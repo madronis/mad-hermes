@@ -160,6 +160,20 @@ impl ToolResult {
     }
 }
 
+/// Classification of a tool's output for redaction purposes.
+///
+/// General output may be scrubbed with the full assignment grammar, while file
+/// content must be scrubbed only for exact configured values and structured
+/// credentials so source code is returned byte-for-byte.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolOutputClass {
+    /// Arbitrary model-visible output such as logs, errors, or command results.
+    #[default]
+    GeneralOutput,
+    /// Verbatim file content whose source syntax must never be rewritten.
+    FileContent,
+}
+
 /// Object-safe asynchronous contract implemented by every Hermes tool.
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
@@ -171,6 +185,11 @@ pub trait Tool: Send + Sync {
 
     /// Logical toolset used by [`crate::registry::ToolRegistry::filtered`].
     fn toolset(&self) -> &str;
+
+    /// Classification used to choose the redaction strategy for returned output.
+    fn output_class(&self) -> ToolOutputClass {
+        ToolOutputClass::GeneralOutput
+    }
 
     /// JSON Schema describing the accepted argument object.
     fn parameters_schema(&self) -> serde_json::Value;
