@@ -166,10 +166,10 @@ impl HermesHome {
 /// `[A-Za-z0-9_-]` only (no dots, separators, whitespace, or control
 /// characters), never a trailing dot or space, and never a Windows reserved
 /// device name (see [`is_windows_reserved_device_name`]: `CON`, `PRN`,
-/// `AUX`, `NUL`, `CONIN$`, `CONOUT$`, and `COM0`..=`COM9` / `LPT0`..=`LPT9`,
-/// in any casing and with or without an extension), so the same name stays
-/// safe on every filesystem the home may live on or be restored to
-/// (including Windows and FAT-family mounts).
+/// `AUX`, `NUL`, `CLOCK$`, `CONIN$`, `CONOUT$`, and `COM0`..=`COM9` /
+/// `LPT0`..=`LPT9`, in any casing and with or without an extension), so the
+/// same name stays safe on every filesystem the home may live on or be
+/// restored to (including Windows and FAT-family mounts).
 pub fn validate_profile_name(name: &str) -> HermesResult<String> {
     if name.is_empty() || name.len() > 64 {
         return Err(HermesError::Validation(
@@ -204,15 +204,20 @@ pub fn validate_profile_name(name: &str) -> HermesResult<String> {
 /// Matching is case-insensitive and applies both to the bare name and to
 /// any extension (`CON`, `con`, `CON.txt`, and `con.foo` all match), after
 /// Win32 trailing-dot/space stripping (`NUL.` and `NUL ` match too). The
-/// serial device ranges cover `COM0`..=`COM9` and `LPT0`..=`LPT9`; wider
-/// spellings such as `COM10` are ordinary names on Windows.
+/// stem is also taken before an NTFS alternate-data-stream colon, so
+/// `CON:stream` and `NUL:ads` match like `CON` and `NUL`. The serial device
+/// ranges cover `COM0`..=`COM9` and `LPT0`..=`LPT9`; wider spellings such as
+/// `COM10` are ordinary names on Windows.
 pub fn is_windows_reserved_device_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     let stem = upper
-        .split_once('.')
+        .split_once(['.', ':'])
         .map_or(upper.as_str(), |(stem, _)| stem);
     let stem = stem.trim_end_matches(['.', ' ']);
-    if matches!(stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+    if matches!(
+        stem,
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
     ["COM", "LPT"].into_iter().any(|prefix| {
@@ -1154,5 +1159,55 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn windows_reserved_device_names_cover_ads_suffixes_and_clock_dollar() {
+        for reserved in [
+            "CON",
+            "con",
+            "CON.txt",
+            "con.foo",
+            "NUL ",
+            "NUL.",
+            // NTFS alternate data streams alias the bare device.
+            "CON:stream",
+            "NUL:data",
+            "con:ads:$DATA",
+            "COM1:port",
+            "lpt9:.txt",
+            // The DOS clock device is reserved with or without an extension.
+            "CLOCK$",
+            "clock$",
+            "CLOCK$.sys",
+            "clock$.txt",
+        ] {
+            assert!(
+                super::is_windows_reserved_device_name(reserved),
+                "{reserved:?} must be reserved"
+            );
+            assert!(
+                matches!(
+                    super::validate_profile_name(reserved),
+                    Err(HermesError::Validation(_))
+                ),
+                "{reserved:?} must not validate as a profile name"
+            );
+        }
+        for ordinary in [
+            "console",
+            "nullesque",
+            "clock",
+            "clocky",
+            "COM10",
+            "COM100",
+            "CONSOLE:stream",
+            "config",
+        ] {
+            assert!(
+                !super::is_windows_reserved_device_name(ordinary),
+                "{ordinary:?} must not be reserved"
+            );
+        }
     }
 }

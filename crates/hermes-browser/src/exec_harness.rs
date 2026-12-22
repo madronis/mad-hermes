@@ -192,7 +192,7 @@ pub fn resolve_and_read_script(
 /// kernel resolves it during `execve` before closing close-on-exec
 /// descriptors), and `#!` interpreter scripts spawn through a per-invocation
 /// read-only descriptor opened without `O_CLOEXEC` atomically at open time
-/// (see `spawn_program` on Linux).
+/// under `SCRIPT_SPAWN_LOCK` (see `spawn_program` on Linux).
 #[derive(Clone, Debug)]
 pub struct MaterializedApprovedScript {
     path: PathBuf,
@@ -221,10 +221,12 @@ impl MaterializedApprovedScript {
     /// inherits no descriptor at all. `#!` interpreter scripts are the
     /// exception, because the interpreter reopens the script path inside the
     /// child after `execve`; for those this opens a fresh read-only
-    /// descriptor without `O_CLOEXEC` atomically at open time, returns its
-    /// `/proc/self/fd` path as the child program, and the caller drops the
-    /// descriptor as soon as the spawn completes, so the inheritable
-    /// descriptor exists only for the single spawn that needs it.
+    /// descriptor without `O_CLOEXEC` atomically at open time — under
+    /// [`SCRIPT_SPAWN_LOCK`], so no concurrent spawn on any other thread can
+    /// inherit it — returns its `/proc/self/fd` path as the child program,
+    /// and the caller drops the descriptor as soon as the spawn completes,
+    /// so the inheritable descriptor exists only for the single serialized
+    /// spawn that needs it.
     #[cfg(target_os = "linux")]
     fn spawn_program(&self) -> HermesResult<Option<(PathBuf, OwnedFd)>> {
         use std::os::fd::AsRawFd as _;
@@ -421,30 +423,15 @@ impl TabOwnershipRegistry {
         owners.remove(target_id);
         Ok(true)
     }
-
-    /// Refuse when `target_id` is currently claimed by a different owner, so
-    /// a current-target pointer can never be hijacked onto another owner's
-    /// tab. Fails closed when the registry itself is unavailable.
-    fn ensure_not_foreign(&self, scope_id: u64, target_id: &str) -> HermesResult<()> {
-        let owners = self.owners.lock().map_err(|_| {
-            HermesError::Security("tab ownership registry is unavailable".to_owned())
-        })?;
-        if owners
-            .get(target_id)
-            .is_some_and(|existing| *existing != scope_id)
-        {
-            return Err(HermesError::Conflict(
-                "browser target already belongs to another owner".to_owned(),
-            ));
-        }
-        Ok(())
-    }
 }
 
 static NEXT_TAB_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Positive per-owner creation evidence and independent current-target state.
 ///
+/// Created targets and the current pointer each hold a claim in the shared
+/// [`TabOwnershipRegistry`] for exactly as long as this owner keeps them, so
+/// another owner can never claim or hijack a target this owner points at.
 /// The type is deliberately not deserializable: [`ExecTabOwnership`] values
 /// exist only through [`ExecTabOwnership::with_registry`], so they can never be
 /// re-created into a detached, unregistered state that bypasses the shared
@@ -515,26 +502,48 @@ impl ExecTabOwnership {
         Ok(())
     }
 
-    /// Change the current target without changing ownership.
+    /// Change the current target, claiming it for this owner atomically.
     ///
     /// Blank or whitespace-only target IDs are ignored so a caller can never
-    /// record an unusable current target. A target currently claimed by a
-    /// different owner is refused, so the current-target pointer can never be
-    /// hijacked onto another owner's tab.
+    /// record an unusable current target. The claim happens atomically under
+    /// the registry lock, so a target currently owned by a different owner is
+    /// refused (the pointer can never be hijacked onto another owner's tab)
+    /// and a previously unclaimed target becomes owned by this scope for as
+    /// long as it stays current or created: no other owner can claim the
+    /// target between this check and the pointer change.
     pub fn set_current(&mut self, target_id: impl Into<String>) -> HermesResult<()> {
         let target_id = target_id.into();
         if target_id.trim().is_empty() {
             return Ok(());
         }
-        self.registry
-            .ensure_not_foreign(self.scope_id, &target_id)?;
-        self.current = Some(target_id);
+        self.registry.claim(self.scope_id, &target_id)?;
+        if self.current.as_deref() == Some(target_id.as_str()) {
+            return Ok(());
+        }
+        let previous = self.current.replace(target_id);
+        self.release_current_claim(previous.as_ref());
         Ok(())
     }
 
-    /// Clear and return the current target without changing ownership.
+    /// Clear and return the current target, releasing the claim its pointer
+    /// took through [`Self::set_current`] when no creation record also backs
+    /// the target.
     pub fn take_current(&mut self) -> Option<String> {
-        self.current.take()
+        let previous = self.current.take();
+        self.release_current_claim(previous.as_ref());
+        previous
+    }
+
+    /// Release the registry claim held for a no-longer-current target that
+    /// was never created by this owner; claims for created targets are
+    /// managed by [`Self::remove_created`] and
+    /// [`Self::drain_owned_for_teardown`].
+    fn release_current_claim(&self, target_id: Option<&String>) {
+        if let Some(target) = target_id
+            && !self.created.contains(target)
+        {
+            let _ = self.registry.release(self.scope_id, target);
+        }
     }
 
     /// Forget a manually closed target so teardown cannot close it again.
@@ -559,6 +568,10 @@ impl ExecTabOwnership {
             .is_some_and(|current| created.contains(current))
         {
             self.current = None;
+        } else if let Some(current) = self.current.as_deref() {
+            // A current target that survives teardown is kept as a record
+            // only; the claim its pointer took is released with the teardown.
+            let _ = self.registry.release(self.scope_id, current);
         }
         created
             .into_iter()
@@ -646,7 +659,10 @@ impl ExecApprovalGrant {
 impl Drop for ExecApprovalGrant {
     fn drop(&mut self) {
         if self.revoke_on_drop {
-            self.store.revoke(&self.request);
+            // Best effort: drop cannot propagate, and a refused close means
+            // the closed set is saturated, which already fails every new
+            // issuance fail-closed.
+            let _ = self.store.revoke(&self.request);
         }
     }
 }
@@ -785,7 +801,7 @@ impl ExecGrantStore {
         let entry = inner.grants.get(request).cloned().ok_or_else(|| {
             HermesError::Security("no unconsumed approval grant matches this invocation".to_owned())
         })?;
-        record_closed(&mut inner, request, now);
+        record_closed(&mut inner, request, now)?;
         Ok(ExecApprovalGrant {
             request: request.clone(),
             script: entry.script,
@@ -837,7 +853,7 @@ impl ExecGrantStore {
         let entry = inner.grants.get(&request).cloned().ok_or_else(|| {
             HermesError::Security("approved script grant disappeared before use".to_owned())
         })?;
-        record_closed(&mut inner, &request, now);
+        record_closed(&mut inner, &request, now)?;
         if entry.script.is_none() {
             return Err(HermesError::Security(
                 "approval grant has no approved script snapshot".to_owned(),
@@ -865,12 +881,19 @@ impl ExecGrantStore {
         find_script_request(&inner, session_id, canonical_workspace_root, call_id)
     }
 
-    fn revoke(&self, request: &ExecApprovalRequest) {
-        if let Ok(mut inner) = self.inner.lock() {
-            let now = Instant::now();
-            prune_grants(&mut inner, now);
-            record_closed(&mut inner, request, now);
-        }
+    /// Revoke an outstanding grant, closing its call identity against
+    /// re-issue.
+    ///
+    /// The close fails closed with [`HermesError::Conflict`] when the identity
+    /// has no outstanding grant and the closed set is at capacity, so a storm
+    /// of revocations for never-issued requests can never evict an unexpired
+    /// tombstone. While the set is saturated every new issuance fails as
+    /// well, so a refused tombstone still cannot reopen a replay window.
+    fn revoke(&self, request: &ExecApprovalRequest) -> HermesResult<()> {
+        let mut inner = self.lock()?;
+        let now = Instant::now();
+        prune_grants(&mut inner, now);
+        record_closed(&mut inner, request, now)
     }
 
     fn lock(&self) -> HermesResult<MutexGuard<'_, GrantStoreInner>> {
@@ -960,30 +983,58 @@ fn prune_grants(inner: &mut GrantStoreInner, now: Instant) {
 /// Record `request` as closed by call identity so a revoked or consumed
 /// invocation can never be re-issued with a different invocation digest.
 ///
-/// Every close is recorded unconditionally: a grant is never removed without
-/// its closed identity being recorded. A closed set already at
-/// [`MAX_CLOSED_TOMBSTONES`] evicts its oldest tombstone — never the identity
-/// just recorded — so a fresh close always lands and memory stays bounded.
-/// An active grant additionally reserved its tombstone slot at issue time
-/// (issuance fails closed once `closed + grants` reaches the tombstone bound),
-/// and because eviction always removes the oldest entry, a later close can
-/// never steal that reservation.
-fn record_closed(inner: &mut GrantStoreInner, request: &ExecApprovalRequest, now: Instant) {
+/// Every close of a still-outstanding grant (`reserved`) lands unconditionally:
+/// a grant is never removed without its closed identity being recorded, and
+/// issuance reserved that tombstone slot by failing closed once
+/// `closed + grants` reaches the tombstone bound, so a reserved close can
+/// never displace another grant's tombstone. A close for an identity with no
+/// outstanding grant — a revocation of a request that was never issued
+/// through this store — is capacity-checked after pruning genuinely expired
+/// tombstones and fails closed once the bound is reached, so it can never
+/// evict an unexpired consumed or revoked tombstone and reopen that call
+/// identity's replay window.
+fn record_closed(
+    inner: &mut GrantStoreInner,
+    request: &ExecApprovalRequest,
+    now: Instant,
+) -> HermesResult<()> {
     let identity = call_identity_key(request);
-    inner.grants.remove(request);
+    let reserved = inner.grants.remove(request).is_some();
+    if !reserved && !inner.closed.contains_key(&identity) {
+        prune_grants(inner, now);
+        if inner.closed.len().saturating_add(inner.grants.len()) >= MAX_CLOSED_TOMBSTONES {
+            return Err(HermesError::Conflict(format!(
+                "closed execution approval tombstone limit of {MAX_CLOSED_TOMBSTONES} has been reached"
+            )));
+        }
+    }
     inner.closed.insert(identity.clone(), now);
-    evict_closed_overflow(inner, &identity);
+    evict_closed_overflow(inner, &identity, now);
+    Ok(())
 }
 
-/// Evict the oldest closed tombstones until the closed set is back at its
-/// bound, never the identity that was just recorded.
-fn evict_closed_overflow(inner: &mut GrantStoreInner, keep: &CallIdentityKey) {
+/// Restore the hard tombstone bound after a close lands in a set already
+/// past its reservation.
+///
+/// Through the public API this backstop never runs: every unreserved close is
+/// capacity-checked before inserting, and every reserved close fits the slot
+/// its issuance reserved. It exists only for states that bypass the store's
+/// own accounting, and then it evicts expired tombstones first — never the
+/// identity just recorded — so a fresh close always lands, memory stays
+/// bounded, and unexpired tombstones survive every state the store itself
+/// can produce.
+fn evict_closed_overflow(inner: &mut GrantStoreInner, keep: &CallIdentityKey, now: Instant) {
+    // Evicted tombstones prefer already-expired entries first, then the
+    // oldest remaining entry; `keep` is never evicted.
+    let expired = |closed_at: &&Instant| {
+        now.saturating_duration_since(**closed_at) >= CLOSED_TOMBSTONE_RETENTION
+    };
     while inner.closed.len() > MAX_CLOSED_TOMBSTONES {
         let oldest = inner
             .closed
             .iter()
             .filter(|(key, _)| *key != keep)
-            .min_by_key(|(_, closed_at)| **closed_at)
+            .min_by_key(|(_, closed_at)| (!expired(closed_at), **closed_at))
             .map(|(key, _)| (*key).clone());
         match oldest {
             Some(key) => {
@@ -1121,11 +1172,14 @@ impl ExecApprovalGate {
                 Ok(grant)
             }
             Ok(Err(error)) => {
-                self.store.revoke(&request);
+                // The primary error is preserved; a refused close means the
+                // closed set is saturated, which already fails every new
+                // issuance fail-closed.
+                let _ = self.store.revoke(&request);
                 Err(error)
             }
             Err(_) => {
-                self.store.revoke(&request);
+                let _ = self.store.revoke(&request);
                 Err(HermesError::Timeout(
                     "execution approval wait exceeded its deadline".to_owned(),
                 ))
@@ -1157,7 +1211,10 @@ impl ApprovalWaitGuard {
 impl Drop for ApprovalWaitGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.store.revoke(&self.request);
+            // Best effort: drop cannot propagate, and a refused close means
+            // the closed set is saturated, which already fails every new
+            // issuance fail-closed.
+            let _ = self.store.revoke(&self.request);
         }
     }
 }
@@ -1390,12 +1447,51 @@ impl TokioScriptRunner {
     }
 }
 
-/// Replace an approved script's argv program with its per-spawn descriptor
-/// path when the script needs an interpreter-openable descriptor, returning
-/// the transient descriptor that must be dropped as soon as the spawn
-/// completes.
+/// Serializes every approved spawn window.
+///
+/// A `#!` script's per-spawn descriptor is opened without `O_CLOEXEC`
+/// because the child's interpreter reopens the script through it after
+/// `execve`, so any other spawn racing on another thread would inherit that
+/// descriptor. [`prepare_approved_spawn`] therefore takes this lock for
+/// every spawn — interpreter and direct-exec alike — and holds it from
+/// before any descriptor is opened until the spawn completes and the
+/// descriptor is dropped, so concurrent `TokioScriptRunner::run` calls on
+/// other Tokio threads can never inherit an approved script's descriptor.
+/// The module forbids `unsafe`, so the close-on-exec flag cannot be flipped
+/// in a `pre_exec`; the narrow lock is the confinement boundary instead.
 #[cfg(target_os = "linux")]
-fn prepare_approved_spawn(invocation: &mut ScriptInvocation) -> HermesResult<Option<OwnedFd>> {
+static SCRIPT_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// The serialized spawn window of one approved spawn.
+///
+/// The window owns the inheritable per-spawn descriptor — `Some` for a `#!`
+/// interpreter script, `None` for a direct-exec spawn, which opens no
+/// inheritable descriptor — together with the [`SCRIPT_SPAWN_LOCK`] guard
+/// held across its whole lifetime; fields drop in declaration order, so
+/// dropping the window closes the descriptor before the lock guard releases
+/// the serialization window.
+#[cfg(target_os = "linux")]
+struct ScriptSpawnWindow {
+    #[allow(dead_code)]
+    descriptor: Option<OwnedFd>,
+    _guard: MutexGuard<'static, ()>,
+}
+
+/// Serialize one approved spawn, opening its per-spawn descriptor.
+///
+/// Every spawn — interpreter or direct-exec — acquires
+/// [`SCRIPT_SPAWN_LOCK`] before any inheritable descriptor is opened and
+/// keeps it across the whole open-descriptor, `command.spawn()`,
+/// drop-descriptor window, so a spawn racing on another thread can never
+/// inherit an open non-`O_CLOEXEC` descriptor. An interpreter script's argv
+/// program is additionally replaced with its per-spawn descriptor path; the
+/// returned window carries that descriptor (`None` for direct-exec spawns)
+/// and must be dropped as soon as the spawn completes.
+#[cfg(target_os = "linux")]
+fn prepare_approved_spawn(invocation: &mut ScriptInvocation) -> HermesResult<ScriptSpawnWindow> {
+    let guard = SCRIPT_SPAWN_LOCK
+        .lock()
+        .map_err(|_| HermesError::Tool("approved script spawn lock is unavailable".to_owned()))?;
     let spawned = match invocation.approved_script.as_ref() {
         Some(approved) => approved.spawn_program()?,
         None => None,
@@ -1403,10 +1499,34 @@ fn prepare_approved_spawn(invocation: &mut ScriptInvocation) -> HermesResult<Opt
     match spawned {
         Some((path, descriptor)) => {
             invocation.argv[0] = path.into_os_string();
-            Ok(Some(descriptor))
+            Ok(ScriptSpawnWindow {
+                descriptor: Some(descriptor),
+                _guard: guard,
+            })
         }
-        None => Ok(None),
+        None => Ok(ScriptSpawnWindow {
+            descriptor: None,
+            _guard: guard,
+        }),
     }
+}
+
+/// Run `command.spawn()` inside the approved spawn's serialization window,
+/// dropping the window — which closes its inheritable descriptor, when
+/// present, before the guard releases the serialization lock — and the
+/// sealed parent script as soon as the spawn returns. An interpreter
+/// script's child holds its own descriptor copy from the moment the spawn
+/// completes.
+#[cfg(target_os = "linux")]
+fn spawn_under_window(
+    command: &mut Command,
+    spawn_window: ScriptSpawnWindow,
+    invocation: &mut ScriptInvocation,
+) -> std::io::Result<Child> {
+    let spawned = command.spawn();
+    drop(spawn_window);
+    drop(invocation.approved_script.take());
+    spawned
 }
 
 #[async_trait]
@@ -1419,7 +1539,7 @@ impl ScriptRunner for TokioScriptRunner {
         }
         validate_invocation(&invocation)?;
         #[cfg(target_os = "linux")]
-        let spawn_descriptor = prepare_approved_spawn(&mut invocation)?;
+        let spawn_window = prepare_approved_spawn(&mut invocation)?;
         let (program, arguments) = invocation.argv.split_first().ok_or_else(|| {
             HermesError::Validation("script invocation argv must not be empty".to_owned())
         })?;
@@ -1440,15 +1560,10 @@ impl ScriptRunner for TokioScriptRunner {
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let spawned = command.spawn();
-        // The transient interpreter descriptor exists only for the spawn
-        // window; the child holds its own copy once the spawn returns, and
-        // the sealed parent descriptor is closed immediately after use.
         #[cfg(target_os = "linux")]
-        {
-            drop(spawn_descriptor);
-            drop(invocation.approved_script.take());
-        }
+        let spawned = spawn_under_window(&mut command, spawn_window, &mut invocation);
+        #[cfg(not(target_os = "linux"))]
+        let spawned = command.spawn();
         let mut child = spawned.map_err(|error| {
             HermesError::Tool(format!("failed to start approved script: {error}"))
         })?;
@@ -2668,7 +2783,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_tombstone_saturation_is_bounded_and_records_the_close() {
+    fn closed_tombstone_saturation_fails_unreserved_closes_closed() {
         let directory = tempfile::tempdir().unwrap();
         let store = ExecGrantStore::default();
         {
@@ -2680,20 +2795,55 @@ mod tests {
                 );
             }
         }
-        // Closing an identity without a live grant records the tombstone and
-        // evicts the oldest entry instead of skipping the close, keeping the
-        // set bounded.
+        // Closing an identity without a live grant fails closed at capacity
+        // instead of evicting an unexpired tombstone: the close is refused
+        // and the set is left untouched.
         let saturated = request(directory.path(), "saturated-close");
-        store.revoke(&saturated);
+        let error = store.revoke(&saturated).unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
         {
             let inner = store.inner.lock().unwrap();
-            assert!(inner.closed.contains_key(&call_identity_key(&saturated)));
+            assert!(!inner.closed.contains_key(&call_identity_key(&saturated)));
             assert_eq!(inner.closed.len(), MAX_CLOSED_TOMBSTONES);
         }
         // A saturated, fully fresh set still fails new issuance closed.
         let error = store
             .issue(request(directory.path(), "post-saturation"))
             .unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+    }
+
+    #[test]
+    fn unissued_revocations_cannot_evict_an_unexpired_closed_tombstone() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        // A consumed grant records an unexpired closed tombstone.
+        let consumed = request(directory.path(), "consumed-replay");
+        let issued = store.issue(consumed.clone()).unwrap();
+        let used = store.consume(&consumed).unwrap();
+        drop(issued);
+        drop(used);
+
+        // A storm of revocations for requests that were never issued through
+        // this store fills the closed set up to the bound and then fails
+        // closed; none of them may evict the consumed identity's unexpired
+        // tombstone and reopen its replay window.
+        let mut last_outcome = Ok(());
+        for index in 0..MAX_CLOSED_TOMBSTONES {
+            last_outcome = store.revoke(&request(directory.path(), &format!("unissued-{index}")));
+        }
+        assert!(
+            matches!(last_outcome, Err(HermesError::Conflict(_))),
+            "the closing revocation must fail closed at the tombstone bound"
+        );
+        {
+            let inner = store.inner.lock().unwrap();
+            assert!(inner.closed.contains_key(&call_identity_key(&consumed)));
+            assert_eq!(inner.closed.len(), MAX_CLOSED_TOMBSTONES);
+        }
+        let mut replayed = consumed;
+        replayed.invocation_sha256 = "77".repeat(32);
+        let error = store.issue(replayed).unwrap_err();
         assert!(matches!(error, HermesError::Conflict(_)), "{error}");
     }
 
@@ -2878,6 +3028,45 @@ mod tests {
         first.record_created("own-target").unwrap();
         first.set_current("own-target").unwrap();
         assert_eq!(first.current(), Some("own-target"));
+    }
+
+    #[test]
+    fn set_current_claims_its_target_atomically_and_releases_it_on_move() {
+        let registry = Arc::new(TabOwnershipRegistry::default());
+        let mut first = ExecTabOwnership::with_registry("owner-a", Arc::clone(&registry)).unwrap();
+        let mut second = ExecTabOwnership::with_registry("owner-b", Arc::clone(&registry)).unwrap();
+
+        // Pointing at a previously unclaimed target claims it for this
+        // owner, so a foreign owner can neither point at it nor claim it by
+        // creation afterwards: there is no window between the check and the
+        // claim in which another owner could take the target.
+        first.set_current("shared-target").unwrap();
+        for error in [
+            second.set_current("shared-target").unwrap_err(),
+            second.record_created("shared-target").unwrap_err(),
+        ] {
+            assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+        }
+        assert_eq!(first.current(), Some("shared-target"));
+
+        // Moving the pointer releases the previous target's claim, so the
+        // target becomes claimable by another owner again.
+        first.set_current("moved-target").unwrap();
+        second.set_current("shared-target").unwrap();
+        assert_eq!(second.current(), Some("shared-target"));
+
+        // Taking the current clears the pointer and releases its claim too.
+        assert_eq!(second.take_current().as_deref(), Some("shared-target"));
+        assert_eq!(second.current(), None);
+        first.set_current("shared-target").unwrap();
+
+        // A created target keeps its claim through the created lifecycle
+        // even after it stops being current.
+        first.record_created("created-target").unwrap();
+        first.set_current("created-target").unwrap();
+        first.set_current("moved-target").unwrap();
+        let error = second.record_created("created-target").unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
     }
 
     #[test]
@@ -3070,6 +3259,63 @@ mod memfd_tests {
             materialized_direct.spawn_program().unwrap().is_none(),
             "non-interpreter scripts spawn through the sealed descriptor itself"
         );
+    }
+
+    #[test]
+    fn interpreter_spawn_windows_serialize_the_inheritable_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let script = resolve_and_read_script(&policy, Path::new("run.sh")).unwrap();
+        let mut invocation = ScriptInvocation::new(
+            vec![OsString::from("program")],
+            directory.path().to_path_buf(),
+        )
+        .with_approved_script(materialize_approved_script(&script).unwrap());
+
+        // While the window exists, its descriptor is open without
+        // close-on-exec and the serialization lock is held, so a concurrent
+        // spawn on another thread can never inherit the descriptor.
+        let window = prepare_approved_spawn(&mut invocation).unwrap();
+        assert!(window.descriptor.is_some());
+        assert!(SCRIPT_SPAWN_LOCK.try_lock().is_err());
+        assert!(
+            invocation.argv[0]
+                .to_str()
+                .unwrap()
+                .starts_with("/proc/self/fd/"),
+            "the program must be rewritten to the descriptor path"
+        );
+
+        // Dropping the window closes the descriptor and releases the lock.
+        drop(window);
+        assert!(SCRIPT_SPAWN_LOCK.try_lock().is_ok());
+
+        // Direct-exec scripts open no inheritable descriptor but still
+        // take the lock, so a direct-exec spawn on another thread blocks
+        // instead of racing an interpreter spawn window's open descriptor.
+        std::fs::write(directory.path().join("run.bin"), b"\x7fELF-payload").unwrap();
+        let direct = resolve_and_read_script(&policy, Path::new("run.bin")).unwrap();
+        let mut direct_invocation = ScriptInvocation::new(
+            vec![OsString::from("program")],
+            directory.path().to_path_buf(),
+        )
+        .with_approved_script(materialize_approved_script(&direct).unwrap());
+        let direct_window = prepare_approved_spawn(&mut direct_invocation).unwrap();
+        assert!(direct_window.descriptor.is_none());
+        assert_eq!(
+            direct_invocation.argv[0].to_str().unwrap(),
+            "program",
+            "a direct-exec spawn must not rewrite its program"
+        );
+        assert!(
+            SCRIPT_SPAWN_LOCK.try_lock().is_err(),
+            "a direct-exec spawn must hold the serialization lock"
+        );
+
+        // Dropping the direct-exec window releases the lock.
+        drop(direct_window);
+        assert!(SCRIPT_SPAWN_LOCK.try_lock().is_ok());
     }
 
     #[test]

@@ -98,9 +98,10 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-/// Percent-decode `value` for diagnostic scrubbing, returning `None` when the
-/// input contains no valid percent escape sequence or does not decode to
-/// UTF-8 text.
+/// Percent-decode `value` for diagnostic scrubbing, returning `None` only
+/// when the input contains no percent sign. Invalid UTF-8 produced by
+/// escapes such as `%FF` is decoded lossily, so a single invalid byte cannot
+/// disable scrubbing of the percent-decoded secret text around it.
 fn percent_decode_for_scrub(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
     if !bytes.contains(&b'%') {
@@ -121,7 +122,7 @@ fn percent_decode_for_scrub(value: &str) -> Option<String> {
         decoded.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8(decoded).ok()
+    Some(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 /// Scrub a raw URL (credentials, path, query, and fragment) from a diagnostic
@@ -860,11 +861,12 @@ where
 /// Replace the union of all occurrences of `values` in `input` with one
 /// placeholder per maximally covered interval.
 ///
-/// Every match span of every value is collected first, then overlapping and
-/// adjacent spans are merged left to right, so secrets that partially
-/// overlap — where sequential per-value `replace` passes would replace one
-/// value first and leak the uncovered remainder of another — are covered
-/// completely with zero leaked fragments.
+/// Every match span of every value is collected first — including every
+/// self-overlapping occurrence of one value — then overlapping and adjacent
+/// spans are merged left to right, so secrets that partially overlap, or a
+/// secret overlapping its own repeated tail — where sequential per-value
+/// `replace` passes would replace one value first and leak the uncovered
+/// remainder of another — are covered completely with zero leaked fragments.
 fn redact_overlapping_secret_values(input: &str, values: &[String]) -> String {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for value in values {
@@ -878,7 +880,12 @@ fn redact_overlapping_secret_values(input: &str, values: &[String]) -> String {
                 break;
             };
             spans.push((start, end));
-            cursor = end;
+            // Advance one character past the match start so a value that
+            // overlaps itself contributes every overlapping span; every
+            // match start is a UTF-8 boundary, and advancing by the length
+            // of the character there keeps the cursor on one too.
+            let advance = input[start..].chars().next().map_or(1, char::len_utf8);
+            cursor = start.saturating_add(advance);
         }
     }
     if spans.is_empty() {
@@ -1514,6 +1521,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_escapes_cannot_disable_decoded_scrubbing() {
+        // A percent-encoded secret preceded by an invalid UTF-8 escape
+        // decodes lossily instead of returning `None` and disabling decoded
+        // scrubbing for the whole value.
+        assert_eq!(
+            percent_decode_for_scrub("%FF%73%6b-secret-value"),
+            Some("\u{FFFD}sk-secret-value".to_owned())
+        );
+        assert_eq!(percent_decode_for_scrub("plain-text"), None);
+        assert_eq!(percent_decode_for_scrub("%41%42"), Some("AB".to_owned()));
+
+        // The lossily decoded form of a URL component is still scrubbed from
+        // the surrounding diagnostic text: a single `%FF` in the password
+        // cannot smuggle the decoded secret past the decoded-value pass.
+        let raw = "https://user:pw%40123%FF@example.test/";
+        let message = "echoed pw@123\u{FFFD} from https://user:pw%40123%FF@example.test/";
+        let rendered = sanitize_url_message(message, raw);
+        assert!(!rendered.contains("pw@123"), "{rendered}");
+        assert!(rendered.contains("https://example.test"), "{rendered}");
+    }
+
+    #[test]
     fn vault_redactor_redact_with_scope_is_overlap_safe() {
         let input = "leak hunter2secret99 here";
         for (configured_value, invocation_value) in [
@@ -1565,6 +1594,45 @@ mod tests {
         invocation.set("SECOND", "bbbbbbcccccc").unwrap();
         let rendered =
             VaultPreviewRedactor::new().redact_with_scope("aaaaaabbbbbbcccccc", &invocation);
+        assert_eq!(rendered, "[REDACTED]", "{rendered}");
+    }
+
+    #[test]
+    fn self_overlapping_secret_occurrences_redact_completely() {
+        // A secret that overlaps its own repeated tail contributes every
+        // overlapping span, so the union renders as one redaction instead of
+        // leaking the uncovered trailing fragment.
+        assert_eq!(
+            redact_overlapping_secret_values("abababa", &["ababa".to_owned()]),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            redact_overlapping_secret_values("xabababay", &["ababa".to_owned()]),
+            "x[REDACTED]y"
+        );
+        // A trailing character covered by no occurrence stays visible.
+        assert_eq!(
+            redact_overlapping_secret_values("ababab", &["ababa".to_owned()]),
+            "[REDACTED]b"
+        );
+
+        // Multibyte secrets overlap at character granularity, and the
+        // search cursor advances across UTF-8 character boundaries instead
+        // of stopping between the bytes of one character.
+        assert_eq!(
+            redact_overlapping_secret_values("あああ", &["ああ".to_owned()]),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            redact_overlapping_secret_values("あbあb", &["あb".to_owned()]),
+            "[REDACTED]"
+        );
+
+        // The same self-overlap coverage holds through the full redactor
+        // path for a span-eligible secret.
+        let mut invocation = SecretScope::in_memory();
+        invocation.set("SELF", "ababab").unwrap();
+        let rendered = VaultPreviewRedactor::new().redact_with_scope("abababab", &invocation);
         assert_eq!(rendered, "[REDACTED]", "{rendered}");
     }
 

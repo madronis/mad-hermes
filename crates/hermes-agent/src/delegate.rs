@@ -31,6 +31,12 @@ pub const MAX_PARALLEL_SUBAGENTS: usize = 8;
 /// Maximum cumulative validation work steps per [`validate_subagent_output_schema`] call.
 const MAX_OUTPUT_SCHEMA_STEPS: usize = 4_096;
 
+/// Maximum accepted byte length of a subagent's structured output payload.
+///
+/// The payload is untrusted model output parsed into an in-memory JSON tree,
+/// so it is bounded before `serde_json` allocates rather than after.
+const MAX_SUBAGENT_STRUCTURED_OUTPUT_BYTES: usize = 256 * 1024;
+
 /// Maximum number of characters returned in a delegated summary.
 const MAX_SUMMARY_CHARS: usize = 4_000;
 
@@ -155,6 +161,11 @@ pub struct SubagentOutcome {
     /// Checks the child actually ran, read from its own tool results rather than
     /// its summary, together with the files it changed.
     ///
+    /// Sensitive text fields (command, working directory, verdict, changed
+    /// paths) are redacted with the delegating caller's secret scope before
+    /// they are stored here, so `summary_with_checks` and the `Debug`
+    /// rendering never echo a raw secret the child observed.
+    ///
     /// `None` when the child ran no check and changed no file, or when receipts
     /// could not be extracted. Extraction is best effort and never fails a
     /// delegation.
@@ -266,21 +277,73 @@ fn build_child_prompt(role: &str, raw_prompt: &str) -> String {
 /// [`MAX_OUTPUT_SCHEMA_NODES`], eagerly validates the entire schema before
 /// checking `output`, and returns the parsed JSON value on success.
 ///
+/// The raw `output` is untrusted model text: its byte length and bracket
+/// nesting are bounded before `serde_json` allocates the parsed tree, so an
+/// oversized or pathologically nested payload is rejected without a large
+/// allocation.
+///
 /// # Errors
 ///
 /// Returns [`HermesError::Validation`] when `schema` is not a valid object
 /// schema, contains unsupported keywords, exceeds nesting/node/work bounds,
-/// when `output` is not valid JSON, or when `output` violates the schema.
+/// when `output` exceeds the byte or nesting bound, is not valid JSON, or
+/// violates the schema.
 pub fn validate_subagent_output_schema(
     output: &str,
     schema: &serde_json::Value,
 ) -> HermesResult<serde_json::Value> {
     validate_subagent_schema_definition(schema)?;
+    if output.len() > MAX_SUBAGENT_STRUCTURED_OUTPUT_BYTES {
+        return Err(schema_validation(
+            "subagent structured output exceeds byte bound",
+        ));
+    }
+    if json_nesting_depth(output) > MAX_OUTPUT_SCHEMA_DEPTH {
+        return Err(schema_validation("subagent output nesting bound exceeded"));
+    }
     let output_value: serde_json::Value = serde_json::from_str(output)
         .map_err(|_| schema_validation("subagent output is not valid JSON"))?;
     let mut remaining_steps: usize = MAX_OUTPUT_SCHEMA_STEPS;
     validate_instance_against_schema(&output_value, schema, &mut remaining_steps)?;
     Ok(output_value)
+}
+
+/// Maximum bracket nesting of a raw JSON payload, ignoring bracket characters
+/// inside JSON strings.
+///
+/// A cheap pre-parse scan: brackets inside string literals never open a
+/// container, and escapes inside strings never close one, so the scanner only
+/// tracks whether it is inside a string and whether the previous character
+/// escaped. Malformed JSON is not an error here; parsing reports it.
+fn json_nesting_depth(output: &str) -> usize {
+    let mut depth = 0_usize;
+    let mut max_depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for character in output.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else {
+                match character {
+                    '\\' => escaped = true,
+                    '"' => in_string = false,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        match character {
+            '"' => in_string = true,
+            '{' | '[' => {
+                depth = depth.saturating_add(1);
+                max_depth = max_depth.max(depth);
+            }
+            '}' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max_depth
 }
 
 fn validate_instance_against_schema(
@@ -532,6 +595,10 @@ impl DeliveryGate {
 pub(crate) struct DelegateRegistry {
     next_generation: AtomicU64,
     running: Mutex<HashMap<SessionId, HashMap<u64, ActiveDelegation>>>,
+    /// Live `child session -> parent session` lineage, one entry per active
+    /// delegation. Grows and shrinks exactly with [`Self::running`], so the
+    /// root ancestor of any active delegation can always be found.
+    parent_of: Mutex<HashMap<SessionId, SessionId>>,
     delivery_gates: Mutex<HashMap<SessionId, Weak<DeliveryGate>>>,
     max_concurrent_global: usize,
     max_concurrent_per_parent: usize,
@@ -542,6 +609,7 @@ impl Default for DelegateRegistry {
         Self {
             next_generation: AtomicU64::new(0),
             running: Mutex::new(HashMap::new()),
+            parent_of: Mutex::new(HashMap::new()),
             delivery_gates: Mutex::new(HashMap::new()),
             max_concurrent_global: MAX_CONCURRENT_SUBAGENTS_GLOBAL,
             max_concurrent_per_parent: MAX_CONCURRENT_SUBAGENTS_PER_PARENT,
@@ -573,12 +641,19 @@ impl DelegateRegistry {
     fn ensure_capacity(
         &self,
         running: &HashMap<SessionId, HashMap<u64, ActiveDelegation>>,
+        parent_of: &HashMap<SessionId, SessionId>,
         parent_session_id: &SessionId,
     ) -> HermesResult<()> {
-        let parent_active = running.get(parent_session_id).map_or(0, HashMap::len);
-        if parent_active >= self.max_concurrent_per_parent {
+        // The per-parent cap counts every active delegation in the subtree of
+        // the parent's root ancestor, not just its direct children: a session
+        // that already holds the cap anywhere between itself and its deepest
+        // grandchild cannot admit more, so one root cannot exhaust the global
+        // pool by spawning descendants at depth 2+ while other sessions starve.
+        let root = root_ancestor(parent_of, parent_session_id);
+        let subtree_active = subtree_active_count(running, &root);
+        if subtree_active >= self.max_concurrent_per_parent {
             return Err(HermesError::Validation(format!(
-                "concurrent subagent limit reached for parent session ({parent_active}/{})",
+                "concurrent subagent limit reached for parent session subtree ({subtree_active}/{})",
                 self.max_concurrent_per_parent
             )));
         }
@@ -594,7 +669,8 @@ impl DelegateRegistry {
 
     fn check_capacity(&self, parent_session_id: &SessionId) -> HermesResult<()> {
         let running = lock_unpoisoned(&self.running);
-        self.ensure_capacity(&running, parent_session_id)
+        let parent_of = lock_unpoisoned(&self.parent_of);
+        self.ensure_capacity(&running, &parent_of, parent_session_id)
     }
 
     fn register(
@@ -603,7 +679,10 @@ impl DelegateRegistry {
         child_session_id: SessionId,
     ) -> HermesResult<(DelegateCancelToken, DelegateRegistration)> {
         let mut running = lock_unpoisoned(&self.running);
-        self.ensure_capacity(&running, &parent_session_id)?;
+        {
+            let parent_of = lock_unpoisoned(&self.parent_of);
+            self.ensure_capacity(&running, &parent_of, &parent_session_id)?;
+        }
         let previous = self
             .next_generation
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
@@ -622,6 +701,8 @@ impl DelegateRegistry {
                     token: token.clone(),
                 },
             );
+        lock_unpoisoned(&self.parent_of)
+            .insert(child_session_id.clone(), parent_session_id.clone());
         drop(running);
         Ok((
             token,
@@ -751,7 +832,60 @@ impl Drop for DelegateRegistration {
         if should_remove_parent {
             running.remove(&self.parent_session_id);
         }
+        // Unregister the lineage entry only when it still belongs to this
+        // registration, so a newer delegation of the same child session is
+        // never orphaned from its parent.
+        let mut parent_of = lock_unpoisoned(&self.registry.parent_of);
+        if parent_of.get(&self.child_session_id) == Some(&self.parent_session_id) {
+            parent_of.remove(&self.child_session_id);
+        }
     }
+}
+
+/// Walk the live lineage to `session_id`'s root ancestor session.
+///
+/// Follows `parent_of` entries (one per active delegation) with a visited
+/// guard, so a lineage cycle terminates on its first revisit instead of
+/// looping.
+fn root_ancestor(parent_of: &HashMap<SessionId, SessionId>, session_id: &SessionId) -> SessionId {
+    let mut current = session_id.clone();
+    let mut visited = HashSet::new();
+    visited.insert(current.clone());
+    while let Some(parent) = parent_of.get(&current)
+        && visited.insert(parent.clone())
+    {
+        current = parent.clone();
+    }
+    current
+}
+
+/// Count every active delegation in the subtree rooted at `root`.
+///
+/// Walks the live `running` map breadth-first from `root` through each
+/// delegation's child session, so grandchildren and deeper descendants are
+/// counted alongside direct children. A visited guard keeps a lineage cycle
+/// from counting any delegation twice.
+fn subtree_active_count(
+    running: &HashMap<SessionId, HashMap<u64, ActiveDelegation>>,
+    root: &SessionId,
+) -> usize {
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    visited.insert(root.clone());
+    queue.push_back(root.clone());
+    let mut total = 0_usize;
+    while let Some(current) = queue.pop_front() {
+        let Some(children) = running.get(&current) else {
+            continue;
+        };
+        for active in children.values() {
+            total = total.saturating_add(1);
+            if visited.insert(active.child_session_id.clone()) {
+                queue.push_back(active.child_session_id.clone());
+            }
+        }
+    }
+    total
 }
 
 /// Persists an interrupted child outcome if the delegation future is dropped.
@@ -1195,8 +1329,9 @@ where
 
     // Best effort: receipts describe what the child actually ran, read from its
     // persisted tool results rather than its summary. Extraction never changes a
-    // delegation's outcome.
-    let checks = collect_subagent_checks(agent, &child_session_id);
+    // delegation's outcome. Every sensitive field is redacted with the caller's
+    // secret scope before the checks are stored on the outcome.
+    let checks = collect_subagent_checks(agent, &child_session_id, secrets);
 
     let stopped = parent_delivery_revoked(agent, &parent_session_id, &cancel, &token);
     match result {
@@ -1447,12 +1582,19 @@ fn format_subagent_summary(text: &str, secrets: Option<&SecretScope>) -> String 
 ///
 /// Best effort and fail-safe: a transcript that cannot be read, or a payload
 /// receipts cannot parse, yields no receipts rather than failing the delegation.
+/// Command, working directory, verdict, and changed-path fields are redacted
+/// with `secrets` before the summary is returned, so a secret the child
+/// observed in its own tool calls can never reach the parent through the
+/// stored checks or any rendering of them.
 fn collect_subagent_checks(
     agent: &AIAgent,
     child_session_id: &SessionId,
+    secrets: Option<&SecretScope>,
 ) -> Option<SubagentChecksSummary> {
     let messages = agent.store_handle().load_messages(child_session_id).ok()?;
-    receipts::build_receipts_from_messages(&messages, 0)
+    let mut checks = receipts::build_receipts_from_messages(&messages, 0)?;
+    checks.redact(secrets);
+    Some(checks)
 }
 
 /// Bound and sanitize a generated child-session title.
@@ -1866,6 +2008,53 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(!error.contains(secret), "{error}");
+    }
+
+    #[test]
+    fn output_schema_rejects_oversized_and_deeply_nested_payloads_before_parsing() {
+        let oversized_secret = "sk-oversized-payload-secret-31415";
+        let oversized = format!(
+            "{{\"pad\":\"{}{oversized_secret}\"}}",
+            "x".repeat(MAX_SUBAGENT_STRUCTURED_OUTPUT_BYTES)
+        );
+        let byte_err = validate_subagent_output_schema(&oversized, &json!({"type": "object"}))
+            .unwrap_err()
+            .to_string();
+        assert!(byte_err.contains("exceeds byte bound"), "{byte_err}");
+        assert!(!byte_err.contains(oversized_secret), "{byte_err}");
+
+        let deeper_than_schema = format!(
+            "{}{}",
+            "[".repeat(MAX_OUTPUT_SCHEMA_DEPTH + 1),
+            "]".repeat(MAX_OUTPUT_SCHEMA_DEPTH + 1)
+        );
+        let depth_err =
+            validate_subagent_output_schema(&deeper_than_schema, &json!({"type": "array"}))
+                .unwrap_err()
+                .to_string();
+        assert!(depth_err.contains("nesting bound exceeded"), "{depth_err}");
+
+        // Nesting at the schema's own bound still parses, and brackets inside
+        // JSON strings never open a container.
+        let at_bound = format!(
+            "{}{}",
+            "[".repeat(MAX_OUTPUT_SCHEMA_DEPTH),
+            "]".repeat(MAX_OUTPUT_SCHEMA_DEPTH)
+        );
+        assert!(validate_subagent_output_schema(&at_bound, &json!({"type": "array"})).is_ok());
+        let brackets_in_string = format!("\"{}\"", "[".repeat(MAX_OUTPUT_SCHEMA_DEPTH + 4));
+        assert!(
+            validate_subagent_output_schema(&brackets_in_string, &json!({"type": "string"}))
+                .is_ok()
+        );
+
+        // Unterminated brackets inside a string stay a parse error, not a
+        // depth error.
+        let malformed = format!("{{\"a\":\"{}\"", "[".repeat(64));
+        let malformed_err = validate_subagent_output_schema(&malformed, &json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(malformed_err.contains("not valid JSON"), "{malformed_err}");
     }
 
     struct EchoProvider;
@@ -2655,6 +2844,79 @@ mod tests {
     }
 
     #[test]
+    fn collected_checks_redact_scoped_secrets_from_the_child_transcript() {
+        let harness = parallel_harness();
+        let parent = harness.agent.new_session("Checks parent", "cli").unwrap();
+        let child = harness
+            .agent
+            .create_child_session("Checks child", "cli", &parent.id)
+            .unwrap();
+        let mut scope = SecretScope::in_memory();
+        let scoped_secret = "child-tool-scoped-secret-13579";
+        scope.set("CHILD_TOOL_SECRET", scoped_secret).unwrap();
+
+        // Tool-call arguments are persisted verbatim, so the child transcript
+        // holds the raw secret in its command, working directory, verdict line,
+        // and a changed path before collection reads it back.
+        let mut messages = tool_turn(
+            "call-write",
+            "write_file",
+            json!({ "path": format!("/w/repo/src/{scoped_secret}.rs"), "content": "x" }),
+            "wrote 1 bytes",
+        );
+        messages.extend(tool_turn(
+            "call-check",
+            "terminal",
+            json!({
+                "command": format!("cargo test --token {scoped_secret} -q"),
+                "workdir": format!("/w/{scoped_secret}"),
+            }),
+            &format!("test result: ok. 3 passed; 0 failed; token {scoped_secret}"),
+        ));
+        for message in &messages {
+            harness.store.append_message(&child.id, message).unwrap();
+        }
+        let persisted = harness.store.load_messages(&child.id).unwrap();
+        assert!(
+            persisted
+                .iter()
+                .any(|message| message.content.contains(scoped_secret))
+        );
+
+        let checks = collect_subagent_checks(&harness.agent, &child.id, Some(&scope))
+            .expect("receipts from the child transcript");
+        assert_eq!(checks.runs.len(), 1);
+        let run = &checks.runs[0];
+        assert!(run.command.contains("[REDACTED]"), "{}", run.command);
+        assert!(run.command.contains("cargo test"), "{}", run.command);
+        assert!(
+            run.cwd
+                .as_deref()
+                .is_some_and(|cwd| cwd.contains("[REDACTED]") && !cwd.contains(scoped_secret)),
+            "{:?}",
+            run.cwd
+        );
+        assert!(run.verdict.contains("[REDACTED]"), "{}", run.verdict);
+        assert!(run.verdict.contains("3 passed"), "{}", run.verdict);
+        assert!(
+            checks
+                .files_changed
+                .iter()
+                .all(|path| path.contains("[REDACTED]") && !path.contains(scoped_secret)),
+            "{:?}",
+            checks.files_changed
+        );
+        assert!(!format!("{checks:?}").contains(scoped_secret));
+
+        let outcome = outcome_with(Some(checks));
+        let rendered = outcome.summary_with_checks();
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains(scoped_secret), "{rendered}");
+        let debugged = format!("{outcome:?}");
+        assert!(!debugged.contains(scoped_secret), "{debugged}");
+    }
+
+    #[test]
     fn parallel_batch_marks_shared_workspace_checks_stale() {
         let mut batch = vec![
             Ok(outcome_with(Some(passing_checks()))),
@@ -2788,5 +3050,52 @@ mod tests {
         drop(r3);
         drop(r4);
         assert_eq!(lock_unpoisoned(&registry.running).len(), 0);
+    }
+
+    #[test]
+    fn registry_counts_grandchildren_against_the_root_subtree_cap() {
+        let registry = Arc::new(DelegateRegistry::with_limits(8, 2));
+        let root = SessionId("root".to_owned());
+        let child = SessionId("root-child".to_owned());
+        let unrelated = SessionId("unrelated".to_owned());
+
+        let (_root_token, root_registration) =
+            registry.register(root.clone(), child.clone()).unwrap();
+        // A grandchild delegated from the still-running child counts toward
+        // the root session's per-parent budget, not just the child's own.
+        let (_grandchild_token, grandchild_registration) = registry
+            .register(child.clone(), SessionId("grandchild".to_owned()))
+            .unwrap();
+
+        let root_err = registry
+            .register(root.clone(), SessionId("second-child".to_owned()))
+            .err()
+            .unwrap();
+        assert!(root_err.to_string().contains("subtree"), "{root_err:?}");
+        let grandchild_err = registry
+            .register(child.clone(), SessionId("second-grandchild".to_owned()))
+            .err()
+            .unwrap();
+        assert!(
+            grandchild_err.to_string().contains("subtree"),
+            "{grandchild_err:?}"
+        );
+
+        // An unrelated root session keeps its own subtree budget.
+        let (_unrelated_token, unrelated_registration) = registry
+            .register(unrelated, SessionId("unrelated-child".to_owned()))
+            .unwrap();
+
+        // Releasing the grandchild frees the root's subtree budget again.
+        drop(grandchild_registration);
+        let (_retry_token, retry_registration) = registry
+            .register(child, SessionId("second-grandchild".to_owned()))
+            .unwrap();
+
+        drop(root_registration);
+        drop(unrelated_registration);
+        drop(retry_registration);
+        assert_eq!(lock_unpoisoned(&registry.running).len(), 0);
+        assert_eq!(lock_unpoisoned(&registry.parent_of).len(), 0);
     }
 }

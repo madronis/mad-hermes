@@ -311,23 +311,36 @@ fn sanitize_path(value: Option<&std::ffi::OsStr>) -> Option<OsString> {
     let paths: Vec<PathBuf> = value
         .into_iter()
         .flat_map(std::env::split_paths)
-        .filter(|path| {
-            path.is_absolute()
-                && path
-                    .components()
-                    .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
-                && !path
-                    .as_os_str()
-                    .to_string_lossy()
-                    .split(['/', '\\'])
-                    .any(|component| matches!(component, "." | ".."))
-        })
+        .filter(|path| path_is_safe_process_path(path))
         .collect();
     if paths.is_empty() {
         None
     } else {
         std::env::join_paths(paths).ok()
     }
+}
+
+fn path_is_safe_process_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => {
+                #[cfg(not(windows))]
+                {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Normal(_) => {}
+            Component::CurDir | Component::ParentDir => return false,
+        }
+    }
+    !path
+        .as_os_str()
+        .to_string_lossy()
+        .split(['/', '\\'])
+        .any(|component| matches!(component, "." | ".."))
 }
 
 fn read_bounded(reader: &mut impl Read, limit: usize, secrets: RedactScopes) -> String {
@@ -636,7 +649,7 @@ pub fn sandbox_find_argv(
 ) -> HermesResult<Vec<String>> {
     let targets = validate_mounts(mounts)?
         .into_iter()
-        .map(|(_, target)| target.to_string_lossy().into_owned())
+        .map(|(_, target)| target)
         .collect::<Vec<_>>();
     sandbox_find_argv_from_targets(&targets, prune_mounts, tail)
 }
@@ -648,13 +661,12 @@ fn sandbox_find_argv_from_targets(
 ) -> HermesResult<Vec<String>> {
     let mut prune_points = BTreeSet::new();
     for point in prune_mounts {
-        validate_prune_mount(point)?;
-        let normalized = point.trim_end_matches('/');
+        let normalized = validate_prune_mount(point)?;
         if targets
             .iter()
-            .any(|target| normalized.starts_with(&format!("{target}/")))
+            .any(|target| posix_path_is_strictly_beneath(&normalized, target.as_str()))
         {
-            prune_points.insert(normalized.to_owned());
+            prune_points.insert(normalized);
         }
     }
 
@@ -743,7 +755,16 @@ const FORBIDDEN_HOST_PATHS: &[&str] = &[
     "/var",
     "/var/run",
     "/var/run/docker.sock",
+    "/var/lib",
     "/var/lib/docker",
+    "/var/db",
+    "/var/log",
+    "/private/etc",
+    "/private/var",
+    "/private/var/run",
+    "/private/var/db",
+    "/private/var/lib",
+    "/private/var/log",
     "/usr",
     "/bin",
     "/sbin",
@@ -761,9 +782,28 @@ const FORBIDDEN_HOST_PATHS: &[&str] = &[
 /// Host scratch roots rejected as exact mount sources only, so dedicated
 /// subdirectories beneath them (for example a session's `tempfile::tempdir()`
 /// directory) remain valid sandbox sources.
-const EXACT_FORBIDDEN_HOST_PATHS: &[&str] = &["/tmp", "/var/tmp"];
+const EXACT_FORBIDDEN_HOST_PATHS: &[&str] = &[
+    "/tmp",
+    "/var/tmp",
+    "/private/tmp",
+    "/private/var",
+    "/var/folders",
+    "/private/var/folders",
+];
 
-fn validate_mounts(mounts: &[SandboxMount]) -> HermesResult<Vec<(PathBuf, PathBuf)>> {
+/// Scratch namespaces whose dedicated non-root subdirectories remain valid
+/// mount sources. The roots themselves are rejected via
+/// [`EXACT_FORBIDDEN_HOST_PATHS`].
+const SCRATCH_SUBDIR_ROOTS: &[&str] = &[
+    "/tmp",
+    "/private/tmp",
+    "/var/tmp",
+    "/private/var/tmp",
+    "/var/folders",
+    "/private/var/folders",
+];
+
+fn validate_mounts(mounts: &[SandboxMount]) -> HermesResult<Vec<(PathBuf, String)>> {
     if mounts.is_empty() {
         return Err(HermesError::Validation(
             "sandbox walk requires at least one mount".to_owned(),
@@ -777,16 +817,16 @@ fn validate_mounts(mounts: &[SandboxMount]) -> HermesResult<Vec<(PathBuf, PathBu
     Ok(sources.into_iter().zip(targets).collect())
 }
 
-fn validate_mount_targets(mounts: &[SandboxMount]) -> HermesResult<Vec<PathBuf>> {
+fn validate_mount_targets(mounts: &[SandboxMount]) -> HermesResult<Vec<String>> {
     let targets = mounts
         .iter()
         .map(|mount| validate_mount_target(&mount.target))
         .collect::<HermesResult<Vec<_>>>()?;
     for (index, target) in targets.iter().enumerate() {
-        if targets[..index]
-            .iter()
-            .any(|other| path_is_or_beneath(target, other) || path_is_or_beneath(other, target))
-        {
+        if targets[..index].iter().any(|other| {
+            posix_path_is_or_beneath(target.as_str(), other.as_str())
+                || posix_path_is_or_beneath(other.as_str(), target.as_str())
+        }) {
             return Err(HermesError::Security(
                 "sandbox mount targets must not duplicate, overlap, or nest".to_owned(),
             ));
@@ -795,17 +835,16 @@ fn validate_mount_targets(mounts: &[SandboxMount]) -> HermesResult<Vec<PathBuf>>
     Ok(targets)
 }
 
-fn validate_mount_target(target: &str) -> HermesResult<PathBuf> {
-    let normalized = normalize_absolute_mount_path("target", target)?;
-    if normalized == Path::new("/") {
+fn validate_mount_target(target: &str) -> HermesResult<String> {
+    let normalized = normalize_container_mount_path("target", target)?;
+    if normalized == "/" {
         return Err(HermesError::Validation(
             "sandbox mount target must not be the filesystem root".to_owned(),
         ));
     }
     if FORBIDDEN_CONTAINER_PATHS
         .iter()
-        .map(Path::new)
-        .any(|forbidden| path_is_or_beneath(&normalized, forbidden))
+        .any(|forbidden| posix_path_is_or_beneath(&normalized, forbidden))
     {
         return Err(HermesError::Security(
             "sandbox mount target would shadow a system or runtime path".to_owned(),
@@ -813,8 +852,7 @@ fn validate_mount_target(target: &str) -> HermesResult<PathBuf> {
     }
     if !SAFE_CONTAINER_ROOTS
         .iter()
-        .map(Path::new)
-        .any(|root| path_is_or_beneath(&normalized, root))
+        .any(|root| posix_path_is_or_beneath(&normalized, root))
     {
         return Err(HermesError::Security(
             "sandbox mount target must be in a workspace or data namespace".to_owned(),
@@ -827,7 +865,9 @@ fn validate_mount_source(source: &Path) -> HermesResult<PathBuf> {
     let raw = source.to_str().ok_or_else(|| {
         HermesError::Validation("sandbox mount source must be valid UTF-8".to_owned())
     })?;
-    let normalized = normalize_absolute_mount_path("source", raw)?;
+    #[cfg(windows)]
+    reject_sensitive_windows_host_source(raw)?;
+    let normalized = normalize_host_mount_path("source", raw)?;
     validate_host_source_confinement(&normalized)?;
     reject_symlink_components(&normalized)?;
 
@@ -852,12 +892,49 @@ fn validate_mount_source(source: &Path) -> HermesResult<PathBuf> {
     let canonical_raw = canonical.to_str().ok_or_else(|| {
         HermesError::Validation("sandbox mount source must canonicalize to valid UTF-8".to_owned())
     })?;
-    let canonical = normalize_absolute_mount_path("source", canonical_raw)?;
+    let canonical = normalize_host_mount_path("source", canonical_raw)?;
     validate_host_source_confinement(&canonical)?;
     Ok(canonical)
 }
 
-fn normalize_absolute_mount_path(label: &str, value: &str) -> HermesResult<PathBuf> {
+/// Normalize a container-side POSIX mount path without consulting any host
+/// platform path semantics.
+///
+/// Container targets always live in the Linux guest, where `Path::is_absolute`
+/// and separator handling on a Windows host would otherwise misclassify them.
+fn normalize_container_mount_path(label: &str, value: &str) -> HermesResult<String> {
+    validate_mount_value(label, value)?;
+    if value.contains('\\') {
+        return Err(HermesError::Validation(format!(
+            "sandbox mount {label} must not contain backslashes"
+        )));
+    }
+    if !value.starts_with('/') {
+        return Err(HermesError::Validation(format!(
+            "sandbox mount {label} must be an absolute path"
+        )));
+    }
+    let mut components = Vec::new();
+    for component in value.split('/') {
+        match component {
+            "" => {}
+            "." | ".." => {
+                return Err(HermesError::Validation(format!(
+                    "sandbox mount {label} must not contain '.' or '..' components"
+                )));
+            }
+            component => components.push(component),
+        }
+    }
+    if components.is_empty() {
+        Ok("/".to_owned())
+    } else {
+        Ok(format!("/{}", components.join("/")))
+    }
+}
+
+#[cfg(not(windows))]
+fn normalize_host_mount_path(label: &str, value: &str) -> HermesResult<PathBuf> {
     validate_mount_value(label, value)?;
     if !value.starts_with('/') || !Path::new(value).is_absolute() {
         return Err(HermesError::Validation(format!(
@@ -887,16 +964,53 @@ fn normalize_absolute_mount_path(label: &str, value: &str) -> HermesResult<PathB
     Ok(normalized)
 }
 
-fn validate_host_source_confinement(source: &Path) -> HermesResult<()> {
-    if source == Path::new("/")
-        || EXACT_FORBIDDEN_HOST_PATHS
-            .iter()
-            .map(Path::new)
-            .any(|exact| source == exact)
-        || FORBIDDEN_HOST_PATHS.iter().map(Path::new).any(|forbidden| {
-            path_is_or_beneath(source, forbidden) || path_is_or_beneath(forbidden, source)
-        })
+#[cfg(windows)]
+fn normalize_host_mount_path(label: &str, value: &str) -> HermesResult<PathBuf> {
+    validate_mount_value(label, value)?;
+    let value = strip_windows_verbatim_drive_prefix(value)?;
+    if value.starts_with('/') {
+        return Err(HermesError::Validation(format!(
+            "sandbox mount {label} must be an absolute Windows path"
+        )));
+    }
+    if value
+        .split(['/', '\\'])
+        .any(|component| matches!(component, "." | ".."))
     {
+        return Err(HermesError::Validation(format!(
+            "sandbox mount {label} must not contain '.' or '..' components"
+        )));
+    }
+    let path = Path::new(value);
+    if !path.is_absolute() {
+        return Err(HermesError::Validation(format!(
+            "sandbox mount {label} must be an absolute path"
+        )));
+    }
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(HermesError::Security(format!(
+            "sandbox mount {label} must not use a Windows device or verbatim path"
+        )));
+    };
+    if !matches!(
+        prefix.kind(),
+        std::path::Prefix::Disk(_) | std::path::Prefix::UNC(_, _)
+    ) {
+        return Err(HermesError::Security(format!(
+            "sandbox mount {label} must not use a Windows device or verbatim path"
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
+#[cfg(windows)]
+fn reject_sensitive_windows_host_source(value: &str) -> HermesResult<()> {
+    if value.starts_with('/') {
+        let normalized = normalize_container_mount_path("source", value)?;
+        validate_unix_host_source_confinement(&normalized)?;
+    }
+    let temp_dir = std::env::temp_dir();
+    if windows_path_is_sensitive_host_root(value, &temp_dir.to_string_lossy()) {
         return Err(HermesError::Security(
             "sandbox mount source exposes a sensitive host path".to_owned(),
         ));
@@ -904,10 +1018,163 @@ fn validate_host_source_confinement(source: &Path) -> HermesResult<()> {
     Ok(())
 }
 
+/// Strip a `\\?\C:\...` drive verbatim prefix while refusing UNC verbatim and
+/// device namespaces outright.
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_drive_prefix(value: &str) -> HermesResult<&str> {
+    if let Some(rest) = value.strip_prefix("\\\\?\\") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
+        {
+            return Err(HermesError::Security(
+                "sandbox mount source must not use a UNC verbatim path".to_owned(),
+            ));
+        }
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Ok(rest);
+        }
+        return Err(HermesError::Security(
+            "sandbox mount source must not use an unsupported verbatim path".to_owned(),
+        ));
+    }
+    if value.starts_with("\\\\.\\") || value.starts_with("//?/") || value.starts_with("//./") {
+        return Err(HermesError::Security(
+            "sandbox mount source must not use a Windows device path".to_owned(),
+        ));
+    }
+    Ok(value)
+}
+
+fn posix_path_is_or_beneath(path: &str, parent: &str) -> bool {
+    path == parent
+        || (path.starts_with(parent)
+            && (parent == "/" || path.as_bytes().get(parent.len()) == Some(&b'/')))
+}
+
+fn posix_path_is_strictly_beneath(path: &str, parent: &str) -> bool {
+    path != parent && posix_path_is_or_beneath(path, parent)
+}
+
+fn validate_host_source_confinement(source: &Path) -> HermesResult<()> {
+    let raw = source.to_str().ok_or_else(|| {
+        HermesError::Validation("sandbox mount source must be valid UTF-8".to_owned())
+    })?;
+    validate_unix_host_source_confinement(raw)?;
+    #[cfg(windows)]
+    {
+        let temp_dir = std::env::temp_dir();
+        if windows_path_is_sensitive_host_root(raw, &temp_dir.to_string_lossy()) {
+            return Err(HermesError::Security(
+                "sandbox mount source exposes a sensitive host path".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_unix_host_source_confinement(value: &str) -> HermesResult<()> {
+    if !value.starts_with('/') {
+        return Ok(());
+    }
+    let normalized = normalize_container_mount_path("source", value)?;
+    if normalized == "/" || EXACT_FORBIDDEN_HOST_PATHS.contains(&normalized.as_str()) {
+        return Err(HermesError::Security(
+            "sandbox mount source exposes a sensitive host path".to_owned(),
+        ));
+    }
+    if SCRATCH_SUBDIR_ROOTS
+        .iter()
+        .any(|root| posix_path_is_strictly_beneath(&normalized, root))
+    {
+        return Ok(());
+    }
+    if FORBIDDEN_HOST_PATHS.iter().any(|forbidden| {
+        posix_path_is_or_beneath(&normalized, forbidden)
+            || posix_path_is_or_beneath(forbidden, normalized.as_str())
+    }) {
+        return Err(HermesError::Security(
+            "sandbox mount source exposes a sensitive host path".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Pure Windows host-root classifier, shared by production validation and
+/// cross-platform unit tests.
+#[cfg(any(windows, test))]
+fn windows_path_is_sensitive_host_root(value: &str, temp_dir: &str) -> bool {
+    let value = strip_windows_verbatim_drive_prefix(value).unwrap_or(value);
+    let temp_dir = strip_windows_verbatim_drive_prefix(temp_dir).unwrap_or(temp_dir);
+    let value = value.trim_end_matches(['\\', '/']);
+    let temp_dir = temp_dir.trim_end_matches(['\\', '/']);
+    if !value.is_empty() && value.eq_ignore_ascii_case(temp_dir) {
+        return true;
+    }
+
+    let (drive, rest) = windows_drive_prefix(value);
+    if drive.is_some() && rest.trim_matches(['\\', '/']).is_empty() {
+        return true;
+    }
+    if !rest.starts_with('\\') && !rest.starts_with('/') {
+        return false;
+    }
+    let relative = rest.trim_start_matches(['\\', '/']);
+    if relative.eq_ignore_ascii_case("Users") {
+        return true;
+    }
+    [
+        "Windows",
+        "Program Files",
+        "Program Files (x86)",
+        "ProgramData",
+        "System Volume Information",
+        "$Recycle.Bin",
+    ]
+    .iter()
+    .any(|root| windows_relative_is_or_beneath(relative, root))
+}
+
+#[cfg(any(windows, test))]
+fn windows_drive_prefix(value: &str) -> (Option<char>, &str) {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        (Some(char::from(bytes[0])), &value[2..])
+    } else {
+        (None, value)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_relative_is_or_beneath(path: &str, root: &str) -> bool {
+    path.eq_ignore_ascii_case(root)
+        || (path.len() > root.len()
+            && path
+                .get(..root.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(root))
+            && path
+                .as_bytes()
+                .get(root.len())
+                .is_some_and(|separator| *separator == b'\\' || *separator == b'/'))
+}
+
 fn reject_symlink_components(path: &Path) -> HermesResult<()> {
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
+                #[cfg(target_os = "macos")]
+                {
+                    // macOS tempdirs legitimately traverse the two SIP-sealed
+                    // root aliases; every other symlink ancestor still fails.
+                    let target = std::fs::read_link(ancestor).ok();
+                    if crate::local::macos_system_root_alias_is_verified(
+                        ancestor,
+                        target.as_deref(),
+                    ) {
+                        continue;
+                    }
+                }
                 return Err(HermesError::Security(
                     "sandbox mount source must not contain symlink components".to_owned(),
                 ));
@@ -922,16 +1189,6 @@ fn reject_symlink_components(path: &Path) -> HermesResult<()> {
         }
     }
     Ok(())
-}
-
-fn path_is_or_beneath(path: &Path, parent: &Path) -> bool {
-    path == parent || path.starts_with(parent)
-}
-
-fn path_has_dot_component(value: &str) -> bool {
-    value
-        .split('/')
-        .any(|component| matches!(component, "." | ".."))
 }
 
 fn validate_mount_value(label: &str, value: &str) -> HermesResult<()> {
@@ -951,28 +1208,14 @@ fn validate_mount_value(label: &str, value: &str) -> HermesResult<()> {
     Ok(())
 }
 
-fn validate_prune_mount(point: &str) -> HermesResult<()> {
-    if !point.starts_with('/') {
-        return Err(HermesError::Validation(
-            "sandbox prune mount must be an absolute path".to_owned(),
-        ));
-    }
-    if point.trim_end_matches('/').is_empty() {
+fn validate_prune_mount(point: &str) -> HermesResult<String> {
+    let normalized = normalize_container_mount_path("prune", point)?;
+    if normalized == "/" {
         return Err(HermesError::Validation(
             "sandbox prune mount must not be the filesystem root".to_owned(),
         ));
     }
-    if path_has_dot_component(point) {
-        return Err(HermesError::Validation(
-            "sandbox prune mount must not contain '.' or '..' components".to_owned(),
-        ));
-    }
-    if point.chars().any(char::is_control) {
-        return Err(HermesError::Validation(
-            "sandbox prune mount contains unsafe characters".to_owned(),
-        ));
-    }
-    Ok(())
+    Ok(normalized)
 }
 
 /// Remove every Hermes container bound to a recreated workspace.
@@ -1943,27 +2186,211 @@ mod tests {
 
     #[test]
     fn docker_path_discards_relative_empty_and_dot_entries() {
-        let path = std::env::join_paths([
-            "/usr/bin",
-            ".",
-            "",
-            "relative/bin",
-            "../bin",
-            "/usr/local/bin",
-            "/opt/../bin",
-            "/opt/./bin",
-        ])
-        .unwrap();
-        let sanitized = sanitize_path(Some(path.as_os_str())).unwrap();
-        let entries = std::env::split_paths(&sanitized).collect::<Vec<_>>();
-        assert_eq!(
-            entries,
-            vec![PathBuf::from("/usr/bin"), PathBuf::from("/usr/local/bin")]
-        );
+        #[cfg(unix)]
+        {
+            let path = std::env::join_paths([
+                "/usr/bin",
+                ".",
+                "",
+                "relative/bin",
+                "../bin",
+                "/usr/local/bin",
+                "/opt/../bin",
+                "/opt/./bin",
+            ])
+            .unwrap();
+            let sanitized = sanitize_path(Some(path.as_os_str())).unwrap();
+            let entries = std::env::split_paths(&sanitized).collect::<Vec<_>>();
+            assert_eq!(
+                entries,
+                vec![PathBuf::from("/usr/bin"), PathBuf::from("/usr/local/bin")]
+            );
 
-        let unsafe_only = std::env::join_paths([".", "", "relative/bin", "/opt/../bin"]).unwrap();
-        assert_eq!(sanitize_path(Some(unsafe_only.as_os_str())), None);
+            let unsafe_only =
+                std::env::join_paths([".", "", "relative/bin", "/opt/../bin"]).unwrap();
+            assert_eq!(sanitize_path(Some(unsafe_only.as_os_str())), None);
+        }
+        #[cfg(windows)]
+        {
+            let path = std::env::join_paths([
+                r"C:\Windows\System32",
+                ".",
+                "",
+                r"relative\bin",
+                r"..\bin",
+                r"C:\Program Files\Tools",
+                r"C:\opt\..\bin",
+                r"C:\opt\.\bin",
+            ])
+            .unwrap();
+            let sanitized = sanitize_path(Some(path.as_os_str())).unwrap();
+            let entries = std::env::split_paths(&sanitized).collect::<Vec<_>>();
+            assert_eq!(
+                entries,
+                vec![
+                    PathBuf::from(r"C:\Windows\System32"),
+                    PathBuf::from(r"C:\Program Files\Tools")
+                ]
+            );
+
+            let unsafe_only =
+                std::env::join_paths([".", "", r"relative\bin", r"C:\opt\..\bin"]).unwrap();
+            assert_eq!(sanitize_path(Some(unsafe_only.as_os_str())), None);
+        }
         assert_eq!(sanitize_path(None), None);
+    }
+
+    #[test]
+    fn windows_verbatim_prefix_and_sensitive_root_helpers_are_exact() {
+        assert_eq!(
+            strip_windows_verbatim_drive_prefix(r"\\?\C:\Users\runner\Temp").unwrap(),
+            r"C:\Users\runner\Temp"
+        );
+        assert_eq!(
+            strip_windows_verbatim_drive_prefix(r"C:\Users\runner").unwrap(),
+            r"C:\Users\runner"
+        );
+        assert_eq!(
+            strip_windows_verbatim_drive_prefix(r"\\?\C:").unwrap(),
+            r"C:"
+        );
+        for rejected in [
+            r"\\?\UNC\server\share",
+            r"\\?\unc\server\share",
+            r"\\.\C:\Windows",
+            r"\\?\Volume{volume-id}",
+            r"//?/C:/Windows",
+        ] {
+            assert!(
+                matches!(
+                    strip_windows_verbatim_drive_prefix(rejected),
+                    Err(HermesError::Security(_))
+                ),
+                "verbatim/device prefix was accepted: {rejected}"
+            );
+        }
+
+        let temp_dir = r"C:\Scratch\Temp";
+        for sensitive in [
+            r"C:\",
+            r"D:\",
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)\App",
+            r"C:\ProgramData\app",
+            r"C:\System Volume Information",
+            r"C:\$Recycle.Bin",
+            r"C:\Users",
+            temp_dir,
+        ] {
+            assert!(
+                windows_path_is_sensitive_host_root(sensitive, temp_dir),
+                "sensitive Windows host root was accepted: {sensitive}"
+            );
+        }
+        for allowed in [
+            r"Users",
+            r"C:Users",
+            r"C:\Users\alice",
+            r"C:\Users2",
+            r"C:\Windows.old",
+            r"C:\ProgramDatax",
+            r"C:\Program Files (x86x)\App",
+            r"C:\Scratch\Temp\.tmp-session",
+            r"C:relative",
+        ] {
+            assert!(
+                !windows_path_is_sensitive_host_root(allowed, temp_dir),
+                "non-sensitive Windows host path was rejected: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn unix_confinement_rejects_sensitive_roots_but_allows_scoped_scratch() {
+        for source in [
+            "/",
+            "/var",
+            "/private/var",
+            "/var/folders",
+            "/private/var/folders",
+            "/private/tmp",
+            "/var/tmp",
+            "/tmp",
+            "/var/run",
+            "/var/db",
+            "/var/lib",
+            "/var/log",
+            "/private/etc",
+            "/private/var/run",
+            "/private/var/db",
+            "/private/var/lib",
+            "/private/var/log",
+        ] {
+            assert!(
+                matches!(
+                    validate_unix_host_source_confinement(source),
+                    Err(HermesError::Security(_))
+                ),
+                "sensitive Unix host root was accepted: {source}"
+            );
+        }
+        for source in [
+            "/tmp/session",
+            "/private/tmp/session",
+            "/var/tmp/session",
+            "/private/var/tmp/session",
+            "/var/folders/xx/yy",
+            "/private/var/folders/xx/yy",
+        ] {
+            assert!(
+                validate_unix_host_source_confinement(source).is_ok(),
+                "scoped scratch subdirectory was rejected: {source}"
+            );
+        }
+        for source in ["/tmp/../etc", "/var/folders/../etc", "/private/tmp/./x"] {
+            assert!(
+                matches!(
+                    validate_unix_host_source_confinement(source),
+                    Err(HermesError::Validation(_))
+                ),
+                "dot component was accepted: {source}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mount_sources_reject_windows_sensitive_host_roots() {
+        for source in [
+            r"C:\",
+            r"D:\",
+            r"\Windows",
+            r"\Users",
+            r"\Program Files",
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)\App",
+            r"C:\ProgramData",
+            r"C:\System Volume Information",
+            r"C:\$Recycle.Bin",
+            r"C:\Users",
+        ] {
+            assert!(
+                matches!(
+                    validate_mount_source(Path::new(source)),
+                    Err(HermesError::Security(_))
+                ),
+                "sensitive Windows host source was accepted: {source}"
+            );
+        }
+        let temp_dir = std::env::temp_dir();
+        assert!(matches!(
+            validate_mount_source(&temp_dir),
+            Err(HermesError::Security(_))
+        ));
     }
 
     #[test]

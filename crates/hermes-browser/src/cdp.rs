@@ -115,6 +115,13 @@ const PRIVILEGED_CDP_DOMAINS: &[&str] = &[
 /// navigate, read or write files, inject scripts, bypass content security
 /// policy, access credentials, mutate browser-wide network state, or resume
 /// an interception-paused target before the transport arms its guards.
+///
+/// The `Runtime` entries beyond `runIfWaitingForDebugger` close every public
+/// script-execution escape from the CSP-pinned `Runtime.evaluate` path:
+/// `callFunctionOn` compiles and invokes an arbitrary function declaration,
+/// and `compileScript` with `runScript` executes arbitrary compiled source,
+/// none of which pass through [`secure_public_cdp_params`]'s
+/// `allowUnsafeEvalBlockedByCSP` pinning.
 const PRIVILEGED_CDP_METHODS: &[&str] = &[
     "Page.setDownloadBehavior",
     "Page.setBypassCSP",
@@ -137,6 +144,9 @@ const PRIVILEGED_CDP_METHODS: &[&str] = &[
     "Network.setRequestInterception",
     "Network.setExtraHTTPHeaders",
     "Runtime.runIfWaitingForDebugger",
+    "Runtime.callFunctionOn",
+    "Runtime.compileScript",
+    "Runtime.runScript",
     "DOM.setFileInputFiles",
 ];
 
@@ -355,16 +365,19 @@ where
 /// Redact a WebSocket debugger URL for display.
 ///
 /// Only a well-formed `ws`/`wss` URL keeps a sanitized `scheme://host[:port]`
-/// origin with userinfo, path, query, and fragment stripped; every other
-/// scheme and every malformed string is replaced wholesale with a redaction
-/// placeholder so a foreign or unparsable value is never retained verbatim.
-/// Credential shapes are redacted from whatever remains.
+/// origin with userinfo, path, query, and fragment stripped — the
+/// `/devtools/page/<uuid>` path carries a per-target capability token and is
+/// never retained; every other scheme and every malformed string is replaced
+/// wholesale with a redaction placeholder so a foreign or unparsable value is
+/// never retained verbatim. Credential shapes are redacted from whatever
+/// remains.
 fn redact_web_socket_debugger_url(raw: &str) -> String {
     let trimmed = raw.trim();
     let sanitized = if let Ok(mut parsed) = Url::parse(trimmed) {
         if matches!(parsed.scheme(), "ws" | "wss") {
             let _ = parsed.set_username("");
             let _ = parsed.set_password(None);
+            parsed.set_path("");
             parsed.set_query(None);
             parsed.set_fragment(None);
             parsed.as_str().to_owned()
@@ -380,8 +393,12 @@ fn redact_web_socket_debugger_url(raw: &str) -> String {
 /// Fail-closed sanitation for a `ws`/`wss` URL that does not parse.
 ///
 /// Only a recognizable `ws`/`wss` scheme keeps a sanitized origin with
-/// userinfo removed and truncation at the first query or fragment; strings
-/// without a recognized WebSocket scheme are redacted wholesale.
+/// userinfo removed and truncation at the first path separator, query, or
+/// fragment; strings without a recognized WebSocket scheme are redacted
+/// wholesale. WHATWG URL parsing treats `\` as a path separator for special
+/// schemes like `ws`/`wss`, so both `/` and `\` truncate the authority. The
+/// scheme slashes were already split off before this point, so the first
+/// remaining `/` or `\` is always the start of the path.
 fn strip_malformed_web_socket_url(raw: &str) -> String {
     let Some((scheme, rest)) = raw.split_once("://") else {
         return "[REDACTED]".to_owned();
@@ -391,12 +408,12 @@ fn strip_malformed_web_socket_url(raw: &str) -> String {
     }
     let cut = rest.find(['?', '#']).unwrap_or(rest.len());
     let before_query = rest.get(..cut).unwrap_or(rest);
-    let authority_end = before_query.find('/').unwrap_or(before_query.len());
-    let after_userinfo = before_query
-        .get(..authority_end)
-        .and_then(|authority| authority.rfind('@'))
-        .and_then(|at| before_query.get(at + 1..))
-        .unwrap_or(before_query);
+    let authority_end = before_query.find(['/', '\\']).unwrap_or(before_query.len());
+    let authority = before_query.get(..authority_end).unwrap_or(before_query);
+    let after_userinfo = authority
+        .rfind('@')
+        .and_then(|at| authority.get(at + 1..))
+        .unwrap_or(authority);
     format!("{scheme}://{after_userinfo}")
 }
 
@@ -3841,6 +3858,40 @@ mod tests {
     }
 
     #[test]
+    fn privileged_cdp_methods_block_csp_pinning_bypasses_of_runtime_evaluate() {
+        // Every sibling script-execution method that would escape the
+        // `allowUnsafeEvalBlockedByCSP` pinning of public `Runtime.evaluate`
+        // is refused, as is the debug-frame evaluator behind the already
+        // privileged Debugger domain.
+        for method in [
+            "Runtime.callFunctionOn",
+            "Runtime.compileScript",
+            "Runtime.runScript",
+            "runtime.CALLFUNCTIONON",
+            "runtime.compilescript",
+            "Debugger.evaluateOnCallFrame",
+        ] {
+            let error = reject_privileged_cdp_method(method).unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{method}: {error}"
+            );
+        }
+        // The pinned `Runtime.evaluate` path itself stays reachable and
+        // keeps its CSP flag enforced by `secure_public_cdp_params`.
+        assert!(reject_privileged_cdp_method("Runtime.evaluate").is_ok());
+        let pinned = secure_public_cdp_params(
+            "Runtime.callFunctionOn",
+            json!({"functionDeclaration": "()=>1"}),
+        )
+        .unwrap();
+        assert!(
+            pinned.get("allowUnsafeEvalBlockedByCSP").is_none(),
+            "non-evaluate methods pass through unpinned, so they must be blocked by the privileged list instead"
+        );
+    }
+
+    #[test]
     fn legitimate_public_cdp_methods_stay_reachable() {
         for method in [
             "Page.captureScreenshot",
@@ -5610,10 +5661,11 @@ mod tests {
         }))
         .unwrap();
         // Ingress deserialization already redacts: the retained value never
-        // carries credentials, query strings, fragments, or secret shapes.
+        // carries credentials, paths, query strings, fragments, or secret
+        // shapes.
         assert_eq!(
             target.web_socket_debugger_url.as_deref(),
-            Some("ws://example.test:9222/devtools/[REDACTED]")
+            Some("ws://example.test:9222/")
         );
 
         let rendered = serde_json::to_string(&target).unwrap();
@@ -5629,13 +5681,11 @@ mod tests {
             assert!(!debug.contains(secret), "{secret}: {debug}");
         }
         assert!(
-            rendered.contains("ws://example.test:9222/devtools/[REDACTED]"),
-            "{rendered}"
+            !rendered.contains("/devtools/"),
+            "the debugger path must be stripped: {rendered}"
         );
-        assert!(
-            debug.contains("ws://example.test:9222/devtools/[REDACTED]"),
-            "{debug}"
-        );
+        assert!(rendered.contains("ws://example.test:9222/"), "{rendered}");
+        assert!(debug.contains("ws://example.test:9222/"), "{debug}");
 
         let without_url: CdpTarget = serde_json::from_value(json!({
             "id": "target-2",
@@ -5670,29 +5720,50 @@ mod tests {
         }
 
         // Valid ws/wss URLs keep only a sanitized origin with userinfo,
-        // query, and fragment stripped.
+        // path, query, and fragment stripped: the `/devtools/page/<uuid>`
+        // path is a per-target capability token and is never retained.
         for (raw, expected) in [
             (
                 "ws://alice:top_secret_pw@example.test:9222/devtools/page/1?token=tok_leak_99#f",
-                "ws://example.test:9222/devtools/page/1",
+                "ws://example.test:9222/",
             ),
             (
                 "wss://example.test/devtools/browser/abc",
-                "wss://example.test/devtools/browser/abc",
+                "wss://example.test/",
             ),
+            (
+                "ws://example.test:9222/devtools/page/6f2c1a4e-9d3b-4c8a-b7e5-1a2b3c4d5e6f",
+                "ws://example.test:9222/",
+            ),
+            ("wss://example.test", "wss://example.test/"),
         ] {
             let rendered = redact_web_socket_debugger_url(raw);
             assert_eq!(rendered, expected, "{raw}: {rendered}");
         }
 
         // A ws/wss URL too malformed to parse still loses its userinfo,
-        // query, and fragment.
+        // path, query, and fragment.
         let rendered = redact_web_socket_debugger_url("ws://alice:top_secret_pw@ho st/p?q=1#f");
-        assert!(rendered.starts_with("ws://"), "{rendered}");
-        assert!(!rendered.contains("alice"), "{rendered}");
-        assert!(!rendered.contains("top_secret_pw"), "{rendered}");
-        assert!(!rendered.contains('?'), "{rendered}");
-        assert!(!rendered.contains('#'), "{rendered}");
+        assert_eq!(rendered, "ws://ho st");
+        // Without userinfo the path is still truncated at its first `/`,
+        // which never aliases the scheme slashes already split off.
+        let rendered = redact_web_socket_debugger_url("ws://ho st/devtools/page/1?q=1");
+        assert_eq!(rendered, "ws://ho st");
+        // WHATWG parsing treats `\` as a path separator for special
+        // schemes like ws/wss, so a backslash-delimited debugger path and
+        // its target token are stripped just like a slash-delimited one.
+        let rendered = redact_web_socket_debugger_url("ws://ho st\\devtools\\page\\target-123");
+        assert_eq!(rendered, "ws://ho st");
+        assert!(!rendered.contains("devtools"), "{rendered}");
+        assert!(!rendered.contains("target-123"), "{rendered}");
+        let rendered = redact_web_socket_debugger_url(
+            "wss://user:pass@ho st\\devtools\\browser\\secret-id?k=v",
+        );
+        assert_eq!(rendered, "wss://ho st");
+        assert!(!rendered.contains("user:pass"), "{rendered}");
+        assert!(!rendered.contains("devtools"), "{rendered}");
+        assert!(!rendered.contains("secret-id"), "{rendered}");
+        assert!(!rendered.contains("k=v"), "{rendered}");
     }
 
     #[tokio::test]

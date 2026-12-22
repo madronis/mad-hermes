@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
@@ -66,6 +67,9 @@ const MAX_DIFF_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_DIFF_STAT_BYTES: usize = 16 * 1024;
 /// Maximum byte budget for the checkpoint patch section.
 const MAX_DIFF_PATCH_BYTES: usize = MAX_DIFF_OUTPUT_BYTES - MAX_DIFF_STAT_BYTES;
+/// Maximum bytes of a workspace `.gitignore` parsed for top-level build-tree
+/// skips; anything longer is treated as unparseable.
+const MAX_GITIGNORE_PARSE_BYTES: usize = 64 * 1024;
 
 /// Read-only patch output for one checkpoint and the current working tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +178,13 @@ const GIT_HOOKS_PATH_NULL: &str = "core.hooksPath=/dev/null";
 const GIT_CONFIG_GLOBAL_NULL: &str = "NUL";
 #[cfg(not(windows))]
 const GIT_CONFIG_GLOBAL_NULL: &str = "/dev/null";
+
+/// Null device used to pin `core.attributesFile` so only the workspace's own
+/// `.gitattributes` files can set attributes.
+#[cfg(windows)]
+const GIT_ATTRIBUTES_FILE_NULL: &str = "NUL";
+#[cfg(not(windows))]
+const GIT_ATTRIBUTES_FILE_NULL: &str = "/dev/null";
 
 #[cfg(windows)]
 const SAFE_GIT_PATH: &str = "";
@@ -806,41 +817,34 @@ impl CheckpointManager {
             self.max_workspace_files,
         )
         .await?;
-        let added_out = run_git_large_output(
-            &GitInvocation {
-                binary: &git,
-                shadow_dir: &shadow_dir,
-                workspace: Some(&workspace_canon),
-                cwd: &workspace_canon,
-                index_file: None,
-                args: os_args(&[
-                    "diff",
-                    "--no-renames",
-                    "--name-only",
-                    "--diff-filter=A",
-                    "-z",
-                    &target.info.commit,
-                    &current_tree,
-                ]),
-            },
-            "diff",
+        let (added_paths, has_tracked_entries, checkout_file_paths) = rollback_path_plans(
+            &git,
+            &shadow_dir,
+            &workspace_canon,
+            &target.info.commit,
+            &current_tree,
         )
         .await?;
-        let added_paths = parse_nul_paths(&added_out)?;
+        // A forced checkout throws away untracked files and directories in the
+        // way of the paths it writes, so a directory sitting where the
+        // checkpoint tracks a file would be destroyed with everything inside
+        // it. Refuse before any workspace mutation when that would destroy
+        // credential material the snapshot never captured.
+        ensure_checkout_preserves_protected_directories(
+            &workspace_canon,
+            &checkout_file_paths,
+            self.max_workspace_files,
+        )?;
 
-        let tree_entries = run_git_large_output(
-            &GitInvocation {
-                binary: &git,
-                shadow_dir: &shadow_dir,
-                workspace: Some(&workspace_canon),
-                cwd: &workspace_canon,
-                index_file: None,
-                args: os_args(&["ls-tree", "--name-only", "-z", &target.info.commit]),
-            },
-            "ls-tree",
-        )
-        .await?;
-        if !tree_entries.is_empty() {
+        // Remove post-checkpoint files before restoring tracked paths: a
+        // restored file, directory, or symlink can otherwise sit at (or above)
+        // an added path, making this safe removal abort the rollback mid-way
+        // with a security error after the workspace was already restored.
+        for rel_path in &added_paths {
+            remove_workspace_file_safely(&workspace_canon, rel_path)?;
+        }
+
+        if has_tracked_entries {
             let index_guard = IndexFileGuard::new(&shadow_dir);
             let mut checkout_args = os_args(&["checkout", "--force", &target.info.commit, "--"]);
             checkout_args.extend(STAGE_PATHSPECS.iter().copied().map(OsString::from));
@@ -856,10 +860,6 @@ impl CheckpointManager {
                 "checkout",
             )
             .await?;
-        }
-
-        for rel_path in &added_paths {
-            remove_workspace_file_safely(&workspace_canon, rel_path)?;
         }
 
         Ok(target.info)
@@ -1073,6 +1073,7 @@ fn validate_workspace_tree_bounds_with_limits(
         ));
     }
 
+    let ignored_top_level = ignored_top_level_directory_names(&workspace_canon);
     let max_walk_entries = max_workspace_files.saturating_mul(2).max(1);
     let mut pending = vec![workspace_canon.clone()];
     let mut visited_entries = 0usize;
@@ -1100,7 +1101,12 @@ fn validate_workspace_tree_bounds_with_limits(
                 sanitize_io_error("inspect workspace entry for bounds check", error.kind())
             })?;
             if meta.is_dir() {
-                if !is_excluded_checkpoint_directory(relative) {
+                // A top-level directory the workspace's own `.gitignore`
+                // ignores is never staged by `git add`, so it does not count
+                // against the checkpoint bounds either.
+                if !is_excluded_checkpoint_directory(relative)
+                    && !is_ignored_top_level_directory(relative, &ignored_top_level)
+                {
                     pending.push(path);
                 }
                 continue;
@@ -1207,6 +1213,55 @@ async fn stage_workspace_tree(
         ));
     }
     Ok(tree_oid)
+}
+
+/// Plan the path mutations a rollback to `target_commit` must perform.
+///
+/// Returns the post-checkpoint files the current `tree` added (which the
+/// rollback removes) and every tracked file path in `target_commit` (which
+/// the forced checkout restores).
+async fn rollback_path_plans(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    target_commit: &str,
+    current_tree: &str,
+) -> HermesResult<(Vec<PathBuf>, bool, Vec<PathBuf>)> {
+    let added_out = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: None,
+            args: os_args(&[
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "--diff-filter=A",
+                "-z",
+                target_commit,
+                current_tree,
+            ]),
+        },
+        "diff",
+    )
+    .await?;
+    let added_paths = parse_nul_paths(&added_out)?;
+    let tracked_out = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: None,
+            args: os_args(&["ls-tree", "-r", "-z", target_commit]),
+        },
+        "ls-tree",
+    )
+    .await?;
+    let (has_tracked_entries, checkout_file_paths) = parse_ls_tree_checkout_files(&tracked_out)?;
+    Ok((added_paths, has_tracked_entries, checkout_file_paths))
 }
 
 async fn list_locked(
@@ -1370,6 +1425,9 @@ fn build_git_command(inv: &GitInvocation<'_>) -> Command {
     let mut git_dir_arg = OsString::from("--git-dir=");
     git_dir_arg.push(inv.shadow_dir.as_os_str());
 
+    let mut attributes_file_arg = OsString::from("core.attributesFile=");
+    attributes_file_arg.push(GIT_ATTRIBUTES_FILE_NULL);
+
     let mut cmd = Command::new(inv.binary);
     cmd.args([
         "-c",
@@ -1380,7 +1438,9 @@ fn build_git_command(inv: &GitInvocation<'_>) -> Command {
         "core.fsmonitor=false",
         "-c",
         "core.sshCommand=false",
+        "-c",
     ])
+    .arg(&attributes_file_arg)
     .arg(git_dir_arg);
 
     if let Some(workspace) = inv.workspace {
@@ -1395,6 +1455,7 @@ fn build_git_command(inv: &GitInvocation<'_>) -> Command {
         .env("PATH", SAFE_GIT_PATH)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_GLOBAL_NULL)
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_AUTHOR_NAME", "hermes")
         .env("GIT_AUTHOR_EMAIL", "hermes@local")
@@ -1890,27 +1951,57 @@ fn redact_summary(summary: &str) -> String {
 }
 
 #[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+fn parse_single_git_path(entry: &[u8]) -> HermesResult<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(OsStr::from_bytes(entry)))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = std::str::from_utf8(entry).map_err(|_| {
+            HermesError::Validation("git reported a non-UTF-8 workspace path".to_owned())
+        })?;
+        Ok(PathBuf::from(text))
+    }
+}
+
 fn parse_nul_paths(bytes: &[u8]) -> HermesResult<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in bytes.split(|&byte| byte == 0) {
         if entry.is_empty() {
             continue;
         }
-        #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStrExt;
-            PathBuf::from(OsStr::from_bytes(entry))
-        };
-        #[cfg(not(unix))]
-        let path = {
-            let text = std::str::from_utf8(entry).map_err(|_| {
-                HermesError::Validation("git reported a non-UTF-8 workspace path".to_owned())
-            })?;
-            PathBuf::from(text)
-        };
-        paths.push(path);
+        paths.push(parse_single_git_path(entry)?);
     }
     Ok(paths)
+}
+
+/// Parse NUL-separated `git ls-tree -r -z` output into `(has_any_tracked, checkout_file_paths)`.
+///
+/// Gitlink entries (`160000 commit`) remain directories on `git checkout --force`
+/// and do not unlink working-tree subdirectories, so only non-gitlink entries
+/// (regular files and symlinks) are returned for directory-collision checks.
+fn parse_ls_tree_checkout_files(bytes: &[u8]) -> HermesResult<(bool, Vec<PathBuf>)> {
+    let mut has_any = false;
+    let mut checkout_files = Vec::new();
+    for entry in bytes.split(|&byte| byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else {
+            return Err(HermesError::Validation(
+                "git ls-tree returned a malformed entry".to_owned(),
+            ));
+        };
+        let header = &entry[..tab];
+        let path = parse_single_git_path(&entry[tab + 1..])?;
+        has_any = true;
+        if !header.starts_with(b"160000 ") {
+            checkout_files.push(path);
+        }
+    }
+    Ok((has_any, checkout_files))
 }
 
 fn protected_credential_directory(name: &str) -> bool {
@@ -1979,6 +2070,77 @@ fn is_excluded_checkpoint_directory(rel: &Path) -> bool {
         }
     }
     false
+}
+
+/// Whether `relative` names a top-level directory the workspace's own
+/// `.gitignore` ignores, as precomputed by
+/// [`ignored_top_level_directory_names`].
+fn is_ignored_top_level_directory(relative: &Path, ignored: &HashSet<String>) -> bool {
+    let mut components = relative.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(first)), None) => {
+            first.to_str().is_some_and(|name| ignored.contains(name))
+        }
+        _ => false,
+    }
+}
+
+/// Names the workspace's top-level `.gitignore` ignores with a plain
+/// directory-name pattern.
+///
+/// Only unambiguous single-component patterns are honoured (`node_modules`,
+/// `/target/`, with a later `!dist` negation winning), so the result stays in
+/// lock-step with what `git add` stages:
+///
+/// * a top-level directory matched by its own root `.gitignore` pattern can
+///   never be re-included by a deeper `.gitignore`, because git does not
+///   descend into an excluded directory;
+/// * no deeper pattern can affect a top-level path at all.
+///
+/// Anything ambiguous (globs, multi-component paths, escaped or commented
+/// lines, over-budget files) is ignored here, which only makes the bounds walk
+/// visit more of the tree — never less than git stages.
+fn ignored_top_level_directory_names(workspace: &Path) -> HashSet<String> {
+    let Ok(raw) = fs::read(workspace.join(".gitignore")) else {
+        return HashSet::new();
+    };
+    if raw.len() > MAX_GITIGNORE_PARSE_BYTES {
+        return HashSet::new();
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let mut ignored = HashSet::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches(['\r', ' ', '\t']);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (negated, pattern) = match line.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        let pattern = pattern
+            .strip_prefix('/')
+            .unwrap_or(pattern)
+            .trim_end_matches('/');
+        if !is_plain_ignore_component(pattern) {
+            continue;
+        }
+        if negated {
+            ignored.remove(pattern);
+        } else {
+            ignored.insert(pattern.to_owned());
+        }
+    }
+    ignored
+}
+
+/// Whether `pattern` is a single literal path component safe to match against
+/// a directory name, with no gitignore metacharacters or whitespace.
+fn is_plain_ignore_component(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && pattern
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
 /// Return whether a relative path names credential material that must never be
@@ -2130,6 +2292,89 @@ fn remove_workspace_file_safely(workspace: &Path, rel: &Path) -> HermesResult<()
             error.kind(),
         )),
     }
+}
+
+/// Refuse a rollback whose `git checkout --force` would replace a workspace
+/// directory with a restored tracked file or symlink.
+///
+/// A forced checkout deletes untracked files and directories in the way of the
+/// paths it writes. A directory sitting where the checkpoint tracks a leaf
+/// path would therefore be destroyed with everything inside it, including
+/// credential material the snapshot never captured, so the rollback fails
+/// closed before any workspace mutation.
+fn ensure_checkout_preserves_protected_directories(
+    workspace: &Path,
+    tracked_paths: &[PathBuf],
+    max_workspace_files: usize,
+) -> HermesResult<()> {
+    for rel_path in tracked_paths {
+        if is_unsafe_or_protected_rel_path(rel_path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(workspace.join(rel_path)) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        if directory_holds_protected_material(workspace, rel_path, max_workspace_files)? {
+            return Err(HermesError::Security(format!(
+                "rollback would replace directory `{}` holding credential material",
+                rel_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `rel`, a workspace directory, contains credential material.
+///
+/// Walks the directory without following symlinks and reports `true` on the
+/// first protected entry, so protected directories such as `foo/.git` are
+/// never descended into. The walk reuses the workspace entry budget: every
+/// non-protected entry it can visit was already counted by the bounds walk
+/// that precedes a rollback, and a directory that cannot be proven safe is
+/// reported as an error rather than silently destroyed.
+fn directory_holds_protected_material(
+    workspace: &Path,
+    rel: &Path,
+    max_workspace_files: usize,
+) -> HermesResult<bool> {
+    let max_walk_entries = max_workspace_files.saturating_mul(2).max(1);
+    let mut pending = vec![rel.to_path_buf()];
+    let mut visited_entries = 0_usize;
+    while let Some(current) = pending.pop() {
+        let entries = fs::read_dir(workspace.join(&current)).map_err(|error| {
+            sanitize_io_error("walk replaced workspace directory", error.kind())
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                sanitize_io_error("read replaced workspace entry", error.kind())
+            })?;
+            visited_entries = visited_entries.saturating_add(1);
+            if visited_entries > max_walk_entries {
+                return Err(HermesError::Validation(format!(
+                    "workspace exceeds checkpoint metadata walk limit ({max_walk_entries} entries)"
+                )));
+            }
+            let path = entry.path();
+            let relative = path.strip_prefix(workspace).map_err(|_| {
+                HermesError::Security("workspace bounds walk escaped its root".to_owned())
+            })?;
+            if is_protected_credential_path(relative) {
+                return Ok(true);
+            }
+            if fs::symlink_metadata(&path)
+                .map_err(|error| {
+                    sanitize_io_error("inspect replaced workspace entry", error.kind())
+                })?
+                .is_dir()
+            {
+                pending.push(relative.to_path_buf());
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -2648,6 +2893,147 @@ mod tests {
                 "rollback deleted {relative}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_to_replace_a_directory_holding_credentials() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        for (tracked, credential) in [
+            ("foo", "foo/.env"),
+            ("foo", "foo/.git/HEAD"),
+            ("nested/foo", "nested/foo/.ssh/id_rsa"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().join("workspace");
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join("tracked.txt"), "before\n").unwrap();
+            write_fixture(&workspace, tracked, "checkpoint file\n");
+            let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+            let checkpoint = manager
+                .snapshot(&workspace, "sess-dir-collision", 1, "base")
+                .await
+                .unwrap()
+                .unwrap();
+
+            fs::remove_file(workspace.join(tracked)).unwrap();
+            write_fixture(&workspace, credential, "credential material\n");
+            write_fixture(&workspace, &format!("{tracked}/added.txt"), "added\n");
+
+            let error = manager
+                .rollback(&workspace, "sess-dir-collision", &checkpoint.id)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{credential}: {error}"
+            );
+            // The refusal happens before any workspace mutation: the
+            // credential file, the staged sibling, and the blocking directory
+            // itself all survive untouched.
+            assert_eq!(
+                fs::read_to_string(workspace.join(credential)).unwrap(),
+                "credential material\n",
+                "{credential}"
+            );
+            assert_eq!(
+                fs::read_to_string(workspace.join(tracked).join("added.txt")).unwrap(),
+                "added\n",
+                "{credential}"
+            );
+            assert_eq!(
+                fs::read_to_string(workspace.join("tracked.txt")).unwrap(),
+                "before\n",
+                "{credential}"
+            );
+            assert!(
+                fs::symlink_metadata(workspace.join(tracked))
+                    .unwrap()
+                    .is_dir(),
+                "{credential}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_replaces_unprotected_directory_blocking_a_tracked_file() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("tracked.txt"), "before\n").unwrap();
+        fs::write(workspace.join("foo"), "checkpoint file\n").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let checkpoint = manager
+            .snapshot(&workspace, "sess-dir-replace", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+
+        fs::remove_file(workspace.join("foo")).unwrap();
+        write_fixture(&workspace, "foo/added.txt", "added\n");
+        manager
+            .rollback(&workspace, "sess-dir-replace", &checkpoint.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join("foo")).unwrap(),
+            "checkpoint file\n"
+        );
+        assert!(!workspace.join("foo").is_dir());
+        assert_eq!(
+            fs::read_to_string(workspace.join("tracked.txt")).unwrap(),
+            "before\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rollback_restores_symlink_after_removing_added_child_under_it() {
+        use std::os::unix::fs::symlink;
+
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let outside = temp.path().join("outside.txt");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(&outside, "external contents").unwrap();
+        symlink(&outside, workspace.join("a")).unwrap();
+        fs::write(workspace.join("keep.txt"), "keep").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let checkpoint = manager
+            .snapshot(&workspace, "sess-symlink-order", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Replace the symlinked path with a directory holding a
+        // post-checkpoint file: restoring the tracked symlink first would
+        // make the added-path removal abort on the symlinked parent.
+        fs::remove_file(workspace.join("a")).unwrap();
+        write_fixture(&workspace, "a/child", "added child\n");
+        manager
+            .rollback(&workspace, "sess-symlink-order", &checkpoint.id)
+            .await
+            .unwrap();
+
+        assert!(
+            fs::symlink_metadata(workspace.join("a"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!workspace.join("a").join("child").exists());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "external contents");
+        assert_eq!(
+            fs::read_to_string(workspace.join("keep.txt")).unwrap(),
+            "keep"
+        );
     }
 
     #[test]
@@ -3181,5 +3567,124 @@ mod tests {
         if let Ok(resolved) = resolve_git_binary() {
             assert!(is_safe_executable_file(&resolved));
         }
+    }
+
+    #[test]
+    fn git_invocations_isolate_attribute_sources() {
+        let invocation = GitInvocation {
+            binary: Path::new("git"),
+            shadow_dir: Path::new("shadow"),
+            workspace: Some(Path::new("ws")),
+            cwd: Path::new("ws"),
+            index_file: None,
+            args: os_args(&["status"]),
+        };
+        let command = build_git_command(&invocation);
+        let standard = command.as_std();
+
+        let nosystem = OsStr::new("GIT_ATTR_NOSYSTEM");
+        assert_eq!(
+            standard
+                .get_envs()
+                .find(|(key, _)| *key == nosystem)
+                .map(|(_, value)| value),
+            Some(Some(OsStr::new("1"))),
+            "system gitattributes must not be read"
+        );
+
+        let arguments: Vec<OsString> = standard.get_args().map(OsStr::to_os_string).collect();
+        let expected = OsString::from(format!("core.attributesFile={GIT_ATTRIBUTES_FILE_NULL}"));
+        assert!(
+            arguments.contains(&expected),
+            "user attributes file must be pinned to the null device"
+        );
+    }
+
+    #[test]
+    fn workspace_bounds_skip_top_level_dirs_ignored_by_gitignore() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(
+            workspace.join(".gitignore"),
+            "/target\nnode_modules\n!important\n",
+        )
+        .unwrap();
+        write_fixture(&workspace, "src/main.rs", "fn main() {}\n");
+        for index in 0..6 {
+            write_fixture(&workspace, &format!("node_modules/dep{index}/file.js"), "x");
+            write_fixture(
+                &workspace,
+                &format!("target/debug/deps/artifact{index}"),
+                "x",
+            );
+        }
+
+        // The ignored top-level build trees do not count against the bounds.
+        validate_workspace_tree_bounds_with_limits(&workspace, 4, 1024, 4096).unwrap();
+
+        // A same-named directory deeper in the tree is still walked, because
+        // only unambiguous top-level patterns are interpreted.
+        for index in 0..4 {
+            write_fixture(
+                &workspace,
+                &format!("crates/node_modules/dep{index}/file.js"),
+                "x",
+            );
+        }
+        assert!(
+            validate_workspace_tree_bounds_with_limits(&workspace, 4, 1024, 4096).is_err(),
+            "a deeper ignored-looking directory must still be counted"
+        );
+
+        // A negated pattern does not skip its directory.
+        let negated = temp.path().join("negated-ws");
+        fs::create_dir_all(negated.join("build")).unwrap();
+        fs::write(negated.join(".gitignore"), "build\n!build\n").unwrap();
+        for index in 0..4 {
+            write_fixture(&negated, &format!("build/file{index}.txt"), "x");
+        }
+        assert!(
+            validate_workspace_tree_bounds_with_limits(&negated, 2, 1024, 4096).is_err(),
+            "a directory re-included by negation must still be counted"
+        );
+    }
+
+    #[test]
+    fn oversized_gitignore_fails_closed_for_top_level_skips() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        // The trailing `!build` re-includes the directory for git, so the
+        // bounds walk must not skip it; parsing only a truncated prefix
+        // would miss the negation and skip `build` anyway.
+        let padding = "#".repeat(MAX_GITIGNORE_PARSE_BYTES);
+        fs::write(
+            workspace.join(".gitignore"),
+            format!("build\n{padding}\n!build\n"),
+        )
+        .unwrap();
+        assert!(ignored_top_level_directory_names(&workspace).is_empty());
+
+        // Limits that tolerate the over-budget `.gitignore` itself, so only
+        // the oversized file inside `build/` can trip them.
+        let max_file_bytes = (MAX_GITIGNORE_PARSE_BYTES * 2) as u64;
+        let max_total_bytes = (MAX_GITIGNORE_PARSE_BYTES * 4) as u64;
+        write_fixture(&workspace, "build/small.txt", "x");
+        validate_workspace_tree_bounds_with_limits(&workspace, 8, max_file_bytes, max_total_bytes)
+            .unwrap();
+
+        let oversized = "x".repeat(MAX_GITIGNORE_PARSE_BYTES * 3);
+        write_fixture(&workspace, "build/oversized.bin", &oversized);
+        assert!(
+            validate_workspace_tree_bounds_with_limits(
+                &workspace,
+                8,
+                max_file_bytes,
+                max_total_bytes
+            )
+            .is_err(),
+            "an over-budget .gitignore must fail closed so files inside build/ stay bounded"
+        );
     }
 }

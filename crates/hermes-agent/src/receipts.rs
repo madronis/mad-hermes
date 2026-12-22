@@ -22,7 +22,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use hermes_core::{Message, Role};
+use hermes_core::{Message, Role, SecretScope};
 use hermes_security::Redactor;
 use serde_json::Value;
 
@@ -259,6 +259,29 @@ impl SubagentChecksSummary {
             lines.push(line);
         }
         lines
+    }
+
+    /// Redact every sensitive text field in place with `secrets`.
+    ///
+    /// Receipts are read from the child's persisted tool calls and results,
+    /// whose command, working directory, verdict line, and changed paths can
+    /// carry a secret the child observed. Callers redact the summary with
+    /// their own secret scope before handing it to a parent, so neither the
+    /// stored fields nor any rendering of them can echo the raw secret.
+    pub fn redact(&mut self, secrets: Option<&SecretScope>) {
+        for run in &mut self.runs {
+            run.command = Redactor::redact_text(&run.command, secrets);
+            if let Some(cwd) = run.cwd.as_mut() {
+                *cwd = Redactor::redact_text(cwd, secrets);
+            }
+            run.verdict = Redactor::redact_text(&run.verdict, secrets);
+        }
+        for path in &mut self.files_changed {
+            *path = Redactor::redact_text(path, secrets);
+        }
+        if let Some(root) = self.root.as_mut() {
+            *root = Redactor::redact_text(root, secrets);
+        }
     }
 }
 

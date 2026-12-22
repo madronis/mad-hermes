@@ -496,11 +496,46 @@ pub(crate) fn resolve_spawn_cwd(
     }
 }
 
+/// Match only Apple's two verified SIP-sealed root aliases.
+///
+/// This is the pure, cross-platform half of [`is_macos_system_root_alias`] so
+/// the exact-match policy can be unit tested on every host OS.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_system_root_alias_is_verified(ancestor: &Path, target: Option<&Path>) -> bool {
+    let Some(target) = target.and_then(Path::to_str) else {
+        return false;
+    };
+    matches!(
+        (ancestor.to_str(), target),
+        (Some("/var"), "private/var" | "/private/var")
+            | (Some("/tmp"), "private/tmp" | "/private/tmp")
+    )
+}
+
+/// Return whether `ancestor` is one of Apple's verified SIP-sealed root aliases.
+///
+/// Only `/var -> private/var` and `/tmp -> private/tmp` qualify. Any other
+/// symlink, including one nested under those roots, is rejected by callers.
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_alias(ancestor: &Path) -> bool {
+    let target = std::fs::read_link(ancestor).ok();
+    macos_system_root_alias_is_verified(ancestor, target.as_deref())
+}
+
 fn reject_symlink_cwd(path: &Path) -> HermesResult<()> {
     let normalized = path.components().collect::<PathBuf>();
     for ancestor in normalized.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
+                #[cfg(target_os = "macos")]
+                {
+                    // Apple seals `/var -> private/var` and `/tmp -> private/tmp`
+                    // in the SIP root; tempdirs legitimately traverse those two
+                    // aliases. Every other symlink still fails closed.
+                    if is_macos_system_root_alias(ancestor) {
+                        continue;
+                    }
+                }
                 return Err(hermes_core::HermesError::Security(
                     "working directory must not contain symlink components".to_owned(),
                 ));
@@ -1696,8 +1731,8 @@ mod tests {
         ChildCleanupGuard, DEFAULT_REDACT_OVERLAP, LocalTerminal, MAX_LOCAL_OUTPUT_BYTES,
         MAX_REDACT_OVERLAP, MAX_TIMEOUT_SECS, OutputStream, PemStatus, REDACT_CHUNK_SIZE,
         RedactScopes, RedactingStream, RunOptions, SharedOutput, ends_with_pending_secret_prefix,
-        pem_status, pinned_cwd_unsupported_platform_error, resolve_spawn_cwd,
-        run_argv_with_options,
+        macos_system_root_alias_is_verified, pem_status, pinned_cwd_unsupported_platform_error,
+        resolve_spawn_cwd, run_argv_with_options,
     };
     #[cfg(unix)]
     use super::{wait_error_confirms_reaped, wait_result_confirms_reaped};
@@ -2840,6 +2875,38 @@ mod tests {
             panic!("unpinned resolution must keep the explicit path");
         };
         assert_eq!(resolved.path(), path);
+    }
+
+    #[test]
+    fn macos_system_root_alias_predicate_only_accepts_the_two_verified_links() {
+        for (ancestor, target) in [
+            ("/var", "private/var"),
+            ("/var", "/private/var"),
+            ("/tmp", "private/tmp"),
+            ("/tmp", "/private/tmp"),
+        ] {
+            assert!(
+                macos_system_root_alias_is_verified(Path::new(ancestor), Some(Path::new(target))),
+                "verified SIP alias must be accepted: {ancestor} -> {target}"
+            );
+        }
+
+        for (ancestor, target) in [
+            ("/var", "/evil"),
+            ("/tmp", "private/var"),
+            ("/var/folders/link", "private/var"),
+            ("/private/var", "private/var"),
+            ("/var", "private/var/../evil"),
+        ] {
+            assert!(
+                !macos_system_root_alias_is_verified(Path::new(ancestor), Some(Path::new(target))),
+                "unverified symlink must be rejected: {ancestor} -> {target}"
+            );
+        }
+        assert!(!macos_system_root_alias_is_verified(
+            Path::new("/var"),
+            None
+        ));
     }
 
     #[cfg(unix)]

@@ -9,6 +9,7 @@ use hermes_core::{HermesError, HermesResult, Message, Role, TokenUsage, ToolCall
 use reqwest::{Client, StatusCode};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
+use url::Url;
 
 use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
@@ -76,6 +77,24 @@ impl AttemptFailure {
             retry_after: None,
         }
     }
+}
+
+/// One endpoint resolution pinned under a specific active credential,
+/// reused by every attempt that carries that same credential.
+///
+/// Each attempt resolves its client and URL through
+/// [`resolve_and_pin_provider_client`] with its own active credential, so a
+/// credential that appears or rotates mid-call — an initially empty static
+/// pool reloaded after HTTP 401 — is only ever sent over a client and URL
+/// that passed credential-bearing SSRF, TLS, and host-isolation checks,
+/// with resolution errors scrubbed against that credential. The resolution
+/// is cached per credential value so retries of an unchanged credential do
+/// not resolve again; the pre-serialized request body is shared across all
+/// attempts and never re-encoded.
+struct EndpointResolution {
+    credential: Option<zeroize::Zeroizing<String>>,
+    url: Url,
+    client: Client,
 }
 
 fn bounded_retry_delay(
@@ -188,21 +207,17 @@ impl OpenAiCompatibleProvider {
     async fn send_once(
         &self,
         model: &str,
-        prepared_request: &reqwest::RequestBuilder,
+        serialized: &[u8],
         streaming: bool,
         credential: Option<&str>,
         stream_tx: Option<ChunkSender>,
         auth_after_rotation: bool,
+        resolution: &mut Option<EndpointResolution>,
     ) -> Result<ChatResponse, AttemptFailure> {
         let timing = ApiAttemptTiming::new(&self.name, model, streaming);
         let result = self
             .send_once_inner(
-                model,
-                prepared_request,
-                streaming,
-                credential,
-                stream_tx,
-                &timing,
+                model, serialized, streaming, credential, stream_tx, &timing, resolution,
             )
             .await;
         match &result {
@@ -227,18 +242,49 @@ impl OpenAiCompatibleProvider {
     async fn send_once_inner(
         &self,
         model: &str,
-        prepared_request: &reqwest::RequestBuilder,
+        serialized: &[u8],
         streaming: bool,
         credential: Option<&str>,
         stream_tx: Option<ChunkSender>,
         timing: &ApiAttemptTiming,
+        resolution: &mut Option<EndpointResolution>,
     ) -> Result<ChatResponse, AttemptFailure> {
         let active_credential = credential.filter(|value| !value.is_empty());
-        let mut request = prepared_request.try_clone().ok_or_else(|| {
-            AttemptFailure::from_error(ProviderError::Http(
-                "failed to clone pre-serialized OpenAI request body".to_owned(),
-            ))
-        })?;
+        // Resolve and pin the endpoint with this attempt's own credential,
+        // so credential-bearing SSRF, TLS, and host-isolation checks always
+        // match the credential actually attached to the request, instead of
+        // the pool's state when the turn started. The cached resolution is
+        // reused only while the active credential is unchanged.
+        let cached = resolution
+            .as_ref()
+            .filter(|cached| cached.credential.as_deref().map(String::as_str) == active_credential)
+            .map(|cached| (cached.url.clone(), cached.client.clone()));
+        let (url, client) = if let Some(resolved) = cached {
+            resolved
+        } else {
+            let resolved = resolve_and_pin_provider_client(
+                &self.endpoint,
+                self.allow_private,
+                active_credential.is_some(),
+                &self.client,
+                &self.streaming_client,
+                active_credential,
+                streaming,
+            )
+            .await
+            .map_err(AttemptFailure::from_error)?;
+            *resolution = Some(EndpointResolution {
+                credential: active_credential
+                    .map(|value| zeroize::Zeroizing::new(value.to_owned())),
+                url: resolved.0.clone(),
+                client: resolved.1.clone(),
+            });
+            resolved
+        };
+        let mut request = client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serialized.to_vec());
         if let Some(credential) = active_credential {
             request = request.bearer_auth(credential);
         }
@@ -406,24 +452,13 @@ impl OpenAiCompatibleProvider {
                 .unwrap_or(&self.endpoint),
         );
         let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
-        // Serialize once; retries clone the request's reference-counted body,
-        // never re-encoding the base64 payload or the JSON envelope anew.
+        // Serialize once; every attempt reuses these exact bytes, never
+        // re-encoding the base64 payload or the JSON envelope anew. Each
+        // attempt resolves and pins its own client and URL under its active
+        // credential (see `EndpointResolution`).
         let serialized = serialize_request_body(&body)?;
         drop(body);
-        let (validated_url, client) = resolve_and_pin_provider_client(
-            &self.endpoint,
-            self.allow_private,
-            !self.pool.is_empty(),
-            &self.client,
-            &self.streaming_client,
-            None,
-            streaming,
-        )
-        .await?;
-        let prepared_request = client
-            .post(validated_url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(serialized);
+        let mut resolution: Option<EndpointResolution> = None;
 
         let retry_started = tokio::time::Instant::now();
         let mut attempt = 0_usize;
@@ -459,21 +494,23 @@ impl OpenAiCompatibleProvider {
                     }
                     result = self.send_once(
                         &request.model,
-                        &prepared_request,
+                        &serialized,
                         streaming,
                         credential.as_deref().map(String::as_str),
                         stream_tx.clone(),
                         immediate_401_retry_used,
+                        &mut resolution,
                     ) => result,
                 }
             } else {
                 self.send_once(
                     &request.model,
-                    &prepared_request,
+                    &serialized,
                     streaming,
                     credential.as_deref().map(String::as_str),
                     stream_tx.clone(),
                     immediate_401_retry_used,
+                    &mut resolution,
                 )
                 .await
             };
@@ -2191,6 +2228,53 @@ mod tests {
         let summary = provider.pool.summary();
         assert_eq!(summary.dead, 0);
         assert_eq!(summary.exhausted, 1);
+    }
+
+    #[tokio::test]
+    async fn attempts_with_a_credential_enforce_credential_bearing_resolution() {
+        // Constructed without pool credentials, the provider admits a
+        // plaintext non-loopback endpoint (no credentials are configured at
+        // construction time). Once an attempt carries a live credential —
+        // exactly the state a mid-call rotation into an initially empty
+        // pool produces — the per-attempt resolution must refuse to send
+        // that credential over plaintext HTTP to a non-loopback endpoint.
+        let provider = OpenAiCompatibleProvider::new(
+            "openai-test",
+            "http://10.255.255.1/v1",
+            true,
+            CredentialPool::new(Vec::new()),
+            RetryConfig {
+                max_retries: 0,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+            },
+        )
+        .unwrap();
+        let mut resolution = None;
+        for credential in ["live-rotated-credential", "other-rotated-credential"] {
+            let failure = provider
+                .send_once(
+                    "test-model",
+                    br#"{"model":"test-model"}"#,
+                    false,
+                    Some(credential),
+                    None,
+                    false,
+                    &mut resolution,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&failure.error, ProviderError::Ssrf(message)
+                    if message.contains("plaintext HTTP")),
+                "credential {credential}: {:?}",
+                failure.error
+            );
+            assert!(failure.status.is_none());
+        }
+        // A refused resolution is never cached, so each rotated credential
+        // is resolved — and refused — on its own attempt.
+        assert!(resolution.is_none());
     }
 
     #[tokio::test]

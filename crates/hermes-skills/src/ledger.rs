@@ -1162,7 +1162,9 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
+    // APFS rejects non-UTF-8 filenames at the kernel level with EILSEQ, so this
+    // Unix permission invariant can only be exercised on non-macOS hosts.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn non_utf8_write_targets_are_pinned_to_owner_only_permissions() {
         use std::os::unix::ffi::OsStrExt;
