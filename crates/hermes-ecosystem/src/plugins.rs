@@ -1,8 +1,13 @@
-//! Local plugin manifest validation, capability enforcement, tamper detection, and lifecycle management.
+//! Local plugin manifest validation, capability enforcement, tamper detection, lifecycle
+//! management, and per-manager lazy discovery sweep coordination.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
 
 use hermes_core::{HermesError, HermesHome, HermesResult, ensure_private_dir, reject_yaml_aliases};
 use hermes_security::{PathPolicy, Redactor};
@@ -739,6 +744,382 @@ fn normalize_plugin_extra_files(
         }
     }
     Ok(normalized)
+}
+
+/// Environment variable that disables plugin discovery entirely when set to a truthy value
+/// (`1`, `true`, `yes`, or `on`, trimmed and case-insensitive).
+pub const HERMES_SAFE_MODE_ENV: &str = "HERMES_SAFE_MODE";
+
+/// Default bound on how long a hook delivery waits for another thread's first plugin sweep.
+///
+/// Stays below the 10 s per-plugin load deadline so a plugin whose registration blocks costs one
+/// bounded wait instead of stalling every later hook.
+pub const DEFAULT_SWEEP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Hard upper bound (one hour) for a manager's delivery wait budget.
+///
+/// [`PluginSweepCoordinator::with_options`], [`PluginSweepCoordinator::set_wait_timeout`], and
+/// [`PluginSweepCoordinator::with_wait_timeout`] clamp any larger budget (including
+/// `Duration::MAX`) down to this cap, so a delivery parked behind a stalled first sweep always has
+/// a representable monotonic deadline and no caller can disable the bound.
+pub const MAX_SWEEP_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Per-manager coordination for lazy plugin discovery sweeps.
+///
+/// A cold [`PluginManager`] runs one discovery sweep before hook delivery can read its registry.
+/// The sweep records that it is in flight as soon as it *starts* (that flag is its re-entrancy
+/// guard), so a delivery that only checks whether discovery has started would read the still-empty
+/// registry and drop its hook. This coordinator closes that race:
+///
+/// * A delivery on a cold manager waits, for at most [`DEFAULT_SWEEP_WAIT_TIMEOUT`] (any
+///   configured budget is capped at [`MAX_SWEEP_WAIT_TIMEOUT`]), for the in-flight first sweep
+///   instead of reading a half-loaded registry.
+/// * Once one sweep has finished successfully, every later delivery takes a lock-free fast path,
+///   including while a force reload runs: a later reload never holds up hook delivery.
+/// * A wait that times out marks only *this* coordinator's [`Self::wait_abandoned`], so a stalled
+///   plugin registration costs one wait on this manager while its sweep stays in flight. Once that
+///   sweep ends without success a later delivery runs a fresh sweep. Other managers keep their own
+///   state and keep waiting.
+/// * A first sweep that fails (returns `Err` or panics) leaves the manager unfinished, and the
+///   waiter runs its own fallback sweep instead of observing an empty registry.
+/// * Re-entrant calls from the sweeping thread return immediately, so a registration that fires a
+///   hook cannot deadlock on itself.
+///
+/// State belongs to the coordinator: give each plugin manager (profile, home, or test double) its
+/// own coordinator. Clones share that manager's state; nothing here is process-global.
+#[derive(Debug, Clone)]
+pub struct PluginSweepCoordinator {
+    inner: Arc<SweepInner>,
+}
+
+/// Shared state behind one [`PluginSweepCoordinator`] (and its clones).
+#[derive(Debug)]
+struct SweepInner {
+    /// Set once a sweep has completed successfully; sticky across later force reloads.
+    sweep_finished: AtomicBool,
+    /// Set once a delivery has waited the full budget for this manager's in-flight sweep.
+    wait_abandoned: AtomicBool,
+    /// Plugin discovery is disabled for this manager (`HERMES_SAFE_MODE`).
+    safe_mode: bool,
+    /// In-flight sweep bookkeeping and delivery waiters.
+    state: Mutex<SweepState>,
+    /// Wakes synchronous deliveries parked on the in-flight sweep.
+    settled: Condvar,
+}
+
+/// Mutable sweep bookkeeping serialized by [`SweepInner::state`].
+#[derive(Debug)]
+struct SweepState {
+    /// Thread running the sweep, if any.
+    in_flight_thread: Option<ThreadId>,
+    /// Bounded wait budget for a delivery racing an in-flight first sweep, already clamped to
+    /// [`MAX_SWEEP_WAIT_TIMEOUT`].
+    wait_timeout: Duration,
+    /// Deliveries currently parked on [`SweepInner::settled`].
+    parked: usize,
+}
+
+/// What a delivery that called [`SweepInner::claim_delivery`] must do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryClaim {
+    /// The registry is settled (or waiting was abandoned): do not sweep.
+    FastPath,
+    /// This delivery claimed the sweep and must run its closure now.
+    Sweep,
+}
+
+/// Clears the in-flight marker and wakes waiters however the sweep ends, including on unwind.
+struct SweepCompletion<'a> {
+    inner: &'a SweepInner,
+}
+
+impl Drop for SweepCompletion<'_> {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock_state();
+        state.in_flight_thread = None;
+        drop(state);
+        self.inner.settled.notify_all();
+    }
+}
+
+impl SweepInner {
+    fn lock_state(&self) -> MutexGuard<'_, SweepState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.safe_mode || self.sweep_finished.load(Ordering::Acquire)
+    }
+
+    fn prepare_delivery<F>(&self, sweep: F) -> HermesResult<()>
+    where
+        F: FnOnce() -> HermesResult<()>,
+    {
+        self.prepare_delivery_with_clock(sweep, Instant::now)
+    }
+
+    /// [`Self::prepare_delivery`] with an injectable monotonic clock that stamps the wait
+    /// budget's deadline, so tests can drive the budget deterministically instead of sleeping.
+    fn prepare_delivery_with_clock<F, C>(&self, sweep: F, now: C) -> HermesResult<()>
+    where
+        F: FnOnce() -> HermesResult<()>,
+        C: Fn() -> Instant,
+    {
+        match self.claim_delivery(now) {
+            DeliveryClaim::FastPath => Ok(()),
+            DeliveryClaim::Sweep => self.run_claimed_sweep(sweep),
+        }
+    }
+
+    fn claim_delivery<C>(&self, now: C) -> DeliveryClaim
+    where
+        C: Fn() -> Instant,
+    {
+        if self.is_ready() {
+            return DeliveryClaim::FastPath;
+        }
+        let mut state = self.lock_state();
+        // One monotonic deadline per delivery, taken before the first park: spurious
+        // wakeups and chained notifications from unsuccessful sweeps consume the same
+        // budget instead of restarting it, so the wait cannot outlive the configured
+        // timeout. A budget with no representable deadline (a clock near the end of its
+        // range) cannot be enforced, so this delivery fails closed and abandons the wait
+        // instead of parking unbounded.
+        let Some(deadline) = now().checked_add(state.wait_timeout) else {
+            self.wait_abandoned.store(true, Ordering::Release);
+            return DeliveryClaim::FastPath;
+        };
+        loop {
+            if self.is_ready() {
+                return DeliveryClaim::FastPath;
+            }
+            let in_flight_thread = state.in_flight_thread;
+            match in_flight_thread {
+                None => {
+                    state.in_flight_thread = Some(thread::current().id());
+                    return DeliveryClaim::Sweep;
+                }
+                Some(running) if running == thread::current().id() => {
+                    return DeliveryClaim::FastPath;
+                }
+                Some(_) => {
+                    // A previous delivery on this manager already gave up on the sweep that is
+                    // still in flight: do not park behind it again.
+                    if self.wait_abandoned.load(Ordering::Acquire) {
+                        return DeliveryClaim::FastPath;
+                    }
+                    // Park only for what the single deadline has left; once it has elapsed
+                    // (or the park itself times out) this delivery abandons without another
+                    // wait.
+                    let remaining = deadline.saturating_duration_since(now());
+                    if remaining.is_zero() {
+                        self.wait_abandoned.store(true, Ordering::Release);
+                        return DeliveryClaim::FastPath;
+                    }
+                    state.parked += 1;
+                    let (guard, status) = self
+                        .settled
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state = guard;
+                    state.parked -= 1;
+                    if status.timed_out() {
+                        self.wait_abandoned.store(true, Ordering::Release);
+                        return DeliveryClaim::FastPath;
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_sweep<F>(&self, sweep: F) -> HermesResult<()>
+    where
+        F: FnOnce() -> HermesResult<()>,
+    {
+        if self.safe_mode {
+            return Ok(());
+        }
+        let current = thread::current().id();
+        let mut state = self.lock_state();
+        loop {
+            let in_flight_thread = state.in_flight_thread;
+            match in_flight_thread {
+                None => {
+                    state.in_flight_thread = Some(current);
+                    drop(state);
+                    return self.run_claimed_sweep(sweep);
+                }
+                Some(running) if running == current => return Ok(()),
+                Some(_) => {
+                    state = self
+                        .settled
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
+    fn run_claimed_sweep<F>(&self, sweep: F) -> HermesResult<()>
+    where
+        F: FnOnce() -> HermesResult<()>,
+    {
+        let completion = SweepCompletion { inner: self };
+        let result = sweep();
+        if result.is_ok() {
+            self.sweep_finished.store(true, Ordering::Release);
+        }
+        drop(completion);
+        result
+    }
+}
+
+impl PluginSweepCoordinator {
+    /// Construct a coordinator from `HERMES_SAFE_MODE` with [`DEFAULT_SWEEP_WAIT_TIMEOUT`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_options(safe_mode_from_env(), DEFAULT_SWEEP_WAIT_TIMEOUT)
+    }
+
+    /// Construct a coordinator with an explicit safe-mode flag and wait budget.
+    ///
+    /// Safe mode records the first sweep as finished immediately, so every delivery stays on the
+    /// lock-free fast path and the sweep closure never runs. Budgets above
+    /// [`MAX_SWEEP_WAIT_TIMEOUT`] are clamped to that cap.
+    #[must_use]
+    pub fn with_options(safe_mode: bool, wait_timeout: Duration) -> Self {
+        Self {
+            inner: Arc::new(SweepInner {
+                sweep_finished: AtomicBool::new(safe_mode),
+                wait_abandoned: AtomicBool::new(false),
+                safe_mode,
+                state: Mutex::new(SweepState {
+                    in_flight_thread: None,
+                    wait_timeout: wait_timeout.min(MAX_SWEEP_WAIT_TIMEOUT),
+                    parked: 0,
+                }),
+                settled: Condvar::new(),
+            }),
+        }
+    }
+
+    /// Replace the bounded wait used by deliveries on this manager, clamped to
+    /// [`MAX_SWEEP_WAIT_TIMEOUT`].
+    pub fn set_wait_timeout(&self, wait_timeout: Duration) {
+        let wait_timeout = wait_timeout.min(MAX_SWEEP_WAIT_TIMEOUT);
+        let mut state = self.inner.lock_state();
+        state.wait_timeout = wait_timeout;
+    }
+
+    /// Builder form of [`Self::set_wait_timeout`].
+    #[must_use]
+    pub fn with_wait_timeout(self, wait_timeout: Duration) -> Self {
+        self.set_wait_timeout(wait_timeout);
+        self
+    }
+
+    /// Whether plugin discovery is disabled for this manager.
+    #[must_use]
+    pub fn safe_mode(&self) -> bool {
+        self.inner.safe_mode
+    }
+
+    /// Whether a sweep has completed successfully on this manager.
+    #[must_use]
+    pub fn sweep_finished(&self) -> bool {
+        self.inner.sweep_finished.load(Ordering::Acquire)
+    }
+
+    /// Whether a delivery waited the full budget for this manager's in-flight sweep.
+    #[must_use]
+    pub fn wait_abandoned(&self) -> bool {
+        self.inner.wait_abandoned.load(Ordering::Acquire)
+    }
+
+    /// Whether a sweep is running on this manager right now.
+    #[must_use]
+    pub fn in_flight(&self) -> bool {
+        self.inner.lock_state().in_flight_thread.is_some()
+    }
+
+    /// Number of deliveries currently parked on this manager's in-flight sweep.
+    #[must_use]
+    pub fn waiting_deliveries(&self) -> usize {
+        self.inner.lock_state().parked
+    }
+
+    /// Current bounded wait budget for deliveries on this manager.
+    #[must_use]
+    pub fn wait_timeout(&self) -> Duration {
+        self.inner.lock_state().wait_timeout
+    }
+
+    /// Run `sweep` for a hook delivery, waiting out (or running) the first discovery sweep.
+    ///
+    /// Returns immediately when this manager is in safe mode, has already completed a sweep, or
+    /// has abandoned waiting for a sweep that is still in flight. Otherwise it either runs `sweep`
+    /// itself (cold manager) or waits up to [`Self::wait_timeout`] for the in-flight sweep. If that
+    /// wait times out it records [`Self::wait_abandoned`] and returns `Ok(())`; if the in-flight
+    /// sweep failed it runs `sweep` as a fallback before returning.
+    ///
+    /// The wait budget is one monotonic deadline per delivery: spurious wakeups and chained
+    /// notifications from unsuccessful sweeps consume the same deadline instead of restarting it,
+    /// so the delivery abandons once the budget elapses no matter how often it was woken.
+    ///
+    /// The sweep's error is returned unchanged; a panicking sweep unwinds here after the
+    /// in-flight marker is cleared, so a waiter can run its own fallback.
+    pub fn prepare_delivery<F>(&self, sweep: F) -> HermesResult<()>
+    where
+        F: FnOnce() -> HermesResult<()>,
+    {
+        self.inner.prepare_delivery(sweep)
+    }
+
+    /// Run an explicit (force) sweep on this manager.
+    ///
+    /// Waits for an already in-flight sweep on another thread to settle first. A force reload does
+    /// not clear a previously recorded success, so later deliveries keep their fast path while it
+    /// runs. Re-entrant calls from the sweeping thread are no-ops.
+    pub fn run_sweep<F>(&self, sweep: F) -> HermesResult<()>
+    where
+        F: FnOnce() -> HermesResult<()>,
+    {
+        self.inner.run_sweep(sweep)
+    }
+
+    /// Async form of [`Self::prepare_delivery`] for hook dispatch on a Tokio runtime.
+    ///
+    /// The bounded blocking wait runs in [`tokio::task::spawn_blocking`], so a first sweep still
+    /// in flight never holds the event loop: sibling tasks keep making progress while it waits.
+    pub async fn await_sweep_for_delivery<F>(&self, sweep: F) -> HermesResult<()>
+    where
+        F: FnOnce() -> HermesResult<()> + Send + 'static,
+    {
+        if self.inner.is_ready() {
+            return Ok(());
+        }
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.prepare_delivery(sweep))
+            .await
+            .map_err(|error| HermesError::Tool(format!("plugin sweep worker failed: {error}")))?
+    }
+}
+
+impl Default for PluginSweepCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn safe_mode_from_env() -> bool {
+    std::env::var(HERMES_SAFE_MODE_ENV).is_ok_and(|value| env_flag_enabled(&value))
+}
+
+fn env_flag_enabled(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 /// Lifecycle manager for local plugins stored in `<home>/plugins` with atomic lockfile updates.
@@ -1550,22 +1931,29 @@ fn copy_directory_confined_with_limits(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::similar_names)]
 mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-    use hermes_core::HermesError;
+    use hermes_core::{HermesError, HermesResult};
     use hermes_security::Redactor;
     use tempfile::tempdir;
     use time::{Duration as TimeDuration, OffsetDateTime};
 
     use super::{
-        LLM_HTTP_RESPONSE_HOOK, MAX_PLUGIN_ENTRIES, MAX_PLUGIN_FILES, MAX_PLUGIN_WALK_DEPTH,
+        DEFAULT_SWEEP_WAIT_TIMEOUT, HERMES_SAFE_MODE_ENV, LLM_HTTP_RESPONSE_HOOK,
+        MAX_PLUGIN_ENTRIES, MAX_PLUGIN_FILES, MAX_PLUGIN_WALK_DEPTH, MAX_SWEEP_WAIT_TIMEOUT,
         PLUGIN_HOOK_POLICIES, PLUGIN_LOCK_SCHEMA_VERSION, PLUGIN_STAGING_PREFIX, PluginCapability,
         PluginGuard, PluginHookIsolation, PluginLockFile, PluginManager, PluginManifest,
-        audit_plugin_hook_isolation, copy_directory_confined_with_limits, load_manifest_from_dir,
-        plugin_hook_policy, validate_plugin_hook_registration,
+        PluginSweepCoordinator, audit_plugin_hook_isolation, copy_directory_confined_with_limits,
+        env_flag_enabled, load_manifest_from_dir, plugin_hook_policy,
+        validate_plugin_hook_registration,
     };
 
     fn write_plugin_with_capabilities(
@@ -2579,5 +2967,666 @@ mod tests {
         let unknown =
             audit_plugin_hook_isolation("not-a-hook", PluginHookIsolation::InProcess).unwrap_err();
         assert!(matches!(unknown, HermesError::Validation(_)));
+    }
+
+    // -------------------------------------------------------------------------
+    // Lazy sweep coordination
+    // -------------------------------------------------------------------------
+
+    /// Polls `predicate` (with yields, never sleeps) until it holds; fails the test after 10 s.
+    fn wait_until(message: &str, predicate: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !predicate() {
+            assert!(Instant::now() < deadline, "{message}");
+            thread::yield_now();
+        }
+    }
+
+    fn wait_for_waiter(coordinator: &PluginSweepCoordinator) {
+        wait_until("the delivery never parked on the in-flight sweep", || {
+            coordinator.waiting_deliveries() > 0 || coordinator.wait_abandoned()
+        });
+    }
+
+    /// Wakes every parked delivery without settling the sweep, like a spurious wakeup or a
+    /// chained notification from an unsuccessful sweep.
+    fn nudge_parked_deliveries(coordinator: &PluginSweepCoordinator) {
+        coordinator.inner.settled.notify_all();
+    }
+
+    fn run_with_deadline<T, F>(message: &str, operation: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = operation();
+            let _ = sender.send(result);
+        });
+        let result = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("{message}: {error}"));
+        worker.join().unwrap();
+        result
+    }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn default_wait_budget_and_safe_mode_env_contract_are_stable() {
+        assert_eq!(HERMES_SAFE_MODE_ENV, "HERMES_SAFE_MODE");
+        assert_eq!(DEFAULT_SWEEP_WAIT_TIMEOUT, Duration::from_secs(5));
+        assert!(DEFAULT_SWEEP_WAIT_TIMEOUT < Duration::from_secs(10));
+
+        let coordinator = PluginSweepCoordinator::with_options(false, DEFAULT_SWEEP_WAIT_TIMEOUT);
+        assert_eq!(coordinator.wait_timeout(), DEFAULT_SWEEP_WAIT_TIMEOUT);
+        assert!(!coordinator.safe_mode());
+        assert!(!coordinator.sweep_finished());
+        assert!(!coordinator.wait_abandoned());
+        assert!(!coordinator.in_flight());
+        assert_eq!(coordinator.waiting_deliveries(), 0);
+        assert_eq!(
+            PluginSweepCoordinator::default().wait_timeout(),
+            DEFAULT_SWEEP_WAIT_TIMEOUT
+        );
+
+        assert_send_sync::<PluginSweepCoordinator>();
+    }
+
+    #[test]
+    fn wait_budgets_above_the_cap_are_clamped_to_it() {
+        assert_eq!(MAX_SWEEP_WAIT_TIMEOUT, Duration::from_secs(3600));
+        assert!(MAX_SWEEP_WAIT_TIMEOUT > DEFAULT_SWEEP_WAIT_TIMEOUT);
+
+        let by_constructor = PluginSweepCoordinator::with_options(false, Duration::MAX);
+        assert_eq!(by_constructor.wait_timeout(), MAX_SWEEP_WAIT_TIMEOUT);
+
+        let by_setter = PluginSweepCoordinator::with_options(false, Duration::from_secs(1));
+        by_setter.set_wait_timeout(Duration::MAX);
+        assert_eq!(by_setter.wait_timeout(), MAX_SWEEP_WAIT_TIMEOUT);
+
+        let by_builder = PluginSweepCoordinator::with_options(false, Duration::from_secs(1))
+            .with_wait_timeout(Duration::MAX);
+        assert_eq!(by_builder.wait_timeout(), MAX_SWEEP_WAIT_TIMEOUT);
+
+        // Budgets at or below the cap pass through unchanged.
+        let at_cap = PluginSweepCoordinator::with_options(false, MAX_SWEEP_WAIT_TIMEOUT);
+        assert_eq!(at_cap.wait_timeout(), MAX_SWEEP_WAIT_TIMEOUT);
+        let zero = PluginSweepCoordinator::with_options(false, Duration::ZERO);
+        assert_eq!(zero.wait_timeout(), Duration::ZERO);
+    }
+
+    #[test]
+    fn safe_mode_env_flag_accepts_the_shared_truthy_strings() {
+        for value in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(env_flag_enabled(value), "{value:?}");
+        }
+        for value in ["", "0", "false", "no", "off", "2", "truthy"] {
+            assert!(!env_flag_enabled(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn delivery_waits_for_an_in_flight_first_sweep_then_sees_its_hooks() {
+        let coordinator = PluginSweepCoordinator::with_options(false, Duration::from_secs(60));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let sweeps = Arc::new(AtomicUsize::new(0));
+        let registered = Arc::new(AtomicBool::new(false));
+
+        let sweeper = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let sweeps = Arc::clone(&sweeps);
+            let registered = Arc::clone(&registered);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    started.wait();
+                    release.wait();
+                    registered.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+        };
+
+        started.wait();
+        assert!(coordinator.in_flight());
+
+        let waiter = {
+            let coordinator = coordinator.clone();
+            let sweeps = Arc::clone(&sweeps);
+            let registered = Arc::clone(&registered);
+            thread::spawn(move || {
+                let result = coordinator.prepare_delivery(|| -> HermesResult<()> {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    panic!("a delivery must wait for the in-flight first sweep");
+                });
+                (result, registered.load(Ordering::SeqCst))
+            })
+        };
+
+        wait_for_waiter(&coordinator);
+        assert!(!registered.load(Ordering::SeqCst));
+        release.wait();
+
+        sweeper.join().unwrap().unwrap();
+        let (waited_result, saw_registered) = waiter.join().unwrap();
+        waited_result.unwrap();
+        assert!(saw_registered);
+        assert_eq!(sweeps.load(Ordering::SeqCst), 1);
+        assert!(coordinator.sweep_finished());
+    }
+
+    #[test]
+    fn safe_mode_marks_the_sweep_finished_and_never_runs_discovery() {
+        let coordinator = PluginSweepCoordinator::with_options(true, Duration::from_secs(60));
+        assert!(coordinator.safe_mode());
+        assert!(coordinator.sweep_finished());
+        assert!(!coordinator.in_flight());
+
+        let sweeps = Arc::new(AtomicUsize::new(0));
+        for _ in 0..8 {
+            let sweeps = Arc::clone(&sweeps);
+            coordinator
+                .prepare_delivery(move || {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        coordinator
+            .run_sweep(|| {
+                sweeps.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sweeps.load(Ordering::SeqCst), 0);
+        assert!(!coordinator.wait_abandoned());
+        assert_eq!(coordinator.waiting_deliveries(), 0);
+    }
+
+    #[test]
+    fn a_timed_out_wait_abandons_only_the_manager_that_timed_out() {
+        let short_timeout = Duration::from_millis(100);
+        let timed_out_manager = PluginSweepCoordinator::with_options(false, short_timeout);
+        let patient_manager = PluginSweepCoordinator::with_options(false, Duration::from_secs(60));
+        assert_eq!(timed_out_manager.wait_timeout(), short_timeout);
+
+        let a_started = Arc::new(Barrier::new(2));
+        let a_release = Arc::new(Barrier::new(2));
+        let a_sweeps = Arc::new(AtomicUsize::new(0));
+        let a_sweeper = {
+            let coordinator = timed_out_manager.clone();
+            let started = Arc::clone(&a_started);
+            let release = Arc::clone(&a_release);
+            let sweeps = Arc::clone(&a_sweeps);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    started.wait();
+                    release.wait();
+                    Ok(())
+                })
+            })
+        };
+        a_started.wait();
+
+        let a_waiter = {
+            let coordinator = timed_out_manager.clone();
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| -> HermesResult<()> {
+                    panic!("the timed-out manager must not run a fallback sweep");
+                })
+            })
+        };
+        wait_for_waiter(&timed_out_manager);
+        a_waiter.join().unwrap().unwrap();
+        assert!(timed_out_manager.wait_abandoned());
+        assert!(!timed_out_manager.sweep_finished());
+        assert_eq!(timed_out_manager.waiting_deliveries(), 0);
+
+        let b_started = Arc::new(Barrier::new(2));
+        let b_release = Arc::new(Barrier::new(2));
+        let b_registered = Arc::new(AtomicBool::new(false));
+        let b_sweeper = {
+            let coordinator = patient_manager.clone();
+            let started = Arc::clone(&b_started);
+            let release = Arc::clone(&b_release);
+            let registered = Arc::clone(&b_registered);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    started.wait();
+                    release.wait();
+                    registered.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+        };
+        b_started.wait();
+
+        let b_waiter = {
+            let coordinator = patient_manager.clone();
+            let registered = Arc::clone(&b_registered);
+            thread::spawn(move || {
+                let result = coordinator.prepare_delivery(|| -> HermesResult<()> {
+                    panic!("a patient manager must not run a fallback sweep");
+                });
+                (result, registered.load(Ordering::SeqCst))
+            })
+        };
+        wait_for_waiter(&patient_manager);
+        assert!(!patient_manager.wait_abandoned());
+        b_release.wait();
+        let (b_result, b_saw_registered) = b_waiter.join().unwrap();
+        b_result.unwrap();
+        assert!(b_saw_registered);
+        b_sweeper.join().unwrap().unwrap();
+        assert!(!patient_manager.wait_abandoned());
+        assert!(patient_manager.sweep_finished());
+
+        timed_out_manager.set_wait_timeout(Duration::from_secs(600));
+        let later = run_with_deadline(
+            "a delivery on the abandoned manager waited on the stalled sweep again",
+            {
+                let coordinator = timed_out_manager.clone();
+                move || {
+                    coordinator.prepare_delivery(|| -> HermesResult<()> {
+                        panic!("an abandoned manager must not run a fallback sweep");
+                    })
+                }
+            },
+        );
+        later.unwrap();
+        assert_eq!(a_sweeps.load(Ordering::SeqCst), 1);
+
+        a_release.wait();
+        a_sweeper.join().unwrap().unwrap();
+        assert!(timed_out_manager.sweep_finished());
+    }
+
+    #[test]
+    fn repeated_wakeups_do_not_reset_the_wait_budget() {
+        // The delivery's 60 s wait budget runs on an injected fake clock (`t0` plus
+        // `offset_secs`), so it elapses only when this test advances the offset — never
+        // through real wall-clock time. Every condvar park is bounded by the fake
+        // remaining budget (30 s or 60 s of real time), far beyond this test's lifetime,
+        // so the real condvar wait can only end by a nudge: abandoning can only come from
+        // the delivery spending its single deadline, and a per-wakeup budget reset would
+        // re-park it for a fresh 60 s and never deliver within the failure bound below.
+        let t0 = Instant::now();
+        let offset_secs = Arc::new(AtomicU64::new(0));
+        let last_read_offset = Arc::new(AtomicU64::new(0));
+        let wait_budget = Duration::from_secs(60);
+        let coordinator = PluginSweepCoordinator::with_options(false, wait_budget);
+        assert_eq!(coordinator.wait_timeout(), wait_budget);
+
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let sweeper = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    started.wait();
+                    release.wait();
+                    Ok(())
+                })
+            })
+        };
+        started.wait();
+        assert!(coordinator.in_flight());
+
+        let (delivered, mailbox) = mpsc::channel();
+        let waiter = {
+            let coordinator = coordinator.clone();
+            let offset_secs = Arc::clone(&offset_secs);
+            let last_read_offset = Arc::clone(&last_read_offset);
+            thread::spawn(move || {
+                let result = coordinator.inner.prepare_delivery_with_clock(
+                    || -> HermesResult<()> {
+                        panic!("a woken delivery must re-park behind the stalled sweep");
+                    },
+                    move || {
+                        let offset = offset_secs.load(Ordering::Acquire);
+                        last_read_offset.store(offset, Ordering::Release);
+                        t0 + Duration::from_secs(offset)
+                    },
+                );
+                delivered.send(result).unwrap();
+            })
+        };
+        wait_for_waiter(&coordinator);
+        assert_eq!(coordinator.waiting_deliveries(), 1);
+        assert_eq!(last_read_offset.load(Ordering::Acquire), 0);
+        assert!(!coordinator.wait_abandoned());
+
+        // First wakeup at half the budget: the woken delivery must keep what is left of
+        // its single deadline (30 fake seconds, not a fresh 60) and re-park. Waiting for
+        // the clock to be read at offset 30 proves the wakeup was observed; waiting for
+        // the re-park afterwards (the parked counter drops before the read) proves the
+        // delivery stayed parked rather than returning.
+        offset_secs.store(30, Ordering::Release);
+        nudge_parked_deliveries(&coordinator);
+        wait_until(
+            "the parked delivery never observed the mid-budget wakeup",
+            || last_read_offset.load(Ordering::Acquire) >= 30,
+        );
+        wait_for_waiter(&coordinator);
+        assert_eq!(coordinator.waiting_deliveries(), 1);
+        assert!(!coordinator.wait_abandoned());
+
+        // Second wakeup at the full budget: the single deadline has nothing left, so the
+        // delivery must abandon immediately — it may never really wait 60 seconds. The
+        // 10 s bound only converts a budget-resetting regression (fresh 60 s re-park, so
+        // no result before then) into a test failure; the pass path needs no real time.
+        offset_secs.store(60, Ordering::Release);
+        nudge_parked_deliveries(&coordinator);
+        let result = mailbox
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the delivery never abandoned the stalled sweep");
+        waiter.join().unwrap();
+
+        result.unwrap();
+        assert!(coordinator.wait_abandoned());
+        assert!(!coordinator.sweep_finished());
+        assert_eq!(coordinator.waiting_deliveries(), 0);
+        assert_eq!(last_read_offset.load(Ordering::Acquire), 60);
+
+        release.wait();
+        sweeper.join().unwrap().unwrap();
+        assert!(coordinator.sweep_finished());
+    }
+
+    #[test]
+    fn a_failed_first_sweep_runs_the_waiters_fallback() {
+        let coordinator = PluginSweepCoordinator::with_options(false, Duration::from_secs(60));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let sweeps = Arc::new(AtomicUsize::new(0));
+        let registered = Arc::new(AtomicBool::new(false));
+
+        let sweeper = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let sweeps = Arc::clone(&sweeps);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    started.wait();
+                    release.wait();
+                    Err(HermesError::Validation("first sweep failed".to_owned()))
+                })
+            })
+        };
+        started.wait();
+
+        let waiter = {
+            let coordinator = coordinator.clone();
+            let sweeps = Arc::clone(&sweeps);
+            let registered = Arc::clone(&registered);
+            thread::spawn(move || {
+                let result = coordinator.prepare_delivery(|| {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    registered.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+                (result, registered.load(Ordering::SeqCst))
+            })
+        };
+        wait_for_waiter(&coordinator);
+        release.wait();
+
+        assert!(sweeper.join().unwrap().is_err());
+        let (result, saw_registered) = waiter.join().unwrap();
+        result.unwrap();
+        assert!(saw_registered);
+        assert_eq!(sweeps.load(Ordering::SeqCst), 2);
+        assert!(coordinator.sweep_finished());
+    }
+
+    #[test]
+    fn a_panicking_first_sweep_runs_the_waiters_fallback() {
+        let coordinator = PluginSweepCoordinator::with_options(false, Duration::from_secs(60));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let sweeps = Arc::new(AtomicUsize::new(0));
+        let registered = Arc::new(AtomicBool::new(false));
+
+        let sweeper = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let sweeps = Arc::clone(&sweeps);
+            thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    coordinator.prepare_delivery(|| {
+                        sweeps.fetch_add(1, Ordering::SeqCst);
+                        started.wait();
+                        release.wait();
+                        panic!("first sweep panicked");
+                    })
+                }))
+                .is_err()
+            })
+        };
+        started.wait();
+
+        let waiter = {
+            let coordinator = coordinator.clone();
+            let sweeps = Arc::clone(&sweeps);
+            let registered = Arc::clone(&registered);
+            thread::spawn(move || {
+                let result = coordinator.prepare_delivery(|| {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    registered.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+                (result, registered.load(Ordering::SeqCst))
+            })
+        };
+        wait_for_waiter(&coordinator);
+        release.wait();
+
+        assert!(sweeper.join().unwrap());
+        let (result, saw_registered) = waiter.join().unwrap();
+        result.unwrap();
+        assert!(saw_registered);
+        assert_eq!(sweeps.load(Ordering::SeqCst), 2);
+        assert!(coordinator.sweep_finished());
+    }
+
+    #[test]
+    fn an_abandoned_wait_can_retry_after_the_stalled_sweep_fails() {
+        let coordinator = PluginSweepCoordinator::with_options(false, Duration::from_millis(100));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let sweeps = Arc::new(AtomicUsize::new(0));
+        let registered = Arc::new(AtomicBool::new(false));
+
+        let sweeper = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let sweeps = Arc::clone(&sweeps);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    started.wait();
+                    release.wait();
+                    Err(HermesError::Validation("stalled sweep failed".to_owned()))
+                })
+            })
+        };
+        started.wait();
+
+        let waiter = {
+            let coordinator = coordinator.clone();
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| -> HermesResult<()> {
+                    panic!("the timed-out delivery must not sweep behind the in-flight sweep");
+                })
+            })
+        };
+        wait_for_waiter(&coordinator);
+        waiter.join().unwrap().unwrap();
+        assert!(coordinator.wait_abandoned());
+        assert!(!coordinator.sweep_finished());
+
+        release.wait();
+        assert!(sweeper.join().unwrap().is_err());
+        assert!(!coordinator.sweep_finished());
+
+        let sweeps_before = sweeps.load(Ordering::SeqCst);
+        coordinator
+            .prepare_delivery(|| {
+                sweeps.fetch_add(1, Ordering::SeqCst);
+                registered.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sweeps.load(Ordering::SeqCst), sweeps_before + 1);
+        assert!(registered.load(Ordering::SeqCst));
+        assert!(coordinator.sweep_finished());
+    }
+
+    #[test]
+    fn a_force_reload_after_the_first_sweep_does_not_hold_up_delivery() {
+        let coordinator = PluginSweepCoordinator::with_options(false, Duration::from_secs(60));
+        coordinator.prepare_delivery(|| Ok(())).unwrap();
+        assert!(coordinator.sweep_finished());
+
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let forcing = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            thread::spawn(move || {
+                coordinator.run_sweep(|| {
+                    started.wait();
+                    release.wait();
+                    Ok(())
+                })
+            })
+        };
+        started.wait();
+        assert!(coordinator.in_flight());
+
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let delivery = run_with_deadline("a delivery waited on a later force reload", {
+            let coordinator = coordinator.clone();
+            let deliveries = Arc::clone(&deliveries);
+            move || {
+                coordinator.prepare_delivery(|| {
+                    deliveries.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        });
+        delivery.unwrap();
+        assert_eq!(deliveries.load(Ordering::SeqCst), 0);
+
+        release.wait();
+        forcing.join().unwrap().unwrap();
+        assert!(coordinator.sweep_finished());
+    }
+
+    #[test]
+    fn reentrant_calls_on_the_sweeping_thread_do_not_deadlock() {
+        let coordinator = PluginSweepCoordinator::with_options(false, Duration::from_secs(60));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let reentered = run_with_deadline("a re-entrant call deadlocked on the sweeping thread", {
+            let coordinator = coordinator.clone();
+            let runs = Arc::clone(&runs);
+            move || {
+                coordinator.prepare_delivery(|| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    coordinator
+                        .prepare_delivery(|| -> HermesResult<()> {
+                            panic!("a re-entrant delivery must not start a sweep");
+                        })
+                        .unwrap();
+                    coordinator
+                        .run_sweep(|| -> HermesResult<()> {
+                            panic!("a re-entrant force reload must not start a sweep");
+                        })
+                        .unwrap();
+                    Ok(())
+                })
+            }
+        });
+        reentered.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(coordinator.sweep_finished());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_delivery_waits_off_the_tokio_event_loop() {
+        let coordinator = PluginSweepCoordinator::with_options(false, Duration::from_secs(1));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let sweeps = Arc::new(AtomicUsize::new(0));
+        let registered = Arc::new(AtomicBool::new(false));
+
+        let sweeper = {
+            let coordinator = coordinator.clone();
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let sweeps = Arc::clone(&sweeps);
+            let registered = Arc::clone(&registered);
+            thread::spawn(move || {
+                coordinator.prepare_delivery(|| {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    started.wait();
+                    release.wait();
+                    registered.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+        };
+        started.wait();
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = tokio::spawn({
+            let ticks = Arc::clone(&ticks);
+            async move {
+                loop {
+                    tokio::task::yield_now().await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let fallback_runs = Arc::new(AtomicUsize::new(0));
+        let result = coordinator
+            .await_sweep_for_delivery({
+                let fallback_runs = Arc::clone(&fallback_runs);
+                move || {
+                    fallback_runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .await;
+        let turns = ticks.load(Ordering::SeqCst);
+        ticker.abort();
+
+        assert!(result.is_ok());
+        assert_eq!(fallback_runs.load(Ordering::SeqCst), 0);
+        assert!(coordinator.wait_abandoned());
+        assert_eq!(coordinator.waiting_deliveries(), 0);
+        assert!(
+            turns > 100,
+            "the event loop only got {turns} turns while the async delivery waited"
+        );
+
+        release.wait();
+        sweeper.join().unwrap().unwrap();
+        assert!(registered.load(Ordering::SeqCst));
+        assert!(coordinator.sweep_finished());
     }
 }
