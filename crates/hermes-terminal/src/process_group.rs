@@ -116,27 +116,42 @@ async fn wait_for_exit_unreaped(pid: rustix::process::Pid) -> bool {
     use rustix::process::{WaitId, WaitIdOptions, waitid};
     use tokio::signal::unix::{SignalKind, signal};
 
+    /// Delay between transient `waitid` retries.
+    const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+    /// Transient `waitid` failures tolerated before falling back to a direct wait.
+    const MAX_WAITID_TRANSIENT_RETRIES: u32 = 10;
+
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
-    let Ok(mut sigchld) = signal(SignalKind::child()) else {
-        loop {
-            match waitid(WaitId::Pid(pid), options) {
-                Ok(status) => return status.is_some(),
-                Err(Errno::INTR) => {}
-                Err(_) => return false,
-            }
-        }
-    };
+    let mut sigchld = signal(SignalKind::child()).ok();
+    let mut transient_retries = 0_u32;
     loop {
         match waitid(WaitId::Pid(pid), options) {
             Ok(Some(_)) => return true,
             Ok(None) => {
-                if sigchld.recv().await.is_none() {
-                    return false;
+                transient_retries = 0;
+                match sigchld.as_mut() {
+                    // A closed signal stream must fall back to a direct wait
+                    // instead of spinning on a source that can never fire.
+                    Some(stream) => {
+                        if stream.recv().await.is_none() {
+                            return false;
+                        }
+                    }
+                    None => tokio::time::sleep(RETRY_INTERVAL).await,
                 }
             }
             Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => {
+                transient_retries = transient_retries.saturating_add(1);
+                if transient_retries > MAX_WAITID_TRANSIENT_RETRIES {
+                    return false;
+                }
+                tokio::time::sleep(RETRY_INTERVAL).await;
+            }
+            Err(Errno::CHILD) => return false,
             Err(error) => {
-                tracing::debug!(%error, "waitid(WNOWAIT) unavailable; falling back to direct wait");
+                tracing::debug!(%error, "waitid(WNOWAIT) failed; falling back to a direct wait");
                 return false;
             }
         }
@@ -155,5 +170,91 @@ mod tests {
         kill_optional_process_group(None);
         kill_optional_process_group(Some(0));
         kill_optional_process_group(Some(1));
+    }
+
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "cygwin",
+            target_os = "horizon",
+            target_os = "openbsd",
+            target_os = "redox",
+            target_os = "wasi",
+        ))
+    ))]
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn wait_for_exit_unreaped_waits_for_a_running_child() {
+        use std::time::Duration;
+
+        use super::wait_for_exit_unreaped;
+
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 0.1")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("failed to spawn wait fixture");
+        let pid = child.id().expect("wait fixture has no pid");
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap())
+            .expect("wait fixture pid overflowed");
+
+        let waited = tokio::time::timeout(Duration::from_secs(2), wait_for_exit_unreaped(pid))
+            .await
+            .expect("wait_for_exit_unreaped did not finish for a running child");
+        assert!(
+            waited,
+            "wait_for_exit_unreaped reported a live child as exited"
+        );
+        assert!(
+            child
+                .wait()
+                .await
+                .expect("failed to reap fixture")
+                .success()
+        );
+    }
+
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "cygwin",
+            target_os = "horizon",
+            target_os = "openbsd",
+            target_os = "redox",
+            target_os = "wasi",
+        ))
+    ))]
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn wait_for_exit_unreaped_falls_back_for_an_already_reaped_child() {
+        use std::time::Duration;
+
+        use super::wait_for_exit_unreaped;
+
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("true")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("failed to spawn wait fixture");
+        let pid = child.id().expect("wait fixture has no pid");
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap())
+            .expect("wait fixture pid overflowed");
+        assert!(
+            child
+                .wait()
+                .await
+                .expect("failed to reap fixture")
+                .success()
+        );
+
+        let waited = tokio::time::timeout(Duration::from_secs(2), wait_for_exit_unreaped(pid))
+            .await
+            .expect("wait_for_exit_unreaped did not finish for a reaped child");
+        assert!(
+            !waited,
+            "wait_for_exit_unreaped must fall back once the child is reaped elsewhere"
+        );
     }
 }

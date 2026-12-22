@@ -36,11 +36,18 @@ const READER_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// Maximum time spent reaping a background child after process-group termination.
 const REAP_GRACE: Duration = Duration::from_secs(2);
 
+/// Interval between force-kill attempts while a deferred reaper waits for an
+/// unreaped child that survived process-group termination.
+const REAP_RESIGNAL_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Default broadcast capacity for completion events.
 const DEFAULT_BROADCAST_CAPACITY: usize = 128;
 
 /// Maximum number of completed process records retained in registry history.
 const MAX_RETAINED_FINISHED: usize = 128;
+
+/// Maximum number of completed process records retained per session.
+pub const MAX_RETAINED_FINISHED_PER_SESSION: usize = 32;
 
 /// Maximum running processes across every session in one registry.
 pub const MAX_CONCURRENT_RUNNING: usize = 16;
@@ -172,6 +179,25 @@ type CaptureMap = BTreeMap<String, Arc<StdMutex<JobCapture>>>;
 
 type SessionCompletionMap = BTreeMap<String, broadcast::Sender<ProcessCompletionEvent>>;
 
+/// Sort key for retaining the newest finished records: finish time, start time, id.
+type FinishedRecordKey = (OffsetDateTime, OffsetDateTime, String);
+
+/// Finished record sort keys grouped by owning session.
+type FinishedRecordsBySession = BTreeMap<String, Vec<FinishedRecordKey>>;
+
+/// Jobs whose terminal state was recorded before their child was reaped.
+///
+/// Values carry the owning `session_id` so the running caps keep counting a
+/// process — whether `close()` removed its record or a kill/timeout never
+/// reaped it — until the deferred reaper observes the actual exit.
+type TerminatingMap = BTreeMap<String, String>;
+
+/// Private channel key used when a caller asks for a blank session subscription.
+///
+/// Blank identifiers are rejected by mutating APIs, so no process can ever
+/// publish to this channel and legacy events cannot leak through it.
+const INVALID_SESSION_CHANNEL: &str = "\u{0}invalid-session";
+
 /// Registry managing long-running background shell processes.
 pub struct BackgroundProcessRegistry {
     /// Single authoritative synchronized snapshot store for every managed process.
@@ -180,6 +206,9 @@ pub struct BackgroundProcessRegistry {
     session_completions: Arc<StdMutex<SessionCompletionMap>>,
     controls: Arc<StdMutex<BTreeMap<String, Arc<KillControl>>>>,
     captures: Arc<StdMutex<CaptureMap>>,
+    /// Jobs whose children have not been reaped yet, from `close()` or a kill
+    /// or timeout that could not reap within its grace period.
+    terminating: Arc<StdMutex<TerminatingMap>>,
     /// Unscoped legacy completion broadcast carrying every session's events.
     completions: broadcast::Sender<ProcessCompletionEvent>,
     default_cwd: PathBuf,
@@ -203,6 +232,7 @@ impl BackgroundProcessRegistry {
             session_completions: Arc::new(StdMutex::new(BTreeMap::new())),
             controls: Arc::new(StdMutex::new(BTreeMap::new())),
             captures: Arc::new(StdMutex::new(BTreeMap::new())),
+            terminating: Arc::new(StdMutex::new(BTreeMap::new())),
             completions,
             default_cwd: default_cwd.into(),
             default_timeout_secs: DEFAULT_BG_TIMEOUT_SECS,
@@ -273,16 +303,33 @@ impl BackgroundProcessRegistry {
 
     /// Spawn an unscoped background process through the legacy API.
     pub fn spawn(&self, req: ExecRequest) -> HermesResult<String> {
-        self.spawn_for_session(req, LEGACY_SESSION_ID)
+        self.spawn_for_session_internal(req, LEGACY_SESSION_ID, false)
     }
 
     /// Spawn a background shell process owned by `session_id` with stdin redirected to null.
+    ///
+    /// Explicit session identifiers must not be empty or whitespace-only; the
+    /// blank legacy owner is reachable only through [`Self::spawn`].
     pub fn spawn_for_session(&self, req: ExecRequest, session_id: &str) -> HermesResult<String> {
-        self.spawn_for_session_with_stdin(req, session_id, false)
+        validate_session_id(session_id)?;
+        self.spawn_for_session_internal(req, session_id, false)
     }
 
     /// Spawn a background shell process owned by `session_id`, optionally piping stdin.
+    ///
+    /// Explicit session identifiers must not be empty or whitespace-only; the
+    /// blank legacy owner is reachable only through [`Self::spawn`].
     pub fn spawn_for_session_with_stdin(
+        &self,
+        req: ExecRequest,
+        session_id: &str,
+        pipe_stdin: bool,
+    ) -> HermesResult<String> {
+        validate_session_id(session_id)?;
+        self.spawn_for_session_internal(req, session_id, pipe_stdin)
+    }
+
+    fn spawn_for_session_internal(
         &self,
         req: ExecRequest,
         session_id: &str,
@@ -341,7 +388,14 @@ impl BackgroundProcessRegistry {
         let snapshot = self.sync_snapshot.write().map_err(|_| {
             TerminalErr::Backend("background registry lock was unavailable during spawn".to_owned())
         })?;
-        enforce_running_cap(&snapshot, session_id)?;
+        {
+            let terminating = self.terminating.lock().map_err(|_| {
+                TerminalErr::Backend(
+                    "background terminating lock was unavailable during spawn".to_owned(),
+                )
+            })?;
+            enforce_running_cap(&snapshot, &terminating, session_id)?;
+        }
 
         let mut child = spawn_background_child(&command, &cwd, cwd_fd.as_ref(), &env, pipe_stdin)
             .inspect_err(|error| {
@@ -448,6 +502,7 @@ impl BackgroundProcessRegistry {
             command: spawned.command,
             started: spawned.started,
             timeout_secs: spawned.timeout_secs,
+            reap_grace: REAP_GRACE,
             max_output_bytes: spawned.max_output_bytes,
             secrets: spawned.secrets,
             sync_snapshot: Arc::clone(&self.sync_snapshot),
@@ -455,9 +510,12 @@ impl BackgroundProcessRegistry {
             session_sender,
             controls: Arc::clone(&self.controls),
             captures: Arc::clone(&self.captures),
+            terminating: Arc::clone(&self.terminating),
             completions: self.completions.clone(),
             control,
             capture,
+            #[cfg(test)]
+            force_initial_reap_timeout: false,
         };
         let child = spawned.child;
         let stdout = spawned.stdout;
@@ -502,7 +560,13 @@ impl BackgroundProcessRegistry {
     }
 
     /// List only processes owned by `session_id`, in start-time order.
+    ///
+    /// Explicit session identifiers must not be empty or whitespace-only. Blank
+    /// identifiers never see legacy or session-owned records.
     pub fn list_for_session(&self, session_id: &str) -> Vec<BackgroundProcessInfo> {
+        let Some(session_id) = explicit_session_id(session_id) else {
+            return Vec::new();
+        };
         let Ok(snapshot) = self.sync_snapshot.read() else {
             return Vec::new();
         };
@@ -520,7 +584,10 @@ impl BackgroundProcessRegistry {
     }
 
     /// Retrieve a process only when it belongs to `session_id`.
+    ///
+    /// Blank and whitespace-only identifiers never resolve a record.
     pub fn get_for_session(&self, id: &str, session_id: &str) -> Option<BackgroundProcessInfo> {
+        let session_id = explicit_session_id(session_id)?;
         let Ok(snapshot) = self.sync_snapshot.read() else {
             return None;
         };
@@ -766,20 +833,47 @@ impl BackgroundProcessRegistry {
     ///
     /// Returns `None` when the identifier is unknown or owned by another
     /// session, making cross-session probes indistinguishable from missing ids.
+    ///
+    /// A running job stays counted against the per-session and global running
+    /// caps until its child is actually reaped, so a tight spawn-and-close
+    /// loop cannot exceed either bound.
     pub fn close(&self, session_id: &str, job_id: &str) -> HermesResult<Option<ProcessClose>> {
-        let Some(info) = self.get_for_session(job_id, session_id) else {
+        let Some(session_id) = explicit_session_id(session_id) else {
             return Ok(None);
         };
-        let was_running = info.state == ProcessState::Running;
+        let (info, was_running) = {
+            let Ok(mut snapshot) = self.sync_snapshot.write() else {
+                return Ok(None);
+            };
+            let Some(info) = snapshot
+                .get(job_id)
+                .filter(|info| info.session_id == session_id)
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let was_running = info.state == ProcessState::Running;
+            snapshot.remove(job_id);
+            if was_running {
+                match self.terminating.lock() {
+                    Ok(mut terminating) => {
+                        terminating.insert(job_id.to_owned(), session_id.to_owned());
+                    }
+                    Err(poisoned) => {
+                        poisoned
+                            .into_inner()
+                            .insert(job_id.to_owned(), session_id.to_owned());
+                    }
+                }
+            }
+            prune_session_completions(&self.session_completions, &snapshot);
+            (info, was_running)
+        };
         let killed = if was_running {
             self.kill_running(job_id)?
         } else {
             false
         };
-        if let Ok(mut snapshot) = self.sync_snapshot.write() {
-            snapshot.remove(job_id);
-            prune_session_completions(&self.session_completions, &snapshot);
-        }
         if let Ok(mut controls) = self.controls.lock()
             && let Some(control) = controls.remove(job_id)
             && let Ok(mut stdin) = control.stdin.try_lock()
@@ -890,11 +984,15 @@ impl BackgroundProcessRegistry {
     }
 
     /// Subscribe to terminal-state completion events for `session_id` only.
+    ///
+    /// Blank and whitespace-only identifiers are routed to a private unused
+    /// channel, so they can never observe legacy or session-owned events.
     pub fn subscribe_for_session(
         &self,
         session_id: &str,
     ) -> broadcast::Receiver<ProcessCompletionEvent> {
-        completion_sender_for_session(&self.session_completions, session_id).subscribe()
+        let key = explicit_session_id(session_id).unwrap_or(INVALID_SESSION_CHANNEL);
+        completion_sender_for_session(&self.session_completions, key).subscribe()
     }
 
     /// Request termination of every live background process.
@@ -935,6 +1033,7 @@ fn is_finished(state: ProcessState) -> bool {
 
 fn enforce_running_cap(
     records: &BTreeMap<String, BackgroundProcessInfo>,
+    terminating: &TerminatingMap,
     session_id: &str,
 ) -> HermesResult<()> {
     let mut global_running = 0_usize;
@@ -945,6 +1044,12 @@ fn enforce_running_cap(
     {
         global_running = global_running.saturating_add(1);
         if info.session_id == session_id {
+            session_running = session_running.saturating_add(1);
+        }
+    }
+    for owner in terminating.values() {
+        global_running = global_running.saturating_add(1);
+        if owner == session_id {
             session_running = session_running.saturating_add(1);
         }
     }
@@ -963,32 +1068,82 @@ fn enforce_running_cap(
     Ok(())
 }
 
-/// Retain only the newest [`MAX_RETAINED_FINISHED`] completed records.
+/// Retain only the newest completed records under per-session and global caps.
+///
+/// Each session is trimmed to [`MAX_RETAINED_FINISHED_PER_SESSION`] first so a
+/// noisy session evicts its own oldest records. The global
+/// [`MAX_RETAINED_FINISHED`] bound is then enforced by evicting from the session
+/// with the most finished records, so a busy session cannot wipe out a quiet
+/// session's history.
 fn evict_finished_records(records: &mut BTreeMap<String, BackgroundProcessInfo>) {
-    let mut finished = records
-        .iter()
-        .filter(|(_, info)| is_finished(info.state))
-        .map(|(id, info)| {
-            (
+    let mut per_session = FinishedRecordsBySession::new();
+    for (id, info) in records.iter().filter(|(_, info)| is_finished(info.state)) {
+        per_session
+            .entry(info.session_id.clone())
+            .or_default()
+            .push((
                 info.finished_at.unwrap_or(info.started_at),
                 info.started_at,
                 id.clone(),
-            )
-        })
-        .collect::<Vec<_>>();
-    if finished.len() <= MAX_RETAINED_FINISHED {
-        return;
+            ));
     }
-    finished.sort_by(|left, right| {
-        left.0
-            .cmp(&right.0)
-            .then_with(|| left.1.cmp(&right.1))
-            .then_with(|| left.2.cmp(&right.2))
-    });
-    let excess = finished.len().saturating_sub(MAX_RETAINED_FINISHED);
-    for (_, _, id) in finished.into_iter().take(excess) {
+    for entries in per_session.values_mut() {
+        if entries.len() <= MAX_RETAINED_FINISHED_PER_SESSION {
+            continue;
+        }
+        entries.sort_by(compare_finished_records);
+        let excess = entries
+            .len()
+            .saturating_sub(MAX_RETAINED_FINISHED_PER_SESSION);
+        for (_, _, id) in entries.iter().take(excess) {
+            records.remove(id);
+        }
+    }
+
+    loop {
+        let mut by_session = FinishedRecordsBySession::new();
+        let mut total = 0_usize;
+        for (id, info) in records.iter().filter(|(_, info)| is_finished(info.state)) {
+            total = total.saturating_add(1);
+            by_session
+                .entry(info.session_id.clone())
+                .or_default()
+                .push((
+                    info.finished_at.unwrap_or(info.started_at),
+                    info.started_at,
+                    id.clone(),
+                ));
+        }
+        if total <= MAX_RETAINED_FINISHED {
+            break;
+        }
+        let Some((_session, mut entries)) =
+            by_session
+                .into_iter()
+                .max_by(|(left_session, left), (right_session, right)| {
+                    left.len()
+                        .cmp(&right.len())
+                        .then_with(|| right_session.cmp(left_session))
+                })
+        else {
+            break;
+        };
+        entries.sort_by(compare_finished_records);
+        let Some((_, _, id)) = entries.into_iter().next() else {
+            break;
+        };
         records.remove(&id);
     }
+}
+
+fn compare_finished_records(
+    left: &FinishedRecordKey,
+    right: &FinishedRecordKey,
+) -> std::cmp::Ordering {
+    left.0
+        .cmp(&right.0)
+        .then_with(|| left.1.cmp(&right.1))
+        .then_with(|| left.2.cmp(&right.2))
 }
 
 /// Completion event sender plus immutable context for one background process.
@@ -999,6 +1154,7 @@ struct MonitorContext {
     command: String,
     started: Instant,
     timeout_secs: u64,
+    reap_grace: Duration,
     max_output_bytes: usize,
     secrets: RedactScopes,
     sync_snapshot: Arc<StdRwLock<BTreeMap<String, BackgroundProcessInfo>>>,
@@ -1006,9 +1162,15 @@ struct MonitorContext {
     session_sender: broadcast::Sender<ProcessCompletionEvent>,
     controls: Arc<StdMutex<BTreeMap<String, Arc<KillControl>>>>,
     captures: Arc<StdMutex<CaptureMap>>,
+    terminating: Arc<StdMutex<TerminatingMap>>,
     completions: broadcast::Sender<ProcessCompletionEvent>,
     control: Arc<KillControl>,
     capture: Arc<StdMutex<JobCapture>>,
+    /// Test-only hook: report the initial reap as timed out without signalling
+    /// the child, so `monitor_process` hands a still-running child to the
+    /// deferred reaper.
+    #[cfg(test)]
+    force_initial_reap_timeout: bool,
 }
 
 struct SpawnedChild {
@@ -1153,17 +1315,9 @@ async fn monitor_process(
     let output_preview = char_preview(&redacted_combined, 1024);
     let output_tail = char_tail(&redacted_combined, 4096);
 
-    if let Ok(mut snapshot) = context.sync_snapshot.write() {
-        if let Some(info) = snapshot.get_mut(&context.id) {
-            info.state = state;
-            info.finished_at = finished_at;
-            info.output_preview.clone_from(&output_preview);
-        }
-        evict_finished_records(&mut snapshot);
-        prune_captures(&context.captures, &snapshot);
-        prune_session_completions(&context.session_completions, &snapshot);
+    if reaped {
+        sync_control_removal(&context.controls, &context.id);
     }
-    sync_control_removal(&context.controls, &context.id);
 
     tracing::debug!(
         process_id = %context.id,
@@ -1174,21 +1328,69 @@ async fn monitor_process(
     );
 
     let event = ProcessCompletionEvent {
-        id: context.id,
-        session_id: context.session_id,
-        command: context.command,
+        id: context.id.clone(),
+        session_id: context.session_id.clone(),
+        command: context.command.clone(),
         state,
         duration_ms,
         output_tail,
     };
-    let _ = context.completions.send(event.clone());
-    let _ = context.session_sender.send(event);
+    let mut snapshot = match context.sync_snapshot.write() {
+        Ok(snapshot) => snapshot,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(info) = snapshot.get_mut(&context.id) {
+        info.state = state;
+        info.finished_at = finished_at;
+        info.output_preview.clone_from(&output_preview);
+    }
+    let still_registered = snapshot.contains_key(&context.id);
+    evict_finished_records(&mut snapshot);
+    prune_captures(&context.captures, &snapshot);
+    prune_session_completions(&context.session_completions, &snapshot);
+    // The snapshot write guard is still held, so the record's state change and
+    // the terminating charge switch atomically for any concurrent spawn.
+    if reaped {
+        update_terminating_charge(&context.terminating, &context.id, None);
+    } else {
+        update_terminating_charge(
+            &context.terminating,
+            &context.id,
+            Some(context.session_id.as_str()),
+        );
+    }
+    if still_registered {
+        let _ = context.completions.send(event.clone());
+        let _ = context.session_sender.send(event);
+    }
+    drop(snapshot);
+
+    if !reaped {
+        // Reader tasks have been drained above, so the guard only carries the
+        // group-kill duty for the still-unreaped child.
+        tokio::spawn(reap_unreaped_child(
+            child,
+            cleanup,
+            DeferredReap {
+                id: context.id.clone(),
+                pgid: context.pgid,
+                control: Arc::clone(&context.control),
+                controls: Arc::clone(&context.controls),
+                terminating: Arc::clone(&context.terminating),
+            },
+            std::iter::empty(),
+        ));
+    }
 }
 
 async fn wait_for_terminal_state(
     child: &mut Child,
     context: &MonitorContext,
 ) -> (ProcessState, bool) {
+    #[cfg(test)]
+    let force_initial_reap_timeout = context.force_initial_reap_timeout;
+    #[cfg(not(test))]
+    let force_initial_reap_timeout = false;
     let outcome = wait_for_child(child, context.pgid, &context.control, context.timeout_secs).await;
     match outcome {
         WaitOutcome::Exited(result) => match result {
@@ -1217,17 +1419,40 @@ async fn wait_for_terminal_state(
                         "failed to clean up background process after wait error"
                     );
                 }
-                let reaped =
-                    child.id().is_none() || reap_child(child, &context.id, &context.secrets).await;
+                let reaped = child.id().is_none()
+                    || reap_child(
+                        child,
+                        &context.id,
+                        &context.secrets,
+                        context.reap_grace,
+                        force_initial_reap_timeout,
+                    )
+                    .await;
                 (ProcessState::Exited { exit_code: -1 }, reaped)
             }
         },
         WaitOutcome::KillRequested => {
-            let reaped = terminate_child(child, &context.id, context.pgid, &context.secrets).await;
+            let reaped = terminate_child(
+                child,
+                &context.id,
+                context.pgid,
+                &context.secrets,
+                context.reap_grace,
+                force_initial_reap_timeout,
+            )
+            .await;
             (ProcessState::Killed, reaped)
         }
         WaitOutcome::Deadline => {
-            let reaped = terminate_child(child, &context.id, context.pgid, &context.secrets).await;
+            let reaped = terminate_child(
+                child,
+                &context.id,
+                context.pgid,
+                &context.secrets,
+                context.reap_grace,
+                force_initial_reap_timeout,
+            )
+            .await;
             let state = if context.control.kill_requested.load(Ordering::SeqCst) {
                 ProcessState::Killed
             } else {
@@ -1263,21 +1488,46 @@ async fn terminate_child(
     process_id: &str,
     pgid: Option<u32>,
     secrets: &RedactScopes,
+    reap_grace: Duration,
+    force_initial_reap_timeout: bool,
 ) -> bool {
-    let live_pgid = child.id().filter(|&id| pgid == Some(id));
-    kill_optional_process_group(live_pgid);
-    if let Err(error) = child.start_kill() {
-        tracing::debug!(
-            process_id = %process_id,
-            error = %secrets.redact(&error.to_string()),
-            "failed to signal background process"
-        );
+    if !force_initial_reap_timeout {
+        let live_pgid = child.id().filter(|&id| pgid == Some(id));
+        kill_optional_process_group(live_pgid);
+        if let Err(error) = child.start_kill() {
+            tracing::debug!(
+                process_id = %process_id,
+                error = %secrets.redact(&error.to_string()),
+                "failed to signal background process"
+            );
+        }
     }
-    child.id().is_none() || reap_child(child, process_id, secrets).await
+    child.id().is_none()
+        || reap_child(
+            child,
+            process_id,
+            secrets,
+            reap_grace,
+            force_initial_reap_timeout,
+        )
+        .await
 }
 
-async fn reap_child(child: &mut Child, process_id: &str, secrets: &RedactScopes) -> bool {
-    match tokio::time::timeout(REAP_GRACE, child.wait()).await {
+async fn reap_child(
+    child: &mut Child,
+    process_id: &str,
+    secrets: &RedactScopes,
+    reap_grace: Duration,
+    force_initial_reap_timeout: bool,
+) -> bool {
+    if force_initial_reap_timeout {
+        tracing::debug!(
+            process_id = %process_id,
+            "forced initial reap timeout left the background process running"
+        );
+        return false;
+    }
+    match tokio::time::timeout(reap_grace, child.wait()).await {
         Ok(Ok(_)) => true,
         Ok(Err(error)) => {
             tracing::debug!(
@@ -1295,6 +1545,115 @@ async fn reap_child(child: &mut Child, process_id: &str, secrets: &RedactScopes)
             false
         }
     }
+}
+
+/// Return whether a wait failure proves the child is already gone.
+///
+/// `ECHILD` is the only wait failure that confirms the exit. Transient
+/// registration failures leave the child live, so its registry charge must be
+/// retained.
+fn wait_error_confirms_child_gone(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Return whether a failed deferred wait proves the child is gone.
+///
+/// The child is only released when its wait failed with `ECHILD`, its handle no
+/// longer carries a pid, or a direct `try_wait` observes the exit. Any other
+/// failure leaves the child live and charged.
+fn deferred_wait_confirms_child_gone(child: &mut Child, error: &std::io::Error) -> bool {
+    child.id().is_none()
+        || wait_error_confirms_child_gone(error)
+        || match child.try_wait() {
+            Ok(Some(_)) => true,
+            Err(try_error) => wait_error_confirms_child_gone(&try_error),
+            Ok(None) => false,
+        }
+}
+
+/// Registry ownership retained by a deferred reaper until the child's exit is
+/// observed.
+struct DeferredReap {
+    id: String,
+    pgid: Option<u32>,
+    control: Arc<KillControl>,
+    controls: Arc<StdMutex<BTreeMap<String, Arc<KillControl>>>>,
+    terminating: Arc<StdMutex<TerminatingMap>>,
+}
+
+/// Keep a child that survived termination charged against the running caps
+/// until its exit is actually observed, then release every registry handle.
+///
+/// `monitor_process` hands the still-unreaped child over instead of dropping
+/// it, so per-session and global capacity is only freed once the operating
+/// system confirms the exit. The loop re-signals the process group every
+/// `REAP_RESIGNAL_INTERVAL`; a wait error releases the charge only when it
+/// proves the child is gone.
+///
+/// `scripted_wait_errors` is empty in production; unit tests use it to model
+/// transient registration failures without synthesizing a [`Child`].
+async fn reap_unreaped_child(
+    mut child: Child,
+    mut cleanup: ChildCleanupGuard,
+    reap: DeferredReap,
+    mut scripted_wait_errors: impl Iterator<Item = std::io::Error>,
+) {
+    let DeferredReap {
+        id,
+        pgid,
+        control,
+        controls,
+        terminating,
+    } = reap;
+    let mut wait_error_logged = false;
+    loop {
+        let resolved = match scripted_wait_errors.next() {
+            Some(error) => Some(Err(error)),
+            None => tokio::time::timeout(REAP_RESIGNAL_INTERVAL, child.wait())
+                .await
+                .ok(),
+        };
+        let Some(resolved) = resolved else {
+            kill_optional_process_group(pgid);
+            continue;
+        };
+        match resolved {
+            Ok(_) => break,
+            Err(error) => {
+                if deferred_wait_confirms_child_gone(&mut child, &error) {
+                    tracing::debug!(
+                        process_id = %id,
+                        error = %error,
+                        "deferred reap wait confirmed the background process exited"
+                    );
+                    break;
+                }
+                if !wait_error_logged {
+                    wait_error_logged = true;
+                    tracing::debug!(
+                        process_id = %id,
+                        error = %error,
+                        "deferred reap wait did not confirm the background process exited; retaining its charge"
+                    );
+                }
+                kill_optional_process_group(pgid);
+                let _ = child.start_kill();
+                tokio::time::sleep(REAP_RESIGNAL_INTERVAL).await;
+            }
+        }
+    }
+    control.mark_reaped();
+    cleanup.child_reaped();
+    sync_control_removal(&controls, &id);
+    update_terminating_charge(&terminating, &id, None);
 }
 
 fn combine_output(stdout: &str, stderr: &str) -> String {
@@ -1320,10 +1679,57 @@ fn sync_control_removal(controls: &StdMutex<BTreeMap<String, Arc<KillControl>>>,
     }
 }
 
+/// Charge a job against the per-session and global running caps (`Some`) or
+/// release the charge once the child's exit has been observed (`None`).
+fn update_terminating_charge(
+    terminating: &Arc<StdMutex<TerminatingMap>>,
+    id: &str,
+    owner: Option<&str>,
+) {
+    let mut guard = match terminating.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match owner {
+        Some(session_id) => {
+            guard.insert(id.to_owned(), session_id.to_owned());
+        }
+        None => {
+            guard.remove(id);
+        }
+    }
+}
+
 fn not_found_error(job_id: &str) -> TerminalErr {
     TerminalErr::InvalidRequest(format!(
         "background process '{job_id}' was not found for this session"
     ))
+}
+
+/// Return `true` for an explicit, non-blank session identifier.
+///
+/// The blank legacy owner and the private invalid-subscription key are reserved
+/// and can never be addressed through a session-scoped helper.
+fn explicit_session_id(session_id: &str) -> Option<&str> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty()
+        || session_id == LEGACY_SESSION_ID
+        || session_id == INVALID_SESSION_CHANNEL
+    {
+        return None;
+    }
+    Some(session_id)
+}
+
+/// Reject blank explicit session identifiers with a caller-visible error.
+fn validate_session_id(session_id: &str) -> HermesResult<()> {
+    if explicit_session_id(session_id).is_none() {
+        return Err(TerminalErr::InvalidRequest(
+            "background session id must not be empty or whitespace-only".to_owned(),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn exit_code(state: ProcessState) -> Option<i32> {
@@ -1713,21 +2119,34 @@ fn cleanup_failed_spawn(child: &mut Child, pgid: Option<u32>) {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
 
     use tempfile::tempdir;
     use time::OffsetDateTime;
+    use tokio::sync::{Mutex, Notify};
 
     use super::{
-        BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS, MAX_RETAINED_FINISHED,
-        MAX_TIMEOUT_SECS, evict_finished_records,
+        BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS, DeferredReap, KillControl,
+        LEGACY_SESSION_ID, MAX_CONCURRENT_RUNNING, MAX_CONCURRENT_RUNNING_PER_SESSION,
+        MAX_RETAINED_FINISHED, MAX_RETAINED_FINISHED_PER_SESSION, MAX_TIMEOUT_SECS,
+        completion_sender_for_session, evict_finished_records, reap_unreaped_child,
+        update_terminating_charge,
     };
-    use crate::types::{BackgroundProcessInfo, ExecRequest, ProcessState};
+    #[cfg(unix)]
+    use super::{deferred_wait_confirms_child_gone, wait_error_confirms_child_gone};
+    use crate::local::ChildCleanupGuard;
+    use crate::types::{BackgroundProcessInfo, ExecRequest, ProcessCompletionEvent, ProcessState};
 
-    fn finished_info(id: &str, started_at: OffsetDateTime) -> BackgroundProcessInfo {
+    fn finished_info_for_session(
+        id: &str,
+        session_id: &str,
+        started_at: OffsetDateTime,
+    ) -> BackgroundProcessInfo {
         BackgroundProcessInfo {
             id: id.to_owned(),
-            session_id: "history-test".to_owned(),
+            session_id: session_id.to_owned(),
             command: "true".to_owned(),
             cwd: PathBuf::from("/tmp"),
             state: ProcessState::Exited { exit_code: 0 },
@@ -1737,8 +2156,22 @@ mod tests {
         }
     }
 
+    fn finished_info(id: &str, started_at: OffsetDateTime) -> BackgroundProcessInfo {
+        finished_info_for_session(id, "history-test", started_at)
+    }
+
+    async fn wait_for_terminating_empty(registry: &BackgroundProcessRegistry) {
+        for _ in 0..500 {
+            if registry.terminating.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("background jobs did not finish terminating");
+    }
+
     #[test]
-    fn finished_history_evicts_oldest_records_and_keeps_running_processes() {
+    fn finished_history_evicts_oldest_session_records_and_keeps_running_processes() {
         let mut records = BTreeMap::new();
         let running_started = OffsetDateTime::now_utc() - time::Duration::hours(1);
         records.insert(
@@ -1755,7 +2188,7 @@ mod tests {
             },
         );
         let base_started = OffsetDateTime::now_utc();
-        for index in 0..MAX_RETAINED_FINISHED + 3 {
+        for index in 0..MAX_RETAINED_FINISHED_PER_SESSION + 3 {
             let id = format!("finished-{index:03}");
             let offset = i64::try_from(index).unwrap();
             let started_at = base_started + time::Duration::milliseconds(offset);
@@ -1764,14 +2197,79 @@ mod tests {
 
         evict_finished_records(&mut records);
 
-        assert_eq!(records.len(), MAX_RETAINED_FINISHED + 1);
+        assert_eq!(records.len(), MAX_RETAINED_FINISHED_PER_SESSION + 1);
         assert!(records.contains_key("running-oldest"));
         assert!(!records.contains_key("finished-000"));
         assert!(!records.contains_key("finished-001"));
         assert!(!records.contains_key("finished-002"));
         assert!(records.contains_key("finished-003"));
-        let newest = format!("finished-{:03}", MAX_RETAINED_FINISHED + 2);
+        let newest = format!("finished-{:03}", MAX_RETAINED_FINISHED_PER_SESSION + 2);
         assert!(records.contains_key(&newest));
+    }
+
+    #[test]
+    fn noisy_session_history_does_not_evict_quiet_session_records() {
+        let mut records = BTreeMap::new();
+        let base_started = OffsetDateTime::now_utc();
+        for index in 0..40 {
+            let id = format!("noisy-{index:03}");
+            let offset = i64::from(index);
+            let started_at = base_started + time::Duration::milliseconds(offset);
+            records.insert(
+                id.clone(),
+                finished_info_for_session(&id, "noisy-session", started_at),
+            );
+        }
+        records.insert(
+            "quiet-001".to_owned(),
+            finished_info_for_session("quiet-001", "quiet-session", base_started),
+        );
+
+        evict_finished_records(&mut records);
+
+        assert!(records.contains_key("quiet-001"));
+        assert_eq!(
+            records
+                .values()
+                .filter(|info| info.session_id == "noisy-session")
+                .count(),
+            MAX_RETAINED_FINISHED_PER_SESSION
+        );
+        assert_eq!(records.len(), MAX_RETAINED_FINISHED_PER_SESSION + 1);
+    }
+
+    #[test]
+    fn global_history_cap_evicts_from_the_noisiest_session() {
+        let mut records = BTreeMap::new();
+        let base_started = OffsetDateTime::now_utc();
+        for session in 0..5 {
+            for index in 0..MAX_RETAINED_FINISHED_PER_SESSION {
+                let id = format!("noisy-{session}-{index:03}");
+                let offset =
+                    i64::try_from(session * MAX_RETAINED_FINISHED_PER_SESSION + index).unwrap();
+                let started_at = base_started + time::Duration::milliseconds(offset);
+                records.insert(
+                    id.clone(),
+                    finished_info_for_session(&id, &format!("noisy-session-{session}"), started_at),
+                );
+            }
+        }
+        records.insert(
+            "quiet-001".to_owned(),
+            finished_info_for_session("quiet-001", "quiet-session", base_started),
+        );
+
+        evict_finished_records(&mut records);
+
+        assert_eq!(records.len(), MAX_RETAINED_FINISHED);
+        assert!(records.contains_key("quiet-001"));
+        assert_eq!(
+            records
+                .values()
+                .filter(|info| info.session_id.starts_with("noisy-session-"))
+                .count(),
+            MAX_RETAINED_FINISHED - 1
+        );
     }
 
     #[tokio::test]
@@ -2166,17 +2664,18 @@ mod tests {
     async fn rapid_spawn_and_close_leaves_no_stale_registry_entries() {
         let directory = tempdir().unwrap();
         let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
-        for index in 0..16 {
+        for index in 0..MAX_CONCURRENT_RUNNING {
+            let session = format!("rapid-session-{index}");
             let id = registry
                 .spawn_for_session(
                     ExecRequest {
                         command: "sleep 30".to_owned(),
                         ..ExecRequest::default()
                     },
-                    "rapid-session",
+                    &session,
                 )
                 .unwrap();
-            let closed = registry.close("rapid-session", &id).unwrap();
+            let closed = registry.close(&session, &id).unwrap();
             assert!(closed.is_some(), "close missed spawn {index}");
 
             let snapshot = registry.sync_snapshot.read().unwrap();
@@ -2186,17 +2685,574 @@ mod tests {
             );
             drop(snapshot);
             assert!(registry.captures.lock().unwrap().is_empty());
-            assert_eq!(registry.list_for_session("rapid-session"), Vec::new());
-            assert!(registry.get_for_session(&id, "rapid-session").is_none());
+            assert_eq!(registry.list_for_session(&session), Vec::new());
+            assert!(registry.get_for_session(&id, &session).is_none());
             assert_eq!(registry.list(), Vec::new());
             assert_eq!(registry.list_json().unwrap(), "[]");
         }
+        wait_for_terminating_empty(&registry).await;
+    }
+
+    #[tokio::test]
+    async fn close_keeps_unreaped_processes_counted_against_the_session_cap() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        for _ in 0..MAX_CONCURRENT_RUNNING_PER_SESSION {
+            let id = registry
+                .spawn_for_session(
+                    ExecRequest {
+                        command: "sleep 30".to_owned(),
+                        ..ExecRequest::default()
+                    },
+                    "terminating-session",
+                )
+                .unwrap();
+            assert!(
+                registry
+                    .close("terminating-session", &id)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let error = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf should-not-run".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "terminating-session",
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("session background process limit"),
+            "{error}"
+        );
+        wait_for_terminating_empty(&registry).await;
+    }
+
+    #[tokio::test]
+    async fn unreaped_terminating_entries_block_session_and_global_caps_until_cleared() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+
+        // Deferred charges for jobs whose monitor reached a terminal state
+        // without reaping keep counting against the owning session's cap.
+        {
+            let mut terminating = registry.terminating.lock().unwrap();
+            for index in 0..MAX_CONCURRENT_RUNNING_PER_SESSION {
+                terminating.insert(format!("unreaped-{index}"), "unreaped-session".to_owned());
+            }
+        }
+        let error = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf should-not-run".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "unreaped-session",
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("session background process limit"),
+            "{error}"
+        );
+
+        // Growing the deferred charges to the global cap blocks every session.
+        {
+            let mut terminating = registry.terminating.lock().unwrap();
+            for index in 0..(MAX_CONCURRENT_RUNNING - MAX_CONCURRENT_RUNNING_PER_SESSION) {
+                terminating.insert(format!("global-{index}"), format!("global-session-{index}"));
+            }
+        }
+        let error = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf should-not-run".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "fresh-session",
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("background process limit"),
+            "{error}"
+        );
+        assert!(
+            !error
+                .to_string()
+                .contains("session background process limit"),
+            "{error}"
+        );
+
+        // Once every deferred reaper observes the exit and clears its entry,
+        // the caps release again.
+        registry.terminating.lock().unwrap().clear();
+        let id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf ok".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "unreaped-session",
+            )
+            .unwrap();
+        assert!(registry.close("unreaped-session", &id).unwrap().is_some());
+        wait_for_terminating_empty(&registry).await;
+    }
+
+    #[tokio::test]
+    async fn deferred_reaper_releases_unreaped_charge_after_child_exit() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 0.2")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pgid = child.id();
+        let control = Arc::new(KillControl {
+            notify: Notify::new(),
+            kill_requested: AtomicBool::new(false),
+            pgid: StdMutex::new(pgid),
+            stdin: Mutex::new(None),
+            stdin_piped: false,
+        });
+        registry
+            .controls
+            .lock()
+            .unwrap()
+            .insert("unreaped-job".to_owned(), Arc::clone(&control));
+        update_terminating_charge(
+            &registry.terminating,
+            "unreaped-job",
+            Some("reaper-session"),
+        );
+
+        reap_unreaped_child(
+            child,
+            ChildCleanupGuard::new(pgid),
+            DeferredReap {
+                id: "unreaped-job".to_owned(),
+                pgid,
+                control: Arc::clone(&control),
+                controls: Arc::clone(&registry.controls),
+                terminating: Arc::clone(&registry.terminating),
+            },
+            std::iter::empty(),
+        )
+        .await;
+
+        assert!(
+            registry
+                .terminating
+                .lock()
+                .unwrap()
+                .get("unreaped-job")
+                .is_none(),
+            "terminating charge outlived the deferred reap"
+        );
+        assert!(
+            registry
+                .controls
+                .lock()
+                .unwrap()
+                .get("unreaped-job")
+                .is_none(),
+            "kill control outlived the deferred reap"
+        );
+        assert!(
+            control.pgid.lock().unwrap().is_none(),
+            "kill control was not marked reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    fn register_running_snapshot(
+        registry: &BackgroundProcessRegistry,
+        id: &str,
+        session_id: &str,
+        cwd: &std::path::Path,
+    ) {
+        registry.sync_snapshot.write().unwrap().insert(
+            id.to_owned(),
+            BackgroundProcessInfo {
+                id: id.to_owned(),
+                session_id: session_id.to_owned(),
+                command: "sleep 30".to_owned(),
+                cwd: cwd.to_path_buf(),
+                state: ProcessState::Running,
+                started_at: OffsetDateTime::now_utc(),
+                finished_at: None,
+                output_preview: String::new(),
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    fn monitor_context_for_test(
+        registry: &BackgroundProcessRegistry,
+        secrets: &crate::local::RedactScopes,
+        id: &str,
+        session_id: &str,
+        pgid: Option<u32>,
+        control: &Arc<KillControl>,
+        force_initial_reap_timeout: bool,
+    ) -> super::MonitorContext {
+        super::MonitorContext {
+            id: id.to_owned(),
+            session_id: session_id.to_owned(),
+            pgid,
+            command: "sleep 30".to_owned(),
+            started: std::time::Instant::now(),
+            timeout_secs: DEFAULT_BG_TIMEOUT_SECS,
+            reap_grace: Duration::from_millis(10),
+            max_output_bytes: super::DEFAULT_MAX_OUTPUT_BYTES,
+            secrets: secrets.clone(),
+            sync_snapshot: Arc::clone(&registry.sync_snapshot),
+            session_completions: Arc::clone(&registry.session_completions),
+            session_sender: completion_sender_for_session(
+                &registry.session_completions,
+                session_id,
+            ),
+            controls: Arc::clone(&registry.controls),
+            captures: Arc::clone(&registry.captures),
+            terminating: Arc::clone(&registry.terminating),
+            completions: registry.completions.clone(),
+            control: Arc::clone(control),
+            capture: Arc::new(StdMutex::new(super::JobCapture::new(
+                secrets.clone(),
+                super::CAPTURE_MAX_BYTES,
+            ))),
+            force_initial_reap_timeout,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_deferred_release(registry: &BackgroundProcessRegistry, id: &str) {
+        let released = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let charged = registry.terminating.lock().unwrap().contains_key(id);
+                let controlled = registry.controls.lock().unwrap().contains_key(id);
+                if !charged && !controlled {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "the deferred reaper did not release the charge after the child exited"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_error_confirms_child_gone_only_for_echild() {
+        use rustix::io::Errno;
+
+        assert!(wait_error_confirms_child_gone(
+            &std::io::Error::from_raw_os_error(Errno::CHILD.raw_os_error())
+        ));
+        for code in [Errno::IO, Errno::INVAL, Errno::AGAIN] {
+            let error = std::io::Error::from_raw_os_error(code.raw_os_error());
+            assert!(
+                !wait_error_confirms_child_gone(&error),
+                "{code:?} was treated as a confirmed child exit"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deferred_wait_error_confirms_exit_only_for_a_gone_child() {
+        use rustix::io::Errno;
+
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let transient = std::io::Error::from_raw_os_error(Errno::IO.raw_os_error());
+        assert!(
+            !deferred_wait_confirms_child_gone(&mut child, &transient),
+            "a transient wait failure was treated as a confirmed child exit"
+        );
+        let reaped = std::io::Error::from_raw_os_error(Errno::CHILD.raw_os_error());
+        assert!(
+            deferred_wait_confirms_child_gone(&mut child, &reaped),
+            "ECHILD did not confirm an already-gone child"
+        );
+        child.kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deferred_reaper_keeps_the_charge_for_unverified_wait_errors() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let id = "unverified-wait-job";
+        let session_id = "unverified-wait-session";
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pgid = child.id();
+        let control = Arc::new(KillControl {
+            notify: Notify::new(),
+            kill_requested: AtomicBool::new(false),
+            pgid: StdMutex::new(pgid),
+            stdin: Mutex::new(None),
+            stdin_piped: false,
+        });
+        registry
+            .controls
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), Arc::clone(&control));
+        update_terminating_charge(&registry.terminating, id, Some(session_id));
+
+        let reaper = tokio::spawn(reap_unreaped_child(
+            child,
+            ChildCleanupGuard::new(pgid),
+            DeferredReap {
+                id: id.to_owned(),
+                pgid,
+                control: Arc::clone(&control),
+                controls: Arc::clone(&registry.controls),
+                terminating: Arc::clone(&registry.terminating),
+            },
+            std::iter::once(std::io::Error::from_raw_os_error(
+                rustix::io::Errno::IO.raw_os_error(),
+            )),
+        ));
+
+        // The scripted failure cannot confirm the exit, so the reaper keeps
+        // both the live child and its charge.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            registry
+                .terminating
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(String::as_str),
+            Some(session_id),
+            "an unverified wait error released the terminating charge"
+        );
+        assert!(
+            registry.controls.lock().unwrap().contains_key(id),
+            "an unverified wait error released the kill control"
+        );
+        assert!(
+            control.pgid.lock().unwrap().is_some(),
+            "an unverified wait error marked the control reaped"
+        );
+
+        reaper.abort();
+        let _ = reaper.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monitor_process_hands_a_live_child_to_the_deferred_reaper() {
+        use std::process::Stdio;
+
+        use super::{enforce_running_cap, monitor_process};
+        use crate::local::RedactScopes;
+        use crate::process_group::kill_optional_process_group;
+
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let session_id = "handoff-session";
+        let id = "handoff-job";
+        let secrets = RedactScopes::default();
+
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pgid = child.id();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+
+        let control = Arc::new(KillControl {
+            notify: Notify::new(),
+            kill_requested: AtomicBool::new(true),
+            pgid: StdMutex::new(pgid),
+            stdin: Mutex::new(None),
+            stdin_piped: false,
+        });
+        registry
+            .controls
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), Arc::clone(&control));
+        register_running_snapshot(&registry, id, session_id, directory.path());
+
+        // The stored notification wins the wait, and the forced initial reap
+        // timeout leaves the child running so it is genuinely alive at handoff.
+        let context =
+            monitor_context_for_test(&registry, &secrets, id, session_id, pgid, &control, true);
+        control.notify.notify_one();
+        monitor_process(child, stdout, stderr, context).await;
+
+        assert_eq!(
+            registry
+                .terminating
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(String::as_str),
+            Some(session_id),
+            "the live child was not charged while the deferred reaper owned it"
+        );
+        assert!(
+            registry.controls.lock().unwrap().contains_key(id),
+            "the kill control was released before the child exited"
+        );
+        assert!(
+            control.pgid.lock().unwrap().is_some(),
+            "the kill control was marked reaped before the child exited"
+        );
+        assert_eq!(
+            registry
+                .sync_snapshot
+                .read()
+                .unwrap()
+                .get(id)
+                .map(|info| info.state),
+            Some(ProcessState::Killed)
+        );
+
+        // The deferred charge still counts against the per-session cap.
+        let mut charged = registry.terminating.lock().unwrap().clone();
+        for index in 0..(MAX_CONCURRENT_RUNNING_PER_SESSION - 1) {
+            charged.insert(format!("cap-charge-{index}"), session_id.to_owned());
+        }
+        let error = enforce_running_cap(&BTreeMap::new(), &charged, session_id).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("session background process limit"),
+            "{error}"
+        );
+
+        // Releasing the child lets the deferred reaper observe the exit and
+        // retire both registry handles.
+        kill_optional_process_group(pgid);
+        wait_for_deferred_release(&registry, id).await;
+        assert!(
+            control.pgid.lock().unwrap().is_none(),
+            "the deferred reaper did not mark the kill control reaped"
+        );
+        assert!(
+            !registry.terminating.lock().unwrap().contains_key(id),
+            "the terminating charge outlived the deferred reap"
+        );
+        assert!(
+            !registry.controls.lock().unwrap().contains_key(id),
+            "the kill control outlived the deferred reap"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_suppresses_completion_events_for_removed_jobs() {
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let mut global = registry.subscribe();
+        let mut session = registry.subscribe_for_session("closed-session");
+        let id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "sleep 30".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "closed-session",
+            )
+            .unwrap();
+        assert!(registry.close("closed-session", &id).unwrap().is_some());
+        wait_for_terminating_empty(&registry).await;
+
+        assert!(matches!(global.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(session.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn blank_session_ids_are_rejected_and_cannot_read_legacy_or_scoped_records() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let legacy_id = registry
+            .spawn(ExecRequest {
+                command: "sleep 30".to_owned(),
+                ..ExecRequest::default()
+            })
+            .unwrap();
+        let scoped_id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "sleep 30".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "scoped-session",
+            )
+            .unwrap();
+
+        for blank in ["", "   ", "\t\n"] {
+            let error = registry
+                .spawn_for_session(
+                    ExecRequest {
+                        command: "printf should-not-run".to_owned(),
+                        ..ExecRequest::default()
+                    },
+                    blank,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("session id"), "{error}");
+            assert_eq!(registry.list_for_session(blank), Vec::new());
+            assert!(registry.get_for_session(&legacy_id, blank).is_none());
+            assert!(registry.get_for_session(&scoped_id, blank).is_none());
+            assert!(!registry.kill_for_session(&legacy_id, blank).unwrap());
+            assert!(registry.close(blank, &legacy_id).unwrap().is_none());
+        }
+
+        assert!(registry.get(&legacy_id).is_some());
+        assert_eq!(registry.list_for_session("scoped-session").len(), 1);
+
+        let mut blank = registry.subscribe_for_session("");
+        let legacy_sender =
+            completion_sender_for_session(&registry.session_completions, LEGACY_SESSION_ID);
+        let _ = legacy_sender.send(ProcessCompletionEvent {
+            id: legacy_id.clone(),
+            session_id: String::new(),
+            command: "true".to_owned(),
+            state: ProcessState::Killed,
+            duration_ms: 0,
+            output_tail: String::new(),
+        });
+        assert!(blank.try_recv().is_err());
+
+        let _ = registry.kill(&legacy_id);
+        let _ = registry.kill_for_session(&scoped_id, "scoped-session");
+        wait_for_terminating_empty(&registry).await;
     }
 
     #[test]
     fn background_missing_cwd_error_redacts_registry_and_request_secrets() {
-        use std::sync::Arc;
-
         use hermes_core::SecretScope;
 
         let directory = tempdir().unwrap();

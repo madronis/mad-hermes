@@ -820,7 +820,7 @@ impl RedactingStream {
             if self.in_redacted_token {
                 let Some(delim) = sub
                     .iter()
-                    .position(|byte| byte.is_ascii_whitespace() || matches!(*byte, b'\'' | b'"'))
+                    .position(|byte| is_redacted_token_delimiter(*byte))
                 else {
                     continue;
                 };
@@ -952,6 +952,15 @@ impl RedactingStream {
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|win| win == needle)
+}
+
+/// Return whether a byte ends a redacted run so following text can be emitted.
+fn is_redacted_token_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b'\'' | b'"' | b',' | b';' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>'
+        )
 }
 
 fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1219,6 +1228,113 @@ mod tests {
             stdout.replace(TRUNCATION_MARKER, "").len()
                 + stderr.replace(TRUNCATION_MARKER, "").len()
                 <= 14
+        );
+    }
+
+    #[test]
+    fn redacting_stream_preserves_benign_text_after_chunked_redacted_token() {
+        let filler = "A".repeat(21_000);
+        let token = format!("sk-{}", "x".repeat(12_000));
+        let first = format!("{filler}{token}");
+        let mut stream = RedactingStream::new(RedactScopes::default());
+        let mut out = String::new();
+        stream.push(first.as_bytes(), |part| {
+            out.push_str(part);
+            true
+        });
+        stream.push(b",BENIGN-MARKER\n", |part| {
+            out.push_str(part);
+            true
+        });
+        stream.finish(|part| out.push_str(part));
+
+        assert!(out.contains(",BENIGN-MARKER"), "{out:?}");
+        assert!(out.contains("[REDACTED]"), "{out:?}");
+        assert!(!out.contains("sk-"), "leaked token prefix in {out:?}");
+        assert!(
+            !out.contains(&"x".repeat(64)),
+            "leaked token body in {out:?}"
+        );
+    }
+
+    #[test]
+    fn redacting_stream_continuations_never_emit_raw_secret_tails() {
+        // `password=` followed by a 40 KiB unbroken value: the forced overflow
+        // flush must keep the whole redacted form and never re-emit the value
+        // without its syntactic prefix.
+        let mut assignment = RedactingStream::new(RedactScopes::default());
+        let mut assignment_out = String::new();
+        let assignment_payload = format!("password={}\nbenign after", "V".repeat(40 * 1024));
+        assignment.push(assignment_payload.as_bytes(), |part| {
+            assignment_out.push_str(part);
+            true
+        });
+        assignment.finish(|part| assignment_out.push_str(part));
+        assert!(
+            assignment_out.contains("password=[REDACTED]"),
+            "{assignment_out:?}"
+        );
+        assert!(
+            assignment_out.contains("benign after"),
+            "{assignment_out:?}"
+        );
+        assert!(
+            !assignment_out.contains(&"V".repeat(8)),
+            "leaked assignment value in {assignment_out:?}"
+        );
+
+        // `Authorization: Bearer ` followed by a 40 KiB unbroken token.
+        let mut bearer = RedactingStream::new(RedactScopes::default());
+        let mut bearer_out = String::new();
+        let bearer_payload = format!(
+            "Authorization: Bearer {} trailing_ok",
+            "q".repeat(40 * 1024)
+        );
+        bearer.push(bearer_payload.as_bytes(), |part| {
+            bearer_out.push_str(part);
+            true
+        });
+        bearer.finish(|part| bearer_out.push_str(part));
+        assert!(bearer_out.contains("[REDACTED]"), "{bearer_out:?}");
+        assert!(bearer_out.contains("trailing_ok"), "{bearer_out:?}");
+        assert!(
+            !bearer_out.contains(&"q".repeat(8)),
+            "leaked bearer token in {bearer_out:?}"
+        );
+
+        // `Authorization: Basic ` followed by a 40 KiB unbroken credential.
+        let mut basic = RedactingStream::new(RedactScopes::default());
+        let mut basic_out = String::new();
+        let basic_payload = format!(
+            "Authorization: Basic {} trailing_basic",
+            "Q".repeat(40 * 1024)
+        );
+        basic.push(basic_payload.as_bytes(), |part| {
+            basic_out.push_str(part);
+            true
+        });
+        basic.finish(|part| basic_out.push_str(part));
+        assert!(basic_out.contains("[REDACTED]"), "{basic_out:?}");
+        assert!(basic_out.contains("trailing_basic"), "{basic_out:?}");
+        assert!(
+            !basic_out.contains(&"Q".repeat(8)),
+            "leaked basic credential in {basic_out:?}"
+        );
+
+        // `sk-` followed by a 40 KiB unbroken key.
+        let mut api_key = RedactingStream::new(RedactScopes::default());
+        let mut api_key_out = String::new();
+        let api_key_payload = format!("sk-{} done", "z".repeat(40 * 1024));
+        api_key.push(api_key_payload.as_bytes(), |part| {
+            api_key_out.push_str(part);
+            true
+        });
+        api_key.finish(|part| api_key_out.push_str(part));
+        assert!(api_key_out.contains("[REDACTED]"), "{api_key_out:?}");
+        assert!(api_key_out.contains("done"), "{api_key_out:?}");
+        assert!(
+            !api_key_out.contains(&"z".repeat(8)),
+            "leaked api key in {api_key_out:?}"
         );
     }
 
