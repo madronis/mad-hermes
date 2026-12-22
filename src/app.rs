@@ -263,7 +263,8 @@ impl Environment {
                 workspace_root.clone(),
                 config.terminal.max_output_bytes,
             )
-            .with_timeout(config.terminal.timeout_secs),
+            .with_timeout(config.terminal.timeout_secs)
+            .with_max_timeout(hermes_terminal::MAX_TIMEOUT_SECS),
         );
         let kernel_root = self.home.cache_dir().join("kernel");
         let kanban_path = self.home.root().join("kanban.json");

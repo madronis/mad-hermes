@@ -505,14 +505,17 @@ fn reject_unused_execution_arguments(args: &Value, action: &str) -> HermesResult
 /// Effective per-request timeout and combined output bounds for one invocation.
 #[derive(Debug, Clone, Copy)]
 struct RequestLimits {
+    default_timeout_secs: u64,
     max_timeout_secs: u64,
     max_output_bytes: usize,
 }
 
 /// Execute one command through the configured foreground terminal backend.
 async fn run_foreground(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+    let fg_timeout = ctx.terminal.max_timeout_secs().clamp(1, MAX_TIMEOUT_SECS);
     let limits = RequestLimits {
-        max_timeout_secs: ctx.terminal.max_timeout_secs().clamp(1, MAX_TIMEOUT_SECS),
+        default_timeout_secs: fg_timeout,
+        max_timeout_secs: fg_timeout,
         max_output_bytes: ctx
             .terminal
             .max_output_bytes()
@@ -549,11 +552,14 @@ fn start_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult>
         .map_or(HARD_MAX_OUTPUT_BYTES, |limit| {
             limit.min(HARD_MAX_OUTPUT_BYTES)
         });
+    let bg_max = ctx
+        .bg_processes
+        .max_timeout_secs()
+        .clamp(1, MAX_TIMEOUT_SECS);
+    let bg_default = ctx.bg_processes.default_timeout_secs().clamp(1, bg_max);
     let limits = RequestLimits {
-        max_timeout_secs: ctx
-            .bg_processes
-            .default_timeout_secs()
-            .clamp(1, MAX_TIMEOUT_SECS),
+        default_timeout_secs: bg_default,
+        max_timeout_secs: bg_max,
         max_output_bytes: ctx
             .bg_processes
             .default_max_output_bytes()
@@ -633,8 +639,9 @@ fn build_request(
         .into());
     }
     let timeout_cap = limits.max_timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
+    let default_timeout = limits.default_timeout_secs.clamp(1, timeout_cap);
     let timeout_secs =
-        Some(raw_timeout_secs.map_or(timeout_cap, |value| value.clamp(1, timeout_cap)));
+        Some(raw_timeout_secs.map_or(default_timeout, |value| value.clamp(1, timeout_cap)));
     let raw_max_output_bytes = optional_usize(args, "max_output_bytes")?;
     if raw_max_output_bytes == Some(0) {
         return Err(ToolError::InvalidArguments(
@@ -726,7 +733,21 @@ fn resolve_cwd(
                 error
             }
         })?;
-        Ok((Some(resolved), Some(PinnedCwd::from_fd(dir_fd))))
+        #[cfg(target_os = "linux")]
+        {
+            Ok((Some(resolved), Some(PinnedCwd::from_fd(dir_fd))))
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            // Non-Linux Unix platforms (including macOS) lack `/proc/self/fd`
+            // magic links and workspace-wide `#![forbid(unsafe_code)]` forbids
+            // `pre_exec`/`fchdir`. Keep `PathPolicy::open_dir` (`O_DIRECTORY |
+            // O_NOFOLLOW | O_CLOEXEC`) validation while returning `None` for
+            // `PinnedCwd` so `hermes-terminal` never weakens its fail-closed
+            // descriptor-pinning guarantee.
+            let _ = dir_fd;
+            Ok((Some(resolved), None))
+        }
     }
     #[cfg(not(unix))]
     {
@@ -783,7 +804,8 @@ fn render_exec_output(output: &ExecOutput) -> String {
     }
     if output.timed_out {
         append_marker(&mut rendered, "[command timed out]");
-    } else if output.exit_code != 0 && rendered.trim().is_empty() {
+    }
+    if output.exit_code != 0 {
         append_marker(&mut rendered, &format!("[exit code {}]", output.exit_code));
     }
     if output.truncated {
@@ -1337,6 +1359,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn foreground_nonzero_exit_surfaces_exit_code_alongside_stdout() {
+        let dir = TempDir::new().unwrap();
+        let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::with_limits(
+            dir.path().to_path_buf(),
+            5,
+            4096,
+        ));
+        let ctx = make_context(dir.path(), terminal);
+
+        let result = TerminalTool::new()
+            .execute(
+                json!({"command": "printf 'partial output\\n'; exit 42"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.metadata["exit_code"], 42);
+        assert!(result.output.contains("partial output"));
+        assert!(
+            result.output.contains("[exit code 42]"),
+            "exit code was hidden behind stdout: {:?}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
     async fn process_manage_write_submit_poll_log_close_roundtrip_is_session_scoped() {
         let dir = TempDir::new().unwrap();
         let stub = Arc::new(StubTerminal::new(
@@ -1507,5 +1556,65 @@ mod tests {
             .unwrap();
         assert_eq!(closed.metadata["was_running"], false);
         assert_eq!(closed.metadata["removed"], true);
+    }
+
+    #[tokio::test]
+    async fn bg_start_honors_explicit_timeout_up_to_background_max_ceiling() {
+        let dir = TempDir::new().unwrap();
+        let stub = Arc::new(StubTerminal::new(TerminalBackendKind::Local, 1, Some(8192)));
+        let mut ctx = make_context(dir.path(), stub);
+        ctx.bg_processes = Arc::new(
+            hermes_terminal::BackgroundProcessRegistry::new(dir.path().to_path_buf())
+                .with_timeout(1)
+                .with_max_timeout(super::MAX_TIMEOUT_SECS),
+        );
+        let tool = TerminalTool::new();
+        let started = tool
+            .execute(
+                json!({
+                    "action": "bg_start",
+                    "command": "sleep 1.2; printf ceiling-ok",
+                    "timeout_secs": 30
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let id = started.metadata["id"].as_str().unwrap().to_owned();
+        let manager = ProcessManageTool::new();
+        let waited = manager
+            .execute(
+                json!({"action": "wait", "job_id": id, "timeout_ms": 5_000}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(waited.metadata["state"], "exited");
+        assert_eq!(waited.metadata["exit_code"], 0);
+        assert_eq!(waited.metadata["timed_out"], false);
+        assert!(waited.output.contains("ceiling-ok"));
+
+        // Omitting `timeout_secs` must keep the configured 1s default rather
+        // than silently inheriting the 24h ceiling.
+        let omitted = tool
+            .execute(
+                json!({
+                    "action": "bg_start",
+                    "command": "sleep 5; printf too-late"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let omitted_id = omitted.metadata["id"].as_str().unwrap().to_owned();
+        let timed_out = manager
+            .execute(
+                json!({"action": "wait", "job_id": omitted_id, "timeout_ms": 5_000}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(timed_out.metadata["state"], "timed_out");
+        assert!(!timed_out.output.contains("too-late"));
     }
 }

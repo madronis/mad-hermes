@@ -1,6 +1,6 @@
 //! Background process registry with bounded output and completion broadcasts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -184,6 +184,7 @@ pub struct BackgroundProcessRegistry {
     completions: broadcast::Sender<ProcessCompletionEvent>,
     default_cwd: PathBuf,
     default_timeout_secs: u64,
+    max_timeout_secs: u64,
     default_max_output_bytes: usize,
     secrets: Option<Arc<SecretScope>>,
 }
@@ -205,15 +206,33 @@ impl BackgroundProcessRegistry {
             completions,
             default_cwd: default_cwd.into(),
             default_timeout_secs: DEFAULT_BG_TIMEOUT_SECS,
+            max_timeout_secs: MAX_TIMEOUT_SECS,
             default_max_output_bytes,
             secrets: None,
         }
     }
 
     /// Configure the default and maximum deadline (in seconds) for background processes.
+    ///
+    /// This legacy builder sets both bounds, so a short value also caps explicit
+    /// per-request timeouts. Use [`Self::with_max_timeout`] afterwards to keep a
+    /// short default while allowing callers to request up to 24 hours.
     #[must_use]
     pub fn with_timeout(mut self, default_timeout_secs: u64) -> Self {
-        self.default_timeout_secs = default_timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
+        let bounded = default_timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
+        self.default_timeout_secs = bounded;
+        self.max_timeout_secs = bounded;
+        self
+    }
+
+    /// Configure only the maximum explicit deadline (in seconds) for background processes.
+    ///
+    /// Background jobs deliberately have a higher ceiling than short foreground
+    /// commands: callers may request any value up to [`MAX_TIMEOUT_SECS`] (24
+    /// hours) even when the default background deadline is much shorter.
+    #[must_use]
+    pub fn with_max_timeout(mut self, max_timeout_secs: u64) -> Self {
+        self.max_timeout_secs = max_timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
         self
     }
 
@@ -224,10 +243,26 @@ impl BackgroundProcessRegistry {
         self
     }
 
-    /// Return the default and maximum deadline in seconds for managed processes.
+    /// Return the default deadline in seconds for managed processes.
     #[must_use]
     pub const fn default_timeout_secs(&self) -> u64 {
         self.default_timeout_secs
+    }
+
+    /// Return the maximum explicit deadline in seconds for managed processes.
+    #[must_use]
+    pub const fn max_timeout_secs(&self) -> u64 {
+        self.max_timeout_secs
+    }
+
+    /// Resolve an omitted or explicit per-request background deadline.
+    ///
+    /// Explicit requests may exceed the default background deadline (and the
+    /// shorter foreground default), but never exceed [`MAX_TIMEOUT_SECS`].
+    fn effective_timeout_secs(&self, requested: Option<u64>) -> u64 {
+        let max_timeout = self.max_timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
+        let default_timeout = self.default_timeout_secs.clamp(1, max_timeout);
+        requested.map_or(default_timeout, |seconds| seconds.clamp(1, max_timeout))
     }
 
     /// Return the default and maximum combined output byte bound for managed processes.
@@ -284,9 +319,7 @@ impl BackgroundProcessRegistry {
                 "background process spawning requires an active Tokio runtime".to_owned(),
             )
         })?;
-        let max_timeout = self.default_timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
-        let timeout_secs =
-            timeout_secs.map_or(max_timeout, |requested| requested.clamp(1, max_timeout));
+        let timeout_secs = self.effective_timeout_secs(timeout_secs);
         let max_output_bytes = max_output_bytes
             .map_or(self.default_max_output_bytes, |requested| {
                 requested.min(self.default_max_output_bytes)
@@ -1342,20 +1375,161 @@ fn prune_session_completions(
     });
 }
 
+/// Bounded head-and-tail output store that never discards both ends.
+///
+/// Once the cap is exceeded, the first half of the budget stays pinned to the
+/// earliest output (startup diagnostics) while the second half rolls forward to
+/// keep the newest output (final errors and summaries). [`Self::render`] joins
+/// the two regions with a marker reporting how many bytes were dropped, trimming
+/// partial UTF-8 sequences at both cut points.
+#[derive(Debug, Clone)]
+struct HeadTailOutput {
+    head_capacity: usize,
+    tail_capacity: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: u64,
+    dropped: u64,
+    truncated: bool,
+}
+
+impl HeadTailOutput {
+    fn new(max_bytes: usize) -> Self {
+        let head_capacity = max_bytes / 2;
+        Self {
+            head_capacity,
+            tail_capacity: max_bytes.saturating_sub(head_capacity),
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total: 0,
+            dropped: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.total = self.total.saturating_add(bytes.len() as u64);
+        let mut rest = bytes;
+        let head_remaining = self.head_capacity.saturating_sub(self.head.len());
+        if head_remaining > 0 {
+            let take = head_remaining.min(rest.len());
+            self.head.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+        }
+        if rest.is_empty() {
+            return;
+        }
+        if self.tail_capacity == 0 {
+            self.truncated = true;
+            self.dropped = self.dropped.saturating_add(rest.len() as u64);
+            return;
+        }
+        if rest.len() >= self.tail_capacity {
+            if !self.tail.is_empty() || rest.len() > self.tail_capacity {
+                self.truncated = true;
+            }
+            self.dropped = self.dropped.saturating_add(self.tail.len() as u64);
+            self.tail.clear();
+            let start = rest.len() - self.tail_capacity;
+            self.dropped = self.dropped.saturating_add(start as u64);
+            self.tail.extend(rest[start..].iter().copied());
+        } else {
+            self.tail.extend(rest.iter().copied());
+            while self.tail.len() > self.tail_capacity {
+                self.tail.pop_front();
+                self.dropped = self.dropped.saturating_add(1);
+                self.truncated = true;
+            }
+        }
+    }
+
+    const fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    const fn total(&self) -> u64 {
+        self.total
+    }
+
+    fn retained_len(&self) -> usize {
+        self.head.len().saturating_add(self.tail.len())
+    }
+
+    fn retained_bytes(&self) -> Vec<u8> {
+        let mut retained = Vec::with_capacity(self.retained_len());
+        retained.extend_from_slice(&self.head);
+        retained.extend(self.tail.iter().copied());
+        retained
+    }
+
+    fn render(&self) -> String {
+        self.render_since(0)
+    }
+
+    fn render_since(&self, from: u64) -> String {
+        let from = from.min(self.total);
+        if !self.truncated {
+            let retained = self.retained_bytes();
+            let start = usize::try_from(from)
+                .unwrap_or(usize::MAX)
+                .min(retained.len());
+            return String::from_utf8_lossy(&retained[start..]).into_owned();
+        }
+
+        let head_len = self.head.len() as u64;
+        let tail_len = self.tail.len() as u64;
+        let tail_start = self.total.saturating_sub(tail_len);
+        let mut rendered = String::new();
+        if from < head_len {
+            let start = usize::try_from(from)
+                .unwrap_or(usize::MAX)
+                .min(self.head.len());
+            let head = trim_trailing_incomplete_utf8(&self.head[start..]);
+            rendered.push_str(&String::from_utf8_lossy(trim_leading_continuations(head)));
+        }
+        if from < tail_start {
+            rendered.push_str(&truncation_marker(self.dropped));
+        }
+        if tail_len > 0 {
+            let tail_from = from.saturating_sub(tail_start).min(tail_len);
+            let start = usize::try_from(tail_from).unwrap_or(usize::MAX);
+            let tail = self.tail.iter().copied().collect::<Vec<_>>();
+            let slice = trim_leading_continuations(&tail[start..]);
+            rendered.push_str(&String::from_utf8_lossy(slice));
+        }
+        rendered
+    }
+}
+
+fn truncation_marker(dropped: u64) -> String {
+    format!("\n... [truncated {dropped} bytes] ...\n")
+}
+
+fn trim_leading_continuations(bytes: &[u8]) -> &[u8] {
+    let first_complete = bytes
+        .iter()
+        .position(|byte| byte & 0b1100_0000 != 0b1000_0000)
+        .unwrap_or(bytes.len());
+    bytes.get(first_complete..).unwrap_or_default()
+}
+
 /// Bounded, redacted capture shared by the monitor and process-management APIs.
 ///
 /// Each child pipe (`stdout` and `stderr`) passes through its own
-/// [`RedactingStream`] *before* bytes are copied into `bytes` up to `max_bytes`,
-/// preventing both truncation-boundary secret splits and cross-pipe interleaving
-/// of mid-line secrets.
+/// [`RedactingStream`] *before* bytes are copied into a head-and-tail buffer up
+/// to `max_bytes`, preventing truncation-boundary secret splits, cross-pipe
+/// interleaving of mid-line secrets, and loss of either startup or final output.
 struct JobCapture {
     stdout_redactor: RedactingStream,
     stderr_redactor: RedactingStream,
     max_bytes: usize,
-    bytes: Vec<u8>,
+    output: HeadTailOutput,
     total_bytes: u64,
     truncated: bool,
-    unread: usize,
+    unread: u64,
 }
 
 impl JobCapture {
@@ -1364,7 +1538,7 @@ impl JobCapture {
             stdout_redactor: RedactingStream::new(secrets.clone()),
             stderr_redactor: RedactingStream::new(secrets),
             max_bytes,
-            bytes: Vec::new(),
+            output: HeadTailOutput::new(max_bytes),
             total_bytes: 0,
             truncated: false,
             unread: 0,
@@ -1381,51 +1555,40 @@ impl JobCapture {
             return;
         }
         self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
-        if self.truncated || self.max_bytes == 0 {
+        if self.max_bytes == 0 {
+            self.output.push(chunk);
             self.truncated = true;
             self.clear_redactors();
             return;
         }
+        let output = &mut self.output;
         let redactor = match stream {
             OutputStream::Stdout => &mut self.stdout_redactor,
             OutputStream::Stderr => &mut self.stderr_redactor,
         };
-        let max_bytes = self.max_bytes;
-        let bytes = &mut self.bytes;
-        let truncated = &mut self.truncated;
         redactor.push(chunk, |emitted| {
-            append_redacted_bounded(bytes, truncated, max_bytes, emitted.as_bytes());
-            !*truncated
+            output.push(emitted.as_bytes());
+            true
         });
-        if self.truncated {
-            self.clear_redactors();
-        }
+        self.truncated = self.output.is_truncated();
     }
 
     fn finish(&mut self) {
-        if self.truncated || self.max_bytes == 0 {
+        if self.max_bytes == 0 {
             if !self.stdout_redactor.is_empty() || !self.stderr_redactor.is_empty() {
                 self.truncated = true;
             }
             self.clear_redactors();
             return;
         }
-        let max_bytes = self.max_bytes;
-        let bytes = &mut self.bytes;
-        let truncated = &mut self.truncated;
+        let output = &mut self.output;
         self.stdout_redactor.finish(|emitted| {
-            append_redacted_bounded(bytes, truncated, max_bytes, emitted.as_bytes());
+            output.push(emitted.as_bytes());
         });
-        if *truncated {
-            self.clear_redactors();
-            return;
-        }
         self.stderr_redactor.finish(|emitted| {
-            append_redacted_bounded(bytes, truncated, max_bytes, emitted.as_bytes());
+            output.push(emitted.as_bytes());
         });
-        if self.truncated {
-            self.clear_redactors();
-        }
+        self.truncated = self.output.is_truncated();
     }
 
     fn clear_redactors(&mut self) {
@@ -1434,25 +1597,25 @@ impl JobCapture {
     }
 
     fn has_buffered_pending(&self) -> bool {
-        !self.truncated && (!self.stdout_redactor.is_empty() || !self.stderr_redactor.is_empty())
+        !self.stdout_redactor.is_empty() || !self.stderr_redactor.is_empty()
     }
 
     fn captured_bytes(&self) -> usize {
-        self.bytes.len()
+        self.output.retained_len()
     }
 
     fn captured_lines(&self) -> usize {
-        let newlines = self
-            .bytes
+        let retained = self.output.retained_bytes();
+        let newlines = retained
             .split(|byte| *byte == b'\n')
             .count()
             .saturating_sub(1);
-        let trailing = usize::from(!self.bytes.is_empty() && !self.bytes.ends_with(b"\n"));
+        let trailing = usize::from(!retained.is_empty() && !retained.ends_with(b"\n"));
         newlines.saturating_add(trailing)
     }
 
     fn has_pending_output(&self) -> bool {
-        self.unread < self.bytes.len() || self.has_buffered_pending()
+        self.unread < self.output.total() || self.has_buffered_pending()
     }
 
     fn has_incomplete_trailing_line(&self, finished: bool) -> bool {
@@ -1463,65 +1626,21 @@ impl JobCapture {
         if finished {
             self.finish();
         }
-        let end = self.bytes.len();
-        let start = self.unread.min(end);
-        if end <= start {
-            return (String::new(), 0, self.truncated);
-        }
-        let output = String::from_utf8_lossy(&self.bytes[start..end]).into_owned();
-        let consumed = end.saturating_sub(start);
-        self.unread = end;
+        let output = self.output.render_since(self.unread);
+        self.unread = self.output.total();
+        let consumed = output.len();
         (output, consumed, self.truncated)
     }
 
     fn redacted_text(&self, finished: bool) -> String {
         if !finished || !self.has_buffered_pending() {
-            if self.bytes.is_empty() {
-                return String::new();
-            }
-            return String::from_utf8_lossy(&self.bytes).into_owned();
+            return self.output.render();
         }
-        let mut combined = self.bytes.clone();
-        let mut truncated = self.truncated;
-        let stdout_tail = self.stdout_redactor.finish_preview();
-        append_redacted_bounded(
-            &mut combined,
-            &mut truncated,
-            self.max_bytes,
-            stdout_tail.as_bytes(),
-        );
-        if !truncated {
-            let stderr_tail = self.stderr_redactor.finish_preview();
-            append_redacted_bounded(
-                &mut combined,
-                &mut truncated,
-                self.max_bytes,
-                stderr_tail.as_bytes(),
-            );
-        }
-        String::from_utf8_lossy(&combined).into_owned()
+        let mut combined = self.output.clone();
+        combined.push(self.stdout_redactor.finish_preview().as_bytes());
+        combined.push(self.stderr_redactor.finish_preview().as_bytes());
+        combined.render()
     }
-}
-
-fn append_redacted_bounded(
-    bytes: &mut Vec<u8>,
-    truncated: &mut bool,
-    max_bytes: usize,
-    redacted: &[u8],
-) {
-    if redacted.is_empty() || *truncated {
-        return;
-    }
-    let remaining = max_bytes.saturating_sub(bytes.len());
-    if redacted.len() <= remaining {
-        bytes.extend_from_slice(redacted);
-        return;
-    }
-    if remaining > 0 {
-        let prefix = trim_trailing_incomplete_utf8(&redacted[..remaining]);
-        bytes.extend_from_slice(prefix);
-    }
-    *truncated = true;
 }
 
 /// Read a child pipe into the shared preview capture and the pollable capture.
@@ -1599,7 +1718,10 @@ mod tests {
     use tempfile::tempdir;
     use time::OffsetDateTime;
 
-    use super::{BackgroundProcessRegistry, MAX_RETAINED_FINISHED, evict_finished_records};
+    use super::{
+        BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS, MAX_RETAINED_FINISHED,
+        MAX_TIMEOUT_SECS, evict_finished_records,
+    };
     use crate::types::{BackgroundProcessInfo, ExecRequest, ProcessState};
 
     fn finished_info(id: &str, started_at: OffsetDateTime) -> BackgroundProcessInfo {
@@ -1792,10 +1914,9 @@ mod tests {
         capture.push_stream(OutputStream::Stdout, b"bg-boundary-secret-6021\n");
         let text = capture.redacted_text(false);
         assert!(capture.truncated);
-        assert!(text.len() <= 20);
+        assert!(text.contains("... [truncated "));
         assert!(!text.contains("P4v"));
         assert!(!text.contains("6021"));
-        assert!(text.contains("note\n"));
 
         // End-to-end registry: preview, completion event, log, and wait redact before truncating.
         let directory = tempdir().unwrap();
@@ -1845,6 +1966,60 @@ mod tests {
             assert!(!surface.contains("boundary"), "leaked body in {surface:?}");
         }
         assert!(event.output_tail.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn background_timeout_ceiling_exceeds_foreground_default_and_clamps_at_max() {
+        use crate::local::DEFAULT_TIMEOUT_SECS;
+
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        assert_eq!(registry.max_timeout_secs(), MAX_TIMEOUT_SECS);
+        assert_eq!(
+            registry.effective_timeout_secs(None),
+            DEFAULT_BG_TIMEOUT_SECS
+        );
+
+        let longer_than_foreground = DEFAULT_TIMEOUT_SECS.saturating_add(1);
+        assert_eq!(
+            registry.effective_timeout_secs(Some(longer_than_foreground)),
+            longer_than_foreground
+        );
+        assert_eq!(
+            registry.effective_timeout_secs(Some(u64::MAX)),
+            MAX_TIMEOUT_SECS
+        );
+
+        let narrowed = BackgroundProcessRegistry::new(directory.path().to_path_buf())
+            .with_max_timeout(MAX_TIMEOUT_SECS.saturating_add(100));
+        assert_eq!(narrowed.max_timeout_secs(), MAX_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn job_capture_preserves_head_and_tail_on_utf8_boundaries() {
+        use super::JobCapture;
+        use crate::local::RedactScopes;
+
+        let max_bytes = 48;
+        let mut capture = JobCapture::new(RedactScopes::default(), max_bytes);
+        capture.push(b"head-start alpha\n");
+        capture.push(&[b'x'; 4096]);
+        capture.push("\ntail-end omega 🚀\n".as_bytes());
+
+        let text = capture.redacted_text(true);
+        assert!(capture.truncated);
+        assert_eq!(capture.output.retained_len(), max_bytes);
+        assert!(text.contains("head-start alpha"));
+        assert!(text.contains("tail-end omega"));
+        assert!(text.contains('🚀'));
+        assert!(text.contains("... [truncated "));
+        assert!(text.contains(" bytes] ..."));
+        assert!(!text.contains('\u{fffd}'), "boundary split: {text:?}");
+
+        let head_at = text.find("head-start").unwrap();
+        let marker_at = text.find("[truncated").unwrap();
+        let tail_at = text.find("tail-end").unwrap();
+        assert!(head_at < marker_at && marker_at < tail_at);
     }
 
     #[cfg(unix)]
