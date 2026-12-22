@@ -308,6 +308,127 @@ async fn changed_argv_cwd_environment_timeout_or_cap_is_rejected() {
     assert!(runner.invocations.lock().unwrap().is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn swapped_working_directory_between_approval_and_execution_fails_closed() {
+    let directory = TempDir::new().unwrap();
+    std::fs::create_dir(directory.path().join("sub")).unwrap();
+    std::fs::write(directory.path().join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    let runner = Arc::new(UnboundedRunner::default());
+    let tool = Arc::new(BrowserExecTool::new(
+        Arc::clone(&runner) as Arc<dyn ScriptRunner>,
+        Arc::new(ExecApprovalGate::default()),
+    ));
+    let registry = registry_with(Arc::clone(&tool));
+    let args = json!({"script": "run.sh", "cwd": "sub"});
+    let ctx = context(directory.path(), Some("cwd-swap-call"));
+    let prepared = tool.prepare_approval(&args, &ctx).unwrap().unwrap();
+    prepared.grant.issue().unwrap();
+
+    std::fs::rename(
+        directory.path().join("sub"),
+        directory.path().join("sub-approved"),
+    )
+    .unwrap();
+    std::fs::create_dir(directory.path().join("sub")).unwrap();
+
+    let error = registry
+        .execute("browser_exec", args, &ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, HermesError::Security(message)
+            if message.contains("working directory changed")),
+        "{error}"
+    );
+    assert!(runner.invocations.lock().unwrap().is_empty());
+    drop(prepared);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn approval_summary_includes_redacted_env_preview() {
+    let directory = TempDir::new().unwrap();
+    std::fs::write(directory.path().join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    let tool = BrowserExecTool::new(
+        Arc::new(UnboundedRunner::default()),
+        ExecApprovalGate::default(),
+    );
+    let ctx = context(directory.path(), Some("env-preview-call"));
+    let synthetic_val = concat!("ghp_", "1234567890", "abcdefghij");
+    let args = json!({
+        "script": "run.sh",
+        "env": {
+            "ALPHA_VISIBLE": "approved",
+            "SERVICE_TOKEN": synthetic_val
+        }
+    });
+    let prepared = tool.prepare_approval(&args, &ctx).unwrap().unwrap();
+    assert_eq!(
+        prepared.summary_fields["env_keys"],
+        json!(["ALPHA_VISIBLE", "SERVICE_TOKEN"])
+    );
+    let preview = prepared.summary_fields["env_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert!(
+        preview.contains(&"ALPHA_VISIBLE=approved".to_owned()),
+        "{preview:?}"
+    );
+    assert!(
+        preview.contains(&"SERVICE_TOKEN=[REDACTED]".to_owned()),
+        "{preview:?}"
+    );
+    assert!(!preview.join("\n").contains(synthetic_val));
+}
+
+#[tokio::test]
+async fn short_credential_values_are_redacted_in_env_preview() {
+    let directory = TempDir::new().unwrap();
+    std::fs::write(directory.path().join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    let tool = BrowserExecTool::new(
+        Arc::new(UnboundedRunner::default()),
+        ExecApprovalGate::default(),
+    );
+    let ctx = context(directory.path(), Some("short-credential-call"));
+    let synthetic_val = concat!("ghp_", "1234567890", "abcdefghij");
+    let args = json!({
+        "script": "run.sh",
+        "env": {
+            "ROW48_VISIBLE": "approved",
+            "PASSWORD": "abc",
+            "NOTE": synthetic_val
+        }
+    });
+    let prepared = tool.prepare_approval(&args, &ctx).unwrap().unwrap();
+    let preview = prepared.summary_fields["env_preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    // A credential-signaling key is redacted unconditionally, even when the
+    // value is far too short for the shape-based redactor to match.
+    assert!(
+        preview.contains(&"PASSWORD=[REDACTED]".to_owned()),
+        "{preview:?}"
+    );
+    // Benign key names keep the shape-based redactor for their values.
+    assert!(
+        preview.contains(&"NOTE=[REDACTED]".to_owned()),
+        "{preview:?}"
+    );
+    assert!(
+        preview.contains(&"ROW48_VISIBLE=approved".to_owned()),
+        "{preview:?}"
+    );
+    assert!(!preview.join("\n").contains(synthetic_val));
+    assert!(!preview.join("\n").contains("=abc"));
+}
+
 #[tokio::test]
 async fn validation_rejects_spoofed_id_nulls_and_oversized_environment() {
     let directory = TempDir::new().unwrap();
@@ -428,6 +549,31 @@ async fn real_output_cap_and_clean_environment_are_enforced() {
     let output = runner.run(environment).await.unwrap();
     assert_eq!(output.stdout, b"ROW48_VISIBLE=approved\n");
     assert_eq!(output.exit_code, Some(0));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stderr_burst_before_stdout_still_preserves_stdout() {
+    let directory = TempDir::new().unwrap();
+    let script =
+        "i=0; while [ $i -lt 8192 ]; do printf eeeeeeee >&2; i=$((i+1)); done; printf stdout";
+    let invocation = ScriptInvocation::new(
+        vec![
+            OsString::from("/bin/sh"),
+            OsString::from("-c"),
+            OsString::from(script),
+        ],
+        directory.path().to_path_buf(),
+    );
+    let output = TokioScriptRunner::new().run(invocation).await.unwrap();
+    assert_eq!(output.exit_code, Some(0));
+    assert_eq!(output.stdout, b"stdout");
+    assert_eq!(
+        output.stdout.len() + output.stderr.len(),
+        MAX_EXEC_OUTPUT_BYTES
+    );
+    assert!(output.truncated);
+    assert!(!output.timed_out);
 }
 
 #[cfg(target_os = "linux")]

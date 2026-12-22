@@ -19,12 +19,13 @@ use std::io::{Seek as _, SeekFrom, Write as _};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hermes_core::{HermesError, HermesResult};
-use hermes_security::{PathPolicy, is_dangerous_env_key, validate_env_entry};
+use hermes_core::{HermesError, HermesResult, SecretScope};
+use hermes_security::{PathPolicy, Redactor, is_dangerous_env_key, validate_env_entry};
 use hermes_tools::{ApprovalGrantHandle, PreparedApproval, Tool, ToolContext, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -59,6 +60,8 @@ const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(1);
 const CHILD_REAP_GRACE: Duration = Duration::from_secs(2);
 const MAX_EXEC_ARGUMENT_BYTES: usize = 64 * 1024;
 const MAX_EXEC_ENVIRONMENT_ENTRIES: usize = 64;
+const MAX_CLOSED_TOMBSTONES: usize = 4096;
+const MAX_ENV_PREVIEW_BYTES: usize = 4096;
 
 /// Derive the single stable sidecar name used for launch and teardown.
 ///
@@ -193,6 +196,12 @@ impl MaterializedApprovedScript {
         rustix::io::fcntl_setfd(self.descriptor.as_ref(), rustix::io::FdFlags::empty())
             .map_err(std::io::Error::from)
     }
+
+    #[cfg(target_os = "linux")]
+    fn restore_cloexec_after_spawn(&self) -> std::io::Result<()> {
+        rustix::io::fcntl_setfd(self.descriptor.as_ref(), rustix::io::FdFlags::CLOEXEC)
+            .map_err(std::io::Error::from)
+    }
 }
 
 impl PartialEq for MaterializedApprovedScript {
@@ -287,6 +296,15 @@ impl PinnedWorkingDir {
         Ok(path)
     }
 
+    /// Return the pinned directory device and inode identity.
+    #[cfg(target_os = "linux")]
+    pub fn identity(&self) -> HermesResult<(u64, u64)> {
+        use std::os::fd::AsFd as _;
+
+        let stat = rustix::fs::fstat(self.directory.as_fd()).map_err(std::io::Error::from)?;
+        Ok((stat.st_dev, stat.st_ino))
+    }
+
     /// Refuse path-based working directories on unsupported platforms.
     #[cfg(not(target_os = "linux"))]
     pub fn command_path(&self) -> HermesResult<PathBuf> {
@@ -328,31 +346,31 @@ pub fn write_harness_artifact(
 /// Shared positive target-to-owner attribution for concurrent browser scopes.
 #[derive(Debug, Default)]
 pub struct TabOwnershipRegistry {
-    owners: Mutex<BTreeMap<String, String>>,
+    owners: Mutex<BTreeMap<String, u64>>,
 }
 
 impl TabOwnershipRegistry {
-    fn claim(&self, owner: &str, target_id: &str) -> HermesResult<()> {
+    fn claim(&self, scope_id: u64, target_id: &str) -> HermesResult<()> {
         let mut owners = self.owners.lock().map_err(|_| {
             HermesError::Security("tab ownership registry is unavailable".to_owned())
         })?;
         if owners
             .get(target_id)
-            .is_some_and(|existing| existing != owner)
+            .is_some_and(|existing| *existing != scope_id)
         {
             return Err(HermesError::Conflict(
                 "browser target already belongs to another owner".to_owned(),
             ));
         }
-        owners.insert(target_id.to_owned(), owner.to_owned());
+        owners.insert(target_id.to_owned(), scope_id);
         Ok(())
     }
 
-    fn release(&self, owner: &str, target_id: &str) -> HermesResult<bool> {
+    fn release(&self, scope_id: u64, target_id: &str) -> HermesResult<bool> {
         let mut owners = self.owners.lock().map_err(|_| {
             HermesError::Security("tab ownership registry is unavailable".to_owned())
         })?;
-        if owners.get(target_id).map(String::as_str) != Some(owner) {
+        if owners.get(target_id) != Some(&scope_id) {
             return Ok(false);
         }
         owners.remove(target_id);
@@ -360,20 +378,24 @@ impl TabOwnershipRegistry {
     }
 }
 
+static NEXT_TAB_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Positive per-owner creation evidence and independent current-target state.
 ///
 /// The type is deliberately not deserializable: [`ExecTabOwnership`] values
 /// exist only through [`ExecTabOwnership::with_registry`], so they can never be
 /// re-created into a detached, unregistered state that bypasses the shared
 /// [`TabOwnershipRegistry`] ownership checks. Serialization skips the live
-/// registry handle and emits only the auditable `owner`/`created`/`current`
-/// fields.
+/// registry handle and the process-wide scope identity, emitting only the
+/// auditable `owner`/`created`/`current` fields.
 #[derive(Debug, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecTabOwnership {
     owner: String,
     created: BTreeSet<String>,
     current: Option<String>,
+    #[serde(skip)]
+    scope_id: u64,
     #[serde(skip)]
     registry: Arc<TabOwnershipRegistry>,
 }
@@ -394,6 +416,7 @@ impl ExecTabOwnership {
             owner,
             created: BTreeSet::new(),
             current: None,
+            scope_id: NEXT_TAB_SCOPE_ID.fetch_add(1, Ordering::Relaxed),
             registry,
         })
     }
@@ -424,14 +447,21 @@ impl ExecTabOwnership {
                 "created browser target ID must not be empty".to_owned(),
             ));
         }
-        self.registry.claim(&self.owner, &target_id)?;
+        self.registry.claim(self.scope_id, &target_id)?;
         self.created.insert(target_id);
         Ok(())
     }
 
     /// Change the current target without changing ownership.
+    ///
+    /// Blank or whitespace-only target IDs are ignored so a caller can never
+    /// record an unusable current target.
     pub fn set_current(&mut self, target_id: impl Into<String>) {
-        self.current = Some(target_id.into());
+        let target_id = target_id.into();
+        if target_id.trim().is_empty() {
+            return;
+        }
+        self.current = Some(target_id);
     }
 
     /// Clear and return the current target without changing ownership.
@@ -442,20 +472,31 @@ impl ExecTabOwnership {
     /// Forget a manually closed target so teardown cannot close it again.
     pub fn remove_created(&mut self, target_id: &str) -> bool {
         let removed = self.created.remove(target_id);
+        if self.current.as_deref() == Some(target_id) {
+            self.current = None;
+        }
         removed
             && self
                 .registry
-                .release(&self.owner, target_id)
+                .release(self.scope_id, target_id)
                 .is_ok_and(|released| released)
     }
 
     /// Atomically detach and return only targets still attributed to this owner.
     pub fn drain_owned_for_teardown(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.created)
+        let created = std::mem::take(&mut self.created);
+        if self
+            .current
+            .as_deref()
+            .is_some_and(|current| created.contains(current))
+        {
+            self.current = None;
+        }
+        created
             .into_iter()
             .filter(|target_id| {
                 self.registry
-                    .release(&self.owner, target_id)
+                    .release(self.scope_id, target_id)
                     .is_ok_and(|released| released)
             })
             .collect()
@@ -509,6 +550,7 @@ impl ExecApprovalRequest {
 pub struct ExecApprovalGrant {
     request: ExecApprovalRequest,
     script: Option<Arc<ResolvedExecScript>>,
+    cwd_identity: Option<(u64, u64)>,
     store: ExecGrantStore,
     revoke_on_drop: bool,
 }
@@ -525,6 +567,12 @@ impl ExecApprovalGrant {
     pub fn script(&self) -> Option<&ResolvedExecScript> {
         self.script.as_deref()
     }
+
+    /// Return the approved working-directory device and inode identity.
+    #[must_use]
+    pub const fn cwd_identity(&self) -> Option<(u64, u64)> {
+        self.cwd_identity
+    }
 }
 
 impl Drop for ExecApprovalGrant {
@@ -535,16 +583,27 @@ impl Drop for ExecApprovalGrant {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct GrantEntry {
     issued_at: Instant,
     script: Option<Arc<ResolvedExecScript>>,
+    cwd_identity: Option<(u64, u64)>,
+}
+
+type CallIdentityKey = (String, PathBuf, String);
+
+fn call_identity_key(request: &ExecApprovalRequest) -> CallIdentityKey {
+    (
+        request.session_id.clone(),
+        request.canonical_workspace_root.clone(),
+        request.call_id.clone(),
+    )
 }
 
 #[derive(Debug)]
 struct GrantStoreInner {
     grants: BTreeMap<ExecApprovalRequest, GrantEntry>,
-    closed: BTreeMap<ExecApprovalRequest, Instant>,
+    closed: BTreeMap<CallIdentityKey, Instant>,
     ttl: Duration,
 }
 
@@ -567,7 +626,7 @@ pub struct ExecGrantStore {
 impl ExecGrantStore {
     /// Issue one grant for a validated, canonical invocation identity.
     pub fn issue(&self, request: ExecApprovalRequest) -> HermesResult<ExecApprovalGrant> {
-        self.issue_inner(request, None)
+        self.issue_inner(request, None, None)
     }
 
     fn issue_with_script(
@@ -575,31 +634,57 @@ impl ExecGrantStore {
         request: ExecApprovalRequest,
         script: Arc<ResolvedExecScript>,
     ) -> HermesResult<ExecApprovalGrant> {
+        self.issue_with_script_identity(request, script, None)
+    }
+
+    fn issue_with_script_identity(
+        &self,
+        request: ExecApprovalRequest,
+        script: Arc<ResolvedExecScript>,
+        cwd_identity: Option<(u64, u64)>,
+    ) -> HermesResult<ExecApprovalGrant> {
         if request.script_sha256 != script.sha256() {
             return Err(HermesError::Security(
                 "approved script snapshot does not match the grant digest".to_owned(),
             ));
         }
-        self.issue_inner(request, Some(script))
+        self.issue_inner(request, Some(script), cwd_identity)
     }
 
     fn issue_inner(
         &self,
         request: ExecApprovalRequest,
         script: Option<Arc<ResolvedExecScript>>,
+        cwd_identity: Option<(u64, u64)>,
     ) -> HermesResult<ExecApprovalGrant> {
         validate_approval_request(&request)?;
+        let call_identity = call_identity_key(&request);
         let mut inner = self.lock()?;
         let now = Instant::now();
         prune_grants(&mut inner, now);
-        if inner.closed.contains_key(&request) || inner.grants.contains_key(&request) {
+        if inner.closed.contains_key(&call_identity)
+            || inner
+                .grants
+                .keys()
+                .any(|existing| call_identity_key(existing) == call_identity)
+        {
             return Err(HermesError::Conflict(
-                "the approval invocation is already issued or closed".to_owned(),
+                "the approval call identity is already issued or closed".to_owned(),
             ));
         }
         if inner.grants.len() >= MAX_OUTSTANDING_GRANTS {
             return Err(HermesError::Conflict(format!(
                 "execution approval grant limit of {MAX_OUTSTANDING_GRANTS} has been reached"
+            )));
+        }
+        // Reserve the eventual closing tombstone before admitting the grant:
+        // issuance fails closed once `closed + grants` reaches the tombstone
+        // bound, so revoke, consume, and drop can always record the closed
+        // identity and the call can never be re-issued with a different
+        // invocation digest after its grant is gone.
+        if inner.closed.len().saturating_add(inner.grants.len()) >= MAX_CLOSED_TOMBSTONES {
+            return Err(HermesError::Conflict(format!(
+                "closed execution approval tombstone limit of {MAX_CLOSED_TOMBSTONES} has been reached"
             )));
         }
         let grant_script = script.clone();
@@ -608,11 +693,13 @@ impl ExecGrantStore {
             GrantEntry {
                 issued_at: now,
                 script,
+                cwd_identity,
             },
         );
         Ok(ExecApprovalGrant {
             request,
             script: grant_script,
+            cwd_identity,
             store: self.clone(),
             revoke_on_drop: true,
         })
@@ -627,13 +714,14 @@ impl ExecGrantStore {
         let mut inner = self.lock()?;
         let now = Instant::now();
         prune_grants(&mut inner, now);
-        let entry = inner.grants.remove(request).ok_or_else(|| {
+        let entry = inner.grants.get(request).cloned().ok_or_else(|| {
             HermesError::Security("no unconsumed approval grant matches this invocation".to_owned())
         })?;
-        record_closed(&mut inner, request, now);
+        record_closed(&mut inner, request, now)?;
         Ok(ExecApprovalGrant {
             request: request.clone(),
             script: entry.script,
+            cwd_identity: entry.cwd_identity,
             store: self.clone(),
             revoke_on_drop: false,
         })
@@ -649,60 +737,83 @@ impl ExecGrantStore {
         canonical_workspace_root: &Path,
         call_id: &str,
     ) -> HermesResult<ExecApprovalGrant> {
-        if session_id.trim().is_empty() || call_id.trim().is_empty() {
-            return Err(HermesError::Validation(
-                "approval session and call identifiers must not be empty".to_owned(),
-            ));
-        }
-        if Some(canonical_workspace_root)
-            != std::fs::canonicalize(canonical_workspace_root)
-                .ok()
-                .as_deref()
-        {
-            return Err(HermesError::Security(
-                "approval workspace root is not canonical".to_owned(),
-            ));
-        }
+        self.consume_script_inner(session_id, canonical_workspace_root, call_id, None)
+    }
+
+    /// Consume a script grant only when its invocation digest matches.
+    ///
+    /// A mismatched invocation is rejected without removing or closing the
+    /// outstanding grant, so a caller cannot silently burn an unrelated grant.
+    fn consume_script_matching(
+        &self,
+        session_id: &str,
+        canonical_workspace_root: &Path,
+        call_id: &str,
+        invocation_sha256: &str,
+    ) -> HermesResult<ExecApprovalGrant> {
+        self.consume_script_inner(
+            session_id,
+            canonical_workspace_root,
+            call_id,
+            Some(invocation_sha256),
+        )
+    }
+
+    fn consume_script_inner(
+        &self,
+        session_id: &str,
+        canonical_workspace_root: &Path,
+        call_id: &str,
+        invocation_sha256: Option<&str>,
+    ) -> HermesResult<ExecApprovalGrant> {
+        validate_script_identifiers(session_id, canonical_workspace_root, call_id)?;
         let mut inner = self.lock()?;
         let now = Instant::now();
         prune_grants(&mut inner, now);
-        let matches: Vec<_> = inner
-            .grants
-            .keys()
-            .filter(|request| {
-                request.session_id == session_id
-                    && request.canonical_workspace_root == canonical_workspace_root
-                    && request.call_id == call_id
-            })
-            .cloned()
-            .collect();
-        let [request] = matches.as_slice() else {
+        let request = find_script_request(&inner, session_id, canonical_workspace_root, call_id)?;
+        if let Some(expected) = invocation_sha256
+            && request.invocation_sha256 != expected
+        {
             return Err(HermesError::Security(
-                "no unique unconsumed script grant matches this call".to_owned(),
+                "browser_exec invocation does not match its approved argument digest".to_owned(),
             ));
-        };
-        let entry = inner.grants.remove(request).ok_or_else(|| {
+        }
+        let entry = inner.grants.get(&request).cloned().ok_or_else(|| {
             HermesError::Security("approved script grant disappeared before use".to_owned())
         })?;
-        record_closed(&mut inner, request, now);
+        record_closed(&mut inner, &request, now)?;
         if entry.script.is_none() {
             return Err(HermesError::Security(
                 "approval grant has no approved script snapshot".to_owned(),
             ));
         }
         Ok(ExecApprovalGrant {
-            request: request.clone(),
+            request,
             script: entry.script,
+            cwd_identity: entry.cwd_identity,
             store: self.clone(),
             revoke_on_drop: false,
         })
+    }
+
+    fn peek_script_request(
+        &self,
+        session_id: &str,
+        canonical_workspace_root: &Path,
+        call_id: &str,
+    ) -> HermesResult<ExecApprovalRequest> {
+        validate_script_identifiers(session_id, canonical_workspace_root, call_id)?;
+        let mut inner = self.lock()?;
+        let now = Instant::now();
+        prune_grants(&mut inner, now);
+        find_script_request(&inner, session_id, canonical_workspace_root, call_id)
     }
 
     fn revoke(&self, request: &ExecApprovalRequest) {
         if let Ok(mut inner) = self.inner.lock() {
             let now = Instant::now();
             prune_grants(&mut inner, now);
-            record_closed(&mut inner, request, now);
+            let _ = record_closed(&mut inner, request, now);
         }
     }
 
@@ -713,33 +824,96 @@ impl ExecGrantStore {
     }
 }
 
+fn validate_script_identifiers(
+    session_id: &str,
+    canonical_workspace_root: &Path,
+    call_id: &str,
+) -> HermesResult<()> {
+    if session_id.trim().is_empty() || call_id.trim().is_empty() {
+        return Err(HermesError::Validation(
+            "approval session and call identifiers must not be empty".to_owned(),
+        ));
+    }
+    if Some(canonical_workspace_root)
+        != std::fs::canonicalize(canonical_workspace_root)
+            .ok()
+            .as_deref()
+    {
+        return Err(HermesError::Security(
+            "approval workspace root is not canonical".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn find_script_request(
+    inner: &GrantStoreInner,
+    session_id: &str,
+    canonical_workspace_root: &Path,
+    call_id: &str,
+) -> HermesResult<ExecApprovalRequest> {
+    let matches: Vec<_> = inner
+        .grants
+        .keys()
+        .filter(|request| {
+            request.session_id == session_id
+                && request.canonical_workspace_root == canonical_workspace_root
+                && request.call_id == call_id
+        })
+        .cloned()
+        .collect();
+    let [request] = matches.as_slice() else {
+        return Err(HermesError::Security(
+            "no unique unconsumed script grant matches this call".to_owned(),
+        ));
+    };
+    Ok(request.clone())
+}
+
 fn prune_grants(inner: &mut GrantStoreInner, now: Instant) {
     let ttl = inner.ttl;
     inner
         .grants
         .retain(|_, entry| now.saturating_duration_since(entry.issued_at) < ttl);
-    inner
-        .closed
-        .retain(|_, closed_at| now.saturating_duration_since(*closed_at) < ttl);
 }
 
-/// Record `request` as closed: it can no longer be issued until the store TTL
-/// prunes the entry, bounding the retained closed set exactly like `revoke`.
-///
-/// Used by both revocation and consumption so a closed or consumed grant can
-/// never be re-issued and reused.
-fn record_closed(inner: &mut GrantStoreInner, request: &ExecApprovalRequest, now: Instant) {
-    inner.grants.remove(request);
-    if inner.closed.len() >= MAX_OUTSTANDING_GRANTS
-        && let Some(oldest) = inner
-            .closed
-            .iter()
-            .min_by_key(|(_, closed_at)| *closed_at)
-            .map(|(request, _)| request.clone())
+fn ensure_closed_capacity(
+    inner: &GrantStoreInner,
+    request: &ExecApprovalRequest,
+) -> HermesResult<()> {
+    if inner.closed.contains_key(&call_identity_key(request))
+        || inner.closed.len() < MAX_CLOSED_TOMBSTONES
     {
-        inner.closed.remove(&oldest);
+        return Ok(());
     }
-    inner.closed.insert(request.clone(), now);
+    Err(HermesError::Conflict(format!(
+        "closed execution approval tombstone limit of {MAX_CLOSED_TOMBSTONES} has been reached"
+    )))
+}
+
+/// Record `request` as closed by call identity so a revoked or consumed
+/// invocation can never be re-issued with a different invocation digest.
+///
+/// An active grant reserved its closing tombstone at issue time (issuance
+/// fails closed once `closed + grants` reaches [`MAX_CLOSED_TOMBSTONES`]), so
+/// closing it merely moves that reservation from the grant set to the closed
+/// set and the tombstone is recorded unconditionally: a grant is never
+/// removed without its closed identity being recorded. A request without an
+/// active grant - expired before revocation, or never issued - is tombstoned
+/// only while the closed set has spare capacity: a saturated set skips the
+/// close instead of evicting an older tombstone and reopening a replay
+/// window, leaving that identity's re-issuable-after-TTL semantics unchanged.
+fn record_closed(
+    inner: &mut GrantStoreInner,
+    request: &ExecApprovalRequest,
+    now: Instant,
+) -> HermesResult<()> {
+    let reserved = inner.grants.remove(request).is_some();
+    if !reserved {
+        ensure_closed_capacity(inner, request)?;
+    }
+    inner.closed.insert(call_identity_key(request), now);
+    Ok(())
 }
 
 /// Fail-closed approval gate shared by approval producers and script execution.
@@ -774,6 +948,16 @@ impl ExecApprovalGate {
         self.store.issue_with_script(request, script)
     }
 
+    fn issue_with_script_identity(
+        &self,
+        request: ExecApprovalRequest,
+        script: Arc<ResolvedExecScript>,
+        cwd_identity: Option<(u64, u64)>,
+    ) -> HermesResult<ExecApprovalGrant> {
+        self.store
+            .issue_with_script_identity(request, script, cwd_identity)
+    }
+
     /// Consume a grant immediately, denying when no exact match exists.
     pub fn consume(&self, request: &ExecApprovalRequest) -> HermesResult<ExecApprovalGrant> {
         self.store.consume(request)
@@ -788,6 +972,31 @@ impl ExecApprovalGate {
     ) -> HermesResult<ExecApprovalGrant> {
         self.store
             .consume_script(session_id, canonical_workspace_root, call_id)
+    }
+
+    fn consume_script_matching(
+        &self,
+        session_id: &str,
+        canonical_workspace_root: &Path,
+        call_id: &str,
+        invocation_sha256: &str,
+    ) -> HermesResult<ExecApprovalGrant> {
+        self.store.consume_script_matching(
+            session_id,
+            canonical_workspace_root,
+            call_id,
+            invocation_sha256,
+        )
+    }
+
+    fn peek_script_request(
+        &self,
+        session_id: &str,
+        canonical_workspace_root: &Path,
+        call_id: &str,
+    ) -> HermesResult<ExecApprovalRequest> {
+        self.store
+            .peek_script_request(session_id, canonical_workspace_root, call_id)
     }
 
     /// Await an approval result and consume its grant exactly once.
@@ -925,6 +1134,7 @@ fn is_sha256_digest(value: &str) -> bool {
 struct PreparedExecInvocation {
     working_dir: PinnedWorkingDir,
     cwd: PathBuf,
+    cwd_identity: Option<(u64, u64)>,
     script_args: Vec<String>,
     environment: Vec<(OsString, OsString)>,
     timeout_secs: u64,
@@ -940,6 +1150,10 @@ fn prepare_exec_invocation(
     let cwd = optional_exec_string(args, "cwd")?.unwrap_or(".");
     let working_dir = pin_working_dir(&ctx.path_policy, Path::new(cwd))?;
     let _command_path = working_dir.command_path()?;
+    #[cfg(target_os = "linux")]
+    let cwd_identity = Some(working_dir.identity()?);
+    #[cfg(not(target_os = "linux"))]
+    let cwd_identity = None;
     let cwd = working_dir.path().to_path_buf();
     let script_args = exec_script_args(args)?;
     let environment = exec_environment(args)?;
@@ -956,6 +1170,7 @@ fn prepare_exec_invocation(
     Ok(PreparedExecInvocation {
         working_dir,
         cwd,
+        cwd_identity,
         script_args,
         environment,
         timeout_secs,
@@ -1154,6 +1369,11 @@ impl ScriptRunner for TokioScriptRunner {
         }
         let spawned = command.spawn();
         #[cfg(target_os = "linux")]
+        let restored_cloexec = invocation.approved_script.as_ref().map_or(
+            Ok(()),
+            MaterializedApprovedScript::restore_cloexec_after_spawn,
+        );
+        #[cfg(target_os = "linux")]
         {
             drop(invocation.approved_script.take());
             drop(spawn_guard);
@@ -1161,7 +1381,20 @@ impl ScriptRunner for TokioScriptRunner {
         let mut child = spawned.map_err(|error| {
             HermesError::Tool(format!("failed to start approved script: {error}"))
         })?;
+        // The guard is constructed before the CLOEXEC-restoration check so a
+        // restoration failure tears down the entire process group, not only
+        // the direct child, before the leader is reaped, and the guard is
+        // already disarmed by then.
         let mut process_group = ProcessGroupGuard::new(child.id());
+        #[cfg(target_os = "linux")]
+        if let Err(error) = restored_cloexec {
+            process_group.kill_group();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(HermesError::Tool(format!(
+                "failed to restore approved script descriptor: {error}"
+            )));
+        }
         let stdout = child.stdout.take().ok_or_else(|| {
             HermesError::Tool("approved script standard output pipe was unavailable".to_owned())
         })?;
@@ -1177,12 +1410,9 @@ impl ScriptRunner for TokioScriptRunner {
             tokio::spawn(drain_pipe(stderr, PipeKind::Stderr, Arc::clone(&capture)));
         let mut reader_cleanup = ReaderCleanup::new(&stdout_task, &stderr_task);
 
-        let (status, timed_out) = match tokio::time::timeout(invocation.timeout, child.wait()).await
-        {
-            Ok(Ok(status)) => {
-                process_group.kill_group();
-                (Some(status), false)
-            }
+        let wait = wait_and_cleanup_group(&mut child, &mut process_group);
+        let (status, timed_out) = match tokio::time::timeout(invocation.timeout, wait).await {
+            Ok(Ok(status)) => (Some(status), false),
             Ok(Err(error)) => {
                 terminate_and_reap(&mut child, &mut process_group).await;
                 return Err(error.into());
@@ -1196,7 +1426,7 @@ impl ScriptRunner for TokioScriptRunner {
         drain_readers(&mut stdout_task, &mut stderr_task, &capture).await?;
         reader_cleanup.disarm();
         let output = capture.lock().await.finish(status, timed_out);
-        Ok(output)
+        Ok(output.bounded(invocation.max_output_bytes))
     }
 }
 
@@ -1208,6 +1438,15 @@ struct ProcessGroupGuard {
 impl ProcessGroupGuard {
     const fn new(pgid: Option<u32>) -> Self {
         Self { pgid }
+    }
+
+    /// Disarm the guard without signaling the group.
+    ///
+    /// The leader must still be unreaped when this is called: once the leader
+    /// is reaped, its process-group ID may be recycled by an unrelated process
+    /// group, so the guard must never signal afterwards.
+    const fn disarm(&mut self) {
+        self.pgid = None;
     }
 
     fn kill_group(&mut self) {
@@ -1243,6 +1482,120 @@ fn kill_exec_process_group(group_id: u32) {
 
 #[cfg(not(unix))]
 fn kill_exec_process_group(_group_id: u32) {}
+
+/// Wait for the direct child while keeping it unreaped, signal surviving group
+/// members while the leader still pins the process-group ID, then reap.
+///
+/// Invariant: the guard is disarmed before the leader is reaped on every
+/// path, so a reaped process-group ID (which the kernel may already have
+/// recycled onto an unrelated process group) is never signaled afterwards.
+/// On the unreaped-exit path the group is killed (which disarms the guard)
+/// before the reap. On the direct-wait fallback, when `waitid(WNOWAIT)`
+/// cannot observe the exit, the guard is disarmed without signaling before
+/// `child.wait()` reaps: containment degrades rather than racing a kill
+/// against group-ID recycling.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "wasi",
+    )),
+))]
+async fn wait_and_cleanup_group(
+    child: &mut Child,
+    process_group: &mut ProcessGroupGuard,
+) -> std::io::Result<ExitStatus> {
+    use rustix::process::Pid;
+
+    let pgid = process_group.pgid;
+    let target = child
+        .id()
+        .filter(|&id| pgid == Some(id) && id > 1)
+        .and_then(|id| {
+            i32::try_from(id)
+                .ok()
+                .and_then(Pid::from_raw)
+                .map(|pid| (id, pid))
+        });
+    if let Some((raw_pid, pid)) = target
+        && wait_for_exit_unreaped(pid).await
+    {
+        kill_exec_process_group(raw_pid);
+        process_group.kill_group();
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+    }
+    // Direct-wait fallback: the leader is about to be reaped unseen, so the
+    // guard must be disarmed first (see the invariant above).
+    process_group.disarm();
+    child.wait().await
+}
+
+#[cfg(not(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "wasi",
+    )),
+)))]
+async fn wait_and_cleanup_group(
+    child: &mut Child,
+    process_group: &mut ProcessGroupGuard,
+) -> std::io::Result<ExitStatus> {
+    // Group signaling is unavailable here anyway; disarming keeps the
+    // never-signal-after-reap invariant uniform across platforms.
+    process_group.disarm();
+    child.wait().await
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "wasi",
+    ))
+))]
+async fn wait_for_exit_unreaped(pid: rustix::process::Pid) -> bool {
+    use rustix::io::Errno;
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    let Ok(mut sigchld) = signal(SignalKind::child()) else {
+        loop {
+            match waitid(WaitId::Pid(pid), options) {
+                Ok(status) => return status.is_some(),
+                Err(Errno::INTR) => {}
+                Err(_) => return false,
+            }
+        }
+    };
+    loop {
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if sigchld.recv().await.is_none() {
+                    return false;
+                }
+            }
+            Err(Errno::INTR) => {}
+            Err(error) => {
+                tracing::debug!(%error, "waitid(WNOWAIT) unavailable; falling back to direct wait");
+                return false;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum PipeKind {
@@ -1347,17 +1700,17 @@ impl OutputCapture {
     }
 
     fn push(&mut self, kind: PipeKind, bytes: &[u8]) -> bool {
-        let retained = self.stdout.len().saturating_add(self.stderr.len());
-        let remaining = self.limit.saturating_sub(retained);
+        let buffer = match kind {
+            PipeKind::Stdout => &mut self.stdout,
+            PipeKind::Stderr => &mut self.stderr,
+        };
+        let remaining = self.limit.saturating_sub(buffer.len());
         let count = remaining.min(bytes.len());
-        match kind {
-            PipeKind::Stdout => self.stdout.extend_from_slice(&bytes[..count]),
-            PipeKind::Stderr => self.stderr.extend_from_slice(&bytes[..count]),
-        }
+        buffer.extend_from_slice(&bytes[..count]);
         if count != bytes.len() {
             self.truncated = true;
         }
-        retained.saturating_add(count) < self.limit
+        buffer.len() < self.limit
     }
 
     fn finish(&mut self, status: Option<ExitStatus>, timed_out: bool) -> ScriptOutput {
@@ -1465,6 +1818,78 @@ async fn drain_readers(
     Ok(())
 }
 
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    let mut end = 0;
+    for (index, character) in text.char_indices() {
+        let next = index.saturating_add(character.len_utf8());
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+
+/// Credential-signaling words that force unconditional value redaction in the
+/// environment preview, regardless of how short the value is.
+const SENSITIVE_ENV_KEY_WORDS: &[&str] = &[
+    "SECRET",
+    "TOKEN",
+    "KEY",
+    "PASS",
+    "PASSWORD",
+    "AUTH",
+    "CREDENTIAL",
+    "PRIVATE",
+    "COOKIE",
+    "SESSION",
+    "JWT",
+    "BEARER",
+    "PAT",
+    "SIGNING",
+    "HMAC",
+    "CERT",
+];
+
+/// Whether an environment key signals a credential by its uppercase name.
+fn is_credential_env_key(key: &str) -> bool {
+    let uppercase = key.to_ascii_uppercase();
+    SENSITIVE_ENV_KEY_WORDS
+        .iter()
+        .any(|word| uppercase.contains(word))
+}
+
+fn redacted_env_preview(
+    environment: &[(OsString, OsString)],
+    secrets: &SecretScope,
+) -> Vec<String> {
+    let mut preview = Vec::new();
+    let mut used = 0_usize;
+    for (key, value) in environment {
+        let remaining = MAX_ENV_PREVIEW_BYTES.saturating_sub(used);
+        if remaining == 0 {
+            break;
+        }
+        let key_text = key.to_string_lossy();
+        // A credential-signaling key always previews fully redacted, no
+        // matter how short its value is: `PASSWORD=abc` is as much a secret as
+        // a long token, while the shape-based redactor replaces only longer
+        // assignment values. Every other value still passes through the
+        // redactor so embedded credential patterns under benign key names
+        // are caught as well.
+        let line = if is_credential_env_key(&key_text) {
+            format!("{key_text}=[REDACTED]")
+        } else {
+            let line = format!("{}={}", key_text, value.to_string_lossy());
+            Redactor::redact_text(&line, Some(secrets))
+        };
+        let line = truncate_utf8_bytes(&line, remaining).to_owned();
+        used = used.saturating_add(line.len());
+        preview.push(line);
+    }
+    preview
+}
+
 /// Approval-gated browser script tool.
 pub struct BrowserExecTool {
     runner: Arc<dyn ScriptRunner>,
@@ -1498,6 +1923,7 @@ struct BrowserExecApproval {
     approvals: Arc<ExecApprovalGate>,
     request: ExecApprovalRequest,
     script: Arc<ResolvedExecScript>,
+    cwd_identity: Option<(u64, u64)>,
     issued: Mutex<Option<ExecApprovalGrant>>,
 }
 
@@ -1511,9 +1937,16 @@ impl ApprovalGrantHandle for BrowserExecApproval {
                 "the prepared execution grant was already issued".to_owned(),
             ));
         }
-        let grant = self
-            .approvals
-            .issue_with_script(self.request.clone(), Arc::clone(&self.script))?;
+        let grant = if let Some(cwd_identity) = self.cwd_identity {
+            self.approvals.issue_with_script_identity(
+                self.request.clone(),
+                Arc::clone(&self.script),
+                Some(cwd_identity),
+            )?
+        } else {
+            self.approvals
+                .issue_with_script(self.request.clone(), Arc::clone(&self.script))?
+        };
         *issued = Some(grant);
         Ok(())
     }
@@ -1597,6 +2030,7 @@ impl Tool for BrowserExecTool {
             .iter()
             .map(|(key, _)| key.to_string_lossy().into_owned())
             .collect();
+        let env_preview = redacted_env_preview(&prepared_invocation.environment, &ctx.secrets);
         let request = ExecApprovalRequest::new(
             ctx.session_id.as_str(),
             ctx.path_policy.root(),
@@ -1615,6 +2049,7 @@ impl Tool for BrowserExecTool {
                 json!(prepared_invocation.script_args),
             ),
             ("env_keys".to_owned(), json!(env_keys)),
+            ("env_preview".to_owned(), json!(env_preview)),
             (
                 "timeout_secs".to_owned(),
                 json!(prepared_invocation.timeout_secs),
@@ -1634,6 +2069,7 @@ impl Tool for BrowserExecTool {
                 approvals: Arc::clone(&self.approvals),
                 request,
                 script,
+                cwd_identity: prepared_invocation.cwd_identity,
                 issued: Mutex::new(None),
             }),
         }))
@@ -1642,10 +2078,18 @@ impl Tool for BrowserExecTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         validate_exec_args(&args)?;
         let call_id = authoritative_call_id(ctx)?;
-        let grant = self.approvals.consume_script(
+        let approved_request = self.approvals.peek_script_request(
             ctx.session_id.as_str(),
             ctx.path_policy.root(),
             call_id,
+        )?;
+        let prepared_invocation =
+            prepare_exec_invocation(&args, ctx, &approved_request.script_sha256)?;
+        let grant = self.approvals.consume_script_matching(
+            ctx.session_id.as_str(),
+            ctx.path_policy.root(),
+            call_id,
+            &prepared_invocation.invocation_sha256,
         )?;
         let script = grant.script().ok_or_else(|| {
             HermesError::Security("approved execution grant has no script snapshot".to_owned())
@@ -1656,10 +2100,11 @@ impl Tool for BrowserExecTool {
                 "approved script snapshot no longer matches the grant".to_owned(),
             ));
         }
-        let prepared_invocation = prepare_exec_invocation(&args, ctx, &script_sha256)?;
-        if prepared_invocation.invocation_sha256 != grant.request().invocation_sha256 {
+        if let Some(approved_cwd) = grant.cwd_identity()
+            && prepared_invocation.cwd_identity != Some(approved_cwd)
+        {
             return Err(HermesError::Security(
-                "browser_exec invocation does not match its approved argument digest".to_owned(),
+                "approved execution working directory changed before execution".to_owned(),
             ));
         }
         let materialized = materialize_approved_script(script)?;
@@ -1992,9 +2437,14 @@ mod tests {
         assert!(!capture.push(PipeKind::Stdout, b"678"));
         assert!(!capture.truncated);
         assert_eq!(capture.stdout, b"12345678".to_vec());
-        assert!(!capture.push(PipeKind::Stderr, b"9"));
+        assert!(capture.push(PipeKind::Stderr, b"9"));
+        assert!(!capture.truncated);
+        assert_eq!(capture.stderr, b"9".to_vec());
+        assert!(!capture.push(PipeKind::Stderr, b"2345678"));
+        assert!(!capture.truncated);
+        assert_eq!(capture.stderr, b"92345678".to_vec());
+        assert!(!capture.push(PipeKind::Stdout, b"x"));
         assert!(capture.truncated);
-        assert_eq!(capture.stderr, Vec::<u8>::new());
 
         let mut capture = OutputCapture::new(4);
         assert!(!capture.push(PipeKind::Stdout, b"abcdef"));
@@ -2094,6 +2544,160 @@ mod tests {
         );
         drop(issued);
         drop(consumed);
+    }
+
+    #[test]
+    fn closed_call_identity_survives_grant_ttl() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        let request = request(directory.path(), "tombstone-ttl");
+        let issued = store.issue(request.clone()).unwrap();
+        let consumed = store.consume(&request).unwrap();
+        {
+            let mut inner = store.inner.lock().unwrap();
+            let closed_at = inner.closed.get_mut(&call_identity_key(&request)).unwrap();
+            *closed_at = Instant::now()
+                .checked_sub(DEFAULT_GRANT_TTL.saturating_add(Duration::from_hours(24)))
+                .unwrap();
+        }
+
+        let error = store.issue(request.clone()).unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+        drop(issued);
+        drop(consumed);
+    }
+
+    #[test]
+    fn closed_call_identity_rejects_a_different_invocation_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        let revoked = request(directory.path(), "identity-reuse");
+        drop(store.issue(revoked.clone()).unwrap());
+
+        let mut changed = revoked;
+        changed.invocation_sha256 = "22".repeat(32);
+        let error = store.issue(changed).unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+
+        let consumed = request(directory.path(), "identity-consumed");
+        let issued = store.issue(consumed.clone()).unwrap();
+        let used = store.consume(&consumed).unwrap();
+        let mut changed = consumed;
+        changed.invocation_sha256 = "33".repeat(32);
+        let error = store.issue(changed).unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+        drop(issued);
+        drop(used);
+    }
+
+    #[test]
+    fn duplicate_active_call_id_is_rejected_at_issue() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        let first = request(directory.path(), "duplicate-call");
+        let issued = store.issue(first.clone()).unwrap();
+
+        let mut second = first;
+        second.invocation_sha256 = "44".repeat(32);
+        let error = store.issue(second).unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+        drop(issued);
+    }
+
+    #[test]
+    fn tombstone_saturation_fails_issue_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        for index in 0..MAX_CLOSED_TOMBSTONES {
+            drop(
+                store
+                    .issue(request(directory.path(), &format!("saturate-{index}")))
+                    .unwrap(),
+            );
+        }
+
+        // A saturated closed set fails issuance closed: a grant whose closing
+        // tombstone has no reserved slot is never issued, so it can never be
+        // issued, revoked, and re-issued with a different invocation digest.
+        let error = store
+            .issue(request(directory.path(), "post-saturation"))
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+
+        let mut changed = request(directory.path(), "saturate-0");
+        changed.invocation_sha256 = "55".repeat(32);
+        let error = store.issue(changed).unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+    }
+
+    #[test]
+    fn saturated_closed_set_still_tombstones_an_active_grant() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        let reserved = request(directory.path(), "reserved-close");
+        let grant = store.issue(reserved.clone()).unwrap();
+        // Saturate the closed set past the issued grant's reservation, the way
+        // a storm of late revocations of expired grants can.
+        {
+            let mut inner = store.inner.lock().unwrap();
+            for index in 0..MAX_CLOSED_TOMBSTONES {
+                inner.closed.insert(
+                    call_identity_key(&request(directory.path(), &format!("noise-{index}"))),
+                    Instant::now(),
+                );
+            }
+        }
+
+        // Dropping the still-active grant must record its tombstone even at
+        // saturation: the closed identity can never be re-issued afterwards.
+        drop(grant);
+        let mut changed = reserved;
+        changed.invocation_sha256 = "66".repeat(32);
+        let error = store.issue(changed).unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+    }
+
+    #[test]
+    fn same_owner_string_scopes_cannot_double_claim() {
+        let registry = Arc::new(TabOwnershipRegistry::default());
+        let mut first =
+            ExecTabOwnership::with_registry("same-owner", Arc::clone(&registry)).unwrap();
+        let mut second = ExecTabOwnership::with_registry("same-owner", registry).unwrap();
+        first.record_created("shared-target").unwrap();
+        first.record_created("shared-target").unwrap();
+
+        let error = second.record_created("shared-target").unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+    }
+
+    #[test]
+    fn current_target_is_validated_and_cleared_when_removed_or_drained() {
+        let registry = Arc::new(TabOwnershipRegistry::default());
+        let mut ownership = ExecTabOwnership::with_registry("owner", registry).unwrap();
+
+        ownership.set_current("   ");
+        assert_eq!(ownership.current(), None);
+
+        ownership.set_current("target-1");
+        ownership.record_created("target-1").unwrap();
+        assert!(ownership.remove_created("target-1"));
+        assert_eq!(ownership.current(), None);
+
+        ownership.set_current("target-2");
+        ownership.record_created("target-2").unwrap();
+        assert_eq!(
+            ownership.drain_owned_for_teardown(),
+            vec!["target-2".to_owned()]
+        );
+        assert_eq!(ownership.current(), None);
+
+        ownership.set_current("sibling");
+        ownership.record_created("owned").unwrap();
+        assert_eq!(
+            ownership.drain_owned_for_teardown(),
+            vec!["owned".to_owned()]
+        );
+        assert_eq!(ownership.current(), Some("sibling"));
     }
 
     #[test]
@@ -2255,6 +2859,13 @@ mod memfd_tests {
         materialized.clear_cloexec_for_spawn().unwrap();
         assert!(
             !rustix::io::fcntl_getfd(materialized.descriptor.as_ref())
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+
+        materialized.restore_cloexec_after_spawn().unwrap();
+        assert!(
+            rustix::io::fcntl_getfd(materialized.descriptor.as_ref())
                 .unwrap()
                 .contains(rustix::io::FdFlags::CLOEXEC)
         );
