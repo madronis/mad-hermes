@@ -445,6 +445,7 @@ dependencies = [
  "hermes-core",
  "hermes-security",
  "hermes-storage",
+ "hermes-terminal",
  "serde",
  "serde_json",
  "thiserror",
