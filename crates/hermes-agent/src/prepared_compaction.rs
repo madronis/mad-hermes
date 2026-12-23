@@ -1,0 +1,2013 @@
+//! Prepared context compaction and matching-pass request deferral.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use hermes_core::{Message, Role, SessionId};
+use hermes_providers::types::ChatRequest;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::AbortHandle;
+
+use crate::compressor::CompressionOutcome;
+use crate::deferred_send::{DeferredSendDecision, deferred_request_fits};
+
+/// Fraction of the compression threshold below which prepare-ahead remains idle.
+pub const PREPARE_BAND_REMAINDER: usize = 88;
+
+/// Maximum number of background prepared compactions across the process.
+pub(crate) const MAX_PREPARED_COMPACTIONS: usize = 2;
+
+/// Process-wide admission limit for background prepared compactions.
+pub(crate) static PREPARED_COMPACTION_SLOTS: Semaphore =
+    Semaphore::const_new(MAX_PREPARED_COMPACTIONS);
+
+/// Maximum time a foreground preflight waits for a prepared pass.
+pub(crate) const PREPARED_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Maximum number of sessions retaining prepared-compaction state.
+pub(crate) const MAX_PREPARED_COMPACTION_SESSIONS: usize = 64;
+
+/// Idle lifetime of per-session prepared-compaction state.
+pub(crate) const PREPARED_SESSION_TTL: Duration = Duration::from_mins(30);
+
+/// Stable identity of the transcript covered by one prepared pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedWindow {
+    /// Session whose transcript owns this window.
+    pub session_id: SessionId,
+    /// Stable head offset, after the pinned system prompt when one exists.
+    pub compress_start: usize,
+    /// Exclusive end of the snapshot; later messages stay in the live tail.
+    pub compress_end: usize,
+    identities: Vec<MessageIdentity>,
+}
+
+impl PreparedWindow {
+    fn plan(messages: &[Message], session_id: &SessionId) -> Option<Self> {
+        if session_id.as_str().is_empty() || messages.len() <= 2 {
+            return None;
+        }
+        let compress_start = usize::from(
+            messages
+                .first()
+                .is_some_and(|message| message.role == Role::System),
+        );
+        let compress_end = messages.len();
+        (compress_start < compress_end).then(|| Self {
+            session_id: session_id.clone(),
+            compress_start,
+            compress_end,
+            identities: messages.iter().map(MessageIdentity::new).collect(),
+        })
+    }
+
+    fn matches(&self, messages: &[Message], session_id: &SessionId, compress_start: usize) -> bool {
+        if self.session_id != *session_id
+            || self.compress_start != compress_start
+            || self.compress_end > messages.len()
+            || self.identities.len() != self.compress_end
+        {
+            return false;
+        }
+        self.identities
+            .iter()
+            .zip(messages)
+            .all(|(expected, current)| expected.matches(current))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MessageIdentity {
+    role: Role,
+    tool_calls: Vec<(String, String)>,
+    tool_call_id: Option<String>,
+    tool_name: Option<String>,
+    uid: Option<String>,
+    text: String,
+}
+
+impl MessageIdentity {
+    fn new(message: &Message) -> Self {
+        let text = if message.role == Role::Tool {
+            String::new()
+        } else {
+            message.content.trim().to_owned()
+        };
+        Self {
+            role: message.role,
+            tool_calls: message
+                .tool_calls
+                .iter()
+                .map(|call| (call.id.clone(), call.name.clone()))
+                .collect(),
+            tool_call_id: message.tool_call_id.clone(),
+            tool_name: message.name.clone(),
+            uid: message.uid.clone().filter(|uid| !uid.is_empty()),
+            text,
+        }
+    }
+
+    fn matches(&self, current: &Message) -> bool {
+        let current = Self::new(current);
+        if self.role != current.role
+            || self.tool_calls != current.tool_calls
+            || self.tool_call_id != current.tool_call_id
+            || self.tool_name != current.tool_name
+        {
+            return false;
+        }
+        match (self.uid.as_deref(), current.uid.as_deref()) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => self.text == current.text,
+        }
+    }
+}
+
+/// One concrete background prepared-compaction pass.
+pub struct PendingPass {
+    window: PreparedWindow,
+    state: Mutex<PassState>,
+    abort_handle: Mutex<Option<AbortHandle>>,
+    done: Notify,
+    started_at: Instant,
+    wait_timeout: Duration,
+}
+
+#[derive(Debug, Default)]
+struct PassState {
+    finished: bool,
+    cancelled: bool,
+}
+
+impl PendingPass {
+    fn new(window: PreparedWindow, wait_timeout: Duration) -> Self {
+        Self {
+            window,
+            state: Mutex::new(PassState::default()),
+            abort_handle: Mutex::new(None),
+            done: Notify::new(),
+            started_at: Instant::now(),
+            wait_timeout,
+        }
+    }
+
+    /// Borrow the exact window this pass is summarizing.
+    #[must_use]
+    pub fn window(&self) -> &PreparedWindow {
+        &self.window
+    }
+
+    /// Whether this pass finished or was cancelled.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        let state = lock(&self.state);
+        state.finished || state.cancelled
+    }
+
+    /// Whether this pass was superseded or explicitly cancelled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        lock(&self.state).cancelled
+    }
+
+    /// Attach the worker's abort handle without losing a concurrent cancellation.
+    pub(crate) fn attach_abort_handle(&self, handle: AbortHandle) {
+        let mut slot = lock(&self.abort_handle);
+        if self.is_finished() {
+            let cancelled = self.is_cancelled();
+            drop(slot);
+            if cancelled {
+                handle.abort();
+            }
+            return;
+        }
+        *slot = Some(handle);
+    }
+
+    /// Abort the worker and wake every waiter without disturbing a newer pass.
+    pub fn cancel(&self) {
+        let mut state = lock(&self.state);
+        if state.finished || state.cancelled {
+            return;
+        }
+        state.cancelled = true;
+        drop(state);
+        let handle = lock(&self.abort_handle).as_ref().cloned();
+        self.done.notify_waiters();
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+    }
+
+    fn finish(&self) {
+        let mut state = lock(&self.state);
+        if state.finished {
+            return;
+        }
+        state.finished = true;
+        drop(state);
+        self.done.notify_waiters();
+    }
+
+    /// Remaining foreground wait budget measured from pass creation.
+    #[must_use]
+    pub(crate) fn wait_remaining(&self) -> Duration {
+        self.wait_timeout.saturating_sub(self.started_at.elapsed())
+    }
+
+    /// Wait until this pass finishes or is cancelled.
+    pub async fn wait(&self) {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            let _enabled = notified.as_mut().enable();
+            if self.is_finished() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl fmt::Debug for PendingPass {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PendingPass")
+            .field("window", &self.window)
+            .field("finished", &self.is_finished())
+            .field("cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PreparedSummary {
+    window: PreparedWindow,
+    outcome: CompressionOutcome,
+}
+
+impl PreparedSummary {
+    fn splice(&self, messages: &[Message], session_id: &SessionId) -> Option<CompressionOutcome> {
+        let planned = PreparedWindow::plan(messages, session_id)?;
+        if !self
+            .window
+            .matches(messages, session_id, planned.compress_start)
+            || !self.outcome.compressed
+        {
+            return None;
+        }
+        let mut spliced = self.outcome.messages.clone();
+        spliced.extend_from_slice(messages.get(self.window.compress_end..)?);
+        Some(CompressionOutcome {
+            before_messages: messages.len(),
+            after_messages: spliced.len(),
+            messages: spliced,
+            compressed: true,
+            note: self.outcome.note.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct PreparedState {
+    entry: Option<PreparedSummary>,
+    pending: Option<Arc<PendingPass>>,
+    needs_provider_context: bool,
+}
+
+/// Prepared-summary state shared by foreground preflights and one background pass.
+#[derive(Debug, Clone, Default)]
+pub struct PreparedCompaction {
+    state: Arc<Mutex<PreparedState>>,
+}
+
+impl PreparedCompaction {
+    /// Create empty prepared state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fast read-only liveness check, before any compaction-window planning.
+    ///
+    /// A completed candidate takes precedence over deferral, and provider-context
+    /// compaction always requires a fresh summary.
+    #[must_use]
+    pub fn has_running_pass(&self) -> bool {
+        let state = lock(&self.state);
+        if state.needs_provider_context || state.entry.is_some() {
+            return false;
+        }
+        state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !pending.is_finished())
+    }
+
+    /// Return the concrete running pass only when its exact snapshot still matches.
+    /// This peeks without consuming an entry or cancelling the worker.
+    #[must_use]
+    pub fn matching_running_pass(
+        &self,
+        messages: &[Message],
+        session_id: &SessionId,
+    ) -> Option<Arc<PendingPass>> {
+        if session_id.as_str().is_empty() {
+            return None;
+        }
+        let planned = PreparedWindow::plan(messages, session_id)?;
+        let state = lock(&self.state);
+        if state.needs_provider_context || state.entry.is_some() {
+            return None;
+        }
+        let pending = state.pending.as_ref()?.clone();
+        if pending.is_finished()
+            || !pending
+                .window
+                .matches(messages, session_id, planned.compress_start)
+        {
+            return None;
+        }
+        Some(pending)
+    }
+
+    /// Whether `pending` is still this state's active, unfinished pass.
+    #[must_use]
+    pub fn is_pass_running(&self, pending: &Arc<PendingPass>) -> bool {
+        let state = lock(&self.state);
+        state
+            .pending
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, pending))
+            && !pending.is_finished()
+    }
+
+    /// Reserve one concrete pass over a transcript snapshot.
+    /// Existing ready or running work is retained, preventing duplicate billing.
+    #[must_use]
+    pub fn begin_pass(
+        &self,
+        messages: &[Message],
+        session_id: &SessionId,
+    ) -> Option<Arc<PendingPass>> {
+        self.begin_pass_with_wait_timeout(messages, session_id, PREPARED_WAIT_TIMEOUT)
+    }
+
+    fn begin_pass_with_wait_timeout(
+        &self,
+        messages: &[Message],
+        session_id: &SessionId,
+        wait_timeout: Duration,
+    ) -> Option<Arc<PendingPass>> {
+        let window = PreparedWindow::plan(messages, session_id)?;
+        let mut state = lock(&self.state);
+        if state.needs_provider_context || state.entry.is_some() || state.pending.is_some() {
+            return None;
+        }
+        let pending = Arc::new(PendingPass::new(window, wait_timeout));
+        state.pending = Some(Arc::clone(&pending));
+        Some(pending)
+    }
+
+    /// Publish a finished pass only if it has not been superseded.
+    pub fn finish_pass(&self, pending: &Arc<PendingPass>, outcome: CompressionOutcome) {
+        let window = pending.window.clone();
+        let mut state = lock(&self.state);
+        let is_current = state
+            .pending
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, pending));
+        let cancelled = pending.is_cancelled();
+        if is_current {
+            state.pending = None;
+            if outcome.compressed && !cancelled {
+                state.entry = Some(PreparedSummary { window, outcome });
+            }
+        }
+        drop(state);
+        pending.finish();
+    }
+
+    fn cancel_pass(&self, pending: &Arc<PendingPass>) {
+        {
+            let mut state = lock(&self.state);
+            let is_current = state
+                .pending
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, pending));
+            if is_current {
+                state.pending = None;
+            }
+        }
+        pending.cancel();
+    }
+
+    /// Consume a ready result and splice it into the current transcript tail.
+    /// A running pass is superseded because foreground compaction is proceeding.
+    #[must_use]
+    pub fn take(&self, messages: &[Message], session_id: &SessionId) -> Option<CompressionOutcome> {
+        let (entry, pending) = {
+            let mut state = lock(&self.state);
+            (state.entry.take(), state.pending.take())
+        };
+        if let Some(pending) = pending {
+            pending.cancel();
+        }
+        entry.and_then(|entry| entry.splice(messages, session_id))
+    }
+
+    /// Drop ready work and cancel the current pass at a session boundary.
+    pub fn discard(&self) {
+        let pending = {
+            let mut state = lock(&self.state);
+            state.entry = None;
+            state.pending.take()
+        };
+        if let Some(pending) = pending {
+            pending.cancel();
+        }
+    }
+
+    /// Disable future prepared passes when provider-supplied context is required.
+    pub fn stop_for_provider_context(&self) {
+        lock(&self.state).needs_provider_context = true;
+    }
+
+    /// Whether no ready or running prepared result exists.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        let state = lock(&self.state);
+        state.entry.is_none() && state.pending.is_none()
+    }
+}
+
+/// Clears a prepared pass if its worker exits before publishing an outcome.
+pub(crate) struct FinishPassGuard {
+    prepared: PreparedCompaction,
+    pending: Arc<PendingPass>,
+    finished: bool,
+}
+
+impl FinishPassGuard {
+    /// Guard one worker's exact prepared state and pending pass.
+    pub(crate) fn new(prepared: PreparedCompaction, pending: Arc<PendingPass>) -> Self {
+        Self {
+            prepared,
+            pending,
+            finished: false,
+        }
+    }
+
+    /// Publish an outcome and disarm the abnormal-exit cleanup.
+    pub(crate) fn finish(mut self, outcome: CompressionOutcome) {
+        self.prepared.finish_pass(&self.pending, outcome);
+        self.finished = true;
+    }
+}
+
+impl Drop for FinishPassGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.prepared.cancel_pass(&self.pending);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PreparedSessionEntry {
+    prepared: PreparedCompaction,
+    last_touched: Instant,
+}
+
+/// Bounded, idle-expiring prepared-compaction states keyed by session.
+#[derive(Debug)]
+pub(crate) struct PreparedCompactionSessions {
+    entries: HashMap<SessionId, PreparedSessionEntry>,
+    capacity: usize,
+    idle_ttl: Duration,
+}
+
+impl PreparedCompactionSessions {
+    fn new(capacity: usize, idle_ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity,
+            idle_ttl,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(capacity: usize, idle_ttl: Duration) -> Self {
+        Self::new(capacity, idle_ttl)
+    }
+
+    /// Look up or insert a session, expiring idle states and evicting the oldest at capacity.
+    pub(crate) fn get_or_default(&mut self, session_id: &SessionId) -> PreparedCompaction {
+        self.get_or_default_at(session_id, Instant::now())
+    }
+
+    fn get_or_default_at(&mut self, session_id: &SessionId, now: Instant) -> PreparedCompaction {
+        self.sweep_expired(now);
+        if self.capacity == 0 {
+            return PreparedCompaction::new();
+        }
+        if let Some(entry) = self.entries.get_mut(session_id) {
+            entry.last_touched = now;
+            return entry.prepared.clone();
+        }
+        while self.entries.len() >= self.capacity {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_touched)
+                .map(|(oldest_id, _)| oldest_id.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                evicted.prepared.discard();
+            }
+        }
+        let prepared = PreparedCompaction::new();
+        self.entries.insert(
+            session_id.clone(),
+            PreparedSessionEntry {
+                prepared: prepared.clone(),
+                last_touched: now,
+            },
+        );
+        prepared
+    }
+
+    fn sweep_expired(&mut self, now: Instant) {
+        let expired: Vec<SessionId> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| now.saturating_duration_since(entry.last_touched) >= self.idle_ttl)
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        for session_id in expired {
+            if let Some(expired) = self.entries.remove(&session_id) {
+                expired.prepared.discard();
+            }
+        }
+    }
+
+    /// Remove a session so its owner can cancel the state outside the map lock.
+    pub(crate) fn remove(&mut self, session_id: &SessionId) -> Option<PreparedCompaction> {
+        self.entries.remove(session_id).map(|entry| entry.prepared)
+    }
+}
+
+impl Default for PreparedCompactionSessions {
+    fn default() -> Self {
+        Self::new(MAX_PREPARED_COMPACTION_SESSIONS, PREPARED_SESSION_TTL)
+    }
+}
+
+/// Session binding for one preflight decision that deferred to a concrete pass.
+#[derive(Clone)]
+pub struct PreparedDeferral {
+    session_id: SessionId,
+    prepared: PreparedCompaction,
+    pending: Arc<PendingPass>,
+}
+
+impl PreparedDeferral {
+    /// Whether the exact pass that justified this deferral is still running.
+    /// This query never consumes the retry-cycle wire-fit obligation.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.prepared.is_pass_running(&self.pending)
+    }
+
+    fn matches_session(&self, session_id: &SessionId) -> bool {
+        self.session_id == *session_id
+    }
+}
+
+impl fmt::Debug for PreparedDeferral {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedDeferral")
+            .field("session_id", &self.session_id)
+            .field("pending", &self.pending)
+            .field("active", &self.is_active())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Defer only for concrete prepared state, a matching live pass, and a fitting request.
+#[must_use]
+pub fn defer_for_running_prepared(
+    prepared: Option<&PreparedCompaction>,
+    messages: &[Message],
+    session_id: &SessionId,
+    request_tokens: Option<usize>,
+    output_reserve: usize,
+    context_window: usize,
+    provider_overflow: bool,
+) -> Option<PreparedDeferral> {
+    if provider_overflow {
+        return None;
+    }
+    let prepared = prepared?;
+    if !prepared.has_running_pass() {
+        return None;
+    }
+    let pending = prepared.matching_running_pass(messages, session_id)?;
+    let request_tokens = request_tokens?;
+    if context_window == 0
+        || request_tokens.saturating_add(output_reserve) >= context_window
+        || !prepared.is_pass_running(&pending)
+    {
+        return None;
+    }
+    Some(PreparedDeferral {
+        session_id: session_id.clone(),
+        prepared: prepared.clone(),
+        pending,
+    })
+}
+
+tokio::task_local! {
+    static CURRENT_PREPARED_DEFERRAL: Option<PreparedDeferral>;
+}
+
+/// Scope one completion attempt cycle to its prepared-deferral wire-fit guard.
+/// `None` is an explicit next-preflight clear, including inside an older scope.
+pub async fn scope_prepared_deferral<F>(marker: Option<PreparedDeferral>, future: F) -> F::Output
+where
+    F: Future,
+{
+    CURRENT_PREPARED_DEFERRAL.scope(marker, future).await
+}
+
+fn current_guard(session_id: &SessionId) -> Option<PreparedDeferral> {
+    CURRENT_PREPARED_DEFERRAL
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+        .filter(|marker| marker.matches_session(session_id))
+}
+
+/// Whether this attempt cycle still owes its final full-wire fit check.
+/// Worker liveness deliberately does not affect this query.
+#[must_use]
+pub fn has_deferred_prepared_guard(session_id: &SessionId) -> bool {
+    current_guard(session_id).is_some()
+}
+
+/// Apply the retained prepared-deferral guard to the exact assembled request.
+#[must_use]
+pub fn deferred_prepared_send_decision(
+    session_id: &SessionId,
+    request: &ChatRequest,
+    context_window: usize,
+    pressure_tokens: usize,
+) -> DeferredSendDecision {
+    if current_guard(session_id).is_some()
+        && !deferred_request_fits(request, context_window, pressure_tokens)
+    {
+        return DeferredSendDecision::Defer;
+    }
+    DeferredSendDecision::Send
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use hermes_core::SecretScope;
+    use hermes_core::{
+        CompressionConfig, HermesConfig, HermesError, HermesHome, HermesResult,
+        TerminalBackendKind, TokenUsage, ToolCall,
+    };
+    use hermes_providers::types::{ChatResponse, ChunkSender, LlmProvider};
+    use hermes_skills::SkillManager;
+    use hermes_storage::StateStore;
+    use hermes_terminal::{BackgroundProcessRegistry, ExecOutput, ExecRequest, TerminalBackend};
+    use hermes_tools::registry::ToolRegistry;
+    use hermes_tools::trait_def::{Tool, ToolContext, ToolResult};
+    use serde_json::Value;
+    use tempfile::{TempDir, tempdir};
+    use tokio::sync::watch;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::compressor::{ContextCompressor, transcript_tokens};
+    use crate::engine::{AIAgent, AgentConfig, TurnOutcome};
+    use crate::interceptor::AllowAllApprovalHandler;
+
+    fn session(name: &str) -> SessionId {
+        SessionId(name.to_owned())
+    }
+
+    fn identified(mut message: Message, index: usize) -> Message {
+        message.uid = Some(format!("message-{index}"));
+        message
+    }
+
+    fn messages(turns: usize) -> Vec<Message> {
+        let mut messages = vec![identified(Message::system("You are helpful."), 0)];
+        for index in 0..turns {
+            messages.push(identified(
+                Message::user(format!(
+                    "history question {index} {}",
+                    "alpha beta gamma delta ".repeat(35)
+                )),
+                index.saturating_mul(2).saturating_add(1),
+            ));
+            messages.push(identified(
+                Message::assistant(
+                    format!(
+                        "history answer {index} {}",
+                        "epsilon zeta eta theta ".repeat(35)
+                    ),
+                    None,
+                    Vec::new(),
+                ),
+                index.saturating_mul(2).saturating_add(2),
+            ));
+        }
+        messages
+    }
+
+    fn request(text: &str, max_tokens: Option<u32>) -> ChatRequest {
+        ChatRequest {
+            model: "test-model".to_owned(),
+            messages: vec![Message::user(text)],
+            tools: Vec::new(),
+            max_tokens,
+            temperature: None,
+            stream: false,
+            reasoning_effort: None,
+            thinking_budget: None,
+            tool_choice: None,
+            service_tier: None,
+            watched_turn_fast_retry: None,
+        }
+    }
+
+    fn compressed_outcome(messages: &[Message]) -> CompressionOutcome {
+        let compressor = ContextCompressor::new(CompressionConfig {
+            enabled: true,
+            prepare_ahead: true,
+            threshold_pct: 10,
+            keep_recent_turns: 1,
+            model: None,
+        });
+        let outcome = compressor.compress_deterministic(messages, 1);
+        assert!(outcome.compressed);
+        outcome
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn concrete_matching_pending_pass_is_required_for_every_deferral() {
+        let session_id = session("session-a");
+        let messages = messages(12);
+        let prepared = PreparedCompaction::new();
+        let tokens = transcript_tokens(&messages);
+        assert!(
+            defer_for_running_prepared(
+                None,
+                &messages,
+                &session_id,
+                Some(tokens),
+                0,
+                30_000,
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            defer_for_running_prepared(
+                Some(&prepared),
+                &messages,
+                &session_id,
+                Some(tokens),
+                0,
+                30_000,
+                false,
+            )
+            .is_none()
+        );
+
+        let pending = prepared
+            .begin_pass(&messages, &session_id)
+            .expect("pending");
+        let marker = defer_for_running_prepared(
+            Some(&prepared),
+            &messages,
+            &session_id,
+            Some(tokens),
+            0,
+            30_000,
+            false,
+        )
+        .expect("matching fitting pass");
+        assert!(marker.is_active());
+        assert!(prepared.is_pass_running(&pending));
+
+        let mut shifted = vec![messages[0].clone(), Message::user("new head")];
+        shifted.extend_from_slice(&messages[1..]);
+        assert!(
+            prepared
+                .matching_running_pass(&shifted, &session_id)
+                .is_none()
+        );
+        assert!(
+            defer_for_running_prepared(
+                Some(&prepared),
+                &messages,
+                &session("session-b"),
+                Some(tokens),
+                0,
+                30_000,
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            defer_for_running_prepared(
+                Some(&prepared),
+                &messages,
+                &session_id,
+                None,
+                0,
+                30_000,
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            defer_for_running_prepared(
+                Some(&prepared),
+                &messages,
+                &session_id,
+                Some(tokens),
+                0,
+                0,
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            defer_for_running_prepared(
+                Some(&prepared),
+                &messages,
+                &session_id,
+                Some(tokens),
+                0,
+                30_000,
+                true,
+            )
+            .is_none()
+        );
+        assert!(
+            defer_for_running_prepared(
+                Some(&prepared),
+                &messages,
+                &session_id,
+                Some(tokens),
+                30_000,
+                30_000,
+                false,
+            )
+            .is_none()
+        );
+        assert!(prepared.is_pass_running(&pending));
+
+        pending.cancel();
+        assert!(
+            prepared
+                .matching_running_pass(&messages, &session_id)
+                .is_none()
+        );
+        prepared.discard();
+        assert!(prepared.is_idle());
+        assert!(
+            defer_for_running_prepared(
+                Some(&prepared),
+                &messages,
+                &session_id,
+                Some(tokens),
+                0,
+                30_000,
+                false,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn durable_identity_rules_and_provider_context_fail_closed() {
+        let session_id = session("identity");
+        let messages = messages(8);
+        let prepared = PreparedCompaction::new();
+        let pending = prepared
+            .begin_pass(&messages, &session_id)
+            .expect("pending");
+        let mut rewritten = messages.clone();
+        rewritten[1].content = "plugin-rewritten text".to_owned();
+        assert!(
+            prepared
+                .matching_running_pass(&rewritten, &session_id)
+                .is_some()
+        );
+
+        rewritten[1].uid = Some("replacement-row".to_owned());
+        assert!(
+            prepared
+                .matching_running_pass(&rewritten, &session_id)
+                .is_none()
+        );
+        let mut anonymous = messages.clone();
+        anonymous[1].uid = None;
+        anonymous[1].content = "different anonymous text".to_owned();
+        assert!(
+            prepared
+                .matching_running_pass(&anonymous, &session_id)
+                .is_none()
+        );
+
+        prepared.stop_for_provider_context();
+        assert!(!prepared.has_running_pass());
+        assert!(
+            prepared
+                .matching_running_pass(&messages, &session_id)
+                .is_none()
+        );
+        prepared.discard();
+        assert!(prepared.begin_pass(&messages, &session_id).is_none());
+        assert!(pending.is_cancelled());
+    }
+
+    #[test]
+    fn ready_summary_adopts_once_and_preserves_the_new_live_tail() {
+        let session_id = session("adopt");
+        let snapshot = messages(12);
+        let prepared = PreparedCompaction::new();
+        let pending = prepared
+            .begin_pass(&snapshot, &session_id)
+            .expect("pending");
+        prepared.finish_pass(&pending, compressed_outcome(&snapshot));
+        assert!(!prepared.has_running_pass());
+        assert!(
+            defer_for_running_prepared(
+                Some(&prepared),
+                &snapshot,
+                &session_id,
+                Some(transcript_tokens(&snapshot)),
+                0,
+                30_000,
+                false,
+            )
+            .is_none()
+        );
+
+        let mut current = snapshot.clone();
+        current.push(identified(Message::user("new live tail"), 100));
+        let adopted = prepared.take(&current, &session_id).expect("adopted");
+        assert!(adopted.compressed);
+        assert_eq!(adopted.messages.last(), current.last());
+        assert!(adopted.messages.len() < current.len());
+        assert!(prepared.take(&current, &session_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn completed_pass_retains_retry_guard_until_the_next_scope() {
+        let session_id = session("retry-guard");
+        let messages = messages(12);
+        let prepared = PreparedCompaction::new();
+        let pending = prepared
+            .begin_pass(&messages, &session_id)
+            .expect("pending");
+        let marker = defer_for_running_prepared(
+            Some(&prepared),
+            &messages,
+            &session_id,
+            Some(transcript_tokens(&messages)),
+            0,
+            30_000,
+            false,
+        )
+        .expect("marker");
+        prepared.finish_pass(&pending, compressed_outcome(&messages));
+        assert!(!marker.is_active());
+
+        scope_prepared_deferral(Some(marker), async {
+            assert!(has_deferred_prepared_guard(&session_id));
+            assert!(has_deferred_prepared_guard(&session_id));
+            assert_eq!(
+                deferred_prepared_send_decision(&session_id, &request("small", None), 1_024, 0),
+                DeferredSendDecision::Send
+            );
+            assert_eq!(
+                deferred_prepared_send_decision(
+                    &session_id,
+                    &request(&"x".repeat(2_000), None),
+                    128,
+                    0,
+                ),
+                DeferredSendDecision::Defer
+            );
+            scope_prepared_deferral(None, async {
+                assert!(!has_deferred_prepared_guard(&session_id));
+                assert_eq!(
+                    deferred_prepared_send_decision(
+                        &session_id,
+                        &request(&"x".repeat(2_000), None),
+                        128,
+                        0,
+                    ),
+                    DeferredSendDecision::Send
+                );
+            })
+            .await;
+        })
+        .await;
+        assert!(!has_deferred_prepared_guard(&session_id));
+    }
+
+    struct QueueProvider {
+        name: &'static str,
+        responses: Mutex<VecDeque<HermesResult<ChatResponse>>>,
+        requests: Mutex<Vec<ChatRequest>>,
+        calls: AtomicUsize,
+        started: Notify,
+        release: Option<Arc<Notify>>,
+    }
+
+    impl QueueProvider {
+        fn new(
+            name: &'static str,
+            responses: Vec<HermesResult<ChatResponse>>,
+            release: Option<Arc<Notify>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+                calls: AtomicUsize::new(0),
+                started: Notify::new(),
+                release,
+            })
+        }
+
+        fn push(&self, response: HermesResult<ChatResponse>) {
+            lock(&self.responses).push_back(response);
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn requests(&self) -> Vec<ChatRequest> {
+            lock(&self.requests).clone()
+        }
+
+        async fn wait_started(&self) {
+            loop {
+                let notified = self.started.notified();
+                tokio::pin!(notified);
+                let _enabled = notified.as_mut().enable();
+                if self.calls() > 0 {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for QueueProvider {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        async fn complete(
+            &self,
+            req: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            lock(&self.requests).push(req.clone());
+            self.started.notify_waiters();
+            if let Some(release) = &self.release {
+                release.notified().await;
+            }
+            lock(&self.responses).pop_front().unwrap_or_else(|| {
+                Err(HermesError::Provider(
+                    "scripted provider has no queued response".to_owned(),
+                ))
+            })
+        }
+    }
+
+    struct TestTerminal;
+
+    #[async_trait]
+    impl TerminalBackend for TestTerminal {
+        fn kind(&self) -> TerminalBackendKind {
+            TerminalBackendKind::Local
+        }
+
+        async fn execute(&self, _request: &ExecRequest) -> HermesResult<ExecOutput> {
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+                timed_out: false,
+                duration_ms: 0,
+            })
+        }
+    }
+
+    struct EchoTool {
+        description: String,
+    }
+
+    #[async_trait]
+    impl Tool for EchoTool {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn name(&self) -> &str {
+            "echo"
+        }
+
+        fn description(&self) -> &str {
+            &self.description
+        }
+
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn toolset(&self) -> &str {
+            "test"
+        }
+
+        fn parameters_schema(&self) -> Value {
+            serde_json::json!({"type": "object", "additionalProperties": true})
+        }
+
+        async fn execute(&self, _args: Value, _ctx: &ToolContext) -> HermesResult<ToolResult> {
+            Ok(ToolResult::ok("tool-ok"))
+        }
+    }
+
+    static PREPARED_TEST_GATE: Mutex<()> = Mutex::new(());
+
+    struct AgentFixture {
+        _dir: TempDir,
+        agent: AIAgent,
+        store: Arc<StateStore>,
+        main: Arc<QueueProvider>,
+        summary: Arc<QueueProvider>,
+        _test_gate: MutexGuard<'static, ()>,
+    }
+
+    impl AgentFixture {
+        fn new(
+            context_window: usize,
+            threshold_pct: u8,
+            tool_description: Option<&str>,
+            responses: Vec<HermesResult<ChatResponse>>,
+            release_summary: Option<Arc<Notify>>,
+        ) -> Self {
+            let test_gate = lock(&PREPARED_TEST_GATE);
+            let dir = tempdir().expect("tempdir");
+            let home = HermesHome::new(dir.path().join("home"), "default").expect("home");
+            home.ensure_layout().expect("layout");
+            let workspace = dir.path().join("workspace");
+            fs::create_dir_all(&workspace).expect("workspace");
+            let store = Arc::new(StateStore::open_in_memory().expect("store"));
+            let main = QueueProvider::new("main-test", responses, None);
+            let summary = QueueProvider::new(
+                "summary-test",
+                vec![Ok(response("prepared compact summary", 0))],
+                release_summary,
+            );
+            let mut registry = ToolRegistry::new();
+            if let Some(description) = tool_description {
+                registry.register(Arc::new(EchoTool {
+                    description: description.to_owned(),
+                }));
+            }
+            let skills = Arc::new(SkillManager::new(&home, Vec::new()));
+            let background = Arc::new(BackgroundProcessRegistry::new(&workspace));
+            let config = HermesConfig {
+                model: "test-model".to_owned(),
+                max_tokens: Some(1_024),
+                max_iterations: 6,
+                compression: CompressionConfig {
+                    enabled: true,
+                    prepare_ahead: true,
+                    threshold_pct,
+                    keep_recent_turns: 2,
+                    model: None,
+                },
+                ..HermesConfig::default()
+            };
+            let agent = AIAgent::new(
+                AgentConfig {
+                    config,
+                    context_window,
+                    workspace_root: workspace,
+                    home,
+                },
+                main.clone(),
+                Arc::new(registry),
+                Arc::clone(&store),
+                skills,
+                Arc::new(SecretScope::in_memory()),
+                Arc::new(AllowAllApprovalHandler),
+                Arc::new(TestTerminal),
+                background,
+                Vec::new(),
+            )
+            .expect("agent")
+            .with_compression_provider(summary.clone(), "summary-model");
+            Self {
+                _dir: dir,
+                agent,
+                store,
+                main,
+                summary,
+                _test_gate: test_gate,
+            }
+        }
+
+        fn seed_session(&self) -> SessionId {
+            let session = self
+                .agent
+                .new_session("prepared test", "test")
+                .expect("session");
+            for message in messages(12).into_iter().skip(1) {
+                self.store
+                    .append_message(&session.id, &message)
+                    .expect("append");
+            }
+            session.id
+        }
+
+        fn current_messages(&self, session_id: &SessionId) -> Vec<Message> {
+            self.store.load_messages(session_id).expect("messages")
+        }
+    }
+
+    fn response(content: &str, input_tokens: u64) -> ChatResponse {
+        ChatResponse {
+            message: Message::assistant(content, None, Vec::new()),
+            usage: TokenUsage {
+                input_tokens,
+                output_tokens: 20,
+                ..TokenUsage::default()
+            },
+            finish_reason: "stop".to_owned(),
+            model: "test-model".to_owned(),
+        }
+    }
+
+    fn tool_response(id: &str, input_tokens: u64) -> ChatResponse {
+        ChatResponse {
+            message: Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: id.to_owned(),
+                    name: "echo".to_owned(),
+                    arguments: serde_json::json!({"text": "hello"}),
+                }],
+            ),
+            usage: TokenUsage {
+                input_tokens,
+                output_tokens: 20,
+                ..TokenUsage::default()
+            },
+            finish_reason: "tool_calls".to_owned(),
+            model: "test-model".to_owned(),
+        }
+    }
+
+    async fn run_turn(
+        agent: &AIAgent,
+        session_id: &SessionId,
+        prompt: &str,
+    ) -> HermesResult<TurnOutcome> {
+        let (_sender, cancel) = watch::channel(false);
+        timeout(
+            Duration::from_secs(10),
+            agent.run_turn(session_id, prompt, cancel),
+        )
+        .await
+        .expect("turn timeout")
+    }
+
+    async fn wait_for_calls(provider: &QueueProvider, expected: usize) {
+        timeout(Duration::from_secs(5), async {
+            while provider.calls() < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("provider call timeout");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_agent_defers_a_fitting_turn_and_adopts_next_turn_without_duplicate_billing() {
+        let release = Arc::new(Notify::new());
+        let fixture = AgentFixture::new(
+            30_000,
+            25,
+            None,
+            vec![Ok(response("turn0-done", 6_800))],
+            Some(Arc::clone(&release)),
+        );
+        let session_id = fixture.seed_session();
+        assert!(
+            run_turn(&fixture.agent, &session_id, "turn 0 seed")
+                .await
+                .is_ok()
+        );
+        fixture.summary.wait_started().await;
+        let prepared = fixture.agent.prepared_compaction_for(&session_id);
+        let snapshot = fixture.current_messages(&session_id);
+        let pending = prepared
+            .matching_running_pass(&snapshot, &session_id)
+            .expect("running prepared pass");
+
+        fixture.main.push(Ok(response("turn1-done", 100)));
+        let outcome = run_turn(
+            &fixture.agent,
+            &session_id,
+            &format!("turn 1 fits {}", "payload ".repeat(5_000)),
+        )
+        .await
+        .expect("deferred fitting turn");
+        assert!(!outcome.compressed);
+        assert!(!pending.is_finished());
+        let first = fixture.main.requests();
+        assert_eq!(first.len(), 2);
+        assert!(
+            !first[1]
+                .messages
+                .iter()
+                .any(|message| message.content.contains("prepared compact summary"))
+        );
+
+        release.notify_one();
+        timeout(Duration::from_secs(5), pending.wait())
+            .await
+            .expect("prepared pass completion");
+        assert!(!prepared.has_running_pass());
+        fixture.main.push(Ok(response("turn2-done", 100)));
+        assert!(
+            run_turn(&fixture.agent, &session_id, "turn 2 adopt")
+                .await
+                .is_ok()
+        );
+        let requests = fixture.main.requests();
+        let adopted = requests.last().expect("next-turn request");
+        assert!(
+            adopted
+                .messages
+                .iter()
+                .any(|message| message.content.contains("prepared compact summary"))
+        );
+        assert!(
+            adopted
+                .messages
+                .iter()
+                .any(|message| message.content.contains("turn 2 adopt"))
+        );
+        assert_eq!(fixture.summary.calls(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_agent_wire_unfit_is_refused_before_second_provider_send() {
+        let release = Arc::new(Notify::new());
+        let fixture = AgentFixture::new(
+            18_000,
+            50,
+            Some(&"large tool declaration ".repeat(3_000)),
+            vec![Ok(response("turn0-done", 8_100))],
+            Some(Arc::clone(&release)),
+        );
+        let session_id = fixture.seed_session();
+        assert!(
+            run_turn(&fixture.agent, &session_id, "turn 0 seed")
+                .await
+                .is_ok()
+        );
+        fixture.summary.wait_started().await;
+        let error = run_turn(
+            &fixture.agent,
+            &session_id,
+            &format!("turn 1 wire unfit {}", "payload ".repeat(5_000)),
+        )
+        .await
+        .expect_err("wire guard refusal");
+        assert!(crate::deferred_send::is_request_deferred_error(&error));
+        assert_eq!(fixture.main.calls(), 1);
+        release.notify_one();
+        let prepared = fixture.agent.prepared_compaction_for(&session_id);
+        let pending =
+            prepared.matching_running_pass(&fixture.current_messages(&session_id), &session_id);
+        if let Some(pending) = pending {
+            timeout(Duration::from_secs(5), pending.wait())
+                .await
+                .expect("worker cleanup");
+        }
+        wait_for_calls(&fixture.summary, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_agent_retry_keeps_guard_after_worker_finishes() {
+        let release = Arc::new(Notify::new());
+        let fixture = AgentFixture::new(
+            30_000,
+            25,
+            None,
+            vec![Ok(response("turn0-done", 6_800))],
+            Some(Arc::clone(&release)),
+        );
+        let session_id = fixture.seed_session();
+        assert!(
+            run_turn(&fixture.agent, &session_id, "turn 0 seed")
+                .await
+                .is_ok()
+        );
+        fixture.summary.wait_started().await;
+        let prepared = fixture.agent.prepared_compaction_for(&session_id);
+        let snapshot = fixture.current_messages(&session_id);
+        let pending = prepared
+            .matching_running_pass(&snapshot, &session_id)
+            .expect("pending");
+        let marker = defer_for_running_prepared(
+            Some(&prepared),
+            &snapshot,
+            &session_id,
+            Some(transcript_tokens(&snapshot)),
+            1_024,
+            30_000,
+            false,
+        )
+        .expect("deferral");
+        fixture.main.push(Err(HermesError::Provider(
+            "transient network failure".to_owned(),
+        )));
+        scope_prepared_deferral(Some(marker), async {
+            let error = run_turn(&fixture.agent, &session_id, "retry guard")
+                .await
+                .expect_err("transient first attempt");
+            assert!(matches!(error, HermesError::Provider(_)));
+            release.notify_one();
+            timeout(Duration::from_secs(5), pending.wait())
+                .await
+                .expect("pass completion");
+            assert!(has_deferred_prepared_guard(&session_id));
+            assert!(has_deferred_prepared_guard(&session_id));
+            let oversized = request("small", Some(30_000));
+            let deferred = fixture
+                .agent
+                .ensure_request_sendable(&session_id, &oversized);
+            assert!(
+                deferred.is_err_and(|error| {
+                    crate::deferred_send::is_request_deferred_error(&error)
+                })
+            );
+            scope_prepared_deferral(None, async {
+                assert!(!has_deferred_prepared_guard(&session_id));
+                assert!(
+                    fixture
+                        .agent
+                        .ensure_request_sendable(&session_id, &oversized)
+                        .is_ok()
+                );
+            })
+            .await;
+        })
+        .await;
+        assert_eq!(fixture.main.calls(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_agent_413_error_stays_provider_error_with_prepared_waiting() {
+        let release = Arc::new(Notify::new());
+        let fixture = AgentFixture::new(
+            30_000,
+            25,
+            None,
+            vec![Ok(response("turn0-done", 6_800))],
+            Some(Arc::clone(&release)),
+        );
+        let session_id = fixture.seed_session();
+        assert!(
+            run_turn(&fixture.agent, &session_id, "turn 0 seed")
+                .await
+                .is_ok()
+        );
+        fixture.summary.wait_started().await;
+        fixture.main.push(Err(HermesError::Provider(
+            "HTTP 413: prompt is too long".to_owned(),
+        )));
+        let error = run_turn(
+            &fixture.agent,
+            &session_id,
+            &format!("provider overflow {}", "payload ".repeat(5_000)),
+        )
+        .await
+        .expect_err("provider overflow");
+        assert!(matches!(error, HermesError::Provider(_)));
+        assert!(!crate::deferred_send::is_request_deferred_error(&error));
+        let prepared = fixture.agent.prepared_compaction_for(&session_id);
+        let pending = prepared
+            .matching_running_pass(&fixture.current_messages(&session_id), &session_id)
+            .expect("overflow leaves the concrete pass running");
+        assert!(prepared.is_pass_running(&pending));
+        release.notify_one();
+        timeout(Duration::from_secs(5), pending.wait())
+            .await
+            .expect("worker cleanup");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_agent_post_tool_defer_returns_before_pruning_or_compression() {
+        let release = Arc::new(Notify::new());
+        let fixture = AgentFixture::new(
+            30_000,
+            25,
+            None,
+            vec![Ok(response("turn0-done", 6_800))],
+            Some(Arc::clone(&release)),
+        );
+        let session_id = fixture.seed_session();
+        assert!(
+            run_turn(&fixture.agent, &session_id, "turn 0 seed")
+                .await
+                .is_ok()
+        );
+        fixture.summary.wait_started().await;
+        let _prepared = fixture.agent.prepared_compaction_for(&session_id);
+        let mut current = fixture.current_messages(&session_id);
+        current.push(identified(
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "large-result".to_owned(),
+                    name: "echo".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            200,
+        ));
+        current.push(identified(
+            Message::tool_result("large-result", "echo", "obsolete payload ".repeat(100_000)),
+            201,
+        ));
+        let before = current.clone();
+        let (_sender, mut cancel) = watch::channel(false);
+        let mut compressed = false;
+        let mut deferred = None;
+        fixture
+            .agent
+            .maybe_compress_with_reading(
+                &session_id,
+                &mut current,
+                &mut compressed,
+                &mut cancel,
+                Some(7_600),
+                &mut deferred,
+            )
+            .await
+            .expect("post-tool defer");
+        assert!(deferred.as_ref().is_some_and(PreparedDeferral::is_active));
+        assert!(!compressed);
+        assert_eq!(current, before);
+        assert_eq!(fixture.summary.calls(), 1);
+        release.notify_one();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_agent_no_fit_waits_without_bypassing_or_adding_a_provider_send() {
+        let release = Arc::new(Notify::new());
+        let fixture = AgentFixture::new(
+            30_000,
+            25,
+            None,
+            vec![Ok(response("turn0-done", 6_800))],
+            Some(Arc::clone(&release)),
+        );
+        let session_id = fixture.seed_session();
+        assert!(
+            run_turn(&fixture.agent, &session_id, "turn 0 seed")
+                .await
+                .is_ok()
+        );
+        fixture.summary.wait_started().await;
+        let mut current = fixture.current_messages(&session_id);
+        let prepared = fixture.agent.prepared_compaction_for(&session_id);
+        let pending = prepared
+            .matching_running_pass(&current, &session_id)
+            .expect("pending");
+        release.notify_one();
+        let (_sender, mut cancel) = watch::channel(false);
+        let mut compressed = false;
+        let mut deferred = None;
+        fixture
+            .agent
+            .maybe_compress_with_reading(
+                &session_id,
+                &mut current,
+                &mut compressed,
+                &mut cancel,
+                Some(30_000),
+                &mut deferred,
+            )
+            .await
+            .expect("foreground prepared result");
+        assert!(deferred.is_none());
+        assert!(pending.is_finished());
+        assert_eq!(fixture.main.calls(), 1);
+        assert_eq!(fixture.summary.calls(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_agent_below_threshold_clears_stale_guard_without_arming_another() {
+        let release = Arc::new(Notify::new());
+        let fixture = AgentFixture::new(
+            30_000,
+            25,
+            None,
+            vec![Ok(response("turn0-done", 6_800))],
+            Some(Arc::clone(&release)),
+        );
+        let session_id = fixture.seed_session();
+        assert!(
+            run_turn(&fixture.agent, &session_id, "turn 0 seed")
+                .await
+                .is_ok()
+        );
+        fixture.summary.wait_started().await;
+        let mut current = fixture.current_messages(&session_id);
+        let prepared = fixture.agent.prepared_compaction_for(&session_id);
+        let pending = prepared.begin_pass(&current, &session_id);
+        assert!(pending.is_none(), "the real worker already owns the pass");
+        let stale = defer_for_running_prepared(
+            Some(&prepared),
+            &current,
+            &session_id,
+            Some(transcript_tokens(&current)),
+            1_024,
+            30_000,
+            false,
+        )
+        .expect("stale marker");
+        let (_sender, mut cancel) = watch::channel(false);
+        let mut compressed = false;
+        let mut deferred = Some(stale);
+        fixture
+            .agent
+            .maybe_compress_with_reading(
+                &session_id,
+                &mut current,
+                &mut compressed,
+                &mut cancel,
+                Some(1),
+                &mut deferred,
+            )
+            .await
+            .expect("below-threshold preflight");
+        assert!(deferred.is_none());
+        scope_prepared_deferral(deferred, async {
+            let oversized = request("small", Some(30_000));
+            assert!(
+                fixture
+                    .agent
+                    .ensure_request_sendable(&session_id, &oversized)
+                    .is_ok()
+            );
+        })
+        .await;
+        release.notify_one();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_agent_prepare_control_starts_no_duplicate_pass() {
+        let release = Arc::new(Notify::new());
+        let fixture = AgentFixture::new(30_000, 25, None, Vec::new(), Some(Arc::clone(&release)));
+        let session_id = fixture.seed_session();
+        let current = fixture.current_messages(&session_id);
+        assert!(
+            fixture
+                .agent
+                .maybe_prepare_compaction(&session_id, &current, 6_800, 0)
+        );
+        assert!(
+            !fixture
+                .agent
+                .maybe_prepare_compaction(&session_id, &current, 6_800, 0)
+        );
+        fixture.summary.wait_started().await;
+        let prepared = fixture.agent.prepared_compaction_for(&session_id);
+        let pending = prepared
+            .matching_running_pass(&current, &session_id)
+            .expect("one running pass");
+        assert!(
+            defer_for_running_prepared(
+                Some(&prepared),
+                &current,
+                &session_id,
+                Some(7_500),
+                1_024,
+                30_000,
+                false,
+            )
+            .is_some()
+        );
+        release.notify_one();
+        timeout(Duration::from_secs(5), pending.wait())
+            .await
+            .expect("prepared completion");
+        assert_eq!(fixture.summary.calls(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_agent_tool_loop_defers_again_after_tool_results() {
+        let release = Arc::new(Notify::new());
+        let fixture = AgentFixture::new(
+            30_000,
+            25,
+            Some(" Echo a bounded test value. "),
+            vec![Ok(response("turn0-done", 6_800))],
+            Some(Arc::clone(&release)),
+        );
+        let session_id = fixture.seed_session();
+        assert!(
+            run_turn(&fixture.agent, &session_id, "turn 0 seed")
+                .await
+                .is_ok()
+        );
+        fixture.summary.wait_started().await;
+        fixture
+            .main
+            .push(Ok(tool_response("call-after-defer", 7_600)));
+        fixture.main.push(Ok(response("tool-loop-done", 100)));
+        let outcome = run_turn(
+            &fixture.agent,
+            &session_id,
+            &format!("run the tool {}", "payload ".repeat(5_000)),
+        )
+        .await
+        .expect("post-tool deferred loop");
+        assert_eq!(outcome.final_response, "tool-loop-done");
+        assert_eq!(fixture.main.calls(), 3);
+        assert!(!outcome.compressed);
+        assert_eq!(fixture.summary.calls(), 1);
+        release.notify_one();
+    }
+
+    fn start_prepared_pass(fixture: &AgentFixture, session_id: &SessionId) -> bool {
+        let current = fixture.current_messages(session_id);
+        fixture
+            .agent
+            .maybe_prepare_compaction(session_id, &current, 6_800, 0)
+    }
+
+    fn running_prepared_pass(
+        fixture: &AgentFixture,
+        session_id: &SessionId,
+    ) -> (PreparedCompaction, Arc<PendingPass>) {
+        let current = fixture.current_messages(session_id);
+        let prepared = fixture.agent.prepared_compaction_for(session_id);
+        let pending = prepared
+            .matching_running_pass(&current, session_id)
+            .expect("running prepared pass");
+        (prepared, pending)
+    }
+
+    async fn wait_for_process_slots() {
+        timeout(Duration::from_secs(5), async {
+            while PREPARED_COMPACTION_SLOTS.available_permits() < MAX_PREPARED_COMPACTIONS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("process prepared slots");
+    }
+
+    async fn wait_for_worker_exit(pending: &PendingPass) {
+        timeout(Duration::from_secs(5), pending.wait())
+            .await
+            .expect("pass waiter notification");
+        let handle = lock(&pending.abort_handle)
+            .as_ref()
+            .cloned()
+            .expect("attached worker abort handle");
+        timeout(Duration::from_secs(5), async move {
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker task exit");
+    }
+
+    fn spawn_pass_waiter(pending: &Arc<PendingPass>) -> tokio::task::JoinHandle<()> {
+        let pending = Arc::clone(pending);
+        tokio::spawn(async move { pending.wait().await })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discard_eviction_and_worker_abort_never_leave_waiters_or_pending_state() {
+        let release = Arc::new(Notify::new());
+        let fixture = AgentFixture::new(30_000, 25, None, Vec::new(), Some(Arc::clone(&release)));
+        wait_for_process_slots().await;
+
+        let first = fixture.seed_session();
+        assert!(start_prepared_pass(&fixture, &first));
+        fixture.summary.wait_started().await;
+        let (first_prepared, first_pending) = running_prepared_pass(&fixture, &first);
+        let first_waiter = spawn_pass_waiter(&first_pending);
+        first_prepared.discard();
+        timeout(Duration::from_secs(5), first_waiter)
+            .await
+            .expect("discard waiter deadline")
+            .expect("discard waiter task");
+        wait_for_worker_exit(&first_pending).await;
+        assert!(first_pending.is_cancelled());
+        assert!(first_prepared.is_idle());
+
+        let second = fixture.seed_session();
+        assert!(start_prepared_pass(&fixture, &second));
+        wait_for_calls(&fixture.summary, 2).await;
+        let (second_prepared, second_pending) = running_prepared_pass(&fixture, &second);
+        let second_waiter = spawn_pass_waiter(&second_pending);
+        fixture.agent.evict_session_state(&second);
+        timeout(Duration::from_secs(5), second_waiter)
+            .await
+            .expect("eviction waiter deadline")
+            .expect("eviction waiter task");
+        wait_for_worker_exit(&second_pending).await;
+        assert!(second_pending.is_cancelled());
+        assert!(second_prepared.is_idle());
+
+        let third = fixture.seed_session();
+        assert!(start_prepared_pass(&fixture, &third));
+        wait_for_calls(&fixture.summary, 3).await;
+        let (third_prepared, third_pending) = running_prepared_pass(&fixture, &third);
+        let third_waiter = spawn_pass_waiter(&third_pending);
+        let handle = lock(&third_pending.abort_handle)
+            .as_ref()
+            .cloned()
+            .expect("third worker abort handle");
+        handle.abort();
+        timeout(Duration::from_secs(5), third_waiter)
+            .await
+            .expect("guard waiter deadline")
+            .expect("guard waiter task");
+        wait_for_worker_exit(&third_pending).await;
+        assert!(third_pending.is_cancelled());
+        assert!(third_prepared.is_idle());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn global_cap_refuses_third_and_recovers_after_abort_and_finish() {
+        let release = Arc::new(Notify::new());
+        let fixture = AgentFixture::new(30_000, 25, None, Vec::new(), Some(Arc::clone(&release)));
+        wait_for_process_slots().await;
+        let first = fixture.seed_session();
+        let second = fixture.seed_session();
+        let third = fixture.seed_session();
+        let fourth = fixture.seed_session();
+        let fifth = fixture.seed_session();
+        let sixth = fixture.seed_session();
+
+        assert!(start_prepared_pass(&fixture, &first));
+        fixture.summary.wait_started().await;
+        assert!(start_prepared_pass(&fixture, &second));
+        wait_for_calls(&fixture.summary, 2).await;
+        assert!(!start_prepared_pass(&fixture, &third));
+        assert!(fixture.agent.prepared_compaction_for(&third).is_idle());
+
+        let (first_prepared, first_pending) = running_prepared_pass(&fixture, &first);
+        let (second_prepared, second_pending) = running_prepared_pass(&fixture, &second);
+        first_prepared.discard();
+        wait_for_worker_exit(&first_pending).await;
+        assert!(start_prepared_pass(&fixture, &third));
+        wait_for_calls(&fixture.summary, 3).await;
+        assert!(!start_prepared_pass(&fixture, &fourth));
+
+        let (third_prepared, third_pending) = running_prepared_pass(&fixture, &third);
+        second_prepared.discard();
+        third_prepared.discard();
+        wait_for_worker_exit(&second_pending).await;
+        wait_for_worker_exit(&third_pending).await;
+
+        assert!(start_prepared_pass(&fixture, &fourth));
+        wait_for_calls(&fixture.summary, 4).await;
+        let (fourth_prepared, fourth_pending) = running_prepared_pass(&fixture, &fourth);
+        release.notify_one();
+        wait_for_worker_exit(&fourth_pending).await;
+        assert!(fourth_pending.is_finished());
+        assert!(!fourth_pending.is_cancelled());
+        drop(fourth_prepared);
+
+        assert!(start_prepared_pass(&fixture, &fifth));
+        wait_for_calls(&fixture.summary, 5).await;
+        assert!(start_prepared_pass(&fixture, &sixth));
+        wait_for_calls(&fixture.summary, 6).await;
+        let (fifth_prepared, fifth_pending) = running_prepared_pass(&fixture, &fifth);
+        let (sixth_prepared, sixth_pending) = running_prepared_pass(&fixture, &sixth);
+        fifth_prepared.discard();
+        sixth_prepared.discard();
+        wait_for_worker_exit(&fifth_pending).await;
+        wait_for_worker_exit(&sixth_pending).await;
+        wait_for_process_slots().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_wait_discards_stalled_pass_and_runs_foreground_compression() {
+        let fixture = AgentFixture::new(10_000, 25, None, Vec::new(), None);
+        let session_id = fixture.seed_session();
+        let mut current = fixture.current_messages(&session_id);
+        let prepared = fixture.agent.prepared_compaction_for(&session_id);
+        let pending = prepared
+            .begin_pass_with_wait_timeout(&current, &session_id, Duration::ZERO)
+            .expect("stalled prepared pass");
+        let (_sender, mut cancel) = watch::channel(false);
+        let mut compressed = false;
+        let mut deferred = None;
+        timeout(
+            Duration::from_secs(5),
+            fixture.agent.maybe_compress_with_reading(
+                &session_id,
+                &mut current,
+                &mut compressed,
+                &mut cancel,
+                Some(10_000),
+                &mut deferred,
+            ),
+        )
+        .await
+        .expect("bounded prepared wait")
+        .expect("foreground compression");
+        assert!(pending.is_cancelled());
+        assert!(prepared.is_idle());
+        assert!(deferred.is_none());
+        assert!(compressed);
+        assert_eq!(fixture.summary.calls(), 1);
+    }
+
+    #[test]
+    fn session_cap_and_idle_expiry_discard_oldest_states_cleanly() {
+        let mut states = PreparedCompactionSessions::with_limits(2, Duration::from_secs(30));
+        let messages = messages(4);
+        let first_id = session("bounded-first");
+        let second_id = session("bounded-second");
+        let third_id = session("bounded-third");
+        let fourth_id = session("bounded-fourth");
+        let started = Instant::now();
+
+        let first = states.get_or_default_at(&first_id, started);
+        let first_pending = first.begin_pass(&messages, &first_id).expect("first pass");
+        let second = states.get_or_default_at(&second_id, started + Duration::from_secs(1));
+        let second_pending = second
+            .begin_pass(&messages, &second_id)
+            .expect("second pass");
+        let touched_first = states.get_or_default_at(&first_id, started + Duration::from_secs(2));
+        assert!(!touched_first.is_idle());
+        let third = states.get_or_default_at(&third_id, started + Duration::from_secs(3));
+        let third_pending = third.begin_pass(&messages, &third_id).expect("third pass");
+
+        assert_eq!(states.entries.len(), 2);
+        assert!(!states.entries.contains_key(&second_id));
+        assert!(second_pending.is_cancelled());
+        assert!(second.is_idle());
+        assert!(!first_pending.is_cancelled());
+
+        let _fourth = states.get_or_default_at(&fourth_id, started + Duration::from_secs(34));
+        assert_eq!(states.entries.len(), 1);
+        assert!(states.entries.contains_key(&fourth_id));
+        assert!(first_pending.is_cancelled());
+        assert!(third_pending.is_cancelled());
+        assert!(first.is_idle());
+        assert!(third.is_idle());
+    }
+}

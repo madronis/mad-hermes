@@ -1650,9 +1650,37 @@ impl ContextCompressor {
         messages: &[Message],
         context_window: usize,
     ) -> HermesResult<CompressionOutcome> {
+        self.compress_with_provider_inner(provider, model, messages, context_window, false)
+            .await
+    }
+
+    /// Summarize an already selected prepared window without rechecking the threshold.
+    pub(crate) async fn compress_prepared_with_provider(
+        &self,
+        provider: &dyn LlmProvider,
+        model: &str,
+        messages: &[Message],
+        context_window: usize,
+    ) -> HermesResult<CompressionOutcome> {
+        self.compress_with_provider_inner(provider, model, messages, context_window, true)
+            .await
+    }
+
+    async fn compress_with_provider_inner(
+        &self,
+        provider: &dyn LlmProvider,
+        model: &str,
+        messages: &[Message],
+        context_window: usize,
+        prepared: bool,
+    ) -> HermesResult<CompressionOutcome> {
         let request_started = Instant::now();
         let deadline = CompressionDeadline::new(request_started, self.hard_ceiling)?;
-        let fallback = self.compress(messages, context_window);
+        let fallback = if prepared {
+            self.compress_deterministic(messages, self.config.keep_recent_turns)
+        } else {
+            self.compress(messages, context_window)
+        };
         if !fallback.compressed {
             return Ok(tag_compression_task_note(fallback));
         }
@@ -4578,6 +4606,7 @@ mod tests {
             enabled: true,
             threshold_pct: 1,
             keep_recent_turns: 1,
+            prepare_ahead: true,
             model: None,
         })
     }
@@ -8654,6 +8683,7 @@ mod tests {
             enabled: true,
             threshold_pct: 1,
             keep_recent_turns: 1,
+            prepare_ahead: true,
             model: None,
         });
         let prepared = compressor.prepare_deterministic_summary(&messages, 1);

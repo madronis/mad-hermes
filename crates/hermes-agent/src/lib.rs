@@ -18,6 +18,7 @@ pub mod inline_images;
 pub mod interceptor;
 pub mod observer;
 pub mod plan;
+pub mod prepared_compaction;
 pub mod prompt;
 pub mod receipts;
 pub mod stream_fence;
@@ -75,6 +76,11 @@ pub use interceptor::{
 };
 pub use observer::{NoopTurnObserver, TurnEndInfo, TurnObserver, TurnStartInfo};
 pub use plan::{PLAN_MODE_SYSTEM_NOTE, PlanMode, PlanModeInterceptor};
+pub use prepared_compaction::{
+    PREPARE_BAND_REMAINDER, PendingPass, PreparedCompaction, PreparedDeferral, PreparedWindow,
+    defer_for_running_prepared, deferred_prepared_send_decision, has_deferred_prepared_guard,
+    scope_prepared_deferral,
+};
 pub use prompt::{DEFAULT_SKILL_INDEX_LIMIT, build_system_prompt, render_system_prompt};
 pub use receipts::{
     CHECK_RECEIPT_NOTE, CheckReceipt, CheckReceiptStatus, CheckTranscriptCall, CheckTranscriptRow,
@@ -1810,6 +1816,7 @@ mod tests {
             enabled: true,
             threshold_pct: 10,
             keep_recent_turns: 2,
+            prepare_ahead: true,
             model: None,
         });
         let first = compressor.compress_deterministic(&messages, 2);
@@ -1841,6 +1848,7 @@ mod tests {
             enabled: true,
             threshold_pct: 10,
             keep_recent_turns: 1,
+            prepare_ahead: true,
             model: None,
         });
         let mut messages = vec![
@@ -2271,6 +2279,7 @@ mod tests {
             enabled: true,
             threshold_pct: 10,
             keep_recent_turns: 1,
+            prepare_ahead: true,
             model: None,
         });
         let mut messages = vec![Message::system("SYS")];
@@ -3861,6 +3870,7 @@ mod tests {
             enabled: true,
             threshold_pct: 1,
             keep_recent_turns: 1,
+            prepare_ahead: true,
             model: None,
         });
         let outcome = compressor.compress_deterministic(&messages, 1);
@@ -4330,6 +4340,7 @@ mod tests {
             enabled: true,
             threshold_pct: 10,
             keep_recent_turns: 1,
+            prepare_ahead: true,
             model: None,
         });
         let call = tool_call("call-c1", "read_file", serde_json::json!({"path": "a"}));

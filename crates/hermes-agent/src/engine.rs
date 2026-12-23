@@ -73,6 +73,11 @@ use crate::interceptor::{
 };
 use crate::observer::{ActiveTurnObservation, TurnExit, TurnObserver};
 use crate::plan::{PlanMode, PlanModeInterceptor};
+use crate::prepared_compaction::{
+    FinishPassGuard, PREPARE_BAND_REMAINDER, PREPARED_COMPACTION_SLOTS, PREPARED_WAIT_TIMEOUT,
+    PendingPass, PreparedCompaction, PreparedCompactionSessions, PreparedDeferral,
+    defer_for_running_prepared, deferred_prepared_send_decision, scope_prepared_deferral,
+};
 use crate::prompt;
 use crate::tool_runtime::{MemoryToolProvider, ToolRuntime};
 use crate::trajectory::TrajectoryWriter;
@@ -1097,6 +1102,8 @@ pub struct AgentInner {
     session_activity: Arc<Mutex<SessionActivity>>,
     /// Wakes turns waiting for an in-flight session fork snapshot to finish.
     session_fork_notify: Arc<Notify>,
+    /// Bounded prepared compaction state isolated by session.
+    prepared_compactions: Mutex<PreparedCompactionSessions>,
     /// Test-only pause point for checkpoint capture cancellation coverage.
     #[cfg(test)]
     checkpoint_capture_hook: Mutex<Option<CheckpointCaptureHook>>,
@@ -1319,6 +1326,7 @@ impl AIAgent {
                 delegations: Arc::new(DelegateRegistry::default()),
                 session_activity: Arc::new(Mutex::new(SessionActivity::default())),
                 session_fork_notify: Arc::new(Notify::new()),
+                prepared_compactions: Mutex::new(PreparedCompactionSessions::default()),
                 #[cfg(test)]
                 checkpoint_capture_hook: Mutex::new(None),
                 next_steer_ticket_id: AtomicU64::new(1),
@@ -2763,6 +2771,13 @@ impl AIAgent {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
+        let prepared = match self.prepared_compactions.lock() {
+            Ok(mut states) => states.remove(session_id),
+            Err(poisoned) => poisoned.into_inner().remove(session_id),
+        };
+        if let Some(prepared) = prepared {
+            prepared.discard();
+        }
         self.preapproved.clear(session_id.as_str());
         self.connector_approvals.clear_session(session_id.as_str());
         match self.session_approvals.lock() {
@@ -3457,6 +3472,7 @@ impl AIAgent {
         }
 
         let mut usage = TokenUsage::default();
+        let mut latest_prompt_tokens = 0_u64;
         let mut iterations = 0_usize;
         let mut compressed = false;
         let mut completed = false;
@@ -3486,6 +3502,7 @@ impl AIAgent {
             let anchored_reading = usage_anchor
                 .as_ref()
                 .and_then(|anchor| anchored_context_tokens(&messages, anchor));
+            let mut prepared_deferral = None;
             let was_compressed = compressed;
             self.maybe_compress_with_reading(
                 session_id,
@@ -3493,6 +3510,7 @@ impl AIAgent {
                 &mut compressed,
                 &mut cancel,
                 anchored_reading,
+                &mut prepared_deferral,
             )
             .await?;
             if compressed && !was_compressed {
@@ -3511,17 +3529,20 @@ impl AIAgent {
             let stream_usage = Arc::new(Mutex::new(StreamUsageReceipt::new()));
             let completion = Self::await_with_cancel(
                 &mut cancel,
-                self.complete_with_origin(
-                    session_id,
-                    turn_model_messages(
-                        &messages,
-                        turn_anchor.as_ref(),
-                        model_user_input.as_deref(),
+                scope_prepared_deferral(
+                    prepared_deferral,
+                    self.complete_with_origin(
+                        session_id,
+                        turn_model_messages(
+                            &messages,
+                            turn_anchor.as_ref(),
+                            model_user_input.as_deref(),
+                        ),
+                        self.tool_definitions(session_id),
+                        completion_cancel,
+                        turn_fast_retry.clone(),
+                        Arc::clone(&stream_usage),
                     ),
-                    self.tool_definitions(session_id),
-                    completion_cancel,
-                    turn_fast_retry.clone(),
-                    Arc::clone(&stream_usage),
                 ),
             )
             .await
@@ -3576,6 +3597,7 @@ impl AIAgent {
             self.note_model_response(session_id);
             let ProviderCompletion { response, metadata } = completion;
             usage.add_assign(response.usage);
+            latest_prompt_tokens = response.usage.input_tokens;
             let current_usage_anchor = capture_usage_anchor(&messages, response.usage);
             if let Some(anchor) = current_usage_anchor.as_ref() {
                 usage_anchor = Some(anchor.clone());
@@ -3920,12 +3942,14 @@ impl AIAgent {
             let anchored_reading = usage_anchor
                 .as_ref()
                 .and_then(|anchor| anchored_context_tokens(&messages, anchor));
+            let mut prepared_deferral = None;
             self.maybe_compress_with_reading(
                 session_id,
                 &mut messages,
                 &mut compressed,
                 &mut cancel,
                 anchored_reading,
+                &mut prepared_deferral,
             )
             .await?;
             if let Some(anchor) = turn_anchor.as_mut() {
@@ -3938,17 +3962,20 @@ impl AIAgent {
             let stream_usage = Arc::new(Mutex::new(StreamUsageReceipt::new()));
             let completion = match Self::await_with_cancel(
                 &mut cancel,
-                self.complete(
-                    session_id,
-                    turn_model_messages(
-                        &messages,
-                        turn_anchor.as_ref(),
-                        model_user_input.as_deref(),
+                scope_prepared_deferral(
+                    prepared_deferral,
+                    self.complete(
+                        session_id,
+                        turn_model_messages(
+                            &messages,
+                            turn_anchor.as_ref(),
+                            model_user_input.as_deref(),
+                        ),
+                        Vec::new(),
+                        completion_cancel,
+                        turn_fast_retry.clone(),
+                        Arc::clone(&stream_usage),
                     ),
-                    Vec::new(),
-                    completion_cancel,
-                    turn_fast_retry.clone(),
-                    Arc::clone(&stream_usage),
                 ),
             )
             .await
@@ -3969,6 +3996,7 @@ impl AIAgent {
             let ProviderCompletion { response, metadata } = completion;
             iterations = iterations.saturating_add(1);
             usage.add_assign(response.usage);
+            latest_prompt_tokens = response.usage.input_tokens;
 
             let content = response.message.content.trim();
             final_response = if content.is_empty() {
@@ -4028,6 +4056,12 @@ impl AIAgent {
 
         let closed_receipts = retry_receipt_log.close_open(RetryOutcome::Succeeded);
         self.announce_retry_receipts(session_id, &closed_receipts);
+        let _prepared = self.maybe_prepare_compaction(
+            session_id,
+            &messages,
+            latest_prompt_tokens,
+            delegation_depth,
+        );
         Ok(TurnOutcome {
             session_id: session_id.clone(),
             final_response,
@@ -5297,20 +5331,111 @@ impl AIAgent {
         compressed: &mut bool,
         cancel: &mut watch::Receiver<bool>,
     ) -> HermesResult<()> {
-        self.maybe_compress_with_reading(session_id, messages, compressed, cancel, None)
-            .await
+        let mut deferred = None;
+        self.maybe_compress_with_reading(
+            session_id,
+            messages,
+            compressed,
+            cancel,
+            None,
+            &mut deferred,
+        )
+        .await
+    }
+
+    /// Return the session's concrete prepared-compaction state.
+    pub(crate) fn prepared_compaction_for(&self, session_id: &SessionId) -> PreparedCompaction {
+        let mut states = match self.prepared_compactions.lock() {
+            Ok(states) => states,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        states.get_or_default(session_id)
+    }
+
+    /// Start one background summary near the threshold, never duplicating live work.
+    pub(crate) fn maybe_prepare_compaction(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+        prompt_tokens: u64,
+        delegation_depth: usize,
+    ) -> bool {
+        let compression = &self.config.config.compression;
+        if delegation_depth > 0 || !compression.enabled || !compression.prepare_ahead {
+            return false;
+        }
+        let Ok(prompt_tokens) = usize::try_from(prompt_tokens) else {
+            return false;
+        };
+        let threshold = self
+            .config
+            .context_window
+            .saturating_mul(usize::from(compression.threshold_pct))
+            / 100;
+        let band_floor = threshold.saturating_mul(PREPARE_BAND_REMAINDER) / 100;
+        if prompt_tokens == 0 || threshold == 0 || prompt_tokens < band_floor {
+            return false;
+        }
+        let Ok(compressor) = ContextCompressor::new(compression.clone())
+            .with_hard_ceiling(Some(PREPARED_WAIT_TIMEOUT))
+        else {
+            return false;
+        };
+        let compressor = compressor.with_automation_carry(
+            self.collect_automation_carry_bundle(session_id.as_str()),
+            Arc::clone(&self.secrets),
+        );
+        let prepared = self.prepared_compaction_for(session_id);
+        let Some(pending) = prepared.begin_pass(messages, session_id) else {
+            return false;
+        };
+        let Ok(permit) = PREPARED_COMPACTION_SLOTS.try_acquire() else {
+            prepared.discard();
+            return false;
+        };
+        let candidate = messages.to_vec();
+        let agent = self.clone();
+        let worker_prepared = prepared.clone();
+        let worker_pending = Arc::clone(&pending);
+        let finish_guard = FinishPassGuard::new(worker_prepared, Arc::clone(&worker_pending));
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            if worker_pending.is_cancelled() {
+                return;
+            }
+            let outcome = agent
+                .prepared_compression_outcome(&compressor, &candidate, &worker_pending)
+                .await;
+            if worker_pending.is_cancelled() {
+                return;
+            }
+            let outcome = outcome.unwrap_or_else(|error| {
+                let reason =
+                    Redactor::redact_text(&error.to_string(), Some(agent.secrets.as_ref()));
+                tracing::warn!(
+                    task = COMPRESSION_TASK_ID,
+                    "prepared compression failed; {reason}"
+                );
+                CompressionOutcome {
+                    before_messages: candidate.len(),
+                    after_messages: candidate.len(),
+                    messages: candidate.clone(),
+                    compressed: false,
+                    note: "prepared compression failed".to_owned(),
+                }
+            });
+            finish_guard.finish(outcome);
+        });
+        pending.attach_abort_handle(task.abort_handle());
+        drop(task);
+        true
     }
 
     /// Prune and compress using an optional provider-anchored token reading.
     ///
-    /// A present reading replaces the transcript estimate for the threshold
-    /// decision only; pruning and summary behavior are unchanged.
-    ///
-    /// The attempt runs under the session's durable compression lease, claimed
-    /// before the summary is produced and released when the attempt exits, so
-    /// an armed compression hold gate keeps fresh turns waiting behind the live
-    /// compression. Another attempt's live lease skips this opportunistic
-    /// compression instead of failing the turn; the next iteration retries.
+    /// The threshold decision runs first. A concrete matching running pass then
+    /// defers only a fitting request, returning before pruning or foreground work.
+    /// Its marker outlives worker completion for this completion attempt cycle.
     pub(crate) async fn maybe_compress_with_reading(
         &self,
         session_id: &SessionId,
@@ -5318,8 +5443,10 @@ impl AIAgent {
         compressed: &mut bool,
         cancel: &mut watch::Receiver<bool>,
         anchored_reading: Option<usize>,
+        deferred: &mut Option<PreparedDeferral>,
     ) -> HermesResult<()> {
         Self::ensure_not_cancelled(cancel)?;
+        *deferred = None;
         let compressor = ContextCompressor::new(self.config.config.compression.clone());
         if !compressor.should_compress_with_reading(
             messages,
@@ -5328,6 +5455,47 @@ impl AIAgent {
         ) {
             return Ok(());
         }
+        let prepared = self.prepared_compaction_for(session_id);
+        let request_tokens =
+            anchored_reading.unwrap_or_else(|| compressor.estimated_tokens(messages));
+        let output_reserve = self
+            .effective_max_tokens(&self.current_model())
+            .map_or(0_usize, |cap| usize::try_from(cap).unwrap_or(usize::MAX));
+        if let Some(marker) = defer_for_running_prepared(
+            Some(&prepared),
+            messages,
+            session_id,
+            Some(request_tokens),
+            output_reserve,
+            self.config.context_window,
+            false,
+        ) {
+            tracing::info!(
+                task = COMPRESSION_TASK_ID,
+                "preflight compression deferred to a matching prepared pass"
+            );
+            *deferred = Some(marker);
+            return Ok(());
+        }
+        if let Some(pending) = prepared.matching_running_pass(messages, session_id) {
+            match tokio::time::timeout(
+                pending.wait_remaining(),
+                Self::await_with_cancel(cancel, pending.wait()),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) if pending.is_finished() => {}
+                Err(_) => {
+                    tracing::warn!(
+                        task = COMPRESSION_TASK_ID,
+                        "prepared compaction wait deadline expired; using foreground compression"
+                    );
+                    prepared.discard();
+                }
+            }
+        }
+        let prepared_outcome = prepared.take(messages, session_id);
         let compressor = compressor.with_automation_carry(
             self.collect_automation_carry_bundle(session_id.as_str()),
             Arc::clone(&self.secrets),
@@ -5361,9 +5529,13 @@ impl AIAgent {
             }
             Err(error) => return Err(error),
         };
-        let mut outcome =
-            Self::await_with_cancel(cancel, self.compression_outcome(&compressor, &candidate))
-                .await??;
+        let mut outcome = match prepared_outcome {
+            Some(outcome) => outcome,
+            None => {
+                Self::await_with_cancel(cancel, self.compression_outcome(&compressor, &candidate))
+                    .await??
+            }
+        };
         outcome = tag_compression_task_note(outcome);
         if !outcome.compressed {
             if pruned_count == 0 {
@@ -5405,6 +5577,50 @@ impl AIAgent {
                     "auxiliary compression failed; using deterministic fallback"
                 );
                 Ok(compressor.compress(candidate, self.config.context_window))
+            }
+        }
+    }
+
+    fn ensure_prepared_not_cancelled(pending: &PendingPass) -> HermesResult<()> {
+        if pending.is_cancelled() {
+            return Err(HermesError::Cancelled(
+                "prepared compaction cancelled".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Summarize an already selected prepared window on a private transcript copy.
+    async fn prepared_compression_outcome(
+        &self,
+        compressor: &ContextCompressor,
+        candidate: &[Message],
+        pending: &PendingPass,
+    ) -> HermesResult<CompressionOutcome> {
+        Self::ensure_prepared_not_cancelled(pending)?;
+        let Some((ref provider, ref model)) = self.compression_provider else {
+            let outcome =
+                compressor.compress_deterministic(candidate, compressor.config().keep_recent_turns);
+            Self::ensure_prepared_not_cancelled(pending)?;
+            return Ok(outcome);
+        };
+        let outcome = compressor
+            .compress_prepared_with_provider(
+                provider.as_ref(),
+                model,
+                candidate,
+                self.config.context_window,
+            )
+            .await;
+        Self::ensure_prepared_not_cancelled(pending)?;
+        match outcome {
+            Ok(outcome) => Ok(outcome),
+            Err(error @ HermesError::Cancelled(_)) => Err(error),
+            Err(_) => {
+                let outcome = compressor
+                    .compress_deterministic(candidate, compressor.config().keep_recent_turns);
+                Self::ensure_prepared_not_cancelled(pending)?;
+                Ok(outcome)
             }
         }
     }
@@ -5479,7 +5695,7 @@ impl AIAgent {
         Some(configured.clamp(1, upper))
     }
 
-    fn ensure_request_sendable(
+    pub(crate) fn ensure_request_sendable(
         &self,
         session_id: &SessionId,
         request: &ChatRequest,
@@ -5491,6 +5707,8 @@ impl AIAgent {
         );
         if deferred_send_decision(session_id, request, &route, self.config.context_window, 0)
             .is_deferred()
+            || deferred_prepared_send_decision(session_id, request, self.config.context_window, 0)
+                .is_deferred()
         {
             return Err(request_deferred_error());
         }

@@ -1273,6 +1273,8 @@ impl Default for TerminalConfig {
 pub struct CompressionConfig {
     /// Enable automatic context compression when history crosses `threshold_pct`.
     pub enabled: bool,
+    /// Prepare one matching background summary near the compression threshold.
+    pub prepare_ahead: bool,
     /// Context window utilization percentage triggering compaction (10..=95).
     pub threshold_pct: u8,
     /// Recent user/assistant turns preserved verbatim during compaction.
@@ -1286,6 +1288,7 @@ impl Default for CompressionConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            prepare_ahead: true,
             threshold_pct: 60,
             keep_recent_turns: 4,
             model: None,
