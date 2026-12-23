@@ -500,7 +500,7 @@ impl LlmProvider for OpenAiResponsesProvider {
         req: &ChatRequest,
         stream_tx: Option<ChunkSender>,
     ) -> HermesResult<ChatResponse> {
-        reject_raw_video_parts(req)?;
+        validate_request_parts(req)?;
         self.chat_inner(req, stream_tx, None)
             .await
             .map_err(Into::into)
@@ -512,11 +512,37 @@ impl LlmProvider for OpenAiResponsesProvider {
         stream_tx: Option<ChunkSender>,
         cancel: watch::Receiver<bool>,
     ) -> HermesResult<ChatResponse> {
-        reject_raw_video_parts(req)?;
+        validate_request_parts(req)?;
         self.chat_inner(req, stream_tx, Some(cancel))
             .await
             .map_err(Into::into)
     }
+}
+
+const UNSUPPORTED_VIDEO_RULE: &str = "OpenAI Responses does not support raw video parts; route video analysis through a video-capable provider";
+
+const IMAGE_DETAIL_RULE: &str = "image detail must be 'auto', 'low', or 'high'";
+
+/// Validate client-supplied attachments before any provider attempt.
+///
+/// Attachment shape errors are caller mistakes, not provider or transport
+/// failures: validating here keeps them out of the retryable provider error
+/// path and avoids sending a request that cannot be represented on the wire.
+fn validate_request_parts(request: &ChatRequest) -> HermesResult<()> {
+    reject_raw_video_parts(request)?;
+    for message in &request.messages {
+        if message.role == Role::User {
+            for image in &message.images {
+                validate_image_detail(image.detail.as_deref())?;
+                image.validate()?;
+            }
+        } else if !message.images.is_empty() {
+            return Err(HermesError::Validation(unsupported_images_message(
+                message.role,
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Fail closed when a request carries raw video parts.
@@ -530,10 +556,7 @@ fn reject_raw_video_parts(request: &ChatRequest) -> HermesResult<()> {
         .iter()
         .any(|message| !message.videos.is_empty())
     {
-        return Err(HermesError::Validation(
-            "OpenAI Responses does not support raw video parts; route video analysis through a video-capable provider"
-                .to_owned(),
-        ));
+        return Err(HermesError::Validation(UNSUPPORTED_VIDEO_RULE.to_owned()));
     }
     Ok(())
 }
@@ -542,10 +565,7 @@ fn reject_unsupported_videos(message: &Message) -> Result<(), ProviderError> {
     if message.videos.is_empty() {
         return Ok(());
     }
-    Err(ProviderError::Http(
-        "OpenAI Responses does not support raw video parts; route video analysis through a video-capable provider"
-            .to_owned(),
-    ))
+    Err(ProviderError::Http(UNSUPPORTED_VIDEO_RULE.to_owned()))
 }
 
 fn request_body(request: &ChatRequest) -> Result<Value, ProviderError> {
@@ -650,24 +670,39 @@ fn image_detail(detail: Option<&str>) -> Result<&'static str, ProviderError> {
         None | Some("auto") => Ok("auto"),
         Some("low") => Ok("low"),
         Some("high") => Ok("high"),
-        Some(_) => Err(ProviderError::Http(
-            "image detail must be 'auto', 'low', or 'high'".to_owned(),
-        )),
+        Some(_) => Err(ProviderError::Http(IMAGE_DETAIL_RULE.to_owned())),
     }
+}
+
+fn validate_image_detail(detail: Option<&str>) -> HermesResult<()> {
+    if image_detail(detail).is_err() {
+        return Err(HermesError::Validation(IMAGE_DETAIL_RULE.to_owned()));
+    }
+    Ok(())
+}
+
+fn role_label(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+fn unsupported_images_message(role: Role) -> String {
+    format!(
+        "OpenAI Responses does not support images on {} messages",
+        role_label(role)
+    )
 }
 
 fn reject_unsupported_images(message: &Message) -> Result<(), ProviderError> {
     if message.images.is_empty() {
         return Ok(());
     }
-    let role = match message.role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => "tool",
-    };
-    Err(ProviderError::Http(format!(
-        "OpenAI Responses does not support images on {role} messages"
+    Err(ProviderError::Http(unsupported_images_message(
+        message.role,
     )))
 }
 
@@ -706,6 +741,20 @@ fn tool_choice_body(choice: &ToolChoice) -> Value {
 }
 
 fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, ProviderError> {
+    parse_response_impl(default_model, value, false)
+}
+
+/// Parse a response snapshot.
+///
+/// An incomplete response may carry truncated `function_call` items whose
+/// arguments or identity were cut off. Those items are never emitted, so the
+/// terminal-event path can skip them instead of failing a stream that already
+/// reached its terminal event.
+fn parse_response_impl(
+    default_model: &str,
+    value: &Value,
+    skip_truncated_tool_calls: bool,
+) -> Result<ChatResponse, ProviderError> {
     let status = value
         .get("status")
         .and_then(Value::as_str)
@@ -728,12 +777,21 @@ fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, Pr
             Some("message") => append_message_text(item, &mut content),
             Some("reasoning") => append_reasoning_text(item, &mut reasoning),
             Some("function_call") => {
+                if skip_truncated_tool_calls {
+                    continue;
+                }
                 if tool_calls.len() >= MAX_PENDING_TOOL_CALLS {
                     return Err(ProviderError::Protocol(format!(
                         "OpenAI Responses response exceeded maximum of {MAX_PENDING_TOOL_CALLS} tool calls"
                     )));
                 }
-                tool_calls.push(function_call(item)?);
+                let fallback_index = tool_calls.len();
+                let call = if fallback_index == 0 {
+                    function_call(item)?
+                } else {
+                    function_call_at(item, fallback_index)?
+                };
+                tool_calls.push(call);
             }
             _ => {}
         }
@@ -759,11 +817,15 @@ fn append_message_text(item: &Value, content: &mut String) {
         Some(Value::String(text)) => content.push_str(text),
         Some(Value::Array(blocks)) => {
             for block in blocks {
-                if matches!(
-                    block.get("type").and_then(Value::as_str),
-                    Some("output_text" | "text")
-                ) && let Some(text) = block.get("text").and_then(Value::as_str)
-                {
+                let text = match block.get("type").and_then(Value::as_str) {
+                    Some("output_text" | "text") => block.get("text").and_then(Value::as_str),
+                    Some("refusal") => block
+                        .get("refusal")
+                        .or_else(|| block.get("text"))
+                        .and_then(Value::as_str),
+                    _ => None,
+                };
+                if let Some(text) = text {
                     content.push_str(text);
                 }
             }
@@ -795,17 +857,28 @@ fn append_reasoning_text(item: &Value, reasoning: &mut String) {
 }
 
 fn function_call(item: &Value) -> Result<ToolCall, ProviderError> {
-    let id = item
-        .get("call_id")
-        .or_else(|| item.get("id"))
-        .or_else(|| item.get("item_id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    function_call_at(item, 0)
+}
+
+fn function_call_at(item: &Value, fallback_index: usize) -> Result<ToolCall, ProviderError> {
+    let id = ["call_id", "id", "item_id"]
+        .into_iter()
+        .find_map(|key| {
+            item.get(key)
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        })
+        .map_or_else(
+            || format!("call_{fallback_index}"),
+            std::string::ToString::to_string,
+        );
     let name = item
         .get("name")
         .and_then(Value::as_str)
-        .unwrap_or_default()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            ProviderError::Protocol("OpenAI Responses tool call name must not be empty".to_owned())
+        })?
         .to_owned();
     Ok(ToolCall {
         id,
@@ -950,6 +1023,7 @@ impl ResponsesStreamState {
             .and_then(|item| item.get("id"))
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty());
+        let primary_id = event_item_id.or(item_id);
         let known = event_item_id
             .and_then(|id| self.item_indices.get(id))
             .or_else(|| item_id.and_then(|id| self.item_indices.get(id)))
@@ -966,9 +1040,18 @@ impl ResponsesStreamState {
             })
             .transpose()?;
         let explicit_slot = explicit.and_then(|index| self.output_index_slots.get(&index).copied());
-        let (slot, is_new_slot) = known
-            .or(explicit_slot)
-            .map_or((self.next_slot_index, true), |slot| (slot, false));
+        // Distinct provider item IDs sharing one output_index are distinct
+        // tool calls. Falling back to the output index here would overwrite
+        // and splice the earlier call, so unseen IDs always receive a fresh
+        // slot.
+        let unseen_primary = primary_id.is_some_and(|id| !self.item_indices.contains_key(id));
+        let (slot, is_new_slot) = if unseen_primary {
+            (self.next_slot_index, true)
+        } else {
+            known
+                .or(explicit_slot)
+                .map_or((self.next_slot_index, true), |slot| (slot, false))
+        };
         budget.check_tool_call_count(self.pending.len(), !self.pending.contains_key(&slot))?;
         if is_new_slot && slot >= MAX_PENDING_TOOL_CALLS {
             return Err(ProviderError::Protocol(format!(
@@ -1184,6 +1267,7 @@ async fn handle_stream_line(
     };
     let data = data.trim();
     if data.is_empty() || data == "[DONE]" {
+        *declared_event = None;
         return Ok(());
     }
     let mut event: Value = serde_json::from_str(data).map_err(|error| {
@@ -1273,10 +1357,13 @@ async fn handle_tool_added(
         return Ok(());
     };
     let index = state.resolve_tool_slot(event, Some(item), &mut context.budget)?;
-    let id = item
-        .get("call_id")
-        .or_else(|| item.get("id"))
-        .and_then(Value::as_str)
+    let id = ["call_id", "id"]
+        .into_iter()
+        .find_map(|key| {
+            item.get(key)
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        })
         .unwrap_or_default();
     let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
     let arguments = item
@@ -1369,8 +1456,9 @@ fn finish_stream_event(
         );
         return Err(protocol_error(detail, credential));
     }
+    let incomplete = default_status == "incomplete" || status == "incomplete";
     if response.get("output").and_then(Value::as_array).is_some() {
-        let parsed = parse_response(&state.model, response)?;
+        let parsed = parse_response_impl(&state.model, response, incomplete)?;
         charge_terminal_output(state, &parsed, &mut context.budget)?;
         let has_tool_calls = !parsed.message.tool_calls.is_empty();
         state.terminal_message = Some(parsed.message);
@@ -1386,13 +1474,13 @@ fn finish_stream_event(
         if let Some(model) = response.get("model").and_then(Value::as_str) {
             model.clone_into(&mut state.model);
         }
-        state.finish_reason =
-            response_finish_reason(response, status, has_pending_tool_calls(&state.pending));
+        let has_tool_calls = !incomplete && has_pending_tool_calls(&state.pending);
+        state.finish_reason = response_finish_reason(response, status, has_tool_calls);
     }
-    if has_pending_tool_calls(&state.pending) && state.finish_reason == "stop" {
+    if !incomplete && has_pending_tool_calls(&state.pending) && state.finish_reason == "stop" {
         "tool_calls".clone_into(&mut state.finish_reason);
     }
-    state.incomplete = status == "incomplete";
+    state.incomplete = incomplete;
     state.terminal = true;
     Ok(())
 }
@@ -1442,18 +1530,30 @@ async fn finish_stream(
     mut state: ResponsesStreamState,
     sender: Option<&ChunkSender>,
 ) -> Result<ChatResponse, ProviderError> {
-    let tool_calls = finish_tool_calls(state.pending, state.incomplete)?;
     let mut message = state
         .terminal_message
         .take()
         .unwrap_or_else(|| Message::assistant(String::new(), None, Vec::<ToolCall>::new()));
+    let tool_calls = if message.tool_calls.is_empty() {
+        finish_tool_calls(state.pending, state.incomplete)?
+    } else {
+        finish_tool_calls_with_terminal(state.pending, state.incomplete, &message.tool_calls)?
+    };
     if !state.content.is_empty() {
         message.content = state.content;
     }
     if !state.reasoning.is_empty() {
         message.reasoning = Some(state.reasoning);
     }
-    if !tool_calls.is_empty() {
+    if state.incomplete {
+        // A truncated stream can still carry a terminal snapshot whose
+        // function-call arguments were cut off. Incomplete tool calls are
+        // never safe to execute, regardless of which path assembled them.
+        message.tool_calls.clear();
+        if state.finish_reason == "tool_calls" {
+            "incomplete".clone_into(&mut state.finish_reason);
+        }
+    } else if !tool_calls.is_empty() {
         message.tool_calls = tool_calls;
     }
     if state.finish_reason.is_empty() {
@@ -1488,12 +1588,45 @@ fn has_pending_tool_calls(pending: &BTreeMap<usize, PendingToolCall>) -> bool {
         .any(|call| !call.id.is_empty() || !call.name.is_empty())
 }
 
-/// Assemble final tool calls from streamed deltas. An incomplete stream may
-/// have been cut mid-tool-call, so its pending entries are dropped instead of
-/// emitted with unverifiable arguments.
+/// Find the terminal snapshot call matching one assembled from deltas,
+/// preferring the provider call ID and falling back to a unique tool name.
+fn matching_terminal_call<'a>(
+    id: &str,
+    name: &str,
+    terminal_calls: &'a [ToolCall],
+) -> Option<&'a ToolCall> {
+    if let Some(call) = terminal_calls.iter().find(|call| call.id.as_str() == id) {
+        return Some(call);
+    }
+    let mut matches = terminal_calls
+        .iter()
+        .filter(|call| call.name.as_str() == name);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+/// Assemble final tool calls from streamed deltas without a terminal snapshot.
 fn finish_tool_calls(
     pending: BTreeMap<usize, PendingToolCall>,
     incomplete: bool,
+) -> Result<Vec<ToolCall>, ProviderError> {
+    finish_tool_calls_with_terminal(pending, incomplete, &[])
+}
+
+/// Assemble final tool calls from streamed deltas. An incomplete stream may
+/// have been cut mid-tool-call, so its pending entries are dropped instead of
+/// emitted with unverifiable arguments.
+///
+/// A completed terminal snapshot is authoritative for arguments: providers can
+/// announce a function call with empty `arguments` and never stream any delta
+/// chunks, then repeat the full arguments only in `response.output`. When the
+/// assembled call has no arguments of its own, the matching terminal call's
+/// non-empty arguments replace the empty object instead of being overwritten
+/// by it.
+fn finish_tool_calls_with_terminal(
+    pending: BTreeMap<usize, PendingToolCall>,
+    incomplete: bool,
+    terminal_calls: &[ToolCall],
 ) -> Result<Vec<ToolCall>, ProviderError> {
     if incomplete {
         return Ok(Vec::new());
@@ -1502,14 +1635,30 @@ fn finish_tool_calls(
         .into_iter()
         .filter(|(_, call)| !call.id.is_empty() || !call.name.is_empty())
         .map(|(index, call)| {
+            if call.name.is_empty() {
+                return Err(ProviderError::Protocol(
+                    "OpenAI Responses tool call name must not be empty".to_owned(),
+                ));
+            }
+            let id = if call.id.is_empty() {
+                format!("call_{index}")
+            } else {
+                call.id
+            };
+            let mut arguments = parse_tool_arguments(&call.arguments)?;
+            if arguments.as_object().is_some_and(serde_json::Map::is_empty)
+                && let Some(terminal) = matching_terminal_call(&id, &call.name, terminal_calls)
+                && terminal
+                    .arguments
+                    .as_object()
+                    .is_some_and(|arguments| !arguments.is_empty())
+            {
+                arguments = terminal.arguments.clone();
+            }
             Ok(ToolCall {
-                id: if call.id.is_empty() {
-                    format!("call_{index}")
-                } else {
-                    call.id
-                },
+                id,
                 name: call.name,
-                arguments: parse_tool_arguments(&call.arguments)?,
+                arguments,
             })
         })
         .collect()
@@ -1574,7 +1723,7 @@ fn compact_sse_buffer(buffer: &mut Vec<u8>, cursor: &mut usize, scan_offset: &mu
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
@@ -2014,6 +2163,92 @@ mod tests {
         assert_eq!(server.requests.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn complete_validates_attachments_as_validation_before_sending() {
+        let (server, base_url) = mock_responses(vec![StatusCode::OK]).await;
+        let provider = pool_provider(&base_url, &[]);
+
+        let mut req = request(false);
+        req.messages = vec![Message::with_images(
+            "describe",
+            vec![ImageInput {
+                media_type: "image/png".to_owned(),
+                data_base64: "not-base64".to_owned(),
+                detail: None,
+            }],
+        )];
+        let error = provider.complete(&req, None).await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Validation(message) if message.contains("base64")),
+            "{error}"
+        );
+
+        let valid_image = ImageInput::from_bytes("image/png", b"\x89PNG\r\n\x1a\n", None).unwrap();
+        let mut system_message = Message::system("system");
+        system_message.images = vec![valid_image.clone()];
+        req.messages = vec![system_message];
+        let error = provider.complete(&req, None).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Validation(message)
+                    if message.contains("system") && message.contains("does not support images")
+            ),
+            "{error}"
+        );
+
+        req.messages = vec![Message::with_images(
+            "describe",
+            vec![ImageInput {
+                media_type: "image/png".to_owned(),
+                data_base64: "iVBORw0KGgo=".to_owned(),
+                detail: Some("ultra".to_owned()),
+            }],
+        )];
+        let error = provider.complete(&req, None).await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Validation(message) if message.contains("detail")),
+            "{error}"
+        );
+
+        let video =
+            VideoInput::from_bytes("video/mp4", b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00")
+                .unwrap();
+        req.messages = vec![Message::with_videos("describe", vec![video])];
+        let error = provider.complete(&req, None).await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Validation(message) if message.contains("raw video parts")),
+            "{error}"
+        );
+
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn complete_with_cancellation_validates_attachments_as_validation() {
+        let (server, base_url) = mock_responses(vec![StatusCode::OK]).await;
+        let provider = pool_provider(&base_url, &[]);
+        let mut req = request(false);
+        req.messages = vec![Message::with_images(
+            "describe",
+            vec![ImageInput {
+                media_type: "image/png".to_owned(),
+                data_base64: "not-base64".to_owned(),
+                detail: None,
+            }],
+        )];
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let error = provider
+            .complete_with_cancellation(&req, None, cancel_rx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Validation(message) if message.contains("base64")),
+            "{error}"
+        );
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn constructor_appends_responses_without_duplicating_it() {
         let base = provider("https://example.com/v1/");
@@ -2119,6 +2354,83 @@ mod tests {
                 "Hello"
             );
         }
+    }
+
+    #[test]
+    fn parse_response_preserves_refusal_content_blocks() {
+        let value = json!({
+            "status": "completed",
+            "output": [
+                {"type": "message", "content": [
+                    {"type": "output_text", "text": "before "},
+                    {"type": "refusal", "refusal": "I cannot help with that."},
+                    {"type": "refusal", "text": " Refused again."}
+                ]}
+            ]
+        });
+        let response = parse_response("test-model", &value).unwrap();
+        assert_eq!(
+            response.message.content,
+            "before I cannot help with that. Refused again."
+        );
+    }
+
+    #[test]
+    fn parse_response_rejects_empty_tool_call_names_and_synthesizes_ids() {
+        let empty_name = json!({
+            "status": "completed",
+            "output": [
+                {"type": "function_call", "call_id": "call_1", "name": "", "arguments": "{}"}
+            ]
+        });
+        let error = parse_response("test-model", &empty_name).unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Protocol(message) if message.contains("name") && message.contains("empty")),
+            "{error}"
+        );
+
+        let missing_id = json!({
+            "status": "completed",
+            "output": [
+                {"type": "function_call", "name": "lookup", "arguments": "{}"}
+            ]
+        });
+        let response = parse_response("test-model", &missing_id).unwrap();
+        assert_eq!(response.message.tool_calls.len(), 1);
+        assert_eq!(response.message.tool_calls[0].id, "call_0");
+        assert_ne!(response.message.tool_calls[0].id, "");
+    }
+
+    #[test]
+    fn finish_tool_calls_rejects_empty_names_and_synthesizes_ids() {
+        let mut pending = BTreeMap::new();
+        pending.insert(
+            0_usize,
+            PendingToolCall {
+                id: "call_1".to_owned(),
+                name: String::new(),
+                arguments: "{}".to_owned(),
+            },
+        );
+        let error = finish_tool_calls(pending, false).unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Protocol(message) if message.contains("name") && message.contains("empty")),
+            "{error}"
+        );
+
+        let mut pending = BTreeMap::new();
+        pending.insert(
+            7_usize,
+            PendingToolCall {
+                id: String::new(),
+                name: "lookup".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        );
+        let calls = finish_tool_calls(pending, false).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_7");
+        assert_eq!(calls[0].name, "lookup");
     }
 
     #[test]
@@ -2407,23 +2719,36 @@ mod tests {
         let emitted = AtomicBool::new(false);
         let (mut state, mut context) =
             stream_state_and_context(&timing, &emitted, MAX_SSE_ACCUMULATED_BYTES);
-        for index in 0..MAX_ITEM_INDEX_ENTRIES {
+        for index in 0..MAX_PENDING_TOOL_CALLS {
+            // Two distinct item IDs land on one slot: the event-level ID and
+            // the item ID, both previously unseen.
             let event = json!({
-                "type": "response.function_call_arguments.delta",
-                "item_id": format!("item_{index}"),
-                "output_index": 0,
-                "delta": ""
+                "type": "response.output_item.added",
+                "output_index": index,
+                "item_id": format!("event_item_{index}"),
+                "item": {
+                    "type": "function_call",
+                    "id": format!("item_{index}"),
+                    "name": format!("tool_{index}"),
+                    "arguments": "{}"
+                }
             });
             handle_stream_event(&event, &mut state, &mut context)
                 .await
                 .unwrap();
         }
         assert_eq!(state.item_indices.len(), MAX_ITEM_INDEX_ENTRIES);
+        assert_eq!(state.pending.len(), MAX_PENDING_TOOL_CALLS);
         let overflow = json!({
-            "type": "response.function_call_arguments.delta",
-            "item_id": "item_overflow",
-            "output_index": 0,
-            "delta": ""
+            "type": "response.output_item.added",
+            "output_index": MAX_PENDING_TOOL_CALLS,
+            "item_id": "event_item_overflow",
+            "item": {
+                "type": "function_call",
+                "id": "item_overflow",
+                "name": "overflow",
+                "arguments": "{}"
+            }
         });
         let error = handle_stream_event(&overflow, &mut state, &mut context)
             .await
@@ -2544,6 +2869,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streaming_distinct_item_ids_sharing_output_index_keep_distinct_slots() {
+        let timing = ApiAttemptTiming::new("openai-responses-test", "test-model", true);
+        let emitted = AtomicBool::new(false);
+        let (mut state, mut context) =
+            stream_state_and_context(&timing, &emitted, MAX_SSE_ACCUMULATED_BYTES);
+        let events = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "id": "item_1",
+                    "call_id": "call_1",
+                    "name": "first",
+                    "arguments": "{\"a\":1}"
+                }
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "id": "item_2",
+                    "call_id": "call_2",
+                    "name": "second",
+                    "arguments": "{\"b\":2}"
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {"status": "completed", "output": []}
+            }),
+        ];
+        for event in &events {
+            handle_stream_event(event, &mut state, &mut context)
+                .await
+                .unwrap();
+        }
+        assert_eq!(state.pending.len(), 2);
+        assert_ne!(
+            state.item_indices.get("item_1"),
+            state.item_indices.get("item_2")
+        );
+        let response = finish_stream(state, None).await.unwrap();
+        assert_eq!(response.message.tool_calls.len(), 2);
+        assert_eq!(response.message.tool_calls[0].id, "call_1");
+        assert_eq!(response.message.tool_calls[0].arguments, json!({"a": 1}));
+        assert_eq!(response.message.tool_calls[1].id, "call_2");
+        assert_eq!(response.message.tool_calls[1].arguments, json!({"b": 2}));
+    }
+
+    #[tokio::test]
     async fn terminal_snapshot_is_charged_against_stream_budget() {
         let timing = ApiAttemptTiming::new("openai-responses-test", "test-model", true);
         let emitted = AtomicBool::new(false);
@@ -2658,6 +3035,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn declared_event_clears_on_empty_data_and_done() {
+        let timing = ApiAttemptTiming::new("openai-responses-test", "test-model", true);
+        let emitted = AtomicBool::new(false);
+        let (mut state, mut context) =
+            stream_state_and_context(&timing, &emitted, MAX_SSE_ACCUMULATED_BYTES);
+        let mut declared_event = None;
+
+        for terminator in ["data:", "data: [DONE]"] {
+            feed_lines(
+                &["event: response.output_text.delta", terminator],
+                &mut declared_event,
+                &mut state,
+                &mut context,
+            )
+            .await
+            .unwrap();
+            assert_eq!(declared_event, None, "{terminator}");
+
+            feed_lines(
+                &["data: {\"delta\":\"leaked\"}"],
+                &mut declared_event,
+                &mut state,
+                &mut context,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.content, "", "{terminator}");
+        }
+    }
+
+    #[tokio::test]
     async fn emitting_stream_chunks_marks_the_attempt_as_having_emitted() {
         let timing = ApiAttemptTiming::new("openai-responses-test", "test-model", true);
         let emitted = AtomicBool::new(false);
@@ -2702,7 +3110,7 @@ mod tests {
         let body = concat!(
             "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"item_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n",
             "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"item_1\",\"output_index\":0,\"delta\":\"{\\\"q\\\":\"}\n\n",
-            "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[]}}\n\n"
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"}]},{\"type\":\"function_call\",\"call_id\":\"call_truncated\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"\"}]}}\n\n"
         );
         let provider = provider(&spawn_server(body).await);
         let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
@@ -2710,6 +3118,7 @@ mod tests {
             .complete(&request(true), Some(sender))
             .await
             .unwrap();
+        assert_eq!(response.message.content, "partial");
         assert_eq!(response.message.tool_calls.len(), 0);
         assert_eq!(response.finish_reason, "length");
 
@@ -2720,6 +3129,47 @@ mod tests {
             }
         }
         assert_eq!(done_finish_reason, "length");
+    }
+
+    #[tokio::test]
+    async fn incomplete_finish_stream_clears_terminal_message_tool_calls() {
+        let mut state = ResponsesStreamState::new("test-model");
+        state.incomplete = true;
+        state.terminal_message = Some(Message::assistant(
+            "partial",
+            None,
+            vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "lookup".to_owned(),
+                arguments: json!({"q": "rust"}),
+            }],
+        ));
+        let response = finish_stream(state, None).await.unwrap();
+        assert_eq!(
+            response.message.tool_calls,
+            Vec::<hermes_core::ToolCall>::new()
+        );
+        assert_eq!(response.message.content, "partial");
+        assert_eq!(response.finish_reason, "stop");
+    }
+
+    #[tokio::test]
+    async fn streaming_completed_uses_terminal_arguments_when_no_deltas_arrived() {
+        // The terminal snapshot is authoritative when no argument deltas arrived.
+        let body = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"item_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"rust\\\"}\"}]}}\n\n"
+        );
+        let provider = provider(&spawn_server(body).await);
+        let response = provider.complete(&request(true), None).await.unwrap();
+        assert_eq!(response.message.tool_calls.len(), 1);
+        assert_eq!(response.message.tool_calls[0].id, "call_1");
+        assert_eq!(response.message.tool_calls[0].name, "lookup");
+        assert_eq!(
+            response.message.tool_calls[0].arguments,
+            json!({"q": "rust"})
+        );
+        assert_eq!(response.finish_reason, "tool_calls");
     }
 
     #[tokio::test]

@@ -432,7 +432,11 @@ fn epoch_seconds_after(delay: Duration) -> Option<u64> {
 
 fn parse_http_status(message: &str) -> Option<u16> {
     let suffix = message.strip_prefix("HTTP ")?;
-    let code = suffix.split(':').next()?.trim().parse::<u16>().ok()?;
+    let digits_end = suffix.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_end == 0 {
+        return None;
+    }
+    let code = suffix.get(..digits_end)?.parse::<u16>().ok()?;
     (100..=599).contains(&code).then_some(code)
 }
 
@@ -689,7 +693,13 @@ fn classify_status(status: u16, message: &str) -> ProviderFailureClass {
     ) {
         return ProviderFailureClass::ContentPolicy;
     }
-    if contains_any(size_text.as_ref(), &CONTEXT_OVERFLOW_PATTERNS) {
+    // Token-cap wording is a context overflow only where the status itself
+    // describes a request problem. A 429 naming a token limit is still TPM
+    // throttling, and 401/403/5xx keep their authentication and server
+    // classes even when the body mentions tokens.
+    if matches!(status, 400 | 413 | 422)
+        && contains_any(size_text.as_ref(), &CONTEXT_OVERFLOW_PATTERNS)
+    {
         return ProviderFailureClass::ContextOverflow;
     }
     match status {
@@ -1342,6 +1352,85 @@ mod tests {
                 "request failed: operation timed out".to_owned()
             )),
             ProviderFailureClass::Timeout
+        );
+    }
+
+    #[test]
+    fn parse_http_status_accepts_reason_phrases_and_rejects_out_of_range() {
+        assert_eq!(
+            parse_http_status("HTTP 429 Too Many Requests: slow down"),
+            Some(429)
+        );
+        assert_eq!(parse_http_status("HTTP 401 Unauthorized"), Some(401));
+        assert_eq!(parse_http_status("HTTP 413: too large"), Some(413));
+        assert_eq!(parse_http_status("HTTP 99 Too Few"), None);
+        assert_eq!(parse_http_status("HTTP 600 Too Many"), None);
+        assert_eq!(parse_http_status("HTTP nope"), None);
+        assert_eq!(parse_http_status("HTTP 4xx"), None);
+        assert_eq!(parse_http_status("429 Too Many Requests: slow down"), None);
+    }
+
+    #[test]
+    fn token_limit_wording_keeps_status_specific_classes() {
+        let cases = [
+            (
+                400,
+                "token limit exceeded",
+                ProviderFailureClass::ContextOverflow,
+            ),
+            (
+                413,
+                "too many tokens",
+                ProviderFailureClass::ContextOverflow,
+            ),
+            (
+                422,
+                "token limit exceeded",
+                ProviderFailureClass::ContextOverflow,
+            ),
+            (
+                429,
+                "token limit exceeded; try again in 20s",
+                ProviderFailureClass::RateLimit,
+            ),
+            (
+                429,
+                "too many tokens per minute",
+                ProviderFailureClass::RateLimit,
+            ),
+            (401, "token limit exceeded", ProviderFailureClass::Auth),
+            (403, "too many tokens", ProviderFailureClass::Auth),
+            (402, "token limit exceeded", ProviderFailureClass::Billing),
+            (
+                500,
+                "token limit exceeded",
+                ProviderFailureClass::ServerError,
+            ),
+            (503, "too many tokens", ProviderFailureClass::Overloaded),
+        ];
+        for (status, message, expected) in cases {
+            let wire = format!("HTTP {status}: {message}");
+            assert_eq!(
+                ProviderFailureClass::from_provider_error(&ProviderError::Http(wire)),
+                expected,
+                "{status} {message}"
+            );
+        }
+        assert_eq!(
+            ProviderFailureClass::from_provider_error(&ProviderError::Http(
+                "HTTP 429 Too Many Requests: token limit exceeded".to_owned()
+            )),
+            ProviderFailureClass::RateLimit
+        );
+    }
+
+    #[test]
+    fn validation_errors_are_not_classified_as_retryable_transport() {
+        assert_eq!(
+            ProviderFailureClass::from_agent_error(&HermesError::Validation(
+                "image detail must be 'auto', 'low', or 'high'".to_owned()
+            )),
+            None
         );
     }
 
