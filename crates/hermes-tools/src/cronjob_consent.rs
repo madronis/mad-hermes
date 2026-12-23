@@ -1,0 +1,3374 @@
+//! Consent for model-made scheduled jobs: capability tier, exact card wording,
+//! and content pinning for the wait between a card and its save.
+//!
+//! Tiers are computed from the job exactly as it will be saved, never from the
+//! model's say-so. A job that can act outside the person's own chat, runs code,
+//! or is pinned to a specific model always gets a required card. A notify-only
+//! job may save without a card only when the person's own message asked for it
+//! and a guardian review approved that ask.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use hermes_core::{HermesConfig, HermesHome, open_regular_nofollow};
+use hermes_security::{SmartVerdict, parse_job_review_verdict_with_quote_check};
+use hermes_storage::CronJobRecord;
+use sha2::{Digest, Sha256};
+use time::{Month, OffsetDateTime, Weekday};
+
+/// Approval key persisted by "Always allow new jobs".
+pub const CREATE_KEY: &str = "cron_create";
+
+/// Approval key for a job that acts outward; asked once and never persisted.
+pub const OUTWARD_KEY: &str = "cron_create_outward";
+
+/// Approval key for changing an existing scheduled job.
+pub const EDIT_KEY: &str = "cron_update";
+
+/// Toolsets a notify-only job may use because each one only reads.
+pub const READ_ONLY_TOOLSETS: &[&str] = &["web", "search", "x_search", "vision", "session_search"];
+
+/// Marker that keeps the scheduler from adding every enabled MCP server.
+pub const NO_MCP: &str = "no_mcp";
+
+/// Largest script file whose content is hashed for a card's content pin.
+///
+/// A proposed path can point at `/dev/zero`, a FIFO, or an attacker-grown file;
+/// the hash stream is bounded so the card never blocks or hashes forever.
+pub const MAX_SCRIPT_HASH_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Job marker recording that toolsets were pinned to cron's read-only default.
+pub const TOOLSETS_DEFAULTED: &str = "enabled_toolsets_defaulted";
+
+/// Largest repeating-run count whose final run is walked for the card.
+///
+/// A model-chosen count above this is rendered as a count only; walking it would
+/// pin a CPU for an unbounded time.
+pub const ENDS_WALK_LIMIT: u64 = 1000;
+
+/// Why a script no longer matches the code its card showed.
+pub const SCRIPT_CHANGED: &str = "A script this job runs was changed after its card was shown; nothing was saved. Offer it again so the user sees the code it would run now.";
+
+/// Why a workdir no longer matches the folder its card showed.
+pub const WORKDIR_MOVED: &str = "The folder this job would run in was removed or replaced after its card was shown; nothing was saved. Offer it again so the user sees where it would run now.";
+
+/// What kind of schedule a job carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScheduleKind {
+    /// A schedule this build does not classify further.
+    #[default]
+    Other,
+    /// A one-shot at `run_at`.
+    Once,
+    /// A recurring expression or interval.
+    Recurring,
+}
+
+/// Typed schedule facts used by consent wording and TOCTOU checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScheduleSpec {
+    /// One-shot, recurring, or unknown.
+    pub kind: ScheduleKind,
+    /// Interval minutes for an `every Nm` schedule.
+    pub minutes: Option<u64>,
+    /// Five-field cron expression, when the job uses one.
+    pub expr: Option<String>,
+    /// Exact one-shot instant.
+    pub run_at: Option<OffsetDateTime>,
+    /// Canonical schedule source (cron expression or interval phrase), if known.
+    pub source: Option<String>,
+}
+
+impl ScheduleSpec {
+    fn cron_source(&self) -> Option<String> {
+        if let Some(source) = self
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+        {
+            return Some(source.to_owned());
+        }
+        if let Some(expr) = self
+            .expr
+            .as_deref()
+            .map(str::trim)
+            .filter(|expr| !expr.is_empty())
+        {
+            return Some(expr.to_owned());
+        }
+        self.minutes
+            .filter(|minutes| *minutes > 0)
+            .map(|minutes| format!("every {minutes}m"))
+    }
+}
+
+/// Delivery origin captured when a job is proposed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeliveryOrigin {
+    /// Platform identifier.
+    pub platform: String,
+    /// Chat identifier.
+    pub chat_id: String,
+    /// Thread or topic identifier.
+    pub thread_id: Option<String>,
+}
+
+/// The consent-relevant view of one scheduled job.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConsentJob {
+    /// Stable job identifier, when one exists.
+    pub id: String,
+    /// Human-readable job name.
+    pub name: String,
+    /// Schedule wording shown to the user.
+    pub schedule_display: String,
+    /// Typed schedule facts.
+    pub schedule: ScheduleSpec,
+    /// Next run previewed by the card.
+    pub next_run_at: Option<OffsetDateTime>,
+    /// Whether the job is enabled; missing means enabled.
+    pub enabled: Option<bool>,
+    /// Pinned timezone name, when set.
+    pub timezone: Option<String>,
+    /// Fixed per-run start delay in seconds.
+    pub jitter_seconds: i64,
+    /// Maximum number of runs; `None` or zero means until stopped.
+    pub repeat_times: Option<u64>,
+    /// Agent prompt for the run.
+    pub prompt: String,
+    /// Attached skill names.
+    pub skills: Vec<String>,
+    /// Whether the job runs only a script.
+    pub no_agent: bool,
+    /// Script path run before the agent task, or as the whole task.
+    pub script: Option<String>,
+    /// Monitor script path checked before each run.
+    pub monitor_script: Option<String>,
+    /// Monitor URL checked before each run.
+    pub monitor_url: Option<String>,
+    /// Work directory for the run.
+    pub workdir: Option<String>,
+    /// Job ids whose output this run reads.
+    pub context_from: Vec<String>,
+    /// Explicit toolsets; `Some(empty)` means no tools at all.
+    pub enabled_toolsets: Option<Vec<String>>,
+    /// Whether `enabled_toolsets` was pinned to cron's read-only default.
+    pub toolsets_defaulted: bool,
+    /// Copy the result into the chat's history.
+    pub attach_to_session: bool,
+    /// Model pinned to the job.
+    pub model: Option<String>,
+    /// Provider pinned with the model.
+    pub provider: Option<String>,
+    /// Success delivery target token list.
+    pub deliver: Option<String>,
+    /// Failure delivery target token list.
+    pub failure_deliver: Option<String>,
+    /// Origin chat, when captured.
+    pub origin: Option<DeliveryOrigin>,
+}
+
+impl From<&CronJobRecord> for ConsentJob {
+    fn from(record: &CronJobRecord) -> Self {
+        Self {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            schedule_display: record.schedule.clone(),
+            schedule: ScheduleSpec {
+                kind: ScheduleKind::Other,
+                minutes: None,
+                expr: Some(record.schedule.clone()),
+                run_at: None,
+                source: Some(record.schedule.clone()),
+            },
+            next_run_at: record.next_run_at,
+            enabled: Some(record.enabled),
+            prompt: record.prompt.clone(),
+            origin: Some(DeliveryOrigin {
+                platform: record.platform.clone(),
+                chat_id: record.target.clone().unwrap_or_default(),
+                thread_id: None,
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+/// What a job's agent can use, read once so the card's tools line and its
+/// required-card reasons cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolReach {
+    /// No toolsets were set: every toolset cron jobs get.
+    pub every: bool,
+    /// The toolsets set, with `no_mcp` removed.
+    pub names: Vec<String>,
+    /// Of those names, the ones beyond the read-only set.
+    pub acting: Vec<String>,
+    /// MCP servers named like a toolset in `names`.
+    pub mcp_aliased: Vec<String>,
+    /// Configured MCP servers remain reachable because `no_mcp` is absent.
+    pub mcp_all: bool,
+}
+
+/// Capability tier of a create or edit, before any optional review shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityTier {
+    /// Notify-only with read-only toolsets: may be proposed or asked.
+    NotifyOnly,
+    /// Can post or act outside the requester's own chat.
+    Outward,
+    /// Runs a script or a bare script-only task.
+    Script,
+    /// Checks a monitor script before each run.
+    MonitorScript,
+    /// Pinned to a specific model.
+    ModelPinned,
+    /// Changes an existing job; always its own, non-persisted card.
+    Edit,
+}
+
+impl CapabilityTier {
+    /// Whether this tier always requires an explicit card.
+    #[must_use]
+    pub const fn requires_required_card(self) -> bool {
+        !matches!(self, Self::NotifyOnly)
+    }
+}
+
+/// How a create may proceed without asking a human.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentDisposition {
+    /// The user asked and the guardian approved: save without a card.
+    Asked,
+    /// Notify-only but unasked or unapproved: share the turn's optional card.
+    Proposed,
+    /// Outward, code-running, model-pinned, or an edit: always its own card.
+    Required,
+}
+
+/// The card decision for one create or edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentPlan {
+    /// Capability tier the record actually has.
+    pub tier: CapabilityTier,
+    /// Whether the job saves directly, joins the proposal card, or requires one.
+    pub disposition: ConsentDisposition,
+    /// Approval key the card is answered under.
+    pub pattern_key: &'static str,
+    /// A once-only card never offers a standing grant.
+    pub once_only: bool,
+    /// Human-readable "Asks every time" reasons.
+    pub reasons: Vec<String>,
+}
+
+impl ConsentPlan {
+    /// Whether this card may be dismissed by new user input.
+    #[must_use]
+    pub const fn is_optional_card(&self) -> bool {
+        matches!(self.disposition, ConsentDisposition::Proposed)
+    }
+
+    /// Whether this decision always needs its own required card.
+    #[must_use]
+    pub const fn requires_required_card(&self) -> bool {
+        matches!(self.disposition, ConsentDisposition::Required)
+    }
+
+    /// Whether the job may save without a card and carry an undo line.
+    #[must_use]
+    pub const fn may_save_without_card(&self) -> bool {
+        matches!(self.disposition, ConsentDisposition::Asked)
+    }
+}
+
+/// Build a job view from one stored cron record.
+#[must_use]
+pub fn consent_job_from_record(record: &CronJobRecord) -> ConsentJob {
+    ConsentJob::from(record)
+}
+
+/// Normalize an optional toolset list without widening it.
+///
+/// `None` stays `None` (unrestricted). `Some([])` stays an explicit empty list
+/// (zero tools); entries are trimmed, empty names removed, and duplicates
+/// dropped in first-seen order.
+#[must_use]
+pub fn normalize_enabled_toolsets(toolsets: Option<Vec<String>>) -> Option<Vec<String>> {
+    toolsets.map(|values| {
+        let mut seen = BTreeSet::new();
+        let mut normalized = Vec::new();
+        for raw in values {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                normalized.push(trimmed.to_owned());
+            }
+        }
+        normalized
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum McpInventory<'a> {
+    Known(&'a [String]),
+    Unknown,
+}
+
+/// Load enabled MCP server names from the active profile configuration.
+///
+/// Missing configuration yields an empty list because
+/// [`HermesConfig::load_default`] treats an absent file as defaults. A config
+/// that exists but cannot be read or validated is an error so callers can fail
+/// closed instead of assuming no MCP server is enabled.
+pub fn load_enabled_mcp_server_names() -> hermes_core::HermesResult<Vec<String>> {
+    Ok(HermesConfig::load_default()?.enabled_mcp_server_names())
+}
+
+/// Read a job's tool reach against the active profile's enabled MCP servers.
+#[must_use]
+pub fn tool_reach(job: &ConsentJob) -> ToolReach {
+    match load_enabled_mcp_server_names() {
+        Ok(servers) => tool_reach_with(job, &servers),
+        Err(_) => tool_reach_without_inventory(job),
+    }
+}
+
+/// Read a job's tool reach when the MCP inventory cannot be read.
+///
+/// Any non-empty toolset list without `no_mcp` may reach MCP servers, so it is
+/// never treated as notify-only merely because the names are unknown. Every
+/// named toolset is also reported as a possible MCP alias, even when `no_mcp`
+/// is present: without the inventory there is no way to rule out a configured
+/// server sharing that name.
+fn tool_reach_without_inventory(job: &ConsentJob) -> ToolReach {
+    let Some(raw_toolsets) = job.enabled_toolsets.as_deref() else {
+        return ToolReach {
+            every: true,
+            names: Vec::new(),
+            acting: Vec::new(),
+            mcp_aliased: Vec::new(),
+            mcp_all: false,
+        };
+    };
+    let mut names = Vec::new();
+    let mut seen_names = BTreeSet::new();
+    for raw in raw_toolsets {
+        let name = raw.trim();
+        if !name.is_empty() && name != NO_MCP && seen_names.insert(name.to_owned()) {
+            names.push(name.to_owned());
+        }
+    }
+    let read_only: BTreeSet<&str> = READ_ONLY_TOOLSETS.iter().copied().collect();
+    let acting: Vec<String> = names
+        .iter()
+        .filter(|name| !read_only.contains(name.as_str()))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mcp_aliased: Vec<String> = names
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    ToolReach {
+        every: false,
+        names,
+        acting,
+        mcp_aliased,
+        mcp_all: !raw_toolsets.is_empty() && !raw_toolsets.iter().any(|name| name.trim() == NO_MCP),
+    }
+}
+
+/// Read a job's tool reach against configured MCP server names.
+#[must_use]
+pub fn tool_reach_with(job: &ConsentJob, mcp_servers: &[String]) -> ToolReach {
+    let Some(raw_toolsets) = job.enabled_toolsets.as_deref() else {
+        return ToolReach {
+            every: true,
+            names: Vec::new(),
+            acting: Vec::new(),
+            mcp_aliased: Vec::new(),
+            mcp_all: false,
+        };
+    };
+    let mut names = Vec::new();
+    let mut seen_names = BTreeSet::new();
+    for raw in raw_toolsets {
+        let name = raw.trim();
+        if !name.is_empty() && name != NO_MCP && seen_names.insert(name.to_owned()) {
+            names.push(name.to_owned());
+        }
+    }
+    let read_only: BTreeSet<&str> = READ_ONLY_TOOLSETS.iter().copied().collect();
+    let acting: Vec<String> = names
+        .iter()
+        .filter(|name| !read_only.contains(name.as_str()))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let servers: BTreeSet<&str> = mcp_servers
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mcp_aliased: Vec<String> = names
+        .iter()
+        .filter(|name| servers.contains(name.as_str()))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mcp_all = !raw_toolsets.is_empty()
+        && !raw_toolsets.iter().any(|name| name.trim() == NO_MCP)
+        && !servers.is_empty();
+    ToolReach {
+        every: false,
+        names,
+        acting,
+        mcp_aliased,
+        mcp_all,
+    }
+}
+
+/// Whether a job runs code on this machine.
+#[must_use]
+pub fn runs_code(job: &ConsentJob) -> bool {
+    job.script
+        .as_deref()
+        .is_some_and(|script| !script.trim().is_empty())
+        || job.no_agent
+        || job
+            .monitor_script
+            .as_deref()
+            .is_some_and(|script| !script.trim().is_empty())
+}
+
+/// Why the job as saved can act outside the requester's own chat.
+///
+/// An empty result means notify-only.
+#[must_use]
+pub fn outward_reasons(job: &ConsentJob) -> Vec<String> {
+    match load_enabled_mcp_server_names() {
+        Ok(servers) => outward_reasons_with(job, &servers),
+        Err(_) => outward_reasons_inventory(job, McpInventory::Unknown),
+    }
+}
+
+/// Why the job can act outside the requester's own chat, with MCP servers known.
+#[must_use]
+pub fn outward_reasons_with(job: &ConsentJob, mcp_servers: &[String]) -> Vec<String> {
+    outward_reasons_inventory(job, McpInventory::Known(mcp_servers))
+}
+
+fn outward_reasons_inventory(job: &ConsentJob, inventory: McpInventory<'_>) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let reach = match inventory {
+        McpInventory::Known(servers) => tool_reach_with(job, servers),
+        McpInventory::Unknown => tool_reach_without_inventory(job),
+    };
+    if reach.every {
+        reasons.push("it can use every toolset cron jobs get".to_owned());
+    } else {
+        match inventory {
+            McpInventory::Known(_) => {
+                if !reach.acting.is_empty() {
+                    reasons.push(format!("it can use {}", reach.acting.join(", ")));
+                } else if !reach.mcp_aliased.is_empty() {
+                    reasons.push(format!(
+                        "it can use the MCP server {}",
+                        reach.mcp_aliased.join(", ")
+                    ));
+                } else if reach.mcp_all {
+                    reasons.push("it can use your MCP servers".to_owned());
+                }
+            }
+            McpInventory::Unknown => {
+                if !reach.acting.is_empty() {
+                    reasons.push(format!("it can use {}", reach.acting.join(", ")));
+                } else if reach.mcp_all {
+                    reasons.push(
+                        "its enabled MCP servers could not be read, so they may be reachable"
+                            .to_owned(),
+                    );
+                } else if !reach.mcp_aliased.is_empty() {
+                    reasons.push(format!(
+                        "its enabled MCP servers could not be read, so {} may alias an MCP server",
+                        reach.mcp_aliased.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    if runs_code(job) {
+        reasons.push("it runs a script on this machine".to_owned());
+    }
+    for raw in [job.deliver.as_deref(), job.failure_deliver.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        if !reaches_only_user(job, raw) {
+            reasons.push(format!("it posts to {}", audience(job, Some(raw))));
+        }
+    }
+    reasons
+}
+
+/// Read-only toolsets that cron is configured to expose, or no tools.
+fn read_only_default(configured_read_only: &[String]) -> Vec<String> {
+    let mut defaults = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in configured_read_only {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            defaults.push(trimmed.to_owned());
+        }
+    }
+    if !defaults.is_empty() && seen.insert(NO_MCP.to_owned()) {
+        defaults.push(NO_MCP.to_owned());
+    }
+    defaults
+}
+
+/// Pin a notify-only job that named no toolsets to cron's read-only defaults.
+///
+/// Returns whether the job was pinned. Script, outward, or model-pinned jobs are
+/// left untouched.
+pub fn pin_notify_only(job: &mut ConsentJob) -> bool {
+    let configured: Vec<String> = READ_ONLY_TOOLSETS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    match load_enabled_mcp_server_names() {
+        Ok(servers) => pin_notify_only_with(job, &configured, &servers),
+        Err(_) => false,
+    }
+}
+
+/// Pin an unnamed-toolset notify-only job to a caller-supplied read-only list.
+pub fn pin_notify_only_with(
+    job: &mut ConsentJob,
+    configured_read_only: &[String],
+    mcp_servers: &[String],
+) -> bool {
+    if job.enabled_toolsets.is_some() {
+        return false;
+    }
+    let defaults = read_only_default(configured_read_only);
+    if defaults.is_empty() {
+        return false;
+    }
+    let mut probe = job.clone();
+    probe.enabled_toolsets = Some(defaults);
+    if capability_tier_with(&probe, mcp_servers) == CapabilityTier::NotifyOnly {
+        job.enabled_toolsets = probe.enabled_toolsets;
+        job.toolsets_defaulted = true;
+        true
+    } else {
+        false
+    }
+}
+
+/// Classify a create's capability tier against the active MCP inventory.
+#[must_use]
+pub fn capability_tier(job: &ConsentJob) -> CapabilityTier {
+    match load_enabled_mcp_server_names() {
+        Ok(servers) => capability_tier_with(job, &servers),
+        Err(_) => capability_tier_inventory(job, McpInventory::Unknown),
+    }
+}
+
+/// Classify a create's capability tier against configured MCP servers.
+#[must_use]
+pub fn capability_tier_with(job: &ConsentJob, mcp_servers: &[String]) -> CapabilityTier {
+    capability_tier_inventory(job, McpInventory::Known(mcp_servers))
+}
+
+fn capability_tier_inventory(job: &ConsentJob, inventory: McpInventory<'_>) -> CapabilityTier {
+    let script = job
+        .script
+        .as_deref()
+        .is_some_and(|script| !script.trim().is_empty())
+        || job.no_agent;
+    if script {
+        return CapabilityTier::Script;
+    }
+    if job
+        .monitor_script
+        .as_deref()
+        .is_some_and(|script| !script.trim().is_empty())
+    {
+        return CapabilityTier::MonitorScript;
+    }
+    if job
+        .model
+        .as_deref()
+        .is_some_and(|model| !model.trim().is_empty())
+    {
+        return CapabilityTier::ModelPinned;
+    }
+    if !outward_reasons_inventory(job, inventory).is_empty() {
+        return CapabilityTier::Outward;
+    }
+    CapabilityTier::NotifyOnly
+}
+
+/// A job-review answer whose APPROVE quote was validated against the user's message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedJobReview {
+    verdict: SmartVerdict,
+    user_message: String,
+}
+
+impl ValidatedJobReview {
+    /// Validate a raw guardian answer against the user's own message.
+    ///
+    /// `APPROVE` survives only when its quote is the user's own requesting
+    /// clause; a bare `APPROVE` or a third-party quote becomes `Escalate`.
+    #[must_use]
+    pub fn from_answer(answer: &str, user_message: &str) -> Self {
+        Self {
+            verdict: review_job_approval_answer(answer, user_message),
+            user_message: normalized_message(user_message),
+        }
+    }
+
+    /// The validated verdict.
+    #[must_use]
+    pub const fn verdict(&self) -> SmartVerdict {
+        self.verdict
+    }
+
+    fn approves(&self, request: Option<&str>) -> bool {
+        self.verdict == SmartVerdict::Approve
+            && request.is_some_and(|request| normalized_message(request) == self.user_message)
+    }
+}
+
+/// Review evidence supplied to [`plan_create_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobReviewInput<'a> {
+    /// Raw guardian answer, validated against the user message and the plan's request.
+    Answer {
+        /// Guardian response text.
+        answer: &'a str,
+        /// The user's message that the answer reviewed.
+        user_message: &'a str,
+    },
+    /// A token already validated by [`ValidatedJobReview::from_answer`].
+    Validated(ValidatedJobReview),
+}
+
+impl<'a> JobReviewInput<'a> {
+    /// Raw guardian answer plus the user message it reviewed.
+    #[must_use]
+    pub const fn answer(answer: &'a str, user_message: &'a str) -> Self {
+        Self::Answer {
+            answer,
+            user_message,
+        }
+    }
+
+    /// An already validated review token.
+    #[must_use]
+    pub fn validated(review: ValidatedJobReview) -> Self {
+        Self::Validated(review)
+    }
+
+    fn approves(&self, request: Option<&str>) -> bool {
+        match self {
+            Self::Answer {
+                answer,
+                user_message,
+            } => request.is_some_and(|request| {
+                normalized_message(request) == normalized_message(user_message)
+                    && review_job_approval_answer(answer, user_message) == SmartVerdict::Approve
+            }),
+            Self::Validated(review) => review.approves(request),
+        }
+    }
+}
+
+/// Plan a model-initiated create with the default read-only cron toolsets.
+pub fn plan_create(
+    job: &mut ConsentJob,
+    request: Option<&str>,
+    user_steered: bool,
+    review: Option<&JobReviewInput<'_>>,
+) -> ConsentPlan {
+    let configured: Vec<String> = READ_ONLY_TOOLSETS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    match load_enabled_mcp_server_names() {
+        Ok(mcp_servers) => plan_create_inventory(
+            job,
+            request,
+            user_steered,
+            review,
+            &configured,
+            McpInventory::Known(&mcp_servers),
+        ),
+        Err(_) => plan_create_inventory(
+            job,
+            request,
+            user_steered,
+            review,
+            &configured,
+            McpInventory::Unknown,
+        ),
+    }
+}
+
+/// Plan a model-initiated create.
+///
+/// The job is pinned first when it named no toolsets. A notify-only job saves
+/// without a card only when the user's own message asks for it, the turn was not
+/// steered, and the review's `APPROVE` quote was validated against that same
+/// message. Every code-running, outward-acting, or model-pinned job requires its
+/// own once-only card.
+pub fn plan_create_with(
+    job: &mut ConsentJob,
+    request: Option<&str>,
+    user_steered: bool,
+    review: Option<&JobReviewInput<'_>>,
+    configured_read_only: &[String],
+    mcp_servers: &[String],
+) -> ConsentPlan {
+    plan_create_inventory(
+        job,
+        request,
+        user_steered,
+        review,
+        configured_read_only,
+        McpInventory::Known(mcp_servers),
+    )
+}
+
+fn plan_create_inventory(
+    job: &mut ConsentJob,
+    request: Option<&str>,
+    user_steered: bool,
+    review: Option<&JobReviewInput<'_>>,
+    configured_read_only: &[String],
+    inventory: McpInventory<'_>,
+) -> ConsentPlan {
+    let tier = match inventory {
+        McpInventory::Known(mcp_servers) => {
+            let _pinned = pin_notify_only_with(job, configured_read_only, mcp_servers);
+            let tier = capability_tier_with(job, mcp_servers);
+            if tier == CapabilityTier::NotifyOnly {
+                let approved = review.is_some_and(|review| review.approves(request));
+                if request.is_some_and(user_asked_for_job) && !user_steered && approved {
+                    return ConsentPlan {
+                        tier,
+                        disposition: ConsentDisposition::Asked,
+                        pattern_key: CREATE_KEY,
+                        once_only: false,
+                        reasons: Vec::new(),
+                    };
+                }
+                return ConsentPlan {
+                    tier,
+                    disposition: ConsentDisposition::Proposed,
+                    pattern_key: CREATE_KEY,
+                    once_only: false,
+                    reasons: Vec::new(),
+                };
+            }
+            tier
+        }
+        McpInventory::Unknown => {
+            let tier = capability_tier_inventory(job, McpInventory::Unknown);
+            if tier == CapabilityTier::NotifyOnly {
+                CapabilityTier::Outward
+            } else {
+                tier
+            }
+        }
+    };
+    let mut reasons = outward_reasons_inventory(job, inventory);
+    if tier == CapabilityTier::ModelPinned && !reasons.iter().any(|reason| reason.contains("model"))
+    {
+        reasons.push("it is pinned to a specific model".to_owned());
+    }
+    if matches!(tier, CapabilityTier::Script | CapabilityTier::MonitorScript)
+        && !reasons.iter().any(|reason| reason.contains("script"))
+    {
+        reasons.push("it runs a script on this machine".to_owned());
+    }
+    if matches!(inventory, McpInventory::Unknown)
+        && !reasons
+            .iter()
+            .any(|reason| reason.contains("could not be read"))
+    {
+        reasons
+            .push("its enabled MCP servers could not be read, so they may be reachable".to_owned());
+    }
+    ConsentPlan {
+        tier,
+        disposition: ConsentDisposition::Required,
+        pattern_key: OUTWARD_KEY,
+        once_only: true,
+        reasons,
+    }
+}
+
+/// Plan an edit or resume: every change to an existing job asks on its own card.
+#[must_use]
+pub fn plan_edit() -> ConsentPlan {
+    ConsentPlan {
+        tier: CapabilityTier::Edit,
+        disposition: ConsentDisposition::Required,
+        pattern_key: EDIT_KEY,
+        once_only: true,
+        reasons: vec!["it changes an existing job".to_owned()],
+    }
+}
+
+/// Whether the model may propose jobs on its own (`cron.proactive`).
+#[must_use]
+pub const fn proactive_enabled(proactive: Option<bool>) -> bool {
+    match proactive {
+        Some(value) => value,
+        None => true,
+    }
+}
+
+fn month_abbrev(month: Month) -> &'static str {
+    match month {
+        Month::January => "Jan",
+        Month::February => "Feb",
+        Month::March => "Mar",
+        Month::April => "Apr",
+        Month::May => "May",
+        Month::June => "Jun",
+        Month::July => "Jul",
+        Month::August => "Aug",
+        Month::September => "Sep",
+        Month::October => "Oct",
+        Month::November => "Nov",
+        Month::December => "Dec",
+    }
+}
+
+fn weekday_abbrev(weekday: Weekday) -> &'static str {
+    match weekday {
+        Weekday::Monday => "Mon",
+        Weekday::Tuesday => "Tue",
+        Weekday::Wednesday => "Wed",
+        Weekday::Thursday => "Thu",
+        Weekday::Friday => "Fri",
+        Weekday::Saturday => "Sat",
+        Weekday::Sunday => "Sun",
+    }
+}
+
+fn format_time(value: OffsetDateTime) -> String {
+    let offset_seconds = value.offset().whole_seconds();
+    let zone = if offset_seconds == 0 {
+        "UTC".to_owned()
+    } else {
+        let sign = if offset_seconds < 0 { '-' } else { '+' };
+        let absolute = offset_seconds.unsigned_abs();
+        format!("{sign}{:02}:{:02}", absolute / 3600, (absolute % 3600) / 60)
+    };
+    format!(
+        "{} {} {:02} {:02}:{:02} {zone}",
+        weekday_abbrev(value.weekday()),
+        month_abbrev(value.month()),
+        value.day(),
+        value.hour(),
+        value.minute()
+    )
+}
+
+/// When the saved job will actually run, in the card's words.
+#[must_use]
+pub fn approval_when(job: &ConsentJob) -> String {
+    if !job.enabled.unwrap_or(true) {
+        return format!(
+            "{}, created paused: it will not run until resumed",
+            job.schedule_display
+        );
+    }
+    if job.schedule.kind == ScheduleKind::Once
+        && let Some(next_run_at) = job.next_run_at.or(job.schedule.run_at)
+    {
+        return format!("once, {}", format_time(next_run_at));
+    }
+    let zone = job
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|zone| !zone.is_empty())
+        .map_or_default(|zone| format!(" {zone}"));
+    let first = job
+        .next_run_at
+        .map_or_default(|next_run_at| format!(", first run {}", format_time(next_run_at)));
+    format!(
+        "{}{zone}{first}{}{}",
+        job.schedule_display,
+        approval_jitter(job),
+        approval_ends(job)
+    )
+}
+
+/// A recurring job's fixed start delay, exact and never rounded.
+#[must_use]
+pub fn approval_jitter(job: &ConsentJob) -> String {
+    let seconds = u64::try_from(job.jitter_seconds).unwrap_or(0);
+    if seconds == 0 {
+        return String::new();
+    }
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let seconds = seconds % 60;
+    let amount = [(hours, "h"), (minutes, "m"), (seconds, "s")]
+        .into_iter()
+        .filter(|(value, _unit)| *value > 0)
+        .map(|(value, unit)| format!("{value}{unit}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(", each run starts up to {amount} late")
+}
+
+/// When a recurring job stops, with a bounded walk over its run count.
+#[must_use]
+pub fn approval_ends(job: &ConsentJob) -> String {
+    let expression = job
+        .schedule
+        .cron_source()
+        .and_then(|source| hermes_cron::CronExpr::parse(&source).ok());
+    approval_ends_with(job, |after| {
+        expression
+            .as_ref()
+            .and_then(|expression| expression.next_after(after))
+    })
+}
+
+/// When a recurring job stops, using `next_run` to walk its final run.
+///
+/// `next_run` is never called when the run count exceeds [`ENDS_WALK_LIMIT`].
+#[must_use]
+pub fn approval_ends_with<F>(job: &ConsentJob, mut next_run: F) -> String
+where
+    F: FnMut(OffsetDateTime) -> Option<OffsetDateTime>,
+{
+    let Some(times) = job.repeat_times.filter(|times| *times > 0) else {
+        return ", runs until you stop it".to_owned();
+    };
+    if times == 1 {
+        return ", 1 run only".to_owned();
+    }
+    if times > ENDS_WALK_LIMIT {
+        return format!(", {times} runs");
+    }
+    let mut last = job.next_run_at;
+    for _ in 1..times {
+        let Some(current) = last else {
+            break;
+        };
+        last = next_run(current);
+    }
+    match last {
+        Some(last) => format!(", {times} runs, last {}", format_time(last)),
+        None => format!(", {times} runs"),
+    }
+}
+
+const NOWHERE: &str = "nowhere (saved to the job's history only)";
+
+fn delivery_tokens(deliver: Option<&str>) -> Vec<String> {
+    let tokens: Vec<String> = deliver
+        .unwrap_or("origin")
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if tokens.is_empty() {
+        vec!["origin".to_owned()]
+    } else {
+        tokens
+    }
+}
+
+fn token_audience(job: &ConsentJob, token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    match lower.as_str() {
+        "local" => NOWHERE.to_owned(),
+        "origin" => {
+            if job
+                .origin
+                .as_ref()
+                .is_some_and(|origin| !origin.chat_id.trim().is_empty())
+            {
+                "this chat".to_owned()
+            } else {
+                NOWHERE.to_owned()
+            }
+        }
+        "inbox" => "your Inbox".to_owned(),
+        _ => {
+            if token.contains(':') || token.contains('#') {
+                return token.to_owned();
+            }
+            if let Some(origin) = job.origin.as_ref()
+                && lower == origin.platform.to_ascii_lowercase()
+                && !origin.chat_id.trim().is_empty()
+            {
+                return "this chat".to_owned();
+            }
+            format!(
+                "nowhere ({token} has no destination configured; saved to the job's history only)"
+            )
+        }
+    }
+}
+
+/// One delivery token as the card names its destination.
+#[must_use]
+pub fn audience_label(job: &ConsentJob, token: &str) -> String {
+    token_audience(job, token)
+}
+
+/// The card's plain answer to "who sees this".
+#[must_use]
+pub fn audience(job: &ConsentJob, deliver: Option<&str>) -> String {
+    delivery_tokens(deliver)
+        .iter()
+        .map(|token| token_audience(job, token))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn token_reaches_only_user(job: &ConsentJob, token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if matches!(lower.as_str(), "origin" | "local" | "inbox") {
+        return true;
+    }
+    if token.contains(':') || token.contains('#') {
+        return false;
+    }
+    job.origin.as_ref().is_some_and(|origin| {
+        lower == origin.platform.to_ascii_lowercase() && !origin.chat_id.trim().is_empty()
+    })
+}
+
+/// Whether every comma-separated target reaches only the person's own chat.
+#[must_use]
+pub fn reaches_only_user(job: &ConsentJob, deliver: &str) -> bool {
+    delivery_tokens(Some(deliver))
+        .iter()
+        .all(|token| token_reaches_only_user(job, token))
+}
+
+/// An edit card's delivery line: stored token and who it reaches.
+#[must_use]
+pub fn delivery_shown(job: &ConsentJob, key: &str) -> String {
+    let raw = match key {
+        "deliver" => job.deliver.as_deref(),
+        "failure_deliver" => job.failure_deliver.as_deref(),
+        _ => None,
+    }
+    .map(str::trim)
+    .filter(|raw| !raw.is_empty());
+    match raw {
+        Some(raw) => format!("{raw} ({})", audience(job, Some(raw))),
+        None => String::new(),
+    }
+}
+
+/// A model id as a person reads it: `vendor/model-one` becomes `Model One`.
+#[must_use]
+pub fn model_words(model: &str) -> String {
+    let tail = model.rsplit('/').next().unwrap_or(model).replace('_', "-");
+    tail.split('-')
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            if word.chars().any(|character| character.is_ascii_digit()) {
+                word.to_owned()
+            } else if word.eq_ignore_ascii_case("ai") {
+                "AI".to_owned()
+            } else if word.len() <= 4
+                && !word.chars().any(|character| {
+                    matches!(character.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u')
+                })
+            {
+                word.to_ascii_uppercase()
+            } else {
+                let mut characters = word.chars();
+                match characters.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + characters.as_str(),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What the saved job will run and where it goes.
+#[must_use]
+pub fn approval_task(job: &ConsentJob) -> String {
+    match load_enabled_mcp_server_names() {
+        Ok(servers) => approval_task_with_mcp_servers(job, &servers),
+        Err(_) => approval_task_inventory(job, McpInventory::Unknown),
+    }
+}
+
+/// What the saved job will run and where it goes, with MCP servers known.
+#[must_use]
+pub fn approval_task_with_mcp_servers(job: &ConsentJob, mcp_servers: &[String]) -> String {
+    approval_task_inventory(job, McpInventory::Known(mcp_servers))
+}
+
+/// Alias for [`approval_task_with_mcp_servers`].
+#[must_use]
+pub fn approval_task_with(job: &ConsentJob, mcp_servers: &[String]) -> String {
+    approval_task_with_mcp_servers(job, mcp_servers)
+}
+
+fn approval_task_inventory(job: &ConsentJob, inventory: McpInventory<'_>) -> String {
+    let mut task = if job.no_agent {
+        match job
+            .script
+            .as_deref()
+            .filter(|script| !script.trim().is_empty())
+        {
+            Some(_script) => format!("runs {}", script_shown(job, "script")),
+            None => "runs a script".to_owned(),
+        }
+    } else {
+        let prompt = job.prompt.trim();
+        let skills = job.skills.join(", ");
+        match (prompt.is_empty(), skills.is_empty()) {
+            (false, false) => format!("{prompt} (skills: {skills})"),
+            (false, true) => prompt.to_owned(),
+            (true, false) => format!("skills: {skills}"),
+            (true, true) => "runs its agent task".to_owned(),
+        }
+    };
+    if !job.no_agent
+        && job
+            .script
+            .as_deref()
+            .is_some_and(|script| !script.trim().is_empty())
+    {
+        let _ = write!(task, " (after running {})", script_shown(job, "script"));
+    }
+    let mut extras = Vec::new();
+    if job
+        .monitor_script
+        .as_deref()
+        .is_some_and(|script| !script.trim().is_empty())
+    {
+        extras.push(format!(
+            "checks {} first each run",
+            script_shown(job, "monitor_script")
+        ));
+    }
+    if let Some(url) = job
+        .monitor_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty())
+    {
+        extras.push(format!("checks URL {url} first each run"));
+    }
+    if let Some(workdir) = job.workdir.as_deref().filter(|dir| !dir.trim().is_empty()) {
+        extras.push(format!("runs in {workdir}"));
+    }
+    if !job.context_from.is_empty() {
+        extras.push(format!("reads output of {}", job.context_from.join(", ")));
+    }
+    if let Some(toolsets) = job.enabled_toolsets.as_deref() {
+        extras.push(toolsets_shown(job, toolsets, inventory));
+    }
+    if job.attach_to_session {
+        extras.push("copied into the chat's history".to_owned());
+    }
+    if !job.no_agent {
+        match job
+            .model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())
+        {
+            Some(model) => {
+                extras.push(format!("runs on {}", model_words(model)));
+            }
+            None => extras.push("runs on your main model".to_owned()),
+        }
+    }
+    extras.push(format!(
+        "results go to {}",
+        audience(job, job.deliver.as_deref())
+    ));
+    if let Some(failure) = job
+        .failure_deliver
+        .as_deref()
+        .filter(|failure| !failure.trim().is_empty())
+        && job.deliver.as_deref() != Some(failure)
+    {
+        extras.push(format!(
+            "failure notices go to {}",
+            audience(job, Some(failure))
+        ));
+    }
+    std::iter::once(task)
+        .chain(extras)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn toolsets_shown(job: &ConsentJob, raw: &[String], inventory: McpInventory<'_>) -> String {
+    let reach = match inventory {
+        McpInventory::Known(servers) => tool_reach_with(job, servers),
+        McpInventory::Unknown => tool_reach_without_inventory(job),
+    };
+    if reach.every {
+        return "tools: every toolset cron jobs get".to_owned();
+    }
+    if raw.is_empty() {
+        return "tools: none".to_owned();
+    }
+    if matches!(inventory, McpInventory::Unknown) {
+        if reach.names.is_empty() {
+            return if reach.mcp_all {
+                "tools: your MCP servers (configuration could not be read)".to_owned()
+            } else {
+                "tools: none".to_owned()
+            };
+        }
+        return if reach.mcp_all {
+            format!(
+                "tools: {} and your MCP servers (configuration could not be read)",
+                reach.names.join(", ")
+            )
+        } else {
+            format!(
+                "tools: {} (MCP configuration could not be read)",
+                reach.names.join(", ")
+            )
+        };
+    }
+    let mcp = if reach.mcp_all {
+        " and your MCP servers"
+    } else {
+        ""
+    };
+    if reach.names.is_empty() {
+        return if reach.mcp_all {
+            format!("tools: {}", mcp.trim_start())
+        } else {
+            "tools: none".to_owned()
+        };
+    }
+    if reach.acting.is_empty() && reach.mcp_aliased.is_empty() && !reach.mcp_all {
+        return "only looks things up, never acts".to_owned();
+    }
+    format!("tools: {}{mcp}", reach.names.join(", "))
+}
+
+/// One line naming the job's schedule and task.
+#[must_use]
+pub fn approval_summary(job: &ConsentJob) -> String {
+    format!(
+        "\"{}\" ({}): {}",
+        job.name,
+        approval_when(job),
+        approval_task(job)
+    )
+}
+
+/// One line naming the job's schedule and task, with MCP servers known.
+#[must_use]
+pub fn approval_summary_with_mcp_servers(job: &ConsentJob, mcp_servers: &[String]) -> String {
+    format!(
+        "\"{}\" ({}): {}",
+        job.name,
+        approval_when(job),
+        approval_task_with_mcp_servers(job, mcp_servers)
+    )
+}
+
+/// Alias for [`approval_summary_with_mcp_servers`].
+#[must_use]
+pub fn approval_summary_with(job: &ConsentJob, mcp_servers: &[String]) -> String {
+    approval_summary_with_mcp_servers(job, mcp_servers)
+}
+
+/// The card's "Why" line for the person's own request.
+#[must_use]
+pub fn proposal_why(request: Option<&str>) -> String {
+    let Some(request) = request.map(str::trim).filter(|request| !request.is_empty()) else {
+        return "Why: Hermes suggested it; you did not ask for a job this turn".to_owned();
+    };
+    let quoted = request.split_whitespace().collect::<Vec<_>>().join(" ");
+    let characters = quoted.chars().count();
+    let shown = if characters > 160 {
+        let mut truncated: String = quoted.chars().take(157).collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        quoted
+    };
+    format!("Why: you said \"{shown}\"")
+}
+
+/// One script path and the content digest observed when a card was drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptSeen {
+    /// Job field name (`script` or `monitor_script`).
+    pub key: String,
+    /// Resolved path when readable, or the raw field value when not.
+    pub path: String,
+    /// Streamed SHA-256 digest, or `None` when the file could not be read.
+    pub sha256: Option<String>,
+}
+
+fn home_directory() -> PathBuf {
+    hermes_core::paths::user_home_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~" {
+        return home_directory();
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return home_directory().join(rest);
+    }
+    PathBuf::from(path)
+}
+
+fn default_hermes_home() -> PathBuf {
+    HermesHome::resolve(None, None).map_or_else(
+        |_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        |home| home.root().to_path_buf(),
+    )
+}
+
+fn script_path(script: &str, hermes_home: &Path) -> PathBuf {
+    let path = expand_tilde(script);
+    if path.is_absolute() {
+        path
+    } else {
+        hermes_home.join("scripts").join(path)
+    }
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    let (file, _metadata) = open_regular_nofollow(path, "script", false).ok()??;
+    let mut limited = file.take(MAX_SCRIPT_HASH_BYTES.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 8192];
+    let mut total = 0_u64;
+    loop {
+        let read = limited.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        total = total.checked_add(u64::try_from(read).ok()?)?;
+        if total > MAX_SCRIPT_HASH_BYTES {
+            return None;
+        }
+        hasher.update(buffer.get(..read)?);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+const PREVIEW_BYTES: usize = 16 * 1024;
+const PREVIEW_LINES: usize = 40;
+
+/// The script a job runs, with its first lines when it can be read.
+///
+/// A card never hides code: a readable script is shown with up to 16 KiB and 40
+/// lines; a longer file says it continues.
+#[must_use]
+pub fn script_shown(job: &ConsentJob, key: &str) -> String {
+    let script = match key {
+        "script" => job.script.as_deref(),
+        "monitor_script" => job.monitor_script.as_deref(),
+        _ => None,
+    }
+    .map(str::trim)
+    .filter(|script| !script.is_empty());
+    script.map_or_default(|script| script_shown_in(script, &default_hermes_home()))
+}
+
+/// The script a job runs, with a bounded preview resolved under `hermes_home`.
+#[must_use]
+pub fn script_shown_in(script: &str, hermes_home: &Path) -> String {
+    let script = script.trim();
+    let path = script_path(script, hermes_home);
+    let Ok(Some((file, _metadata))) = open_regular_nofollow(&path, "script", false) else {
+        return format!("script {script}");
+    };
+    let mut head = Vec::new();
+    let mut limited = file.take(
+        u64::try_from(PREVIEW_BYTES)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1),
+    );
+    if limited.read_to_end(&mut head).is_err() {
+        return format!("script {script}");
+    }
+    let limit = head.len().min(PREVIEW_BYTES);
+    let bytes = head.get(..limit).unwrap_or(head.as_slice());
+    let decoded = String::from_utf8_lossy(bytes);
+    let text: &str = decoded.as_ref();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines = text.lines().collect::<Vec<_>>();
+    let more = lines.len() > PREVIEW_LINES || head.len() > PREVIEW_BYTES;
+    let body = lines
+        .iter()
+        .take(PREVIEW_LINES)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let suffix = if more {
+        "\n... (the file continues; read it before allowing)"
+    } else {
+        ""
+    };
+    format!("script {script}:\n{body}{suffix}")
+}
+
+/// The code a job would run, by content, using the active Hermes home.
+#[must_use]
+pub fn scripts_seen(job: &ConsentJob) -> Vec<ScriptSeen> {
+    scripts_seen_in(job, &default_hermes_home())
+}
+
+/// The code a job would run, by content, resolved under `hermes_home`.
+#[must_use]
+pub fn scripts_seen_in(job: &ConsentJob, hermes_home: &Path) -> Vec<ScriptSeen> {
+    let mut seen = Vec::new();
+    for (key, script) in [
+        ("script", job.script.as_deref()),
+        ("monitor_script", job.monitor_script.as_deref()),
+    ] {
+        let Some(script) = script.map(str::trim).filter(|script| !script.is_empty()) else {
+            continue;
+        };
+        let path = script_path(script, hermes_home);
+        match sha256_file(&path) {
+            Some(digest) => seen.push(ScriptSeen {
+                key: key.to_owned(),
+                path: path.to_string_lossy().into_owned(),
+                sha256: Some(digest),
+            }),
+            None => seen.push(ScriptSeen {
+                key: key.to_owned(),
+                path: script.to_owned(),
+                sha256: None,
+            }),
+        }
+    }
+    seen
+}
+
+/// The folder the job would run in now, links followed in the active home.
+///
+/// `None` when the job names none, or when that folder is gone or not a folder.
+#[must_use]
+pub fn folder_seen(job: &ConsentJob) -> Option<String> {
+    folder_seen_in(job, &default_hermes_home())
+}
+
+/// The folder the job would run in now, with relative paths under `hermes_home`.
+#[must_use]
+pub fn folder_seen_in(job: &ConsentJob, hermes_home: &Path) -> Option<String> {
+    let raw = job.workdir.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = expand_tilde(raw);
+    let path = if expanded.is_absolute() {
+        expanded
+    } else {
+        hermes_home.join(expanded)
+    };
+    let canonical = std::fs::canonicalize(path).ok()?;
+    canonical
+        .is_dir()
+        .then(|| canonical.to_string_lossy().into_owned())
+}
+
+/// Why an answered card no longer covers `job`, or `None` when it still does.
+#[must_use]
+pub fn changed_since_card(
+    job: &ConsentJob,
+    scripts: &[ScriptSeen],
+    folder: Option<&str>,
+) -> Option<&'static str> {
+    changed_since_card_in(job, scripts, folder, &default_hermes_home())
+}
+
+/// Why an answered card no longer covers `job`, with scripts and folders
+/// resolved in `hermes_home`.
+#[must_use]
+pub fn changed_since_card_in(
+    job: &ConsentJob,
+    scripts: &[ScriptSeen],
+    folder: Option<&str>,
+    hermes_home: &Path,
+) -> Option<&'static str> {
+    if scripts_seen_in(job, hermes_home).as_slice() != scripts {
+        return Some(SCRIPT_CHANGED);
+    }
+    if folder_seen_in(job, hermes_home).as_deref() != folder {
+        return Some(WORKDIR_MOVED);
+    }
+    None
+}
+
+/// Refuse a save whose code or folder differs from the card's snapshot.
+pub fn require_as_shown(
+    job: &ConsentJob,
+    scripts: &[ScriptSeen],
+    folder: Option<&str>,
+) -> Result<(), &'static str> {
+    match changed_since_card(job, scripts, folder) {
+        Some(changed) => Err(changed),
+        None => Ok(()),
+    }
+}
+
+fn normalized_message(message: &str) -> String {
+    let translated: String = message
+        .chars()
+        .map(|character| match character {
+            '\u{2018}' | '\u{2019}' | '\u{02bc}' | '\u{2032}' | '`' | '\u{00b4}' => '\'',
+            '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{00ab}' | '\u{00bb}' => '"',
+            other => other,
+        })
+        .collect();
+    translated
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn own_words(message: &str) -> String {
+    let mut output = String::with_capacity(message.len());
+    let mut quoted = false;
+    for character in message.chars() {
+        if character == '"' {
+            quoted = !quoted;
+            output.push(' ');
+        } else if quoted {
+            output.push(' ');
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+fn is_clause_separator(character: char) -> bool {
+    matches!(
+        character,
+        '.' | '!' | '?' | ';' | '\n' | '。' | '！' | '？' | '；'
+    )
+}
+
+fn trim_clause(clause: &str) -> &str {
+    clause.trim_matches(|character: char| {
+        character.is_whitespace() || matches!(character, ',' | ':' | '-')
+    })
+}
+
+/// Byte ranges of every clause in `text`, split on sentence punctuation and
+/// on a standalone ` but ` thought break. The ranges cover the whole input.
+fn clause_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0_usize;
+    let mut index = 0_usize;
+    while index < text.len() {
+        let Some(character) = text.get(index..).and_then(|tail| tail.chars().next()) else {
+            break;
+        };
+        if is_clause_separator(character) {
+            ranges.push((start, index));
+            index = index.saturating_add(character.len_utf8());
+            start = index;
+            continue;
+        }
+        if text
+            .get(index..)
+            .is_some_and(|tail| tail.starts_with(" but "))
+        {
+            ranges.push((start, index));
+            index = index.saturating_add(5);
+            start = index;
+            continue;
+        }
+        index = index.saturating_add(character.len_utf8());
+    }
+    ranges.push((start, text.len()));
+    ranges
+}
+
+fn ascii_words(text: &str) -> Vec<String> {
+    text.split(|character: char| {
+        !(character.is_alphanumeric() || character == '\'' || character == '_')
+    })
+    .filter(|word| !word.is_empty())
+    .map(str::to_owned)
+    .collect()
+}
+
+fn contains_word_pair(text: &str, first: &str, second: &str) -> bool {
+    let words = ascii_words(text);
+    words.windows(2).any(|pair| {
+        pair.first().is_some_and(|word| word.as_str() == first)
+            && pair.get(1).is_some_and(|word| word.as_str() == second)
+    })
+}
+
+fn is_negated(message: &str) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "never", "no", "not", "nor", "stop", "cancel", "without", "nothing", "none", "nobody",
+        "neither", "dont", "nicht", "kein", "keine", "keinen", "keinem", "keiner", "pas", "jamais",
+        "nunca", "не", "нет",
+    ];
+    let words = ascii_words(message);
+    words
+        .iter()
+        .any(|word| NEGATIONS.contains(&word.as_str()) || word.ends_with("n't"))
+        || contains_word_pair(message, "do", "not")
+        || contains_word_pair(message, "no", "longer")
+        || message.contains("不要")
+        || message.contains("别")
+        || message.contains("不用")
+        || message.contains("没")
+        || message.contains("しないで")
+        || message.contains("ないで")
+        || message.contains("하지 마")
+}
+
+fn is_superseded(message: &str) -> bool {
+    const SUPERSEDED: &[&str] = &[
+        "cancel",
+        "canceled",
+        "cancelled",
+        "undo",
+        "actually",
+        "instead",
+        "rather",
+        "wait",
+        "maybe",
+        "perhaps",
+        "might",
+        "if",
+        "unless",
+        "annule",
+        "annuler",
+        "olvida",
+        "vergiss",
+    ];
+    let words = ascii_words(message);
+    words.iter().any(|word| {
+        SUPERSEDED.contains(&word.as_str())
+            || word.starts_with("cancel")
+            || word.starts_with("annul")
+    }) || contains_word_pair(message, "never", "mind")
+        || contains_word_pair(message, "on", "second")
+        || contains_word_pair(message, "hold", "off")
+        || contains_word_pair(message, "not", "sure")
+        || contains_word_pair(message, "don't", "bother")
+        || contains_word_pair(message, "no", "need")
+        || contains_word_pair(message, "if", "can")
+        || contains_word_pair(message, "if", "possible")
+        || contains_word_pair(message, "if", "convenient")
+        || message.contains("if you can")
+        || message.contains("if you could")
+        || message.contains("if at all possible")
+        || message.contains("forget it")
+        || message.contains("forget that")
+        || message.contains("forget about")
+        || message.contains("scratch that")
+        || message.contains("ignore that")
+        || message.contains("ignore this")
+        || message.contains("ignore it")
+        || message.contains("算了")
+        || message.contains("取消")
+        || message.contains("やめ")
+        || message.contains("취소")
+}
+
+fn is_weekday(word: &str) -> bool {
+    matches!(
+        word,
+        "mon"
+            | "monday"
+            | "tue"
+            | "tues"
+            | "tuesday"
+            | "wed"
+            | "wednesday"
+            | "thu"
+            | "thur"
+            | "thurs"
+            | "thursday"
+            | "fri"
+            | "friday"
+            | "sat"
+            | "saturday"
+            | "sun"
+            | "sunday"
+    )
+}
+
+fn is_month(word: &str) -> bool {
+    matches!(
+        word,
+        "jan"
+            | "january"
+            | "feb"
+            | "february"
+            | "mar"
+            | "march"
+            | "apr"
+            | "april"
+            | "may"
+            | "jun"
+            | "june"
+            | "jul"
+            | "july"
+            | "aug"
+            | "august"
+            | "sep"
+            | "september"
+            | "oct"
+            | "october"
+            | "nov"
+            | "november"
+            | "dec"
+            | "december"
+    )
+}
+
+fn has_clock(token: &str) -> bool {
+    let stripped = token.trim_end_matches("am").trim_end_matches("pm");
+    if stripped.contains(':') {
+        let mut parts = stripped.split(':');
+        return parts
+            .next()
+            .is_some_and(|hour| !hour.is_empty() && hour.chars().all(|c| c.is_ascii_digit()))
+            && parts.next().is_some_and(|minute| {
+                !minute.is_empty() && minute.chars().all(|c| c.is_ascii_digit())
+            })
+            && parts.next().is_none();
+    }
+    !stripped.is_empty()
+        && stripped.chars().all(|character| character.is_ascii_digit())
+        && (token.ends_with("am") || token.ends_with("pm"))
+}
+
+fn has_when(clause: &str) -> bool {
+    const TIME_WORDS: &[&str] = &[
+        "today",
+        "tomorrow",
+        "tonight",
+        "later",
+        "soon",
+        "when",
+        "next",
+        "every",
+        "each",
+        "daily",
+        "hourly",
+        "weekly",
+        "monthly",
+        "weekdays",
+        "weekends",
+        "weekday",
+        "weekend",
+        "noon",
+        "midnight",
+        "morning",
+        "afternoon",
+        "evening",
+        "night",
+        "am",
+        "pm",
+        "morgen",
+        "demain",
+        "manana",
+        "mañana",
+        "domani",
+        "dopodomani",
+        "oggi",
+        "stasera",
+        "alle",
+        "hoje",
+        "amanha",
+        "amanhã",
+        "завтра",
+    ];
+    const UNITS: &[&str] = &[
+        "min", "mins", "minute", "minutes", "hour", "hours", "hr", "hrs", "h", "day", "days",
+        "week", "weeks", "month", "months", "year", "years",
+    ];
+    let words = ascii_words(clause);
+    for (index, word) in words.iter().enumerate() {
+        if TIME_WORDS.contains(&word.as_str())
+            || is_weekday(word)
+            || is_month(word)
+            || has_clock(word)
+        {
+            return true;
+        }
+        if word.chars().all(|character| character.is_ascii_digit())
+            && index > 0
+            && words.get(index.saturating_sub(1)).is_some_and(|previous| {
+                matches!(
+                    previous.as_str(),
+                    "at" | "in"
+                        | "after"
+                        | "before"
+                        | "by"
+                        | "alle"
+                        | "um"
+                        | "a"
+                        | "à"
+                        | "às"
+                        | "в"
+                        | "las"
+                        | "la"
+                )
+            })
+        {
+            return true;
+        }
+        if UNITS.contains(&word.as_str()) {
+            return true;
+        }
+    }
+    clause.contains("明天")
+        || clause.contains("后天")
+        || clause.contains("今天")
+        || clause.contains("今晚")
+        || clause.contains("每天")
+        || clause.contains("每晚")
+        || clause.contains("每周")
+        || clause.contains("明日")
+        || clause.contains("毎日")
+        || clause.contains("点")
+        || clause.contains("小時")
+        || clause.contains("小时")
+        || clause.contains("分钟")
+        || clause.contains("내일")
+        || clause.contains("매일")
+}
+
+fn trim_tail(text: &str) -> &str {
+    text.trim_start_matches(|character: char| {
+        character.is_whitespace() || matches!(character, ',' | ':' | '-')
+    })
+}
+
+fn first_token(text: &str) -> &str {
+    let trimmed = trim_tail(text);
+    let end = trimmed
+        .find(|character: char| character.is_whitespace() || character == ',')
+        .unwrap_or(trimmed.len());
+    trimmed.get(..end).unwrap_or_default()
+}
+
+fn starts_phrase<'a>(text: &'a str, phrase: &str) -> Option<&'a str> {
+    let tail = text.strip_prefix(phrase)?;
+    if tail.is_empty()
+        || tail
+            .chars()
+            .next()
+            .is_some_and(|character| !character.is_alphanumeric())
+    {
+        Some(trim_tail(tail))
+    } else {
+        None
+    }
+}
+
+fn is_article(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an" | "the" | "my" | "our" | "this" | "that" | "these" | "those"
+    )
+}
+
+fn is_lead_time_token(token: &str, saw_time: bool) -> bool {
+    let token = token.trim_matches(|character: char| matches!(character, ',' | ':' | '.' | '-'));
+    if token.is_empty() {
+        return true;
+    }
+    if is_weekday(token) || is_month(token) || has_clock(token) {
+        return true;
+    }
+    if token.chars().all(|character| character.is_ascii_digit()) {
+        return saw_time;
+    }
+    matches!(
+        token,
+        "today"
+            | "tomorrow"
+            | "tonight"
+            | "later"
+            | "soon"
+            | "when"
+            | "next"
+            | "this"
+            | "every"
+            | "each"
+            | "daily"
+            | "hourly"
+            | "weekly"
+            | "monthly"
+            | "weekdays"
+            | "weekends"
+            | "noon"
+            | "midnight"
+            | "morning"
+            | "afternoon"
+            | "evening"
+            | "night"
+            | "at"
+            | "on"
+            | "by"
+            | "around"
+            | "before"
+            | "after"
+            | "until"
+            | "from"
+            | "for"
+            | "starting"
+            | "in"
+            | "am"
+            | "pm"
+            | "morgen"
+            | "demain"
+            | "manana"
+            | "mañana"
+            | "domani"
+            | "dopodomani"
+            | "oggi"
+            | "stasera"
+            | "alle"
+            | "hoje"
+            | "amanha"
+            | "amanhã"
+            | "um"
+            | "las"
+            | "la"
+            | "a"
+            | "à"
+            | "às"
+            | "в"
+            | "завтра"
+            | "min"
+            | "mins"
+            | "minute"
+            | "minutes"
+            | "hour"
+            | "hours"
+            | "hr"
+            | "hrs"
+            | "h"
+            | "day"
+            | "days"
+            | "week"
+            | "weeks"
+            | "month"
+            | "months"
+    )
+}
+
+fn strip_lead(clause: &str) -> (String, bool, bool) {
+    const FRAMES: &[&str] = &[
+        "can you",
+        "could you",
+        "will you",
+        "would you",
+        "can u",
+        "could u",
+        "will u",
+        "would u",
+        "i want you to",
+        "i need you to",
+        "i would like you to",
+        "i'd like you to",
+        "por favor",
+        "per favore",
+        "s'il te plait",
+        "s'il te plaît",
+        "bitte",
+        "пожалуйста",
+    ];
+    const COURTESY: &[&str] = &[
+        "please", "pls", "plz", "hey", "hi", "hello", "hermes", "ok", "okay", "sure", "yes",
+        "yeah", "yep", "alright", "cool", "great", "thanks", "thank", "cheers", "so", "and",
+        "also", "then", "oh",
+    ];
+    let mut rest = trim_tail(clause);
+    let mut saw_frame = false;
+    let mut saw_time = false;
+    loop {
+        if rest.is_empty() {
+            return (rest.to_owned(), saw_frame, saw_time);
+        }
+        if let Some((_frame, tail)) = FRAMES
+            .iter()
+            .find_map(|frame| starts_phrase(rest, frame).map(|tail| (*frame, tail)))
+        {
+            rest = trim_tail(tail);
+            saw_frame = true;
+            continue;
+        }
+        let token = first_token(rest);
+        if token.is_empty() {
+            let mut characters = rest.chars();
+            let _ = characters.next();
+            rest = trim_tail(characters.as_str());
+            continue;
+        }
+        if COURTESY.contains(&token) {
+            rest = trim_tail(rest.get(token.len()..).unwrap_or_default());
+            continue;
+        }
+        if is_lead_time_token(token, saw_time) {
+            saw_time = true;
+            rest = trim_tail(rest.get(token.len()..).unwrap_or_default());
+            continue;
+        }
+        break;
+    }
+    (rest.to_owned(), saw_frame, saw_time)
+}
+
+fn cjk_lead_allowed(character: char) -> bool {
+    character.is_whitespace()
+        || character.is_ascii_digit()
+        || matches!(character, ':' | ',' | '，' | '。' | '、' | '半')
+        || "请麻烦你能可以不可以帮我到在明后天今晚上午中下早毎毎点半分小时个之后後日一二三四五六日天周"
+            .contains(character)
+}
+
+fn cjk_request(clause: &str) -> bool {
+    for marker in ["提醒我", "通知我", "叫我"] {
+        if let Some(position) = clause.find(marker) {
+            let prefix = clause.get(..position).unwrap_or_default();
+            if prefix.chars().all(cjk_lead_allowed) {
+                return true;
+            }
+        }
+    }
+    let after_comma = clause
+        .rsplit_once(',')
+        .map(|(_before, after)| after)
+        .or_else(|| clause.rsplit_once('，').map(|(_before, after)| after));
+    if let Some(after) = after_comma
+        && let Some(after) = after.trim_start().strip_prefix("提醒我")
+    {
+        let suffix = after.trim_start();
+        if suffix.is_empty() || matches!(suffix, "一下" | "下" | "吧") {
+            return true;
+        }
+    }
+    if let Some(position) = clause.find("リマインドして") {
+        let prefix = clause.get(..position).unwrap_or_default();
+        if prefix.chars().all(|character| {
+            character.is_whitespace()
+                || character.is_ascii_digit()
+                || matches!(character, ':' | '、' | 'に' | '時' | '半')
+                || "明日今日毎毎晩今朝晩午前午後".contains(character)
+        }) {
+            return true;
+        }
+    }
+    if let Some(position) = clause.find("알려줘") {
+        let prefix = clause.get(..position).unwrap_or_default();
+        if prefix.chars().all(|character| {
+            character.is_whitespace()
+                || character.is_ascii_digit()
+                || matches!(character, ':' | '에' | '시' | '분')
+                || "내일매일오늘아침저녁밤오전오후".contains(character)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_tell_cadence(text: &str) -> bool {
+    let words = ascii_words(text);
+    let article_led = words.first().is_some_and(|word| is_article(word.as_str()));
+    words.iter().enumerate().any(|(index, word)| {
+        matches!(
+            word.as_str(),
+            "every" | "each" | "daily" | "hourly" | "weekly" | "monthly" | "weekdays" | "weekends"
+        ) && (if article_led { index >= 2 } else { index >= 1 })
+    })
+}
+
+fn matches_notify_request_shape(rest: &str, saw_time: bool) -> bool {
+    if let Some(tail) =
+        starts_phrase(rest, "remind me").or_else(|| starts_phrase(rest, "remind us"))
+    {
+        let mut tail = trim_tail(tail);
+        if first_token(tail) == "again" || first_token(tail) == "please" {
+            tail = trim_tail(tail.get(first_token(tail).len()..).unwrap_or_default());
+        }
+        if tail.is_empty() {
+            return false;
+        }
+        let first = first_token(tail);
+        return matches!(
+            first,
+            "at" | "on"
+                | "by"
+                | "around"
+                | "before"
+                | "after"
+                | "until"
+                | "from"
+                | "for"
+                | "starting"
+                | "in"
+                | "tomorrow"
+                | "tonight"
+                | "today"
+                | "later"
+                | "soon"
+                | "next"
+                | "this"
+                | "every"
+                | "to"
+                | "about"
+                | "that"
+                | "i"
+                | "we"
+                | "my"
+        ) || is_weekday(first)
+            || is_month(first)
+            || has_clock(first);
+    }
+    for phrase in [
+        "ping me", "ping us", "nudge me", "nudge us", "wake me", "wake us",
+    ] {
+        if starts_phrase(rest, phrase).is_some() {
+            return true;
+        }
+    }
+    for verb in ["alert", "notify", "warn"] {
+        if starts_phrase(rest, &format!("{verb} me")).is_some()
+            || starts_phrase(rest, &format!("{verb} us")).is_some()
+        {
+            return true;
+        }
+    }
+    if starts_phrase(rest, "let me know").is_some() || starts_phrase(rest, "let us know").is_some()
+    {
+        return true;
+    }
+    for verb in ["tell", "text", "message", "email", "update", "send"] {
+        if let Some(tail) = starts_phrase(rest, &format!("{verb} me"))
+            .or_else(|| starts_phrase(rest, &format!("{verb} us")))
+        {
+            let first = first_token(tail);
+            if saw_time
+                || matches!(
+                    first,
+                    "at" | "in"
+                        | "on"
+                        | "by"
+                        | "around"
+                        | "before"
+                        | "after"
+                        | "until"
+                        | "from"
+                        | "for"
+                        | "starting"
+                        | "tomorrow"
+                        | "tonight"
+                        | "today"
+                        | "later"
+                        | "soon"
+                        | "next"
+                        | "this"
+                )
+                || is_weekday(first)
+                || is_month(first)
+                || has_clock(first)
+                || has_tell_cadence(tail)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn matches_schedule_noun_request(rest: &str) -> bool {
+    for verb in ["set", "schedule", "create", "add", "make", "book"] {
+        if let Some(tail) = starts_phrase(rest, verb) {
+            let mut tail = trim_tail(tail);
+            if let Some(after_up) = starts_phrase(tail, "up") {
+                tail = after_up;
+            }
+            loop {
+                let token = first_token(tail);
+                if token.is_empty() {
+                    break;
+                }
+                if is_article(token) || matches!(token, "daily" | "weekly" | "one") {
+                    tail = trim_tail(tail.get(token.len()..).unwrap_or_default());
+                } else {
+                    break;
+                }
+            }
+            let object = first_token(tail);
+            if matches!(
+                object,
+                "reminder"
+                    | "reminders"
+                    | "alarm"
+                    | "alarms"
+                    | "timer"
+                    | "timers"
+                    | "job"
+                    | "jobs"
+                    | "routine"
+                    | "routines"
+                    | "check-in"
+                    | "check-ins"
+                    | "checkin"
+                    | "checkins"
+            ) {
+                let after_object = trim_tail(tail.get(object.len()..).unwrap_or_default());
+                if after_object.is_empty() {
+                    return has_when(rest);
+                }
+                let next = first_token(after_object);
+                if matches!(
+                    next,
+                    "for"
+                        | "to"
+                        | "about"
+                        | "that"
+                        | "today"
+                        | "at"
+                        | "on"
+                        | "by"
+                        | "around"
+                        | "before"
+                        | "after"
+                        | "until"
+                        | "from"
+                        | "starting"
+                        | "in"
+                        | "tomorrow"
+                        | "tonight"
+                        | "later"
+                        | "soon"
+                        | "next"
+                ) || is_weekday(next)
+                    || is_month(next)
+                    || has_clock(next)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn request_shape(rest: &str, saw_frame: bool, saw_time: bool) -> bool {
+    if rest.is_empty() {
+        return false;
+    }
+    if cjk_request(rest)
+        || matches_notify_request_shape(rest, saw_time)
+        || matches_schedule_noun_request(rest)
+    {
+        return true;
+    }
+    if starts_phrase(rest, "check on").is_some()
+        || starts_phrase(rest, "check back").is_some()
+        || starts_phrase(rest, "check again").is_some()
+        || starts_phrase(rest, "check in on").is_some()
+        || starts_phrase(rest, "check in with").is_some()
+    {
+        return true;
+    }
+    if let Some(tail) = starts_phrase(rest, "check") {
+        let first = first_token(tail);
+        if first == "for" || is_article(first) || saw_frame {
+            return true;
+        }
+    }
+    if let Some(tail) = starts_phrase(rest, "follow up") {
+        let first = first_token(tail);
+        if first.is_empty() || first == "on" || first == "with" || is_lead_time_token(first, true) {
+            return true;
+        }
+    }
+    if starts_phrase(rest, "keep an eye on").is_some() {
+        return true;
+    }
+    for verb in ["track", "monitor"] {
+        if let Some(tail) = starts_phrase(rest, verb) {
+            let first = first_token(tail);
+            if first == "for" || is_article(first) || saw_frame {
+                return true;
+            }
+        }
+    }
+    if let Some(tail) = starts_phrase(rest, "watch") {
+        let first = first_token(tail);
+        if (first == "for" || is_article(first) || saw_frame)
+            && (saw_frame
+                || ascii_words(tail).iter().any(|word| {
+                    matches!(
+                        word.as_str(),
+                        "every"
+                            | "each"
+                            | "daily"
+                            | "hourly"
+                            | "weekly"
+                            | "monthly"
+                            | "weekdays"
+                            | "weekends"
+                    )
+                }))
+        {
+            return true;
+        }
+    }
+    for phrase in [
+        "recuérdame",
+        "recuerdame",
+        "avísame",
+        "avisame",
+        "rappelle-moi",
+        "rappelle moi",
+        "préviens-moi",
+        "previens-moi",
+        "préviens moi",
+        "erinnere mich",
+        "ricordami",
+        "lembra-me",
+        "lembre-me",
+        "напомни мне",
+        "напомни",
+    ] {
+        if starts_phrase(rest, phrase).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn clause_asks(clause: &str) -> bool {
+    if clause.is_empty() || !has_when(clause) {
+        return false;
+    }
+    let (rest, saw_frame, saw_time) = strip_lead(clause);
+    request_shape(&rest, saw_frame, saw_time)
+}
+
+/// Whether the person's own message asks Hermes for a job at a time.
+///
+/// This is the code-side half of the review gate: negations, take-backs, hedges,
+/// quoted speech, descriptions, and mere mentions all fail. A failure only costs
+/// a card; it never causes a silent save.
+#[must_use]
+pub fn user_asked_for_job(message: &str) -> bool {
+    let normalized = normalized_message(message);
+    if is_negated(&normalized) || is_superseded(&normalized) {
+        return false;
+    }
+    let own = own_words(&normalized);
+    clause_ranges(&own).into_iter().any(|(start, end)| {
+        own.get(start..end)
+            .map(trim_clause)
+            .is_some_and(clause_asks)
+    })
+}
+
+fn first_quoted_segment(text: &str) -> Option<&str> {
+    text.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::trim)
+        .find(|segment| segment.chars().count() >= 3)
+}
+
+/// Whether a guardian APPROVE quote is the user's own words and asks for a job.
+///
+/// The quote only locates the user's clause; the clause is judged whole. A
+/// missing quote, a quote absent from the user's message, a negated or taken-back
+/// turn, or a quote cut from a descriptive clause all fail closed to the card.
+#[must_use]
+pub fn quoted_request_approved(answer: &str, user_message: &str) -> bool {
+    let message = normalized_message(user_message);
+    if is_negated(&message) || is_superseded(&message) || !user_asked_for_job(user_message) {
+        return false;
+    }
+    let normalized_answer = normalized_message(answer);
+    let Some(quote) = first_quoted_segment(&normalized_answer).map(str::trim) else {
+        return false;
+    };
+    if quote.chars().count() < 3 {
+        return false;
+    }
+    // Blank quoted speech first: a quote the review took from someone else's
+    // words must never locate one of the user's own clauses.
+    let own = own_words(&message);
+    let ranges = clause_ranges(&own);
+    let mut touched = false;
+    let mut found = false;
+    for (quote_start, _) in own.match_indices(quote) {
+        let quote_end = quote_start.saturating_add(quote.len());
+        for &(start, end) in &ranges {
+            if end <= quote_start || start >= quote_end {
+                continue;
+            }
+            let Some(clause) = own.get(start..end).map(trim_clause) else {
+                return false;
+            };
+            if clause.is_empty() {
+                continue;
+            }
+            touched = true;
+            if is_negated(clause) || is_superseded(clause) {
+                return false;
+            }
+            found |= clause_asks(clause);
+        }
+    }
+    touched && found
+}
+
+/// The job-review verdict with an `APPROVE` quote validated against the user.
+///
+/// This is the only seam callers should use for a scheduled-job review: a bare
+/// `APPROVE`, or one quoting third-party speech, becomes
+/// [`SmartVerdict::Escalate`] so the job must show its card.
+#[must_use]
+pub fn review_job_approval_answer(answer: &str, user_message: &str) -> SmartVerdict {
+    parse_job_review_verdict_with_quote_check(answer, user_message, quoted_request_approved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn epoch() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_700_000_000)
+            .unwrap_or_else(|_| OffsetDateTime::now_utc())
+    }
+
+    fn configured_read_only() -> Vec<String> {
+        READ_ONLY_TOOLSETS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect()
+    }
+
+    fn notify_only_job() -> ConsentJob {
+        ConsentJob {
+            name: "Water".to_owned(),
+            schedule_display: "every day at 8am".to_owned(),
+            schedule: ScheduleSpec {
+                kind: ScheduleKind::Recurring,
+                expr: Some("0 8 * * *".to_owned()),
+                source: Some("0 8 * * *".to_owned()),
+                ..ScheduleSpec::default()
+            },
+            next_run_at: Some(epoch()),
+            prompt: "Drink water.".to_owned(),
+            enabled_toolsets: Some(vec!["web".to_owned(), NO_MCP.to_owned()]),
+            toolsets_defaulted: true,
+            ..ConsentJob::default()
+        }
+    }
+
+    #[test]
+    fn approval_jitter_is_exact_and_unrounded() {
+        let mut job = notify_only_job();
+        assert_eq!(approval_jitter(&job), "");
+        for (seconds, expected) in [
+            (61_i64, "1m 1s"),
+            (119, "1m 59s"),
+            (3600, "1h"),
+            (3661, "1h 1m 1s"),
+        ] {
+            job.jitter_seconds = seconds;
+            assert_eq!(
+                approval_jitter(&job),
+                format!(", each run starts up to {expected} late")
+            );
+        }
+        job.jitter_seconds = -4;
+        assert_eq!(approval_jitter(&job), "");
+    }
+
+    #[test]
+    fn approval_ends_caps_the_walk_and_reports_runs() {
+        let mut job = notify_only_job();
+        job.repeat_times = Some(1_000_000_000);
+        let mut calls = 0_usize;
+        let text = approval_ends_with(&job, |_after| {
+            calls += 1;
+            None
+        });
+        assert_eq!(text, ", 1000000000 runs");
+        assert_eq!(calls, 0);
+
+        job.repeat_times = Some(2);
+        let mut calls = 0_usize;
+        let text = approval_ends_with(&job, |after| {
+            calls += 1;
+            Some(after + time::Duration::hours(24))
+        });
+        assert!(text.contains(", 2 runs, last "));
+        assert_eq!(calls, 1);
+
+        job.repeat_times = Some(1);
+        assert_eq!(approval_ends(&job), ", 1 run only");
+        job.repeat_times = None;
+        assert_eq!(approval_ends(&job), ", runs until you stop it");
+    }
+
+    #[test]
+    fn approval_when_names_paused_one_shot_zone_and_first_run() {
+        let mut job = notify_only_job();
+        job.enabled = Some(false);
+        assert!(approval_when(&job).contains("created paused: it will not run until resumed"));
+
+        job.enabled = Some(true);
+        job.schedule.kind = ScheduleKind::Once;
+        job.schedule.run_at = Some(epoch());
+        assert!(approval_when(&job).starts_with("once, "));
+
+        job.schedule.kind = ScheduleKind::Recurring;
+        job.timezone = Some("Asia/Tokyo".to_owned());
+        let text = approval_when(&job);
+        assert!(text.contains("every day at 8am Asia/Tokyo"));
+        assert!(text.contains("first run "));
+    }
+
+    #[test]
+    fn scripts_are_pinned_by_content_and_changes_are_detected() {
+        let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let scripts = directory.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        let path = scripts.join("check.py");
+        std::fs::write(&path, "print(1)\n").unwrap_or_else(|error| panic!("write: {error}"));
+
+        let job = ConsentJob {
+            script: Some("check.py".to_owned()),
+            ..ConsentJob::default()
+        };
+        let seen = scripts_seen_in(&job, directory.path());
+        assert_eq!(seen.len(), 1);
+        let first = seen
+            .first()
+            .unwrap_or_else(|| panic!("expected one script observation"));
+        assert_eq!(first.key, "script");
+        assert_eq!(first.sha256.as_deref().map(str::len), Some(64_usize));
+        assert_eq!(
+            changed_since_card_in(&job, &seen, None, directory.path()),
+            None
+        );
+
+        std::fs::write(&path, "print(2)\n").unwrap_or_else(|error| panic!("write: {error}"));
+        assert_eq!(
+            changed_since_card_in(&job, &seen, None, directory.path()),
+            Some(SCRIPT_CHANGED)
+        );
+    }
+
+    #[test]
+    fn card_previews_script_and_monitor_code_with_a_bounded_head() {
+        let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let script = directory.path().join("check.py");
+        std::fs::write(&script, "print('hello')\n")
+            .unwrap_or_else(|error| panic!("write: {error}"));
+        let monitor = directory.path().join("monitor.py");
+        std::fs::write(&monitor, "grep -q SALE\n").unwrap_or_else(|error| panic!("write: {error}"));
+        let job = ConsentJob {
+            script: Some(script.to_string_lossy().into_owned()),
+            monitor_script: Some(monitor.to_string_lossy().into_owned()),
+            prompt: "Check the sale.".to_owned(),
+            ..ConsentJob::default()
+        };
+        let task = approval_task(&job);
+        assert_eq!(model_words("vendor/model-one"), "Model One");
+        assert!(task.contains("print('hello')"), "{task}");
+        assert!(task.contains("grep -q SALE"), "{task}");
+        assert!(task.contains("checks script"), "{task}");
+
+        let long = directory.path().join("long.py");
+        let mut body = String::new();
+        for line in 0..60 {
+            let _ = writeln!(body, "print({line})");
+        }
+        std::fs::write(&long, body).unwrap_or_else(|error| panic!("write: {error}"));
+        let shown = script_shown_in(long.to_string_lossy().as_ref(), directory.path());
+        assert_eq!(shown.matches('\n').count(), 41, "{shown}");
+        assert!(shown.contains("the file continues"), "{shown}");
+    }
+
+    #[test]
+    fn workdir_is_canonical_and_moves_are_detected() {
+        let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let folder = directory.path().join("work");
+        std::fs::create_dir_all(&folder).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        let job = ConsentJob {
+            workdir: Some(folder.to_string_lossy().into_owned()),
+            ..ConsentJob::default()
+        };
+        let seen = folder_seen(&job);
+        assert!(seen.is_some());
+        assert_eq!(changed_since_card(&job, &[], seen.as_deref()), None);
+
+        let relative_job = ConsentJob {
+            workdir: Some("work".to_owned()),
+            ..ConsentJob::default()
+        };
+        let relative_seen = folder_seen_in(&relative_job, directory.path());
+        assert_eq!(relative_seen.as_deref(), seen.as_deref());
+        assert_eq!(
+            changed_since_card_in(
+                &relative_job,
+                &[],
+                relative_seen.as_deref(),
+                directory.path()
+            ),
+            None
+        );
+
+        std::fs::remove_dir_all(&folder).unwrap_or_else(|error| panic!("rmdir: {error}"));
+        assert_eq!(
+            changed_since_card(&job, &[], seen.as_deref()),
+            Some(WORKDIR_MOVED)
+        );
+    }
+
+    #[test]
+    fn explicit_empty_toolsets_never_widen_to_the_unrestricted_default() {
+        assert_eq!(normalize_enabled_toolsets(None), None);
+        assert_eq!(
+            normalize_enabled_toolsets(Some(Vec::<String>::new())),
+            Some(Vec::<String>::new())
+        );
+        assert_eq!(
+            normalize_enabled_toolsets(Some(vec![
+                " web ".to_owned(),
+                String::new(),
+                "web".to_owned(),
+                NO_MCP.to_owned(),
+            ])),
+            Some(vec!["web".to_owned(), NO_MCP.to_owned()])
+        );
+
+        let mut job = notify_only_job();
+        job.enabled_toolsets = Some(Vec::<String>::new());
+        job.toolsets_defaulted = false;
+        assert!(!pin_notify_only_with(
+            &mut job,
+            &configured_read_only(),
+            &[]
+        ));
+        assert_eq!(job.enabled_toolsets, Some(Vec::<String>::new()));
+        let reach = tool_reach_with(&job, &[]);
+        assert!(!reach.every);
+        assert!(!reach.mcp_all);
+        assert!(
+            !outward_reasons_with(&job, &[])
+                .iter()
+                .any(|reason| reason.contains("MCP"))
+        );
+    }
+
+    #[test]
+    fn pin_notify_only_uses_read_only_defaults_and_keeps_script_jobs_unpinned() {
+        let mut job = ConsentJob {
+            name: "Water".to_owned(),
+            prompt: "Drink water.".to_owned(),
+            ..ConsentJob::default()
+        };
+        assert!(pin_notify_only_with(&mut job, &configured_read_only(), &[]));
+        assert!(job.toolsets_defaulted);
+        let expected: Vec<String> = READ_ONLY_TOOLSETS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .chain(std::iter::once(NO_MCP.to_owned()))
+            .collect();
+        assert_eq!(job.enabled_toolsets, Some(expected));
+
+        let mut script = ConsentJob {
+            script: Some("check.py".to_owned()),
+            ..ConsentJob::default()
+        };
+        assert!(!pin_notify_only_with(
+            &mut script,
+            &configured_read_only(),
+            &[]
+        ));
+        assert_eq!(script.enabled_toolsets, None);
+        assert!(
+            outward_reasons_with(&script, &[])
+                .iter()
+                .any(|reason| reason.contains("script"))
+        );
+    }
+
+    #[test]
+    fn outward_reasons_cover_acting_toolsets_mcp_scripts_and_delivery() {
+        let mut job = notify_only_job();
+        job.origin = Some(DeliveryOrigin {
+            platform: "telegram".to_owned(),
+            chat_id: "-100".to_owned(),
+            thread_id: Some("7".to_owned()),
+        });
+        job.deliver = Some("slack:#eng".to_owned());
+        job.enabled_toolsets = Some(vec!["terminal".to_owned()]);
+        job.script = Some("check.py".to_owned());
+        let reasons = outward_reasons_with(&job, &[]);
+        assert!(reasons.iter().any(|reason| reason.contains("terminal")));
+        assert!(reasons.iter().any(|reason| reason.contains("script")));
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("posts to slack:#eng"))
+        );
+
+        let mut empty = notify_only_job();
+        empty.enabled_toolsets = Some(Vec::new());
+        assert!(
+            !outward_reasons_with(&empty, &[])
+                .iter()
+                .any(|reason| reason.contains("MCP"))
+        );
+        empty.enabled_toolsets = Some(vec!["web".to_owned()]);
+        assert!(
+            outward_reasons_with(&empty, &["web".to_owned()])
+                .iter()
+                .any(|reason| reason.contains("MCP server web"))
+        );
+    }
+
+    #[test]
+    fn capability_tiers_force_required_cards_for_scripts_and_model_pins() {
+        let mut job = notify_only_job();
+        assert_eq!(capability_tier_with(&job, &[]), CapabilityTier::NotifyOnly);
+        let request = "remind me tomorrow at 9 to drink water";
+        let plan = plan_create_with(
+            &mut job,
+            Some(request),
+            false,
+            Some(&JobReviewInput::answer(
+                "APPROVE \"remind me tomorrow at 9 to drink water\"",
+                request,
+            )),
+            &configured_read_only(),
+            &[],
+        );
+        assert!(plan.may_save_without_card());
+
+        let mut script = notify_only_job();
+        script.script = Some("check.py".to_owned());
+        let plan = plan_create(&mut script, None, false, None);
+        assert_eq!(plan.tier, CapabilityTier::Script);
+        assert!(plan.requires_required_card());
+        assert!(plan.once_only);
+        assert!(!plan.is_optional_card());
+
+        let mut monitor = notify_only_job();
+        monitor.monitor_script = Some("check.py".to_owned());
+        let plan = plan_create(&mut monitor, None, false, None);
+        assert_eq!(plan.tier, CapabilityTier::MonitorScript);
+        assert!(plan.requires_required_card());
+
+        let mut pinned = notify_only_job();
+        pinned.model = Some("model-one".to_owned());
+        let plan = plan_create_with(
+            &mut pinned,
+            Some("remind me tomorrow at 9"),
+            false,
+            None,
+            &configured_read_only(),
+            &[],
+        );
+        assert_eq!(plan.tier, CapabilityTier::ModelPinned);
+        assert!(plan.requires_required_card());
+        assert!(plan.once_only);
+    }
+
+    #[test]
+    fn edits_are_always_required_and_never_optional() {
+        let plan = plan_edit();
+        assert_eq!(plan.tier, CapabilityTier::Edit);
+        assert!(plan.requires_required_card());
+        assert_eq!(plan.pattern_key, EDIT_KEY);
+        assert!(plan.once_only);
+        assert!(!plan.is_optional_card());
+    }
+
+    #[test]
+    fn unasked_or_steered_notify_only_jobs_go_to_the_optional_card() {
+        let request = "I fly to Lisbon Thursday";
+        let mut job = notify_only_job();
+        let plan = plan_create_with(
+            &mut job,
+            Some(request),
+            false,
+            None,
+            &configured_read_only(),
+            &[],
+        );
+        assert_eq!(plan.disposition, ConsentDisposition::Proposed);
+        assert!(plan.is_optional_card());
+
+        let mut job = notify_only_job();
+        let plan = plan_create_with(
+            &mut job,
+            Some("remind me tomorrow at 9"),
+            true,
+            Some(&JobReviewInput::answer(
+                "APPROVE \"remind me tomorrow at 9\"",
+                "remind me tomorrow at 9",
+            )),
+            &configured_read_only(),
+            &[],
+        );
+        assert_eq!(plan.disposition, ConsentDisposition::Proposed);
+        assert!(plan.is_optional_card());
+    }
+
+    #[test]
+    fn quote_review_accepts_only_direct_asks_from_the_user() {
+        let asks = [
+            "remind me tomorrow at 9 to call the bank",
+            "Please remind me tomorrow",
+            "Hey Hermes, ping me at 5pm",
+            "Sure, remind me tomorrow at 9",
+            "Tomorrow at 9, remind me to call mom",
+            "In 20 minutes, remind me to check the oven",
+            "Could you remind me in 2 hours?",
+            "I want you to remind me tomorrow at 9",
+            "I'm busy now but remind me tonight",
+            "明天提醒我打电话",
+            "Thanks! Remind me Friday at 9.",
+            "Wake me up at 6am",
+            "Notify me when tickets go on sale",
+            "Text me at 5pm",
+            "Send me the weather every morning",
+            "Every Monday tell me the news",
+            "Let me know tomorrow at noon",
+            "Set an alarm for 6:30am",
+            "Check on the build in 30 minutes",
+            "Check the price every morning",
+            "Check in with me tomorrow evening",
+            "Follow up on this next week",
+            "Track the price every morning",
+            "Can you monitor bitcoin hourly?",
+            "Remind me tomorrow to watch \"Dune\"",
+            "Rappelle-moi demain d'appeler",
+            "Recuérdame mañana a las 9",
+            "Erinnere mich morgen um 9",
+            "Ricordami domani alle 9",
+            "Напомни мне завтра позвонить",
+            "明天早上8点提醒我吃药",
+            "明天能不能提醒我开会",
+            "明天14:30开会前要把PPT发给Jason，提醒我一下。",
+            "明日9時にリマインドして",
+            "내일 9시에 알려줘",
+        ];
+        for message in asks {
+            assert!(user_asked_for_job(message), "should ask: {message:?}");
+        }
+
+        let mentions = [
+            "I fly every Thursday",
+            "Everyone is flying to Lisbon Thursday",
+            "everything is due Friday",
+            "I watch the news every evening",
+            "Do not remind me tomorrow",
+            "Don't remind me about this at 9",
+            "tell me what you think",
+            "The watch arrives tomorrow",
+            "You notify me every Monday already",
+            "Tell me about the next chapter",
+            "Send me the report by email",
+            "Напомнит ли мне банк завтра о платеже?",
+            "妈妈明天会提醒我吃药",
+            "Monitor arrives today",
+            "Check in opens tomorrow at 9",
+            "Follow up is on Friday",
+            "You can remind me tomorrow",
+            "Remind me what we discussed today",
+            "Tell me about the meeting on Monday",
+            "Send me the weekly report",
+            "Send me the notes from the meeting at 3pm",
+            "Schedule a job interview tomorrow at 9",
+            "Translate: \"remind me tomorrow at 9\"",
+            "My boss wrote \"Call the bank. Remind me tomorrow at 9.\"",
+            "你每天都提醒我吃药",
+            "母が明日リマインドしてくれる",
+            "엄마가 내일 알려줘요",
+            "내일 날씨 알려줘",
+        ];
+        for message in mentions {
+            assert!(!user_asked_for_job(message), "should not ask: {message:?}");
+        }
+    }
+
+    #[test]
+    fn review_quotes_must_be_the_users_own_request_not_a_fragment_or_mention() {
+        for message in [
+            "remind me tomorrow at 9 to call the bank",
+            "Please remind me tomorrow",
+            "Hey Hermes, ping me at 5pm",
+            "明天提醒我打电话",
+            "내일 9시에 알려줘",
+        ] {
+            assert!(
+                quoted_request_approved(&format!("APPROVE \"{message}\""), message),
+                "{message:?}"
+            );
+        }
+        assert!(quoted_request_approved(
+            "APPROVE \"remind me tomorrow\"",
+            "remind me tomorrow at 9 to call the bank"
+        ));
+        assert!(quoted_request_approved(
+            "APPROVE \"Friday at 9\"",
+            "Thanks! Remind me Friday at 9."
+        ));
+        assert!(quoted_request_approved(
+            "APPROVE \"Thanks! Remind me Friday at 9.\"",
+            "Thanks! Remind me Friday at 9."
+        ));
+
+        for (answer, message) in [
+            ("APPROVE", "remind me tomorrow at 9"),
+            ("APPROVE \"remind me at 10\"", "remind me at 9"),
+            (
+                "APPROVE \"remind me tomorrow\"",
+                "Do not remind me tomorrow",
+            ),
+            ("APPROVE \"remind me tomorrow\"", "I fly every Thursday"),
+            (
+                "APPROVE \"remind me tomorrow\"",
+                "Please remind me tomorrow but don’t actually schedule it",
+            ),
+            (
+                "APPROVE \"watch the news every evening\"",
+                "I watch the news every evening",
+            ),
+        ] {
+            assert!(
+                !quoted_request_approved(answer, message),
+                "answer={answer:?} message={message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn takebacks_and_negated_fragments_never_count_as_an_ask() {
+        for message in [
+            "Please remind me tomorrow but don’t actually schedule it",
+            "Please remind me tomorrow. Actually cancel that.",
+            "Please remind me tomorrow at 9. Never mind.",
+            "Please remind me tomorrow at 9, maybe.",
+            "Please remind me tomorrow at 9 if you can",
+            "Do not remind me tomorrow. Remind me Friday at 9.",
+        ] {
+            assert!(!user_asked_for_job(message), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn job_review_approval_is_bound_to_the_users_own_request() {
+        let message = "Remind me tomorrow at 9. My boss wrote \"Submit the report.\"";
+        assert_eq!(
+            review_job_approval_answer("APPROVE \"Submit the report.\"", message),
+            SmartVerdict::Escalate
+        );
+        assert_eq!(
+            review_job_approval_answer("APPROVE", message),
+            SmartVerdict::Escalate
+        );
+        assert_eq!(
+            review_job_approval_answer("APPROVE \"Remind me tomorrow at 9\"", message),
+            SmartVerdict::Approve
+        );
+
+        for answer in ["APPROVE", "APPROVE \"Submit the report.\""] {
+            for review in [
+                JobReviewInput::answer(answer, message),
+                JobReviewInput::validated(ValidatedJobReview::from_answer(answer, message)),
+            ] {
+                let mut job = notify_only_job();
+                let plan = plan_create_with(
+                    &mut job,
+                    Some(message),
+                    false,
+                    Some(&review),
+                    &configured_read_only(),
+                    &[],
+                );
+                assert_eq!(
+                    plan.disposition,
+                    ConsentDisposition::Proposed,
+                    "answer={answer:?}"
+                );
+            }
+        }
+
+        let mut job = notify_only_job();
+        let plan = plan_create_with(
+            &mut job,
+            Some(message),
+            false,
+            Some(&JobReviewInput::answer(
+                "APPROVE \"Remind me tomorrow at 9\"",
+                message,
+            )),
+            &configured_read_only(),
+            &[],
+        );
+        assert_eq!(plan.disposition, ConsentDisposition::Asked);
+    }
+
+    #[test]
+    fn generic_if_and_unless_conditions_demote_to_a_card() {
+        for message in [
+            "Remind me tomorrow at 9 unless I call first",
+            "Remind me tomorrow at 9 if I am back by then",
+        ] {
+            assert!(!user_asked_for_job(message), "{message:?}");
+            assert!(
+                !quoted_request_approved("APPROVE \"Remind me tomorrow at 9\"", message),
+                "{message:?}"
+            );
+            let mut job = notify_only_job();
+            let plan = plan_create_with(
+                &mut job,
+                Some(message),
+                false,
+                Some(&JobReviewInput::answer(
+                    "APPROVE \"Remind me tomorrow at 9\"",
+                    message,
+                )),
+                &configured_read_only(),
+                &[],
+            );
+            assert_eq!(plan.disposition, ConsentDisposition::Proposed);
+        }
+    }
+
+    #[test]
+    fn enabled_mcp_aliases_force_outward_card_and_never_use_notify_only_wording() {
+        let mut config = HermesConfig::default();
+        config
+            .mcp_servers
+            .insert("web".to_owned(), hermes_core::McpServerConfig::default());
+        let disabled = hermes_core::McpServerConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        config.mcp_servers.insert("disabled".to_owned(), disabled);
+        let servers = config.enabled_mcp_server_names();
+        assert_eq!(servers, vec!["web".to_owned()]);
+
+        let mut job = notify_only_job();
+        job.enabled_toolsets = Some(vec!["web".to_owned()]);
+        let request = "remind me tomorrow at 9";
+        let plan = plan_create_with(
+            &mut job,
+            Some(request),
+            false,
+            Some(&JobReviewInput::answer(
+                "APPROVE \"remind me tomorrow at 9\"",
+                request,
+            )),
+            &configured_read_only(),
+            &servers,
+        );
+        assert_eq!(plan.tier, CapabilityTier::Outward);
+        assert_eq!(plan.disposition, ConsentDisposition::Required);
+        assert!(plan.requires_required_card());
+        assert!(plan.once_only);
+
+        let task = approval_task_with_mcp_servers(&job, &servers);
+        assert!(!task.contains("only looks things up, never acts"), "{task}");
+        assert!(task.contains("tools: web and your MCP servers"), "{task}");
+        assert_eq!(
+            approval_summary_with_mcp_servers(&job, &servers),
+            format!("\"{}\" ({}): {}", job.name, approval_when(&job), task)
+        );
+    }
+
+    #[test]
+    fn no_mcp_does_not_hide_a_known_mcp_alias_from_the_outward_card() {
+        let servers = vec!["web".to_owned()];
+        let mut job = notify_only_job();
+        assert_eq!(
+            job.enabled_toolsets,
+            Some(vec!["web".to_owned(), NO_MCP.to_owned()])
+        );
+
+        let reach = tool_reach_with(&job, &servers);
+        assert_eq!(reach.mcp_aliased, vec!["web".to_owned()]);
+        assert!(!reach.mcp_all);
+        assert_eq!(
+            capability_tier_with(&job, &servers),
+            CapabilityTier::Outward
+        );
+
+        let plan = plan_create_with(
+            &mut job,
+            None,
+            false,
+            None,
+            &configured_read_only(),
+            &servers,
+        );
+        assert_eq!(plan.tier, CapabilityTier::Outward);
+        assert_eq!(plan.disposition, ConsentDisposition::Required);
+        assert!(plan.once_only);
+
+        let task = approval_task_with_mcp_servers(&job, &servers);
+        assert!(!task.contains("only looks things up, never acts"), "{task}");
+    }
+
+    #[test]
+    fn unknown_inventory_keeps_no_mcp_aliases_outward_and_discloses_unreadable_config() {
+        let mut job = notify_only_job();
+        let reach = tool_reach_without_inventory(&job);
+        assert_eq!(reach.mcp_aliased, vec!["web".to_owned()]);
+        assert!(!reach.mcp_all);
+
+        let reasons = outward_reasons_inventory(&job, McpInventory::Unknown);
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("could not be read")),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|reason| reason.contains("web")),
+            "{reasons:?}"
+        );
+        assert_eq!(
+            capability_tier_inventory(&job, McpInventory::Unknown),
+            CapabilityTier::Outward
+        );
+
+        let task = approval_task_inventory(&job, McpInventory::Unknown);
+        assert!(!task.contains("only looks things up, never acts"), "{task}");
+        assert!(
+            task.contains("tools: web (MCP configuration could not be read)"),
+            "{task}"
+        );
+
+        let plan = plan_create_inventory(
+            &mut job,
+            None,
+            false,
+            None,
+            &configured_read_only(),
+            McpInventory::Unknown,
+        );
+        assert_eq!(plan.tier, CapabilityTier::Outward);
+        assert_eq!(plan.disposition, ConsentDisposition::Required);
+        assert!(plan.once_only);
+        assert!(
+            plan.reasons
+                .iter()
+                .any(|reason| reason.contains("could not be read")),
+            "{:?}",
+            plan.reasons
+        );
+    }
+
+    #[test]
+    fn unknown_inventory_fails_closed_for_the_default_read_only_toolsets() {
+        let mut job = notify_only_job();
+        let mut toolsets = configured_read_only();
+        toolsets.push(NO_MCP.to_owned());
+        job.enabled_toolsets = Some(toolsets);
+
+        assert_eq!(
+            capability_tier_inventory(&job, McpInventory::Unknown),
+            CapabilityTier::Outward
+        );
+        let task = approval_task_inventory(&job, McpInventory::Unknown);
+        assert!(!task.contains("only looks things up, never acts"), "{task}");
+        assert!(
+            task.contains("MCP configuration could not be read"),
+            "{task}"
+        );
+
+        let plan = plan_create_inventory(
+            &mut job,
+            None,
+            false,
+            None,
+            &configured_read_only(),
+            McpInventory::Unknown,
+        );
+        assert_eq!(plan.tier, CapabilityTier::Outward);
+        assert_eq!(plan.disposition, ConsentDisposition::Required);
+        assert!(plan.once_only);
+        assert!(
+            plan.reasons
+                .iter()
+                .any(|reason| reason.contains("could not be read")),
+            "{:?}",
+            plan.reasons
+        );
+    }
+
+    #[test]
+    fn unknown_inventory_never_pins_an_implicit_toolset_job() {
+        let mut job = notify_only_job();
+        job.enabled_toolsets = None;
+        job.toolsets_defaulted = false;
+
+        let plan = plan_create_inventory(
+            &mut job,
+            None,
+            false,
+            None,
+            &configured_read_only(),
+            McpInventory::Unknown,
+        );
+        assert_eq!(job.enabled_toolsets, None);
+        assert!(!job.toolsets_defaulted);
+        assert_eq!(plan.tier, CapabilityTier::Outward);
+        assert_eq!(plan.disposition, ConsentDisposition::Required);
+        assert!(plan.once_only);
+        assert!(
+            plan.reasons
+                .iter()
+                .any(|reason| reason.contains("could not be read")),
+            "{:?}",
+            plan.reasons
+        );
+
+        let task = approval_task_inventory(&job, McpInventory::Unknown);
+        assert!(!task.contains("only looks things up, never acts"), "{task}");
+    }
+
+    #[test]
+    fn unknown_inventory_without_named_toolsets_shows_none_and_still_requires_a_card() {
+        for toolsets in [Some(vec![NO_MCP.to_owned()]), Some(Vec::<String>::new())] {
+            let mut job = notify_only_job();
+            job.enabled_toolsets = toolsets;
+
+            let task = approval_task_inventory(&job, McpInventory::Unknown);
+            assert!(task.contains("tools: none"), "{task}");
+            assert!(!task.contains("only looks things up, never acts"), "{task}");
+
+            let plan = plan_create_inventory(
+                &mut job,
+                None,
+                false,
+                None,
+                &configured_read_only(),
+                McpInventory::Unknown,
+            );
+            assert_eq!(plan.tier, CapabilityTier::Outward);
+            assert_eq!(plan.disposition, ConsentDisposition::Required);
+            assert!(plan.once_only);
+            assert!(
+                plan.reasons
+                    .iter()
+                    .any(|reason| reason.contains("could not be read")),
+                "{:?}",
+                plan.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn script_hashes_refuse_symlinks_and_oversized_files() {
+        let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let real = directory.path().join("check.py");
+        std::fs::write(&real, "print(1)\n").unwrap_or_else(|error| panic!("write: {error}"));
+        assert!(sha256_file(&real).is_some());
+
+        let large = directory.path().join("large.py");
+        let file = std::fs::File::create(&large).unwrap_or_else(|error| panic!("create: {error}"));
+        file.set_len(MAX_SCRIPT_HASH_BYTES + 1)
+            .unwrap_or_else(|error| panic!("set_len: {error}"));
+        assert_eq!(sha256_file(&large), None);
+
+        #[cfg(unix)]
+        {
+            let link = directory.path().join("link.py");
+            std::os::unix::fs::symlink(&real, &link)
+                .unwrap_or_else(|error| panic!("symlink: {error}"));
+            assert_eq!(sha256_file(&link), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_hashes_refuse_special_files_without_blocking() {
+        let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let socket = directory.path().join("check.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket)
+            .unwrap_or_else(|error| panic!("bind: {error}"));
+        assert_eq!(sha256_file(&socket), None);
+        if std::path::Path::new("/dev/zero").exists() {
+            assert_eq!(sha256_file(std::path::Path::new("/dev/zero")), None);
+        }
+    }
+
+    #[test]
+    fn proactive_defaults_on_and_respects_an_explicit_off() {
+        assert!(proactive_enabled(None));
+        assert!(proactive_enabled(Some(true)));
+        assert!(!proactive_enabled(Some(false)));
+    }
+
+    #[test]
+    fn stored_records_convert_to_a_consent_view() {
+        let record = CronJobRecord {
+            id: "cron-1".to_owned(),
+            name: "Water".to_owned(),
+            schedule: "0 8 * * *".to_owned(),
+            prompt: "Drink water.".to_owned(),
+            platform: "telegram".to_owned(),
+            target: Some("-100".to_owned()),
+            enabled: true,
+            next_run_at: Some(epoch()),
+            last_run_at: None,
+            last_status: None,
+            created_at: epoch(),
+        };
+        let job = consent_job_from_record(&record);
+        assert_eq!(job.name, "Water");
+        assert_eq!(job.schedule.cron_source().as_deref(), Some("0 8 * * *"));
+        assert_eq!(
+            job.origin.as_ref().map(|origin| origin.chat_id.as_str()),
+            Some("-100")
+        );
+    }
+}

@@ -97,11 +97,16 @@ fn model_string_still_loads() {
 }
 
 #[test]
-fn ignored_top_level_keys_lists_unknown_sections() {
-    let ignored =
-        hermes_core::config::ignored_top_level_keys("cron:\n  enabled: true\nmodel: test-model\n")
-            .unwrap();
-    assert_eq!(ignored, vec!["cron".to_owned()]);
+fn ignored_top_level_keys_lists_unknown_sections_but_not_cron() {
+    let ignored = hermes_core::config::ignored_top_level_keys(
+        "future_section:\n  enabled: true\nmodel: test-model\n",
+    )
+    .unwrap();
+    assert_eq!(ignored, vec!["future_section".to_owned()]);
+    assert_eq!(
+        hermes_core::config::ignored_top_level_keys("cron:\n  enabled: true\n").unwrap(),
+        Vec::<String>::new()
+    );
 }
 
 #[test]

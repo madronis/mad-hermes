@@ -376,6 +376,7 @@
     "cron.model_provider",
     "cron.output_retention",
     "cron.preflight",
+    "cron.proactive",
     "cron.provider",
     "cron.require_restart_safe_scope",
     "cron.script_timeout_seconds",

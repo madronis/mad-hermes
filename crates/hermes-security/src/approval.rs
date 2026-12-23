@@ -28,6 +28,14 @@
 //! Anything unrecognized is classified as medium risk so the engine fails closed:
 //! unknown input asks for approval rather than silently proceeding.
 
+pub use crate::schedule_card::{
+    ALREADY_ALLOWED, AnswerTarget, ApprovalKind, DISMISSED_BY_INPUT, DismissedApproval,
+    NO_SCHEDULE_CARD_PLATFORMS, NO_SCHEDULE_CARD_SOURCES, NOBODY_CAN_ANSWER, PendingApprovalEntry,
+    PendingApprovalQueue, SCHEDULE_PATTERN_KEY, ScheduleCardContext, ScheduleCardPhase,
+    ScheduleJobRow, dismiss_optional_cards, has_required_approval, is_optional_card,
+    is_optional_card_fields, is_optional_card_values, pending_gateway_approvals, resolve,
+    resolve_all, schedule_card_skip_reason, typed_answer_targets,
+};
 pub use hermes_core::ApprovalMode;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};

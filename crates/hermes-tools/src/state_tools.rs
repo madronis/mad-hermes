@@ -972,6 +972,15 @@ impl CronTool {
         self
     }
 
+    /// Build the approval/consent view for one stored cron record.
+    ///
+    /// The record's schedule, delivery origin, prompt, and run preview feed the
+    /// same capability and card wording used by the schedule-card seam.
+    #[must_use]
+    pub fn consent_view(job: &CronJobRecord) -> crate::cronjob_consent::ConsentJob {
+        crate::cronjob_consent::consent_job_from_record(job)
+    }
+
     /// List cron jobs owned by the current session.
     fn list(ctx: &ToolContext) -> HermesResult<ToolResult> {
         let jobs = ctx

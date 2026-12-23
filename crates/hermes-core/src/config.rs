@@ -122,6 +122,8 @@ pub struct HermesConfig {
     pub save_trajectories: bool,
     /// Display & terminal UI settings.
     pub display: DisplayConfig,
+    /// Cron and proactive schedule settings.
+    pub cron: CronConfig,
     /// Approval & security settings.
     pub approval: ApprovalConfig,
     /// Transport and download security settings.
@@ -250,6 +252,7 @@ struct HermesConfigSeed {
     context_file_max_chars: Option<usize>,
     save_trajectories: Option<bool>,
     display: Option<DisplayConfig>,
+    cron: Option<CronConfig>,
     #[serde(alias = "approvals")]
     approval: Option<ApprovalConfig>,
     security: Option<SecurityConfig>,
@@ -278,6 +281,7 @@ const TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "base_url",
     "compression",
     "context_file_max_chars",
+    "cron",
     "display",
     "fallbacks",
     "gateway",
@@ -507,6 +511,7 @@ impl Default for HermesConfig {
             context_file_max_chars: 32_000,
             save_trajectories: false,
             display: DisplayConfig::default(),
+            cron: CronConfig::default(),
             approval: ApprovalConfig::default(),
             security: SecurityConfig::default(),
             terminal: TerminalConfig::default(),
@@ -554,6 +559,7 @@ impl Serialize for HermesConfig {
         mapping.serialize_entry("context_file_max_chars", &self.context_file_max_chars)?;
         mapping.serialize_entry("save_trajectories", &self.save_trajectories)?;
         mapping.serialize_entry("display", &self.display)?;
+        mapping.serialize_entry("cron", &self.cron)?;
         mapping.serialize_entry("approval", &self.approval)?;
         mapping.serialize_entry("security", &self.security)?;
         mapping.serialize_entry("terminal", &self.terminal)?;
@@ -877,6 +883,51 @@ impl Default for DisplayConfig {
             background_process_notifications: "summary".to_owned(),
         }
     }
+}
+
+/// Cron and proactive schedule settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CronConfig {
+    /// Let Hermes propose jobs and add suggestions on its own.
+    ///
+    /// Defaults to on. An unreadable value is treated as off, matching the
+    /// suggestion store's fail-closed policy; structure remains round-trippable
+    /// through [`CronConfig::upstream`].
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_cron_proactive"
+    )]
+    pub proactive: bool,
+    /// Upstream `cron.*` settings not yet exposed as typed fields.
+    #[serde(flatten)]
+    pub upstream: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for CronConfig {
+    fn default() -> Self {
+        Self {
+            proactive: true,
+            upstream: BTreeMap::new(),
+        }
+    }
+}
+
+fn deserialize_cron_proactive<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Bool(value) => value,
+        serde_json::Value::String(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "true" | "on" | "yes" | "1"
+        ),
+        serde_json::Value::Number(value) => value.as_i64() == Some(1) || value.as_u64() == Some(1),
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => false,
+    })
 }
 
 /// Approval gate configuration.
@@ -2250,6 +2301,26 @@ impl HermesConfig {
         Ok(cfg)
     }
 
+    /// Load configuration from the active profile's default path.
+    ///
+    /// Missing configuration returns [`HermesConfig::default`]; an unreadable
+    /// or invalid file is an error so callers can fail closed instead of
+    /// silently assuming defaults.
+    pub fn load_default() -> HermesResult<Self> {
+        let home = crate::paths::HermesHome::resolve(None, None)?;
+        Self::load(&home.config_file())
+    }
+
+    /// Names of the MCP servers enabled in this configuration, sorted by name.
+    #[must_use]
+    pub fn enabled_mcp_server_names(&self) -> Vec<String> {
+        self.mcp_servers
+            .iter()
+            .filter(|(_name, server)| server.enabled)
+            .map(|(name, _server)| name.clone())
+            .collect()
+    }
+
     /// Return sorted top-level YAML mapping keys that this build does not consume.
     ///
     /// Empty and comment-only documents return an empty list. The input is
@@ -2290,6 +2361,7 @@ impl HermesConfig {
             context_file_max_chars,
             save_trajectories,
             display,
+            cron,
             approval,
             security,
             terminal,
@@ -2344,6 +2416,7 @@ impl HermesConfig {
                 .unwrap_or(defaults.context_file_max_chars),
             save_trajectories: save_trajectories.unwrap_or(defaults.save_trajectories),
             display: display.unwrap_or(defaults.display),
+            cron: cron.unwrap_or(defaults.cron),
             approval: approval.unwrap_or(defaults.approval),
             security: security.unwrap_or(defaults.security),
             terminal: terminal.unwrap_or(defaults.terminal),
@@ -4021,5 +4094,69 @@ mod tests {
         assert!(is_valid_mcp_bearer_token_env("HERMES_MCP_TOKEN", false));
         assert!(is_valid_mcp_bearer_token_env("HERMES_API_KEY", false));
         assert!(is_valid_mcp_bearer_token_env("CUSTOM_MCP_TOKEN", true));
+    }
+
+    #[test]
+    fn cron_proactive_defaults_on_and_round_trips_with_future_cron_keys() -> HermesResult<()> {
+        assert!(CronConfig::default().proactive);
+        assert!(HermesConfig::default().cron.proactive);
+        assert!(is_known_upstream_config_key("cron.proactive"));
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "cron:\n  proactive: false\n  catch_up_missed: false\n",
+        )?;
+        let config = HermesConfig::load(&path)?;
+        assert!(!config.cron.proactive);
+        assert_eq!(
+            config.cron.upstream.get("catch_up_missed"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        let encoded = serde_yaml_ng::to_string(&config)?;
+        let decoded: HermesConfig = serde_yaml_ng::from_str(&encoded)?;
+        assert_eq!(decoded.cron, config.cron);
+        Ok(())
+    }
+
+    #[test]
+    fn cron_proactive_unreadable_values_mean_off_but_missing_means_on() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.yaml");
+
+        std::fs::write(&path, "cron:\n  proactive: maybe\n")?;
+        assert!(!HermesConfig::load(&path)?.cron.proactive);
+
+        std::fs::write(&path, "cron: {}\n")?;
+        assert!(HermesConfig::load(&path)?.cron.proactive);
+
+        std::fs::write(&path, "model: example-model\n")?;
+        assert!(HermesConfig::load(&path)?.cron.proactive);
+
+        let config: HermesConfig = serde_yaml_ng::from_str("cron:\n  proactive: 'off'\n")?;
+        assert!(!config.cron.proactive);
+        let config: HermesConfig = serde_yaml_ng::from_str("cron:\n  proactive: true\n")?;
+        assert!(config.cron.proactive);
+
+        for value in ["0", "1.0", "2", "-1", "0.5"] {
+            std::fs::write(&path, format!("cron:\n  proactive: {value}\n"))?;
+            assert!(
+                !HermesConfig::load(&path)?.cron.proactive,
+                "cron.proactive: {value} must mean off"
+            );
+        }
+        std::fs::write(&path, "cron:\n  proactive: 1\n")?;
+        assert!(HermesConfig::load(&path)?.cron.proactive);
+        Ok(())
+    }
+
+    #[test]
+    fn cron_is_a_consumed_top_level_key_not_an_ignored_one() -> HermesResult<()> {
+        assert_eq!(
+            ignored_top_level_keys("cron:\n  proactive: false\n")?,
+            Vec::<String>::new()
+        );
+        Ok(())
     }
 }

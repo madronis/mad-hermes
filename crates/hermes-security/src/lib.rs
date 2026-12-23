@@ -36,7 +36,9 @@ pub mod outbound_safety;
 pub mod pairing;
 pub mod path;
 pub mod redact;
+pub mod schedule_card;
 mod shell;
+pub mod smart_approval;
 pub mod ssrf;
 pub mod tls;
 pub mod tool_policy;
@@ -75,6 +77,20 @@ pub use pairing::{
 pub use path::PinnedDirEntry;
 pub use path::{FileIdentity, PathPolicy, WriteOutcome, file_identity};
 pub use redact::{Redactor, Sha256Writer};
+pub use schedule_card::{
+    ALREADY_ALLOWED, AnswerTarget, ApprovalKind, DISMISSED_BY_INPUT, DismissedApproval,
+    NO_SCHEDULE_CARD_PLATFORMS, NO_SCHEDULE_CARD_SOURCES, NOBODY_CAN_ANSWER, PendingApprovalEntry,
+    PendingApprovalQueue, SCHEDULE_PATTERN_KEY, ScheduleCardContext, ScheduleCardPhase,
+    ScheduleJobRow, dismiss_optional_cards, has_required_approval, is_optional_card,
+    is_optional_card_fields, is_optional_card_values, pending_gateway_approvals, resolve,
+    resolve_all, schedule_card_skip_reason, typed_answer_targets,
+};
+pub use smart_approval::{
+    GUARDIAN_SYSTEM_PROMPT, GuardianPrompt, SmartVerdict, build_guardian_prompt, comment_spans,
+    guardian_system_prompt, has_heredoc, next_comment, parse_job_review_verdict,
+    parse_job_review_verdict_for_request, parse_job_review_verdict_with_quote_check, parse_verdict,
+    strip_line_comment, strip_shell_comments,
+};
 pub use ssrf::SsrfPolicy;
 pub use tls::reqwest_client_builder_with_extra_ca;
 pub use tool_policy::{
