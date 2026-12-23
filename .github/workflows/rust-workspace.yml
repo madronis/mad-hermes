@@ -9,12 +9,12 @@ on:
       macos_runner:
         description: Hosted runner image for the macOS job
         type: choice
-        default: macos-15-intel
+        default: macos-26-intel
         options:
-          - macos-15-intel
           - macos-26-intel
-          - macos-15
+          - macos-15-intel
           - macos-26
+          - macos-15
 
 permissions:
   contents: read
@@ -109,12 +109,12 @@ jobs:
 
   rust-macos:
     name: Rust (macOS)
-    # The default image is macos-15-intel (x86_64-apple-darwin) for reliable
+    # The default image is macos-26-intel (x86_64-apple-darwin) for reliable
     # hosted runner capacity, while release.yml ships both macOS targets. A
     # manual run selects another image through the macos_runner input, and a
     # push or pull request uses the MACOS_RUNNER repository variable when it
     # is set.
-    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-15-intel' }}
+    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-26-intel' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -9,12 +9,12 @@ on:
       macos_runner:
         description: Hosted runner image that builds the macOS artifact
         type: choice
-        default: macos-15-intel
+        default: macos-26-intel
         options:
-          - macos-15-intel
           - macos-26-intel
-          - macos-15
+          - macos-15-intel
           - macos-26
+          - macos-15
 
 permissions:
   contents: read
@@ -194,7 +194,7 @@ jobs:
           # macos_runner; the MACOS_RUNNER repository variable does so for tag
           # pushes as well.
           - target: aarch64-apple-darwin
-            os: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-15-intel' }}
+            os: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-26-intel' }}
           - target: x86_64-pc-windows-msvc
             os: windows-2025
     env:
