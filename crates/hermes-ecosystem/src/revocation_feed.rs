@@ -20,12 +20,14 @@
 //! install.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_security::Redactor;
 use hermes_skills::revoked;
 
 use crate::support::http_get_bounded_with_policy;
+
+static REVOCATION_REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Published copies of the revoked skills list, tried in order.
 pub const LIVE_REVOCATION_URLS: [&str; 2] = [
@@ -133,6 +135,63 @@ pub async fn refresh_revocations_from(
     policy: RevocationRefreshPolicy,
     urls: &[&str],
 ) -> RevocationRefresh {
+    let allow_private = policy.allow_private;
+    let require_https = policy.require_https;
+    refresh_revocations_from_with(
+        home,
+        policy,
+        urls,
+        &REVOCATION_REFRESH_LOCK,
+        move |url, timeout| async move {
+            http_get_bounded_with_policy(
+                &url,
+                allow_private,
+                timeout.as_secs().max(1),
+                MAX_REVOCATION_FEED_BYTES,
+                require_https,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+async fn refresh_revocations_from_with<F, Fut>(
+    home: &Path,
+    policy: RevocationRefreshPolicy,
+    urls: &[&str],
+    refresh_lock: &tokio::sync::Mutex<()>,
+    download: F,
+) -> RevocationRefresh
+where
+    F: FnMut(String, Duration) -> Fut + Send,
+    Fut: std::future::Future<Output = hermes_core::HermesResult<Vec<u8>>> + Send,
+{
+    let deadline = tokio::time::Instant::now() + policy.timeout;
+    let Ok(first_guard) = refresh_lock.try_lock() else {
+        let Ok(_waited_guard) = tokio::time::timeout_at(deadline, refresh_lock.lock()).await else {
+            return RevocationRefresh::Unavailable {
+                reason: "refresh lock wait exhausted the download deadline".to_owned(),
+            };
+        };
+        return download_after_wait(home, policy, urls, deadline, download, true).await;
+    };
+    let _refresh_guard = first_guard;
+    download_after_wait(home, policy, urls, deadline, download, false).await
+}
+
+async fn download_after_wait<F, Fut>(
+    home: &Path,
+    policy: RevocationRefreshPolicy,
+    urls: &[&str],
+    deadline: tokio::time::Instant,
+    mut download: F,
+    waited: bool,
+) -> RevocationRefresh
+where
+    F: FnMut(String, Duration) -> Fut + Send,
+    Fut: std::future::Future<Output = hermes_core::HermesResult<Vec<u8>>> + Send,
+{
     let saved = revoked::saved_feed_path(home);
     if revoked::feed_is_fresh(&saved, policy.max_age) {
         return RevocationRefresh::Fresh;
@@ -149,22 +208,21 @@ pub async fn refresh_revocations_from(
             ),
         };
     }
-    let timeout_secs = policy.timeout.as_secs().max(1);
-    let deadline = Instant::now() + policy.timeout;
+    if deadline <= tokio::time::Instant::now() {
+        return RevocationRefresh::Unavailable {
+            reason: "no time left to download the revoked skills list".to_owned(),
+        };
+    }
     let mut reasons: Vec<String> = Vec::new();
+    let mut shortened_timeout = false;
     for url in urls {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             reasons.push(format!("{url}: no time left for another URL"));
+            shortened_timeout = waited;
             break;
         }
-        let fetch = http_get_bounded_with_policy(
-            url,
-            policy.allow_private,
-            timeout_secs,
-            MAX_REVOCATION_FEED_BYTES,
-            policy.require_https,
-        );
+        let fetch = download((*url).to_owned(), remaining);
         match tokio::time::timeout(remaining, fetch).await {
             Ok(Ok(bytes)) => match revoked::save_feed_bytes(home, &bytes) {
                 Ok(entries) => {
@@ -176,17 +234,37 @@ pub async fn refresh_revocations_from(
                 }
                 Err(error) => reasons.push(Redactor::redact_text(&format!("{url}: {error}"), None)),
             },
-            Ok(Err(error)) => reasons.push(Redactor::redact_text(&format!("{url}: {error}"), None)),
-            Err(_) => reasons.push(format!(
-                "{url}: no answer within {}s",
-                policy.timeout.as_secs_f64()
-            )),
+            Ok(Err(error)) => {
+                let timed_out = is_timeout_error(&error);
+                reasons.push(Redactor::redact_text(&format!("{url}: {error}"), None));
+                if timed_out {
+                    shortened_timeout = waited;
+                    break;
+                }
+            }
+            Err(_) => {
+                reasons.push(format!(
+                    "{url}: no answer within the shared refresh deadline"
+                ));
+                shortened_timeout = waited;
+                break;
+            }
         }
     }
-    mark_failure(home);
+    if !shortened_timeout {
+        mark_failure(home);
+    }
     RevocationRefresh::Unavailable {
         reason: reasons.join("; "),
     }
+}
+
+fn is_timeout_error(error: &hermes_core::HermesError) -> bool {
+    if matches!(error, hermes_core::HermesError::Timeout(_)) {
+        return true;
+    }
+    let description = error.to_string().to_ascii_lowercase();
+    description.contains("timed out") || description.contains("timeout")
 }
 
 /// Fetch with the production bounds: HTTPS, strict SSRF, ten seconds and the
@@ -434,5 +512,155 @@ mod tests {
         assert!(matches!(outcome, RevocationRefresh::Unavailable { .. }));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         assert!(!hermes_skills::revoked::saved_feed_path(home.path()).exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lock_wait_and_download_share_one_controlled_deadline() {
+        let home = tempdir().unwrap();
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.lock().await;
+        let budgets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task_lock = Arc::clone(&lock);
+        let task_home = home.path().to_path_buf();
+        let recorded = Arc::clone(&budgets);
+        let body = listed_feed();
+        let refresh = tokio::spawn(async move {
+            super::refresh_revocations_from_with(
+                &task_home,
+                policy(Duration::from_secs(10)),
+                &["https://example.invalid/revoked.json"],
+                &task_lock,
+                move |_url, budget| {
+                    recorded.lock().unwrap().push(budget);
+                    let body = body.clone();
+                    async move { Ok(body) }
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(7_500)).await;
+        drop(guard);
+        let outcome = refresh.await.unwrap();
+        assert!(outcome.is_saved(), "{outcome:?}");
+        assert_eq!(*budgets.lock().unwrap(), vec![Duration::from_millis(2_500)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausting_the_lock_wait_skips_download_and_cooldown() {
+        let home = tempdir().unwrap();
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.lock().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let task_lock = Arc::clone(&lock);
+        let task_home = home.path().to_path_buf();
+        let task_hits = Arc::clone(&hits);
+        let refresh = tokio::spawn(async move {
+            super::refresh_revocations_from_with(
+                &task_home,
+                policy(Duration::from_secs(10)),
+                &["https://example.invalid/revoked.json"],
+                &task_lock,
+                move |_url, _budget| {
+                    task_hits.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(listed_feed()) }
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let outcome = refresh.await.unwrap();
+        assert!(matches!(outcome, RevocationRefresh::Unavailable { .. }));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(!failure_marker_path(home.path()).exists());
+        drop(guard);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_shortened_timeout_skips_cooldown_and_allows_immediate_retry() {
+        let home = tempdir().unwrap();
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.lock().await;
+        let budgets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task_lock = Arc::clone(&lock);
+        let task_home = home.path().to_path_buf();
+        let recorded = Arc::clone(&budgets);
+        let refresh = tokio::spawn(async move {
+            super::refresh_revocations_from_with(
+                &task_home,
+                policy(Duration::from_secs(10)),
+                &["https://example.invalid/revoked.json"],
+                &task_lock,
+                move |_url, budget| {
+                    recorded.lock().unwrap().push(budget);
+                    async { std::future::pending::<hermes_core::HermesResult<Vec<u8>>>().await }
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(9_500)).await;
+        drop(guard);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let outcome = refresh.await.unwrap();
+        assert!(matches!(outcome, RevocationRefresh::Unavailable { .. }));
+        assert_eq!(*budgets.lock().unwrap(), vec![Duration::from_millis(500)]);
+        assert!(!failure_marker_path(home.path()).exists());
+
+        let retry = super::refresh_revocations_from_with(
+            home.path(),
+            policy(Duration::from_secs(10)),
+            &["https://example.invalid/revoked.json"],
+            &lock,
+            |_url, _budget| async { Ok(listed_feed()) },
+        )
+        .await;
+        assert!(retry.is_saved(), "{retry:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_timeout_and_non_timeout_after_wait_still_start_cooldown() {
+        for timeout_after_wait in [false, true] {
+            let home = tempdir().unwrap();
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let guard = if timeout_after_wait {
+                Some(Arc::clone(&lock).lock_owned().await)
+            } else {
+                None
+            };
+            let task_lock = Arc::clone(&lock);
+            let task_home = home.path().to_path_buf();
+            let refresh = tokio::spawn(async move {
+                super::refresh_revocations_from_with(
+                    &task_home,
+                    policy(Duration::from_secs(10)),
+                    &["https://example.invalid/revoked.json"],
+                    &task_lock,
+                    move |_url, _budget| async move {
+                        if timeout_after_wait {
+                            Err(hermes_core::HermesError::Protocol(
+                                "connection refused".to_owned(),
+                            ))
+                        } else {
+                            std::future::pending::<hermes_core::HermesResult<Vec<u8>>>().await
+                        }
+                    },
+                )
+                .await
+            });
+            tokio::task::yield_now().await;
+            if let Some(guard) = guard {
+                tokio::time::advance(Duration::from_secs(4)).await;
+                drop(guard);
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::advance(Duration::from_secs(10)).await;
+            }
+            let outcome = refresh.await.unwrap();
+            assert!(matches!(outcome, RevocationRefresh::Unavailable { .. }));
+            assert!(failure_marker_path(home.path()).exists());
+        }
     }
 }

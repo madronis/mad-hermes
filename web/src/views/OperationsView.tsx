@@ -265,6 +265,7 @@ export function OperationsView({
         (skill) =>
           (skill.name ?? "").toLowerCase().includes(normalizedSkillFilter) ||
           (skill.description ?? "").toLowerCase().includes(normalizedSkillFilter) ||
+          (skill.revoked ?? "").toLowerCase().includes(normalizedSkillFilter) ||
           (skill.category ?? "").toLowerCase().includes(normalizedSkillFilter),
       )
     : skillEntries;
@@ -840,25 +841,34 @@ export function OperationsView({
                   {filteredSkills.map((skill) => {
                     const category =
                       typeof skill.category === "string" ? skill.category.trim() : "";
+                    const revoked = typeof skill.revoked === "string" ? skill.revoked : "";
                     const description =
-                      typeof skill.description === "string" ? skill.description : "";
+                      revoked ||
+                      (typeof skill.description === "string" ? skill.description : "");
                     const hasDescription = description.trim().length > 0;
                     return (
                       <section
                         aria-label={`Skill ${skill.name}`}
                         className="rounded-lg border border-line-subtle bg-inset p-3"
-                        key={skill.name}
+                        data-revoked={revoked ? "true" : undefined}
+                        key={skill.path ?? skill.name}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <h3 className="m-0 truncate font-mono text-xs font-semibold text-content">
                             {skill.name}
                           </h3>
-                          {category.length > 0 ? <Badge tone="accent">{category}</Badge> : null}
+                          <div className="flex items-center gap-1">
+                            {revoked ? <Badge tone="warning">Revoked</Badge> : null}
+                            {category.length > 0 ? (
+                              <Badge tone="accent">{category}</Badge>
+                            ) : null}
+                          </div>
                         </div>
                         <p
                           className={`mt-2 mb-0 text-xs leading-relaxed ${
                             hasDescription ? "text-content-secondary" : "text-content-muted"
-                          }`}
+                          } ${revoked ? "break-words" : ""}`}
+                          data-revocation-notice={revoked ? "true" : undefined}
                         >
                           {hasDescription ? description : "No description"}
                         </p>

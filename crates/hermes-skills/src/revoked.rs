@@ -847,7 +847,7 @@ fn url_repos(raw: &str) -> BTreeSet<String> {
 }
 
 fn normalized_path_segments(raw: &str) -> Vec<String> {
-    let decoded = percent_decode(raw);
+    let decoded = percent_decode(raw).to_lowercase();
     let mut segments: Vec<String> = Vec::new();
     for part in decoded.split('/') {
         match part {
@@ -1264,6 +1264,15 @@ struct InstalledSkill {
 /// The record that counts is in the lock file that owns a skill's tree, which
 /// may be another profile's (a shared root, a shared subfolder or a link).
 /// Make one per check: it looks at each folder once.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum FolderIdentity {
+    #[cfg(unix)]
+    DeviceInode { device: u64, inode: u64 },
+    #[cfg(not(unix))]
+    Canonical(PathBuf),
+}
+
+/// Cached revocation lookup state over installed skill trees for one discovery pass.
 #[derive(Debug)]
 #[allow(clippy::type_complexity)]
 pub struct InstalledRevocations {
@@ -1271,6 +1280,8 @@ pub struct InstalledRevocations {
     own: PathBuf,
     lists: RevocationList,
     real_cache: RefCell<BTreeMap<PathBuf, PathBuf>>,
+    identity_cache: RefCell<BTreeMap<PathBuf, Option<FolderIdentity>>>,
+    ancestor_cache: RefCell<BTreeMap<PathBuf, Rc<BTreeSet<FolderIdentity>>>>,
     tree_cache: RefCell<BTreeMap<PathBuf, Rc<[PathBuf]>>>,
     install_cache: RefCell<BTreeMap<PathBuf, Rc<[InstalledSkill]>>>,
 }
@@ -1284,6 +1295,8 @@ impl InstalledRevocations {
             own: home.join("skills"),
             lists: RevocationList::load(Some(home)),
             real_cache: RefCell::new(BTreeMap::new()),
+            identity_cache: RefCell::new(BTreeMap::new()),
+            ancestor_cache: RefCell::new(BTreeMap::new()),
             tree_cache: RefCell::new(BTreeMap::new()),
             install_cache: RefCell::new(BTreeMap::new()),
         }
@@ -1305,30 +1318,30 @@ impl InstalledRevocations {
     ///
     /// Looked for where the skill's directory was found, where that directory
     /// leads and where the file leads, through every lock file that owns one
-    /// of those folders.
+    /// of those folders. Directory matching uses real folder identity as well
+    /// as lexical paths, so case-only aliases match on case-insensitive disks.
     #[must_use]
     pub fn notice(&self, skill_md: &Path) -> Option<String> {
         let folder = skill_md.parent()?;
-        let file_name = skill_md.file_name()?;
         let resolved_folder = self.real(folder);
         let resolved_file = self.real(skill_md);
-        let mut candidates = vec![skill_md.to_path_buf()];
-        push_unique(&mut candidates, resolved_folder.join(file_name));
-        push_unique(&mut candidates, resolved_file);
+        let mut folders = vec![folder.to_path_buf()];
+        push_unique(&mut folders, resolved_folder);
+        if let Some(parent) = resolved_file.parent() {
+            push_unique(&mut folders, parent.to_path_buf());
+        }
         let mut trees = vec![self.own.clone()];
-        for candidate in &candidates {
-            let Some(parent) = candidate.parent() else {
-                continue;
-            };
-            for tree in self.trees_for(parent).iter() {
+        for candidate in &folders {
+            for tree in self.trees_for(candidate).iter() {
                 push_unique(&mut trees, tree.clone());
             }
         }
         for tree in &trees {
             for install in self.installs_for(tree).iter() {
-                if candidates.iter().any(|candidate| {
-                    candidate.starts_with(&install.folder)
-                        || candidate.starts_with(&install.resolved)
+                if folders.iter().any(|directory| {
+                    self.in_folder(directory, &install.folder)
+                        || (install.resolved != install.folder
+                            && self.in_folder(directory, &install.resolved))
                 }) {
                     return Some(self.describe(tree, install));
                 }
@@ -1432,6 +1445,83 @@ impl InstalledRevocations {
         found
     }
 
+    fn path_key(path: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(path.to_string_lossy().to_lowercase())
+        }
+        #[cfg(not(windows))]
+        {
+            path.to_path_buf()
+        }
+    }
+
+    fn same(&self, first: &Path, second: &Path) -> bool {
+        if Self::path_key(first) == Self::path_key(second) {
+            return true;
+        }
+        let real_first = self.real(first);
+        let real_second = self.real(second);
+        if Self::path_key(&real_first) == Self::path_key(&real_second) {
+            return true;
+        }
+        self.identity(&real_first)
+            .is_some_and(|identity| self.identity(&real_second).as_ref() == Some(&identity))
+    }
+
+    fn identity(&self, path: &Path) -> Option<FolderIdentity> {
+        if let Some(found) = self.identity_cache.borrow().get(path).cloned() {
+            return found;
+        }
+        let metadata = std::fs::metadata(path).ok();
+        #[cfg(unix)]
+        let found = metadata.and_then(|metadata| {
+            use std::os::unix::fs::MetadataExt as _;
+
+            (metadata.ino() != 0).then_some(FolderIdentity::DeviceInode {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })
+        });
+        #[cfg(not(unix))]
+        let found = metadata.map(|_| FolderIdentity::Canonical(Self::path_key(&self.real(path))));
+        self.identity_cache
+            .borrow_mut()
+            .insert(path.to_path_buf(), found.clone());
+        found
+    }
+
+    fn ancestors(&self, folder: &Path) -> Rc<BTreeSet<FolderIdentity>> {
+        if let Some(found) = self.ancestor_cache.borrow().get(folder) {
+            return Rc::clone(found);
+        }
+        let mut identities = folder
+            .parent()
+            .map(|parent| self.ancestors(parent))
+            .map_or_else(BTreeSet::new, |ancestors| (*ancestors).clone());
+        if let Some(identity) = self.identity(folder) {
+            identities.insert(identity);
+        }
+        let found = Rc::new(identities);
+        self.ancestor_cache
+            .borrow_mut()
+            .insert(folder.to_path_buf(), Rc::clone(&found));
+        found
+    }
+
+    fn in_folder(&self, directory: &Path, folder: &Path) -> bool {
+        if directory.starts_with(folder) {
+            return true;
+        }
+        let real_directory = self.real(directory);
+        let real_folder = self.real(folder);
+        if Self::path_key(&real_directory).starts_with(Self::path_key(&real_folder)) {
+            return true;
+        }
+        self.identity(folder)
+            .is_some_and(|target| self.ancestors(directory).contains(&target))
+    }
+
     fn trees_for(&self, folder: &Path) -> Rc<[PathBuf]> {
         if let Some(found) = self.tree_cache.borrow().get(folder) {
             return Rc::clone(found);
@@ -1440,11 +1530,11 @@ impl InstalledRevocations {
         let mut current = Some(folder.to_path_buf());
         let mut depth = 0_usize;
         while let Some(tree) = current {
-            if depth >= MAX_TREE_ANCESTORS {
-                break;
-            }
             if tree_has_lock(&tree) {
                 trees.push(tree.clone());
+            }
+            if depth >= MAX_TREE_ANCESTORS {
+                break;
             }
             current = tree.parent().map(Path::to_path_buf);
             depth = depth.saturating_add(1);
@@ -1514,7 +1604,7 @@ impl InstalledRevocations {
     }
 
     fn describe(&self, tree: &Path, install: &InstalledSkill) -> String {
-        if tree == self.own || self.real(tree) == self.real(&self.own) {
+        if self.same(tree, &self.own) {
             return installed_notice(&install.name, &install.entry);
         }
         let remove = if let Some(owner) = tree.parent()

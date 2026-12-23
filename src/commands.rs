@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1392,6 +1392,7 @@ fn run_skills_loaded(
 ) -> HermesResult<()> {
     let skills = environment.skills();
     match command {
+        SkillsCommand::Configure => run_skills_configuration(environment, skills.as_ref(), printer),
         SkillsCommand::List => {
             let records = skills.filter_revoked(skills.discover()?);
             print_skill_records(printer, &records, &environment.secrets)
@@ -1475,6 +1476,199 @@ fn print_skill_records(
         ))?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_skills_configuration(
+    environment: &Environment,
+    manager: &hermes_skills::SkillManager,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
+    let mut gates = hermes_skills::EnvironmentGates::new();
+    let catalog = manager.configuration_catalog(&mut gates, true)?;
+    let notices: Vec<String> = catalog
+        .revocation_notices()
+        .into_iter()
+        .map(|notice| scrub_cli_text(notice, &environment.secrets, false))
+        .collect();
+    let rows = catalog.picker_rows();
+    if printer.json {
+        let names: Vec<String> = rows
+            .iter()
+            .map(|entry| scrub_cli_text(&entry.load_name, &environment.secrets, true))
+            .collect();
+        let configurable = names.len();
+        return printer.value(&json!({
+            "skills": names,
+            "notices": notices,
+            "configurable": configurable,
+        }));
+    }
+    for notice in &notices {
+        printer.line(notice)?;
+    }
+    if rows.is_empty() {
+        return if notices.is_empty() {
+            printer.line("No skills installed.")
+        } else {
+            printer.line("No configurable skills installed.")
+        };
+    }
+    let disabled: BTreeSet<String> = environment
+        .config
+        .upstream
+        .get("skills")
+        .and_then(|skills| skills.get("disabled"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    printer.line("Selection mode: 1 = individual skills, 2 = categories, empty = cancel")?;
+    let mut input = String::new();
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    if reader.read_line(&mut input)? == 0 {
+        return printer.line("No changes.");
+    }
+    let category_mode = match input.trim() {
+        "1" => false,
+        "2" => true,
+        _ => return printer.line("No changes."),
+    };
+    let categories: BTreeMap<String, Vec<&hermes_skills::SkillConfigEntry>> = if category_mode {
+        rows.iter().fold(BTreeMap::new(), |mut groups, entry| {
+            let category = entry
+                .record
+                .category
+                .clone()
+                .unwrap_or_else(|| "uncategorized".to_owned());
+            groups.entry(category).or_default().push(*entry);
+            groups
+        })
+    } else {
+        BTreeMap::new()
+    };
+    let labels: Vec<String> = if category_mode {
+        categories.keys().cloned().collect()
+    } else {
+        rows.iter().map(|entry| entry.load_name.clone()).collect()
+    };
+    for (index, label) in labels.iter().enumerate() {
+        let enabled = if category_mode {
+            categories.get(label).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| !disabled.contains(&entry.load_name))
+            })
+        } else {
+            !disabled.contains(label)
+        };
+        let description = if category_mode {
+            categories.get(label).map_or_else(String::new, |entries| {
+                format!(" ({} skills)", entries.len())
+            })
+        } else {
+            rows.get(index).map_or_else(String::new, |entry| {
+                let category = entry.record.category.as_deref().unwrap_or("uncategorized");
+                format!("  ({category})  -  {}", entry.record.description)
+            })
+        };
+        printer.line(&format!(
+            " {} {index}: {label}{description}",
+            if enabled { "[x]" } else { "[ ]" },
+            index = index + 1,
+            label = scrub_cli_text(label, &environment.secrets, true),
+            description = scrub_cli_text(&description, &environment.secrets, true),
+        ))?;
+    }
+    printer.line("Choose comma-separated numbers, 'all', 'none', or empty to cancel")?;
+    input.clear();
+    if reader.read_line(&mut input)? == 0 {
+        return printer.line("No changes.");
+    }
+    let Some(indices) = parse_skill_picker_selection(&input, labels.len())? else {
+        return printer.line("No changes.");
+    };
+    let selected: BTreeSet<String> = indices
+        .into_iter()
+        .flat_map(|index| {
+            if category_mode {
+                labels
+                    .get(index)
+                    .and_then(|label| categories.get(label))
+                    .map_or_else(
+                        || BTreeSet::new(),
+                        |entries| {
+                            entries
+                                .iter()
+                                .map(|entry| entry.load_name.clone())
+                                .collect()
+                        },
+                    )
+            } else {
+                labels
+                    .get(index)
+                    .cloned()
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+            }
+        })
+        .collect();
+    let new_disabled = catalog.merge_disabled_selection(&disabled, &selected);
+    if new_disabled == disabled {
+        return printer.line("No changes.");
+    }
+    let mut config = environment.config.clone();
+    let skills = config
+        .upstream
+        .entry("skills".to_owned())
+        .or_insert_with(|| json!({}));
+    let object = skills
+        .as_object_mut()
+        .ok_or_else(|| HermesError::Config("skills configuration must be an object".to_owned()))?;
+    let names: Vec<&str> = new_disabled.iter().map(String::as_str).collect();
+    object.insert("disabled".to_owned(), json!(names));
+    config.save_atomic(&environment.home.config_file())?;
+    let (enabled, disabled_count) = catalog.selection_counts(&new_disabled);
+    printer.line(&format!(
+        "Saved: {enabled} enabled, {disabled_count} disabled."
+    ))
+}
+
+fn parse_skill_picker_selection(
+    input: &str,
+    row_count: usize,
+) -> HermesResult<Option<BTreeSet<usize>>> {
+    let input = input.trim();
+    if input.is_empty() || input.eq_ignore_ascii_case("cancel") || input == "c" {
+        return Ok(None);
+    }
+    if input.eq_ignore_ascii_case("all") || input == "*" {
+        return Ok(Some((0..row_count).collect()));
+    }
+    if input.eq_ignore_ascii_case("none") || input == "-" {
+        return Ok(Some(BTreeSet::new()));
+    }
+    let mut selected = BTreeSet::new();
+    for token in input.split([',', ' ']).filter(|token| !token.is_empty()) {
+        let number = token
+            .parse::<usize>()
+            .map_err(|_| HermesError::Validation(format!("invalid skill picker row '{token}'")))?;
+        let Some(index) = number.checked_sub(1).filter(|index| *index < row_count) else {
+            return Err(HermesError::Validation(format!(
+                "skill picker row {number} is outside 1..={row_count}"
+            )));
+        };
+        selected.insert(index);
+    }
+    if selected.is_empty() {
+        return Err(HermesError::Validation(
+            "skill picker selection must name at least one row".to_owned(),
+        ));
+    }
+    Ok(Some(selected))
 }
 
 fn run_memory(cli: &Cli, command: &MemoryCommand, printer: &mut Printer<'_>) -> HermesResult<()> {
@@ -9064,5 +9258,31 @@ mod wave34_security_tests {
             load_or_create_gateway_token(&home, None),
             Err(HermesError::Security(_))
         ));
+    }
+
+    #[test]
+    fn individual_skill_picker_parser_handles_cancel_all_none_and_bounds() {
+        for cancelled in ["", " ", "c", "cancel", "CANCEL"] {
+            assert_eq!(parse_skill_picker_selection(cancelled, 3).unwrap(), None);
+        }
+        for all in ["all", "*", "ALL"] {
+            assert_eq!(
+                parse_skill_picker_selection(all, 3).unwrap(),
+                Some(BTreeSet::from([0, 1, 2]))
+            );
+        }
+        for none in ["none", "-", "NONE"] {
+            assert_eq!(
+                parse_skill_picker_selection(none, 3).unwrap(),
+                Some(BTreeSet::new())
+            );
+        }
+        assert_eq!(
+            parse_skill_picker_selection("1, 3 3", 3).unwrap(),
+            Some(BTreeSet::from([0, 2]))
+        );
+        for invalid in ["0", "4", "x", ",", "1;2"] {
+            assert!(parse_skill_picker_selection(invalid, 3).is_err());
+        }
     }
 }

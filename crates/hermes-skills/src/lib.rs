@@ -23,6 +23,7 @@
 
 pub mod batch;
 pub mod catalog;
+pub mod configuration;
 pub mod curator;
 pub mod error;
 pub mod frontmatter;
@@ -39,6 +40,7 @@ pub mod warmup;
 
 pub use batch::{SkillBatchAction, SkillBatchApplied, SkillBatchOp, SkillBatchOutcome};
 pub use catalog::{CatalogClaim, CatalogMarker, CatalogMarkerState, LocalEditPolicy, MARKER_FILE};
+pub use configuration::{SkillConfigCatalog, SkillConfigEntry, SkillLookupError};
 pub use curator::{LearningCurator, LearningNudgeConfig};
 pub use error::SkillError;
 pub use frontmatter::{

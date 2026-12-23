@@ -520,18 +520,21 @@ async fn dashboard_http_views_match_frontend_container_contract() {
         json!({"toolsets": [], "count": 0, "total_tools": 0})
     );
 
-    // `/v1/skills` uses `{ skills, count }` with string fields.
+    // `/v1/skills` uses `{ skills, count }` with managed metadata fields.
     let skills = fixture.get_json("/v1/skills").await;
-    assert_eq!(
-        skills,
-        json!({
-            "skills": [{
-                "name": "contract-skill",
-                "description": "Contract helper",
-                "category": "ops",
-            }],
-            "count": 1,
-        })
+    assert_eq!(skills["count"], json!(1));
+    let skill_rows = skills["skills"].as_array().expect("skills is an array");
+    assert_eq!(skill_rows.len(), 1);
+    assert_eq!(skill_rows[0]["name"], json!("contract-skill"));
+    assert_eq!(skill_rows[0]["description"], json!("Contract helper"));
+    assert_eq!(skill_rows[0]["category"], json!("ops"));
+    assert_eq!(skill_rows[0]["enabled"], json!(true));
+    assert_eq!(skill_rows[0]["locked"], json!(false));
+    assert!(
+        skill_rows[0]["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("/skills/contract-skill")),
+        "expected managed skill path in `/v1/skills`: {skills}"
     );
 
     // `/api/memory` uses `{ memories: [] }` where each entry keeps tags as an array.

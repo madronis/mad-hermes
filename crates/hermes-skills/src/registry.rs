@@ -641,14 +641,22 @@ impl SkillManager {
     ///
     /// Returns a [`HermesError`] if the scan cannot be completed.
     pub fn discover(&self) -> HermesResult<Vec<SkillRecord>> {
-        // A revoked hub install keeps its files but takes no name: it is
-        // dropped before names are resolved, so it can never shadow another
-        // skill or take its command.
+        self.discover_view(false)
+    }
+
+    pub(crate) fn discover_configuration_records(&self) -> HermesResult<Vec<SkillRecord>> {
+        self.discover_view(true)
+    }
+
+    fn discover_view(&self, configuration: bool) -> HermesResult<Vec<SkillRecord>> {
+        // Load discovery drops a revoked install before names are resolved so
+        // it cannot shadow another skill. Configuration discovery keeps the row
+        // for its notice and deduplicates only by load name plus real folder.
         let revocations = self
             .home_skills_dir
             .parent()
             .map(crate::revoked::InstalledRevocations::new);
-        let mut best: BTreeMap<String, SkillRecord> = BTreeMap::new();
+        let mut best: BTreeMap<(String, String), SkillRecord> = BTreeMap::new();
         // Only roots that exist on disk participate in the budget, so a tail
         // of configured-but-missing roots cannot dilute the shares of the
         // roots that are actually scanned.
@@ -686,10 +694,10 @@ impl SkillManager {
                 attempt_limit,
                 walk_limit,
                 |record| {
-                    if record_is_revoked(revocations.as_ref(), &record) {
+                    if !configuration && record_is_revoked(revocations.as_ref(), &record) {
                         return true;
                     }
-                    insert_discovered_record(&mut best, record);
+                    insert_discovered_record(&mut best, record, configuration);
                     best.len() < MAX_DISCOVERED_SKILLS
                 },
             )?;
@@ -711,23 +719,89 @@ impl SkillManager {
                     attempt_limit,
                     walk_limit,
                     |record| {
-                        if record_is_revoked(revocations.as_ref(), &record) {
+                        if !configuration && record_is_revoked(revocations.as_ref(), &record) {
                             return true;
                         }
-                        let is_new = !best.contains_key(&record.name);
+                        let is_new = !best.contains_key(&discovery_key(&record, configuration));
                         if is_new && best.len() >= MAX_DISCOVERED_SKILLS {
                             return false;
                         }
-                        insert_discovered_record(&mut best, record);
+                        insert_discovered_record(&mut best, record, configuration);
                         best.len() < MAX_DISCOVERED_SKILLS
                     },
                 )?;
             }
         }
+        if configuration {
+            for record in self.discover_project_linked_user_records()? {
+                insert_discovered_record(&mut best, record, true);
+            }
+        }
         let count = best.len();
-        tracing::debug!(count, "skill discovery complete");
-        // BTreeMap iteration is ordered by key, so records come out sorted by name.
+        tracing::debug!(count, configuration, "skill discovery complete");
         Ok(best.into_values().collect())
+    }
+
+    fn discover_project_linked_user_records(&self) -> HermesResult<Vec<SkillRecord>> {
+        let managed_root = effective_root(&self.home_skills_dir);
+        if !managed_root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let policy = PathPolicy::new(&managed_root)?;
+        let mut linked_roots = vec![(SkillSource::UserHome, managed_root.clone())];
+        linked_roots.extend(
+            self.roots
+                .iter()
+                .filter(|(source, _)| *source == SkillSource::Project)
+                .map(|(_, root)| (SkillSource::Project, effective_root(root))),
+        );
+        let mut records = Vec::new();
+        for (linked_source, linked_root) in linked_roots {
+            if !linked_root.is_dir() {
+                continue;
+            }
+            let mut visited = 0_usize;
+            for entry in WalkDir::new(&linked_root)
+                .follow_links(false)
+                .max_depth(MAX_SKILL_DISCOVERY_DEPTH)
+                .sort_by_file_name()
+            {
+                visited = visited.saturating_add(1);
+                if visited > MAX_DISCOVERED_SKILLS.saturating_mul(16) {
+                    break;
+                }
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if !entry.file_type().is_symlink()
+                    || !std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir())
+                {
+                    continue;
+                }
+                let Ok(target) = std::fs::canonicalize(entry.path()) else {
+                    continue;
+                };
+                if target == managed_root || !target.starts_with(&managed_root) {
+                    continue;
+                }
+                let target_file = target.join(SKILL_FILE);
+                let Ok(file) = policy.open_read(&target_file) else {
+                    continue;
+                };
+                let alias_file = entry.path().join(SKILL_FILE);
+                match self.cached_record_from_file(linked_source, &alias_file, &file) {
+                    Ok(record) => {
+                        if records.len() < MAX_DISCOVERED_SKILLS {
+                            records.push(record);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(error = %error, "skipping malformed linked user skill");
+                    }
+                }
+            }
+        }
+        Ok(records)
     }
 
     /// The writable user skills directory.
@@ -757,8 +831,8 @@ impl SkillManager {
     /// Resolve one skill without parsing every other document's frontmatter
     /// when a directory name already identifies it.
     ///
-    /// Directory spellings (`<leaf>` and `<category>/<leaf>`) are matched
-    /// first, honouring the same root precedence and lexical path tie-break as
+    /// Directory spellings (`<leaf>`, `<parent>/<leaf>`, and root-relative
+    /// paths) are matched first, honouring root precedence and lexical ties as
     /// full discovery. Only when no directory matches does discovery run to
     /// resolve a display name. This keeps repeated management lookups cheap
     /// while still seeing edits, renames, and profile switches immediately.
@@ -825,39 +899,11 @@ impl SkillManager {
             return records;
         };
         let revocations = crate::revoked::InstalledRevocations::new(home);
-        let check_hashes = revocations.has_hash_entries();
-        // Hashing is slow, so a hand copy is only hashed when its name or
-        // folder is contested: a unique one is still refused when loaded.
-        let mut names: BTreeMap<String, usize> = BTreeMap::new();
-        for record in &records {
-            *names.entry(record.name.clone()).or_default() += 1;
-            if let Some(directory) = record
-                .path
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(OsStr::to_str)
-            {
-                *names.entry(directory.to_owned()).or_default() += 1;
-            }
-        }
         records
             .into_iter()
             .filter(|record| {
-                if revocations.notice(&record.path).is_some() {
-                    return false;
-                }
-                if !check_hashes {
-                    return true;
-                }
-                let folder = record
-                    .path
-                    .parent()
-                    .and_then(Path::file_name)
-                    .and_then(OsStr::to_str);
-                let contested = names.get(&record.name).copied().unwrap_or(0) > 1
-                    || folder.is_some_and(|folder| names.get(folder).copied().unwrap_or(0) > 1);
-                !contested
-                    || record
+                revocations.notice(&record.path).is_none()
+                    && record
                         .path
                         .parent()
                         .is_none_or(|directory| revocations.hash_refusal(directory).is_none())
@@ -987,13 +1033,21 @@ impl SkillManager {
                 };
                 let matched = match qualified {
                     Some((category, leaf)) => {
-                        directory
+                        let adjacent = directory
                             .file_name()
                             .is_some_and(|value| value == OsStr::new(leaf))
                             && directory
                                 .parent()
                                 .and_then(Path::file_name)
-                                .is_some_and(|value| value == OsStr::new(category))
+                                .is_some_and(|value| value == OsStr::new(category));
+                        let root_relative = directory.strip_prefix(&effective).is_ok_and(|path| {
+                            path.components()
+                                .map(|part| part.as_os_str().to_string_lossy())
+                                .collect::<Vec<_>>()
+                                .join("/")
+                                == name
+                        });
+                        adjacent || root_relative
                     }
                     None => directory
                         .file_name()
@@ -1770,6 +1824,105 @@ impl SkillManager {
         Ok(rewritten)
     }
 
+    /// Read one exact managed skill path returned by the configuration catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns not-found for an unlisted or non-user path and any confined-read
+    /// error reported for the verified record.
+    pub fn read_at(&self, path: &Path) -> HermesResult<String> {
+        let record = self.managed_record_at(path)?;
+        self.read_raw_with_signature(&record)
+            .map(|(raw, _signature)| raw)
+    }
+
+    /// Index verified real user-home records by real-folder identity.
+    /// Symlink aliases participate only through their real managed target.
+    pub(crate) fn managed_record_index(records: &[SkillRecord]) -> BTreeMap<String, SkillRecord> {
+        let mut managed = BTreeMap::new();
+        for record in records.iter().filter(|record| {
+            record.source == SkillSource::UserHome
+                && record.path.parent().is_some_and(|folder| {
+                    std::fs::symlink_metadata(folder).is_ok_and(|metadata| {
+                        metadata.is_dir() && !metadata.file_type().is_symlink()
+                    })
+                })
+        }) {
+            let Some(folder) = record.path.parent() else {
+                continue;
+            };
+            managed
+                .entry(configuration_folder_key(folder))
+                .and_modify(|current: &mut SkillRecord| {
+                    if record.path < current.path {
+                        current.clone_from(record);
+                    }
+                })
+                .or_insert_with(|| record.clone());
+        }
+        managed
+    }
+
+    pub(crate) fn managed_record_at(&self, path: &Path) -> HermesResult<SkillRecord> {
+        let records = self.discover_configuration_records()?;
+        Self::managed_record_index(&records)
+            .remove(&configuration_folder_key(path))
+            .ok_or_else(|| HermesError::NotFound(format!("skill path '{}'", path.display())))
+    }
+
+    /// Replace one exact managed skill path without repeating name-based lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns not-found for an unlisted or unmanaged path, or any validation
+    /// and confined-write error from [`Self::rewrite`].
+    pub fn rewrite_at(&self, path: &Path, content: &str) -> HermesResult<SkillRecord> {
+        let _write_guard = self.write_lock();
+        let record = self.managed_record_at(path)?;
+        crate::catalog::refuse(
+            &self.home_skills_dir,
+            std::slice::from_ref(&record.path),
+            Some(record.name.as_str()),
+        )?;
+        frontmatter::validate_ingested_document(content)?;
+        let parsed = frontmatter::parse_skill_markdown(content)?;
+        frontmatter::validate_ingested_frontmatter(&parsed.frontmatter)?;
+        if parsed.frontmatter.name != record.name {
+            return Err(HermesError::Validation(format!(
+                "rewrite must not rename skill '{}' to '{}'",
+                record.name, parsed.frontmatter.name
+            )));
+        }
+        let new_category = category_dir_name(&parsed.frontmatter)?;
+        let old_category = record.category.as_deref().unwrap_or(DEFAULT_CATEGORY_DIR);
+        if new_category != old_category {
+            return Err(HermesError::Validation(format!(
+                "rewrite must not change category of skill '{}' from '{old_category}' to '{new_category}'",
+                record.name
+            )));
+        }
+        let name = record.name.clone();
+        let policy = PathPolicy::new(effective_root(&self.home_skills_dir))?;
+        let mut rewritten = None;
+        policy.update_file_atomic_bounded(
+            &record.path,
+            FILE_CACHE_MAX_DOCUMENT_BYTES,
+            |_, _| {
+                rewritten = Some(record_from_parsed(
+                    SkillSource::UserHome,
+                    record.path.clone(),
+                    &parsed,
+                ));
+                Ok(content.as_bytes().to_vec())
+            },
+        )?;
+        let rewritten = rewritten.ok_or_else(|| {
+            HermesError::Validation("skill rewrite completed without a parsed record".to_owned())
+        })?;
+        tracing::info!(skill = %name, path = %path.display(), "rewrote user skill by path");
+        Ok(rewritten)
+    }
+
     /// Read one supporting file (or `SKILL.md`) inside a discovered skill's
     /// directory, bounded and confined to the root the skill was found in.
     ///
@@ -1862,17 +2015,68 @@ impl SkillManager {
 /// Insert a discovered record under its name, keeping the highest-precedence
 /// record and breaking equal-precedence ties by the lexicographically smallest
 /// path.
-/// Whether discovery must drop `record`: a revoked hub install keeps its
-/// files but takes no name.
+/// Whether discovery must drop `record`: a revoked hub install or hand copy
+/// keeps its files but takes no name.
 fn record_is_revoked(
     revocations: Option<&crate::revoked::InstalledRevocations>,
     record: &SkillRecord,
 ) -> bool {
-    revocations.is_some_and(|revocations| revocations.notice(&record.path).is_some())
+    revocations.is_some_and(|revocations| {
+        revocations.notice(&record.path).is_some()
+            || record
+                .path
+                .parent()
+                .is_some_and(|directory| revocations.hash_refusal(directory).is_some())
+    })
 }
 
-fn insert_discovered_record(best: &mut BTreeMap<String, SkillRecord>, record: SkillRecord) {
-    let replace = match best.get(&record.name) {
+fn discovery_key(record: &SkillRecord, configuration: bool) -> (String, String) {
+    let folder = if configuration {
+        record
+            .path
+            .parent()
+            .map_or_else(String::new, configuration_folder_key)
+    } else {
+        String::new()
+    };
+    let alias_name = record
+        .path
+        .parent()
+        .filter(|_| configuration)
+        .filter(|folder| {
+            std::fs::symlink_metadata(folder)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        })
+        .and_then(Path::file_name)
+        .map_or_else(
+            || record.name.clone(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+    (alias_name, folder)
+}
+
+pub(crate) fn configuration_folder_key(directory: &Path) -> String {
+    let real = effective_root(directory);
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(&real) {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if metadata.ino() != 0 {
+            return format!("inode:{}:{}", metadata.dev(), metadata.ino());
+        }
+    }
+    #[cfg(windows)]
+    let real = PathBuf::from(real.to_string_lossy().to_lowercase());
+    format!("path:{}", real.display())
+}
+
+fn insert_discovered_record(
+    best: &mut BTreeMap<(String, String), SkillRecord>,
+    record: SkillRecord,
+    configuration: bool,
+) {
+    let key = discovery_key(&record, configuration);
+    let replace = match best.get(&key) {
         None => true,
         Some(existing) => {
             record.source.precedence() > existing.source.precedence()
@@ -1881,7 +2085,7 @@ fn insert_discovered_record(best: &mut BTreeMap<String, SkillRecord>, record: Sk
         }
     };
     if replace {
-        best.insert(record.name.clone(), record);
+        best.insert(key, record);
     }
 }
 

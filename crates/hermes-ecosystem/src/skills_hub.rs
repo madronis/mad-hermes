@@ -6755,7 +6755,7 @@ mod tests {
     // revocation
     // ------------------------------------------------------------------
 
-    const REVOCATION_REASON: &str = "December 2026 campaign review.";
+    const REVOCATION_REASON: &str = "December 2026 campaign review";
     const REVOCATION_ACTION: &str = "Replace your API keys from a clean device.";
 
     #[allow(clippy::needless_pass_by_value)]
@@ -7093,11 +7093,12 @@ mod tests {
         let home = tempdir().unwrap();
         let skills = home.path().join("skills");
         let lock = home.path().join("skills.lock.json");
-        let first = serve_bytes("/SKILL.md", b"# version one\n".to_vec()).await;
+        let first_body = b"---\nname: test-skill\ndescription: Version one.\n---\n# version one\n";
+        let first = serve_bytes("/SKILL.md", first_body.to_vec()).await;
         let entry = listed_entry(
             "good/pack/test-skill",
             &format!("{first}/SKILL.md"),
-            b"# version one\n",
+            first_body,
         );
         local_client()
             .install(&entry, &skills, &lock)
@@ -7142,7 +7143,7 @@ mod tests {
         assert!(!reason.contains("compromised"), "{reason}");
         assert_eq!(
             std::fs::read(skills.join("hub/test-skill/SKILL.md")).unwrap(),
-            b"# version one\n".to_vec()
+            first_body.to_vec()
         );
         assert!(
             SkillManager::new(

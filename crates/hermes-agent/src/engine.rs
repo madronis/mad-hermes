@@ -2004,6 +2004,12 @@ impl AIAgent {
             .toolset_catalog()
     }
 
+    /// Access the live skill registry for revocation-aware management views.
+    #[must_use]
+    pub fn skill_manager(&self) -> Arc<SkillManager> {
+        Arc::clone(&self.skills)
+    }
+
     /// Discover and return sorted `(name, description, category)` skill metadata
     /// without exposing filesystem paths or `SKILL.md` bodies.
     ///

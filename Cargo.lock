@@ -948,6 +948,7 @@ dependencies = [
  "hermes-platforms",
  "hermes-providers",
  "hermes-security",
+ "hermes-skills",
  "hermes-storage",
  "hex",
  "hmac",

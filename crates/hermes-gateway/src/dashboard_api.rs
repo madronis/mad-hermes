@@ -36,6 +36,12 @@ use crate::transports::{MAX_OUTBOX_PENDING, OutboundEnqueueError, OutboundPlatfo
 
 /// Maximum JSON request body accepted by dashboard mutation routes.
 const DASHBOARD_BODY_LIMIT_BYTES: usize = 16 * 1024;
+/// Maximum JSON request body accepted by `PUT /api/skills/content`.
+///
+/// A valid skill document may itself be [`hermes_skills::frontmatter::MAX_SKILL_FILE_BYTES`];
+/// the extra headroom covers JSON escaping plus the `name` and `path` fields.
+const SKILL_CONTENT_BODY_LIMIT_BYTES: usize =
+    hermes_skills::frontmatter::MAX_SKILL_FILE_BYTES + 16 * 1024;
 /// Maximum JSON request body accepted by `POST /api/files/upload`.
 ///
 /// A base64 payload expands by 4/3, so this limit comfortably carries one
@@ -112,7 +118,7 @@ const MAX_PLATFORM_OUTBOX_TEXT_BYTES: usize = 12 * 1024;
 const MAX_PLATFORM_OUTBOX_REPLY_TOKEN_BYTES: usize = 1_024;
 /// Maximum accepted outbound thread identifier length in bytes.
 const MAX_PLATFORM_OUTBOX_THREAD_BYTES: usize = 256;
-/// Maximum number of skills returned by `GET /v1/skills`.
+/// Maximum clean skills returned by `GET /v1/skills`; revoked notices are all retained.
 const MAX_SKILLS_CATALOG: usize = 500;
 /// Maximum characters retained per skill name or category in `GET /v1/skills`.
 const MAX_SKILL_LABEL_CHARS: usize = 128;
@@ -175,6 +181,15 @@ pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/toolsets", get(list_toolsets))
         .route("/v1/skills", get(list_skills))
+        .route("/api/skills", get(list_skills))
+        .route(
+            "/api/skills/content",
+            get(get_skill_content)
+                .put(update_skill_content)
+                .layer(DefaultBodyLimit::max(SKILL_CONTENT_BODY_LIMIT_BYTES)),
+        )
+        .route("/api/skills/toggle", axum::routing::put(toggle_skill))
+        .route("/api/skills/lock", axum::routing::put(lock_skill))
         .route("/api/sessions", get(list_sessions))
         .route(
             "/api/sessions/{id}",
@@ -463,12 +478,53 @@ struct SkillSummary {
     name: String,
     description: String,
     category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locked: Option<bool>,
 }
 
 #[derive(Serialize)]
 struct SkillsResponse {
     skills: Vec<SkillSummary>,
     count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct SkillContentQuery {
+    name: String,
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillContentUpdate {
+    name: String,
+    content: String,
+    path: Option<String>,
+    profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillToggleRequest {
+    name: String,
+    enabled: bool,
+    path: Option<String>,
+    profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillLockRequest {
+    name: String,
+    locked: bool,
+    path: Option<String>,
+    profile: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1271,10 +1327,107 @@ fn detached_delivery_failure(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn list_skills(State(state): State<Arc<RuntimeState>>) -> Response {
     let gateway_secrets = state.secrets();
     let profile_secrets = state.agent.profile_secrets();
     let profile_secrets = profile_secrets.as_deref();
+    if let Some(manager) = state.agent.skill_manager() {
+        let (entries, locked, disabled) =
+            match crate::server::run_blocking_storage(&state.storage_permits, move || {
+                let locked = manager.locked_skill_names();
+                let disabled = load_disabled_skill_names(&manager)?;
+                let entries = skill_configuration(&manager)?;
+                Ok((entries, locked, disabled))
+            })
+            .await
+            {
+                Ok(entries) => entries,
+                Err(error) => return store_failure(&error, gateway_secrets, profile_secrets),
+            };
+        let mut skills = Vec::new();
+        for entry in entries.entries() {
+            let name = sanitize_catalog_field(
+                &entry.load_name,
+                gateway_secrets,
+                profile_secrets,
+                MAX_SKILL_LABEL_CHARS,
+            );
+            let Some(folder) = entry.folder() else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let path = sanitize_catalog_field(
+                &folder.to_string_lossy(),
+                gateway_secrets,
+                profile_secrets,
+                DASHBOARD_FILES_MAX_PATH_BYTES,
+            );
+            let revoked = entry.revoked.as_deref().map(|notice| {
+                sanitize_catalog_field(notice, gateway_secrets, profile_secrets, usize::MAX)
+            });
+            let raw_description = revoked.as_deref().unwrap_or(&entry.record.description);
+            let description = if revoked.is_some() {
+                raw_description.to_owned()
+            } else {
+                sanitize_catalog_field(
+                    raw_description,
+                    gateway_secrets,
+                    profile_secrets,
+                    MAX_SKILL_DESCRIPTION_CHARS,
+                )
+            };
+            let category = entry
+                .record
+                .category
+                .as_deref()
+                .map(|value| {
+                    sanitize_catalog_field(
+                        value,
+                        gateway_secrets,
+                        profile_secrets,
+                        MAX_SKILL_LABEL_CHARS,
+                    )
+                })
+                .filter(|value| !value.is_empty());
+            let disabled_name = entry
+                .managed_record
+                .as_ref()
+                .map_or(&entry.record.name, |record| &record.name);
+            let lock_key = entry
+                .managed_record
+                .as_ref()
+                .and_then(|record| record.path.parent())
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned());
+            skills.push(SkillSummary {
+                enabled: Some(!disabled.contains(disabled_name) && revoked.is_none()),
+                name,
+                description,
+                category,
+                path: Some(path),
+                revoked,
+                locked: Some(lock_key.is_some_and(|key| locked.contains(&key))),
+            });
+        }
+        skills.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        let mut clean_rows = 0_usize;
+        skills.retain(|skill| {
+            if skill.revoked.is_some() {
+                return true;
+            }
+            clean_rows = clean_rows.saturating_add(1);
+            clean_rows <= MAX_SKILLS_CATALOG
+        });
+        let count = skills.len();
+        return (StatusCode::OK, Json(SkillsResponse { skills, count })).into_response();
+    }
     let agent = Arc::clone(&state.agent);
     let entries = match crate::server::run_blocking_storage(&state.storage_permits, move || {
         agent.skills_catalog()
@@ -1320,10 +1473,341 @@ async fn list_skills(State(state): State<Arc<RuntimeState>>) -> Response {
             name,
             description,
             category,
+            path: None,
+            revoked: None,
+            enabled: None,
+            locked: None,
         })
         .collect();
     let count = skills.len();
     (StatusCode::OK, Json(SkillsResponse { skills, count })).into_response()
+}
+
+fn configured_disabled_skills(config: Option<&HermesConfig>) -> BTreeSet<String> {
+    config
+        .and_then(|config| config.upstream.get("skills"))
+        .and_then(|skills| skills.get("disabled"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn live_skill_manager(state: &RuntimeState) -> Result<Arc<hermes_skills::SkillManager>, Response> {
+    state.agent.skill_manager().ok_or_else(|| {
+        crate::server::error_response(
+            StatusCode::NOT_FOUND,
+            "Skill management is unavailable on this backend",
+        )
+    })
+}
+
+fn skill_configuration(
+    manager: &hermes_skills::SkillManager,
+) -> HermesResult<hermes_skills::SkillConfigCatalog> {
+    let mut gates = hermes_skills::EnvironmentGates::new();
+    manager.configuration_catalog(&mut gates, true)
+}
+
+fn resolve_skill_path(
+    manager: &hermes_skills::SkillManager,
+    catalog: &hermes_skills::SkillConfigCatalog,
+    name: &str,
+    path: Option<&str>,
+) -> HermesResult<PathBuf> {
+    catalog
+        .resolve_managed_skill(manager, name, path, Some(manager.skills_root()))
+        .map_err(|error| match error {
+            hermes_skills::SkillLookupError::Ambiguous { name } => HermesError::Conflict(format!(
+                "Multiple skills share the name '{name}'; specify 'path' to select one."
+            )),
+            hermes_skills::SkillLookupError::Missing { name } => {
+                HermesError::NotFound(format!("Skill '{name}' not found."))
+            }
+            hermes_skills::SkillLookupError::Discovery(error) => error,
+        })
+}
+
+fn skill_failure(
+    error: &HermesError,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> Response {
+    let status = match error {
+        HermesError::NotFound(_) => StatusCode::NOT_FOUND,
+        HermesError::Conflict(_) => StatusCode::CONFLICT,
+        HermesError::Validation(_) => StatusCode::BAD_REQUEST,
+        HermesError::Security(_) => StatusCode::FORBIDDEN,
+        _ => return store_failure(error, gateway_secrets, profile_secrets),
+    };
+    let message = sanitize_catalog_field(
+        &error.to_string(),
+        gateway_secrets,
+        profile_secrets,
+        usize::MAX,
+    );
+    crate::server::error_response(status, message)
+}
+
+fn validate_skill_name(name: &str) -> Result<(), Response> {
+    if name.trim().is_empty()
+        || name.chars().count() > MAX_SKILL_LABEL_CHARS
+        || name.chars().any(char::is_control)
+    {
+        return Err(crate::server::error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid skill name",
+        ));
+    }
+    Ok(())
+}
+
+fn load_skill_config(
+    manager: &hermes_skills::SkillManager,
+) -> HermesResult<(PathBuf, HermesConfig)> {
+    let home = manager
+        .home_root()
+        .ok_or_else(|| HermesError::NotFound("profile home for skill configuration".to_owned()))?;
+    let path = home.join("config.yaml");
+    let config = HermesConfig::load(&path)?;
+    Ok((path, config))
+}
+
+fn load_disabled_skill_names(
+    manager: &hermes_skills::SkillManager,
+) -> HermesResult<BTreeSet<String>> {
+    let (_, config) = load_skill_config(manager)?;
+    Ok(configured_disabled_skills(Some(&config)))
+}
+
+fn save_disabled_skill_names(
+    manager: &hermes_skills::SkillManager,
+    disabled: &BTreeSet<String>,
+) -> HermesResult<()> {
+    let (path, mut config) = load_skill_config(manager)?;
+    let skills = config
+        .upstream
+        .entry("skills".to_owned())
+        .or_insert_with(|| json!({}));
+    let object = skills.as_object_mut().ok_or_else(|| {
+        HermesError::Validation("skills configuration must be an object".to_owned())
+    })?;
+    let names: Vec<&str> = disabled.iter().map(String::as_str).collect();
+    object.insert("disabled".to_owned(), json!(names));
+    config.save_atomic(&path)
+}
+
+async fn get_skill_content(
+    State(state): State<Arc<RuntimeState>>,
+    Query(query): Query<SkillContentQuery>,
+) -> Response {
+    if let Err(response) = validate_skill_name(&query.name) {
+        return response;
+    }
+    let manager = match live_skill_manager(&state) {
+        Ok(manager) => manager,
+        Err(response) => return response,
+    };
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
+    let name = query.name.clone();
+    let path = query.path.clone();
+    let result = crate::server::run_blocking_storage(&state.storage_permits, move || {
+        let catalog = skill_configuration(&manager)?;
+        let directory = resolve_skill_path(&manager, &catalog, &name, path.as_deref())?;
+        let content = manager.read_at(&directory)?;
+        Ok((name, directory, content))
+    })
+    .await;
+    match result {
+        Ok((name, directory, content)) => (
+            StatusCode::OK,
+            Json(json!({
+                "name": name,
+                "content": content,
+                "path": directory.join("SKILL.md"),
+            })),
+        )
+            .into_response(),
+        Err(error) => skill_failure(&error, gateway_secrets, profile_secrets),
+    }
+}
+
+async fn update_skill_content(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
+    if let Err(response) = enforce_managed_write(&state) {
+        return response;
+    }
+    let request = match serde_json::from_slice::<SkillContentUpdate>(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return crate::server::error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid JSON request body",
+            );
+        }
+    };
+    if let Err(response) = validate_skill_name(&request.name) {
+        return response;
+    }
+    let manager = match live_skill_manager(&state) {
+        Ok(manager) => manager,
+        Err(response) => return response,
+    };
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
+    let name = request.name.clone();
+    let path = request.path.clone();
+    let content = request.content.clone();
+    let _profile = request.profile;
+    let result = crate::server::run_blocking_storage(&state.storage_permits, move || {
+        let catalog = skill_configuration(&manager)?;
+        let directory = resolve_skill_path(&manager, &catalog, &name, path.as_deref())?;
+        manager.rewrite_at(&directory, &content)?;
+        Ok((name, directory))
+    })
+    .await;
+    match result {
+        Ok((name, directory)) => (
+            StatusCode::OK,
+            Json(json!({
+                "success": true,
+                "name": name,
+                "path": directory,
+            })),
+        )
+            .into_response(),
+        Err(error) => skill_failure(&error, gateway_secrets, profile_secrets),
+    }
+}
+
+async fn lock_skill(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
+    if let Err(response) = enforce_managed_write(&state) {
+        return response;
+    }
+    let request = match serde_json::from_slice::<SkillLockRequest>(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return crate::server::error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid JSON request body",
+            );
+        }
+    };
+    if let Err(response) = validate_skill_name(&request.name) {
+        return response;
+    }
+    let manager = match live_skill_manager(&state) {
+        Ok(manager) => manager,
+        Err(response) => return response,
+    };
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
+    let name = request.name.clone();
+    let path = request.path.clone();
+    let locked = request.locked;
+    let _profile = request.profile;
+    let result = crate::server::run_blocking_storage(&state.storage_permits, move || {
+        let catalog = skill_configuration(&manager)?;
+        let directory = resolve_skill_path(&manager, &catalog, &name, path.as_deref())?;
+        let key = manager.set_skill_locked_at(&directory, locked)?;
+        Ok((name, key))
+    })
+    .await;
+    match result {
+        Ok((name, key)) => (
+            StatusCode::OK,
+            Json(json!({"ok": true, "name": name, "locked": locked, "key": key})),
+        )
+            .into_response(),
+        Err(error) => skill_failure(&error, gateway_secrets, profile_secrets),
+    }
+}
+
+async fn toggle_skill(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
+    if let Err(response) = enforce_managed_write(&state) {
+        return response;
+    }
+    let request = match serde_json::from_slice::<SkillToggleRequest>(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return crate::server::error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid JSON request body",
+            );
+        }
+    };
+    if let Err(response) = validate_skill_name(&request.name) {
+        return response;
+    }
+    let manager = match live_skill_manager(&state) {
+        Ok(manager) => manager,
+        Err(response) => return response,
+    };
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
+    let name = request.name.clone();
+    let path = request.path.clone();
+    let enabled = request.enabled;
+    let _profile = request.profile;
+    let result = crate::server::run_blocking_storage(&state.storage_permits, move || {
+        let catalog = skill_configuration(&manager)?;
+        let mut target_name = name.clone();
+        if let Some(path) = path.as_deref() {
+            let entry = catalog
+                .find_by_path(Path::new(path))
+                .ok_or_else(|| HermesError::NotFound(format!("Skill '{name}' not found.")))?;
+            let managed = entry
+                .managed_record
+                .as_ref()
+                .ok_or_else(|| HermesError::NotFound(format!("Skill '{name}' not found.")))?;
+            if let Some(notice) = &entry.revoked {
+                if enabled {
+                    return Err(HermesError::Conflict(notice.clone()));
+                }
+                return Ok((name, false, false));
+            }
+            target_name.clone_from(&managed.name);
+        } else {
+            let named: Vec<_> = catalog
+                .entries()
+                .iter()
+                .filter(|entry| entry.load_name == name)
+                .collect();
+            if enabled && !named.is_empty() && named.iter().all(|entry| entry.revoked.is_some()) {
+                if let Some(notice) = named.iter().find_map(|entry| entry.revoked.as_deref()) {
+                    return Err(HermesError::Conflict(notice.to_owned()));
+                }
+            }
+            if let Some(managed) =
+                catalog.unambiguous_managed_record(&name, Some(manager.skills_root()))
+            {
+                target_name = managed.name;
+            }
+        }
+        let mut disabled = load_disabled_skill_names(&manager)?;
+        if enabled {
+            disabled.remove(&target_name);
+        } else {
+            disabled.insert(target_name);
+        }
+        save_disabled_skill_names(&manager, &disabled)?;
+        Ok((name, enabled, true))
+    })
+    .await;
+    match result {
+        Ok((name, enabled, saved)) => (
+            StatusCode::OK,
+            Json(json!({"ok": true, "name": name, "enabled": enabled, "saved": saved})),
+        )
+            .into_response(),
+        Err(error) => skill_failure(&error, gateway_secrets, profile_secrets),
+    }
 }
 
 /// Switch the agent's active model after verifying that session `id` exists.
@@ -7200,7 +7684,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dashboard_live_agent_exposes_toolsets_and_skills_without_paths() {
+    async fn dashboard_live_agent_exposes_toolsets_and_managed_skill_metadata() {
         let client = test_client();
         let agent_dir = tempdir().unwrap();
         let home = hermes_core::HermesHome::new(agent_dir.path().join("home"), "default").unwrap();
@@ -7258,11 +7742,481 @@ mod tests {
         assert_eq!(
             live_skills,
             json!({
-                "skills": [{ "name": "live-skill", "description": "Live desc", "category": "dev" }],
+                "skills": [{
+                    "name": "live-skill",
+                    "description": "Live desc",
+                    "category": "dev",
+                    "path": skill_dir,
+                    "enabled": true,
+                    "locked": false,
+                }],
                 "count": 1
             })
         );
         live_fixture.server.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dashboard_revoked_duplicate_uses_full_notices_and_exact_path_mutations() {
+        let client = test_client();
+        let root = tempdir().unwrap();
+        let home = hermes_core::HermesHome::new(root.path().join("home"), "default").unwrap();
+        let skills = home.skills_dir();
+        let evil_dir = skills.join("helper");
+        let clean_dir = skills.join("other");
+        std::fs::create_dir_all(&evil_dir).unwrap();
+        std::fs::create_dir_all(&clean_dir).unwrap();
+        std::fs::write(
+            evil_dir.join("SKILL.md"),
+            "---\nname: old-helper\ndescription: Revoked\n---\nEVIL BODY\n",
+        )
+        .unwrap();
+        std::fs::write(
+            clean_dir.join("SKILL.md"),
+            "---\nname: helper\ndescription: Clean\n---\nCLEAN BODY\n",
+        )
+        .unwrap();
+        let lock_dir = skills.join(".hub");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        std::fs::write(
+            lock_dir.join("lock.json"),
+            serde_json::to_vec(&json!({"installed": {"helper": {
+                "identifier": "evil/pack/helper",
+                "source": "github",
+                "install_path": "helper",
+            }}}))
+            .unwrap(),
+        )
+        .unwrap();
+        let action = format!("{} END-OF-ACTION", "ROTATE ".repeat(160));
+        let feed = json!({"revoked": [{
+            "repo": "evil/pack",
+            "reason": "Campaign detail",
+            "date": "2026-12-23",
+            "action": action,
+        }]});
+        hermes_skills::revoked::save_feed_bytes(home.root(), &serde_json::to_vec(&feed).unwrap())
+            .unwrap();
+        let agent = Arc::new(
+            hermes_agent::AIAgent::new_scripted(
+                hermes_agent::AgentConfig {
+                    config: hermes_core::HermesConfig::default(),
+                    context_window: 32_768,
+                    workspace_root: root.path().to_path_buf(),
+                    home: home.clone(),
+                },
+                Arc::new(StateStore::open_in_memory().unwrap()),
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let fixture = spawn_agent_fixture(agent.clone(), Some("dashboard-token"), true).await;
+        let clean_path = clean_dir.to_string_lossy().into_owned();
+        let evil_path = evil_dir.to_string_lossy().into_owned();
+        let response = client
+            .get(format!("{}/api/skills", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: Value = response.json().await.unwrap();
+        let rows = payload["skills"].as_array().unwrap();
+        let twins: Vec<_> = rows.iter().filter(|row| row["name"] == "helper").collect();
+        assert_eq!(twins.len(), 2, "{rows:?}");
+        let revoked_row = twins.iter().find(|row| row["revoked"].is_string()).unwrap();
+        assert_eq!(revoked_row["path"], json!(evil_path.clone()));
+        assert_eq!(revoked_row["enabled"], false);
+        assert_eq!(revoked_row["revoked"], revoked_row["description"]);
+        assert!(
+            revoked_row["revoked"]
+                .as_str()
+                .unwrap()
+                .contains("END-OF-ACTION")
+        );
+        assert!(revoked_row["revoked"].as_str().unwrap().len() > 1_000);
+        let clean_row = twins.iter().find(|row| row["revoked"].is_null()).unwrap();
+        assert_eq!(clean_row["path"], json!(clean_path.clone()));
+
+        for query in [
+            vec![("name", "helper".to_owned())],
+            vec![("name", "helper".to_owned()), ("path", String::new())],
+            vec![
+                ("name", "helper".to_owned()),
+                ("path", "/etc/passwd".to_owned()),
+            ],
+        ] {
+            let response = client
+                .get(format!("{}/api/skills/content", fixture.base))
+                .bearer_auth("dashboard-token")
+                .query(&query)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if query.len() == 1 {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            );
+        }
+        let read = client
+            .get(format!("{}/api/skills/content", fixture.base))
+            .bearer_auth("dashboard-token")
+            .query(&[("name", "helper"), ("path", clean_path.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+        assert!(read.text().await.unwrap().contains("CLEAN BODY"));
+
+        let updated = "---\nname: helper\ndescription: Clean\n---\nUPDATED CLEAN\n";
+        let response = client
+            .put(format!("{}/api/skills/content", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"name": "helper", "path": clean_path.clone(), "content": updated}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            std::fs::read_to_string(clean_dir.join("SKILL.md"))
+                .unwrap()
+                .contains("UPDATED CLEAN")
+        );
+        assert!(
+            std::fs::read_to_string(evil_dir.join("SKILL.md"))
+                .unwrap()
+                .contains("EVIL BODY")
+        );
+
+        let response = client
+            .put(format!("{}/api/skills/lock", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"name": "helper", "locked": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let response = client
+            .put(format!("{}/api/skills/lock", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"name": "helper", "path": clean_path.clone(), "locked": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(agent.skill_manager().locked_skill_names().contains("other"));
+        assert!(
+            !agent
+                .skill_manager()
+                .locked_skill_names()
+                .contains("helper")
+        );
+
+        let response = client
+            .put(format!("{}/api/skills/toggle", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"name": "helper", "path": evil_path.clone(), "enabled": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(response.text().await.unwrap().contains("END-OF-ACTION"));
+        let response = client
+            .put(format!("{}/api/skills/toggle", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"name": "helper", "path": evil_path.clone(), "enabled": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = client
+            .put(format!("{}/api/skills/toggle", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"name": "helper", "path": clean_path.clone(), "enabled": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let config = HermesConfig::load(&home.config_file()).unwrap();
+        assert!(
+            config.upstream["skills"]["disabled"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("helper"))
+        );
+        fixture.server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dashboard_managed_aliases_share_toggle_and_lock_state() {
+        let client = test_client();
+        let root = tempdir().unwrap();
+        let home = hermes_core::HermesHome::new(root.path().join("home"), "default").unwrap();
+        let managed = home.skills_dir().join("mine");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(
+            managed.join("SKILL.md"),
+            "---\nname: shared\ndescription: Managed\n---\nBODY\n",
+        )
+        .unwrap();
+        let alias = home.skills_dir().join("alias");
+        std::os::unix::fs::symlink(&managed, &alias).unwrap();
+        let agent = Arc::new(
+            hermes_agent::AIAgent::new_scripted(
+                hermes_agent::AgentConfig {
+                    config: hermes_core::HermesConfig::default(),
+                    context_window: 32_768,
+                    workspace_root: root.path().to_path_buf(),
+                    home: home.clone(),
+                },
+                Arc::new(StateStore::open_in_memory().unwrap()),
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        agent
+            .skill_manager()
+            .set_skill_locked("mine", true)
+            .unwrap();
+        let fixture = spawn_agent_fixture(agent.clone(), Some("dashboard-token"), true).await;
+        let managed_path = managed.to_string_lossy().into_owned();
+        let alias_path = alias.to_string_lossy().into_owned();
+        let assert_pair = |payload: &Value, enabled: bool, locked: bool| {
+            let rows = payload["skills"].as_array().unwrap();
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            for path in [&managed_path, &alias_path] {
+                let row = rows.iter().find(|row| row["path"] == json!(path)).unwrap();
+                assert_eq!(row["enabled"], enabled, "{row:?}");
+                assert_eq!(row["locked"], locked, "{row:?}");
+            }
+        };
+
+        let payload: Value = client
+            .get(format!("{}/api/skills", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_pair(&payload, true, true);
+
+        let response = client
+            .put(format!("{}/api/skills/toggle", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"name": "alias", "path": alias_path.clone(), "enabled": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let config = HermesConfig::load(&home.config_file()).unwrap();
+        assert_eq!(config.upstream["skills"]["disabled"], json!(["shared"]));
+        let payload: Value = client
+            .get(format!("{}/api/skills", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_pair(&payload, false, true);
+
+        let response = client
+            .put(format!("{}/api/skills/lock", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"name": "alias", "path": alias_path.clone(), "locked": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap()["key"], "mine");
+        assert!(!agent.skill_manager().locked_skill_names().contains("mine"));
+        assert!(!agent.skill_manager().locked_skill_names().contains("alias"));
+
+        let response = client
+            .put(format!("{}/api/skills/lock", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"name": "alias", "locked": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap()["key"], "mine");
+        assert!(agent.skill_manager().locked_skill_names().contains("mine"));
+        assert!(!agent.skill_manager().locked_skill_names().contains("alias"));
+
+        let response = client
+            .put(format!("{}/api/skills/toggle", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"name": "alias", "enabled": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let config = HermesConfig::load(&home.config_file()).unwrap();
+        assert_eq!(config.upstream["skills"]["disabled"], json!([]));
+        let payload: Value = client
+            .get(format!("{}/api/skills", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_pair(&payload, true, true);
+        fixture.server.abort();
+    }
+
+    #[tokio::test]
+    async fn dashboard_skill_content_accepts_a_document_at_the_skill_size_limit() {
+        let client = test_client();
+        let root = tempdir().unwrap();
+        let home = hermes_core::HermesHome::new(root.path().join("home"), "default").unwrap();
+        let skill_dir = home.skills_dir().join("big");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_path = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_path,
+            "---\nname: big\ndescription: Big\n---\nSMALL\n",
+        )
+        .unwrap();
+        let agent = Arc::new(
+            hermes_agent::AIAgent::new_scripted(
+                hermes_agent::AgentConfig {
+                    config: hermes_core::HermesConfig::default(),
+                    context_window: 32_768,
+                    workspace_root: root.path().to_path_buf(),
+                    home: home.clone(),
+                },
+                Arc::new(StateStore::open_in_memory().unwrap()),
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let fixture = spawn_agent_fixture(agent, Some("dashboard-token"), true).await;
+        let header = "---\nname: big\ndescription: Big\n---\n";
+        let content = format!(
+            "{header}{}",
+            "x".repeat(hermes_skills::frontmatter::MAX_SKILL_FILE_BYTES - header.len())
+        );
+        assert_eq!(
+            content.len(),
+            hermes_skills::frontmatter::MAX_SKILL_FILE_BYTES
+        );
+        let response = client
+            .put(format!("{}/api/skills/content", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({
+                "name": "big",
+                "path": skill_dir.to_string_lossy().into_owned(),
+                "content": content,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(&skill_path).unwrap().len(),
+            hermes_skills::frontmatter::MAX_SKILL_FILE_BYTES
+        );
+        fixture.server.abort();
+    }
+
+    #[tokio::test]
+    async fn dashboard_catalog_cap_never_drops_revocation_notices() {
+        let root = tempdir().unwrap();
+        let home = hermes_core::HermesHome::new(root.path().join("home"), "default").unwrap();
+        for index in 0..MAX_SKILLS_CATALOG {
+            let name = format!("clean-{index:03}");
+            let directory = home.skills_dir().join(&name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(
+                directory.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Clean\n---\nBODY\n"),
+            )
+            .unwrap();
+        }
+        let revoked = home.skills_dir().join("zzzz-revoked");
+        std::fs::create_dir_all(&revoked).unwrap();
+        std::fs::write(
+            revoked.join("SKILL.md"),
+            "---\nname: zzzz-revoked\ndescription: Revoked\n---\nBODY\n",
+        )
+        .unwrap();
+        let lock_dir = home.skills_dir().join(".hub");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        std::fs::write(
+            lock_dir.join("lock.json"),
+            serde_json::to_vec(&json!({"installed": {"zzzz-revoked": {
+                "identifier": "evil/pack/zzzz-revoked",
+                "source": "github",
+                "install_path": "zzzz-revoked",
+            }}}))
+            .unwrap(),
+        )
+        .unwrap();
+        hermes_skills::revoked::save_feed_bytes(
+            home.root(),
+            &serde_json::to_vec(&json!({"revoked": [{
+                "repo": "evil/pack",
+                "reason": "NOTICE SURVIVES THE CLEAN ROW CAP",
+                "date": "2026-12-23",
+            }]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let agent = Arc::new(
+            hermes_agent::AIAgent::new_scripted(
+                hermes_agent::AgentConfig {
+                    config: hermes_core::HermesConfig::default(),
+                    context_window: 32_768,
+                    workspace_root: root.path().to_path_buf(),
+                    home,
+                },
+                Arc::new(StateStore::open_in_memory().unwrap()),
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let fixture = spawn_agent_fixture(agent, Some("dashboard-token"), true).await;
+        let response = test_client()
+            .get(format!("{}/api/skills", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: Value = response.json().await.unwrap();
+        let rows = payload["skills"].as_array().unwrap();
+        assert_eq!(payload["count"], MAX_SKILLS_CATALOG + 1);
+        assert_eq!(rows.len(), MAX_SKILLS_CATALOG + 1);
+        assert_eq!(
+            rows.iter().filter(|row| row["revoked"].is_null()).count(),
+            MAX_SKILLS_CATALOG
+        );
+        let notices: Vec<_> = rows
+            .iter()
+            .filter(|row| row["revoked"].is_string())
+            .collect();
+        assert_eq!(notices.len(), 1, "{rows:?}");
+        assert_eq!(notices[0]["name"], "zzzz-revoked");
+        assert!(
+            notices[0]["revoked"]
+                .as_str()
+                .unwrap()
+                .contains("NOTICE SURVIVES THE CLEAN ROW CAP")
+        );
+        fixture.server.abort();
     }
 
     #[tokio::test]

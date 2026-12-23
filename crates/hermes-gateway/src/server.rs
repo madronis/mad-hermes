@@ -2966,6 +2966,11 @@ pub(crate) trait GatewayAgent: Send + Sync {
         Vec::new()
     }
 
+    /// Access the live registry for backends that support management views.
+    fn skill_manager(&self) -> Option<Arc<hermes_skills::SkillManager>> {
+        None
+    }
+
     /// Return sorted `(name, description, category)` skill entries exposed by `GET /v1/skills`.
     ///
     /// Implementations must omit filesystem paths and skill bodies.
@@ -3393,6 +3398,10 @@ impl GatewayAgent for AIAgent {
 
     fn toolset_catalog(&self) -> Vec<(String, Vec<String>)> {
         AIAgent::toolset_catalog(self)
+    }
+
+    fn skill_manager(&self) -> Option<Arc<hermes_skills::SkillManager>> {
+        Some(AIAgent::skill_manager(self))
     }
 
     fn skills_catalog(&self) -> HermesResult<Vec<(String, String, Option<String>)>> {

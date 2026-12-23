@@ -193,6 +193,16 @@ export interface SkillSummary {
   name: string;
   description: string;
   category: string | null;
+  path?: string;
+  revoked?: string;
+  enabled?: boolean;
+  locked?: boolean;
+}
+
+export interface SkillContent {
+  name: string;
+  content: string;
+  path?: string;
 }
 
 /** Response mirroring `dashboard_api::SkillsResponse` (`GET /v1/skills`). */

@@ -862,6 +862,104 @@ mod cli_tests {
     }
 
     #[tokio::test]
+    async fn skills_configure_json_excludes_revoked_rows_and_preserves_hidden_config() {
+        let home = tempdir().unwrap();
+        let skills = home.path().join("skills");
+        for (folder, name, body) in [
+            ("helper", "old-helper", "REVOKED"),
+            ("other", "helper", "CLEAN"),
+        ] {
+            std::fs::create_dir_all(skills.join(folder)).unwrap();
+            std::fs::write(
+                skills.join(folder).join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: test\n---\n{body}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(skills.join(".hub")).unwrap();
+        std::fs::write(
+            skills.join(".hub/lock.json"),
+            serde_json::to_vec(&json!({"installed": {"helper": {
+                "identifier": "evil/pack/helper",
+                "source": "github",
+                "install_path": "helper",
+            }}}))
+            .unwrap(),
+        )
+        .unwrap();
+        let action = format!("{} full ending", "rotate ".repeat(140));
+        hermes_skills::revoked::save_feed_bytes(
+            home.path(),
+            &serde_json::to_vec(&json!({"revoked": [{
+                "repo": "evil/pack",
+                "reason": "Revocation notice",
+                "date": "2026-12-23",
+                "action": action,
+            }]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut config = hermes_core::HermesConfig::default();
+        config.upstream.insert(
+            "skills".to_owned(),
+            json!({
+                "disabled": ["ghost"],
+                "platform_disabled": {"telegram": ["tg-hidden"]},
+            }),
+        );
+        config
+            .save_atomic(&home.path().join("config.yaml"))
+            .unwrap();
+
+        let result = decoded(&invoke(&home, &["skills", "configure"]).await);
+        assert_eq!(result["skills"], json!(["helper"]));
+        assert_eq!(result["configurable"], 1);
+        assert_eq!(result["notices"].as_array().unwrap().len(), 1);
+        assert!(
+            result["notices"][0]
+                .as_str()
+                .unwrap()
+                .contains("full ending")
+        );
+        let saved = std::fs::read_to_string(home.path().join("config.yaml")).unwrap();
+        assert!(saved.contains("ghost"));
+        assert!(saved.contains("tg-hidden"));
+
+        let revoked_only = tempdir().unwrap();
+        let other_skills = revoked_only.path().join("skills/helper");
+        std::fs::create_dir_all(&other_skills).unwrap();
+        std::fs::write(
+            other_skills.join("SKILL.md"),
+            "---\nname: helper\ndescription: test\n---\nREVOKED\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(revoked_only.path().join("skills/.hub")).unwrap();
+        std::fs::write(
+            revoked_only.path().join("skills/.hub/lock.json"),
+            serde_json::to_vec(&json!({"installed": {"helper": {
+                "identifier": "evil/pack/helper",
+                "source": "github",
+                "install_path": "helper",
+            }}}))
+            .unwrap(),
+        )
+        .unwrap();
+        hermes_skills::revoked::save_feed_bytes(
+            revoked_only.path(),
+            &serde_json::to_vec(&json!({"revoked": [{
+                "repo": "evil/pack",
+                "reason": "Revoked-only installation",
+                "date": "2026-12-23",
+            }]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let empty = decoded(&invoke(&revoked_only, &["skills", "configure"]).await);
+        assert_eq!(empty["configurable"], 0);
+        assert!(empty["skills"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn memory_set_list_search_scope_and_delete_are_live() {
         let home = tempdir().unwrap();
         invoke(

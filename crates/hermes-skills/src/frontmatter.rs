@@ -20,7 +20,7 @@ const MAX_AUTHOR_BYTES: usize = 128;
 const MAX_AUTHOR_ITEMS: usize = 16;
 
 /// Maximum encoded size of one `SKILL.md` document.
-pub(crate) const MAX_SKILL_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_SKILL_FILE_BYTES: usize = 256 * 1024;
 /// Maximum size of the YAML frontmatter block passed to the YAML parser.
 pub(crate) const MAX_FRONTMATTER_BYTES: usize = 16 * 1024;
 /// Maximum number and encoded sizes of catalog tags.

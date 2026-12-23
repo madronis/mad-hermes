@@ -525,6 +525,8 @@ pub(crate) enum CheckpointsCommand {
 /// Skill lifecycle commands.
 #[derive(Debug, Subcommand)]
 pub(crate) enum SkillsCommand {
+    /// Select enabled skills while keeping revoked rows as notices only.
+    Configure,
     /// List discovered skills.
     List,
     /// Search skill names, descriptions, tags, and triggers.

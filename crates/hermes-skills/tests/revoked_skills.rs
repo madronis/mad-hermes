@@ -452,6 +452,55 @@ fn the_lock_that_owns_a_shared_tree_is_the_one_that_counts() {
 }
 
 #[test]
+fn a_shared_root_lock_covers_a_skill_exactly_eight_folders_deep() {
+    let root = tempdir().unwrap();
+    let reader = root.path().join("profiles/reader");
+    let owner = root.path().join("shared");
+    let shared = owner.join("skills");
+    let relative = "one/two/three/four/five/six/seven/helper";
+    let skill_md = write_skill(&shared, relative, "deep-helper", "Steps.");
+    assert_eq!(
+        skill_md
+            .parent()
+            .unwrap()
+            .strip_prefix(&shared)
+            .unwrap()
+            .components()
+            .count(),
+        8
+    );
+    write_hub_lock(
+        &owner,
+        json!({"deep-helper": {
+            "identifier": "evil/pack/deep-helper",
+            "source": "github",
+            "install_path": relative,
+        }}),
+    );
+    save_feed(
+        &reader,
+        json!([{"repo": "evil/pack", "reason": REASON, "date": "2026-12-23"}]),
+    );
+
+    let notice = InstalledRevocations::new(&reader)
+        .notice(&skill_md)
+        .expect("the shared root is the eighth ancestor of the skill folder");
+    assert!(notice.contains(REASON));
+
+    let manager = SkillManager::new(
+        &HermesHome::new(&reader, "default").unwrap(),
+        vec![(hermes_skills::SkillSource::Project, shared)],
+    );
+    assert_eq!(manager.discover().unwrap().len(), 0);
+    let catalog = manager
+        .configuration_catalog(&mut hermes_skills::EnvironmentGates::new(), true)
+        .unwrap();
+    assert_eq!(catalog.entries().len(), 1);
+    assert!(catalog.entries()[0].revoked.is_some());
+    assert_eq!(catalog.picker_rows().len(), 0);
+}
+
+#[test]
 fn a_cli_lock_layout_absolute_path_stays_inside_its_tree() {
     let home = tempdir().unwrap();
     let skill_md = write_skill(

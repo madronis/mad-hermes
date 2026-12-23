@@ -45,6 +45,7 @@ import {
   type RpcResponse,
   type SessionMetadata,
   type SetSessionModelResponse,
+  type SkillContent,
   type SkillSummary,
   type SkillsResponse,
   type TokenUsage,
@@ -548,7 +549,15 @@ export function normalizeSkillSummary(value: unknown): SkillSummary {
     name: asString(rec.name),
     description: asString(rec.description),
     category: asNullableString(rec.category),
+    path: typeof rec.path === "string" ? rec.path : undefined,
+    revoked: typeof rec.revoked === "string" ? rec.revoked : undefined,
+    enabled: typeof rec.enabled === "boolean" ? rec.enabled : undefined,
+    locked: typeof rec.locked === "boolean" ? rec.locked : undefined,
   };
+}
+
+export function selectableSkills(skills: readonly SkillSummary[]): SkillSummary[] {
+  return skills.filter((skill) => !skill.revoked);
 }
 
 export function normalizeToolsetSummary(value: unknown): ToolsetSummary {
@@ -1815,20 +1824,94 @@ export class HermesGatewayClient {
         typeof entry.name !== "string" ||
         entry.name.trim().length === 0 ||
         typeof entry.description !== "string" ||
-        (entry.category !== null && typeof entry.category !== "string")
+        (entry.category !== null && typeof entry.category !== "string") ||
+        (entry.path !== undefined && typeof entry.path !== "string") ||
+        (entry.revoked !== undefined && typeof entry.revoked !== "string") ||
+        (entry.enabled !== undefined && typeof entry.enabled !== "boolean") ||
+        (entry.locked !== undefined && typeof entry.locked !== "boolean")
       ) {
         throw new GatewayApiError(response.status, "Invalid skills response");
       }
-      skills.push({
-        name: entry.name,
-        description: entry.description,
-        category: entry.category,
-      });
+      skills.push(normalizeSkillSummary(entry));
     }
     return {
       skills,
       count: rec.count,
     };
+  }
+
+  async getSkillContent(
+    name: string,
+    path?: string,
+    signal?: AbortSignal,
+  ): Promise<SkillContent> {
+    const query = new URLSearchParams({ name });
+    if (path !== undefined) {
+      query.set("path", path);
+    }
+    const response = await this.#fetchRest("GET", `/api/skills/content?${query.toString()}`, {
+      signal,
+    });
+    const rec = await this.#readJsonRecord(response, "skill content");
+    if (
+      typeof rec.name !== "string" ||
+      typeof rec.content !== "string" ||
+      (rec.path !== undefined && typeof rec.path !== "string")
+    ) {
+      throw new GatewayApiError(response.status, "Invalid skill content response");
+    }
+    return rec as unknown as SkillContent;
+  }
+
+  async updateSkillContent(
+    name: string,
+    content: string,
+    path?: string,
+    signal?: AbortSignal,
+  ): Promise<{ success: boolean; name?: string; path?: string }> {
+    const response = await this.#fetchRest("PUT", "/api/skills/content", {
+      body: { name, content, path },
+      signal,
+    });
+    const rec = await this.#readJsonRecord(response, "update skill content");
+    if (rec.success !== true) {
+      throw new GatewayApiError(response.status, "Invalid update skill response");
+    }
+    return rec as unknown as { success: boolean; name?: string; path?: string };
+  }
+
+  async toggleSkill(
+    name: string,
+    enabled: boolean,
+    path?: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; name: string; enabled: boolean }> {
+    const response = await this.#fetchRest("PUT", "/api/skills/toggle", {
+      body: { name, enabled, path },
+      signal,
+    });
+    const rec = await this.#readJsonRecord(response, "toggle skill");
+    if (rec.ok !== true || typeof rec.name !== "string" || typeof rec.enabled !== "boolean") {
+      throw new GatewayApiError(response.status, "Invalid toggle skill response");
+    }
+    return rec as unknown as { ok: boolean; name: string; enabled: boolean };
+  }
+
+  async lockSkill(
+    name: string,
+    locked: boolean,
+    path?: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; name: string; locked: boolean }> {
+    const response = await this.#fetchRest("PUT", "/api/skills/lock", {
+      body: { name, locked, path },
+      signal,
+    });
+    const rec = await this.#readJsonRecord(response, "lock skill");
+    if (rec.ok !== true || typeof rec.name !== "string" || typeof rec.locked !== "boolean") {
+      throw new GatewayApiError(response.status, "Invalid lock skill response");
+    }
+    return rec as unknown as { ok: boolean; name: string; locked: boolean };
   }
 
   async createJob(body: CreateJobRequest, signal?: AbortSignal): Promise<CronJobRecord> {
