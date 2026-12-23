@@ -79,6 +79,7 @@ const COMPACT_BUSY_NOTICE: &str = "Cannot compact while a turn is active. Use /s
 const UNDO_BUSY_NOTICE: &str = "Session is busy. Use /stop first.";
 const PLAN_BUSY_NOTICE: &str = "Cannot change plan mode while a turn is active. Use /stop first.";
 const PLAN_USAGE: &str = "Usage: /plan [on|off|status]";
+const PLAN_OWNER_REQUIRED: &str = "Only gateway admins in private chats may change plan mode.";
 const MAX_OFFSET_FILE_BYTES: u64 = 64;
 const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
 const MAX_OFFSET_LOCK_RETRIES: usize = 3;
@@ -2645,7 +2646,7 @@ impl TelegramPoller {
                 }
                 "plan" => {
                     return self
-                        .handle_plan_command(&session_id, argument, chat_id, thread)
+                        .handle_plan_command(message, &session_id, argument, chat_id, thread)
                         .await;
                 }
                 "approvals" => {
@@ -3432,6 +3433,7 @@ impl TelegramPoller {
 
     async fn handle_plan_command(
         &self,
+        message: &TelegramIncomingMessage,
         session_id: &SessionId,
         argument: &str,
         chat_id: &str,
@@ -3454,8 +3456,12 @@ impl TelegramPoller {
                 }
             }
             PlanCommandArg::On | PlanCommandArg::Off => {
-                let enabled = matches!(arg, PlanCommandArg::On);
-                self.toggle_plan_mode(enabled, session_id)
+                if self.is_private_owner_chat(message) {
+                    let enabled = matches!(arg, PlanCommandArg::On);
+                    self.toggle_plan_mode(enabled, session_id)
+                } else {
+                    PLAN_OWNER_REQUIRED
+                }
             }
         };
         self.adapter
@@ -10741,8 +10747,11 @@ mod tests {
     async fn compact_serializes_concurrent_turn_honors_stop_and_external_controls() {
         let agent = Arc::new(SessionControlAgent::default());
         agent.plan_configured.store(true, Ordering::Release);
-        let fixture =
+        let mut fixture =
             Fixture::with_agent("42,43", "", Arc::clone(&agent) as Arc<dyn GatewayAgent>).await;
+        // `/plan` toggles require a private owner chat, and ownership fails
+        // closed without a live config path even for statically allowed users.
+        install_config(&mut fixture, "gateway:\n  allow_admin_from: ['42', '43']\n");
         seed_telegram_session(&fixture.store, 42);
 
         // While /compact is awaiting, a new turn waits behind chat_lock and /plan on is blocked.
@@ -10875,8 +10884,12 @@ mod tests {
     #[tokio::test]
     async fn plan_command_handles_status_toggle_and_validation() {
         let agent = Arc::new(SessionControlAgent::default());
-        let fixture =
+        let mut fixture =
             Fixture::with_agent("42,43", "", Arc::clone(&agent) as Arc<dyn GatewayAgent>).await;
+        // The toggle cases below are sent from the statically allowed admin 42
+        // in a private chat; wire the live config so the owner check can confirm
+        // that instead of failing closed on a missing config path.
+        install_config(&mut fixture, "gateway:\n  allow_admin_from: ['42']\n");
         let coordinator = Arc::new(SessionTurnCoordinator::new());
         let poller = Arc::new(
             TelegramPoller::new_for_test(
@@ -10940,8 +10953,12 @@ mod tests {
     async fn plan_command_guards_active_turns_across_chats_and_redacts_errors() {
         let agent = Arc::new(SessionControlAgent::default());
         agent.plan_configured.store(true, Ordering::Release);
-        let fixture =
+        let mut fixture =
             Fixture::with_agent("42,43", "", Arc::clone(&agent) as Arc<dyn GatewayAgent>).await;
+        // Chat 42 and chat 43 are both statically allowed; give the owner check
+        // a live admin allowlist so these private-chat toggles reach the busy
+        // guard being tested instead of being rejected as unauthorized.
+        install_config(&mut fixture, "gateway:\n  allow_admin_from: ['42', '43']\n");
         let coordinator = Arc::new(SessionTurnCoordinator::new());
         let poller = Arc::new(
             TelegramPoller::new_for_test(
@@ -11052,8 +11069,12 @@ mod tests {
     async fn plan_command_blocks_other_session_turns_on_controls_and_coordinator() {
         let agent = Arc::new(SessionControlAgent::default());
         agent.plan_configured.store(true, Ordering::Release);
-        let fixture =
+        let mut fixture =
             Fixture::with_agent("42,43", "", Arc::clone(&agent) as Arc<dyn GatewayAgent>).await;
+        // The toggles below come from statically allowed admin 42 in a private
+        // chat; wire a live admin allowlist so ownership is confirmed rather
+        // than failing closed on a missing config path.
+        install_config(&mut fixture, "gateway:\n  allow_admin_from: ['42']\n");
         let coordinator = Arc::new(SessionTurnCoordinator::new());
         let controls = Arc::new(TurnControls::default());
         let poller = Arc::new(
@@ -11134,6 +11155,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_command_allows_paired_non_admin_reads_but_rejects_toggles() {
+        let agent = Arc::new(SessionControlAgent::default());
+        agent.plan_configured.store(true, Ordering::Release);
+        let mut fixture =
+            Fixture::with_agent("", "", Arc::clone(&agent) as Arc<dyn GatewayAgent>).await;
+        install_config(&mut fixture, "gateway:\n  allow_admin_from: []\n");
+        let code = fixture.pairing.lock().unwrap().issue_code().unwrap();
+        fixture
+            .pairing
+            .lock()
+            .unwrap()
+            .pair("telegram", "42", &code)
+            .unwrap();
+        assert!(fixture.poller.is_authorized("42"));
+        assert!(
+            !fixture
+                .poller
+                .is_private_owner_chat(update(0, 42, 42, "/plan").message.as_ref().unwrap())
+        );
+        seed_telegram_session(&fixture.store, 42);
+
+        for (id, text) in [(1, "/plan"), (2, "/plan status")] {
+            fixture
+                .poller
+                .process_update(&update(id, 42, 42, text))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            fixture.api.sent_texts(),
+            vec![
+                "Plan mode is OFF (standard).",
+                "Plan mode is OFF (standard).",
+            ]
+        );
+
+        fixture.api.calls.lock().unwrap().clear();
+        for (id, text) in [(3, "/plan on"), (4, "/plan off")] {
+            fixture
+                .poller
+                .process_update(&update(id, 42, 42, text))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            fixture.api.sent_texts(),
+            vec![PLAN_OWNER_REQUIRED, PLAN_OWNER_REQUIRED]
+        );
+        assert_eq!(agent.set_plan_calls.load(Ordering::SeqCst), 0);
+        assert!(!agent.plan_mode_enabled());
+    }
+
+    #[tokio::test]
+    async fn plan_command_rejects_admin_toggle_in_group_chat() {
+        let agent = Arc::new(SessionControlAgent::default());
+        agent.plan_configured.store(true, Ordering::Release);
+        let mut fixture =
+            Fixture::with_agent("42", "", Arc::clone(&agent) as Arc<dyn GatewayAgent>).await;
+        install_config(&mut fixture, "gateway:\n  allow_admin_from: ['42']\n");
+        Arc::get_mut(&mut fixture.poller)
+            .unwrap()
+            .config
+            .private_only = false;
+
+        for (id, text) in [(1, "/plan on"), (2, "/plan off"), (3, "/plan status")] {
+            fixture
+                .poller
+                .process_update(&group_update(id, 42, -100, text))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            fixture.api.sent_texts(),
+            vec![
+                PLAN_OWNER_REQUIRED,
+                PLAN_OWNER_REQUIRED,
+                "Plan mode is OFF (standard).",
+            ]
+        );
+        assert_eq!(agent.set_plan_calls.load(Ordering::SeqCst), 0);
+        assert!(!agent.plan_mode_enabled());
+    }
+
+    #[tokio::test]
+    async fn plan_command_allows_admin_private_toggle() {
+        let agent = Arc::new(SessionControlAgent::default());
+        agent.plan_configured.store(true, Ordering::Release);
+        let mut fixture =
+            Fixture::with_agent("42", "", Arc::clone(&agent) as Arc<dyn GatewayAgent>).await;
+        install_config(&mut fixture, "gateway:\n  allow_admin_from: ['42']\n");
+        seed_telegram_session(&fixture.store, 42);
+
+        fixture
+            .poller
+            .process_update(&update(1, 42, 42, "/plan on"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.api.sent_texts(),
+            vec!["Plan mode is now ON (read-only; applies to all sessions on this agent)."]
+        );
+        assert!(agent.plan_mode_enabled());
+        assert_eq!(agent.set_plan_calls.load(Ordering::SeqCst), 1);
+
+        fixture.api.calls.lock().unwrap().clear();
+        fixture
+            .poller
+            .process_update(&update(2, 42, 42, "/plan off"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.api.sent_texts(),
+            vec!["Plan mode is now OFF (standard; applies to all sessions on this agent)."]
+        );
+        assert!(!agent.plan_mode_enabled());
+        assert_eq!(agent.set_plan_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn session_commands_support_bot_mention_thread_id_and_routing() {
         let agent = Arc::new(SessionControlAgent::default());
         agent.plan_configured.store(true, Ordering::Release);
@@ -11147,8 +11287,11 @@ mod tests {
                 after_messages: 5,
             }));
         agent.undo_results.lock().unwrap().push_back(Ok(Some(2)));
-        let fixture =
+        let mut fixture =
             Fixture::with_agent("42", "", Arc::clone(&agent) as Arc<dyn GatewayAgent>).await;
+        // The plan toggle in this routing test is owner-only, so the fixture
+        // needs a live admin allowlist for the private owner check.
+        install_config(&mut fixture, "gateway:\n  allow_admin_from: ['42']\n");
         seed_telegram_session(&fixture.store, 7);
         let config = fixture
             .poller
@@ -11172,6 +11315,11 @@ mod tests {
             msg.message_thread_id = Some(99);
             u
         };
+        let threaded_private = |id: i64, text: &str| {
+            let mut u = update(id, 42, 42, text);
+            u.message.as_mut().unwrap().message_thread_id = Some(99);
+            u
+        };
 
         assert!(poller.is_session_action_update(&threaded(1, "/compact@mybot")));
         assert!(poller.is_session_action_update(&threaded(2, "/undo@mybot")));
@@ -11193,13 +11341,15 @@ mod tests {
         assert_eq!(fixture.api.sent_texts().len(), 0);
         assert_eq!(agent.compact_calls.load(Ordering::SeqCst), 0);
 
-        for (id, text) in [
-            (12, "/compact@mybot"),
-            (13, "/undo@MyBot"),
-            (14, "/plan@mybot on"),
-        ] {
+        for (id, text) in [(12, "/compact@mybot"), (13, "/undo@MyBot")] {
             poller.process_update(&threaded(id, text)).await.unwrap();
         }
+        // `/plan on` is a gateway-owner operation, so exercise it from the
+        // admin's private chat while still checking threaded replies.
+        poller
+            .process_update(&threaded_private(14, "/plan@mybot on"))
+            .await
+            .unwrap();
         assert_eq!(
             fixture.api.sent_texts(),
             vec![
@@ -11349,16 +11499,24 @@ mod tests {
         assert_eq!(approval_ack(ApprovalChoice::Deny), "Denied.");
     }
 
-    /// A fixture whose poller reads `privacy.private_account_usage` from a real
-    /// config file under its temp directory, with group chats admitted.
-    async fn gated_fixture(config_text: &str) -> Fixture {
-        let mut fixture = Fixture::new("42", "").await;
+    /// Point the fixture's poller at a live config file under its temp
+    /// directory. Admin-gated commands fail closed without a readable config
+    /// path, so tests that exercise them must wire one even when the sender is
+    /// statically allowed.
+    fn install_config(fixture: &mut Fixture, config_text: &str) {
         let config_path = fixture.directory.path().join("config.yaml");
         std::fs::write(&config_path, config_text).unwrap();
         Arc::get_mut(&mut fixture.poller)
             .unwrap()
             .config
             .config_path = Some(config_path);
+    }
+
+    /// A fixture whose poller reads `privacy.private_account_usage` from a real
+    /// config file under its temp directory, with group chats admitted.
+    async fn gated_fixture(config_text: &str) -> Fixture {
+        let mut fixture = Fixture::new("42", "").await;
+        install_config(&mut fixture, config_text);
         Arc::get_mut(&mut fixture.poller)
             .unwrap()
             .config

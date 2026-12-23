@@ -2217,6 +2217,39 @@ impl HermesConfig {
         Ok(cfg)
     }
 
+    /// Load an existing, non-empty configuration mapping strictly without
+    /// falling back to [`HermesConfig::default`] for missing, blank, or
+    /// comment-only files.
+    pub fn load_strict(path: &Path) -> HermesResult<Self> {
+        let Some(raw) = crate::paths::read_regular_string_bounded(
+            path,
+            crate::paths::MAX_YAML_FILE_BYTES,
+            "config file",
+        )?
+        else {
+            return Err(HermesError::Config("config file does not exist".to_owned()));
+        };
+        if raw.trim().is_empty() {
+            return Err(HermesError::Config("config file is blank".to_owned()));
+        }
+        crate::yaml::reject_yaml_aliases(&raw)?;
+        let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw)?;
+        let Some(root) = value.as_mapping() else {
+            return Err(HermesError::Config(
+                "config file must contain a YAML mapping".to_owned(),
+            ));
+        };
+        if root.is_empty() {
+            return Err(HermesError::Config(
+                "config file mapping is empty".to_owned(),
+            ));
+        }
+        let seed: HermesConfigSeed = serde_yaml_ng::from_str(&raw)?;
+        let cfg = Self::from_seed(seed)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// Return sorted top-level YAML mapping keys that this build does not consume.
     ///
     /// Empty and comment-only documents return an empty list. The input is

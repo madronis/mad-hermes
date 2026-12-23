@@ -82,7 +82,7 @@ pub fn is_private_owner_sender(
     let Some(config_path) = config_path else {
         return false;
     };
-    let Ok(config) = HermesConfig::load(config_path) else {
+    let Ok(config) = HermesConfig::load_strict(config_path) else {
         return false;
     };
     let admins = &config.gateway.allow_admin_from;
@@ -265,9 +265,24 @@ mod tests {
             false
         ));
 
-        // Pairing-only and broken configurations never imply ownership.
+        // Pairing-only, missing, empty, whitespace-only, comment-only, and
+        // broken configurations never imply ownership.
         assert!(!is_private_owner_sender(None, "telegram", "42", true));
-        std::fs::write(&path, "gateway: [unterminated\n").unwrap();
+        for invalid_yaml in [
+            "gateway: [unterminated\n",
+            "",
+            "   \n\t\n",
+            "# comment only\n",
+            "{}\n",
+            "gateway: 123\n",
+        ] {
+            std::fs::write(&path, invalid_yaml).unwrap();
+            assert!(
+                !is_private_owner_sender(Some(&path), "telegram", "42", true),
+                "must fail closed for {invalid_yaml:?}"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
         assert!(!is_private_owner_sender(
             Some(&path),
             "telegram",
