@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::cronjob_consent::{self, ConsentJob, ScriptSeen, approval_summary, proposal_why};
+use crate::cronjob_consent::{
+    self, ConsentJob, ScriptSeen, approval_summary_with_scripts, proposal_why,
+};
 
 /// Maximum job rows one shared schedule card may list.
 pub const MAX_BATCHED_SCHEDULE_JOBS: usize = 10;
@@ -95,13 +97,17 @@ impl ProposedJob {
         }
     }
 
+    fn summary(&self) -> String {
+        approval_summary_with_scripts(&self.job, &self.scripts_seen)
+    }
+
     /// Redacted row for a shared card.
     #[must_use]
     pub fn row(&self, index: usize, secrets: Option<&SecretScope>) -> ScheduleJobRow {
         ScheduleJobRow::new(
             index,
             Redactor::redact_text(&self.job.name, secrets),
-            Redactor::redact_text(&approval_summary(&self.job), secrets),
+            Redactor::redact_text(&self.summary(), secrets),
         )
     }
 
@@ -531,18 +537,14 @@ pub fn build_batched_card(
         .map(|(index, proposal)| proposal.row(index.saturating_add(1), secrets))
         .collect();
     let mut description = if batch.len() == 1 {
-        format!(
-            "Schedule {}\n{}",
-            approval_summary(&first.job),
-            proposal_why(request)
-        )
+        format!("Schedule {}\n{}", first.summary(), proposal_why(request))
     } else {
         let mut lines = vec![format!("Schedule these {} jobs:", batch.len())];
         for (index, proposal) in batch.iter().enumerate() {
             lines.push(format!(
                 "{}. {}",
                 index.saturating_add(1),
-                approval_summary(&proposal.job)
+                proposal.summary()
             ));
         }
         lines.push(proposal_why(request));
@@ -859,6 +861,8 @@ mod tests {
             key: "script".to_owned(),
             path: "check.py".to_owned(),
             sha256: Some("0".repeat(64)),
+            preview: Some("print(1)\n".to_owned()),
+            more: false,
         }];
         let mut round = TurnProposals::new();
         round
@@ -877,6 +881,45 @@ mod tests {
                 .and_then(|seen| seen.sha256.as_deref())
                 .map(str::len),
             Some(64_usize)
+        );
+    }
+
+    #[test]
+    fn proposed_row_keeps_the_preview_hashed_when_the_job_was_captured() {
+        let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let path = directory.path().join("check.py");
+        std::fs::write(&path, "print('before')\n").unwrap_or_else(|error| panic!("write: {error}"));
+        let mut proposed = job("a", "Alpha");
+        proposed.script = Some(path.to_string_lossy().into_owned());
+
+        let proposal = ProposedJob::new(
+            proposed,
+            serde_json::json!({"action": "create"}),
+            Some("in 3h"),
+        );
+        let before = proposal.row(1, None);
+        assert!(
+            before.summary.contains("print('before')"),
+            "{}",
+            before.summary
+        );
+
+        std::fs::write(&path, "print('after')\n").unwrap_or_else(|error| panic!("write: {error}"));
+        let after = proposal.row(1, None);
+        assert_eq!(after, before);
+        assert!(
+            !after.summary.contains("print('after')"),
+            "{}",
+            after.summary
+        );
+        assert_eq!(
+            cronjob_consent::changed_since_card_in(
+                &proposal.job,
+                &proposal.scripts_seen,
+                None,
+                directory.path(),
+            ),
+            Some(cronjob_consent::SCRIPT_CHANGED)
         );
     }
 }
