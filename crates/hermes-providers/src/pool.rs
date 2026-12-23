@@ -154,7 +154,8 @@ pub struct CredentialPoolSummary {
     pub exhausted: usize,
     /// Number of credentials marked permanently dead.
     pub dead: usize,
-    /// Whether the pool has only dead credentials and at least one needs re-authentication.
+    /// Whether every credential is dead, opted out, blank, or holds an expired
+    /// OAuth grant, and at least one dead credential needs re-authentication.
     pub relogin_required: bool,
     /// Whether at least one dead credential requires operator re-authentication.
     pub any_relogin_required: bool,
@@ -462,6 +463,7 @@ impl CredentialEntry {
         !self.dead
             && !self.opted_out
             && !self.key.trim().is_empty()
+            && !self.oauth_expired_at(now.unix_timestamp())
             && self
                 .cooldown_until
                 .as_ref()
@@ -522,15 +524,16 @@ impl CredentialPool {
     /// Returns the next usable endpoint-unconstrained credential in round-robin order.
     ///
     /// Keys whose cooldown has elapsed become eligible again automatically. Dead
-    /// credentials are never returned. Returns `None` when the pool is empty, every
-    /// key is cooling down, or every key is dead.
+    /// credentials and expired OAuth grants are never returned. Returns `None` when
+    /// the pool is empty, every key is cooling down, or every key is dead or
+    /// expired.
     pub fn next_key(&self) -> Option<Zeroizing<String>> {
         self.next_key_inner(None, &[])
     }
 
     /// Returns the next usable credential that serves `session_endpoint`.
     ///
-    /// Dead credentials are never returned.
+    /// Dead credentials and expired OAuth grants are never returned.
     pub fn next_key_for_endpoint(&self, session_endpoint: &str) -> Option<Zeroizing<String>> {
         self.next_key_inner(Some(session_endpoint), &[])
     }
@@ -607,10 +610,11 @@ impl CredentialPool {
     ///
     /// This mirrors the optimistic API-key fallback path: the cursor row is
     /// tried first, followed by the remaining rows. Dead rows, opted-out rows,
-    /// and blank values are skipped. A cooling-down row is still returned
-    /// because API-key fallback selection does not treat a rate limit as a
-    /// signed-out credential; callers that need a request-ready key should use
-    /// [`Self::next_key`] instead.
+    /// blank values, and rows using a non-API-key authentication scheme (OAuth
+    /// grants and bearer tokens) are skipped. A cooling-down row is still
+    /// returned because API-key fallback selection does not treat a rate limit
+    /// as a signed-out credential; callers that need a request-ready key should
+    /// use [`Self::next_key`] instead.
     #[must_use]
     pub fn api_key_candidates(&self) -> Vec<Zeroizing<String>> {
         let state = self.lock_state();
@@ -621,7 +625,11 @@ impl CredentialPool {
             let Some(entry) = state.entries.get(index) else {
                 continue;
             };
-            if entry.dead || entry.opted_out || entry.key.trim().is_empty() {
+            if entry.dead
+                || entry.opted_out
+                || entry.key.trim().is_empty()
+                || entry.auth_type != CredentialAuthType::ApiKey
+            {
                 continue;
             }
             candidates.push(Zeroizing::new(entry.key.as_str().to_owned()));
@@ -667,6 +675,7 @@ impl CredentialPool {
     ) -> Option<Zeroizing<String>> {
         let mut state = self.lock_state();
         let now = OffsetDateTime::now_utc();
+        let now_epoch_secs = now.unix_timestamp();
         let key_count = state.entries.len();
 
         for offset in 0..key_count {
@@ -682,6 +691,7 @@ impl CredentialPool {
                 || entry.key.trim().is_empty()
                 || endpoint_mismatch
                 || excluded
+                || entry.oauth_expired_at(now_epoch_secs)
             {
                 continue;
             }
@@ -707,9 +717,9 @@ impl CredentialPool {
     /// Whether a long first HTTP 429 should rotate early instead of retrying the failed key.
     ///
     /// A distinct sibling must have a nonblank secret, differ from the failed key, serve the
-    /// session endpoint, remain opted in and alive, and have no active cooldown. The sibling
-    /// snapshot is strictly read-only: it never advances the cursor, clears cooldowns, refreshes
-    /// credentials, or persists authentication state.
+    /// session endpoint, remain opted in and alive, hold no expired OAuth grant, and have no
+    /// active cooldown. The sibling snapshot is strictly read-only: it never advances the
+    /// cursor, clears cooldowns, refreshes credentials, or persists authentication state.
     pub fn should_rotate_first_429(
         &self,
         failed_key: &str,
@@ -751,13 +761,13 @@ impl CredentialPool {
         }
     }
 
-    /// Returns the shortest remaining cooldown among eligible, non-dead credentials
-    /// serving `session_endpoint`.
+    /// Returns the shortest remaining cooldown among eligible, non-dead, unexpired
+    /// credentials serving `session_endpoint`.
     pub(crate) fn next_cooldown_remaining(&self, session_endpoint: &str) -> Option<Duration> {
         self.next_cooldown_remaining_excluding(session_endpoint, &[])
     }
 
-    /// Returns the shortest remaining cooldown among eligible, non-dead
+    /// Returns the shortest remaining cooldown among eligible, non-dead, unexpired
     /// credentials serving `session_endpoint` while skipping `excluded_keys`.
     pub(crate) fn next_cooldown_remaining_excluding(
         &self,
@@ -766,6 +776,7 @@ impl CredentialPool {
     ) -> Option<Duration> {
         let state = self.lock_state();
         let now = OffsetDateTime::now_utc();
+        let now_epoch_secs = now.unix_timestamp();
         state
             .entries
             .iter()
@@ -773,6 +784,7 @@ impl CredentialPool {
                 !entry.dead
                     && !entry.opted_out
                     && !entry.key.trim().is_empty()
+                    && !entry.oauth_expired_at(now_epoch_secs)
                     && entry.serves_endpoint(session_endpoint)
                     && !excluded_keys.contains(&entry.key.as_str())
             })
@@ -973,12 +985,15 @@ impl CredentialPool {
     /// Returns aggregate health counts evaluated at wall-clock time `now`.
     fn summary_at_utc(&self, now: OffsetDateTime) -> CredentialPoolSummary {
         let state = self.lock_state();
+        let now_epoch_secs = now.unix_timestamp();
         let mut summary = CredentialPoolSummary {
             total: state.entries.len(),
             ..CredentialPoolSummary::default()
         };
+        let mut any_usable_or_exhausted = false;
         for entry in &state.entries {
-            match entry.state_at(now) {
+            let entry_state = entry.state_at(now);
+            match entry_state {
                 CredentialState::Active => summary.active = summary.active.saturating_add(1),
                 CredentialState::Exhausted => {
                     summary.exhausted = summary.exhausted.saturating_add(1);
@@ -994,11 +1009,20 @@ impl CredentialPool {
                     }
                 }
             }
+            // The state buckets stay backward compatible: an opted-out, blank,
+            // or expired OAuth row can still count as Active or Exhausted even
+            // though it can never serve a request, so it must not suppress the
+            // re-login signal.
+            if entry_state != CredentialState::Dead
+                && !entry.opted_out
+                && !entry.key.trim().is_empty()
+                && !entry.oauth_expired_at(now_epoch_secs)
+            {
+                any_usable_or_exhausted = true;
+            }
         }
-        summary.relogin_required = summary.total > 0
-            && summary.active == 0
-            && summary.exhausted == 0
-            && summary.any_relogin_required;
+        summary.relogin_required =
+            summary.total > 0 && !any_usable_or_exhausted && summary.any_relogin_required;
         summary
     }
 
@@ -1868,5 +1892,181 @@ mod tests {
         assert!(pool.all_dead());
         assert!(!pool.has_non_dead());
         assert_eq!(pool.api_key_candidates().len(), 0);
+    }
+
+    #[test]
+    fn expired_oauth_grants_are_never_returned_by_key_rotation() {
+        let past = OffsetDateTime::now_utc().unix_timestamp() - 3_600;
+        let future = OffsetDateTime::now_utc().unix_timestamp() + 3_600;
+
+        let pool = CredentialPool::from_credentials(vec![
+            PooledCredential::new(key("expired-grant"))
+                .with_auth_type(CredentialAuthType::OAuth)
+                .with_expires_at_epoch_secs(past),
+            PooledCredential::new(key("live-grant"))
+                .with_auth_type(CredentialAuthType::OAuth)
+                .with_expires_at_epoch_secs(future),
+        ]);
+        assert_eq!(
+            pool.next_key().as_deref().map(String::as_str),
+            Some("live-grant")
+        );
+        assert_eq!(
+            pool.next_key().as_deref().map(String::as_str),
+            Some("live-grant")
+        );
+
+        let scoped = CredentialPool::from_credentials(vec![
+            PooledCredential::new(key("expired-scoped"))
+                .with_base_url(AZURE)
+                .with_auth_type(CredentialAuthType::OAuth)
+                .with_expires_at_epoch_secs(past),
+        ]);
+        assert!(scoped.next_key_for_endpoint(SESSION).is_none());
+
+        // A non-OAuth credential ignores the OAuth expiry field entirely.
+        let api_key_with_expiry = CredentialPool::from_credentials(vec![
+            PooledCredential::new(key("api-key-with-expiry"))
+                .with_auth_type(CredentialAuthType::ApiKey)
+                .with_expires_at_epoch_secs(past),
+        ]);
+        assert_eq!(
+            api_key_with_expiry
+                .next_key()
+                .as_deref()
+                .map(String::as_str),
+            Some("api-key-with-expiry")
+        );
+    }
+
+    #[test]
+    fn expired_oauth_sibling_does_not_enable_early_429_rotation() {
+        let past = OffsetDateTime::now_utc().unix_timestamp() - 3_600;
+        let pool = CredentialPool::from_credentials(vec![
+            azure("key-az"),
+            PooledCredential::new(key("expired-sibling"))
+                .with_auth_type(CredentialAuthType::OAuth)
+                .with_expires_at_epoch_secs(past),
+        ]);
+        assert!(!pool.should_rotate_first_429("key-az", SESSION, Some(Duration::from_secs(600))));
+        assert!(!pool.has_usable_key_for_endpoint_excluding(SESSION, &["key-az"]));
+
+        // A sibling holding an unexpired grant still enables early rotation.
+        let future = OffsetDateTime::now_utc().unix_timestamp() + 3_600;
+        let unexpired = CredentialPool::from_credentials(vec![
+            azure("key-az"),
+            PooledCredential::new(key("live-sibling"))
+                .with_auth_type(CredentialAuthType::OAuth)
+                .with_expires_at_epoch_secs(future),
+        ]);
+        assert!(unexpired.should_rotate_first_429(
+            "key-az",
+            SESSION,
+            Some(Duration::from_secs(600))
+        ));
+    }
+
+    #[test]
+    fn expired_oauth_grants_are_ignored_by_cooldown_queries() {
+        let past = OffsetDateTime::now_utc().unix_timestamp() - 3_600;
+        let future = OffsetDateTime::now_utc().unix_timestamp() + 3_600;
+        let pool = CredentialPool::from_credentials(vec![
+            PooledCredential::new(key("expired-grant"))
+                .with_auth_type(CredentialAuthType::OAuth)
+                .with_expires_at_epoch_secs(past),
+            PooledCredential::new(key("live-grant"))
+                .with_auth_type(CredentialAuthType::OAuth)
+                .with_expires_at_epoch_secs(future),
+        ]);
+
+        // An expired grant's cooldown must not be reported as recoverable.
+        pool.mark_rate_limited("expired-grant", Duration::from_secs(600));
+        assert_eq!(pool.next_cooldown_remaining(SESSION), None);
+
+        // A live grant's cooldown is still reported, even beside an expired row.
+        pool.mark_rate_limited("live-grant", Duration::from_secs(120));
+        let remaining = pool.next_cooldown_remaining(SESSION).unwrap();
+        assert!(
+            remaining > Duration::from_secs(100) && remaining <= Duration::from_secs(120),
+            "{remaining:?}"
+        );
+        assert_eq!(
+            pool.next_cooldown_remaining_excluding(SESSION, &["live-grant"]),
+            None
+        );
+    }
+
+    #[test]
+    fn api_key_candidates_skip_non_api_key_auth_types() {
+        let pool = CredentialPool::from_credentials(vec![
+            PooledCredential::new(key("oauth-grant")).with_auth_type(CredentialAuthType::OAuth),
+            PooledCredential::new(key("api-key-first")),
+            PooledCredential::new(key("bearer-token"))
+                .with_auth_type(CredentialAuthType::BearerToken),
+            PooledCredential::new(key("api-key-second")),
+        ]);
+        assert_eq!(
+            pool.api_key_candidates()
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["api-key-first", "api-key-second"]
+        );
+
+        // The general rotation path still serves non-API-key credentials.
+        assert_eq!(
+            pool.next_key().as_deref().map(String::as_str),
+            Some("oauth-grant")
+        );
+    }
+
+    #[test]
+    fn summary_relogin_required_survives_opted_out_blank_and_expired_siblings() {
+        let past = OffsetDateTime::now_utc().unix_timestamp() - 3_600;
+
+        let opted_out = CredentialPool::from_credentials(vec![
+            PooledCredential::new(key("dead-relogin")),
+            PooledCredential::new(key("opted-out-sibling")).with_opted_out(true),
+        ]);
+        assert!(opted_out.mark_dead(0, "refresh token revoked", true));
+        let summary = opted_out.summary();
+        assert_eq!(summary.active, 1);
+        assert!(summary.any_relogin_required);
+        assert!(summary.relogin_required);
+        assert!(!opted_out.has_available());
+
+        let blank = CredentialPool::from_credentials(vec![
+            PooledCredential::new(key("dead-relogin")),
+            PooledCredential::new(key("   ")),
+        ]);
+        assert!(blank.mark_dead(0, "refresh token revoked", true));
+        let summary = blank.summary();
+        assert_eq!(summary.active, 1);
+        assert!(summary.relogin_required);
+        assert!(!blank.has_available());
+
+        let expired = CredentialPool::from_credentials(vec![
+            PooledCredential::new(key("dead-relogin")),
+            PooledCredential::new(key("expired-oauth-sibling"))
+                .with_auth_type(CredentialAuthType::OAuth)
+                .with_expires_at_epoch_secs(past),
+        ]);
+        assert!(expired.mark_dead(0, "refresh token revoked", true));
+        let summary = expired.summary();
+        assert_eq!(summary.active, 1);
+        assert!(summary.relogin_required);
+        assert!(!expired.has_available());
+
+        // A sibling that is only cooling down still suppresses the re-login signal.
+        let cooling = CredentialPool::from_credentials(vec![
+            PooledCredential::new(key("dead-relogin")),
+            PooledCredential::new(key("cooling-sibling")),
+        ]);
+        assert!(cooling.mark_dead(0, "refresh token revoked", true));
+        cooling.mark_rate_limited("cooling-sibling", Duration::from_secs(600));
+        let summary = cooling.summary();
+        assert_eq!(summary.active, 0);
+        assert_eq!(summary.exhausted, 1);
+        assert!(!summary.relogin_required);
     }
 }

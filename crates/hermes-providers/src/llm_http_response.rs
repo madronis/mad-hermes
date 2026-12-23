@@ -195,9 +195,8 @@ impl LlmHttpResponseEvent {
         let safe = safe_response_headers_with_secrets(headers, active_secrets);
         let request_id = REQUEST_ID_HEADER_NAMES
             .iter()
-            .find_map(|name| safe.get(*name))
-            .cloned()
-            .filter(|request_id| !request_id.is_empty());
+            .find_map(|name| safe.get(*name).filter(|id| !id.is_empty()))
+            .cloned();
         Self {
             provider: provider.into(),
             model: model.into(),
@@ -767,6 +766,42 @@ mod tests {
         assert!(event.headers.contains_key("openai-aaa-30"));
         assert!(!event.headers.contains_key("openai-aaa-31"));
         assert!(!event.headers.contains_key("openai-aaa-39"));
+    }
+
+    #[test]
+    fn empty_x_request_id_falls_back_to_request_id() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static(""));
+        headers.insert("request-id", HeaderValue::from_static("req-fallback-123"));
+        let event = LlmHttpResponseEvent::from_response(
+            "request-id-fixture",
+            "fixture-model",
+            200,
+            0,
+            &headers,
+        );
+        assert_eq!(event.request_id.as_deref(), Some("req-fallback-123"));
+        assert_eq!(
+            event.headers.get("x-request-id").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            event.headers.get("request-id").map(String::as_str),
+            Some("req-fallback-123")
+        );
+
+        // When both identifier headers are empty, no request id is reported.
+        let mut both_empty = HeaderMap::new();
+        both_empty.insert("x-request-id", HeaderValue::from_static(""));
+        both_empty.insert("request-id", HeaderValue::from_static(""));
+        let event = LlmHttpResponseEvent::from_response(
+            "request-id-fixture",
+            "fixture-model",
+            200,
+            0,
+            &both_empty,
+        );
+        assert_eq!(event.request_id, None);
     }
 
     #[test]
