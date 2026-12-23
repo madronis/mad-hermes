@@ -3101,6 +3101,45 @@ mod tests {
     }
 
     #[test]
+    fn shared_output_redacts_secrets_spanning_head_and_tail_capture_splits() {
+        let secret = "Z9q-super-secret-token-7741";
+
+        // First layout puts the secret prefix in the retained head and the rest
+        // in the dropped middle. The second puts its start in the dropped
+        // middle and its suffix in the retained tail.
+        for (prefix_len, suffix_len) in [(12_usize, 20_usize), (20, 10)] {
+            let payload = format!(
+                "{}{}{}",
+                "A".repeat(prefix_len),
+                secret,
+                "B".repeat(suffix_len)
+            );
+            let mut output = SharedOutput::with_secrets(32, scope_with("HEAD_TAIL_SPLIT", secret));
+            for chunk in payload.as_bytes().chunks(3) {
+                output.push(OutputStream::Stdout, chunk);
+            }
+            let (stdout, stderr, truncated) = output.finish();
+
+            assert!(truncated);
+            assert_eq!(stderr, "");
+            assert!(
+                !stdout.contains("Z9q"),
+                "leaked secret prefix at head boundary: {stdout:?}"
+            );
+            assert!(
+                !stdout.contains("7741"),
+                "leaked secret suffix at tail boundary: {stdout:?}"
+            );
+            assert!(
+                !stdout.contains("super-secret"),
+                "leaked secret body around the dropped middle: {stdout:?}"
+            );
+            assert!(stdout.contains(TRUNCATION_MARKER));
+            assert!(stdout.replace(TRUNCATION_MARKER, "").len() <= 32);
+        }
+    }
+
+    #[test]
     fn redacting_stream_preserves_benign_text_after_chunked_redacted_token() {
         let filler = "A".repeat(21_000);
         let token = format!("sk-{}", "x".repeat(12_000));

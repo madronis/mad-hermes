@@ -155,7 +155,10 @@ impl DockerTerminal {
     /// non-symlink directory whose input and canonical forms are valid
     /// UTF-8 without control characters, quotes (`"`, `'`), or the `,`, `:`,
     /// and `=` separators of Docker's `--mount` CSV syntax, and it must not
-    /// resolve to a sensitive host root or a credential directory. The
+    /// resolve to a sensitive host root or a credential directory. On Unix,
+    /// validation and argv construction also require every ancestor to be a
+    /// real directory owned by root or the effective user and to be free of
+    /// non-sticky group- or world-writable permissions. The
     /// container rootfs stays read-only; only the mounted workspace becomes
     /// writable when `read_only` is false.
     ///
@@ -1275,9 +1278,10 @@ fn validate_docker_image(image: &str) -> Result<(), TerminalErr> {
 }
 
 /// Host directories that must never be exposed, even partially, as a Docker
-/// workspace bind mount (including macOS canonical `/private/*` aliases and
-/// container runtime state directories).
-const DOCKER_MOUNT_BLOCKED_ROOTS: [&str; 26] = [
+/// workspace bind mount (including macOS canonical `/private/*` aliases,
+/// system frameworks, spool/backup state, and container or virtual-machine
+/// runtime state directories).
+const DOCKER_MOUNT_BLOCKED_ROOTS: [&str; 37] = [
     "/etc",
     "/proc",
     "/sys",
@@ -1292,18 +1296,29 @@ const DOCKER_MOUNT_BLOCKED_ROOTS: [&str; 26] = [
     "/run",
     "/var/run",
     "/var/log",
+    "/var/spool",
+    "/var/backups",
     "/var/lib/docker",
     "/var/lib/containerd",
     "/var/lib/kubelet",
     "/var/lib/containers",
     "/var/lib/crio",
+    "/var/lib/lxd",
+    "/var/lib/libvirt",
+    "/System",
+    "/Library",
     "/private/etc",
     "/private/var/run",
     "/private/var/root",
     "/private/var/db",
     "/private/var/log",
+    "/private/var/spool",
+    "/private/var/backups",
     "/private/var/lib/docker",
     "/private/var/lib/containerd",
+    "/private/var/lib/lxd",
+    "/private/var/lib/libvirt",
+    "/private/var/vm",
 ];
 
 /// Host directories that are too broad to expose as a workspace even though
@@ -1454,25 +1469,68 @@ fn is_same_host_path(path: &Path, other: &Path) -> bool {
     }
 }
 
+/// Whether an ancestor directory's permission bits prevent other users from
+/// adding or replacing entries, unless the sticky bit limits removal to the
+/// entry owner.
+#[cfg(unix)]
+fn docker_mount_ancestor_mode_is_safe(mode: u32) -> bool {
+    (mode & 0o1000) != 0 || (mode & (0o020 | 0o002)) == 0
+}
+
+/// Whether an ancestor directory has a trusted owner.
+#[cfg(unix)]
+fn docker_mount_ancestor_owner_is_safe(owner: u32, effective_uid: u32) -> bool {
+    owner == 0 || owner == effective_uid
+}
+
+/// Verify that every ancestor of the canonical mount source is a real
+/// directory owned by root or the effective user, and that no non-sticky
+/// group- or world-writable directory sits on the path.
+///
+/// `symlink_metadata` inspects each component itself rather than following a
+/// final-component symlink, and re-canonicalizing every ancestor rejects an
+/// intermediate symlink swapped in after the source was canonicalized. Sticky
+/// shared directories (`/tmp`, mode `0o1777`) remain eligible because other
+/// users cannot replace entries they do not own.
 #[cfg(unix)]
 fn validate_docker_mount_ancestors(canonical: &Path) -> HermesResult<()> {
     use std::os::unix::fs::MetadataExt;
 
+    let effective_uid = rustix::process::geteuid().as_raw();
     for ancestor in canonical.ancestors() {
-        let metadata = std::fs::metadata(ancestor).map_err(|error| {
+        let metadata = std::fs::symlink_metadata(ancestor).map_err(|error| {
             HermesError::Security(format!(
                 "docker workspace mount source ancestor permissions could not be inspected: {error}"
             ))
         })?;
+        if metadata.file_type().is_symlink() {
+            return Err(HermesError::Security(
+                "docker workspace mount source must not have a symlinked ancestor".to_owned(),
+            ));
+        }
         if !metadata.is_dir() {
             return Err(HermesError::Security(
                 "docker workspace mount source ancestors must remain directories".to_owned(),
             ));
         }
-        let mode = metadata.mode();
-        if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+        let canonical_ancestor = std::fs::canonicalize(ancestor).map_err(|error| {
+            HermesError::Security(format!(
+                "docker workspace mount source ancestor chain could not be verified: {error}"
+            ))
+        })?;
+        if canonical_ancestor != ancestor {
             return Err(HermesError::Security(
-                "docker workspace mount source has a world-writable ancestor without the sticky bit"
+                "docker workspace mount source ancestor chain must not contain symlinks".to_owned(),
+            ));
+        }
+        if !docker_mount_ancestor_owner_is_safe(metadata.uid(), effective_uid) {
+            return Err(HermesError::Security(
+                "docker workspace mount source has an ancestor owned by another user".to_owned(),
+            ));
+        }
+        if !docker_mount_ancestor_mode_is_safe(metadata.mode()) {
+            return Err(HermesError::Security(
+                "docker workspace mount source has a group- or world-writable ancestor without the sticky bit"
                     .to_owned(),
             ));
         }
@@ -2008,6 +2066,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn docker_workspace_mount_validates_paths_and_emits_mount_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
         assert_eq!(DEFAULT_DOCKER_MOUNT_TARGET, "/workspace");
         assert!(
             DockerTerminal::new("alpine:3.20")
@@ -2018,6 +2078,14 @@ mod tests {
         let workspace = tempdir().unwrap();
         let project = workspace.path().join("project");
         std::fs::create_dir(&project).unwrap();
+        // Pin deterministic modes so a permissive process umask cannot make
+        // the freshly created project directory group-writable.
+        let mut workspace_permissions = std::fs::metadata(workspace.path()).unwrap().permissions();
+        workspace_permissions.set_mode(0o700);
+        std::fs::set_permissions(workspace.path(), workspace_permissions).unwrap();
+        let mut project_permissions = std::fs::metadata(&project).unwrap().permissions();
+        project_permissions.set_mode(0o755);
+        std::fs::set_permissions(&project, project_permissions).unwrap();
         let canonical = std::fs::canonicalize(&project).unwrap();
 
         let read_only_terminal = DockerTerminal::new("alpine:3.20")
@@ -2275,6 +2343,23 @@ mod tests {
             "/var/lib/kubelet",
             "/var/lib/containers",
             "/var/lib/crio",
+            "/var/lib/lxd",
+            "/var/lib/libvirt",
+            "/var/lib/lxd/containers",
+            "/var/backups",
+            "/var/backups/app",
+            "/var/spool",
+            "/var/spool/cron",
+            "/System",
+            "/System/Library",
+            "/Library",
+            "/Library/Keychains",
+            "/private/var/vm",
+            "/private/var/vm/sleepimage",
+            "/private/var/spool",
+            "/private/var/backups",
+            "/private/var/lib/lxd",
+            "/private/var/lib/libvirt",
             "/var/log",
             "/var/log/app",
             "/tmp/ws/.SSH",
@@ -2304,6 +2389,49 @@ mod tests {
             "/Users/alice/projects/app",
             "/var/www/app",
         ] {
+            assert!(
+                check_docker_mount_blocklist(Path::new(allowed)).is_ok(),
+                "blocklist rejected {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn docker_mount_blocklist_covers_system_spool_backup_and_vm_roots() {
+        for blocked in [
+            "/var/spool",
+            "/var/spool/cron",
+            "/var/backups",
+            "/var/backups/app",
+            "/var/lib/lxd",
+            "/var/lib/lxd/containers",
+            "/var/lib/libvirt",
+            "/var/lib/libvirt/images",
+            "/System",
+            "/System/Library",
+            "/Library",
+            "/Library/Keychains",
+            "/private/var/vm",
+            "/private/var/vm/sleepimage",
+            "/private/var/spool",
+            "/private/var/backups",
+            "/private/var/lib/lxd",
+            "/private/var/lib/libvirt",
+            "/VAR/SPOOL/CRON",
+            "/library/keychains",
+        ] {
+            assert!(
+                matches!(
+                    check_docker_mount_blocklist(Path::new(blocked)),
+                    Err(HermesError::Security(_))
+                ),
+                "blocklist accepted {blocked:?}"
+            );
+        }
+
+        // Component-prefix matching must not turn similarly named project
+        // directories into false positives.
+        for allowed in ["/var/spoolish", "/var/backups-work", "/LibraryApps/ws"] {
             assert!(
                 check_docker_mount_blocklist(Path::new(allowed)).is_ok(),
                 "blocklist rejected {allowed:?}"
@@ -3387,6 +3515,71 @@ mod tests {
         std::fs::set_permissions(&project, permissions).unwrap();
         terminal.validate().unwrap();
         assert!(terminal.build_argv(&request("pwd")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_mount_ancestor_predicates_reject_untrusted_modes_and_owners() {
+        for safe in [0o700, 0o755, 0o1755, 0o1775, 0o1777] {
+            assert!(
+                docker_mount_ancestor_mode_is_safe(safe),
+                "rejected safe ancestor mode {safe:o}"
+            );
+        }
+        for unsafe_mode in [0o770, 0o775, 0o777, 0o757, 0o707] {
+            assert!(
+                !docker_mount_ancestor_mode_is_safe(unsafe_mode),
+                "accepted unsafe ancestor mode {unsafe_mode:o}"
+            );
+        }
+
+        assert!(docker_mount_ancestor_owner_is_safe(0, 1000));
+        assert!(docker_mount_ancestor_owner_is_safe(1000, 1000));
+        assert!(!docker_mount_ancestor_owner_is_safe(1001, 1000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_mount_revalidation_rejects_group_writable_and_symlinked_ancestors() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let workspace = tempdir().unwrap();
+        let mut workspace_permissions = std::fs::metadata(workspace.path()).unwrap().permissions();
+        workspace_permissions.set_mode(0o700);
+        std::fs::set_permissions(workspace.path(), workspace_permissions).unwrap();
+        let parent = workspace.path().join("parent");
+        let project = parent.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut project_permissions = std::fs::metadata(&project).unwrap().permissions();
+        project_permissions.set_mode(0o755);
+        std::fs::set_permissions(&project, project_permissions).unwrap();
+        let terminal = DockerTerminal::new("alpine:3.20")
+            .with_workspace_mount(&project, true)
+            .unwrap();
+
+        let mut permissions = std::fs::metadata(&parent).unwrap().permissions();
+        permissions.set_mode(0o775);
+        std::fs::set_permissions(&parent, permissions.clone()).unwrap();
+        assert!(matches!(terminal.validate(), Err(HermesError::Security(_))));
+
+        permissions.set_mode(0o1775);
+        std::fs::set_permissions(&parent, permissions).unwrap();
+        terminal.validate().unwrap();
+
+        let real = workspace.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let nested = real.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let alias = workspace.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        assert!(matches!(
+            validate_docker_mount_ancestors(&alias),
+            Err(HermesError::Security(_))
+        ));
+        assert!(matches!(
+            validate_docker_mount_ancestors(&alias.join("nested")),
+            Err(HermesError::Security(_))
+        ));
     }
 
     #[test]

@@ -26,7 +26,10 @@ pub use adapters::{
     MIN_DOCKER_MEMORY_MB, MIN_DOCKER_PIDS_LIMIT, SshTerminal, backend_from_config,
 };
 pub use background::{BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS};
-pub use bounded::{TRUNCATION_MARKER, build_clean_env, capture_bounded, try_build_clean_env};
+pub use bounded::{
+    TRUNCATION_MARKER, build_clean_env, capture_bounded, capture_bounded_redacted,
+    capture_bounded_with_secrets, try_build_clean_env,
+};
 pub use docker::{
     DockerCliRunner, DockerCommandOutput, ProcessDockerCli, SandboxMount, StripSandboxPrivileges,
     remove_workspace_containers, sandbox_find_argv, strip_sandbox_privileges,

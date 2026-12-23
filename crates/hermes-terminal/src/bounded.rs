@@ -5,8 +5,8 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use hermes_core::{HermesError, HermesResult};
-use hermes_security::{is_dangerous_env_key, validate_env_entry};
+use hermes_core::{HermesError, HermesResult, SecretScope};
+use hermes_security::{Redactor, is_dangerous_env_key, validate_env_entry};
 
 /// Marker inserted between the retained head and tail of truncated output.
 pub const TRUNCATION_MARKER: &str = "[... truncated ...]";
@@ -38,10 +38,58 @@ const INHERITABLE_ENV_KEYS: &[&str] = &[
 
 /// Capture at most `max_bytes` of `bytes` with a clean head-and-tail split.
 ///
-/// Output is decoded as UTF-8 with replacement characters. When the input
-/// exceeds `max_bytes`, a [`TRUNCATION_MARKER`] is inserted between the retained
-/// head and tail. The split never cuts a UTF-8 code point in half.
+/// Output is decoded as UTF-8 with replacement characters. Built-in credential
+/// shapes are redacted over the complete input *before* the split, so a token
+/// whose visible prefix and suffix would otherwise land on opposite sides of
+/// the dropped middle is replaced as a whole instead of being leaked in
+/// fragments. Callers with configured secret values must use
+/// [`capture_bounded_with_secrets`] (or redact the complete stream themselves
+/// through [`capture_bounded_redacted`]) so those values receive the same
+/// pre-truncation treatment.
+///
+/// When the redacted input exceeds `max_bytes`, a [`TRUNCATION_MARKER`] is
+/// inserted between the retained head and tail. The split never cuts a UTF-8
+/// code point in half.
 pub fn capture_bounded(bytes: &[u8], max_bytes: usize) -> (String, bool) {
+    capture_bounded_redacted(bytes, max_bytes, |text| Redactor::redact_text(text, None))
+}
+
+/// Capture at most `max_bytes` of `bytes`, applying the built-in redactor plus
+/// any configured [`SecretScope`] values over the complete input first.
+///
+/// Redaction happens before the head-and-tail split, so a secret spanning the
+/// retained head, dropped middle, or retained tail boundary is never emitted as
+/// an unredacted prefix or suffix.
+pub fn capture_bounded_with_secrets(
+    bytes: &[u8],
+    max_bytes: usize,
+    secrets: Option<&SecretScope>,
+) -> (String, bool) {
+    capture_bounded_redacted(bytes, max_bytes, |text| {
+        Redactor::redact_text(text, secrets)
+    })
+}
+
+/// Capture at most `max_bytes` of `bytes` after passing the complete decoded
+/// stream through `redact`.
+///
+/// The callback receives every input byte before truncation, which is what
+/// makes this safe for arbitrary configured secrets: post-truncation redaction
+/// cannot recover a value whose two halves were separated by the dropped
+/// middle. The callback's output is what the `max_bytes` cap applies to, so
+/// redaction expansion is accounted for exactly like ordinary output.
+pub fn capture_bounded_redacted(
+    bytes: &[u8],
+    max_bytes: usize,
+    redact: impl FnOnce(&str) -> String,
+) -> (String, bool) {
+    let decoded = String::from_utf8_lossy(bytes);
+    let redacted = redact(&decoded);
+    capture_bounded_exact(redacted.as_bytes(), max_bytes)
+}
+
+/// Apply the exact bounded head-and-tail split to already-redacted bytes.
+fn capture_bounded_exact(bytes: &[u8], max_bytes: usize) -> (String, bool) {
     if bytes.len() <= max_bytes {
         return (String::from_utf8_lossy(bytes).into_owned(), false);
     }
@@ -174,6 +222,11 @@ fn sanitize_inherited_path(value: &OsStr) -> Option<OsString> {
 }
 
 /// Internal bounded head-and-tail byte buffer used by stream readers.
+///
+/// Every caller must redact sensitive bytes before pushing them. The buffer
+/// intentionally drops the middle of long streams, so post-truncation
+/// redaction could never see a secret whose prefix landed in the head and
+/// whose suffix landed in the tail.
 #[derive(Debug)]
 pub(crate) struct BoundedBuffer {
     head_capacity: usize,
@@ -318,7 +371,58 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::{inherited_env_from, merge_env_entries_with, sanitize_inherited_path};
+    use hermes_core::SecretScope;
+
+    use super::{
+        capture_bounded, capture_bounded_with_secrets, inherited_env_from, merge_env_entries_with,
+        sanitize_inherited_path,
+    };
+
+    #[test]
+    fn capture_bounded_redacts_builtin_token_before_the_head_split() {
+        // The token starts twelve bytes in, so a raw head capture would keep
+        // its `ghp_` prefix while the dropped middle holds the body.
+        let token = format!("ghp_{}", "A".repeat(40));
+        let payload = format!("{}{}{}", "P".repeat(12), token, "!".repeat(20));
+        let (captured, truncated) = capture_bounded(payload.as_bytes(), 32);
+
+        assert!(truncated);
+        assert!(
+            !captured.contains("ghp_"),
+            "captured token prefix fragment: {captured:?}"
+        );
+        assert!(
+            !captured.contains(&"A".repeat(8)),
+            "captured token body fragment: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn capture_bounded_with_secrets_redacts_token_before_the_tail_split() {
+        let secret = "Z9q-super-secret-token-7741";
+        let mut scope = SecretScope::in_memory();
+        scope.set("HEAD_TAIL_SPLIT", secret).unwrap();
+
+        // The secret starts in the dropped middle and ends inside the retained
+        // tail, so truncating first would leak its suffix.
+        let payload = format!("{}{}{}", "A".repeat(20), secret, "B".repeat(10));
+        let (captured, truncated) =
+            capture_bounded_with_secrets(payload.as_bytes(), 32, Some(&scope));
+
+        assert!(truncated);
+        assert!(
+            !captured.contains("Z9q"),
+            "captured secret prefix fragment: {captured:?}"
+        );
+        assert!(
+            !captured.contains("7741"),
+            "captured secret suffix fragment: {captured:?}"
+        );
+        assert!(
+            !captured.contains("super-secret"),
+            "captured secret body fragment: {captured:?}"
+        );
+    }
 
     fn absolute_paths() -> (PathBuf, PathBuf) {
         #[cfg(windows)]
