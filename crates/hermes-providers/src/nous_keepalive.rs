@@ -242,11 +242,19 @@ pub fn publish_nous_relogin_required(
     );
 }
 
+/// Return whether a pool row can serve requests without another refresh.
+fn pool_entry_usable(entry: NousPoolEntry) -> bool {
+    entry.status == CredentialState::Active && !entry.access_expiring && entry.agent_key_usable
+}
+
 /// Refresh one selected pool row and report only terminal empty/dead outcomes.
 ///
-/// `Some(true)` means a row is usable or was refreshed. `Some(false)` means a
-/// pool exists but has no usable row. `None` means there is no Nous pool and
-/// the caller should try the singleton state.
+/// `Some(true)` means the selected row is usable or the refresh produced a row
+/// that is active, unexpired, and has a usable agent key. A refresh result that
+/// is dead, exhausted, expiring, or missing its agent key is not usable and must
+/// not be reported as success. `Some(false)` means a pool exists but has no
+/// usable row. `None` means there is no Nous pool and the caller should try the
+/// singleton state.
 fn refresh_selected_pool_entry(
     pool: &dyn NousCredentialPool,
     backend: &dyn NousKeepaliveBackend,
@@ -280,7 +288,11 @@ fn refresh_selected_pool_entry(
         // terminal re-login notice.
         return Some(false);
     }
-    if (entry.access_expiring || !entry.agent_key_usable) && pool.try_refresh_current().is_none() {
+    if entry.access_expiring || !entry.agent_key_usable {
+        let refreshed_usable = pool.try_refresh_current().is_some_and(pool_entry_usable);
+        if refreshed_usable {
+            return Some(true);
+        }
         let emptied_or_all_dead =
             pool.peek().is_none() && (!pool.has_credentials() || nous_pool_all_dead(pool));
         if emptied_or_all_dead {
@@ -590,6 +602,53 @@ mod tests {
             .peeking(Some(NousPoolEntry::active()))
             .refreshing(None, RefreshAction::MarkDead);
         reports_refresh_failure(Some(&dead_marking), &backend, NOUS_RELOGIN_FALLBACK_DETAIL);
+    }
+
+    #[test]
+    fn unusable_refreshed_pool_rows_are_not_reported_as_usable() {
+        let backend = FakeBackend::singleton(Ok(()));
+        for refreshed in [
+            NousPoolEntry::dead(),
+            NousPoolEntry::exhausted(),
+            NousPoolEntry::active().with_access_expiring(true),
+            NousPoolEntry::active().with_agent_key_usable(false),
+        ] {
+            let pool =
+                FakePool::with_entries(vec![NousPoolEntry::active(), NousPoolEntry::active()])
+                    .selecting(NousPoolEntry::active().with_access_expiring(true))
+                    .peeking(Some(NousPoolEntry::active()))
+                    .refreshing(Some(refreshed), RefreshAction::None);
+            let reports = Reports::default();
+            assert!(
+                !refresh_nous_auth_keepalive_once(Some(&pool), &backend, &reports),
+                "{refreshed:?}"
+            );
+            assert_eq!(reports.snapshot().len(), 0, "{refreshed:?}");
+        }
+
+        let recovered = FakePool::with_entries(vec![NousPoolEntry::active()])
+            .selecting(NousPoolEntry::active().with_access_expiring(true))
+            .peeking(Some(NousPoolEntry::active()))
+            .refreshing(Some(NousPoolEntry::active()), RefreshAction::None);
+        let reports = Reports::default();
+        assert!(refresh_nous_auth_keepalive_once(
+            Some(&recovered),
+            &backend,
+            &reports
+        ));
+        assert_eq!(reports.snapshot().len(), 0);
+
+        // An unusable refresh result after the pool becomes all dead is
+        // terminal and must publish the canonical re-login notice.
+        let dead_after_refresh = FakePool::with_entries(vec![NousPoolEntry::active()])
+            .selecting(NousPoolEntry::active().with_access_expiring(true))
+            .peeking(None)
+            .refreshing(Some(NousPoolEntry::dead()), RefreshAction::MarkDead);
+        reports_refresh_failure(
+            Some(&dead_after_refresh),
+            &backend,
+            NOUS_RELOGIN_FALLBACK_DETAIL,
+        );
     }
 
     #[test]

@@ -208,15 +208,20 @@ pub(crate) async fn reload_rotated_credential(
         return Ok(None);
     };
     ensure_not_cancelled(cancel)?;
-    Ok(fresh.filter(|value| {
+    Ok(fresh.and_then(|value| {
+        // File-backed and secret-store values commonly carry a trailing
+        // newline. Trim boundary whitespace, then reject any control character
+        // that survives (an embedded NUL, CR, LF, or tab is never valid inside
+        // a bearer credential), and compare against the rejected value without
+        // early-exit timing.
         let trimmed = value.trim();
-        if trimmed.is_empty() || trimmed != value.as_str() {
-            return false;
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return None;
         }
-        if trimmed.chars().any(char::is_control) {
-            return false;
+        if Redactor::constant_time_eq(trimmed.as_bytes(), rejected.trim().as_bytes()) {
+            return None;
         }
-        !Redactor::constant_time_eq(trimmed.as_bytes(), rejected.trim().as_bytes())
+        Some(Zeroizing::new(trimmed.to_owned()))
     }))
 }
 
@@ -308,13 +313,32 @@ mod tests {
             "fresh\rtoken",
             "fresh\ttoken",
             "fresh\0token",
-            "fresh token ",
+            "  fresh\ntoken  ",
+            "  fresh\0token  ",
+            "  fresh\ttoken  ",
         ] {
             let reload: Arc<dyn CredentialReload> = Arc::new(FixedReload(value));
             let fresh = reload_rotated_credential(Some(&reload), Some(&rejected), None)
                 .await
                 .unwrap();
             assert!(fresh.is_none(), "{value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn surrounding_whitespace_is_trimmed_from_rotated_credential() {
+        let rejected = Zeroizing::new("rejected-test-credential".to_owned());
+        for (value, expected) in [
+            ("  fresh-test-credential  ", "fresh-test-credential"),
+            ("\nfresh-test-credential\t", "fresh-test-credential"),
+            ("fresh token ", "fresh token"),
+        ] {
+            let reload: Arc<dyn CredentialReload> = Arc::new(FixedReload(value));
+            let fresh = reload_rotated_credential(Some(&reload), Some(&rejected), None)
+                .await
+                .unwrap()
+                .expect("trimmed fresh credential");
+            assert_eq!(fresh.as_str(), expected, "{value:?}");
         }
     }
 

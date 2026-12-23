@@ -216,8 +216,9 @@ impl RefreshedCredential {
         self.base_url.as_deref()
     }
 
-    /// Trim the token and base URL, returning `None` when the token is empty or
-    /// the credential carries an unsafe base URL.
+    /// Trim the token and base URL, returning `None` when the token is empty,
+    /// contains a control character, or the credential carries an unsafe base
+    /// URL.
     ///
     /// The base URL is revalidated here as well as in the constructors because
     /// its field is public and can be assigned directly. `verify_and_restore`
@@ -230,7 +231,7 @@ impl RefreshedCredential {
             base_url_rejected,
         } = self;
         let access_token = access_token.trim();
-        if access_token.is_empty() {
+        if access_token.is_empty() || access_token.chars().any(char::is_control) {
             return None;
         }
         let (base_url, rejected_now) = normalize_refreshed_base_url(base_url);
@@ -270,9 +271,13 @@ fn normalize_refreshed_base_url(base_url: Option<String>) -> (Option<String>, bo
 /// Only hierarchical `https://` URLs without embedded userinfo, IP literals,
 /// control characters, or non-standard ports are accepted. Plaintext HTTP
 /// (including loopback) is refused because the refreshed bearer token must
-/// never travel in clear text.
+/// never travel in clear text. The validated URL is returned in its canonical
+/// serialized form, so callers receive exactly the scheme, host, and
+/// percent-encoding that was validated rather than the raw input string.
 fn validate_refreshed_base_url(raw: &str) -> Option<String> {
-    validate_oauth_probe_url(raw).ok().map(|_| raw.to_owned())
+    validate_oauth_probe_url(raw)
+        .ok()
+        .map(|url| url.as_str().to_owned())
 }
 
 /// Validate a URL that will receive an OAuth bearer token during an active
@@ -408,7 +413,9 @@ pub struct ProviderAuthHealth {
     /// indistinguishable on the wire from a caller-supplied profile that is
     /// already a literal digest, while the two must occupy different store
     /// slots. The derived component is therefore kept private and out of the
-    /// serialized payload.
+    /// serialized payload. A decoded snapshot has no derived component, so its
+    /// digest-shaped wire value is placed in a separate `wire:` slot namespace
+    /// rather than being treated as either kind of caller profile.
     #[serde(skip)]
     profile_slot_id: Option<String>,
 }
@@ -728,6 +735,10 @@ impl StoreInner {
     /// Ensure a slot exists for `key`, evicting the oldest idle slot when the
     /// cache is at capacity. Returns `false` when the cap is reached and every
     /// slot is currently locked, so the caller fails closed without inserting.
+    ///
+    /// Eviction prefers idle slots that hold no active rejection and are not
+    /// stale, so unrelated insertions cannot churn away a live 401 state before
+    /// a verified refresh resolves it.
     fn ensure_slot(&mut self, key: &SlotKey) -> bool {
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
@@ -736,14 +747,7 @@ impl StoreInner {
             return true;
         }
         if self.slots.len() >= MAX_HEALTH_SLOTS {
-            let evicted = self
-                .slots
-                .iter()
-                .filter(|(_, slot)| {
-                    Arc::strong_count(&slot.verify_lock) == 1 && slot.verify_lock.try_lock().is_ok()
-                })
-                .min_by_key(|(_, slot)| slot.last_used)
-                .map(|(key, _)| key.clone());
+            let evicted = self.eviction_candidate().map(|(key, _)| key.clone());
             match evicted {
                 Some(evicted) => {
                     self.slots.remove(&evicted);
@@ -759,6 +763,36 @@ impl StoreInner {
             },
         );
         true
+    }
+
+    /// Return the idle slot that is safest to evict.
+    ///
+    /// A slot is idle only when this map holds the sole strong reference to its
+    /// verify lock and that mutex is currently unlocked. Among idle slots,
+    /// those with neither an active rejection nor stale health are preferred.
+    /// When every idle slot is protective the oldest one is still evicted so
+    /// the cache remains bounded; a fully locked store returns `None`.
+    fn eviction_candidate(&self) -> Option<(&SlotKey, &HealthSlot)> {
+        let idle = |slot: &HealthSlot| {
+            Arc::strong_count(&slot.verify_lock) == 1 && slot.verify_lock.try_lock().is_ok()
+        };
+        let low_risk = |slot: &HealthSlot| {
+            !slot.active_rejection
+                && slot
+                    .health
+                    .as_ref()
+                    .is_none_or(|health| health.status != AuthHealthStatus::Stale)
+        };
+        self.slots
+            .iter()
+            .filter(|(_, slot)| idle(slot) && low_risk(slot))
+            .min_by_key(|(_, slot)| slot.last_used)
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .filter(|(_, slot)| idle(slot))
+                    .min_by_key(|(_, slot)| slot.last_used)
+            })
     }
 }
 
@@ -1084,10 +1118,18 @@ impl ProviderAuthHealthStore {
         home_key: &str,
         provider: &str,
         expected_revision: Option<u64>,
-        health: ProviderAuthHealth,
+        mut health: ProviderAuthHealth,
         force: bool,
         preserve_active_rejection: bool,
     ) -> AuthHealthCommit {
+        // Snapshots decoded from the wire bypass the constructors: `detail` and
+        // `profile` are public serialized fields, and deserialization resets the
+        // private slot component. Re-normalize both before any value is compared
+        // or stored so a decoded payload cannot inject unredacted or overlong
+        // text, and so its display profile is canonical. The slot component is
+        // recovered separately by `slot_key_from_health`.
+        health.detail = health.detail.as_deref().and_then(normalize_detail);
+        health.profile = normalize_profile(health.profile.as_deref());
         let provider = normalize_provider(provider);
         if !is_watched_provider(&provider) {
             return AuthHealthCommit::rejected(None, health);
@@ -1172,13 +1214,14 @@ fn slot_key(home_key: &str, provider: &str, profile: Option<&str>) -> SlotKey {
 /// The snapshot carries the slot component derived from the caller-supplied
 /// profile, so a profile whose wire value was normalized to `sha256:<digest>`
 /// still maps to the slot it was evaluated for. Snapshots without a derived
-/// component (for example ones decoded from the wire) fall back to deriving it
-/// from the wire profile.
+/// component (for example ones decoded from the wire) have no such provenance,
+/// so [`wire_profile_slot_id`] rebuilds the component without giving a decoded
+/// value access to a caller-supplied profile's slot.
 fn slot_key_from_health(home_key: &str, provider: &str, health: &ProviderAuthHealth) -> SlotKey {
     let profile_slot_id = health
         .profile_slot_id
         .clone()
-        .or_else(|| raw_profile_slot_id(health.profile.as_deref()));
+        .or_else(|| wire_profile_slot_id(health.profile.as_deref()));
     (
         bounded_slot_identifier(home_key),
         normalize_provider(provider),
@@ -1195,6 +1238,10 @@ fn slot_key_from_health(home_key: &str, provider: &str, health: &ProviderAuthHea
 /// keeps a literal `sha256:<digest>` profile (`raw:sha256:<digest>`) distinct
 /// from the overlong profile that hashes to the same digest
 /// (`sha256:<digest>`).
+///
+/// This function must only be used for values with caller-supplied provenance.
+/// A wire `profile` value is already normalized and ambiguous; use
+/// [`wire_profile_slot_id`] for decoded snapshots instead.
 fn raw_profile_slot_id(profile: Option<&str>) -> Option<String> {
     let trimmed = profile.unwrap_or_default().trim();
     if trimmed.is_empty() || trimmed == "default" {
@@ -1202,6 +1249,38 @@ fn raw_profile_slot_id(profile: Option<&str>) -> Option<String> {
     } else {
         Some(bounded_slot_identifier(trimmed))
     }
+}
+
+/// Rebuild the slot component for a snapshot decoded from the wire.
+///
+/// A decoded snapshot does not retain the private slot component, so the value
+/// in `profile` is all that is left. A `sha256:<digest>` value is ambiguous: it
+/// is either the normalized display of an overlong profile or a literal
+/// caller-supplied profile with that exact shape. It must not be treated as
+/// either, because the overlong slot is `sha256:<digest>` and the literal slot
+/// is `raw:sha256:<digest>`; guessing one would let a decoded snapshot collide
+/// with another profile's state. Digest-shaped values therefore get a dedicated
+/// `wire:` namespace that no caller-supplied profile can reach. Every other
+/// value maps through [`raw_profile_slot_id`], so ordinary short profiles keep
+/// their existing slot.
+fn wire_profile_slot_id(profile: Option<&str>) -> Option<String> {
+    let trimmed = profile.unwrap_or_default().trim();
+    if is_profile_digest(trimmed) {
+        Some(format!("wire:{trimmed}"))
+    } else {
+        raw_profile_slot_id(Some(trimmed))
+    }
+}
+
+/// Return whether `profile` has the exact shape produced by
+/// [`normalize_profile`] for an overlong profile.
+fn is_profile_digest(profile: &str) -> bool {
+    profile.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    })
 }
 
 /// Normalize a caller-supplied slot identifier into a bounded, collision-free
@@ -1307,11 +1386,13 @@ fn normalize_detail(detail: &str) -> Option<String> {
 /// Bound raw provider detail before any redaction or whitespace work.
 ///
 /// When the input is longer than [`MAX_RAW_DETAIL_BYTES`] the cap is applied on
-/// a UTF-8 boundary. Any `-----BEGIN ` marker at or before the boundary is
+/// a UTF-8 boundary. Any `-----BEGIN` marker at or before the boundary is
 /// replaced from that point to the end of the slice with `[REDACTED]`, so a
 /// private-key header and its base64 body can never survive a cap that cuts the
-/// block before its footer. Otherwise the slice is trimmed back to the last
-/// whitespace so a partially truncated token is dropped rather than exposed.
+/// block before its footer. The marker match is whitespace-tolerant, so tab-,
+/// newline-, and multi-space-separated headers are caught here as well.
+/// Otherwise the slice is trimmed back to the last whitespace so a partially
+/// truncated token is dropped rather than exposed.
 fn bound_raw_detail(detail: &str) -> String {
     if detail.len() <= MAX_RAW_DETAIL_BYTES {
         return detail.to_owned();
@@ -1336,14 +1417,33 @@ fn bound_raw_detail(detail: &str) -> String {
 /// the same character budget as health details.
 fn normalize_transient_message(message: &str) -> String {
     let bounded = bound_raw_detail(message);
-    let redacted = Redactor::redact_text(&bounded, None);
+    // Collapse whitespace before matching credential shapes: an
+    // attacker-influenced message can separate `-----BEGIN` from the key kind
+    // with tabs, newlines, or runs of spaces, and both the redactor and the PEM
+    // scrubber must see the canonical single-space form to recognize it.
+    let collapsed = collapse_whitespace(&bounded);
+    let redacted = Redactor::redact_text(&collapsed, None);
     let scrubbed = scrub_pem_material(&redacted);
     truncate_chars(&scrubbed, MAX_DETAIL_CHARS)
 }
 
-/// Return the byte offset of the first case-insensitive `-----BEGIN ` marker.
+/// Return the byte offset of the first case-insensitive `-----BEGIN` marker
+/// followed by whitespace or the end of the text.
+///
+/// Matching on the marker boundary rather than a literal ASCII space catches
+/// armor headers separated by tabs, newlines, or repeated spaces. A longer word
+/// such as `-----BEGINNING` is still ignored, while scrubbing a malformed
+/// header remains safe.
 fn find_pem_begin(text: &str) -> Option<usize> {
-    text.to_ascii_lowercase().find("-----begin ")
+    const MARKER: &str = "-----begin";
+    let lowercase = text.to_ascii_lowercase();
+    lowercase.match_indices(MARKER).find_map(|(index, _)| {
+        let rest = &lowercase[index + MARKER.len()..];
+        rest.chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+            .then_some(index)
+    })
 }
 
 /// Remove any private-key armor that survived redaction.
@@ -1402,13 +1502,19 @@ fn is_live_401(health: &ProviderAuthHealth) -> bool {
     health.status == AuthHealthStatus::Stale && health.reason == Some(StaleReason::ApiRejected401)
 }
 
+/// Return whether a slot still owns a rejection that background observations
+/// must not clear.
+///
+/// A live 401 always counts. Once a slot has recorded a rejection, every stale
+/// snapshot it holds also counts: a later notice may replace
+/// [`StaleReason::ApiRejected401`] with [`StaleReason::RefreshRejected`],
+/// [`StaleReason::ExpiredNoRefresh`], or [`StaleReason::MissingTokens`], and a
+/// background healthy observation does not prove any of those were resolved.
+/// Only a verified commit, which bypasses this guard, may clear the flag.
 fn has_active_rejection(active_rejection: bool, health: Option<&ProviderAuthHealth>) -> bool {
     health.is_some_and(is_live_401)
         || (active_rejection
-            && health.is_some_and(|health| {
-                health.status == AuthHealthStatus::Stale
-                    && health.reason == Some(StaleReason::ProbeUnreachable)
-            }))
+            && health.is_some_and(|health| health.status == AuthHealthStatus::Stale))
 }
 
 fn same_transition(left: &ProviderAuthHealth, right: &ProviderAuthHealth) -> bool {
@@ -1906,6 +2012,135 @@ mod tests {
             serde_json::to_value(&decoded).expect("re-encoded health"),
             encoded
         );
+    }
+
+    #[test]
+    fn decoded_digest_profile_cannot_alias_literal_or_overlong_profile_slots() {
+        let store = ProviderAuthHealthStore::new();
+        let home = "home";
+        let overlong_profile = "p".repeat(10 * 1024);
+        let digest_profile = format!(
+            "sha256:{}",
+            Redactor::sha256_hex(overlong_profile.as_bytes())
+        );
+
+        let literal = store
+            .record_causal_failure(
+                home,
+                "nous",
+                "literal profile rejected",
+                Some(&digest_profile),
+                1.0,
+            )
+            .expect("literal digest rejection");
+        assert_eq!(literal.reason, Some(StaleReason::ApiRejected401));
+        let literal_slot = slot_key(home, "nous", Some(&digest_profile)).2;
+        let overlong_slot = slot_key(home, "nous", Some(&overlong_profile)).2;
+        assert_ne!(literal_slot, overlong_slot);
+
+        let overlong_health = ProviderAuthHealth::new(
+            "nous",
+            AuthHealthStatus::Stale,
+            Some(StaleReason::ProbeUnreachable),
+            "decoded overlong snapshot",
+            Some(&overlong_profile),
+            2.0,
+        );
+        let decoded: ProviderAuthHealth = serde_json::from_value(
+            serde_json::to_value(&overlong_health).expect("encoded overlong health"),
+        )
+        .expect("decoded overlong health");
+        assert!(decoded.profile_slot_id.is_none());
+        assert_eq!(decoded.profile.as_deref(), Some(digest_profile.as_str()));
+
+        let decoded_slot_key = slot_key_from_health(home, "nous", &decoded);
+        let wire_slot = format!("wire:{digest_profile}");
+        assert_eq!(decoded_slot_key.2.as_deref(), Some(wire_slot.as_str()));
+        assert_ne!(decoded_slot_key.2, literal_slot);
+        assert_ne!(decoded_slot_key.2, overlong_slot);
+
+        let committed = store.commit_observation(home, "nous", decoded);
+        assert!(committed.committed);
+        assert_eq!(
+            committed.health.profile.as_deref(),
+            Some(digest_profile.as_str())
+        );
+
+        // The decoded snapshot must not have touched the literal digest
+        // profile's active rejection, nor created the overlong profile slot.
+        let literal_current = store
+            .current_health_for_profile(home, "nous", Some(&digest_profile))
+            .expect("literal digest slot");
+        assert_eq!(literal_current.reason, Some(StaleReason::ApiRejected401));
+        assert_eq!(
+            literal_current.detail.as_deref(),
+            Some("literal profile rejected")
+        );
+        assert_eq!(
+            store.revision_for_profile(home, "nous", Some(&digest_profile)),
+            1
+        );
+        assert!(
+            store
+                .current_health_for_profile(home, "nous", Some(&overlong_profile))
+                .is_none()
+        );
+
+        let state = store.inner.lock().expect("store inner");
+        let decoded_current = state
+            .slots
+            .get(&decoded_slot_key)
+            .and_then(|slot| slot.health.as_ref())
+            .expect("wire namespace health");
+        assert_eq!(decoded_current.reason, Some(StaleReason::ProbeUnreachable));
+        assert_eq!(
+            decoded_current.detail.as_deref(),
+            Some("decoded overlong snapshot")
+        );
+        assert_eq!(state.slots.len(), 2);
+    }
+
+    #[test]
+    fn decoded_snapshot_detail_is_renormalized_before_storage() {
+        let store = ProviderAuthHealthStore::new();
+        let token = ["sk", "-proj-", "1234567890abcdef1234"].concat();
+        let payload = json!({
+            "provider": "nous",
+            "provider_label": "Nous Portal",
+            "status": "stale",
+            "cli_command": "hermes login --provider nous",
+            "checked_at": 7.0,
+            "reason": "probe_unreachable",
+            "detail": format!(
+                "  rejected\tBearer {token}\n\n  {}\n\n ",
+                "padding ".repeat(MAX_RAW_DETAIL_BYTES)
+            ),
+            "profile": "  work  "
+        });
+        let decoded: ProviderAuthHealth =
+            serde_json::from_value(payload).expect("decoded health payload");
+        let raw_detail = decoded.detail.as_deref().expect("decoded raw detail");
+        assert!(raw_detail.contains(&token));
+        assert!(raw_detail.len() > MAX_RAW_DETAIL_BYTES);
+
+        let committed = store.commit_observation("home", "nous", decoded);
+        assert!(committed.committed);
+        let detail = committed
+            .health
+            .detail
+            .as_deref()
+            .expect("normalized committed detail");
+        assert!(!detail.contains(&token), "{detail}");
+        assert!(detail.contains("[REDACTED]"), "{detail}");
+        assert!(detail.chars().count() <= MAX_DETAIL_CHARS, "{detail}");
+        assert!(!detail.contains('\n'), "{detail}");
+        assert!(!detail.contains('\t'), "{detail}");
+        assert_eq!(committed.health.profile.as_deref(), Some("work"));
+
+        let stored = store
+            .current_health_for_profile("home", "nous", Some("work"))
+            .expect("committed work profile");
+        assert_eq!(stored.detail.as_deref(), Some(detail));
     }
 
     #[test]
@@ -2554,6 +2789,73 @@ mod tests {
         assert_eq!(recovered.health.reason, None);
     }
 
+    #[test]
+    fn background_healthy_observation_preserves_active_rejection_and_stale_state() {
+        for reason in [
+            StaleReason::RefreshRejected,
+            StaleReason::ExpiredNoRefresh,
+            StaleReason::MissingTokens,
+        ] {
+            let store = ProviderAuthHealthStore::new();
+            let rejection = store.record_causal_failure("home", "anthropic", "HTTP 401", None, 1.0);
+            assert!(rejection.is_some(), "{reason:?}");
+
+            // A later terminal notice replaces the live 401 reason but must not
+            // clear the rejection flag: only a verified refresh can do that.
+            let notice = store.report_provider_auth_failure(
+                "home",
+                "anthropic",
+                reason,
+                "fixture terminal detail",
+                None,
+                2.0,
+            );
+            assert!(notice.committed, "{reason:?}");
+            assert_eq!(notice.health.status, AuthHealthStatus::Stale, "{reason:?}");
+            assert_eq!(notice.health.reason, Some(reason), "{reason:?}");
+            let revision = store.revision("home", "anthropic");
+
+            let observed = store.commit_observation("home", "anthropic", healthy("anthropic", 3.0));
+            assert!(!observed.committed, "{reason:?}");
+            assert!(observed.transition.is_none(), "{reason:?}");
+            assert_eq!(
+                observed.health.status,
+                AuthHealthStatus::Stale,
+                "{reason:?}"
+            );
+            assert_eq!(observed.health.reason, Some(reason), "{reason:?}");
+            assert_eq!(store.revision("home", "anthropic"), revision, "{reason:?}");
+            let current = store
+                .current_health("home", "anthropic")
+                .expect("preserved stale health");
+            assert_eq!(current.status, AuthHealthStatus::Stale, "{reason:?}");
+            assert_eq!(current.reason, Some(reason), "{reason:?}");
+
+            let absent = store.commit_observation(
+                "home",
+                "anthropic",
+                ProviderAuthHealth::new("anthropic", AuthHealthStatus::Absent, None, "", None, 4.0),
+            );
+            assert!(!absent.committed, "{reason:?}");
+            assert_eq!(absent.health.status, AuthHealthStatus::Stale, "{reason:?}");
+            assert_eq!(absent.health.reason, Some(reason), "{reason:?}");
+
+            let recovered = store.commit_if_current_revision(
+                "home",
+                "anthropic",
+                store.revision("home", "anthropic"),
+                healthy("anthropic", 5.0),
+            );
+            assert!(recovered.committed, "{reason:?}");
+            assert_eq!(
+                recovered.health.status,
+                AuthHealthStatus::Healthy,
+                "{reason:?}"
+            );
+            assert_eq!(recovered.health.reason, None, "{reason:?}");
+        }
+    }
+
     #[derive(Default)]
     struct SerialState {
         calls: usize,
@@ -2870,6 +3172,119 @@ mod tests {
     }
 
     #[test]
+    fn ensure_slot_prefers_evicting_non_stale_idle_slots() {
+        let store = ProviderAuthHealthStore::new();
+        let stale_active_key = ("home-stale-active".to_owned(), "nous".to_owned(), None);
+        let stale_plain_key = ("home-stale".to_owned(), "nous".to_owned(), None);
+        let idle_key = ("home-idle".to_owned(), "nous".to_owned(), None);
+        {
+            let mut state = store.inner.lock().expect("store inner");
+
+            let stale_active = HealthSlot {
+                health: Some(ProviderAuthHealth::new(
+                    "nous",
+                    AuthHealthStatus::Stale,
+                    Some(StaleReason::ApiRejected401),
+                    "active rejection",
+                    None,
+                    1.0,
+                )),
+                active_rejection: true,
+                last_used: 1,
+                ..HealthSlot::default()
+            };
+            state.slots.insert(stale_active_key.clone(), stale_active);
+
+            let stale_plain = HealthSlot {
+                health: Some(ProviderAuthHealth::new(
+                    "nous",
+                    AuthHealthStatus::Stale,
+                    Some(StaleReason::ProbeUnreachable),
+                    "probe pending",
+                    None,
+                    2.0,
+                )),
+                last_used: 2,
+                ..HealthSlot::default()
+            };
+            state.slots.insert(stale_plain_key.clone(), stale_plain);
+
+            // This is the oldest named slot but also the only low-risk one, so
+            // it must be evicted before either protective stale slot.
+            let idle = HealthSlot {
+                health: Some(healthy("nous", 0.0)),
+                last_used: 0,
+                ..HealthSlot::default()
+            };
+            state.slots.insert(idle_key.clone(), idle);
+
+            for index in 0..MAX_HEALTH_SLOTS - 3 {
+                let key = (format!("home-{index}"), "nous".to_owned(), None);
+                let slot = HealthSlot {
+                    last_used: 10,
+                    ..HealthSlot::default()
+                };
+                state.slots.insert(key, slot);
+            }
+            assert_eq!(state.slots.len(), MAX_HEALTH_SLOTS);
+
+            let new_key = ("home-new".to_owned(), "nous".to_owned(), None);
+            assert!(state.ensure_slot(&new_key));
+            assert!(state.slots.contains_key(&new_key));
+            assert!(state.slots.contains_key(&stale_active_key));
+            assert!(state.slots.contains_key(&stale_plain_key));
+            assert!(!state.slots.contains_key(&idle_key));
+            assert_eq!(state.slots.len(), MAX_HEALTH_SLOTS);
+            assert!(
+                state
+                    .slots
+                    .get(&stale_active_key)
+                    .is_some_and(|slot| slot.active_rejection)
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_slot_still_evicts_when_every_slot_is_protective() {
+        let store = ProviderAuthHealthStore::new();
+        {
+            let mut state = store.inner.lock().expect("store inner");
+            for index in 0..MAX_HEALTH_SLOTS {
+                let slot = HealthSlot {
+                    health: Some(ProviderAuthHealth::new(
+                        "nous",
+                        AuthHealthStatus::Stale,
+                        Some(StaleReason::RefreshRejected),
+                        "stale slot",
+                        None,
+                        1.0,
+                    )),
+                    active_rejection: true,
+                    last_used: 1,
+                    ..HealthSlot::default()
+                };
+                state
+                    .slots
+                    .insert((format!("home-{index}"), "nous".to_owned(), None), slot);
+            }
+            assert_eq!(state.slots.len(), MAX_HEALTH_SLOTS);
+
+            let new_key = ("home-new".to_owned(), "nous".to_owned(), None);
+            assert!(state.ensure_slot(&new_key));
+            assert!(state.slots.contains_key(&new_key));
+            assert_eq!(state.slots.len(), MAX_HEALTH_SLOTS);
+            assert_eq!(
+                state
+                    .slots
+                    .values()
+                    .filter(|slot| slot.health.is_some())
+                    .count(),
+                MAX_HEALTH_SLOTS - 1
+            );
+        }
+    }
+
+    #[test]
     fn background_refresh_rejects_unusable_credential_like_manual_restore() {
         let credential =
             RefreshedCredential::from_parts("tok", Some("http://169.254.169.254/".to_owned()));
@@ -2919,6 +3334,49 @@ mod tests {
             RefreshedCredential::from_parts("token", Some("https://api.example.com/v1".to_owned()));
         assert_eq!(accepted.base_url(), Some("https://api.example.com/v1"));
         assert!(accepted.into_usable().is_some());
+    }
+
+    #[test]
+    fn refreshed_credential_rejects_control_characters_inside_tokens() {
+        for token in ["tok\u{7}en", "tok\ten", "tok\nen", "tok\0en", "tok\u{1b}en"] {
+            assert!(
+                RefreshedCredential::new(token).into_usable().is_none(),
+                "{token:?}"
+            );
+        }
+
+        let padded = RefreshedCredential::new("  padded-token \n")
+            .into_usable()
+            .expect("trimmed token");
+        assert_eq!(padded.access_token(), "padded-token");
+    }
+
+    #[test]
+    fn refreshed_base_url_is_returned_in_canonical_form() {
+        let credential = RefreshedCredential::from_parts(
+            "token",
+            Some("  HTTPS://API.Example.COM/v1?mode=Test  ".to_owned()),
+        );
+        assert_eq!(
+            credential.base_url(),
+            Some("https://api.example.com/v1?mode=Test")
+        );
+        let usable = credential
+            .into_usable()
+            .expect("canonical usable credential");
+        assert_eq!(
+            usable.base_url(),
+            Some("https://api.example.com/v1?mode=Test")
+        );
+
+        assert_eq!(
+            validate_refreshed_base_url(" https://api.example.com "),
+            Some("https://api.example.com/".to_owned())
+        );
+
+        let with_base_url =
+            RefreshedCredential::new("token").with_base_url(" https://api.example.com/v2 ");
+        assert_eq!(with_base_url.base_url(), Some("https://api.example.com/v2"));
     }
 
     #[test]
@@ -3246,6 +3704,81 @@ mod tests {
         assert!(!message.contains(leaked_prefix), "{message}");
         assert!(!message.contains("QUJD"), "{message}");
         assert!(message.contains("[REDACTED]"), "{message}");
+    }
+
+    #[test]
+    fn whitespace_variant_pem_headers_are_scrubbed() {
+        let body_line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo";
+        let body = body_line.repeat(300);
+        assert!(body.len() > MAX_RAW_DETAIL_BYTES + 1_000);
+        let leaked_prefix = &body[..64];
+
+        let key_label = ["PRIVATE", "KEY"].join(" ");
+        let begin_prefix = ["-----BEG", "IN"].concat();
+        let pem_footer = format!("-----END {key_label}-----");
+        let headers = [
+            format!("{begin_prefix}\t{key_label}-----"),
+            format!("{begin_prefix}  {key_label}-----"),
+            format!("{begin_prefix}\n{key_label}-----"),
+            format!("{begin_prefix} {key_label}-----"),
+        ];
+
+        for header in &headers {
+            let pem = format!("{header}\n{body}\n{pem_footer}");
+
+            // `bound_raw_detail` does not collapse whitespace, so this asserts
+            // that the marker finder itself recognizes every separator variant
+            // before the raw byte cap can cut the base64 body.
+            let bounded = bound_raw_detail(&pem);
+            assert!(
+                !bounded.to_ascii_lowercase().contains("-----begin"),
+                "{header:?}"
+            );
+            assert!(!bounded.contains(&key_label), "{header:?}");
+            assert!(!bounded.contains(leaked_prefix), "{header:?}");
+
+            let transient = normalize_transient_message(&pem);
+            assert!(
+                !transient.to_ascii_lowercase().contains("-----begin"),
+                "{header:?}"
+            );
+            assert!(!transient.contains(&key_label), "{header:?}");
+            assert!(!transient.contains(leaked_prefix), "{header:?}");
+            assert!(transient.contains("[REDACTED]"), "{header:?}");
+
+            let detail = ProviderAuthHealth::new(
+                "openai-codex",
+                AuthHealthStatus::Stale,
+                Some(StaleReason::ApiRejected401),
+                &pem,
+                None,
+                1.0,
+            )
+            .detail
+            .expect("scrubbed detail");
+            assert!(
+                !detail.to_ascii_lowercase().contains("-----begin"),
+                "{header:?}"
+            );
+            assert!(!detail.contains(&key_label), "{header:?}");
+            assert!(!detail.contains(leaked_prefix), "{header:?}");
+            assert!(detail.contains("[REDACTED]"), "{header:?}");
+
+            let prefixed = format!("provider rejected request: {pem}");
+            let transient = normalize_transient_message(&prefixed);
+            assert!(!transient.contains(&key_label), "{header:?}");
+            assert!(!transient.contains(leaked_prefix), "{header:?}");
+            assert!(transient.contains("[REDACTED]"), "{header:?}");
+        }
+
+        // Short inputs exercise the collapse-before-redaction path directly.
+        for header in &headers[..2] {
+            let short = format!("{header}\n{leaked_prefix}\n{pem_footer}");
+            let transient = normalize_transient_message(&short);
+            assert!(!transient.contains(&key_label), "{header:?}");
+            assert!(!transient.contains(leaked_prefix), "{header:?}");
+            assert!(transient.contains("[REDACTED]"), "{header:?}");
+        }
     }
 
     #[test]
