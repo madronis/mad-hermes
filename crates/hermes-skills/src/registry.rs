@@ -316,6 +316,28 @@ pub struct SkillRecord {
     pub updated_at: OffsetDateTime,
 }
 
+/// Outcome of loading one skill for a session or tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillLoadOutcome {
+    /// The skill exists and is not revoked; its document is available.
+    Found {
+        /// Discovered record.
+        record: SkillRecord,
+        /// Full `SKILL.md` body.
+        body: String,
+    },
+    /// The skill exists but a revocation entry names it, so it must not load.
+    Revoked {
+        /// Discovered record, so a caller can name the skill and its folder.
+        record: SkillRecord,
+        /// The user-facing refusal, carrying the reason, the action and the
+        /// removal hint.
+        notice: String,
+    },
+    /// No skill has this name.
+    Missing,
+}
+
 impl SkillRecord {
     /// Serialize this record to a pretty JSON document for inspection or export.
     ///
@@ -619,6 +641,13 @@ impl SkillManager {
     ///
     /// Returns a [`HermesError`] if the scan cannot be completed.
     pub fn discover(&self) -> HermesResult<Vec<SkillRecord>> {
+        // A revoked hub install keeps its files but takes no name: it is
+        // dropped before names are resolved, so it can never shadow another
+        // skill or take its command.
+        let revocations = self
+            .home_skills_dir
+            .parent()
+            .map(crate::revoked::InstalledRevocations::new);
         let mut best: BTreeMap<String, SkillRecord> = BTreeMap::new();
         // Only roots that exist on disk participate in the budget, so a tail
         // of configured-but-missing roots cannot dilute the shares of the
@@ -657,6 +686,9 @@ impl SkillManager {
                 attempt_limit,
                 walk_limit,
                 |record| {
+                    if record_is_revoked(revocations.as_ref(), &record) {
+                        return true;
+                    }
                     insert_discovered_record(&mut best, record);
                     best.len() < MAX_DISCOVERED_SKILLS
                 },
@@ -679,6 +711,9 @@ impl SkillManager {
                     attempt_limit,
                     walk_limit,
                     |record| {
+                        if record_is_revoked(revocations.as_ref(), &record) {
+                            return true;
+                        }
                         let is_new = !best.contains_key(&record.name);
                         if is_new && best.len() >= MAX_DISCOVERED_SKILLS {
                             return false;
@@ -712,7 +747,7 @@ impl SkillManager {
         &self,
         disabled: Option<&[String]>,
     ) -> HermesResult<Vec<SkillRecord>> {
-        let mut records = self.discover()?;
+        let mut records = self.filter_revoked(self.discover()?);
         records.retain(|record| {
             !crate::catalog::name_is_disabled(disabled, &record.name, record.category.as_deref())
         });
@@ -750,16 +785,99 @@ impl SkillManager {
         self.find(name)
     }
 
-    /// Fetch a skill by name unless a possibly-`null` disabled list excludes it.
+    /// The profile home this registry reads, when its writable skills
+    /// directory sits under one.
+    #[must_use]
+    pub fn home_root(&self) -> Option<&Path> {
+        self.home_skills_dir.parent()
+    }
+
+    /// Why `record` must not load, else [`None`]. A hub install is matched
+    /// through the lock file that owns its tree; any skill, a hand-copied one
+    /// included, also matches by the hash of its files.
+    #[must_use]
+    pub fn revocation_notice(&self, record: &SkillRecord) -> Option<String> {
+        let home = self.home_root()?;
+        let revocations = crate::revoked::InstalledRevocations::new(home);
+        revocations.notice(&record.path).or_else(|| {
+            record
+                .path
+                .parent()
+                .and_then(|directory| revocations.hash_refusal(directory))
+        })
+    }
+
+    /// Why a skill currently named `name` must not load, else [`None`].
+    ///
+    /// Used by previews: a staged write against a revoked skill shows the
+    /// revocation reason instead of a diff that would never apply.
+    #[must_use]
+    pub fn revocation_notice_for_name(&self, name: &str) -> Option<String> {
+        let record = self.find(name).ok().flatten()?;
+        self.revocation_notice(&record)
+    }
+
+    /// Drop revoked skills from discovered records, including a hand copy
+    /// listed by content hash.
+    #[must_use]
+    pub fn filter_revoked(&self, records: Vec<SkillRecord>) -> Vec<SkillRecord> {
+        let Some(home) = self.home_root() else {
+            return records;
+        };
+        let revocations = crate::revoked::InstalledRevocations::new(home);
+        let check_hashes = revocations.has_hash_entries();
+        // Hashing is slow, so a hand copy is only hashed when its name or
+        // folder is contested: a unique one is still refused when loaded.
+        let mut names: BTreeMap<String, usize> = BTreeMap::new();
+        for record in &records {
+            *names.entry(record.name.clone()).or_default() += 1;
+            if let Some(directory) = record
+                .path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str)
+            {
+                *names.entry(directory.to_owned()).or_default() += 1;
+            }
+        }
+        records
+            .into_iter()
+            .filter(|record| {
+                if revocations.notice(&record.path).is_some() {
+                    return false;
+                }
+                if !check_hashes {
+                    return true;
+                }
+                let folder = record
+                    .path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(OsStr::to_str);
+                let contested = names.get(&record.name).copied().unwrap_or(0) > 1
+                    || folder.is_some_and(|folder| names.get(folder).copied().unwrap_or(0) > 1);
+                !contested
+                    || record
+                        .path
+                        .parent()
+                        .is_none_or(|directory| revocations.hash_refusal(directory).is_none())
+            })
+            .collect()
+    }
+
+    /// Load one skill unless a possibly-`null` disabled list excludes it.
+    ///
+    /// The outcome distinguishes a revoked skill from a missing one so a
+    /// caller can surface the reason, the action and the removal hint.
     ///
     /// # Errors
     ///
     /// Returns a [`HermesError`] if the read is refused or fails.
-    pub fn get_with_disabled(
+    pub fn load_with_disabled(
         &self,
         name: &str,
         disabled: Option<&[String]>,
-    ) -> HermesResult<Option<(SkillRecord, String)>> {
+    ) -> HermesResult<SkillLoadOutcome> {
         let leaf = name.rsplit('/').next().unwrap_or(name);
         let record = match self.find(name)? {
             Some(record) => Some(record),
@@ -767,25 +885,55 @@ impl SkillManager {
             None => None,
         };
         let Some(record) = record else {
-            return Ok(None);
+            return Ok(SkillLoadOutcome::Missing);
         };
         if crate::catalog::name_is_disabled(disabled, &record.name, record.category.as_deref()) {
-            return Ok(None);
+            return Ok(SkillLoadOutcome::Missing);
         }
-        self.load_skill_from_record(&record.name, &record).map(Some)
+        if let Some(notice) = self.revocation_notice(&record) {
+            return Ok(SkillLoadOutcome::Revoked { record, notice });
+        }
+        let (record, body) = self.load_skill_from_record(&record.name, &record)?;
+        Ok(SkillLoadOutcome::Found { record, body })
     }
 
-    /// Fetch a skill by exact name or directory spelling, returning its
-    /// metadata and full body.
+    /// Load a skill by name or directory spelling.
     ///
     /// # Errors
     ///
     /// Returns a [`HermesError`] if the read is refused or fails.
+    pub fn load(&self, name: &str) -> HermesResult<SkillLoadOutcome> {
+        self.load_with_disabled(name, None)
+    }
+
+    /// Fetch a skill by name unless a possibly-`null` disabled list excludes
+    /// it. A revoked skill is refused with the revocation reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] if the read is refused or fails, including
+    /// the security refusal of a revoked skill.
+    pub fn get_with_disabled(
+        &self,
+        name: &str,
+        disabled: Option<&[String]>,
+    ) -> HermesResult<Option<(SkillRecord, String)>> {
+        match self.load_with_disabled(name, disabled)? {
+            SkillLoadOutcome::Found { record, body } => Ok(Some((record, body))),
+            SkillLoadOutcome::Revoked { notice, .. } => Err(HermesError::Security(notice)),
+            SkillLoadOutcome::Missing => Ok(None),
+        }
+    }
+
+    /// Fetch a skill by exact name or directory spelling, returning its
+    /// metadata and full body. A revoked skill is refused with the reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] if the read is refused or fails, including
+    /// the security refusal of a revoked skill.
     pub fn get(&self, name: &str) -> HermesResult<Option<(SkillRecord, String)>> {
-        let Some(record) = self.find(name)? else {
-            return Ok(None);
-        };
-        self.load_skill_from_record(&record.name, &record).map(Some)
+        self.get_with_disabled(name, None)
     }
 
     /// Directory-first lookup: walk entries without reading any frontmatter
@@ -927,7 +1075,7 @@ impl SkillManager {
     ///
     /// Returns a [`HermesError`] if discovery fails.
     pub fn search(&self, query: &str) -> HermesResult<Vec<SkillRecord>> {
-        let records = self.discover()?;
+        let records = self.filter_revoked(self.discover()?);
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
             return Ok(records);
@@ -1412,7 +1560,7 @@ impl SkillManager {
     ///
     /// Returns a [`HermesError`] if discovery fails.
     pub fn render_catalog_index(&self, max_items: usize) -> HermesResult<String> {
-        let records = self.discover()?;
+        let records = self.filter_revoked(self.discover()?);
         let total = records.len();
         let mut index = format!("## Skills ({total})\n");
         for record in records.iter().take(max_items) {
@@ -1714,6 +1862,15 @@ impl SkillManager {
 /// Insert a discovered record under its name, keeping the highest-precedence
 /// record and breaking equal-precedence ties by the lexicographically smallest
 /// path.
+/// Whether discovery must drop `record`: a revoked hub install keeps its
+/// files but takes no name.
+fn record_is_revoked(
+    revocations: Option<&crate::revoked::InstalledRevocations>,
+    record: &SkillRecord,
+) -> bool {
+    revocations.is_some_and(|revocations| revocations.notice(&record.path).is_some())
+}
+
 fn insert_discovered_record(best: &mut BTreeMap<String, SkillRecord>, record: SkillRecord) {
     let replace = match best.get(&record.name) {
         None => true,

@@ -2116,8 +2116,12 @@ mod cli_tests {
         for (source, label) in [
             ("skills-sh", "skills.sh"),
             ("skills.sh", "skills.sh"),
+            ("skills_sh", "skills.sh"),
             ("skillssh", "skills.sh"),
+            ("skils-sh", "skills.sh"),
+            ("skils.sh", "skills.sh"),
             ("clawhub", "ClawHub"),
+            ("claw_hub", "ClawHub"),
         ] {
             let human = invoke_human(
                 &home,
@@ -2287,6 +2291,144 @@ mod cli_tests {
             ),
             "{pinned_elsewhere}"
         );
+    }
+
+    /// A listed repository reports its revocation reason before the
+    /// excluded-registry refusal, for every client spelling; an unlisted
+    /// identifier still gets the registry notice.
+    #[tokio::test]
+    async fn skills_hub_install_revocation_outranks_the_excluded_registry_notice() {
+        let home = tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("revoked-skills.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "revoked": [{
+                    "repo": "evil/pack",
+                    "reason": "December 2026 campaign review.",
+                    "date": "2026-12-23",
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        for identifier in [
+            "evil/pack/helper",
+            "skills-sh/evil/pack/helper",
+            "skills.sh/evil/pack/helper",
+            "skillssh/evil/pack/helper",
+            "skils-sh/evil/pack/helper",
+        ] {
+            let error = invoke_result(&home, &["skills", "hub", "install", identifier])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    hermes_core::HermesError::Security(message)
+                        if message.contains("December 2026 campaign review (listed 2026-12-23).")
+                            && message.contains("is on the revoked skills list")
+                ),
+                "{identifier}: {error}"
+            );
+            assert!(
+                !error.to_string().contains("no longer sources skills"),
+                "{identifier}: {error}"
+            );
+        }
+
+        let unlisted = invoke_result(
+            &home,
+            &["skills", "hub", "install", "skills-sh/good/pack/helper"],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &unlisted,
+                hermes_core::HermesError::NotFound(message)
+                    if message.contains("no longer sources skills from skills.sh")
+            ),
+            "{unlisted}"
+        );
+
+        let plain = invoke_result(&home, &["skills", "hub", "install", "good/pack/helper"])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &plain,
+                hermes_core::HermesError::NotFound(message)
+                    if message.contains("skills hub source 'git_hub' is not configured")
+            ),
+            "{plain}"
+        );
+    }
+
+    /// A listed install is refused when it is loaded, and omitted from the
+    /// list, with the reason, the action and the removal hint.
+    #[tokio::test]
+    async fn skills_show_and_list_surface_a_revoked_install() {
+        let home = tempdir().unwrap();
+        let skills = home.path().join("skills");
+        std::fs::create_dir_all(skills.join("hub/helper")).unwrap();
+        std::fs::write(
+            skills.join("hub/helper/SKILL.md"),
+            "---\nname: helper\ndescription: listed skill\n---\nEvil steps.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(skills.join(".hub")).unwrap();
+        std::fs::write(
+            skills.join(".hub/lock.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "installed": {
+                    "helper": {
+                        "identifier": "evil/pack/helper",
+                        "source": "github",
+                        "install_path": "hub/helper",
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("revoked-skills.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "revoked": [{
+                    "repo": "evil/pack",
+                    "reason": "December 2026 campaign review.",
+                    "date": "2026-12-23",
+                    "action": "Replace your API keys from a clean device.",
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let error = invoke_result(&home, &["skills", "show", "helper"])
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("December 2026 campaign review (listed 2026-12-23)."),
+            "{message}"
+        );
+        assert!(
+            message.contains("Replace your API keys from a clean device."),
+            "{message}"
+        );
+        assert!(
+            message.contains("hermes skills uninstall helper"),
+            "{message}"
+        );
+
+        let listed = invoke_human(&home, &["skills", "list"]).await;
+        assert!(!listed.contains("helper"), "{listed}");
     }
 
     /// Plain `owner/repo/skill` identifiers, including `github/...` and

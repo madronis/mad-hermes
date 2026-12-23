@@ -596,6 +596,11 @@ pub(crate) enum SkillsHubCommand {
         /// Replace an existing skill or reinstall a tracked skill (never overrides a dangerous audit verdict).
         #[arg(long)]
         force: bool,
+        /// Force a refresh of the published revoked skills list first (bounded,
+        /// ten seconds). An online install refreshes by default; the shipped
+        /// and saved lists apply either way.
+        #[arg(long)]
+        refresh_revocation_list: bool,
     },
 }
 
@@ -608,10 +613,17 @@ pub(crate) enum SkillHubSourceArgument {
     #[value(name = "github")]
     GitHub,
     /// ClawHub ecosystem registry; excluded, so sourcing it is refused.
-    #[value(name = "clawhub")]
+    #[value(name = "clawhub", alias = "claw_hub")]
     ClawHub,
     /// SkillsSh public index, also written `skills.sh`; excluded, so sourcing it is refused.
-    #[value(name = "skills-sh", alias = "skillssh", alias = "skills.sh")]
+    #[value(
+        name = "skills-sh",
+        alias = "skillssh",
+        alias = "skills.sh",
+        alias = "skills_sh",
+        alias = "skils-sh",
+        alias = "skils.sh"
+    )]
     SkillsSh,
 }
 

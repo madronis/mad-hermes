@@ -40,7 +40,7 @@ use hermes_security::{
     unavailable_message, verify_post_approval_effect,
 };
 use hermes_skills::{
-    LearningCurator, LearningNudgeConfig, SkillManager, SkillViewDedup,
+    LearningCurator, LearningNudgeConfig, SkillLoadOutcome, SkillManager, SkillViewDedup,
     build_user_message_injection, parse_slash_skill,
 };
 use hermes_storage::{
@@ -1462,7 +1462,7 @@ impl AIAgent {
     ///
     /// Returns any [`HermesError`] reported while scanning the skill roots.
     pub fn skills_catalog(&self) -> HermesResult<Vec<(String, String, Option<String>)>> {
-        let mut records = self.skills.discover()?;
+        let mut records = self.skills.filter_revoked(self.skills.discover()?);
         records.sort_by(|left, right| left.name.cmp(&right.name));
         let secrets = Some(self.secrets.as_ref());
         Ok(records
@@ -2915,6 +2915,22 @@ impl AIAgent {
                 turn: turn_number,
             },
         );
+        // A revoked install keeps its files but no longer loads. Say why, what
+        // to do and how to remove it as the session opens, not only when the
+        // skill's command is used.
+        if turn_number == 1
+            && let Some(home) = self.skills.home_root()
+        {
+            for notice in hermes_skills::revoked::installed_notices(home).into_values() {
+                self.emit_for_session(
+                    session_id,
+                    AgentEvent::Status {
+                        level: "warn".to_owned(),
+                        message: notice,
+                    },
+                );
+            }
+        }
 
         let mut usage = TokenUsage::default();
         let mut iterations = 0_usize;
@@ -3622,15 +3638,34 @@ impl AIAgent {
         let Some((name, task)) = parse_slash_skill(user_input) else {
             return Ok(user_input.to_owned());
         };
-        let Some((record, body)) = self.skills.get(name)? else {
-            self.emit_for_session(
-                session_id,
-                AgentEvent::Status {
-                    level: "warn".to_owned(),
-                    message: format!("skill '{name}' was not found; forwarding raw user input"),
-                },
-            );
-            return Ok(user_input.to_owned());
+        let (record, body) = match self.skills.load(name)? {
+            SkillLoadOutcome::Found { record, body } => (record, body),
+            SkillLoadOutcome::Revoked { record, notice } => {
+                // The command is answered with the reason, what to do and how
+                // to remove it; the revoked document is never injected.
+                self.emit_for_session(
+                    session_id,
+                    AgentEvent::Status {
+                        level: "warn".to_owned(),
+                        message: notice.clone(),
+                    },
+                );
+                tracing::warn!(
+                    skill = %record.name,
+                    "refused to load a revoked skill"
+                );
+                return Ok(notice);
+            }
+            SkillLoadOutcome::Missing => {
+                self.emit_for_session(
+                    session_id,
+                    AgentEvent::Status {
+                        level: "warn".to_owned(),
+                        message: format!("skill '{name}' was not found; forwarding raw user input"),
+                    },
+                );
+                return Ok(user_input.to_owned());
+            }
         };
         Ok(build_user_message_injection(&record, &body, task).rendered_user_message)
     }

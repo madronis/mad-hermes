@@ -32,10 +32,11 @@ pub const UNSEARCHED_REGISTRIES: [(&str, &str, &str); 2] = [
 
 /// Spellings of the skills.sh source id accepted in source filters and
 /// identifier prefixes.
-const SKILLS_SH_ID_ALIASES: [&str; 5] = [
+const SKILLS_SH_ID_ALIASES: [&str; 6] = [
     "skills-sh",
     "skills.sh",
     "skills_sh",
+    "skillssh",
     "skils-sh",
     "skils.sh",
 ];
@@ -297,7 +298,7 @@ pub fn searched_sources(sources: &[SharedHubSearchSource]) -> Vec<SharedHubSearc
 /// still names the registry it was meant for. Bare `owner/repo/path` stays
 /// unresolved, `github/<repo>/<skill>` included: `github` is a GitHub
 /// account there.
-const IDENTIFIER_PREFIXES: [(&str, IdentifierRegistry); 13] = [
+const IDENTIFIER_PREFIXES: [(&str, IdentifierRegistry); 14] = [
     ("official/", IdentifierRegistry::Official),
     ("clawhub/", IdentifierRegistry::ClawHub),
     ("claw_hub/", IdentifierRegistry::ClawHub),
@@ -306,6 +307,7 @@ const IDENTIFIER_PREFIXES: [(&str, IdentifierRegistry); 13] = [
     ("skills-sh/", IdentifierRegistry::SkillsSh),
     ("skills.sh/", IdentifierRegistry::SkillsSh),
     ("skills_sh/", IdentifierRegistry::SkillsSh),
+    ("skillssh/", IdentifierRegistry::SkillsSh),
     ("skils-sh/", IdentifierRegistry::SkillsSh),
     ("skils.sh/", IdentifierRegistry::SkillsSh),
     ("well-known:", IdentifierRegistry::WellKnown),

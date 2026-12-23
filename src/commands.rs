@@ -1393,7 +1393,7 @@ fn run_skills_loaded(
     let skills = environment.skills();
     match command {
         SkillsCommand::List => {
-            let records = skills.discover()?;
+            let records = skills.filter_revoked(skills.discover()?);
             print_skill_records(printer, &records, &environment.secrets)
         }
         SkillsCommand::Search { query } => {

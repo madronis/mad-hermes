@@ -702,7 +702,10 @@ impl SkillIndexSnapshot {
     /// Returns a [`hermes_core::HermesError`] when the document is malformed,
     /// its version is not supported, or its manifest is inconsistent.
     pub fn from_json(raw: &str) -> HermesResult<Self> {
-        let snapshot: Self = serde_json::from_str(raw)?;
+        // A published snapshot may start with a UTF-8 BOM; parse the document
+        // without it instead of refusing an otherwise usable snapshot.
+        let snapshot: Self =
+            serde_json::from_slice(crate::revoked::strip_utf8_bom(raw.as_bytes()))?;
         if snapshot.version != SKILL_INDEX_SNAPSHOT_VERSION {
             return Err(hermes_core::HermesError::Validation(format!(
                 "unsupported skill index snapshot version {}",

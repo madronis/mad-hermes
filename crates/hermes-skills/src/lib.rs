@@ -33,6 +33,7 @@ pub mod linter;
 pub mod listing;
 pub mod pending_preview;
 pub mod registry;
+pub mod revoked;
 pub mod view_dedup;
 pub mod warmup;
 
@@ -67,7 +68,17 @@ pub use pending_preview::{
     PendingAction, PendingApplyOutcome, PendingSkillOp, PendingSkillRecord, SkillGistInput,
     SkillPendingStore, find_skill, skill_gist,
 };
-pub use registry::{SkillManager, SkillRecord, SkillSource};
+pub use registry::{SkillLoadOutcome, SkillManager, SkillRecord, SkillSource};
+pub use revoked::{
+    InstalledRevocations, LockRecord, MAX_REVOKED_FEED_BYTES, REVOCATION_DOWNLOAD_TIMEOUT_SECS,
+    REVOCATION_FAILURE_BACKOFF_SECS, REVOCATION_INSTALL_REFRESH_SECS, REVOCATION_REFRESH_SECS,
+    REVOKED_SKILL_PREFIX, Revocation, RevocationCandidate, RevocationFeedError, RevocationList,
+    RevocationRefusal, SHIPPED_REVOKED_SKILLS_JSON, UTF8_BOM, bundle_content_hash,
+    bundled_revocations, content_hash, feed_is_fresh, install_refusal, installed_notice,
+    installed_notices, load_refusal, parse_feed_bytes, policy_source_id, read_feed_file,
+    read_lock_records, resolve_install_dir, resolve_install_path, revocations_for_home,
+    save_feed_bytes, saved_feed_path, source_repos, strip_utf8_bom,
+};
 pub use view_dedup::{
     LinkedFileSource, ReplacedSkillViewRow, SKILL_VIEW_DEDUP_CAP, SKILL_VIEW_DEDUP_MESSAGE,
     SKILL_VIEW_DEDUP_SESSION_CAP, SkillViewDedup, SkillViewOutcome, serve_skill_file,

@@ -88,6 +88,36 @@ const MAX_PENDING_ROLLBACK_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(any(not(unix), test))]
 static PENDING_ROLLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Deepest nested batch a preview walks before giving up on finding a
+/// revoked skill name.
+const MAX_PREVIEW_REVOCATION_DEPTH: usize = 32;
+
+/// The revocation reason for the first skill a pending payload names, if one
+/// is revoked. A preview shows the reason instead of a diff that could never
+/// apply.
+fn revoked_preview_notice(
+    manager: &SkillManager,
+    payload: &PendingSkillOp,
+    depth: usize,
+) -> Option<String> {
+    if depth > MAX_PREVIEW_REVOCATION_DEPTH {
+        return None;
+    }
+    if !payload.name.is_empty()
+        && let Some(notice) = manager.revocation_notice_for_name(&payload.name)
+    {
+        return Some(notice);
+    }
+    if let Some(operations) = payload.operations.as_deref() {
+        for nested in operations {
+            if let Some(notice) = revoked_preview_notice(manager, nested, depth.saturating_add(1)) {
+                return Some(notice);
+            }
+        }
+    }
+    None
+}
+
 /// One pending skill operation.
 ///
 /// Every optional field distinguishes an omitted value from an explicitly
@@ -387,6 +417,11 @@ impl SkillPendingStore {
     ) -> String {
         let payload = &record.payload;
         let gist = skill_gist(payload.action, &payload.name, gist_fields(payload));
+        if let Some(manager) = manager
+            && let Some(notice) = revoked_preview_notice(manager, payload, 0)
+        {
+            return bound_preview_text(format!("## {gist}\n\n{notice}\n"));
+        }
         let diff = preview_op(manager, payload, &mut BTreeMap::new(), 0).text;
         bound_preview_text(format!("## {gist}\n\n{diff}"))
     }

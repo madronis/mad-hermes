@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, SessionId, validate_subagent_schema_definition};
 use hermes_security::Redactor;
-use hermes_skills::{SkillFrontmatter, SkillViewDedup, SkillViewOutcome, serve_skill_file};
+use hermes_skills::{
+    SkillFrontmatter, SkillLoadOutcome, SkillViewDedup, SkillViewOutcome, serve_skill_file,
+};
 use hermes_storage::{
     CronJobRecord, CronRunRecord, MemoryScope, SenderScope, SessionOrigin, StateStore,
 };
@@ -772,7 +774,7 @@ impl Tool for SkillsTool {
         }
         match action {
             "list" => {
-                let skills = ctx.skills.discover()?;
+                let skills = ctx.skills.filter_revoked(ctx.skills.discover()?);
                 json_output(json!({"action": "list", "skills": skills, "count": skills.len()}))
             }
             "search" => {
@@ -808,9 +810,8 @@ impl Tool for SkillsTool {
             }
             "get" => {
                 let name = required_string(&args, "name")?;
-                let result = ctx.skills.get(name)?;
-                match result {
-                    Some((record, body)) => {
+                match ctx.skills.load(name)? {
+                    SkillLoadOutcome::Found { record, body } => {
                         let redacted = Redactor::redact_text(&body, Some(ctx.secrets.as_ref()));
                         let (body, truncated) = bounded_skill_body(&redacted);
                         json_output(json!({
@@ -821,7 +822,16 @@ impl Tool for SkillsTool {
                             "truncated": truncated,
                         }))
                     }
-                    None => json_output(json!({"action": "get", "found": false, "name": name})),
+                    SkillLoadOutcome::Revoked { record, notice } => json_output(json!({
+                        "action": "get",
+                        "found": false,
+                        "revoked": true,
+                        "name": record.name,
+                        "error": notice,
+                    })),
+                    SkillLoadOutcome::Missing => {
+                        json_output(json!({"action": "get", "found": false, "name": name}))
+                    }
                 }
             }
             "create" => {
@@ -926,12 +936,24 @@ impl Tool for SkillViewTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         let name = required_string(&args, "name")?;
         let file_path = optional_string(&args, "file_path")?;
-        let Some((skill, body)) = ctx.skills.get(name)? else {
-            return json_output(json!({
-                "success": false,
-                "name": name,
-                "error": "skill not found"
-            }));
+        let (skill, body) = match ctx.skills.load(name)? {
+            SkillLoadOutcome::Found { record, body } => (record, body),
+            SkillLoadOutcome::Revoked { record, notice } => {
+                return json_output(json!({
+                    "success": false,
+                    "revoked": true,
+                    "name": record.name.clone(),
+                    "skill": record,
+                    "error": notice
+                }));
+            }
+            SkillLoadOutcome::Missing => {
+                return json_output(json!({
+                    "success": false,
+                    "name": name,
+                    "error": "skill not found"
+                }));
+            }
         };
         if let Some(file_path) = file_path {
             let Some(skill_root) = skill.path.parent() else {
@@ -3917,5 +3939,77 @@ mod cron_tool_tests {
                 .await,
         );
         assert_eq!(paused["changed"], true);
+    }
+    #[tokio::test]
+    async fn a_revoked_skill_never_loads_through_the_skill_tools() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = test_context(directory.path());
+        ctx.skills
+            .create(
+                &SkillFrontmatter {
+                    name: "helper".to_owned(),
+                    description: "Listed skill".to_owned(),
+                    ..Default::default()
+                },
+                "Evil steps.",
+            )
+            .unwrap();
+        let skills = directory.path().join("skills");
+        std::fs::create_dir_all(skills.join(".hub")).unwrap();
+        std::fs::write(
+            skills.join(".hub/lock.json"),
+            serde_json::to_vec(&json!({
+                "installed": {
+                    "helper": {
+                        "identifier": "evil/pack/helper",
+                        "source": "github",
+                        "install_path": "custom/helper",
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cache = directory.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        hermes_skills::revoked::save_feed_bytes(
+            directory.path(),
+            &serde_json::to_vec(&json!({
+                "revoked": [{
+                    "repo": "evil/pack",
+                    "reason": "December 2026 campaign review.",
+                    "date": "2026-12-23",
+                    "action": "Replace your API keys from a clean device.",
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let viewed = SkillViewTool::new()
+            .execute(json!({"name": "helper"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(viewed.metadata["revoked"], json!(true));
+        let error = viewed.metadata["error"].as_str().unwrap();
+        assert!(error.contains("December 2026 campaign review."), "{error}");
+        assert!(error.contains("hermes skills uninstall helper"), "{error}");
+
+        let listed = SkillsTool::new()
+            .execute(json!({"action": "list"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(listed.metadata["count"], json!(0));
+        let got = SkillsTool::new()
+            .execute(json!({"action": "get", "name": "helper"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(got.metadata["revoked"], json!(true));
+        assert!(
+            got.metadata["error"]
+                .as_str()
+                .unwrap()
+                .contains("December 2026 campaign review.")
+        );
     }
 }

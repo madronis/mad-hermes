@@ -22,6 +22,7 @@ pub mod plugin_sdk_owner;
 pub mod plugin_sdk_platform;
 pub mod plugin_sdk_read_services;
 pub mod plugins;
+pub mod revocation_feed;
 pub mod secret_store;
 pub mod skills_hub;
 mod support;
@@ -139,11 +140,17 @@ pub use plugins::{
     plugin_hook_policy, validate_plugin_catalog_entry_file_name,
     validate_plugin_catalog_entry_name, validate_plugin_hook_registration,
 };
+pub use revocation_feed::{
+    LIVE_REVOCATION_URLS, MAX_REVOCATION_FEED_BYTES, REVOCATION_FAILURE_MARKER, RevocationRefresh,
+    RevocationRefreshPolicy, failure_marker_path, refresh_revocations, refresh_revocations_default,
+    refresh_revocations_from,
+};
 pub use secret_store::ExclusiveSecretStoreLoader;
 pub use skills_hub::{
     InstalledSkill, SKILLS_INDEX_TTL_SECS, SkillAuditFinding, SkillAuditReport, SkillAuditSeverity,
     SkillAuditVerdict, SkillHubEntry, SkillHubFile, SkillHubSource, SkillLockEntry, SkillLockFile,
-    SkillSecurityScanner, SkillsHubClient,
+    SkillPreview, SkillSecurityScanner, SkillUpdateCheck, SkillUpdateStatus, SkillsHubClient,
+    refuse_revoked_entry, revoked_identifier_notice,
 };
 pub use updater::{
     MANIFEST_SIGNING_DOMAIN, ProfileStateCompatReport, ReleaseManifest, SemVer, SignatureStatus,

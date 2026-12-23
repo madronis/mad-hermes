@@ -17,7 +17,7 @@ use hermes_ecosystem::{
     PluginGuard, PluginManager, ReleaseManifest, SemVer, SignatureStatus, SkillAuditVerdict,
     SkillHubEntry, SkillHubSource, SkillLockFile, SkillSecurityScanner, SkillsHubClient,
     UpdateChecker, UpdateDecision, WorktreeManager, clear_tokens, current_release_target,
-    load_tokens, parse_ed25519_public_key_hex,
+    load_tokens, parse_ed25519_public_key_hex, refuse_revoked_entry, revoked_identifier_notice,
 };
 use hermes_gateway::PlatformAdapter;
 use hermes_media::{
@@ -1395,7 +1395,11 @@ fn skills_hub_client(
     }
     let mut client = SkillsHubClient::new()
         .with_require_https_downloads(require_https)
-        .with_force_replace(force);
+        .with_force_replace(force)
+        // Every production install opts into the bounded revoked list refresh;
+        // the client only spends the request when a remote index URL makes the
+        // command online, so a bundled official install stays offline.
+        .with_revocation_list_refresh(true);
     if let Some(dir) = resolve_optional_skills_dir() {
         client = client.with_optional_skills_dir(dir);
     }
@@ -1605,6 +1609,13 @@ async fn run_skills_hub_search(
     }
 }
 
+/// Refuse a resolved entry whose canonical or source-qualified identifier a
+/// revocation entry names.
+fn checked_hub_entry(entry: SkillHubEntry, home: Option<&Path>) -> HermesResult<SkillHubEntry> {
+    refuse_revoked_entry(&entry, home)?;
+    Ok(entry)
+}
+
 /// How one request identifier matches a source's index rows.
 ///
 /// A short slug matches the row slug exactly. A full canonical identifier
@@ -1695,6 +1706,14 @@ pub(crate) async fn resolve_hub_install_entry(
     source: Option<SkillHubSource>,
     lock_path: &Path,
 ) -> HermesResult<SkillHubEntry> {
+    let home = lock_path.parent();
+    // Revocation runs before the excluded-registry refusal and before any
+    // registry is contacted: a listed repository gives its reason here.
+    if let Some(reason) =
+        revoked_identifier_notice(identifier, source.map_or("", hub_policy_source_id), home)
+    {
+        return Err(HermesError::Security(reason));
+    }
     if let Some(notice) = source_refusal_notice(identifier, source.map_or("", hub_policy_source_id))
     {
         return Err(HermesError::NotFound(notice));
@@ -1716,15 +1735,18 @@ pub(crate) async fn resolve_hub_install_entry(
             )));
         }
         let match_on = pinned_entry_match(identifier, policy_id);
-        return fetch_hub_entry(client, pinned, match_on, identifier).await;
+        let entry = fetch_hub_entry(client, pinned, match_on, identifier).await?;
+        return checked_hub_entry(entry, home);
     }
     if is_short_name(trimmed) {
         if let Some(entry) = resolve_locked_reinstall(client, trimmed, lock_path).await? {
             return Ok(entry);
         }
-        resolve_hub_short_name(client, trimmed).await
+        let entry = resolve_hub_short_name(client, trimmed).await?;
+        checked_hub_entry(entry, home)
     } else {
-        resolve_full_hub_identifier(client, trimmed).await
+        let entry = resolve_full_hub_identifier(client, trimmed).await?;
+        checked_hub_entry(entry, home)
     }
 }
 
@@ -1744,6 +1766,32 @@ async fn resolve_locked_reinstall(
     let Some(locked) = lock.get(name) else {
         return Ok(None);
     };
+    let home = lock_path.parent();
+    // A revoked install reports its reason ahead of a registry's exclusion:
+    // what is on disk still runs, and the user must be warned.
+    let installed_path = locked.installed_path.to_string_lossy().into_owned();
+    let mut record = hermes_skills::revoked::LockRecord::from_lock_fields(
+        name,
+        &locked.lock_identifier,
+        locked.source.policy_id(),
+        &locked.download_url,
+        Some(installed_path.as_str()),
+    );
+    if let Some(skills_dir) = home.map(|home| home.join("skills"))
+        && let Some(directory) = hermes_skills::revoked::resolve_install_dir(
+            &skills_dir,
+            name,
+            Some(installed_path.as_str()),
+        )
+    {
+        record.content_hash = hermes_skills::revoked::content_hash(&directory).unwrap_or_default();
+    }
+    if let Some(entry) = hermes_skills::revoked::RevocationList::load(home).match_installed(&record)
+    {
+        return Err(HermesError::Security(
+            hermes_skills::revoked::installed_notice(name, entry),
+        ));
+    }
     // The lockfile can predate a registry's exclusion: refuse the update
     // before any registry is contacted.
     if let Some(notice) = source_refusal_notice(&locked.lock_identifier, locked.source.policy_id())
@@ -1761,7 +1809,7 @@ async fn resolve_locked_reinstall(
     let policy_id = hub_policy_source_id(pinned);
     let match_on = pinned_entry_match(recorded, policy_id);
     let entry = fetch_hub_entry(client, pinned, match_on, recorded).await?;
-    Ok(Some(entry))
+    checked_hub_entry(entry, home).map(Some)
 }
 
 /// Resolve a full identifier that names its source.
@@ -1861,16 +1909,16 @@ async fn resolve_hub_short_name(
 }
 
 /// Dispatch `hermes skills hub` subcommands.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn run_skills_hub(
     cli: &Cli,
     command: &SkillsHubCommand,
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
-    let require_https = environment
-        .effective_config(cli)?
-        .security
-        .require_https_downloads;
+    let security = environment.effective_config(cli)?.security;
+    let require_https = security.require_https_downloads;
+    let allow_private = security.allow_private_urls;
     let index_cache_dir = environment.home.cache_dir().join("skills-hub");
     match command {
         SkillsHubCommand::Search {
@@ -1955,7 +2003,19 @@ pub(crate) async fn run_skills_hub(
             source,
             index_url,
             force,
+            refresh_revocation_list,
         } => {
+            let home_root = environment.home.root();
+            // Revocation outranks the excluded-registry refusal and every
+            // other install gate: a listed repository reports its reason
+            // before anything is contacted.
+            if let Some(reason) = revoked_identifier_notice(
+                name,
+                source.map_or("", SkillHubSourceArgument::policy_id),
+                Some(home_root),
+            ) {
+                return Err(HermesError::Security(reason));
+            }
             if let Some(notice) =
                 source_refusal_notice(name, source.map_or("", SkillHubSourceArgument::policy_id))
             {
@@ -1970,6 +2030,23 @@ pub(crate) async fn run_skills_hub(
                 *force,
                 Some(&install_cache_dir),
             )?;
+            // The flag forces a fetch even when the saved copy is fresh; an
+            // online install (a remote index URL) refreshes by default and
+            // fails open to the shipped and saved lists. Both run before the
+            // entry is resolved, so a newly listed repository is refused
+            // without its index being fetched.
+            if *refresh_revocation_list {
+                let _ = hermes_ecosystem::refresh_revocations(
+                    home_root,
+                    hermes_ecosystem::RevocationRefreshPolicy {
+                        allow_private,
+                        max_age: Duration::ZERO,
+                        ..hermes_ecosystem::RevocationRefreshPolicy::default()
+                    },
+                )
+                .await;
+            }
+            client.refresh_revocation_list(home_root).await;
             let lock_path = environment.home.root().join("skills.lock.json");
             let entry = resolve_hub_install_entry(
                 &client,

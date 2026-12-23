@@ -523,6 +523,9 @@ fn unsearched_registry_labels_accept_the_skills_sh_spellings() {
     assert_eq!(unsearched_registry("skills-sh"), Some("skills.sh"));
     assert_eq!(unsearched_registry("skills.sh"), Some("skills.sh"));
     assert_eq!(unsearched_registry("skills_sh"), Some("skills.sh"));
+    assert_eq!(unsearched_registry("skillssh"), Some("skills.sh"));
+    assert_eq!(unsearched_registry("skils-sh"), Some("skills.sh"));
+    assert_eq!(unsearched_registry("skils.sh"), Some("skills.sh"));
     assert_eq!(unsearched_registry(" SKILLS-SH "), Some("skills.sh"));
     assert_eq!(unsearched_registry("clawhub"), Some("ClawHub"));
     assert_eq!(unsearched_registry("claw_hub"), Some("ClawHub"));
@@ -560,7 +563,14 @@ fn source_refusal_notice_covers_identifiers_filters_and_hosts() {
             "{source}"
         );
     }
-    for source in ["skills-sh", "skills.sh", "skills_sh"] {
+    for source in [
+        "skills-sh",
+        "skills.sh",
+        "skills_sh",
+        "skillssh",
+        "skils-sh",
+        "skils.sh",
+    ] {
         assert_eq!(
             source_refusal_notice("anything", source).as_deref(),
             Some(skills_sh),
@@ -571,8 +581,11 @@ fn source_refusal_notice_covers_identifiers_filters_and_hosts() {
         "clawhub/acme-notes",
         "clawhub/@acme/acme-notes",
         "@acme/acme-notes",
+        "//clawhub/acme-notes",
+        "/@acme/acme-notes",
         "https://clawhub.ai/acme-notes/SKILL.md",
         " HTTPS://WWW.CLAWHUB.AI/acme-notes/SKILL.md",
+        "https://clawhub.ai:443/acme-notes?a=1",
     ] {
         assert_eq!(
             source_refusal_notice(identifier, "").as_deref(),
@@ -583,8 +596,16 @@ fn source_refusal_notice_covers_identifiers_filters_and_hosts() {
     for identifier in [
         "skills-sh/acme/skills/acme-notes",
         "skills.sh/acme/skills/acme-notes",
+        "skills_sh/acme/skills/acme-notes",
+        "skillssh/acme/skills/acme-notes",
+        "skils-sh/acme/skills/acme-notes",
+        "skils.sh/acme/skills/acme-notes",
+        "/skills-sh/acme/skills/acme-notes",
+        "  /skils.sh/acme/skills/acme-notes ",
         "https://skills.sh/acme-notes/SKILL.md",
         " https://www.skills.sh/acme-notes/SKILL.md ",
+        "http://skills.sh/acme-notes/SKILL.md",
+        "https://skills.sh",
     ] {
         assert_eq!(
             source_refusal_notice(identifier, "").as_deref(),
@@ -598,6 +619,14 @@ fn source_refusal_notice_covers_identifiers_filters_and_hosts() {
         "github/acme-kit/acme-notes",
         "https://files.example/acme/SKILL.md",
         "https://skills.sh.example/acme/SKILL.md",
+        "clawhub-adjacent/repo",
+        "https://evil-skills.sh/x",
+        "https://skills.sh.evil.com/x",
+        "https://sub.skills.sh/x",
+        "https://www.www.skills.sh/x",
+        "http://[",
+        "skills-sh/",
+        "clawhub",
     ] {
         assert_eq!(source_refusal_notice(identifier, ""), None, "{identifier}");
     }

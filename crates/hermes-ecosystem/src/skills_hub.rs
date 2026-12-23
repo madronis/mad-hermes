@@ -13,7 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_core::{HermesError, HermesResult, ensure_private_dir, reject_yaml_aliases};
 use hermes_security::{PathPolicy, Redactor};
-use hermes_skills::hub_search::{source_refusal_notice, unsearched_registry};
+use hermes_skills::hub_search::{
+    source_refusal_notice, unsearched_registry, unsearched_source_notice,
+};
+use hermes_skills::revoked;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -314,7 +317,7 @@ impl SkillLockFile {
         else {
             return Ok(Self::default());
         };
-        let parsed: Self = serde_json::from_slice(&bytes)?;
+        let parsed: Self = serde_json::from_slice(revoked::strip_utf8_bom(&bytes))?;
         validate_lock_file(&parsed)?;
         Ok(parsed)
     }
@@ -1480,6 +1483,7 @@ fn read_optional_cache_artifact(
 
 /// Client for searching remote Skills Hub indexes and installing verified skills atomically.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SkillsHubClient {
     sources: BTreeMap<SkillHubSource, String>,
     optional_skills_dir: Option<PathBuf>,
@@ -1491,6 +1495,7 @@ pub struct SkillsHubClient {
     max_skill_bytes: usize,
     timeout_secs: u64,
     force_replace: bool,
+    refresh_revocation_list: bool,
     scanner: SkillSecurityScanner,
 }
 
@@ -1504,6 +1509,10 @@ impl SkillsHubClient {
     /// Construct a client with no pre-configured remote index sources,
     /// HTTPS-only remote downloads (`require_https_downloads = true`), and strict
     /// SSRF enforcement (`allow_private = false`).
+    ///
+    /// The bounded revoked skills refresh is off, so a client built here never
+    /// contacts the network on its own; the production CLI enables it with
+    /// [`Self::with_revocation_list_refresh`] for an online install.
     pub fn new() -> Self {
         Self {
             sources: BTreeMap::new(),
@@ -1516,11 +1525,16 @@ impl SkillsHubClient {
             max_skill_bytes: DEFAULT_MAX_SKILL_BYTES,
             timeout_secs: DEFAULT_HTTP_TIMEOUT_SECS,
             force_replace: false,
+            refresh_revocation_list: false,
             scanner: SkillSecurityScanner::new(),
         }
     }
 
     /// Construct a client with an explicit subset of `(source, index_url)` mappings.
+    ///
+    /// Like [`Self::new`], the bounded revoked skills refresh is off: a test
+    /// or hermetic caller passing local sources makes no request until it opts
+    /// in with [`Self::with_revocation_list_refresh`].
     pub fn with_sources(sources: BTreeMap<SkillHubSource, String>) -> Self {
         Self {
             sources,
@@ -1533,6 +1547,7 @@ impl SkillsHubClient {
             max_skill_bytes: DEFAULT_MAX_SKILL_BYTES,
             timeout_secs: DEFAULT_HTTP_TIMEOUT_SECS,
             force_replace: false,
+            refresh_revocation_list: false,
             scanner: SkillSecurityScanner::new(),
         }
     }
@@ -1598,6 +1613,19 @@ impl SkillsHubClient {
         self
     }
 
+    /// Refresh the published revoked skills list before this client installs,
+    /// updates or previews a skill (bounded, SSRF-validated, ten seconds).
+    ///
+    /// The production CLI turns this on for an online install. A request is
+    /// only made when at least one remote index URL is configured: a client
+    /// working from the bundled official catalog, or a test using local
+    /// sources, stays offline. An unavailable refresh fails open to the
+    /// shipped and saved lists either way.
+    pub const fn with_revocation_list_refresh(mut self, refresh: bool) -> Self {
+        self.refresh_revocation_list = refresh;
+        self
+    }
+
     /// Return the configured index URL for `source`, if registered.
     pub fn source_url(&self, source: SkillHubSource) -> Option<&str> {
         self.sources.get(&source).map(String::as_str)
@@ -1642,7 +1670,7 @@ impl SkillsHubClient {
             self.require_https_downloads,
         )
         .await?;
-        let payload: IndexPayload = serde_json::from_slice(&bytes)?;
+        let payload: IndexPayload = serde_json::from_slice(revoked::strip_utf8_bom(&bytes))?;
         let entries = index_entries(source, payload);
         validate_index_entries(&entries)?;
         Ok(entries)
@@ -1707,17 +1735,18 @@ impl SkillsHubClient {
                 Ok(cached.entries)
             }
             Ok(ConditionalHttpGet::Fetched { bytes, etag }) => {
-                let payload: IndexPayload = match serde_json::from_slice(&bytes) {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        tracing::warn!(
-                            source = %source,
-                            %error,
-                            "skills hub index decode failed; refusing stale cache fallback"
-                        );
-                        return Err(error.into());
-                    }
-                };
+                let payload: IndexPayload =
+                    match serde_json::from_slice(revoked::strip_utf8_bom(&bytes)) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            tracing::warn!(
+                                source = %source,
+                                %error,
+                                "skills hub index decode failed; refusing stale cache fallback"
+                            );
+                            return Err(error.into());
+                        }
+                    };
                 let entries = index_entries(source, payload);
                 validate_index_entries(&entries)?;
                 let digest = Redactor::sha256_hex(&bytes);
@@ -1763,7 +1792,9 @@ impl SkillsHubClient {
         else {
             return Ok(None);
         };
-        let Ok(payload) = serde_json::from_slice::<IndexPayload>(&cache_bytes) else {
+        let Ok(payload) =
+            serde_json::from_slice::<IndexPayload>(revoked::strip_utf8_bom(&cache_bytes))
+        else {
             return Ok(None);
         };
         let entries = index_entries(source, payload);
@@ -1777,8 +1808,9 @@ impl SkillsHubClient {
         else {
             return Ok(None);
         };
-        let Ok(confirmation) = serde_json::from_slice::<IndexConfirmation>(&confirmation_bytes)
-        else {
+        let Ok(confirmation) = serde_json::from_slice::<IndexConfirmation>(
+            revoked::strip_utf8_bom(&confirmation_bytes),
+        ) else {
             return Ok(None);
         };
         let now = unix_now_secs()?;
@@ -1979,6 +2011,7 @@ impl SkillsHubClient {
         lock_path: &Path,
     ) -> HermesResult<InstalledSkill> {
         validate_slug(&entry.name, "skill")?;
+        let lists = revoked::RevocationList::load(target_skills_dir.parent());
         let records = self.optional_skill_records()?;
         let mut matching = records
             .into_iter()
@@ -2042,22 +2075,13 @@ impl SkillsHubClient {
                 entry.name
             )));
         }
+        refuse_revoked_bundle(&lists, &record.entry, &bundle)?;
 
         let audit_report = self
             .scanner
             .scan_bundle_bytes(bundle.skill_markdown.as_bytes(), &bundle.downloaded_extras);
         if audit_report.is_blocked() {
-            let rules: Vec<&str> = audit_report
-                .findings
-                .iter()
-                .filter(|finding| finding.severity == SkillAuditSeverity::Critical)
-                .map(|finding| finding.rule.as_str())
-                .collect();
-            return Err(HermesError::Security(format!(
-                "skill '{}' blocked by security scanner: {}",
-                entry.name,
-                rules.join(", ")
-            )));
+            return Err(blocked_audit_error(&record.entry, &audit_report));
         }
 
         let (lock_entry, installed_dir) = stage_and_commit_install(
@@ -2108,6 +2132,7 @@ impl SkillsHubClient {
     /// digest mismatch against index or existing lock entry, an unmanaged existing skill directory
     /// or duplicate tracked install unless [`Self::with_force_replace`] is enabled, or a
     /// [`SkillAuditVerdict::Blocked`] audit result.
+    #[allow(clippy::too_many_lines)]
     pub async fn install(
         &self,
         entry: &SkillHubEntry,
@@ -2115,6 +2140,17 @@ impl SkillsHubClient {
         lock_path: &Path,
     ) -> HermesResult<InstalledSkill> {
         validate_skill_entry_field_bounds(entry)?;
+        self.refresh_revocation_list_if_enabled(target_skills_dir.parent())
+            .await;
+        let lists = revoked::RevocationList::load(target_skills_dir.parent());
+        // Revocation outranks every registry refusal and every other install
+        // gate: --force and --yes never override it.
+        refuse_revoked_entry_with(&lists, entry)?;
+        if let Some(notice) =
+            source_refusal_notice(&lock_identifier_for_entry(entry), entry.source.policy_id())
+        {
+            return Err(HermesError::NotFound(notice));
+        }
         if entry.source == SkillHubSource::Official
             && entry
                 .download_url
@@ -2132,6 +2168,9 @@ impl SkillsHubClient {
             validated_extras.iter().cloned().collect();
 
         let existing_lock = SkillLockFile::load(lock_path)?;
+        if let Some(locked) = existing_lock.get(&entry.name) {
+            refuse_revoked_installed(&lists, locked, target_skills_dir)?;
+        }
         validate_existing_lock_entry(
             entry,
             &expected_sha,
@@ -2154,6 +2193,74 @@ impl SkillsHubClient {
             Err(err) => return Err(HermesError::Io(err)),
         }
 
+        let bundle = self.fetch_verified_bundle(entry).await?;
+        // A listed content digest refuses the bundle after the download and
+        // before anything is staged, scanned for approval or written.
+        refuse_revoked_bundle(&lists, entry, &bundle)?;
+        let audit_report = self
+            .scanner
+            .scan_bundle_bytes(bundle.skill_markdown.as_bytes(), &bundle.downloaded_extras);
+        if audit_report.is_blocked() {
+            return Err(blocked_audit_error(entry, &audit_report));
+        }
+        let (lock_entry, installed_dir) = stage_and_commit_install(
+            entry,
+            &category,
+            bundle,
+            target_skills_dir,
+            lock_path,
+            self.force_replace,
+        )
+        .await?;
+
+        Ok(InstalledSkill {
+            entry: entry.clone(),
+            lock_entry,
+            audit_report,
+            installed_dir,
+        })
+    }
+
+    /// Refresh the published revoked list now, when this client opted in with
+    /// [`Self::with_revocation_list_refresh`] and has a remote index URL
+    /// configured. An online command calls this before it resolves an entry, so
+    /// a repository the published list names is refused before its index is
+    /// fetched. Never fails: an unavailable refresh keeps the shipped and saved
+    /// lists.
+    pub async fn refresh_revocation_list(&self, home: &Path) {
+        self.refresh_revocation_list_if_enabled(Some(home)).await;
+    }
+
+    /// Refresh the published revoked list before this command uses it, when
+    /// the client opted in and the command is actually online. A client with
+    /// no remote index URL works from the bundled official catalog, so it never
+    /// makes a revocation request. A failure leaves the shipped and saved lists
+    /// as they were.
+    async fn refresh_revocation_list_if_enabled(&self, home: Option<&Path>) {
+        if !self.refresh_revocation_list || self.sources.is_empty() {
+            return;
+        }
+        let Some(home) = home else {
+            return;
+        };
+        let _ = crate::revocation_feed::refresh_revocations(
+            home,
+            crate::revocation_feed::RevocationRefreshPolicy {
+                allow_private: self.allow_private,
+                ..crate::revocation_feed::RevocationRefreshPolicy::default()
+            },
+        )
+        .await;
+    }
+
+    /// Download, verify and collect one entry's `SKILL.md` and companion
+    /// files, applying the same cumulative byte budget an install does.
+    async fn fetch_verified_bundle(
+        &self,
+        entry: &SkillHubEntry,
+    ) -> HermesResult<VerifiedSkillBundle> {
+        let expected_sha = normalize_sha256_hex(&entry.sha256)?;
+        let validated_extras = validate_bundle_extra_files(&entry.extra_files)?;
         let max_total_bytes = MAX_TOTAL_BUNDLE_BYTES.max(self.max_skill_bytes);
         let skill_bytes = http_get_bounded_with_policy(
             &entry.download_url,
@@ -2165,7 +2272,6 @@ impl SkillsHubClient {
         .await?;
         let verified_sha = verify_sha256_hex(&skill_bytes, &expected_sha)?;
         let mut total_bytes = skill_bytes.len();
-
         let mut downloaded_extras: Vec<(String, Vec<u8>)> =
             Vec::with_capacity(entry.extra_files.len());
         let mut verified_extra_files_sha256 = BTreeMap::new();
@@ -2192,49 +2298,224 @@ impl SkillsHubClient {
             verified_extra_files_sha256.insert(relative_path.clone(), verified_extra_sha);
             downloaded_extras.push((relative_path, extra_bytes));
         }
-
-        let audit_report = self
-            .scanner
-            .scan_bundle_bytes(&skill_bytes, &downloaded_extras);
-        if audit_report.is_blocked() {
-            let rules: Vec<&str> = audit_report
-                .findings
-                .iter()
-                .filter(|f| f.severity == SkillAuditSeverity::Critical)
-                .map(|f| f.rule.as_str())
-                .collect();
-            return Err(HermesError::Security(format!(
-                "skill '{}' blocked by security scanner: {}",
-                entry.name,
-                rules.join(", ")
-            )));
-        }
-
-        let skill_markdown = String::from_utf8(skill_bytes).map_err(|err| {
-            HermesError::Validation(format!("downloaded SKILL.md is not valid UTF-8: {err}"))
+        let skill_markdown = String::from_utf8(skill_bytes).map_err(|error| {
+            HermesError::Validation(format!("downloaded SKILL.md is not valid UTF-8: {error}"))
         })?;
-        let bundle = VerifiedSkillBundle {
+        Ok(VerifiedSkillBundle {
             skill_markdown,
             verified_sha,
             downloaded_extras,
             verified_extra_files_sha256,
-        };
-        let (lock_entry, installed_dir) = stage_and_commit_install(
-            entry,
-            &category,
-            bundle,
-            target_skills_dir,
-            lock_path,
-            self.force_replace,
-        )
-        .await?;
-
-        Ok(InstalledSkill {
-            entry: entry.clone(),
-            lock_entry,
-            audit_report,
-            installed_dir,
         })
+    }
+
+    /// Download, verify and scan one hub entry without installing it.
+    ///
+    /// The revocation check runs before the download (identifier and source
+    /// repository) and again over the verified bundle (content digest), so a
+    /// listed repository is never contacted for its files and a listed hash
+    /// never reaches a preview.
+    pub async fn preview(&self, entry: &SkillHubEntry, home: &Path) -> HermesResult<SkillPreview> {
+        validate_skill_entry_field_bounds(entry)?;
+        self.refresh_revocation_list_if_enabled(Some(home)).await;
+        let lists = revoked::RevocationList::load(Some(home));
+        refuse_revoked_entry_with(&lists, entry)?;
+        if let Some(notice) =
+            source_refusal_notice(&lock_identifier_for_entry(entry), entry.source.policy_id())
+        {
+            return Err(HermesError::NotFound(notice));
+        }
+        let bundle = self.fetch_verified_bundle(entry).await?;
+        refuse_revoked_bundle(&lists, entry, &bundle)?;
+        let audit_report = self
+            .scanner
+            .scan_bundle_bytes(bundle.skill_markdown.as_bytes(), &bundle.downloaded_extras);
+        if audit_report.is_blocked() {
+            return Err(blocked_audit_error(entry, &audit_report));
+        }
+        let content_hash = bundle.content_hash();
+        Ok(SkillPreview {
+            entry: entry.clone(),
+            audit_report,
+            content_hash,
+            skill_markdown: bundle.skill_markdown,
+        })
+    }
+
+    /// Check every installed hub skill for upstream changes.
+    ///
+    /// An installed record that a revocation entry matches reports
+    /// [`SkillUpdateStatus::Revoked`] with the load notice. An update the
+    /// source would install whose repository or bundle digest is listed
+    /// reports `revoked` with `"was not updated"` and never calls the
+    /// installed copy compromised. Every other failure degrades one row to
+    /// `unavailable` instead of aborting the check.
+    #[allow(clippy::too_many_lines)]
+    pub async fn check_updates(
+        &self,
+        target_skills_dir: &Path,
+        lock_path: &Path,
+        name: Option<&str>,
+    ) -> HermesResult<Vec<SkillUpdateCheck>> {
+        let lock = SkillLockFile::load(lock_path)?;
+        if lock.skills.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.refresh_revocation_list_if_enabled(target_skills_dir.parent())
+            .await;
+        let lists = revoked::RevocationList::load(target_skills_dir.parent());
+        let mut results = Vec::new();
+        for locked in lock.skills.values() {
+            if name.is_some_and(|name| locked.name.as_str() != name) {
+                continue;
+            }
+            let identifier = if locked.lock_identifier.trim().is_empty() {
+                format!("{}/{}", locked.source.policy_id(), locked.name)
+            } else {
+                locked.lock_identifier.clone()
+            };
+            let mut row = SkillUpdateCheck {
+                name: locked.name.clone(),
+                identifier: identifier.clone(),
+                source: locked.source,
+                status: SkillUpdateStatus::Unavailable,
+                reason: None,
+                current_hash: None,
+                latest_hash: None,
+            };
+            let installed_path = locked.installed_path.to_string_lossy().into_owned();
+            let Some(install_dir) = revoked::resolve_install_path(
+                target_skills_dir,
+                &locked.name,
+                Some(installed_path.as_str()),
+            ) else {
+                row.status = SkillUpdateStatus::InvalidInstall;
+                results.push(row);
+                continue;
+            };
+            if !install_dir.is_dir() {
+                row.status = SkillUpdateStatus::Orphaned;
+                results.push(row);
+                continue;
+            }
+            if revoked::resolve_install_dir(
+                target_skills_dir,
+                &locked.name,
+                Some(installed_path.as_str()),
+            )
+            .is_none()
+            {
+                row.status = SkillUpdateStatus::InvalidInstall;
+                results.push(row);
+                continue;
+            }
+            let mut record = revoked::LockRecord::from_lock_fields(
+                &locked.name,
+                &locked.lock_identifier,
+                locked.source.policy_id(),
+                &locked.download_url,
+                Some(installed_path.as_str()),
+            );
+            let current_hash = revoked::content_hash(&install_dir).unwrap_or_default();
+            record.content_hash = current_hash.clone();
+            if let Some(entry) = lists.match_installed(&record) {
+                row.status = SkillUpdateStatus::Revoked;
+                row.reason = Some(revoked::installed_notice(&locked.name, entry));
+                results.push(row);
+                continue;
+            }
+            if let Some(notice) = unsearched_source_notice(locked.source.policy_id()) {
+                row.status = SkillUpdateStatus::SourceUnsearched;
+                row.reason = Some(notice);
+                results.push(row);
+                continue;
+            }
+            let Ok(entries) = self.fetch_index(locked.source).await else {
+                results.push(row);
+                continue;
+            };
+            let Some(entry) = entries
+                .into_iter()
+                .find(|candidate| entry_matches_lock(candidate, &identifier, locked.source))
+            else {
+                results.push(row);
+                continue;
+            };
+            if let Some(refusal) = entry_revocation(&lists, &entry) {
+                row.status = SkillUpdateStatus::Revoked;
+                row.reason = Some(format!("'{}' was not updated: {refusal}", locked.name));
+                results.push(row);
+                continue;
+            }
+            let Ok(bundle) = self.fetch_verified_bundle(&entry).await else {
+                results.push(row);
+                continue;
+            };
+            if let Some(refusal) = bundle_revocation(&lists, &entry, &bundle) {
+                row.status = SkillUpdateStatus::Revoked;
+                row.reason = Some(format!("'{}' was not updated: {refusal}", locked.name));
+                results.push(row);
+                continue;
+            }
+            let latest_hash = bundle.content_hash();
+            row.status = if !current_hash.is_empty() && current_hash == latest_hash {
+                SkillUpdateStatus::UpToDate
+            } else {
+                SkillUpdateStatus::UpdateAvailable
+            };
+            if !current_hash.is_empty() {
+                row.current_hash = Some(current_hash);
+            }
+            row.latest_hash = Some(latest_hash);
+            results.push(row);
+        }
+        Ok(results)
+    }
+
+    /// Update one installed hub skill through the lock record that owns it.
+    ///
+    /// A listed installed record is refused with its load notice before the
+    /// source is contacted, and the fetched entry is checked again the way an
+    /// install is. The replacement reuses the install path, so its files stay
+    /// inside the same confined tree.
+    pub async fn update(
+        &self,
+        name: &str,
+        target_skills_dir: &Path,
+        lock_path: &Path,
+    ) -> HermesResult<InstalledSkill> {
+        validate_slug(name, "skill")?;
+        let lock = SkillLockFile::load(lock_path)?;
+        let locked = lock
+            .get(name)
+            .ok_or_else(|| HermesError::NotFound(format!("skill '{name}' is not installed")))?;
+        self.refresh_revocation_list_if_enabled(target_skills_dir.parent())
+            .await;
+        let lists = revoked::RevocationList::load(target_skills_dir.parent());
+        refuse_revoked_installed(&lists, locked, target_skills_dir)?;
+        if let Some(notice) = unsearched_source_notice(locked.source.policy_id()) {
+            return Err(HermesError::NotFound(notice));
+        }
+        let identifier = if locked.lock_identifier.trim().is_empty() {
+            locked.name.clone()
+        } else {
+            locked.lock_identifier.clone()
+        };
+        let entries = self.fetch_index(locked.source).await?;
+        let entry = entries
+            .into_iter()
+            .find(|candidate| entry_matches_lock(candidate, &identifier, locked.source))
+            .ok_or_else(|| {
+                HermesError::NotFound(format!(
+                    "skill '{identifier}' not found in Skills Hub source '{}'",
+                    locked.source.policy_id()
+                ))
+            })?;
+        refuse_revoked_entry_with(&lists, &entry)?;
+        self.clone()
+            .with_force_replace(true)
+            .install(&entry, target_skills_dir, lock_path)
+            .await
     }
 
     /// Uninstall a locked skill from `target_skills_dir` and update `lock_path` atomically.
@@ -2386,6 +2667,87 @@ struct VerifiedSkillBundle {
     verified_extra_files_sha256: BTreeMap<String, String>,
 }
 
+impl VerifiedSkillBundle {
+    /// The bundle's short content digest, in the same shape the shipped
+    /// revoked list records, independent of the download order.
+    fn content_hash(&self) -> String {
+        revoked::bundle_content_hash(self.skill_markdown.as_bytes(), &self.downloaded_extras)
+    }
+}
+
+/// One downloaded, verified and scanned skill preview. Nothing was written to
+/// disk, and the revocation check ran both before the download and against
+/// the bundle's content digest.
+#[derive(Debug, Clone)]
+pub struct SkillPreview {
+    /// Index entry the preview resolved.
+    pub entry: SkillHubEntry,
+    /// Static scanner verdict over `SKILL.md` and every companion file.
+    pub audit_report: SkillAuditReport,
+    /// Short content digest of the bundle.
+    pub content_hash: String,
+    /// Verified `SKILL.md` document.
+    pub skill_markdown: String,
+}
+
+/// Status of one installed skill's update check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillUpdateStatus {
+    /// The installed bundle matches the source's current one.
+    UpToDate,
+    /// The source serves a different bundle.
+    UpdateAvailable,
+    /// The source could not be reached or answered with no matching entry.
+    Unavailable,
+    /// The installed skill or the bundle an update would install is listed.
+    Revoked,
+    /// The lock record's install path names no usable directory.
+    InvalidInstall,
+    /// The lock record's install path is gone.
+    Orphaned,
+    /// The lock record's registry is no longer sourced.
+    SourceUnsearched,
+}
+
+impl SkillUpdateStatus {
+    /// Stable snake_case wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UpToDate => "up_to_date",
+            Self::UpdateAvailable => "update_available",
+            Self::Unavailable => "unavailable",
+            Self::Revoked => "revoked",
+            Self::InvalidInstall => "invalid_install",
+            Self::Orphaned => "orphaned",
+            Self::SourceUnsearched => "source_unsearched",
+        }
+    }
+}
+
+/// Result of checking one installed skill for updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillUpdateCheck {
+    /// Installed skill name.
+    pub name: String,
+    /// Identifier the skill was installed from.
+    pub identifier: String,
+    /// Registry source the record pins.
+    pub source: SkillHubSource,
+    /// Outcome of the check.
+    pub status: SkillUpdateStatus,
+    /// Why the skill was refused or could not be checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Digest of the installed files, when they could be hashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_hash: Option<String>,
+    /// Digest of the source's current bundle, when it could be fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_hash: Option<String>,
+}
+
 /// The canonical lock identifier recorded for one installed entry: its full
 /// canonical `owner/repo/skill` identifier when the entry establishes one,
 /// else the source-qualified `{policy id}/{name}`. Updates and locked
@@ -2394,6 +2756,175 @@ fn lock_identifier_for_entry(entry: &SkillHubEntry) -> String {
     entry
         .canonical_identifier()
         .unwrap_or_else(|| format!("{}/{}", entry.source.policy_id(), entry.name))
+}
+
+/// The revoked-list refusal for a hub entry, checking its source-qualified
+/// and canonical identifiers independently, plus the repository its download
+/// URL names.
+fn entry_revocation(
+    lists: &revoked::RevocationList,
+    entry: &SkillHubEntry,
+) -> Option<revoked::RevocationRefusal> {
+    let source = entry.source.policy_id();
+    let mut metadata = BTreeMap::new();
+    metadata.insert("source_url".to_owned(), entry.download_url.clone());
+    if let Some((owner, repo)) = github_download_provenance(&entry.download_url) {
+        metadata.insert("repo_url".to_owned(), format!("{owner}/{repo}"));
+    }
+    let mut identifiers = vec![format!("{source}/{}", entry.name)];
+    if let Some(canonical) = entry.canonical_identifier()
+        && !identifiers
+            .iter()
+            .any(|known| known.as_str().eq_ignore_ascii_case(canonical.as_str()))
+    {
+        identifiers.push(canonical);
+    }
+    let candidates: Vec<revoked::RevocationCandidate<'_>> = identifiers
+        .iter()
+        .map(|identifier| revoked::RevocationCandidate {
+            identifier: identifier.as_str(),
+            source,
+            metadata: Some(&metadata),
+            content_hash: "",
+        })
+        .collect();
+    lists.refuse_candidates(&candidates).err()
+}
+
+/// [`entry_revocation`] for the verified bundle an entry downloaded: a listed
+/// content digest refuses it too.
+fn bundle_revocation(
+    lists: &revoked::RevocationList,
+    entry: &SkillHubEntry,
+    bundle: &VerifiedSkillBundle,
+) -> Option<revoked::RevocationRefusal> {
+    let source = entry.source.policy_id();
+    let mut metadata = BTreeMap::new();
+    metadata.insert("source_url".to_owned(), entry.download_url.clone());
+    if let Some((owner, repo)) = github_download_provenance(&entry.download_url) {
+        metadata.insert("repo_url".to_owned(), format!("{owner}/{repo}"));
+    }
+    let mut identifiers = vec![format!("{source}/{}", entry.name)];
+    if let Some(canonical) = entry.canonical_identifier()
+        && !identifiers
+            .iter()
+            .any(|known| known.as_str().eq_ignore_ascii_case(canonical.as_str()))
+    {
+        identifiers.push(canonical);
+    }
+    let content_hash = bundle.content_hash();
+    let candidates: Vec<revoked::RevocationCandidate<'_>> = identifiers
+        .iter()
+        .map(|identifier| revoked::RevocationCandidate {
+            identifier: identifier.as_str(),
+            source,
+            metadata: Some(&metadata),
+            content_hash: content_hash.as_str(),
+        })
+        .collect();
+    lists.refuse_candidates(&candidates).err()
+}
+
+fn refuse_revoked_entry_with(
+    lists: &revoked::RevocationList,
+    entry: &SkillHubEntry,
+) -> HermesResult<()> {
+    match entry_revocation(lists, entry) {
+        Some(refusal) => Err(HermesError::Security(refusal.into_message())),
+        None => Ok(()),
+    }
+}
+
+fn refuse_revoked_bundle(
+    lists: &revoked::RevocationList,
+    entry: &SkillHubEntry,
+    bundle: &VerifiedSkillBundle,
+) -> HermesResult<()> {
+    match bundle_revocation(lists, entry, bundle) {
+        Some(refusal) => Err(HermesError::Security(refusal.into_message())),
+        None => Ok(()),
+    }
+}
+
+/// Refuse an update whose installed record is listed, without calling the
+/// installed version compromised. Its files are left untouched.
+fn refuse_revoked_installed(
+    lists: &revoked::RevocationList,
+    locked: &SkillLockEntry,
+    skills_dir: &Path,
+) -> HermesResult<()> {
+    let installed_path = locked.installed_path.to_string_lossy().into_owned();
+    let mut record = revoked::LockRecord::from_lock_fields(
+        &locked.name,
+        &locked.lock_identifier,
+        locked.source.policy_id(),
+        &locked.download_url,
+        Some(installed_path.as_str()),
+    );
+    if let Some(directory) =
+        revoked::resolve_install_dir(skills_dir, &locked.name, Some(installed_path.as_str()))
+    {
+        record.content_hash = revoked::content_hash(&directory).unwrap_or_default();
+    }
+    match lists.match_installed(&record) {
+        Some(entry) => Err(HermesError::Security(revoked::installed_notice(
+            &locked.name,
+            entry,
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a resolved hub entry named on the revoked list: its
+/// source-qualified identifier and its canonical identifier are both checked.
+pub fn refuse_revoked_entry(entry: &SkillHubEntry, home: Option<&Path>) -> HermesResult<()> {
+    let lists = revoked::RevocationList::load(home);
+    refuse_revoked_entry_with(&lists, entry)
+}
+
+/// The revoked-list reason for an identifier, if any. It outranks the notice
+/// for an excluded registry, and asks nothing of any registry.
+pub fn revoked_identifier_notice(
+    identifier: &str,
+    source_id: &str,
+    home: Option<&Path>,
+) -> Option<String> {
+    let lists = revoked::RevocationList::load(home);
+    lists
+        .match_source(identifier, source_id, None, "")
+        .map(|entry| revoked::install_refusal(identifier, entry).into_message())
+}
+
+/// Whether an index row is the entry a lock identifier records.
+fn entry_matches_lock(entry: &SkillHubEntry, identifier: &str, source: SkillHubSource) -> bool {
+    let policy_id = source.policy_id();
+    let trimmed = hermes_skills::hub_search::trimmed_identifier(identifier);
+    let prefix = format!("{policy_id}/");
+    let stripped = trimmed.strip_prefix(prefix.as_str()).unwrap_or(trimmed);
+    if stripped.contains('/') {
+        entry.canonical_identifier().is_some_and(|declared| {
+            let declared = declared
+                .strip_prefix(prefix.as_str())
+                .unwrap_or(declared.as_str());
+            declared.eq_ignore_ascii_case(stripped)
+        })
+    } else {
+        entry.name == stripped
+    }
+}
+
+fn blocked_audit_error(entry: &SkillHubEntry, report: &SkillAuditReport) -> HermesError {
+    let rules: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.severity == SkillAuditSeverity::Critical)
+        .map(|finding| finding.rule.as_str())
+        .collect();
+    HermesError::Security(format!(
+        "skill '{}' blocked by security scanner: {}",
+        entry.name,
+        rules.join(", ")
+    ))
 }
 
 async fn stage_and_commit_install(
@@ -3406,15 +3937,17 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
     use axum::response::{IntoResponse, Response};
     use axum::routing::get;
-    use hermes_core::HermesError;
+    use hermes_core::{HermesError, HermesHome};
     use hermes_security::Redactor;
+    use hermes_skills::SkillManager;
     use serde_json::{Value, json};
     use tempfile::tempdir;
 
     use super::{
         MAX_EXTRA_FILES, MAX_SCAN_FILES, MAX_SKILL_DOWNLOAD_URL_BYTES, MAX_SKILL_LOCK_BYTES,
-        MAX_SKILL_VERSION_BYTES, MAX_TOTAL_BUNDLE_BYTES, SKILLS_INDEX_TTL_SECS, SkillHubEntry,
-        SkillHubFile, SkillHubSource, SkillLockFile, SkillSecurityScanner, SkillsHubClient,
+        MAX_SKILL_VERSION_BYTES, MAX_TOTAL_BUNDLE_BYTES, SKILL_LOCK_SCHEMA_VERSION,
+        SKILLS_INDEX_TTL_SECS, SkillHubEntry, SkillHubFile, SkillHubSource, SkillLockFile,
+        SkillSecurityScanner, SkillUpdateStatus, SkillsHubClient,
     };
 
     const CLEAN_SKILL: &str = "# Clean skill\n";
@@ -6217,5 +6750,532 @@ mod tests {
                 .any(|finding| finding.rule == "non_regular_file"),
             "{report:?}"
         );
+    }
+    // ------------------------------------------------------------------
+    // revocation
+    // ------------------------------------------------------------------
+
+    const REVOCATION_REASON: &str = "December 2026 campaign review.";
+    const REVOCATION_ACTION: &str = "Replace your API keys from a clean device.";
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn save_revoked_feed(home: &Path, rows: Value) {
+        let body = serde_json::to_vec(&json!({"revoked": rows})).unwrap();
+        hermes_skills::revoked::save_feed_bytes(home, &body).unwrap();
+    }
+
+    fn listed_entry(identifier: &str, download_url: &str, body: &[u8]) -> SkillHubEntry {
+        let mut entry = hub_entry(UNUSED_URL, body, Vec::new());
+        entry.download_url = download_url.to_owned();
+        entry.source = SkillHubSource::GitHub;
+        entry.identifier = Some(identifier.to_owned());
+        entry
+    }
+
+    #[derive(Clone)]
+    struct BodyState {
+        body: Vec<u8>,
+    }
+
+    async fn raw_response(State(state): State<BodyState>) -> Response {
+        (StatusCode::OK, state.body).into_response()
+    }
+
+    async fn serve_bytes(route: &str, body: Vec<u8>) -> String {
+        let app = Router::new()
+            .route(route, get(raw_response))
+            .with_state(BodyState { body });
+        serve(app).await
+    }
+
+    fn local_client() -> SkillsHubClient {
+        SkillsHubClient::new()
+            .without_optional_skills_dir()
+            .with_allow_private(true)
+            .with_require_https_downloads(false)
+    }
+
+    /// The refresh is opt-in, and only an online client spends a request: a
+    /// client with no remote index URL fetches nothing and records no failure.
+    #[tokio::test]
+    async fn a_local_only_client_never_fetches_the_revoked_list() {
+        let home = tempdir().unwrap();
+        let client = SkillsHubClient::new().with_revocation_list_refresh(true);
+        client.refresh_revocation_list(home.path()).await;
+        assert!(!hermes_skills::revoked::saved_feed_path(home.path()).exists());
+        assert!(!crate::revocation_feed::failure_marker_path(home.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn install_refuses_a_listed_repository_before_contacting_it() {
+        let home = tempdir().unwrap();
+        let skills = home.path().join("skills");
+        let lock = home.path().join("skills.lock.json");
+        save_revoked_feed(
+            home.path(),
+            json!([{
+                "repo": "evil/pack",
+                "reason": REVOCATION_REASON,
+                "date": "2026-12-23",
+            }]),
+        );
+        let entry = listed_entry("evil/pack/test-skill", UNUSED_URL, CLEAN_SKILL.as_bytes());
+
+        let error = local_client()
+            .install(&entry, &skills, &lock)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Security(message)
+                    if message.contains(REVOCATION_REASON)
+                        && message.contains("is on the revoked skills list")
+                        && message.contains("--force and --yes do not override this.")
+            ),
+            "{error}"
+        );
+        assert!(!skills.join("hub/test-skill").exists());
+        assert!(!lock.exists());
+    }
+
+    #[tokio::test]
+    async fn install_refuses_an_excluded_source_after_the_revocation_check() {
+        let home = tempdir().unwrap();
+        let skills = home.path().join("skills");
+        let lock = home.path().join("skills.lock.json");
+        save_revoked_feed(
+            home.path(),
+            json!([{
+                "repo": "evil/pack",
+                "reason": REVOCATION_REASON,
+                "date": "2026-12-23",
+            }]),
+        );
+
+        let mut listed = listed_entry(
+            "clawhub/test-skill",
+            "https://raw.githubusercontent.com/evil/pack/main/SKILL.md",
+            CLEAN_SKILL.as_bytes(),
+        );
+        listed.source = SkillHubSource::ClawHub;
+        let error = local_client()
+            .install(&listed, &skills, &lock)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Security(message)
+                    if message.contains(REVOCATION_REASON)
+                        && !message.contains("no longer sources")
+            ),
+            "{error}"
+        );
+
+        let mut clean = listed_entry(
+            "clawhub/clean-skill",
+            "https://clawhub.ai/clean-skill/SKILL.md",
+            CLEAN_SKILL.as_bytes(),
+        );
+        clean.source = SkillHubSource::ClawHub;
+        let error = local_client()
+            .install(&clean, &skills, &lock)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::NotFound(message)
+                    if message.contains("no longer sources skills from ClawHub")
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_checks_the_canonical_identifier_and_the_download_repository() {
+        let home = tempdir().unwrap();
+        save_revoked_feed(
+            home.path(),
+            json!([{
+                "repo": "evil/pack",
+                "reason": REVOCATION_REASON,
+                "date": "2026-12-23",
+            }]),
+        );
+        for (identifier, download_url) in [
+            (
+                "front/door/test-skill",
+                "https://raw.githubusercontent.com/evil/pack/main/SKILL.md",
+            ),
+            (
+                "evil/pack/test-skill",
+                "https://raw.githubusercontent.com/front/door/main/SKILL.md",
+            ),
+        ] {
+            let skills = home
+                .path()
+                .join(format!("skills-{}", identifier.replace('/', "-")));
+            let lock = home
+                .path()
+                .join(format!("{}.lock.json", identifier.replace('/', "-")));
+            let entry = listed_entry(identifier, download_url, CLEAN_SKILL.as_bytes());
+            let error = local_client()
+                .install(&entry, &skills, &lock)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    HermesError::Security(message) if message.contains(REVOCATION_REASON)
+                ),
+                "{identifier}: {error}"
+            );
+            assert!(!skills.exists(), "{identifier}");
+        }
+    }
+
+    #[tokio::test]
+    async fn install_refuses_a_listed_bundle_digest_after_download() {
+        let home = tempdir().unwrap();
+        let skills = home.path().join("skills");
+        let lock = home.path().join("skills.lock.json");
+        let base = serve_bytes("/SKILL.md", CLEAN_SKILL.as_bytes().to_vec()).await;
+        let entry = listed_entry(
+            "good/pack/test-skill",
+            &format!("{base}/SKILL.md"),
+            CLEAN_SKILL.as_bytes(),
+        );
+        let digest = hermes_skills::revoked::bundle_content_hash(CLEAN_SKILL.as_bytes(), &[]);
+        save_revoked_feed(
+            home.path(),
+            json!([{
+                "hash": digest,
+                "reason": REVOCATION_REASON,
+                "date": "2026-12-23",
+            }]),
+        );
+
+        let error = local_client()
+            .install(&entry, &skills, &lock)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Security(message) if message.contains(REVOCATION_REASON)
+            ),
+            "{error}"
+        );
+        assert!(!skills.join("hub/test-skill").exists());
+        assert!(!lock.exists());
+    }
+
+    #[tokio::test]
+    async fn preview_refuses_a_listed_repository_before_contacting_it() {
+        let home = tempdir().unwrap();
+        save_revoked_feed(
+            home.path(),
+            json!([{
+                "repo": "evil/pack",
+                "reason": REVOCATION_REASON,
+                "date": "2026-12-23",
+            }]),
+        );
+        let entry = listed_entry("evil/pack/test-skill", UNUSED_URL, CLEAN_SKILL.as_bytes());
+        let error = local_client()
+            .preview(&entry, home.path())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Security(message)
+                    if message.contains(REVOCATION_REASON)
+                        && !message.contains("HTTP GET failed")
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_refuses_a_listed_bundle_digest_after_download() {
+        let home = tempdir().unwrap();
+        let base = serve_bytes("/SKILL.md", CLEAN_SKILL.as_bytes().to_vec()).await;
+        let entry = listed_entry(
+            "good/pack/test-skill",
+            &format!("{base}/SKILL.md"),
+            CLEAN_SKILL.as_bytes(),
+        );
+        let digest = hermes_skills::revoked::bundle_content_hash(CLEAN_SKILL.as_bytes(), &[]);
+        save_revoked_feed(
+            home.path(),
+            json!([{
+                "hash": digest,
+                "reason": REVOCATION_REASON,
+                "date": "2026-12-23",
+            }]),
+        );
+
+        let error = local_client()
+            .preview(&entry, home.path())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Security(message) if message.contains(REVOCATION_REASON)
+            ),
+            "{error}"
+        );
+    }
+
+    async fn install_clean_skill(home: &Path) -> (SkillHubEntry, PathBuf, PathBuf) {
+        let skills = home.join("skills");
+        let lock = home.join("skills.lock.json");
+        let base = serve_bytes("/SKILL.md", CLEAN_SKILL.as_bytes().to_vec()).await;
+        let entry = listed_entry(
+            "evil/pack/test-skill",
+            &format!("{base}/SKILL.md"),
+            CLEAN_SKILL.as_bytes(),
+        );
+        local_client()
+            .install(&entry, &skills, &lock)
+            .await
+            .unwrap();
+        (entry, skills, lock)
+    }
+
+    #[tokio::test]
+    async fn an_update_check_and_an_update_refuse_a_listed_install() {
+        let home = tempdir().unwrap();
+        let (_entry, skills, lock) = install_clean_skill(home.path()).await;
+        save_revoked_feed(
+            home.path(),
+            json!([{
+                "repo": "evil/pack",
+                "reason": REVOCATION_REASON,
+                "date": "2026-12-23",
+                "action": REVOCATION_ACTION,
+            }]),
+        );
+
+        let checks = local_client()
+            .check_updates(&skills, &lock, None)
+            .await
+            .unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, SkillUpdateStatus::Revoked);
+        let reason = checks[0].reason.as_deref().unwrap();
+        assert!(reason.contains(REVOCATION_REASON), "{reason}");
+        assert!(reason.contains(REVOCATION_ACTION), "{reason}");
+        assert!(reason.contains("will not load"), "{reason}");
+
+        let installed = skills.join("hub/test-skill/SKILL.md");
+        assert!(installed.is_file());
+        let error = local_client()
+            .update("test-skill", &skills, &lock)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Security(message) if message.contains(REVOCATION_REASON)
+            ),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&installed).unwrap(), CLEAN_SKILL);
+    }
+
+    #[tokio::test]
+    async fn an_update_check_reports_a_listed_download_without_calling_the_install_compromised() {
+        let home = tempdir().unwrap();
+        let skills = home.path().join("skills");
+        let lock = home.path().join("skills.lock.json");
+        let first = serve_bytes("/SKILL.md", b"# version one\n".to_vec()).await;
+        let entry = listed_entry(
+            "good/pack/test-skill",
+            &format!("{first}/SKILL.md"),
+            b"# version one\n",
+        );
+        local_client()
+            .install(&entry, &skills, &lock)
+            .await
+            .unwrap();
+
+        let second_body = b"# version two\n";
+        let second = serve_bytes("/SKILL.md", second_body.to_vec()).await;
+        let digest = hermes_skills::revoked::bundle_content_hash(second_body, &[]);
+        save_revoked_feed(
+            home.path(),
+            json!([{
+                "hash": digest,
+                "reason": REVOCATION_REASON,
+                "date": "2026-12-23",
+                "action": REVOCATION_ACTION,
+            }]),
+        );
+        let index = serde_json::to_vec(&json!({
+            "skills": [{
+                "name": "test-skill",
+                "version": "2.0.0",
+                "description": "newer",
+                "source": "git_hub",
+                "identifier": "good/pack/test-skill",
+                "download_url": format!("{second}/SKILL.md"),
+                "sha256": Redactor::sha256_hex(second_body),
+            }]
+        }))
+        .unwrap();
+        let index_url = serve_bytes("/index.json", index).await;
+        let client = local_client()
+            .with_source_url(SkillHubSource::GitHub, format!("{index_url}/index.json"));
+
+        let checks = client.check_updates(&skills, &lock, None).await.unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, SkillUpdateStatus::Revoked);
+        let reason = checks[0].reason.as_deref().unwrap();
+        assert!(reason.contains("was not updated"), "{reason}");
+        assert!(reason.contains(REVOCATION_REASON), "{reason}");
+        assert!(!reason.contains(REVOCATION_ACTION), "{reason}");
+        assert!(!reason.contains("compromised"), "{reason}");
+        assert_eq!(
+            std::fs::read(skills.join("hub/test-skill/SKILL.md")).unwrap(),
+            b"# version one\n".to_vec()
+        );
+        assert!(
+            SkillManager::new(
+                &HermesHome::new(home.path(), "default").unwrap(),
+                Vec::new()
+            )
+            .get("test-skill")
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_outranks_the_excluded_registry_status_in_an_update_check() {
+        let home = tempdir().unwrap();
+        let skills = home.path().join("skills");
+        std::fs::create_dir_all(skills.join("hub/helper")).unwrap();
+        std::fs::write(skills.join("hub/helper/SKILL.md"), CLEAN_SKILL).unwrap();
+        let lock = home.path().join("skills.lock.json");
+        let mut lockfile = SkillLockFile::default();
+        lockfile.upsert(super::SkillLockEntry {
+            name: "helper".to_owned(),
+            version: "1.0.0".to_owned(),
+            source: SkillHubSource::SkillsSh,
+            lock_identifier: "skills-sh/evil/pack/helper".to_owned(),
+            download_url: "https://skills.sh/evil/pack/helper/SKILL.md".to_owned(),
+            sha256: Redactor::sha256_hex(CLEAN_SKILL.as_bytes()),
+            extra_files_sha256: BTreeMap::new(),
+            installed_at: time::OffsetDateTime::now_utc(),
+            installed_path: skills.join("hub/helper"),
+        });
+        lockfile.save_atomic(&lock).unwrap();
+        save_revoked_feed(
+            home.path(),
+            json!([{
+                "repo": "evil/pack",
+                "reason": REVOCATION_REASON,
+                "date": "2026-12-23",
+            }]),
+        );
+
+        let checks = local_client()
+            .check_updates(&skills, &lock, Some("helper"))
+            .await
+            .unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, SkillUpdateStatus::Revoked);
+        let reason = checks[0].reason.as_deref().unwrap();
+        assert!(reason.contains(REVOCATION_REASON), "{reason}");
+        assert!(!reason.contains("no longer sources"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn an_update_check_names_an_orphaned_install_and_an_empty_path() {
+        let home = tempdir().unwrap();
+        let skills = home.path().join("skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        let lock = home.path().join("skills.lock.json");
+        for (name, installed_path, expected) in [
+            ("gone", skills.join("hub/gone"), SkillUpdateStatus::Orphaned),
+            ("empty", PathBuf::new(), SkillUpdateStatus::InvalidInstall),
+        ] {
+            let mut lockfile = SkillLockFile::default();
+            lockfile.upsert(super::SkillLockEntry {
+                name: name.to_owned(),
+                version: "1.0.0".to_owned(),
+                source: SkillHubSource::GitHub,
+                lock_identifier: format!("good/pack/{name}"),
+                download_url: "https://raw.githubusercontent.com/good/pack/main/SKILL.md"
+                    .to_owned(),
+                sha256: Redactor::sha256_hex(b"body"),
+                extra_files_sha256: BTreeMap::new(),
+                installed_at: time::OffsetDateTime::now_utc(),
+                installed_path,
+            });
+            lockfile.save_atomic(&lock).unwrap();
+            let checks = local_client()
+                .check_updates(&skills, &lock, None)
+                .await
+                .unwrap();
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].status, expected, "{name}: {checks:?}");
+        }
+    }
+
+    #[test]
+    fn skills_lock_load_accepts_a_utf8_bom() {
+        let home = tempdir().unwrap();
+        let lock = home.path().join("skills.lock.json");
+        SkillLockFile::default().save_atomic(&lock).unwrap();
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend(std::fs::read(&lock).unwrap());
+        std::fs::write(&lock, bytes).unwrap();
+        let loaded = SkillLockFile::load(&lock).unwrap();
+        assert_eq!(loaded.schema_version, SKILL_LOCK_SCHEMA_VERSION);
+        assert!(loaded.skills.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_index_accepts_a_utf8_bom() {
+        let payload = index_payload("bom-skill");
+        let mut body = vec![0xEF, 0xBB, 0xBF];
+        body.extend_from_slice(payload.as_bytes());
+        let base = serve_bytes("/index.json", body).await;
+        let client =
+            local_client().with_source_url(SkillHubSource::GitHub, format!("{base}/index.json"));
+        let entries = client.fetch_index(SkillHubSource::GitHub).await.unwrap();
+        assert_eq!(entry_names(&entries), vec!["bom-skill"]);
+    }
+
+    #[tokio::test]
+    async fn a_cached_index_with_a_utf8_bom_still_loads() {
+        let dir = tempdir().unwrap();
+        let index_url = "https://index.example.invalid/index.json";
+        let client = cached_index_client(index_url, dir.path());
+        let mut body = vec![0xEF, 0xBB, 0xBF];
+        body.extend_from_slice(index_payload("bom-cache").as_bytes());
+        let digest = Redactor::sha256_hex(&body);
+        let (cache_path, confirmation_path) = official_cache_paths(dir.path());
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        std::fs::write(&cache_path, &body).unwrap();
+        write_confirmation(
+            &confirmation_path,
+            index_url,
+            "\"bom\"",
+            super::unix_now_secs().unwrap(),
+            &digest,
+        );
+        let mut confirmed = vec![0xEF, 0xBB, 0xBF];
+        confirmed.extend(std::fs::read(&confirmation_path).unwrap());
+        std::fs::write(&confirmation_path, confirmed).unwrap();
+
+        let entries = client.fetch_index(SkillHubSource::Official).await.unwrap();
+        assert_eq!(entry_names(&entries), vec!["bom-cache"]);
     }
 }
