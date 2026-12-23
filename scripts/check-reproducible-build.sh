@@ -9,6 +9,13 @@
 # and embedded in the archive member metadata; when it is not set, it is
 # derived from the checkout's HEAD commit.
 #
+# When --auditable (or HERMES_REPRO_AUDITABLE=1) is requested, both builds
+# run through `cargo auditable build` so each binary carries the locked
+# dependency tree as embedded audit metadata. The gate fails closed when the
+# cargo-auditable subcommand is not on PATH, and every built binary must
+# carry the .dep-v0 section name that cargo-auditable links in, so a build
+# that silently lost its audit metadata cannot pass as reproducible.
+#
 # The archive layout mirrors the release inputs that are always present:
 # hermes (mode 0755), LICENSE, NOTICE, README.md, and
 # UPSTREAM_ATTRIBUTION.md (mode 0644), plus THIRD_PARTY_LICENSES.txt when a
@@ -22,19 +29,23 @@
 # refused. HUP, INT, and TERM remove the run directory and exit with
 # 128 + the signal number, never 0.
 #
-# --self-test is offline: it never invokes cargo, git, or the network. It
-# proves the hash helper, epoch validation, deterministic archive creation,
-# disjoint-directory guard, mismatch failure paths, private run-directory
-# creation, symlinked work-directory refusal, and the exit and signal
-# statuses with fixture files and the checked-in release documents.
+# --self-test is offline: it never invokes the real cargo, git, or the
+# network. It proves the hash helper, epoch validation, deterministic
+# archive creation, disjoint-directory guard, mismatch failure paths,
+# private run-directory creation, symlinked work-directory refusal, the
+# exit and signal statuses, and the --auditable dispatch and fail-closed
+# behavior, using fixture files, stub executables the test itself writes,
+# and the checked-in release documents. A canary cargo on PATH records any
+# accidental cargo invocation.
 #
 # Requirements for real mode: bash, cargo, git (only when SOURCE_DATE_EPOCH
 # is unset), GNU tar, gzip, cmp, awk, sed, find, sort, and sha256sum or
-# shasum. The script fails closed when a tool is missing or a path contains
+# shasum, plus grep and the cargo-auditable subcommand for --auditable
+# builds. The script fails closed when a tool is missing or a path contains
 # whitespace that RUSTFLAGS cannot represent safely.
 #
 # Usage:
-#   scripts/check-reproducible-build.sh [--work-dir DIR] [--target TRIPLE] [--keep]
+#   scripts/check-reproducible-build.sh [--work-dir DIR] [--target TRIPLE] [--keep] [--auditable]
 #   scripts/check-reproducible-build.sh --self-test
 #   scripts/check-reproducible-build.sh -h | --help
 
@@ -48,7 +59,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 usage() {
     cat <<USAGE
-usage: scripts/${PROGRAM} [--work-dir DIR] [--target TRIPLE] [--keep]
+usage: scripts/${PROGRAM} [--work-dir DIR] [--target TRIPLE] [--keep] [--auditable]
        scripts/${PROGRAM} --self-test
        scripts/${PROGRAM} -h | --help
 
@@ -62,9 +73,13 @@ usage: scripts/${PROGRAM} [--work-dir DIR] [--target TRIPLE] [--keep]
                   TMPDIR (DIR may be shared but must not be a symlink)
   --target TRIPLE build for TRIPLE instead of the host target
   --keep          keep the private run directory on exit
+  --auditable     build through cargo auditable build and require every
+                  built binary to carry the embedded .dep-v0 audit
+                  metadata section; also enabled by HERMES_REPRO_AUDITABLE=1
   --self-test     run offline tests; never invokes cargo or git
 
-  Real mode needs cargo, GNU tar, gzip, cmp, and sha256sum or shasum.
+  Real mode needs cargo, GNU tar, gzip, cmp, and sha256sum or shasum;
+  --auditable also needs grep and the cargo-auditable subcommand.
 USAGE
 }
 
@@ -75,6 +90,20 @@ die() {
 
 require_tool() {
     command -v "$1" >/dev/null 2>&1 || die "required tool not found: $1"
+}
+
+# Fail closed when audit metadata embedding is requested but the
+# cargo-auditable subcommand is not on PATH: no build may run without the
+# tool it asked for, and none may silently drop the embedded dependency
+# list. Cargo resolves external subcommands the same way, so a subcommand
+# missing from PATH cannot build at all.
+require_cargo_auditable() {
+    if [ "${auditable:-0}" -ne 1 ]; then
+        return 0
+    fi
+    require_tool grep
+    command -v cargo-auditable >/dev/null 2>&1 \
+        || die "cargo-auditable is not on PATH; --auditable builds require the pinned cargo-auditable from .github/workflows/release.yml"
 }
 
 # Accept the SOURCE_DATE_EPOCH integer form used by reproducible-builds.org:
@@ -101,6 +130,17 @@ sha256_file() {
         *[!0-9a-f]*) return 1 ;;
     esac
     printf '%s\n' "$digest"
+}
+
+# Check that a release binary carries the cargo-auditable audit metadata.
+# The .dep-v0 section name survives linking on ELF, Mach-O, and PE and is
+# present in the binary bytes only when cargo-auditable embedded the
+# dependency list, so a build that skipped it fails this check.
+audit_metadata_present() {
+    local binary="${1:-}"
+    [ -n "$binary" ] || return 1
+    [ -f "$binary" ] && [ ! -L "$binary" ] || return 1
+    grep -a -q -F -- '.dep-v0' "$binary"
 }
 
 # Read the workspace package version without invoking cargo.
@@ -209,12 +249,18 @@ build_release() {
     local epoch="$3"
     local target="$4"
     local remap
-    local -a cargo_args=(build --release --locked --bin hermes)
+    local -a cargo_args=()
 
     if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
         printf '%s: error: CARGO_ENCODED_RUSTFLAGS is set; unset it so the reproducibility remap flags apply\n' "$PROGRAM" >&2
         return 1
     fi
+    # The auditable subcommand wraps cargo: it embeds the dependency list in
+    # a .dep-v0 section and then runs the identical build.
+    if [ "${auditable:-0}" -eq 1 ]; then
+        cargo_args+=(auditable)
+    fi
+    cargo_args+=(build --release --locked --bin hermes)
     [ -n "$target" ] && cargo_args+=(--target "$target")
     remap="--remap-path-prefix=${REPO_ROOT}=/hermes/source"
     remap="$remap --remap-path-prefix=${target_dir}=/hermes/target"
@@ -661,6 +707,121 @@ FAKE_CARGO
         fail_case '--work-dir refuses a regular file'
     fi
 
+    # Audit-metadata presence: fixture files carry or lack the .dep-v0
+    # section name the way real linked binaries do.
+    printf 'fixture binary carrying .dep-v0 payload\n' >"$work/audited-binary"
+    printf 'fixture binary without audit metadata\n' >"$work/plain-binary"
+    if audit_metadata_present "$work/audited-binary"; then
+        pass_case 'audit_metadata_present accepts a binary carrying the .dep-v0 section name'
+    else
+        fail_case 'audit_metadata_present accepts a binary carrying the .dep-v0 section name'
+    fi
+    if audit_metadata_present "$work/plain-binary"; then
+        fail_case 'audit_metadata_present rejects a binary without the .dep-v0 section name'
+    else
+        pass_case 'audit_metadata_present rejects a binary without the .dep-v0 section name'
+    fi
+    if audit_metadata_present "$work/absent"; then
+        fail_case 'audit_metadata_present rejects a missing binary'
+    else
+        pass_case 'audit_metadata_present rejects a missing binary'
+    fi
+    ln -s "$work/audited-binary" "$work/audited-link"
+    if audit_metadata_present "$work/audited-link"; then
+        fail_case 'audit_metadata_present rejects a symlinked binary'
+    else
+        pass_case 'audit_metadata_present rejects a symlinked binary'
+    fi
+
+    # --auditable dispatch: a recording cargo stub is prepended to PATH only
+    # inside these subshells, so the deliberate dispatches never reach the
+    # canary cargo, and the stub's non-zero exit stands in for a failed
+    # build.
+    mkdir -p "$work/aud-bin"
+    cat >"$work/aud-bin/cargo" <<'FAKE_AUD_CARGO'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${REPRO_AUD_CARGO_ARGS:?}"
+exit 7
+FAKE_AUD_CARGO
+    chmod 0755 "$work/aud-bin/cargo"
+    export REPRO_AUD_CARGO_ARGS="$work/aud-cargo-args"
+
+    rm -f -- "$work/aud-cargo-args"
+    status=0
+    (
+        export PATH="$work/aud-bin:${PATH}"
+        unset CARGO_ENCODED_RUSTFLAGS
+        auditable=1
+        build_release 'stub build' "$work/stub-target" 1700000000 ''
+    ) >/dev/null 2>&1 || status=$?
+    if [ "$status" -ne 0 ] \
+        && [ "$(cat "$work/aud-cargo-args" 2>/dev/null)" = 'auditable build --release --locked --bin hermes' ]; then
+        pass_case 'build_release dispatches cargo auditable build when audit metadata is requested'
+    else
+        fail_case 'build_release dispatches cargo auditable build when audit metadata is requested'
+    fi
+    rm -f -- "$work/aud-cargo-args"
+    status=0
+    (
+        export PATH="$work/aud-bin:${PATH}"
+        unset CARGO_ENCODED_RUSTFLAGS
+        auditable=0
+        build_release 'plain build' "$work/stub-target" 1700000000 ''
+    ) >/dev/null 2>&1 || status=$?
+    if [ "$status" -ne 0 ] \
+        && [ "$(cat "$work/aud-cargo-args" 2>/dev/null)" = 'build --release --locked --bin hermes' ]; then
+        pass_case 'build_release dispatches a plain cargo build without --auditable'
+    else
+        fail_case 'build_release dispatches a plain cargo build without --auditable'
+    fi
+
+    # --auditable fail-closed behavior, through the whole command line.
+    # gate-bin is an exclusive PATH for the sub-invocations, so they launch
+    # the interpreter by its absolute $BASH pathname instead of a PATH
+    # lookup. gate-bin provides a minimal working dirname (the only command
+    # executed before the gate) and no-op stubs whose sole purpose is being
+    # found by require_tool, while cargo-auditable is guaranteed absent,
+    # so no tool installed on the host can satisfy the gate. The canary
+    # cargo is never on that PATH, and nothing reaches a build before the
+    # gate fails.
+    mkdir -p "$work/gate-bin"
+    cat >"$work/gate-bin/dirname" <<'GATE_DIRNAME'
+#!/bin/sh
+# Minimal dirname for the absolute script paths the sub-invocations pass.
+printf '%s\n' "${1%/*}"
+GATE_DIRNAME
+    chmod 0755 "$work/gate-bin/dirname"
+    for tool in cargo tar gzip cmp find sort sed awk mktemp grep; do
+        printf '#!/bin/sh\nexit 0\n' >"$work/gate-bin/$tool"
+        chmod 0755 "$work/gate-bin/$tool"
+    done
+    mkdir -p "$work/aud-work"
+    status=0
+    output="$(PATH="$work/gate-bin" "$BASH" "$SCRIPT_DIR/$PROGRAM" --auditable --work-dir "$work/aud-work" 2>&1)" || status=$?
+    if [ "$status" -eq 1 ] \
+        && [[ "$output" == *'cargo-auditable'* ]] \
+        && [ ! -e "$REPRO_CARGO_MARKER" ]; then
+        pass_case '--auditable fails closed when cargo-auditable is missing'
+    else
+        fail_case '--auditable fails closed when cargo-auditable is missing'
+    fi
+    status=0
+    output="$(PATH="$work/gate-bin" HERMES_REPRO_AUDITABLE=1 "$BASH" "$SCRIPT_DIR/$PROGRAM" --work-dir "$work/aud-work" 2>&1)" || status=$?
+    if [ "$status" -eq 1 ] \
+        && [[ "$output" == *'cargo-auditable'* ]] \
+        && [ ! -e "$REPRO_CARGO_MARKER" ]; then
+        pass_case 'HERMES_REPRO_AUDITABLE=1 fails closed when cargo-auditable is missing'
+    else
+        fail_case 'HERMES_REPRO_AUDITABLE=1 fails closed when cargo-auditable is missing'
+    fi
+    status=0
+    output="$(PATH="$work/gate-bin" HERMES_REPRO_AUDITABLE=maybe "$BASH" "$SCRIPT_DIR/$PROGRAM" --work-dir "$work/aud-work" 2>&1)" || status=$?
+    if [ "$status" -eq 1 ] && [[ "$output" == *'HERMES_REPRO_AUDITABLE'* ]]; then
+        pass_case 'HERMES_REPRO_AUDITABLE rejects values other than 0 and 1'
+    else
+        fail_case 'HERMES_REPRO_AUDITABLE rejects values other than 0 and 1'
+    fi
+
     # Exit and signal statuses, each in a subshell with its own run directory.
     local trap_dir
     trap_dir="$work/trap-exit-0"
@@ -768,6 +929,17 @@ work_dir=""
 run_dir=""
 keep=0
 target=""
+auditable=0
+# HERMES_REPRO_AUDITABLE=1 enables the same audit-metadata embedding as
+# --auditable; any other non-empty value is rejected so a typo cannot
+# silently downgrade the gate to plain builds.
+case "${HERMES_REPRO_AUDITABLE:-0}" in
+    0) ;;
+    1) auditable=1 ;;
+    *)
+        die "HERMES_REPRO_AUDITABLE must be 0 or 1 (got '${HERMES_REPRO_AUDITABLE}')"
+        ;;
+esac
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -791,6 +963,9 @@ while [ "$#" -gt 0 ]; do
             ;;
         --keep)
             keep=1
+            ;;
+        --auditable)
+            auditable=1
             ;;
         -h | --help)
             usage
@@ -822,6 +997,11 @@ require_tool sort
 require_tool sed
 require_tool awk
 require_tool mktemp
+
+# Audit-metadata embedding is opt-in and fails closed before anything is
+# built or any run directory is created; the release workflow always
+# passes --auditable after installing the pinned cargo-auditable.
+require_cargo_auditable
 
 if [ -n "$work_dir" ]; then
     case "$work_dir" in
@@ -886,6 +1066,9 @@ fi
 printf '%s: source revision %s\n' "$PROGRAM" "$revision"
 printf '%s: SOURCE_DATE_EPOCH=%s\n' "$PROGRAM" "$epoch"
 printf '%s: target=%s\n' "$PROGRAM" "${target:-host}"
+if [ "$auditable" -eq 1 ]; then
+    printf '%s: embedding cargo-auditable audit metadata\n' "$PROGRAM"
+fi
 
 build_release "build A" "$target_a" "$epoch" "$target" \
     || die "clean release build A failed"
@@ -896,6 +1079,16 @@ binary_a="$(release_binary "$target_a" "$target")" \
     || die "build A did not produce a release binary"
 binary_b="$(release_binary "$target_b" "$target")" \
     || die "build B did not produce a release binary"
+
+# Both clean builds must have embedded the dependency list; cargo-auditable
+# only warns when it cannot, so the binaries are checked instead of
+# trusting the build's exit status.
+if [ "$auditable" -eq 1 ]; then
+    audit_metadata_present "$binary_a" \
+        || die "build A binary does not carry the cargo-auditable .dep-v0 audit metadata section"
+    audit_metadata_present "$binary_b" \
+        || die "build B binary does not carry the cargo-auditable .dep-v0 audit metadata section"
+fi
 
 stage_a="$run_dir/stage-a"
 stage_b="$run_dir/stage-b"

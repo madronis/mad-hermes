@@ -415,7 +415,13 @@ What is actually verified, and where - stated precisely:
   workflow actions pinned by commit SHA.
 - **Release gates (fail-closed):** tag/version binding - the release
   workflow refuses a tag that does not match the workspace version;
-  a deterministic CycloneDX 1.5 SBOM per target, gated by a policy check
+  audit metadata embedding - every release binary is built through a
+  pinned `cargo-auditable` (installed with `--locked` at an exact
+  version), so its exact resolved dependency list ships inside the
+  binary in a `.dep-v0` section; the build fails when that section is
+  missing, and the reproducibility gate proves the embedded metadata is
+  byte-stable across clean rebuilds; a
+  deterministic CycloneDX 1.5 SBOM per target, gated by a policy check
   that rejects banned telemetry SDKs and any Python or Node.js runtime
   dependency in the shipped binary's resolved runtime dependency graph;
   keyless Sigstore signatures for every archive, SBOM, and checksum
@@ -447,6 +453,13 @@ third-party-licenses` from the same resolved dependency graph as the SBOM.
 The supported targets are `x86_64-unknown-linux-gnu`,
 `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and
 `x86_64-pc-windows-msvc`.
+
+Every `hermes` binary is built through a pinned `cargo-auditable`, so its
+full resolved Rust dependency list is embedded in the binary itself as
+audit metadata (the `.dep-v0` section). Tooling such as `cargo audit bin`
+(cargo-audit v0.17.3+), `trivy`, `grype`, or `syft` reads that embedded
+list directly from the shipped binary, so the exact crate versions can be
+audited without the SBOM.
 
 ### Verified installer (`scripts/install.sh`)
 

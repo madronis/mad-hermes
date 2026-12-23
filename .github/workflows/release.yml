@@ -200,6 +200,9 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       METADATA_JSON: cargo-metadata.json
+      # Exact pin for the audit-metadata embedding tool; bumped together
+      # with the install step in the build job below.
+      CARGO_AUDITABLE_VERSION: '0.7.8'
     defaults:
       run:
         shell: bash
@@ -362,16 +365,67 @@ jobs:
           printf 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc\n' >> "$GITHUB_ENV"
 
       # Release artifacts are intentionally built from a clean, uncached
-      # workspace so every published binary is reproducible from pinned inputs.
+      # workspace so every published binary is reproducible from pinned
+      # inputs. cargo-auditable embeds the locked dependency tree in a
+      # .dep-v0 section of the shipped binary, so vulnerability scanners can
+      # audit the exact crate versions it was built from.
+      - name: Install pinned cargo-auditable
+        run: |
+          set -euo pipefail
+          cargo install --locked cargo-auditable --version "${CARGO_AUDITABLE_VERSION}"
+          # --locked builds cargo-auditable from its own published
+          # Cargo.lock, and the exact version pin makes the install
+          # deterministic; verify what actually landed before relying on it.
+          if ! cargo install --list | grep -q "^cargo-auditable v${CARGO_AUDITABLE_VERSION}:"; then
+            echo "::error::cargo-auditable v${CARGO_AUDITABLE_VERSION} is not installed"
+            exit 1
+          fi
+          # The wrapper forwards every argument to cargo, so this only proves
+          # the subcommand resolves through cargo; it prints the cargo
+          # version, not the cargo-auditable one.
+          cargo auditable --version >/dev/null
+
       - name: Build release binary
-        run: cargo build --release --locked --bin hermes --target "$TARGET"
+        run: cargo auditable build --release --locked --bin hermes --target "$TARGET"
+
+      - name: Verify embedded audit metadata (fail-closed)
+        # cargo-auditable only warns when it cannot embed the dependency
+        # list, so the shipped artifact is checked directly: the .dep-v0
+        # section name survives linking on ELF, Mach-O, and PE and is
+        # present in the binary only when the metadata was embedded.
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == *-msvc || "$TARGET" == *-windows-* ]]; then
+            binary="target/${TARGET}/release/hermes.exe"
+          else
+            binary="target/${TARGET}/release/hermes"
+          fi
+          if [ ! -f "$binary" ]; then
+            echo "::error::release binary not found at ${binary}"
+            exit 1
+          fi
+          if ! LC_ALL=C grep -a -q -F -- '.dep-v0' "$binary"; then
+            echo "::error::${binary} does not carry the cargo-auditable .dep-v0 audit metadata section"
+            exit 1
+          fi
+          # Where binutils is available, confirm the section itself is in
+          # the section header table, not just its name in the file bytes.
+          if command -v readelf >/dev/null 2>&1; then
+            if ! readelf -W -S "$binary" | grep -q -F -- '.dep-v0'; then
+              echo "::error::${binary} lists no .dep-v0 section in its section headers"
+              exit 1
+            fi
+          fi
+          echo "${binary} carries embedded dependency audit metadata (.dep-v0)."
 
       # Two more clean builds of this checkout, each in an empty target
       # directory, must produce byte-identical binaries and archives; any
-      # difference fails this target before it is packaged or signed.
+      # difference fails this target before it is packaged or signed. The
+      # rebuilds embed the audit metadata exactly like the shipped build
+      # and fail closed without the pinned cargo-auditable.
       - name: Verify reproducible build (fail-closed)
         if: runner.os == 'Linux'
-        run: bash scripts/check-reproducible-build.sh --target "$TARGET" --work-dir "$RUNNER_TEMP"
+        run: bash scripts/check-reproducible-build.sh --target "$TARGET" --work-dir "$RUNNER_TEMP" --auditable
 
       - name: Verify the macOS binary (fail-closed)
         # Apple silicon refuses to start unsigned code. The linker signs arm64
