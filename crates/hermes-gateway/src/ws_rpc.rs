@@ -11,12 +11,13 @@ use hermes_core::{
     SessionMetadata, TokenUsage, normalize_language, validate_profile_name,
 };
 use hermes_security::Redactor;
+use hermes_storage::CronJobRecord;
 use serde_json::{Map, Value, json};
 
 use crate::server::{
     RuntimeState, SESSION_HISTORY_MAX_BYTES, WsConnectionState, ensure_ws_request_ownership,
-    redact_json_value_with_secrets, run_blocking_storage, sanitize_hermes_error_message,
-    ws_rpc_error, ws_rpc_result,
+    ensure_ws_session_access, redact_json_value_with_secrets, run_blocking_storage,
+    sanitize_hermes_error_message, ws_rpc_error, ws_rpc_result,
 };
 
 pub(crate) const INVALID_PARAMS: i64 = -32602;
@@ -1524,7 +1525,51 @@ fn catalog_page<T>(values: Vec<T>, offset: usize, limit: usize) -> (Vec<T>, usiz
     (page, total_count, truncated)
 }
 
-async fn cron_manage(state: &Arc<RuntimeState>, params: &Map<String, Value>) -> RpcResult {
+fn cron_job_session_target(job: &CronJobRecord) -> Option<&str> {
+    job.target
+        .as_deref()
+        .filter(|target| crate::server::valid_session_id(target))
+}
+
+fn filter_cron_jobs_with_access(
+    jobs: Vec<CronJobRecord>,
+    mut may_access: impl FnMut(&str) -> bool,
+) -> Vec<CronJobRecord> {
+    jobs.into_iter()
+        .filter(|job| cron_job_session_target(job).is_none_or(&mut may_access))
+        .collect()
+}
+
+/// Applies the WebSocket connection's session-ownership filter to cron jobs.
+///
+/// Jobs without a session target are shared surfaces and stay visible; jobs
+/// targeting a session are visible only to the connection that owns it.
+pub(crate) fn filter_cron_jobs_for_connection(
+    state: &RuntimeState,
+    conn_id: u64,
+    jobs: Vec<CronJobRecord>,
+) -> Vec<CronJobRecord> {
+    filter_cron_jobs_with_access(jobs, |target| {
+        ensure_ws_session_access(state, conn_id, target).is_ok()
+    })
+}
+
+async fn cron_manage(
+    state: &Arc<RuntimeState>,
+    params: &Map<String, Value>,
+    conn_id: u64,
+) -> RpcResult {
+    cron_manage_with_access(state, params, |target| {
+        ensure_ws_session_access(state, conn_id, target).is_ok()
+    })
+    .await
+}
+
+async fn cron_manage_with_access(
+    state: &Arc<RuntimeState>,
+    params: &Map<String, Value>,
+    mut may_access: impl FnMut(&str) -> bool,
+) -> RpcResult {
     let action = bounded_string(params, "action", 16)?.unwrap_or("list");
     if !matches!(action, "list" | "pause" | "resume" | "delete") {
         return Err(invalid(
@@ -1538,6 +1583,7 @@ async fn cron_manage(state: &Arc<RuntimeState>, params: &Map<String, Value>) -> 
         let jobs = run_blocking_storage(&state.storage_permits, move || cron.list_jobs())
             .await
             .map_err(|error| internal_error(&error))?;
+        let jobs = filter_cron_jobs_with_access(jobs, &mut may_access);
         let (page, total_count, truncated) = catalog_page(jobs, offset, limit);
         let count = page.len();
         return Ok(json!({
@@ -1552,6 +1598,19 @@ async fn cron_manage(state: &Arc<RuntimeState>, params: &Map<String, Value>) -> 
         .or(bounded_string(params, "id", MAX_JOB_ID_BYTES)?)
         .ok_or_else(|| invalid("cron.manage requires job_id"))?
         .to_owned();
+    let stored_job = {
+        let store = Arc::clone(&state.store);
+        let lookup = job_id.clone();
+        run_blocking_storage(&state.storage_permits, move || store.get_cron_job(&lookup))
+            .await
+            .map_err(|error| internal_error(&error))?
+    };
+    if let Some(job) = stored_job.as_ref()
+        && let Some(target) = cron_job_session_target(job)
+        && !may_access(target)
+    {
+        return Err((NOT_FOUND, "Cron job not found".to_owned()));
+    }
     let cron = Arc::clone(&state.cron);
     let operation = job_id.clone();
     if action == "delete" {
@@ -1901,7 +1960,7 @@ pub(crate) async fn handle_ws_rpc_write(
             "skills.manage" => skills_manage(state, object, false).await,
             "skills.reload" => skills_manage(state, object, true).await,
             "session.resume" => resume_session(state, connection, required_session(object)?).await,
-            "cron.manage" => cron_manage(state, object).await,
+            "cron.manage" => cron_manage(state, object, connection.conn_id).await,
             _ => crate::ws_rpc_ops::dispatch_write(method, object, state, connection.conn_id)
                 .await
                 .unwrap_or_else(|| Err((METHOD_NOT_FOUND, "Method not found".to_owned()))),
@@ -1913,9 +1972,71 @@ pub(crate) async fn handle_ws_rpc_write(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use hermes_security::PairingGate;
+    use time::OffsetDateTime;
+    use tokio::sync::watch;
+
+    use crate::server::{
+        EventSender, GatewayAgent, TestRouterOptions, TurnOutput,
+        build_runtime_for_test_with_options,
+    };
+
     use super::*;
 
     type TestResult<T> = Result<T, (i64, String)>;
+
+    struct CronTestAgent;
+
+    #[async_trait::async_trait]
+    impl GatewayAgent for CronTestAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> Result<TurnOutput, HermesError> {
+            Err(HermesError::Validation(
+                "test agent does not execute turns".to_owned(),
+            ))
+        }
+    }
+
+    fn cron_test_state() -> TestResult<Arc<RuntimeState>> {
+        let pairing = PairingGate::new(b"cron-ownership-test".to_vec())
+            .map_err(|error| internal_error(&error))?;
+        build_runtime_for_test_with_options(
+            Arc::new(CronTestAgent),
+            Arc::new(Mutex::new(pairing)),
+            TestRouterOptions::default(),
+        )
+        .map_err(|error| internal_error(&error))
+    }
+
+    fn test_cron_job(id: &str, target: Option<&str>, prompt: &str, enabled: bool) -> CronJobRecord {
+        CronJobRecord {
+            id: id.to_owned(),
+            name: format!("job-{id}"),
+            schedule: "0 * * * *".to_owned(),
+            prompt: prompt.to_owned(),
+            platform: "test".to_owned(),
+            target: target.map(str::to_owned),
+            enabled,
+            next_run_at: enabled.then(OffsetDateTime::now_utc),
+            last_run_at: None,
+            last_status: None,
+            created_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn cron_action_params(action: &str, job_id: &str) -> Map<String, Value> {
+        let mut params = Map::new();
+        params.insert("action".to_owned(), json!(action));
+        params.insert("job_id".to_owned(), json!(job_id));
+        params
+    }
 
     fn collect_test_sessions(
         rows: &[usize],
@@ -1961,6 +2082,135 @@ mod tests {
             bounded_limit(&params, MAX_CATALOG_ENTRIES, MAX_CATALOG_ENTRIES),
             Err((INVALID_PARAMS, _))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cron_catalog_hides_other_connections_session_jobs() -> TestResult<()> {
+        const SESSION_A: &str = "session-a";
+        const SESSION_PROMPT: &str = "session-a private prompt";
+
+        let state = cron_test_state()?;
+        let store = Arc::clone(&state.store);
+        store
+            .upsert_cron_job(&test_cron_job(
+                "session-job",
+                Some(SESSION_A),
+                SESSION_PROMPT,
+                true,
+            ))
+            .map_err(|error| internal_error(&error))?;
+        store
+            .upsert_cron_job(&test_cron_job("global-job", None, "global prompt", true))
+            .map_err(|error| internal_error(&error))?;
+        store
+            .upsert_cron_job(&test_cron_job(
+                "platform-job",
+                Some("telegram:12345"),
+                "platform prompt",
+                true,
+            ))
+            .map_err(|error| internal_error(&error))?;
+
+        let mut params = Map::new();
+        params.insert("action".to_owned(), json!("list"));
+
+        let other = cron_manage_with_access(&state, &params, |_| false).await?;
+        assert_eq!(other.get("count").and_then(Value::as_u64), Some(2));
+        assert_eq!(other.get("total_count").and_then(Value::as_u64), Some(2));
+        let serialized = other.to_string();
+        assert!(!serialized.contains("session-job"));
+        assert!(!serialized.contains(SESSION_A));
+        assert!(!serialized.contains(SESSION_PROMPT));
+        assert!(serialized.contains("global-job"));
+        assert!(serialized.contains("platform-job"));
+
+        let owner = cron_manage_with_access(&state, &params, |target| target == SESSION_A).await?;
+        assert_eq!(owner.get("count").and_then(Value::as_u64), Some(3));
+        assert_eq!(owner.get("total_count").and_then(Value::as_u64), Some(3));
+        assert!(owner.to_string().contains(SESSION_PROMPT));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cron_mutations_require_ownership_of_the_target_session() -> TestResult<()> {
+        const SESSION_A: &str = "session-a";
+        const JOB_ID: &str = "session-job";
+
+        let state = cron_test_state()?;
+        let store = Arc::clone(&state.store);
+        store
+            .upsert_cron_job(&test_cron_job(
+                JOB_ID,
+                Some(SESSION_A),
+                "owner prompt",
+                true,
+            ))
+            .map_err(|error| internal_error(&error))?;
+        let initial = store
+            .get_cron_job(JOB_ID)
+            .map_err(|error| internal_error(&error))?;
+        assert!(initial.is_some());
+
+        let pause = cron_action_params("pause", JOB_ID);
+        let denied = cron_manage_with_access(&state, &pause, |_| false).await;
+        assert!(matches!(denied, Err((NOT_FOUND, _))));
+        assert_eq!(
+            store
+                .get_cron_job(JOB_ID)
+                .map_err(|error| internal_error(&error))?,
+            initial
+        );
+
+        let owned_pause =
+            cron_manage_with_access(&state, &pause, |target| target == SESSION_A).await?;
+        assert_eq!(
+            owned_pause.get("enabled").and_then(Value::as_bool),
+            Some(false)
+        );
+        let paused = store
+            .get_cron_job(JOB_ID)
+            .map_err(|error| internal_error(&error))?;
+        assert!(paused.as_ref().is_some_and(|job| !job.enabled));
+
+        let resume = cron_action_params("resume", JOB_ID);
+        let denied = cron_manage_with_access(&state, &resume, |_| false).await;
+        assert!(matches!(denied, Err((NOT_FOUND, _))));
+        assert_eq!(
+            store
+                .get_cron_job(JOB_ID)
+                .map_err(|error| internal_error(&error))?,
+            paused
+        );
+
+        let delete = cron_action_params("delete", JOB_ID);
+        let denied = cron_manage_with_access(&state, &delete, |_| false).await;
+        assert!(matches!(denied, Err((NOT_FOUND, _))));
+        assert_eq!(
+            store
+                .get_cron_job(JOB_ID)
+                .map_err(|error| internal_error(&error))?,
+            paused
+        );
+
+        let owned_resume =
+            cron_manage_with_access(&state, &resume, |target| target == SESSION_A).await?;
+        assert_eq!(
+            owned_resume.get("enabled").and_then(Value::as_bool),
+            Some(true)
+        );
+        let owned_delete =
+            cron_manage_with_access(&state, &delete, |target| target == SESSION_A).await?;
+        assert_eq!(
+            owned_delete.get("deleted").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            store
+                .get_cron_job(JOB_ID)
+                .map_err(|error| internal_error(&error))?
+                .is_none()
+        );
         Ok(())
     }
 

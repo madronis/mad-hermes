@@ -1466,6 +1466,12 @@ fn mcp_server_add(state: &RuntimeState, object: &Map<String, Value>) -> RpcResul
             "generated MCP credential key collides with an existing server",
         ));
     }
+    config_document
+        .mcp_servers
+        .insert(name.to_owned(), server.clone());
+    config_document
+        .validate_serialized_size()
+        .map_err(map_config_error)?;
     let written_secret =
         if let (Some(secret), Some(reference)) = (bearer, server.bearer_token_env.as_deref()) {
             Some((
@@ -1475,9 +1481,6 @@ fn mcp_server_add(state: &RuntimeState, object: &Map<String, Value>) -> RpcResul
         } else {
             None
         };
-    config_document
-        .mcp_servers
-        .insert(name.to_owned(), server.clone());
     if let Err(error) = config_document.save_atomic(&home.config_file()) {
         if let Some((reference, previous)) = written_secret {
             let _ = restore_profile_secret(&home, &reference, previous);
@@ -1551,6 +1554,9 @@ fn mcp_server_set_api_key(state: &RuntimeState, object: &Map<String, Value>) -> 
     }
     validate_new_server(server)?;
     let summary = minimal_server_summary(name, server);
+    config
+        .validate_serialized_size()
+        .map_err(map_config_error)?;
     let previous = write_profile_secret_tracked(&home, &env_var, value)?;
     if let Err(error) = config.save_atomic(&home.config_file()) {
         let _ = restore_profile_secret(&home, &env_var, previous);
@@ -1669,7 +1675,129 @@ fn mcp_server_test(state: &RuntimeState, object: &Map<String, Value>) -> RpcResu
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::path::Path;
+
+    use hermes_security::PairingGate;
+    use tokio::sync::watch;
+
+    use crate::server::{
+        EventSender, GatewayAgent, TestRouterOptions, TurnOutput,
+        build_runtime_for_test_with_options,
+    };
+
     use super::*;
+
+    struct McpTestAgent;
+
+    #[async_trait::async_trait]
+    impl GatewayAgent for McpTestAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> Result<TurnOutput, HermesError> {
+            Err(HermesError::Validation(
+                "test agent does not execute turns".to_owned(),
+            ))
+        }
+    }
+
+    fn mcp_test_state(root: &Path) -> Arc<RuntimeState> {
+        let pairing = PairingGate::new(b"mcp-size-test".to_vec()).unwrap();
+        build_runtime_for_test_with_options(
+            Arc::new(McpTestAgent),
+            Arc::new(Mutex::new(pairing)),
+            TestRouterOptions {
+                hermes_home: Some(root.to_path_buf()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn config_at_yaml_limit() -> HermesConfig {
+        let mut config = HermesConfig::default();
+        config.mcp_servers.insert(
+            "baseline".to_owned(),
+            McpServerConfig {
+                transport: "stdio".to_owned(),
+                command: Some("baseline-server".to_owned()),
+                ..McpServerConfig::default()
+            },
+        );
+        let mut low = 0usize;
+        let mut high = 2 * 1024 * 1024;
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if let Some(server) = config.mcp_servers.get_mut("baseline") {
+                server.description = Some("x".repeat(mid));
+            }
+            if config.validate_serialized_size().is_ok() {
+                low = mid;
+            } else {
+                high = mid.saturating_sub(1);
+            }
+        }
+        if let Some(server) = config.mcp_servers.get_mut("baseline") {
+            server.description = Some("x".repeat(low));
+        }
+        assert!(config.validate_serialized_size().is_ok());
+        config
+    }
+
+    #[tokio::test]
+    async fn oversized_mcp_add_preserves_config_and_secret_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = HermesHome::new(temp.path().join("home"), hermes_core::DEFAULT_PROFILE).unwrap();
+        home.ensure_layout().unwrap();
+        config_at_yaml_limit()
+            .save_atomic(&home.config_file())
+            .unwrap();
+        let original = fs::read(home.config_file()).unwrap();
+        let state = mcp_test_state(home.root());
+
+        let mut object = Map::new();
+        object.insert("name".to_owned(), json!("oversized-add"));
+        object.insert("bearer_token".to_owned(), json!("not-a-real-test-token"));
+        object.insert(
+            "config".to_owned(),
+            json!({
+                "transport": "https",
+                "url": format!("https://mcp.example.invalid/{}", "a".repeat(4_000)),
+            }),
+        );
+        let error = mcp_server_add(&state, &object).unwrap_err();
+        assert_eq!(error.0, INVALID_PARAMS);
+        assert_eq!(fs::read(home.config_file()).unwrap(), original);
+        let reloaded = HermesConfig::load(&home.config_file()).unwrap();
+        assert!(!reloaded.mcp_servers.contains_key("oversized-add"));
+        assert!(!home.env_file().exists());
+    }
+
+    #[tokio::test]
+    async fn oversized_mcp_set_api_key_preserves_config_and_secret_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = HermesHome::new(temp.path().join("home"), hermes_core::DEFAULT_PROFILE).unwrap();
+        home.ensure_layout().unwrap();
+        config_at_yaml_limit()
+            .save_atomic(&home.config_file())
+            .unwrap();
+        let original_config = fs::read(home.config_file()).unwrap();
+        let env_var = generated_env_var("baseline");
+        write_profile_secret(&home, &env_var, "existing-test-token").unwrap();
+        let original_secrets = fs::read(home.env_file()).unwrap();
+        let state = mcp_test_state(home.root());
+
+        let mut object = Map::new();
+        object.insert("name".to_owned(), json!("baseline"));
+        object.insert("value".to_owned(), json!("replacement-test-token"));
+        let error = mcp_server_set_api_key(&state, &object).unwrap_err();
+        assert_eq!(error.0, INVALID_PARAMS);
+        assert_eq!(fs::read(home.config_file()).unwrap(), original_config);
+        assert_eq!(fs::read(home.env_file()).unwrap(), original_secrets);
+    }
 
     #[test]
     fn completion_confines_paths_filters_credentials_and_bounds_output() {

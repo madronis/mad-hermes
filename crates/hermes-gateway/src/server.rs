@@ -6826,8 +6826,11 @@ fn handle_ws_read_request(value: &Value, state: &Arc<RuntimeState>, conn_id: u64
             }
             Err(error) => Err(error),
         },
+        // Legacy `cron.list` shares the `cron.manage` session-access filter.
         "cron.list" => match state.cron.list_jobs() {
-            Ok(jobs) => to_value(&jobs),
+            Ok(jobs) => to_value(&crate::ws_rpc::filter_cron_jobs_for_connection(
+                state, conn_id, jobs,
+            )),
             Err(error) => Err((-32603, sanitize_hermes_error_message(&error))),
         },
         _ => return None,
@@ -14429,6 +14432,7 @@ mod turn_control_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod security_hardening_tests {
+    use hermes_storage::CronJobRecord;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -16554,6 +16558,23 @@ mod security_hardening_tests {
         Arc::new(Mutex::new(PairingGate::new(b"hs-test-pairing").unwrap()))
     }
 
+    fn test_cron_job_record(id: &str, target: Option<&str>, prompt: &str) -> CronJobRecord {
+        let now = OffsetDateTime::now_utc();
+        CronJobRecord {
+            id: id.to_owned(),
+            name: format!("job-{id}"),
+            schedule: "0 * * * *".to_owned(),
+            prompt: prompt.to_owned(),
+            platform: "test".to_owned(),
+            target: target.map(str::to_owned),
+            enabled: true,
+            next_run_at: Some(now),
+            last_run_at: None,
+            last_status: None,
+            created_at: now,
+        }
+    }
+
     fn seed_detached_session(store: &StateStore, id: &str) {
         let stamp = OffsetDateTime::from_unix_timestamp(0).unwrap();
         store
@@ -16819,6 +16840,76 @@ mod security_hardening_tests {
         .await;
         assert_eq!(interrupted["result"]["status"], "not_interrupted");
         drop(second);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_legacy_cron_list_hides_foreign_session_jobs() {
+        const SESSION_A: &str = "cron-owned-live";
+        const SESSION_PROMPT: &str = "connection-a private cron prompt";
+
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        for job in [
+            test_cron_job_record("session-job", Some(SESSION_A), SESSION_PROMPT),
+            test_cron_job_record("global-job", None, "global cron prompt"),
+            test_cron_job_record(
+                "platform-job",
+                Some("telegram:12345"),
+                "platform cron prompt",
+            ),
+        ] {
+            runtime.store.upsert_cron_job(&job).unwrap();
+        }
+
+        let (addr, server) = spawn_runtime_router(Arc::clone(&runtime)).await;
+        let (mut first, first_head, mut first_pending) =
+            ws_handshake(addr, &addr.to_string(), "").await;
+        assert!(first_head.starts_with("HTTP/1.1 101"), "{first_head}");
+        let created = ws_rpc_call(
+            &mut first,
+            &mut first_pending,
+            1,
+            "session.create",
+            json!({"session_id": SESSION_A}),
+        )
+        .await;
+        assert_eq!(created["result"]["id"], SESSION_A);
+
+        let (mut second, second_head, mut second_pending) =
+            ws_handshake(addr, &addr.to_string(), "").await;
+        assert!(second_head.starts_with("HTTP/1.1 101"), "{second_head}");
+
+        let owner_list =
+            ws_rpc_call(&mut first, &mut first_pending, 2, "cron.list", json!({})).await;
+        let owner_jobs = owner_list["result"].as_array().unwrap();
+        for id in ["session-job", "global-job", "platform-job"] {
+            assert!(owner_jobs.iter().any(|job| job["id"] == id), "{owner_list}");
+        }
+
+        let foreign_list =
+            ws_rpc_call(&mut second, &mut second_pending, 3, "cron.list", json!({})).await;
+        let foreign_jobs = foreign_list["result"].as_array().unwrap();
+        assert!(
+            foreign_jobs.iter().all(|job| job["id"] != "session-job"),
+            "{foreign_list}"
+        );
+        for id in ["global-job", "platform-job"] {
+            assert!(
+                foreign_jobs.iter().any(|job| job["id"] == id),
+                "{foreign_list}"
+            );
+        }
+        let serialized = foreign_list.to_string();
+        assert!(!serialized.contains(SESSION_PROMPT));
+        assert!(!serialized.contains(SESSION_A));
+
+        drop(second);
+        drop(first);
         server.abort();
     }
 

@@ -2422,21 +2422,41 @@ impl HermesConfig {
         Ok(())
     }
 
+    /// Serialize this configuration and reject YAML that would exceed the
+    /// byte limit enforced by [`HermesConfig::load`].
+    pub fn validate_serialized_size(&self) -> HermesResult<()> {
+        let yaml = serde_yaml_ng::to_string(self)?;
+        Self::ensure_serialized_size(yaml.len())
+    }
+
+    fn ensure_serialized_size(len: usize) -> HermesResult<()> {
+        let max_bytes = usize::try_from(crate::paths::MAX_YAML_FILE_BYTES).unwrap_or(usize::MAX);
+        if len > max_bytes {
+            return Err(HermesError::Validation(format!(
+                "serialized config YAML exceeds the {max_bytes}-byte limit"
+            )));
+        }
+        Ok(())
+    }
+
     /// Persist configuration atomically to `path` (`0600` permissions on Unix).
     ///
-    /// The temporary file is created directly with owner-only `0600` permissions
-    /// (via [`std::fs::OpenOptions::create_new`] plus `mode(0o600)` on Unix) before
-    /// any bytes are written, eliminating the `0644 -> 0600` umask race of
-    /// create-then-chmod, and then renamed over `path`. On any write or rename error,
-    /// the temporary file is unlinked automatically.
+    /// The serialized YAML is size-checked before any temporary file is created,
+    /// so an oversized configuration can never replace the readable file at
+    /// `path`. The temporary file is created directly with owner-only `0600`
+    /// permissions (via [`std::fs::OpenOptions::create_new`] plus `mode(0o600)` on
+    /// Unix) before any bytes are written, eliminating the `0644 -> 0600` umask
+    /// race of create-then-chmod, and then renamed over `path`. On any write or
+    /// rename error, the temporary file is unlinked automatically.
     pub fn save_atomic(&self, path: &Path) -> HermesResult<()> {
         self.validate()?;
+        let yaml = serde_yaml_ng::to_string(self)?;
+        Self::ensure_serialized_size(yaml.len())?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             crate::paths::ensure_private_dir(parent)?;
         }
-        let yaml = serde_yaml_ng::to_string(self)?;
         let tmp = path.with_extension(format!("yaml.tmp.{}", uuid::Uuid::new_v4()));
         crate::paths::write_private_new(&tmp, yaml.as_bytes())?;
         let mut guard = crate::paths::TempFileGuard::new(&tmp);
@@ -3178,6 +3198,43 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".yaml.tmp."))
             .collect();
         assert_eq!(leftovers.len(), 0);
+    }
+
+    #[test]
+    fn save_atomic_rejects_oversized_yaml_and_preserves_existing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let existing = HermesConfig {
+            model: "gpt-4o".to_owned(),
+            ..HermesConfig::default()
+        };
+        existing.save_atomic(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+
+        let mut oversized = HermesConfig::default();
+        oversized.mcp_servers.insert(
+            "oversized".to_owned(),
+            McpServerConfig {
+                command: Some("server".to_owned()),
+                args: (0..600)
+                    .map(|index| format!("--flag-{index}-{}", "x".repeat(1_800)))
+                    .collect(),
+                ..McpServerConfig::default()
+            },
+        );
+        assert!(oversized.validate().is_ok());
+        assert!(matches!(
+            oversized.validate_serialized_size(),
+            Err(HermesError::Validation(_))
+        ));
+        assert!(matches!(
+            oversized.save_atomic(&path),
+            Err(HermesError::Validation(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let reloaded = HermesConfig::load(&path).unwrap();
+        assert_eq!(reloaded.model, "gpt-4o");
+        assert!(reloaded.mcp_servers.is_empty());
     }
 
     #[test]
