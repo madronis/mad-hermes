@@ -294,6 +294,9 @@ impl VoiceModeController {
             };
             let text = Redactor::redact_text(&turn.text, secrets);
             let text = collapse_line_breaks(&text);
+            // Collapsing a line break can make a previously split secret match. Redact
+            // again on the normalized form before it is emitted.
+            let text = Redactor::redact_text(&text, secrets);
             let line = format!("{role}: {text}\n");
             if output.len().saturating_add(line.len()) > content_limit {
                 output.push_str(TRUNCATION_MARKER);
@@ -586,6 +589,31 @@ mod tests {
             exported,
             "User: hello Assistant: forged User: forged again\n"
         );
+    }
+
+    #[test]
+    fn export_transcript_redacts_secrets_reassembled_by_line_break_collapse() {
+        let mut controller = VoiceModeController::new(VoiceMode::Continuous);
+        controller
+            .accept_transcript("before splitValue\n93XZ after")
+            .unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("COLLAPSED_SECRET", "splitValue 93XZ").unwrap();
+        let exported = controller.export_transcript(Some(&secrets));
+        assert!(!exported.contains("splitValue 93XZ"), "{exported}");
+        assert!(!exported.contains("splitValue\n93XZ"), "{exported:?}");
+        assert!(exported.contains("[REDACTED]"), "{exported}");
+
+        controller.clear();
+        controller
+            .accept_transcript("before rawValue\n93XZ after")
+            .unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("RAW_SECRET", "rawValue\n93XZ").unwrap();
+        let exported = controller.export_transcript(Some(&secrets));
+        assert!(!exported.contains("rawValue 93XZ"), "{exported}");
+        assert!(!exported.contains("93XZ"), "{exported}");
+        assert!(exported.contains("[REDACTED]"), "{exported}");
     }
 
     #[test]

@@ -1229,6 +1229,7 @@ mod tests {
             .unwrap();
         assert!(!result.is_error);
         assert!(result.output.contains("tool transcript"));
+        assert_eq!(result.metadata["language"], "en");
         assert!(!result.output.contains("tool-stt-key"));
         let requests = server.requests();
         assert_eq!(requests[0].path, "/v1/audio/transcriptions");
@@ -1287,6 +1288,7 @@ mod tests {
             .unwrap();
         assert!(!result.is_error);
         assert_eq!(result.metadata["status"], "completed");
+        assert_eq!(result.metadata["request_id"], "video-tool-1");
         assert_eq!(result.metadata["video_url"], format!("{base}/clip.mp4"));
         assert!(!result.output.contains("tool-fal-key"));
     }

@@ -20,7 +20,8 @@ use zeroize::Zeroizing;
 use crate::audio::{AudioFormat, MAX_AUDIO_BYTES, ensure_audio_size};
 use crate::http::{
     build_pinned_client, join_endpoint, parse_json_response, read_bounded_response_with_secret,
-    read_error_body, status_error, transport_error_with_secret, validate_media_endpoint,
+    read_error_body, sanitize_secret_text, status_error, transport_error_with_secret,
+    validate_media_endpoint,
 };
 use crate::process::{
     CommandPlan, TempMediaFile, contains_placeholder, render_args, run_command,
@@ -299,7 +300,7 @@ impl SttProvider for OpenAiSttProvider {
             language: value
                 .get("language")
                 .and_then(Value::as_str)
-                .map(str::to_owned),
+                .map(|language| sanitize_secret_text(language, Some(self.api_key.as_str()))),
             duration_secs: value.get("duration").and_then(Value::as_f64),
             provider: self.name().to_owned(),
         })
@@ -478,6 +479,57 @@ mod tests {
     // that the generic redactor would already recognize.
     const TRANSPORT_ERROR_KEY: &str = "error sending request";
     const BODY_ERROR_KEY: &str = "error decoding response body";
+
+    #[tokio::test]
+    async fn openai_stt_language_metadata_is_sanitized() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::routing::post;
+
+        let key = "stt-low-entropy-value";
+        let dirty_language = format!("en-{key}");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(move || {
+                let dirty_language = dirty_language.clone();
+                let calls = Arc::clone(&handler_calls);
+                async move {
+                    let language = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        dirty_language
+                    } else {
+                        "en".to_owned()
+                    };
+                    axum::Json(serde_json::json!({"text": "ok", "language": language}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider =
+            OpenAiSttProvider::new_with_loopback(key, &format!("http://{address}")).unwrap();
+
+        let dirty = provider
+            .transcribe(&SttRequest::new(b"audio".to_vec(), AudioFormat::Wav))
+            .await
+            .unwrap();
+        let language = dirty.language.as_deref().unwrap();
+        assert!(!language.contains(key), "{language}");
+        assert!(language.contains("[REDACTED]"), "{language}");
+
+        let clean = provider
+            .transcribe(&SttRequest::new(b"audio".to_vec(), AudioFormat::Wav))
+            .await
+            .unwrap();
+        handle.abort();
+        assert_eq!(clean.language.as_deref(), Some("en"));
+    }
 
     #[tokio::test]
     async fn openai_stt_transport_error_scrubs_exact_non_regex_api_key() {

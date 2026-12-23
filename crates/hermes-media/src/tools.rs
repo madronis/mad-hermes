@@ -419,13 +419,17 @@ impl SpeakTool {
             )))
         })??;
         let relative_path = workspace_relative_path(&target, context.path_policy.root());
+        let content_type = response
+            .content_type
+            .as_deref()
+            .map(|value| redact_for_tool(value, context));
         let metadata = json!({
             "status": "ok",
             "provider": response.provider,
             "format": response.format.as_str(),
             "bytes": response.audio.len(),
             "path": relative_path,
-            "content_type": response.content_type,
+            "content_type": content_type,
         });
         Ok(tool_success(metadata))
     }
@@ -561,11 +565,15 @@ impl TranscribeTool {
         let transcript = redact_for_tool(&response.text, context);
         let transcript = truncate_transcript(&transcript);
         let relative_path = workspace_relative_path(&target, context.path_policy.root());
+        let language = response
+            .language
+            .as_deref()
+            .map(|value| redact_for_tool(value, context));
         let metadata = json!({
             "status": "ok",
             "provider": response.provider,
             "text": transcript,
-            "language": response.language,
+            "language": language,
             "duration_secs": response.duration_secs,
             "path": relative_path,
             "format": format.as_str(),
@@ -1095,10 +1103,11 @@ impl VideoGenerationTool {
             .as_deref()
             .map(|url| sanitize_video_url(url, self.allow_loopback, context))
             .transpose()?;
+        let request_id = redact_for_tool(&polled.request_id, context);
         let metadata = json!({
             "status": status,
             "provider": job.provider,
-            "request_id": polled.request_id,
+            "request_id": request_id,
             "model": job.model,
             "video_url": video_url,
             "error": error,
@@ -2294,6 +2303,7 @@ mod tests {
         handle.abort();
         assert_eq!(result.metadata["path"], "voice/out.mp3");
         assert_eq!(result.metadata["format"], "mp3");
+        assert_eq!(result.metadata["content_type"], "audio/mpeg");
         assert_eq!(
             std::fs::read(directory.path().join("voice/out.mp3")).unwrap(),
             b"ID3fake-mp3"

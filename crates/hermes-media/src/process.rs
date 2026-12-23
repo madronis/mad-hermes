@@ -155,6 +155,10 @@ pub(crate) async fn run_command(plan: CommandPlan<'_>) -> HermesResult<CommandOu
 
     let status = match tokio::time::timeout(plan.timeout, child.wait()).await {
         Ok(Ok(status)) => {
+            // A child may leave background descendants in its process group after
+            // exiting successfully. Kill the group before disarming so those
+            // descendants cannot hold stdout/stderr pipes or other resources open.
+            process_group.kill();
             process_group.disarm();
             status
         }
@@ -351,10 +355,12 @@ pub(crate) fn validate_substituted_option(label: &str, value: &str) -> HermesRes
 ///
 /// Text delivered on standard input (no `{text}` placeholder) never reaches argv. A
 /// `{text}` value is accepted only when an earlier template argument is the literal
-/// `--` end-of-options marker or when the template renders a non-empty prefix before
-/// the placeholder. Prefix placeholders are resolved with the same `values` used for
-/// the final argv rendering, so a generated format, output path, or optional voice
-/// keeps the text inside a single token, while an empty optional value does not.
+/// `--` end-of-options marker or when the prefix rendered before the placeholder is
+/// non-empty and does not itself start with `-`. Prefix placeholders are resolved
+/// with the same `values` used for the final argv rendering, so a generated format,
+/// output path, or optional voice keeps the text inside a single token, while an
+/// empty optional value or a literal `-` prefix cannot turn the text into a fresh
+/// argv option.
 pub(crate) fn validate_text_argument(
     template: &[String],
     text: &str,
@@ -368,7 +374,8 @@ pub(crate) fn validate_text_argument(
             continue;
         };
         let guarded = template[..index].iter().any(|argument| argument == "--");
-        if !guarded && render_template(&argument[..position], values).is_empty() {
+        let prefix = render_template(&argument[..position], values);
+        if !guarded && (prefix.is_empty() || prefix.starts_with('-')) {
             return Err(HermesError::Validation(
                 "command text must not start with '-' unless the template inserts it after '--' or receives it on stdin"
                     .to_owned(),
@@ -588,6 +595,20 @@ mod tests {
     }
 
     #[test]
+    fn validate_text_argument_rejects_flag_rendered_by_leading_dash_template() {
+        for text in ["-help", "-o/tmp/x"] {
+            let template = vec!["-{text}".to_owned()];
+            let values = [("{text}", text)];
+            let error = validate_text_argument(&template, text, &values).unwrap_err();
+            assert!(matches!(&error, HermesError::Validation(_)), "{error:?}");
+        }
+
+        let template = vec!["--".to_owned(), "-{text}".to_owned()];
+        let values = [("{text}", "-help")];
+        assert!(validate_text_argument(&template, "-help", &values).is_ok());
+    }
+
+    #[test]
     fn validate_text_argument_allows_text_after_non_empty_voice() {
         let template = vec!["{voice}{text}".to_owned()];
         let values = [("{voice}", "alloy"), ("{text}", "-safe")];
@@ -754,5 +775,44 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(!process_is_running(pid), "grandchild {pid} survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_success_kills_surviving_process_group_descendant() {
+        let marker = TempMediaFile::reserve("normal-exit-group-kill", "pid").unwrap();
+        let args = vec![
+            "-c".to_owned(),
+            "/bin/sleep 30 & echo $! > \"$1\"; exit 0".to_owned(),
+            "sh".to_owned(),
+            marker.path().to_string_lossy().into_owned(),
+        ];
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_command(CommandPlan {
+                program: "/bin/sh",
+                args: &args,
+                stdin: None,
+                timeout: Duration::from_secs(5),
+                max_stdout: 16,
+                max_stderr: 64 * 1024,
+                label: "normal-exit process-group test",
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_ok(), "command did not complete cleanly");
+
+        let pid = std::fs::read_to_string(marker.path())
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert!(pid > 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while process_is_running(pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!process_is_running(pid), "descendant {pid} survived");
     }
 }

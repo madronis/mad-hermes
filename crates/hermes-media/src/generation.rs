@@ -640,7 +640,10 @@ impl FalImageProvider {
         )
         .await?;
         let value = parse_json_response(&payload, "FAL image submit")?;
-        let request_id = required_string(&value, "request_id")?;
+        let request_id = sanitize_secret_text(
+            &required_string(&value, "request_id")?,
+            Some(self.api_key.as_str()),
+        );
         let status_url = resolve_server_url(
             &self.base,
             &required_string(&value, "status_url")?,
@@ -698,7 +701,7 @@ impl FalImageProvider {
         )
         .await?;
         let value = parse_json_response(&payload, "FAL image status")?;
-        let state = job_state(&value)?;
+        let state = job_state(&value, self.api_key.as_str())?;
         if state == VideoJobStatus::Completed {
             let response_url = validate_media_endpoint(&job.response_url, self.allow_loopback)?;
             ensure_same_origin(&self.base, &response_url, "FAL image response URL")?;
@@ -1160,7 +1163,10 @@ impl VideoGenProvider for FalVideoProvider {
         )
         .await?;
         let value = parse_json_response(&payload, "FAL video submit")?;
-        let request_id = required_string(&value, "request_id")?;
+        let request_id = sanitize_secret_text(
+            &required_string(&value, "request_id")?,
+            Some(self.api_key.as_str()),
+        );
         let status_url = resolve_server_url(
             &self.base,
             &required_string(&value, "status_url")?,
@@ -1185,7 +1191,7 @@ impl VideoGenProvider for FalVideoProvider {
     async fn poll(&self, job: &VideoGenResponse) -> HermesResult<VideoGenPoll> {
         let status_url = validate_media_endpoint(&job.status_url, self.allow_loopback)?;
         let value = self.fetch_job_json(&status_url, "FAL video status").await?;
-        let state = job_state(&value)?;
+        let state = job_state(&value, self.api_key.as_str())?;
         let mut video_url = extract_video_url(&value);
         let mut error = video_error_text(&value, self.api_key.as_str());
         if state == VideoJobStatus::Completed && video_url.is_none() {
@@ -1250,8 +1256,8 @@ fn required_string(value: &Value, field: &str) -> HermesResult<String> {
         .ok_or_else(|| HermesError::Provider(format!("provider response is missing '{field}'")))
 }
 
-/// Normalize a provider status string into [`VideoJobStatus`].
-fn job_state(value: &Value) -> HermesResult<VideoJobStatus> {
+/// Normalize a redacted provider status string into [`VideoJobStatus`].
+fn job_state(value: &Value, api_key: &str) -> HermesResult<VideoJobStatus> {
     let raw = value
         .get("status")
         .and_then(Value::as_str)
@@ -1259,7 +1265,10 @@ fn job_state(value: &Value) -> HermesResult<VideoJobStatus> {
         .ok_or_else(|| {
             HermesError::Provider("provider response is missing a job status".to_owned())
         })?;
-    let status = match raw.trim().to_ascii_uppercase().as_str() {
+    // Sanitize before uppercasing so an exact-case API key or bearer token cannot
+    // survive normalization and reappear in the unknown-status diagnostic.
+    let sanitized = sanitize_secret_text(raw, Some(api_key));
+    let status = match sanitized.trim().to_ascii_uppercase().as_str() {
         "COMPLETED" | "SUCCESS" | "SUCCEEDED" | "OK" => VideoJobStatus::Completed,
         "FAILED" | "ERROR" | "CANCELLED" | "CANCELED" => VideoJobStatus::Failed,
         "IN_QUEUE" | "QUEUED" | "PENDING" | "WAITING" => VideoJobStatus::Queued,
@@ -1312,6 +1321,27 @@ mod tests {
             mime_type: "image/png".to_owned(),
             revised_prompt: None,
         }
+    }
+
+    #[test]
+    fn unknown_job_status_is_sanitized_and_known_statuses_pass() {
+        let key = "fal-low-entropy-status";
+        let dirty = json!({"status": format!("MYSTERY-{key}")});
+        let error = job_state(&dirty, key).unwrap_err();
+        let message = error.to_string();
+        assert!(!message.contains(key), "{message}");
+        assert!(message.contains("[REDACTED]"), "{message}");
+
+        let bearer = "MYSTERY Bearer abcdefghijklmnopqrstuvwxyz";
+        let error = job_state(&json!({"status": bearer}), key).unwrap_err();
+        let message = error.to_string();
+        assert!(!message.contains("abcdefghijklmnopqrstuvwxyz"), "{message}");
+        assert!(message.contains("[REDACTED]"), "{message}");
+
+        assert_eq!(
+            job_state(&json!({"status": "IN_QUEUE"}), key).unwrap(),
+            VideoJobStatus::Queued
+        );
     }
 
     #[test]
@@ -1383,6 +1413,72 @@ mod tests {
                 allowed.trim().to_ascii_lowercase()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fal_request_id_is_sanitized_and_clean_uuid_passes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::routing::post;
+
+        let key = "fal-low-entropy-request";
+        let dirty_request_id = format!("job-{key}-Bearer abcdefghijklmnopqrstuvwxyz");
+        let clean_request_id = "123e4567-e89b-12d3-a456-426614174000";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let route_base = base.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/fal-ai/veo3",
+            post(move || {
+                let route_base = route_base.clone();
+                let dirty_request_id = dirty_request_id.clone();
+                let calls = Arc::clone(&handler_calls);
+                async move {
+                    let request_id = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        dirty_request_id
+                    } else {
+                        clean_request_id.to_owned()
+                    };
+                    axum::Json(json!({
+                        "request_id": request_id,
+                        "status_url": format!("{route_base}/status"),
+                        "response_url": format!("{route_base}/result")
+                    }))
+                }
+            }),
+        );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider = FalVideoProvider::new_with_loopback(key, &base).unwrap();
+
+        let dirty = provider
+            .submit(&VideoGenRequest::new("a paper boat"))
+            .await
+            .unwrap();
+        assert!(!dirty.request_id.contains(key), "{}", dirty.request_id);
+        assert!(
+            !dirty.request_id.contains("abcdefghijklmnopqrstuvwxyz"),
+            "{}",
+            dirty.request_id
+        );
+        assert!(
+            dirty.request_id.contains("[REDACTED]"),
+            "{}",
+            dirty.request_id
+        );
+
+        let clean = provider
+            .submit(&VideoGenRequest::new("a paper boat"))
+            .await
+            .unwrap();
+        handle.abort();
+        assert_eq!(clean.request_id, clean_request_id);
     }
 
     #[test]

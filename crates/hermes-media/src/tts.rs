@@ -290,7 +290,8 @@ impl TtsProvider for OpenAiTtsProvider {
         }
         let sample_rate = (request.format == AudioFormat::Pcm16)
             .then(|| response_sample_rate(&response).unwrap_or(24_000));
-        let content_type = header_string(&response, CONTENT_TYPE);
+        let content_type = header_string(&response, CONTENT_TYPE)
+            .map(|value| sanitize_secret_text(&value, Some(self.api_key.as_str())));
         let audio = read_bounded_response_with_secret(
             response,
             MAX_AUDIO_BYTES,
@@ -591,7 +592,8 @@ impl TtsProvider for ElevenLabsTtsProvider {
             }
             return Err(structured.into());
         }
-        let content_type = header_string(&response, CONTENT_TYPE);
+        let content_type = header_string(&response, CONTENT_TYPE)
+            .map(|value| sanitize_secret_text(&value, Some(self.api_key.as_str())));
         let audio = read_bounded_response_with_secret(
             response,
             MAX_AUDIO_BYTES,
@@ -812,5 +814,60 @@ mod tests {
         assert!(!rendered.contains("xi-header-secret"), "{rendered}");
         assert!(!rendered.contains('\t'), "{rendered:?}");
         assert!(rendered.len() < 400, "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn openai_content_type_metadata_is_sanitized() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::body::Body;
+        use axum::response::Response;
+
+        let key = "tts-low-entropy-value";
+        let dirty_content_type = format!("audio/mpeg; provider={key}");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/v1/audio/speech",
+            post(move || {
+                let dirty_content_type = dirty_content_type.clone();
+                let calls = Arc::clone(&handler_calls);
+                async move {
+                    let content_type = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        dirty_content_type
+                    } else {
+                        "audio/mpeg".to_owned()
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, content_type)
+                        .body(Body::from(b"ID3fake-mp3".to_vec()))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider =
+            OpenAiTtsProvider::new_with_loopback(key, &format!("http://{address}")).unwrap();
+
+        let dirty = provider
+            .synthesize(&TtsRequest::new("hello"))
+            .await
+            .unwrap();
+        let content_type = dirty.content_type.as_deref().unwrap();
+        assert!(!content_type.contains(key), "{content_type}");
+        assert!(content_type.contains("[REDACTED]"), "{content_type}");
+
+        let clean = provider
+            .synthesize(&TtsRequest::new("hello"))
+            .await
+            .unwrap();
+        handle.abort();
+        assert_eq!(clean.content_type.as_deref(), Some("audio/mpeg"));
     }
 }
