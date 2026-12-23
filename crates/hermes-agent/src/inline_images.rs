@@ -1,0 +1,342 @@
+//! Bounded, stable degradation of malformed inline images.
+
+use std::collections::{HashMap, VecDeque};
+
+use hermes_core::{HermesResult, ImageInput, Message, Role};
+use hermes_security::Redactor;
+
+/// Encoded size accepted for one inline image before any decode attempt.
+pub const MAX_INLINE_IMAGE_BASE64_BYTES: usize = hermes_core::MAX_IMAGE_BASE64_BYTES;
+/// Approximate decoded file limit shown to the user.
+pub const INLINE_IMAGE_FILE_LIMIT_MIB: usize =
+    MAX_INLINE_IMAGE_BASE64_BYTES * 3 / 4 / (1024 * 1024);
+const MAX_FALLBACK_CACHE_ENTRIES: usize = 128;
+
+/// Per-agent cache that keeps an already prepared image row byte-stable.
+#[derive(Default)]
+pub struct InlineImageFallbackCache {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl InlineImageFallbackCache {
+    fn get(&self, key: &str) -> Option<String> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, note: String) {
+        let replaced = self.entries.insert(key.clone(), note).is_some();
+        if replaced {
+            self.order.retain(|current| current != &key);
+        }
+        self.order.push_back(key);
+        while self.order.len() > MAX_FALLBACK_CACHE_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Prepare request messages without allowing one bad image to fail the turn.
+///
+/// Native-vision routes retain valid images and degrade only invalid or oversized
+/// payloads. Non-vision routes replace every valid image with `describe` output.
+/// Preparation failures use a fixed path-free note and are cached just like size
+/// failures and successful descriptions, so replay never changes a sent row.
+#[must_use]
+pub fn prepare_inline_images<F>(
+    messages: &[Message],
+    supports_vision: bool,
+    cache: &mut InlineImageFallbackCache,
+    mut describe: F,
+) -> Vec<Message>
+where
+    F: FnMut(&ImageInput, Role) -> HermesResult<String>,
+{
+    let mut prepared = Vec::with_capacity(messages.len());
+    for message in messages {
+        if message.images.is_empty() {
+            prepared.push(message.clone());
+            continue;
+        }
+        let mut message = message.clone();
+        let mut retained = Vec::with_capacity(message.images.len());
+        let mut notes = Vec::new();
+        for image in &message.images {
+            let key = cache_key(image);
+            if inline_image_oversized(image) {
+                notes.push(cached_note(cache, key, || oversized_note(message.role)));
+                continue;
+            }
+            if image.validate().is_err() {
+                notes.push(cached_note(cache, key, || local_failure_note(message.role)));
+                continue;
+            }
+            if supports_vision {
+                retained.push(image.clone());
+                continue;
+            }
+            let note = if let Some(note) = cache.get(&key) {
+                note
+            } else {
+                let note = match describe(image, message.role) {
+                    Ok(description) if !description.trim().is_empty() => {
+                        description_note(message.role, description.trim())
+                    }
+                    Ok(_) | Err(_) => local_failure_note(message.role),
+                };
+                cache.insert(key, note.clone());
+                note
+            };
+            notes.push(note);
+        }
+        message.images = retained;
+        for note in notes {
+            if !message.content.is_empty() {
+                message.content.push_str("\n\n");
+            }
+            message.content.push_str(&note);
+        }
+        prepared.push(message);
+    }
+    prepared
+}
+
+fn inline_image_oversized(image: &ImageInput) -> bool {
+    image.data_base64.len() > MAX_INLINE_IMAGE_BASE64_BYTES
+        || image.decoded_len() > hermes_core::MAX_IMAGE_BYTES
+}
+
+fn cache_key(image: &ImageInput) -> String {
+    if inline_image_oversized(image) {
+        return format!("oversized:{}:{}", image.media_type, image.data_base64.len());
+    }
+    let digest =
+        Redactor::sha256_hex(format!("{}\0{}", image.media_type, image.data_base64).as_bytes());
+    format!("payload:{digest}")
+}
+
+fn cached_note(
+    cache: &mut InlineImageFallbackCache,
+    key: String,
+    build: impl FnOnce() -> String,
+) -> String {
+    if let Some(note) = cache.get(&key) {
+        return note;
+    }
+    let note = build();
+    cache.insert(key, note.clone());
+    note
+}
+
+const fn role_label(role: Role) -> &'static str {
+    match role {
+        Role::Assistant => "assistant",
+        Role::Tool => "tool result",
+        Role::System | Role::User => "user",
+    }
+}
+
+fn local_failure_note(role: Role) -> String {
+    format!(
+        "[The {} attached an image. Image analysis failed locally: could not prepare the inline image.]",
+        role_label(role)
+    )
+}
+
+fn oversized_note(role: Role) -> String {
+    format!(
+        "[The {} attached an image, but it is over the {INLINE_IMAGE_FILE_LIMIT_MIB} MiB limit for describing inline images, so it was not described. It was not rejected as corrupt; if its contents matter, ask for a smaller copy.]",
+        role_label(role)
+    )
+}
+
+fn description_note(role: Role, description: &str) -> String {
+    format!(
+        "[The {} attached an image. Here's what it contains:\n{description}]",
+        role_label(role)
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hermes_core::{HermesError, ImageInput};
+
+    use super::*;
+
+    fn valid_image(extra: u8) -> ImageInput {
+        ImageInput::from_bytes(
+            "image/png",
+            &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, extra],
+            None,
+        )
+        .unwrap()
+    }
+
+    fn malformed_image() -> ImageInput {
+        ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "AAA".to_owned(),
+            detail: None,
+        }
+    }
+
+    fn oversized_image() -> ImageInput {
+        ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "A".repeat(MAX_INLINE_IMAGE_BASE64_BYTES + 1),
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn malformed_and_oversized_images_degrade_without_paths_or_callbacks() {
+        let calls = AtomicUsize::new(0);
+        let mut cache = InlineImageFallbackCache::default();
+        let messages = vec![Message::with_images(
+            "inspect the attachment",
+            vec![malformed_image(), oversized_image()],
+        )];
+        let first = prepare_inline_images(&messages, false, &mut cache, |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok("unused".to_owned())
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(first[0].images, [] as [hermes_core::ImageInput; 0]);
+        assert!(first[0].content.contains("inspect the attachment"));
+        assert!(
+            first[0]
+                .content
+                .contains(&format!("over the {INLINE_IMAGE_FILE_LIMIT_MIB} MiB limit"))
+        );
+        assert!(first[0].content.contains("not rejected as corrupt"));
+        assert!(first[0].content.contains("Image analysis failed locally"));
+        assert!(!first[0].content.contains("/private/path"));
+        assert!(!first[0].content.contains("\\private\\path"));
+
+        let second = prepare_inline_images(&messages, false, &mut cache, |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(HermesError::Io(std::io::Error::other(
+                "/a/different/local/path",
+            )))
+        });
+        assert_eq!(second, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn decoded_overflow_uses_the_file_size_note() {
+        let encoded_len = (hermes_core::MAX_IMAGE_BYTES / 3 * 4) + 8;
+        assert!(encoded_len < MAX_INLINE_IMAGE_BASE64_BYTES);
+        let prefix = "iVBORw0KGgo";
+        let image = ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: format!("{prefix}{}", "A".repeat(encoded_len - prefix.len())),
+            detail: None,
+        };
+        assert!(image.decoded_len() > hermes_core::MAX_IMAGE_BYTES);
+        let messages = vec![Message::with_images("file limit", vec![image])];
+        let mut cache = InlineImageFallbackCache::default();
+        let prepared =
+            prepare_inline_images(&messages, true, &mut cache, |_, _| Ok("unused".to_owned()));
+        assert_eq!(prepared[0].images, [] as [hermes_core::ImageInput; 0]);
+        assert!(
+            prepared[0]
+                .content
+                .contains(&format!("over the {INLINE_IMAGE_FILE_LIMIT_MIB} MiB limit"))
+        );
+        assert!(
+            !prepared[0]
+                .content
+                .contains("Image analysis failed locally")
+        );
+    }
+
+    #[test]
+    fn native_vision_keeps_only_valid_images() {
+        let mut cache = InlineImageFallbackCache::default();
+        let valid = valid_image(1);
+        let messages = vec![Message::with_images(
+            "native",
+            vec![valid.clone(), malformed_image()],
+        )];
+        let prepared = prepare_inline_images(&messages, true, &mut cache, |_, _| {
+            Err(HermesError::Validation(
+                "description is not expected".to_owned(),
+            ))
+        });
+        assert_eq!(prepared[0].images, vec![valid]);
+        assert!(prepared[0].content.contains("native\n\n"));
+        assert!(
+            prepared[0]
+                .content
+                .contains("Image analysis failed locally")
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn non_vision_descriptions_and_local_failures_stay_cached() {
+        let mut cache = InlineImageFallbackCache::default();
+        let valid = valid_image(2);
+        let messages = vec![Message::with_images("fallback", vec![valid])];
+        let calls = AtomicUsize::new(0);
+        let first = prepare_inline_images(&messages, false, &mut cache, |_, role| {
+            assert_eq!(role, Role::User);
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok("a diagram".to_owned())
+        });
+        assert_eq!(first[0].images, [] as [hermes_core::ImageInput; 0]);
+        assert!(first[0].content.contains("a diagram"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let second = prepare_inline_images(&messages, false, &mut cache, |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok("changed later".to_owned())
+        });
+        assert_eq!(second, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let transient = vec![Message::with_images("failure", vec![valid_image(3)])];
+        let first_failure = prepare_inline_images(&transient, false, &mut cache, |_, _| {
+            Err(HermesError::Io(std::io::Error::other(
+                "temporary path with sensitive detail",
+            )))
+        });
+        let second_failure = prepare_inline_images(&transient, false, &mut cache, |_, _| {
+            Ok("now available".to_owned())
+        });
+        assert_eq!(second_failure, first_failure);
+        assert!(
+            first_failure[0]
+                .content
+                .contains("could not prepare the inline image")
+        );
+        assert!(!first_failure[0].content.contains("sensitive detail"));
+    }
+
+    #[test]
+    fn fallback_cache_is_bounded_and_deterministic() {
+        let mut cache = InlineImageFallbackCache::default();
+        for index in 0..(MAX_FALLBACK_CACHE_ENTRIES + 16) {
+            let suffix = u8::try_from(index).unwrap_or(u8::MAX);
+            let messages = vec![Message::with_images("cache", vec![valid_image(suffix)])];
+            let prepared = prepare_inline_images(&messages, false, &mut cache, |_, _| {
+                Ok("cached description".to_owned())
+            });
+            assert!(prepared[0].content.contains("cached description"));
+        }
+        assert_eq!(cache.len(), MAX_FALLBACK_CACHE_ENTRIES);
+        assert_eq!(cache.order.len(), MAX_FALLBACK_CACHE_ENTRIES);
+    }
+}

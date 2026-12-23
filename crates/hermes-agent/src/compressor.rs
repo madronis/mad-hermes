@@ -1608,6 +1608,7 @@ impl ContextCompressor {
             total.saturating_add(message.tool_calls.len())
         });
         let bounded = render_bounded_entries(&selected, secrets);
+        let relevant_files = collect_tool_argument_paths(messages, start, secrets);
         DeterministicSummaryBase {
             // Redact at load/store time as well as inside the merge helper: a
             // secret added to the scope after an earlier summary was written
@@ -1618,6 +1619,7 @@ impl ContextCompressor {
             older_messages: start,
             tool_calls,
             entries: bounded.entries,
+            relevant_files,
         }
     }
 
@@ -2009,6 +2011,99 @@ impl ContextCompressor {
     }
 }
 
+const MAX_RELEVANT_FILES: usize = 12;
+const MAX_RELEVANT_FILE_CHARS: usize = 160;
+
+fn collect_tool_argument_paths(
+    messages: &[Message],
+    end: usize,
+    secrets: Option<&SecretScope>,
+) -> Vec<String> {
+    let mut files = Vec::new();
+    for message in messages.iter().take(end) {
+        for call in &message.tool_calls {
+            let mut stack = vec![(None, &call.arguments)];
+            while let Some((key, value)) = stack.pop() {
+                if files.len() >= MAX_RELEVANT_FILES {
+                    return files;
+                }
+                match value {
+                    serde_json::Value::Object(map) => {
+                        stack.extend(
+                            map.iter()
+                                .rev()
+                                .map(|(key, value)| (Some(key.as_str()), value)),
+                        );
+                    }
+                    serde_json::Value::Array(items) => {
+                        stack.extend(items.iter().rev().map(|value| (None, value)));
+                    }
+                    serde_json::Value::String(text) => {
+                        if key.is_some_and(|key| {
+                            matches!(key, "path" | "workdir" | "file_path" | "output_path")
+                        }) {
+                            push_relevant_file(&mut files, text, secrets);
+                        } else {
+                            collect_inline_path_mentions(&mut files, text, secrets);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    files
+}
+
+fn push_relevant_file(files: &mut Vec<String>, candidate: &str, secrets: Option<&SecretScope>) {
+    let candidate = candidate.trim_end_matches(['.', ',', ':', ';']);
+    if candidate.trim().is_empty() {
+        return;
+    }
+    let bounded = render_summary_identity(candidate, MAX_RELEVANT_FILE_CHARS, secrets);
+    let normalized = bounded.trim();
+    if normalized.is_empty() || files.iter().any(|file| file == normalized) {
+        return;
+    }
+    if files.len() < MAX_RELEVANT_FILES {
+        files.push(normalized.to_owned());
+    }
+}
+
+fn collect_inline_path_mentions(
+    files: &mut Vec<String>,
+    text: &str,
+    secrets: Option<&SecretScope>,
+) {
+    let bytes = text.as_bytes();
+    let mut cursor = 0_usize;
+    while cursor < bytes.len() && files.len() < MAX_RELEVANT_FILES {
+        let starts_path = bytes[cursor] == b'/'
+            || bytes[cursor] == b'~'
+            || (bytes[cursor].is_ascii_alphabetic()
+                && bytes.get(cursor + 1) == Some(&b':')
+                && bytes.get(cursor + 2) == Some(&b'\\'));
+        if !starts_path {
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        let start = cursor;
+        while cursor < bytes.len()
+            && !bytes[cursor].is_ascii_whitespace()
+            && !matches!(
+                bytes[cursor],
+                b'`' | b'\'' | b'"' | b')' | b']' | b'}' | b'<' | b'>'
+            )
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        if let Some(candidate) = text.get(start..cursor) {
+            push_relevant_file(files, candidate, secrets);
+        }
+        cursor = cursor.saturating_add(1);
+    }
+}
+
 /// Bounded inputs shared by every deterministic excerpt-budget attempt.
 ///
 /// Rendering the selected range once and re-excerpting it per budget keeps
@@ -2028,14 +2123,21 @@ struct DeterministicSummaryBase<'a> {
     tool_calls: usize,
     /// Rendered entries bounded to the head+tail summary input budget.
     entries: Vec<String>,
+    /// Bounded file references recovered iteratively from nested tool arguments.
+    relevant_files: Vec<String>,
 }
 
 impl DeterministicSummaryBase<'_> {
     /// Render the deterministic summary at one excerpt `budget`.
     fn render(&self, budget: usize) -> String {
         let excerpt = render_chunked_excerpt(&self.entries, budget);
+        let files = if self.relevant_files.is_empty() {
+            String::new()
+        } else {
+            format!("Relevant files: {}\n", self.relevant_files.join(", "))
+        };
         let body = format!(
-            "Earlier conversation compacted: {} messages, {} tool calls.\n{}",
+            "Earlier conversation compacted: {} messages, {} tool calls.\n{files}{}",
             self.older_messages,
             self.tool_calls,
             excerpt.trim_end_matches('\n')
@@ -3748,7 +3850,7 @@ fn ensure_previous_omission_marker(merged: &str, marker: &str, budget: usize) ->
 /// enforced eagerly inside string counting and the object/array loops, and
 /// queued nodes are capped to the remaining node budget, so neither the
 /// character count nor the traversal stack grows past the caps.
-fn estimate_json_chars(value: &serde_json::Value) -> usize {
+pub(crate) fn estimate_json_chars(value: &serde_json::Value) -> usize {
     use std::fmt::Write as _;
 
     fn quoted_len(text: &str) -> usize {
@@ -8530,6 +8632,94 @@ mod tests {
 
         let bounded = format_child_brief("worker", &"é".repeat(MAX_CHILD_BRIEF_SCAN_BYTES));
         assert!(bounded.chars().count() <= MAX_CHILD_BRIEF_CHARS);
+    }
+
+    #[test]
+    fn deep_tool_arguments_contribute_ordered_bounded_file_references() {
+        let mut arguments = serde_json::json!({"file_path": "src/deep.rs"});
+        for _ in 0..512 {
+            arguments = serde_json::json!({"nested": [arguments]});
+        }
+        let call = ToolCall {
+            id: "deep-call".to_owned(),
+            name: "inspect".to_owned(),
+            arguments,
+        };
+        let messages = vec![Message::assistant("", None, vec![call])];
+        assert_eq!(
+            collect_tool_argument_paths(&messages, 1, None),
+            vec!["src/deep.rs".to_owned()]
+        );
+        let compressor = ContextCompressor::new(hermes_core::CompressionConfig {
+            enabled: true,
+            threshold_pct: 1,
+            keep_recent_turns: 1,
+            model: None,
+        });
+        let prepared = compressor.prepare_deterministic_summary(&messages, 1);
+        assert!(
+            prepared
+                .render(4_000)
+                .contains("Relevant files: src/deep.rs")
+        );
+
+        // Sorted-key traversal visits path before summary and outer before output_path.
+        let arguments = serde_json::json!({
+            "outer": [
+                {"path": "src/first.rs", "summary": "next /tmp/second.rs;"},
+                [{"workdir": "src/third.rs"}],
+                {"path": "src/first.rs"}
+            ],
+            "output_path": "C:\\out\\fourth.rs"
+        });
+        let call = ToolCall {
+            id: "ordered-call".to_owned(),
+            name: "inspect".to_owned(),
+            arguments,
+        };
+        let messages = vec![Message::assistant("", None, vec![call])];
+        assert_eq!(
+            collect_tool_argument_paths(&messages, 1, None),
+            vec![
+                "src/first.rs".to_owned(),
+                "/tmp/second.rs".to_owned(),
+                "src/third.rs".to_owned(),
+                "C:\\out\\fourth.rs".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_argument_file_references_are_redacted_and_capped() {
+        let secret = "scoped-path-fragment-92713";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("SUMMARY_PATH_SECRET", secret).unwrap();
+        let calls: Vec<ToolCall> = (0..32)
+            .map(|index| ToolCall {
+                id: format!("call-{index}"),
+                name: "inspect".to_owned(),
+                arguments: serde_json::json!({"path": format!("/tmp/file-{index}.rs")}),
+            })
+            .collect();
+        let mut messages = vec![Message::assistant(
+            "",
+            None,
+            vec![ToolCall {
+                id: "secret-call".to_owned(),
+                name: "inspect".to_owned(),
+                arguments: serde_json::json!({"file_path": format!("/tmp/{secret}/private.rs")}),
+            }],
+        )];
+        messages.push(Message::assistant("", None, calls));
+        let files = collect_tool_argument_paths(&messages, messages.len(), Some(&secrets));
+        assert_eq!(files.len(), MAX_RELEVANT_FILES);
+        assert!(files.iter().all(|file| !file.contains(secret)));
+        assert!(
+            files
+                .iter()
+                .all(|file| file.len() <= MAX_RELEVANT_FILE_CHARS * 4)
+        );
+        assert!(files.iter().any(|file| file.contains("[REDACTED]")));
     }
 
     #[test]

@@ -60,6 +60,9 @@ use crate::compressor::{
     ContextCompressor, collect_automation_carry_records_with_secrets, prune_old_tool_results,
     tag_compression_task_note,
 };
+use crate::deferred_send::{
+    DeferredRoute, deferred_send_decision, is_request_deferred_error, request_deferred_error,
+};
 use crate::delegate::{DelegateRegistry, DelegationStop, DeliveryGate, SubagentSpec};
 use crate::interceptor::{
     AllowAllApprovalHandler, ApprovalHandler, ApprovalRequest, ToolInterceptor,
@@ -988,6 +991,8 @@ pub struct AgentInner {
     steer_undispatched_rows: Mutex<Vec<UndispatchedSteerRow>>,
     /// Optional redacted trajectory writer.
     trajectory: Mutex<Option<TrajectoryWriter>>,
+    /// Stable, bounded notes for each already prepared inline image.
+    inline_image_fallbacks: Mutex<crate::inline_images::InlineImageFallbackCache>,
     /// Runtime-switchable provider model identifier.
     model: RwLock<String>,
 }
@@ -1192,6 +1197,9 @@ impl AIAgent {
                 steer_consumed_tickets: Mutex::new(HashMap::new()),
                 steer_undispatched_rows: Mutex::new(Vec::new()),
                 trajectory: Mutex::new(trajectory),
+                inline_image_fallbacks: Mutex::new(
+                    crate::inline_images::InlineImageFallbackCache::default(),
+                ),
                 model: RwLock::new(model),
             }),
             compression_provider: None,
@@ -2771,7 +2779,9 @@ impl AIAgent {
                 &mut turn_anchor,
             )
             .await;
-        if let Err(error) = &result {
+        if let Err(error) = &result
+            && !is_request_deferred_error(error)
+        {
             let redacted = Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref()));
             let notice = captured_turn_failed_notice(turn_anchor.as_ref());
             let steer_notice = turn_anchor.as_ref().and_then(|anchor| anchor.steer_notice);
@@ -2786,6 +2796,9 @@ impl AIAgent {
         }
         match &result {
             Ok(_) => observation.finish(TurnExit::Completed),
+            Err(error) if is_request_deferred_error(error) => {
+                observation.finish(TurnExit::Completed);
+            }
             Err(HermesError::Cancelled(_)) => observation.finish(TurnExit::Interrupted),
             Err(_) => observation.finish(TurnExit::Failed(provider_turn.terminal_failure())),
         }
@@ -2930,9 +2943,7 @@ impl AIAgent {
             }
 
             let completion_cancel = cancel.clone();
-            // Past here the request may reach the provider: no staged steer row
-            // it carries can be handed back.
-            self.note_model_dispatch(session_id);
+            // The completion builder stamps dispatch only after its final fit check.
             let stream_usage = Arc::new(Mutex::new(StreamUsageReceipt::new()));
             let completion = match Self::await_with_cancel(
                 &mut cancel,
@@ -3296,9 +3307,7 @@ impl AIAgent {
                     .and_then(|snapshot| resolve_turn_anchor_index(&messages, snapshot));
             }
             let completion_cancel = cancel.clone();
-            // Past here the request may reach the provider: no staged steer row
-            // it carries can be handed back.
-            self.note_model_dispatch(session_id);
+            // The completion builder stamps dispatch only after its final fit check.
             let stream_usage = Arc::new(Mutex::new(StreamUsageReceipt::new()));
             let completion = match Self::await_with_cancel(
                 &mut cancel,
@@ -3401,7 +3410,9 @@ impl AIAgent {
         }
         .await;
         if result.is_err() {
-            let outcome = if matches!(&result, Err(HermesError::Cancelled(_))) {
+            let outcome = if matches!(&result, Err(HermesError::Cancelled(_)))
+                || result.as_ref().err().is_some_and(is_request_deferred_error)
+            {
                 RetryOutcome::Aborted
             } else {
                 RetryOutcome::Exhausted
@@ -4786,6 +4797,38 @@ impl AIAgent {
         Some(configured.clamp(1, upper))
     }
 
+    fn ensure_request_sendable(
+        &self,
+        session_id: &SessionId,
+        request: &ChatRequest,
+    ) -> HermesResult<()> {
+        let route = DeferredRoute::new(
+            self.provider.name(),
+            self.config.config.base_url.clone(),
+            request.model.clone(),
+        );
+        if deferred_send_decision(session_id, request, &route, self.config.context_window, 0)
+            .is_deferred()
+        {
+            return Err(request_deferred_error());
+        }
+        // The final request is now known to be sendable: only this point may
+        // consume a staged steering row as dispatched.
+        self.note_model_dispatch(session_id);
+        Ok(())
+    }
+
+    fn configured_service_tier(&self) -> Option<String> {
+        self.config
+            .config
+            .agent
+            .service_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|tier| !tier.is_empty())
+            .map(str::to_owned)
+    }
+
     /// Execute one streaming completion while translating chunks into events.
     ///
     /// The `stream_usage` receipt is shared with the caller, which reads it when
@@ -4801,19 +4844,21 @@ impl AIAgent {
         stream_usage: Arc<Mutex<StreamUsageReceipt>>,
     ) -> HermesResult<ProviderCompletion> {
         let model = self.current_model();
-        let service_tier = self
-            .config
-            .config
-            .agent
-            .service_tier
-            .as_deref()
-            .map(str::trim)
-            .filter(|tier| !tier.is_empty())
-            .map(str::to_owned);
+        let service_tier = self.configured_service_tier();
+        let messages = model_context_messages(messages);
+        let messages = {
+            let mut cache = match self.inline_image_fallbacks.lock() {
+                Ok(cache) => cache,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            crate::inline_images::prepare_inline_images(&messages, true, &mut cache, |_, _| {
+                Ok(String::new())
+            })
+        };
         let request = ChatRequest {
             max_tokens: self.effective_max_tokens(&model),
             model,
-            messages: model_context_messages(messages),
+            messages,
             tools,
             temperature: None,
             stream: self.config.config.display.streaming,
@@ -4823,6 +4868,7 @@ impl AIAgent {
             service_tier,
             watched_turn_fast_retry: turn_fast_retry,
         };
+        self.ensure_request_sendable(session_id, &request)?;
         let (sender, mut receiver) = mpsc::channel::<StreamChunk>(128);
         let agent = self.clone();
         let target_session = session_id.clone();
@@ -7344,17 +7390,17 @@ fn take_stream_usage(stream_usage: &Arc<Mutex<StreamUsageReceipt>>) -> Option<To
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    use crate::SteerTicket;
+    use crate::{DeferredRoute, SteerTicket, is_request_deferred_error};
     use hermes_core::{
         ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult, Message, Role,
         STEER_DISPLAY_KIND, SecretScope, SessionId, TokenUsage,
     };
     use hermes_providers::types::{
         ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, MockProvider,
-        ProviderCompletion, StreamChunk,
+        ProviderCompletion, StreamChunk, StreamUsageReceipt,
     };
     use hermes_security::{ToolVerb, connector_tool_requires_once_only, extract_connector_effect};
     use hermes_skills::SkillManager;
@@ -13765,6 +13811,111 @@ mod tests {
         assert_eq!(requests[0].max_tokens, Some(12_345));
         assert_eq!(requests[0].reasoning_effort.as_deref(), Some("high"));
         assert_eq!(requests[0].thinking_budget, Some(4_096));
+    }
+
+    #[tokio::test]
+    async fn malformed_inline_image_degrades_before_the_provider_call() {
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![stop_response()],
+        );
+        let session = agent.new_session("inline degradation", "test").unwrap();
+        let malformed = hermes_core::ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "AAA".to_owned(),
+            detail: None,
+        };
+        let messages = vec![
+            Message::system("SYSTEM"),
+            Message::with_images("old attachment", vec![malformed]),
+            Message::user("continue"),
+        ];
+
+        agent
+            .complete(
+                &session.id,
+                messages,
+                Vec::new(),
+                watch::channel(false).1,
+                None,
+                Arc::new(Mutex::new(StreamUsageReceipt::new())),
+            )
+            .await
+            .unwrap();
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .messages
+                .iter()
+                .all(|message| message.images.is_empty())
+        );
+        let image_row = requests[0]
+            .messages
+            .iter()
+            .find(|message| message.content.contains("old attachment"))
+            .unwrap();
+        assert!(image_row.content.contains("Image analysis failed locally"));
+    }
+
+    #[tokio::test]
+    async fn deferred_completion_withholds_only_an_oversized_live_request() {
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![stop_response()],
+        );
+        let session = agent.new_session("deferred send", "test").unwrap();
+        let route = DeferredRoute::new(
+            agent.provider.name(),
+            agent.config.config.base_url.clone(),
+            agent.current_model(),
+        );
+        let marker = crate::deferred_send::DeferredCompression::new(
+            session.id.clone(),
+            "holder-a",
+            route,
+            || true,
+        );
+        let oversized = vec![
+            Message::system("SYSTEM"),
+            Message::user("x".repeat(600_000)),
+        ];
+        let error = crate::deferred_send::scope_deferred_compression(
+            Some(marker.clone()),
+            agent.complete(
+                &session.id,
+                oversized,
+                Vec::new(),
+                watch::channel(false).1,
+                None,
+                Arc::new(Mutex::new(StreamUsageReceipt::new())),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_request_deferred_error(&error));
+        assert_eq!(
+            provider.recorded_requests(),
+            [] as [hermes_providers::ChatRequest; 0]
+        );
+
+        crate::deferred_send::scope_deferred_compression(
+            Some(marker),
+            agent.complete(
+                &session.id,
+                vec![Message::system("SYSTEM"), Message::user("small")],
+                Vec::new(),
+                watch::channel(false).1,
+                None,
+                Arc::new(Mutex::new(StreamUsageReceipt::new())),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(provider.recorded_requests().len(), 1);
     }
 
     #[tokio::test]

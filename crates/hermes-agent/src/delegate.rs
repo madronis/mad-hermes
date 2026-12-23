@@ -730,10 +730,38 @@ impl DelegateRegistry {
         parent_session_id: SessionId,
         child_session_id: SessionId,
     ) -> HermesResult<(DelegateCancelToken, DelegateRegistration)> {
+        self.register_inner(parent_session_id, child_session_id, false)
+    }
+
+    fn register_continuation(
+        self: &Arc<Self>,
+        parent_session_id: SessionId,
+        child_session_id: SessionId,
+    ) -> HermesResult<(DelegateCancelToken, DelegateRegistration)> {
+        self.register_inner(parent_session_id, child_session_id, true)
+    }
+
+    fn register_inner(
+        self: &Arc<Self>,
+        parent_session_id: SessionId,
+        child_session_id: SessionId,
+        refuse_active_child: bool,
+    ) -> HermesResult<(DelegateCancelToken, DelegateRegistration)> {
         let mut running = lock_unpoisoned(&self.running);
         {
             let parent_of = lock_unpoisoned(&self.parent_of);
             self.ensure_capacity(&running, &parent_of, &parent_session_id)?;
+        }
+        if refuse_active_child
+            && running.values().any(|children| {
+                children
+                    .values()
+                    .any(|active| active.child_session_id == child_session_id)
+            })
+        {
+            return Err(HermesError::Conflict(
+                "continued subagent is already active".to_owned(),
+            ));
         }
         let previous = self
             .next_generation
@@ -1199,6 +1227,7 @@ pub async fn run_subagents_parallel_with_secrets(
                 cancel,
                 secrets.as_deref(),
                 leader_signal,
+                None,
                 None,
             )
             .await;
@@ -1936,6 +1965,86 @@ where
         secrets,
         None,
         None,
+        None,
+    )
+    .await
+}
+
+/// Continue a finished child in the same session and workspace that produced it.
+///
+/// The child transcript is retained and the continuation runs behind the same
+/// admission, lineage, cancellation, redaction, and outcome lifecycle as a new
+/// delegation. It does not create a replacement child or switch to another
+/// workspace. A pre-start refusal releases its registration so a later call can
+/// retry without changing the child session id.
+///
+/// # Errors
+///
+/// Returns an error when the child is missing, belongs to another parent, is
+/// already active, has no saved user turn, violates the depth limit, or is
+/// stopped by the parent's cancellation and lineage rules.
+#[allow(clippy::too_many_arguments)]
+pub async fn continue_subagent_in_workspace<A, P>(
+    agent: A,
+    parent_session_id: P,
+    child_session_id: &SessionId,
+    prompt: &str,
+    max_iterations: usize,
+    depth: usize,
+    max_depth: usize,
+    cancel: watch::Receiver<bool>,
+) -> HermesResult<SubagentOutcome>
+where
+    A: AsRef<AIAgent>,
+    P: IntoSessionId,
+{
+    continue_subagent_in_workspace_with_secrets(
+        agent,
+        parent_session_id,
+        child_session_id,
+        prompt,
+        max_iterations,
+        depth,
+        max_depth,
+        cancel,
+        None,
+    )
+    .await
+}
+
+/// [`continue_subagent_in_workspace`] with an explicit redaction scope.
+#[allow(clippy::too_many_arguments)]
+pub async fn continue_subagent_in_workspace_with_secrets<A, P>(
+    agent: A,
+    parent_session_id: P,
+    child_session_id: &SessionId,
+    prompt: &str,
+    max_iterations: usize,
+    depth: usize,
+    max_depth: usize,
+    cancel: watch::Receiver<bool>,
+    secrets: Option<&SecretScope>,
+) -> HermesResult<SubagentOutcome>
+where
+    A: AsRef<AIAgent>,
+    P: IntoSessionId,
+{
+    run_subagent_gated_with_secrets(
+        agent,
+        parent_session_id,
+        SubagentSpec {
+            role: "continued subagent".to_owned(),
+            prompt: prompt.to_owned(),
+            max_iterations,
+            output_schema: None,
+        },
+        depth,
+        max_depth,
+        cancel,
+        secrets,
+        None,
+        None,
+        Some(child_session_id),
     )
     .await
 }
@@ -1960,6 +2069,7 @@ async fn run_subagent_gated_with_secrets<A, P>(
     secrets: Option<&SecretScope>,
     first_response: Option<LeaderSignal>,
     admission: Option<&mut Admission<'_>>,
+    continued_child: Option<&SessionId>,
 ) -> HermesResult<SubagentOutcome>
 where
     A: AsRef<AIAgent>,
@@ -1984,16 +2094,28 @@ where
     // with session stop. A child that starts first is therefore visible to the
     // stop; a stop that commits first refuses the child instead.
     let delivery_gate = agent.delegations().delivery_gate(&parent_session_id);
-    let (token, child_session_id, mut run_guard, sanitized_role) = admit_child_session(
-        agent,
-        &delivery_gate,
-        &parent_session_id,
-        &spec.role,
-        &spec.prompt,
-        secrets,
-        &cancel,
-        admission,
-    )?;
+    let (token, child_session_id, mut run_guard, sanitized_role) = match continued_child {
+        Some(child) => continue_child_session(
+            agent,
+            &delivery_gate,
+            &parent_session_id,
+            child,
+            &spec.role,
+            &spec.prompt,
+            secrets,
+            &cancel,
+        )?,
+        None => admit_child_session(
+            agent,
+            &delivery_gate,
+            &parent_session_id,
+            &spec.role,
+            &spec.prompt,
+            secrets,
+            &cancel,
+            admission,
+        )?,
+    };
 
     if let Some(signal) = first_response.as_ref() {
         spawn_first_response_watcher(agent, &child_session_id, signal);
@@ -2222,6 +2344,75 @@ fn admit_child_session(
     Ok((token, child.id, run_guard, sanitized_role))
 }
 
+/// Re-admit an existing child without replacing its transcript or workspace.
+#[allow(clippy::too_many_arguments)]
+fn continue_child_session(
+    agent: &AIAgent,
+    gate: &DeliveryGate,
+    parent_session_id: &SessionId,
+    child_session_id: &SessionId,
+    role: &str,
+    prompt: &str,
+    secrets: Option<&SecretScope>,
+    cancel: &watch::Receiver<bool>,
+) -> HermesResult<(DelegateCancelToken, SessionId, SubagentRunGuard, String)> {
+    let _delivery = gate.lock();
+    if *cancel.borrow() || ancestor_session_stopped(agent.store_handle(), parent_session_id)? {
+        return Err(cancelled_before_start());
+    }
+    agent.delegations().check_capacity(parent_session_id)?;
+    let child = agent
+        .store_handle()
+        .get_session(child_session_id)?
+        .ok_or_else(|| HermesError::NotFound(format!("subagent session {child_session_id}")))?;
+    if child.parent_session_id.as_ref() != Some(parent_session_id) {
+        return Err(HermesError::Conflict(
+            "continued subagent must belong to the calling parent".to_owned(),
+        ));
+    }
+    let expected_workspace = agent.agent_config().workspace_root.display().to_string();
+    if child.cwd != expected_workspace {
+        return Err(HermesError::Conflict(
+            "continued subagent workspace is not the workspace that created it".to_owned(),
+        ));
+    }
+    let transcript = agent.store_handle().load_messages(child_session_id)?;
+    if !transcript.iter().any(|message| message.role == Role::User) {
+        return Err(HermesError::Validation(
+            "continued subagent has no saved user turn".to_owned(),
+        ));
+    }
+    let (token, registration) = agent
+        .delegations()
+        .register_continuation(parent_session_id.clone(), child_session_id.clone())?;
+    if *cancel.borrow()
+        || token.is_cancelled()
+        || ancestor_session_stopped(agent.store_handle(), parent_session_id)?
+    {
+        token.cancel("parent session stopped before subagent continuation");
+        return Err(cancelled_before_start());
+    }
+    let redacted_role = Redactor::redact_text(role, secrets);
+    let sanitized_role = sanitize_brief_role(&redacted_role);
+    let run_guard = SubagentRunGuard::new(
+        agent,
+        child_session_id.clone(),
+        &redacted_role,
+        prompt,
+        secrets,
+        registration,
+    );
+    agent.emit_for_session(
+        parent_session_id,
+        AgentEvent::SubagentUpdated {
+            child_id: child_session_id.clone(),
+            label: sanitized_role.clone(),
+            state: "running".to_owned(),
+        },
+    );
+    Ok((token, child_session_id.clone(), run_guard, sanitized_role))
+}
+
 /// Delete a child session whose delegation was refused before its first turn.
 ///
 /// The session row is storage, not execution state, so a refusal that happens
@@ -2269,6 +2460,7 @@ where
         secrets,
         None,
         admission,
+        None,
     )
     .await
 }
@@ -3482,6 +3674,102 @@ mod tests {
             }
             assert!(label.contains("[REDACTED]"), "{label}");
         }
+    }
+
+    #[tokio::test]
+    async fn continue_refusal_can_retry_on_the_same_child_and_workspace() {
+        let harness = parallel_harness();
+        let parent = harness.agent.new_session("Continue parent", "cli").unwrap();
+        let first = run_subagent(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            SubagentSpec {
+                role: "worker".to_owned(),
+                prompt: "initial child task".to_owned(),
+                max_iterations: 2,
+                output_schema: None,
+            },
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        assert!(first.ok);
+        let before = harness
+            .store
+            .load_messages(&first.child_session_id)
+            .unwrap();
+        let child = harness
+            .store
+            .get_session(&first.child_session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            child.cwd,
+            harness
+                .agent
+                .agent_config()
+                .workspace_root
+                .display()
+                .to_string()
+        );
+
+        let (_active_token, active_registration) = harness
+            .agent
+            .delegations()
+            .register(parent.id.clone(), first.child_session_id.clone())
+            .unwrap();
+        let refused = continue_subagent_in_workspace(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            &first.child_session_id,
+            "continue after the first task",
+            2,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await;
+        assert!(matches!(refused, Err(HermesError::Conflict(_))));
+        assert_eq!(
+            harness
+                .store
+                .load_messages(&first.child_session_id)
+                .unwrap(),
+            before
+        );
+        drop(active_registration);
+
+        let continued = continue_subagent_in_workspace(
+            Arc::clone(&harness.agent),
+            parent.id,
+            &first.child_session_id,
+            "continue after the first task",
+            2,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        assert!(continued.ok, "{}", continued.summary);
+        assert_eq!(continued.child_session_id, first.child_session_id);
+        let after = harness
+            .store
+            .load_messages(&first.child_session_id)
+            .unwrap();
+        assert!(after.len() > before.len());
+        assert!(
+            after
+                .iter()
+                .any(|message| { message.content.contains("initial child task") })
+        );
+        assert!(
+            after
+                .iter()
+                .any(|message| { message.content.contains("continue after the first task") })
+        );
     }
 
     const SCOPED_PROMPT_SECRET: &str = "only-the-profile-knows-584731";

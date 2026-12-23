@@ -52,10 +52,11 @@ pub use change_notice::{
 };
 pub use compression_lock::{
     CompressionDecision, CompressionHoldCoordinator, CompressionHoldGate, CompressionLockRead,
-    ConstHoldBudget, DECISION_PROBE_TIMEOUT, DEFAULT_TURN_HOLD_BUDGET, HOLD_POLL_INTERVAL,
-    HoldBudgetSource, HoldClocks, HoldDecision, HoldDisplacement, HoldTimers, LeaseBound,
-    ObservedWait, SPENT_LEDGER_MAX, StateStoreLockReader, SystemHoldClocks, TokioHoldTimers,
-    compression_active_for_decision, global_compression_coordinator, hold_for_inflight_compression,
+    ConstHoldBudget, DECISION_PROBE_TIMEOUT, DEFAULT_TURN_HOLD_BUDGET, DetachedHygiene,
+    HOLD_POLL_INTERVAL, HoldBudgetSource, HoldClocks, HoldDecision, HoldDisplacement, HoldTimers,
+    LeaseBound, ObservedWait, SPENT_LEDGER_MAX, StateStoreLockReader, SystemHoldClocks,
+    TokioHoldTimers, compression_active_for_decision, global_compression_coordinator,
+    hold_for_inflight_compression,
 };
 pub use dashboard_api::check_managed_write_allowed;
 pub use guard::*;

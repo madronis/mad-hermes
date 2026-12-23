@@ -4802,18 +4802,25 @@ async fn run_controlled_turn_traced(
             "turn cancelled before execution".to_owned(),
         ));
     }
-    // A fresh turn whose session still has an in-flight compression waits
-    // behind it before loading the transcript, so the turn reads the history
-    // the compression commits instead of the one it is about to replace.
-    // `/stop` or a shutdown during the wait displaces the turn quietly.
+    // A fitting turn may proceed beside a confirmed live fenced attempt. Every
+    // other fresh turn waits, then loads the history that attempt commits.
+    let mut deferred_compression = None;
     if let Some(gate) = controls.compression_hold_gate() {
-        let displacement = CancelWatchDisplacement {
-            cancel: cancel.clone(),
-        };
-        if !gate.hold(session_id.as_str(), &displacement).await.admits() || *cancel.borrow() {
-            return Err(HermesError::Cancelled(
-                "turn stopped during compression hold".to_owned(),
-            ));
+        let (provider, base_url) = agent.hermes_config().map_or_else(
+            || (String::new(), None),
+            |config| (config.provider.clone(), config.base_url.clone()),
+        );
+        let route = hermes_agent::DeferredRoute::new(provider, base_url, agent.current_model());
+        deferred_compression = gate.defer_in_place_turn(session_id.as_str(), &route).await;
+        if deferred_compression.is_none() {
+            let displacement = CancelWatchDisplacement {
+                cancel: cancel.clone(),
+            };
+            if !gate.hold(session_id.as_str(), &displacement).await.admits() || *cancel.borrow() {
+                return Err(HermesError::Cancelled(
+                    "turn stopped during compression hold".to_owned(),
+                ));
+            }
         }
     }
     // Only a turn that owns the session may drain its steering queue: a refused
@@ -4859,17 +4866,29 @@ async fn run_controlled_turn_traced(
     // A cancelled or abandoned turn is released quietly: the transport's
     // completion event already reports the interruption, and a synthetic
     // warning would surface in the chat as a spurious failure notice.
-    let output = agent
-        .execute_turn(&turn_session_id, &prompt, events.clone(), cancel.clone())
-        .await;
+    let output = hermes_agent::scope_deferred_compression(
+        deferred_compression,
+        agent.execute_turn(&turn_session_id, &prompt, events.clone(), cancel.clone()),
+    )
+    .await;
     // The backend has returned (success, failure, or cancellation). Keep the slot reserved while
     // final events are emitted, but atomically close it to Stop and steer before doing any of that
     // work. This is the Rust equivalent of storing a claim's return result before settlement.
     let _ = active.mark_returned();
+    let deferred = output
+        .as_ref()
+        .err()
+        .is_some_and(hermes_agent::is_request_deferred_error);
     // Settle every ticketed steer from this turn. Only a returned answer is a
-    // model-response boundary; a cancelled or failed turn leaves each delivered
-    // correction `needs_confirmation` instead of inviting a duplicate resend.
-    drop(controls.complete_steering(&session_id, output.is_ok()));
+    // model-response boundary; a cancelled, failed, or unsent turn leaves each
+    // delivered correction unconfirmed instead of inviting a duplicate resend.
+    drop(controls.complete_steering(&session_id, output.is_ok() && !deferred));
+    if deferred {
+        return Ok(TurnOutput {
+            content: String::new(),
+            usage: TokenUsage::default(),
+        });
+    }
     let output = output?;
 
     if !agent.streams_events() {

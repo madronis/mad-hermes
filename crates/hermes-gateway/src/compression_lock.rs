@@ -45,11 +45,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hermes_core::SessionId;
+use hermes_agent::{DeferredCompression, DeferredRoute};
+use hermes_core::{HermesError, HermesResult, SessionId};
 use hermes_storage::StateStore;
 use time::OffsetDateTime;
 use tracing::warn;
@@ -891,6 +893,52 @@ impl<'a> CompressionHold<'a> {
     }
 }
 
+static NEXT_DETACHED_HYGIENE_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_DETACHED_HYGIENE: usize = 512;
+
+#[derive(Clone)]
+struct DetachedJob {
+    id: u64,
+    marker: DeferredCompression,
+}
+
+/// Owner of one registered detached compression attempt.
+///
+/// Dropping or cancelling this owner immediately makes its marker inactive and
+/// removes only that registration, never a newer attempt for the same session.
+pub struct DetachedHygiene {
+    gate: CompressionHoldGate,
+    session_key: String,
+    id: u64,
+    running: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl DetachedHygiene {
+    /// Stop this attempt's marker from admitting any further sends.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.running.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for DetachedHygiene {
+    fn drop(&mut self) {
+        self.cancel();
+        let mut jobs = self
+            .gate
+            .detached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if jobs
+            .get(&self.session_key)
+            .is_some_and(|job| job.id == self.id)
+        {
+            jobs.remove(&self.session_key);
+        }
+    }
+}
+
 /// Everything a fresh turn needs to wait behind a session's in-flight
 /// compression: the lock reader, the budget, the timers, and the
 /// process-shared wait-credit coordinator.
@@ -904,6 +952,7 @@ pub struct CompressionHoldGate {
     reader: Arc<dyn CompressionLockReader>,
     budget: Arc<dyn HoldBudgetSource>,
     timers: Arc<dyn HoldTimers>,
+    detached: Arc<Mutex<HashMap<String, DetachedJob>>>,
 }
 
 impl CompressionHoldGate {
@@ -915,6 +964,7 @@ impl CompressionHoldGate {
             reader: Arc::new(StateStoreLockReader::new(store)),
             budget: Arc::new(ConstHoldBudget(budget)),
             timers: Arc::new(TokioHoldTimers),
+            detached: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -930,7 +980,92 @@ impl CompressionHoldGate {
             reader,
             budget,
             timers,
+            detached: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Publish one live fenced attempt whose fitting turns may run beside it.
+    pub fn register_detached_hygiene(
+        &self,
+        session_key: &str,
+        holder: &str,
+        route: DeferredRoute,
+    ) -> HermesResult<DetachedHygiene> {
+        if session_key.is_empty()
+            || holder.is_empty()
+            || !self.coordinator.is_in_place_fenced(Some(holder))
+        {
+            return Err(HermesError::Conflict(
+                "detached compression requires a live fenced holder".to_owned(),
+            ));
+        }
+        let previous = NEXT_DETACHED_HYGIENE_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| HermesError::Conflict("detached compression ids exhausted".to_owned()))?;
+        let id = previous.saturating_add(1);
+        let running = Arc::new(AtomicBool::new(true));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let coordinator = Arc::downgrade(&self.coordinator);
+        let worker_running = Arc::clone(&running);
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_holder = holder.to_owned();
+        let marker = DeferredCompression::new(
+            SessionId(session_key.to_owned()),
+            holder,
+            route,
+            move || {
+                worker_running.load(Ordering::Acquire)
+                    && !worker_cancelled.load(Ordering::Acquire)
+                    && coordinator.upgrade().is_some_and(|coordinator| {
+                        coordinator.is_in_place_fenced(Some(worker_holder.as_str()))
+                    })
+            },
+        );
+        let job = DetachedJob { id, marker };
+        let mut jobs = self
+            .detached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        jobs.retain(|_, current| current.marker.is_active());
+        if !jobs.contains_key(session_key) && jobs.len() >= MAX_DETACHED_HYGIENE {
+            return Err(HermesError::Conflict(
+                "too many detached compressions registered".to_owned(),
+            ));
+        }
+        jobs.insert(session_key.to_owned(), job);
+        drop(jobs);
+        Ok(DetachedHygiene {
+            gate: self.clone(),
+            session_key: session_key.to_owned(),
+            id,
+            running,
+            cancelled,
+        })
+    }
+
+    /// Return the marker for a fitting-turn attempt after confirming its holder.
+    pub async fn defer_in_place_turn(
+        &self,
+        session_key: &str,
+        route: &DeferredRoute,
+    ) -> Option<DeferredCompression> {
+        let job = {
+            let jobs = self
+                .detached
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            jobs.get(session_key).cloned()
+        }?;
+        if job.marker.route() != route || !job.marker.is_active() {
+            return None;
+        }
+        let read = tokio::time::timeout(DECISION_PROBE_TIMEOUT, self.reader.read(session_key))
+            .await
+            .ok()?;
+        if read.holder() != Some(job.marker.holder()) || !job.marker.is_active() {
+            return None;
+        }
+        Some(job.marker)
     }
 
     /// Wait behind this session's in-flight compression until the turn may
@@ -2295,6 +2430,104 @@ mod tests {
         )
         .await;
         assert_eq!(decision, CompressionDecision::Active);
+    }
+
+    #[tokio::test]
+    async fn detached_admission_confirms_the_holder_and_keeps_replacement_ownership() {
+        let timeline = VirtualTimeline::new();
+        let coordinator = Arc::new(coordinator_on_timeline(&timeline));
+        attest_forever(&coordinator, "attempt-a");
+        attest_forever(&coordinator, "attempt-b");
+        let reader = ScriptedLockReader::new(
+            Arc::clone(&timeline),
+            vec![
+                (Duration::ZERO, held("attempt-a")),
+                (Duration::ZERO, held("attempt-b")),
+                (Duration::ZERO, held("attempt-b")),
+            ],
+        );
+        let gate = gate_on(
+            &coordinator,
+            reader,
+            instant_budget(&timeline, BUDGET),
+            Arc::clone(&timeline) as Arc<dyn HoldTimers>,
+        );
+        let route_a = DeferredRoute::new("", None, "");
+        let route_b = DeferredRoute::new("other", None, "");
+        assert!(
+            gate.register_detached_hygiene("k", "missing", route_a.clone())
+                .is_err()
+        );
+        let first = gate
+            .register_detached_hygiene("k", "attempt-a", route_a.clone())
+            .expect("first registration");
+        let marker = gate
+            .defer_in_place_turn("k", &route_a)
+            .await
+            .expect("live first holder");
+        assert_eq!(marker.holder(), "attempt-a");
+        assert!(marker.is_active());
+        assert!(gate.defer_in_place_turn("k", &route_b).await.is_none());
+
+        let second = gate
+            .register_detached_hygiene("k", "attempt-b", route_a.clone())
+            .expect("replacement registration");
+        drop(first);
+        let replacement = gate
+            .defer_in_place_turn("k", &route_a)
+            .await
+            .expect("stale owner cannot remove replacement");
+        assert_eq!(replacement.holder(), "attempt-b");
+        assert!(replacement.is_active());
+        drop(second);
+        assert!(!replacement.is_active());
+        assert!(gate.defer_in_place_turn("k", &route_a).await.is_none());
+        assert_eq!(timeline.now(), T0);
+    }
+
+    #[tokio::test]
+    async fn a_live_fenced_turn_skips_only_the_ordinary_hold() {
+        let timeline = VirtualTimeline::new();
+        let _advancer = spawn_advancer(&timeline);
+        let coordinator = Arc::new(coordinator_on_timeline(&timeline));
+        attest_forever(&coordinator, "attempt-a");
+        let reader = ScriptedLockReader::new(
+            Arc::clone(&timeline),
+            vec![(Duration::ZERO, held("attempt-a"))],
+        );
+        let gate = gate_on(
+            &coordinator,
+            reader,
+            instant_budget(&timeline, BUDGET),
+            Arc::clone(&timeline) as Arc<dyn HoldTimers>,
+        );
+        let gate = Arc::new(gate);
+        let agent = Arc::new(CountingAgent {
+            calls: StdMutex::new(0),
+        });
+        let _owner = gate
+            .register_detached_hygiene(
+                "wiring-deferred",
+                "attempt-a",
+                DeferredRoute::new("", None, agent.current_model()),
+            )
+            .expect("live registration");
+        let controls = Arc::new(TurnControls::default().with_compression_hold(Arc::clone(&gate)));
+        let output = run_controlled_turn(
+            Arc::clone(&agent) as Arc<dyn GatewayAgent>,
+            controls,
+            SessionId("wiring-deferred".to_owned()),
+            "hello".to_owned(),
+            None,
+        )
+        .await
+        .expect("fitting turn runs beside its fenced holder");
+        assert_eq!(output.content, "done");
+        assert_eq!(
+            *agent.calls.lock().unwrap_or_else(PoisonError::into_inner),
+            1
+        );
+        assert_eq!(timeline.now(), T0);
     }
 
     // ── turn admission wiring ─────────────────────────────────────────────

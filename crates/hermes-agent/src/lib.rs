@@ -8,11 +8,13 @@
 
 pub mod checkpoints;
 pub mod compressor;
+pub mod deferred_send;
 pub mod delegate;
 pub mod dispatch_receipts;
 pub mod engine;
 pub mod error_surface;
 pub mod hooks;
+pub mod inline_images;
 pub mod interceptor;
 pub mod observer;
 pub mod plan;
@@ -34,12 +36,18 @@ pub use compressor::{
     hard_ceiling_from_seconds, hard_ceiling_from_value, prune_old_tool_results,
     prune_tool_results_to_budget,
 };
+pub use deferred_send::{
+    DeferredCompression, DeferredRoute, DeferredSendDecision, deferred_request_fits,
+    deferred_send_decision, deferred_send_decision_with, is_request_deferred_error,
+    request_deferred_error, scope_deferred_compression,
+};
 pub use delegate::{
     DelegateCancelToken, DelegationCohortChild, DelegationCohortKey, DelegationRoute,
     DelegationStop, IntoSessionId, LeaderProgress, LeaderSignal, MAX_OUTPUT_SCHEMA_DEPTH,
     MAX_OUTPUT_SCHEMA_NODES, MAX_OUTPUT_SCHEMA_PROPERTIES, MAX_PARALLEL_SUBAGENTS, PromptCacheGate,
-    StableCredentialIdentity, SubagentOutcome, SubagentSpec, run_subagent,
-    run_subagent_with_receipt, run_subagent_with_receipt_and_secrets, run_subagents_parallel,
+    StableCredentialIdentity, SubagentOutcome, SubagentSpec, continue_subagent_in_workspace,
+    continue_subagent_in_workspace_with_secrets, run_subagent, run_subagent_with_receipt,
+    run_subagent_with_receipt_and_secrets, run_subagents_parallel,
     run_subagents_parallel_with_secrets, validate_subagent_output_schema,
 };
 pub use dispatch_receipts::{
@@ -55,6 +63,10 @@ pub use hermes_providers::diagnostics::{
     scope_without_turn_trace,
 };
 pub use hooks::{HookDecision, HookEvent, MAX_SHELL_HOOKS, ShellHookConfig, ShellHookInterceptor};
+pub use inline_images::{
+    INLINE_IMAGE_FILE_LIMIT_MIB, InlineImageFallbackCache, MAX_INLINE_IMAGE_BASE64_BYTES,
+    prepare_inline_images,
+};
 pub use interceptor::{
     AllowAllApprovalHandler, ApprovalHandler, ApprovalRequest, DenyAllApprovalHandler,
     NoopToolInterceptor, ToolInterceptor,
