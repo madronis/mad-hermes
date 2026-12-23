@@ -339,6 +339,7 @@ struct ReplayCache {
 
 impl ReplayCache {
     /// Current cache time, honoring the test-only clock override.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
     fn now(&self) -> Instant {
         #[cfg(test)]
         {

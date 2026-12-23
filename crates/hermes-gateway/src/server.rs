@@ -10441,6 +10441,11 @@ impl NativeAgentEventRedactor {
                 );
                 payloads
             }
+            AgentEvent::TurnCompleted { .. } | AgentEvent::TurnFailed { .. } => {
+                let mut payloads = self.finish(reply_stream);
+                payloads.push(self.text.redact_json(json!(event)));
+                payloads
+            }
             _ => vec![self.text.redact_json(json!(event))],
         }
     }

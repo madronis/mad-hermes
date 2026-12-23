@@ -408,7 +408,17 @@ fn form_encode(value: &str) -> String {
 
 /// Twilio-style signed form callback: `(body, X-Twilio-Signature)`.
 fn sms_callback(from: &str, text: &str) -> (String, String) {
-    let params = BTreeMap::from([("Body", text), ("From", from), ("To", SMS_NUMBER)]);
+    static NEXT_SID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let sid = format!(
+        "SM{:032x}",
+        NEXT_SID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let params = BTreeMap::from([
+        ("Body", text),
+        ("From", from),
+        ("MessageSid", sid.as_str()),
+        ("To", SMS_NUMBER),
+    ]);
     let mut canonical = SMS_WEBHOOK_URL.to_owned();
     for (key, value) in &params {
         canonical.push_str(key);
