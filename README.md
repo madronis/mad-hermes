@@ -17,7 +17,7 @@
 ![Unsafe Code: forbidden](https://img.shields.io/badge/Unsafe%20Code-forbidden-6D28D9?style=flat-square)
 ![17-Crate Acyclic Workspace](https://img.shields.io/badge/Workspace-17%20Acyclic%20Crates-6D28D9?style=flat-square)
 ![Zero Runtime Python](https://img.shields.io/badge/Runtime%20Python-0%20files-3B0764?style=flat-square)
-[![License: MIT (Madronis)](https://img.shields.io/badge/License-MIT%20%E2%80%94%20Madronis-5B21B6?style=flat-square)](LICENSE)
+[![License: MIT (Madronis)](https://img.shields.io/badge/License-MIT%20--%20Madronis-5B21B6?style=flat-square)](LICENSE)
 [![Support on Ko-fi](https://img.shields.io/badge/Support-Ko--fi-6D28D9?style=flat-square&logo=kofi&logoColor=white)](https://ko-fi.com/madronis)
 
 `hermes` is a single Edition 2024 Rust binary that unifies an agent runtime, an Axum
@@ -28,20 +28,6 @@ Plugins, Kanban, Git Worktrees, Evals, Self-Update Guard), and a Ratatui TUI. Se
 memory, Kanban cards, schedules, and configuration are durable and profile-scoped, while
 every tool and network invocation crosses explicit approval, confinement, and fail-closed
 SSRF boundaries.
-
-## Status at a glance
-
-Every claim below is backed by a file in this repository; the claim-by-claim audit is
-[`docs/AUDIT.md`](docs/AUDIT.md).
-
-| Area | Current status |
-|---|---|
-| Upstream pin | [`SYNC_STATE`](SYNC_STATE) records the tracked upstream repository and merge-base (currently `NousResearch/hermes-agent@<!-- stats:begin:upstream_sha_short -->09fde50ca2cb<!-- stats:end:upstream_sha_short -->`). |
-| Parity | [`PARITY.md`](PARITY.md) tracks <!-- stats:begin:parity_total -->72<!-- stats:end:parity_total --> subsystem rows: <!-- stats:begin:parity_verified -->63<!-- stats:end:parity_verified --> `verified`, <!-- stats:begin:parity_ported -->3<!-- stats:end:parity_ported --> `ported`, <!-- stats:begin:parity_diverged -->3<!-- stats:end:parity_diverged --> `diverged`, <!-- stats:begin:parity_todo -->3<!-- stats:end:parity_todo --> `todo`. This is a bootstrap inventory - **not** a claim of complete behavioral equivalence or "100% parity". |
-| Regression anchors | <!-- stats:begin:golden_families -->47<!-- stats:end:golden_families --> deterministic golden fixture families with <!-- stats:begin:golden_cases_human -->1,980<!-- stats:end:golden_cases_human --> cases under `tests/parity/`, provenance-checked by the `parity_provenance` suite. See [`tests/parity/README.md`](tests/parity/README.md) and [`docs/parity/README.md`](docs/parity/README.md). |
-| Supply chain | `cargo audit` (one allowed unmaintained advisory: `RUSTSEC-2024-0449`), `cargo deny check`, and `cargo vet --locked` (`276` set-ratcheted exemptions plus `74` audited crates: 69 imported across 6 official registries plus 5 first-party crypto-core audits, enforced by `scripts/check-vet-ratchet.sh`) run in CI and in [`scripts/ci-local.sh`](scripts/ci-local.sh). |
-| Release | Signing is **configured** in [`.github/workflows/release.yml`](.github/workflows/release.yml) (`cosign` bundles verified with `cosign verify-blob`, SLSA provenance, per-target CycloneDX SBOM, `SHA256SUMS`). No `v0.1.0` release tag has been published yet, so **published artifacts are `UNVERIFIED` until tagged and measured**. |
-| Benchmarks | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) records the same-host Linux `x86_64` comparison of the Rust release binary at `54b5ea7527b` against the pinned upstream implementation. Reproducible release-artifact measurements remain `UNVERIFIED` until captured at a published release tag. |
 
 ## Verified comparison with upstream
 
@@ -63,6 +49,20 @@ Every claim below is backed by a file in this repository; the claim-by-claim aud
 | Security hardening | Fail-closed CI security gates | Not measured | <!-- stats:begin:supply_chain_gate_names -->audit · deny · vet · gitleaks · CodeQL · Scorecard · zizmor · fuzz<!-- stats:end:supply_chain_gate_names --> | <!-- stats:begin:supply_chain_gates -->8<!-- stats:end:supply_chain_gates --> gates |
 
 _Methodology and fairness rules: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md); raw generated data: [`docs/generated/stats.json`](docs/generated/stats.json); deterministic updater: [`scripts/gen-stats.sh`](scripts/gen-stats.sh)._
+
+## Status at a glance
+
+Every claim below is backed by a file in this repository; the claim-by-claim audit is
+[`docs/AUDIT.md`](docs/AUDIT.md).
+
+| Area | Current status |
+|---|---|
+| Upstream pin | [`SYNC_STATE`](SYNC_STATE) records the tracked upstream repository and merge-base (currently `NousResearch/hermes-agent@<!-- stats:begin:upstream_sha_short -->09fde50ca2cb<!-- stats:end:upstream_sha_short -->`). |
+| Parity | [`PARITY.md`](PARITY.md) tracks <!-- stats:begin:parity_total -->72<!-- stats:end:parity_total --> subsystem rows: <!-- stats:begin:parity_verified -->63<!-- stats:end:parity_verified --> `verified`, <!-- stats:begin:parity_ported -->3<!-- stats:end:parity_ported --> `ported`, <!-- stats:begin:parity_diverged -->3<!-- stats:end:parity_diverged --> `diverged`, <!-- stats:begin:parity_todo -->3<!-- stats:end:parity_todo --> `todo`. This is a bootstrap inventory - **not** a claim of complete behavioral equivalence or "100% parity". |
+| Regression anchors | <!-- stats:begin:golden_families -->47<!-- stats:end:golden_families --> deterministic golden fixture families with <!-- stats:begin:golden_cases_human -->1,980<!-- stats:end:golden_cases_human --> cases under `tests/parity/`, provenance-checked by the `parity_provenance` suite. See [`tests/parity/README.md`](tests/parity/README.md) and [`docs/parity/README.md`](docs/parity/README.md). |
+| Supply chain | `cargo audit` (one allowed unmaintained advisory: `RUSTSEC-2024-0449`), `cargo deny check`, and `cargo vet --locked` (`276` set-ratcheted exemptions plus `74` audited crates: 69 imported across 6 official registries plus 5 first-party crypto-core audits, enforced by `scripts/check-vet-ratchet.sh`) run in CI and in [`scripts/ci-local.sh`](scripts/ci-local.sh). |
+| Release | Signing is **configured** in [`.github/workflows/release.yml`](.github/workflows/release.yml) (`cosign` bundles verified with `cosign verify-blob`, SLSA provenance, per-target CycloneDX SBOM, `SHA256SUMS`). No `v0.1.0` release tag has been published yet, so **published artifacts are `UNVERIFIED` until tagged and measured**. |
+| Benchmarks | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) records the same-host Linux `x86_64` comparison of the Rust release binary at `54b5ea7527b` against the pinned upstream implementation. Reproducible release-artifact measurements remain `UNVERIFIED` until captured at a published release tag. |
 
 ## Architecture
 
