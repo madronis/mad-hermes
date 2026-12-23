@@ -345,7 +345,7 @@ pub struct CodeExecutionOutput {
 ///
 /// Sessions are created inside `<workspace_root>/hermes-kernel-sessions` and
 /// removed as soon as the execution returns; [`CodeExecutionKernel::shutdown`]
-/// sweeps any directories left behind by interrupted runs.
+/// sweeps the session directories this kernel left behind.
 pub struct CodeExecutionKernel {
     workspace_root: PathBuf,
     scratch_root: PathBuf,
@@ -665,7 +665,9 @@ impl CodeExecutionKernel {
         Ok((session_dir, guard))
     }
 
-    /// Remove every leftover session directory and the scratch root itself.
+    /// Remove every session directory this kernel owns and, when the shared
+    /// scratch root holds no entries owned by another kernel, the scratch root
+    /// itself.
     ///
     /// Intended for a quiesced kernel (no executions in flight); returns the
     /// number of leftover session directories removed. Once shutdown has
@@ -674,6 +676,14 @@ impl CodeExecutionKernel {
     /// [`CodeExecutionKernel::active_session_count`] continues to report it
     /// and a later [`CodeExecutionKernel::shutdown`] can retry it; only
     /// successful removals and already-absent paths are unregistered.
+    ///
+    /// Every kernel constructed for the same workspace shares one canonical
+    /// scratch root. That root is never removed recursively: a sibling kernel
+    /// could create a session between any ownership check and a recursive
+    /// delete, destroying the sibling's live session. Only an atomic,
+    /// non-recursive removal of the now-empty root is attempted, tolerating
+    /// `NotFound` and `DirectoryNotEmpty` when another kernel's live session
+    /// or a retained failed session still occupies it.
     pub fn shutdown(&self) -> HermesResult<usize> {
         // Raise the flag before taking the registry lock so a concurrent
         // `create_session` either observes it under the lock and fails
@@ -701,13 +711,23 @@ impl CodeExecutionKernel {
         }
         *sessions = retained;
         drop(sessions);
-        match remove_session_tree(&self.scratch_root) {
+        // The root is shared by every kernel for this workspace, so only an
+        // atomic, non-recursive removal is safe. It succeeds when the root is
+        // now empty, and stays nonfatal when another kernel's live session or
+        // a retained failed session still occupies it. Any other error is
+        // recorded for the caller.
+        match std::fs::remove_dir(&self.scratch_root) {
             Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) => {}
             Err(error) => {
                 tracing::warn!(
                     path = %self.scratch_root.display(),
                     error = %error,
-                    "failed to remove kernel scratch root during shutdown"
+                    "failed to remove shared kernel scratch root during shutdown"
                 );
                 failure = failure.or(Some(error));
             }
@@ -1187,6 +1207,7 @@ fn restore_owner_permissions_no_follow_bounded(root: &Path, max_entries: usize) 
     let mut descriptors: Vec<(Option<OwnedFd>, usize)> = Vec::new();
     let mut pending: Vec<(Option<usize>, OsString)> = vec![(None, root.as_os_str().to_owned())];
     let mut visited = 0_usize;
+    let mut discovery_stopped = false;
     while let Some((parent, name)) = pending.pop() {
         let opened = match parent {
             None => {
@@ -1223,10 +1244,20 @@ fn restore_owner_permissions_no_follow_bounded(root: &Path, max_entries: usize) 
             continue;
         };
 
-        let (child_names, cap_hit) = scan_directory_entries(&fd, max_entries, &mut visited);
-        if cap_hit {
-            return visited;
-        }
+        // Reaching the bound stops further discovery, but every child already
+        // counted during the capped scan must still be opened and restored.
+        // Discarding them here would repeat the same truncated scan on every
+        // retry, so a wide tree of revoked directories would never make
+        // progress. The queued children were counted against `max_entries`
+        // already, so draining them cannot exceed the bound; once the bound is
+        // reached, later queued descriptors are restored without reading any
+        // further entries.
+        let (child_names, cap_hit) = if discovery_stopped {
+            (Vec::new(), true)
+        } else {
+            scan_directory_entries(&fd, max_entries, &mut visited)
+        };
+        discovery_stopped = discovery_stopped || cap_hit;
         if child_names.is_empty() {
             // Nothing references this descriptor; close it immediately.
             drop(fd);
@@ -1244,9 +1275,10 @@ fn restore_owner_permissions_no_follow_bounded(root: &Path, max_entries: usize) 
 /// Enumerate the subdirectory names queued beneath one opened directory.
 /// Every yielded entry (file, symlink, or subdirectory) counts against
 /// `visited`, bounded by `max_entries`; the boolean result reports whether
-/// the bound was hit mid-scan, so the caller can stop the whole walk. A
-/// directory whose entries cannot be read yields no children without
-/// reporting the bound.
+/// the bound was hit mid-scan, so the caller stops discovering further
+/// entries while still restoring the children already counted. A directory
+/// whose entries cannot be read yields no children without reporting the
+/// bound.
 #[cfg(unix)]
 fn scan_directory_entries(
     fd: &OwnedFd,
@@ -2545,17 +2577,17 @@ fn finish_stream(
 }
 
 /// Compute the trailing byte window dropped after redacting an overflowed
-/// stream. Doubling the longest scoped secret covers worst-case expansion when
-/// short assignment matches inside a split value are replaced with `[REDACTED]`.
+/// stream. Doubling the longest redactable variant covers worst-case expansion
+/// when short assignment matches inside a split value are replaced with
+/// `[REDACTED]`.
+///
+/// [`SecretScope::max_secret_len`] reports the longest raw, percent-encoded,
+/// and base64-encoded variant this scope can redact, including file-backed
+/// values and permitted process-environment fallbacks. Measuring the raw
+/// values directly would undercount an encoded form that the redactor would
+/// otherwise match in full, leaving a longer unredacted tail at the ceiling.
 fn overflow_guard_bytes(secrets: Option<&SecretScope>) -> usize {
-    let max_secret_len = secrets.map_or(0, |scope| {
-        scope
-            .keys()
-            .into_iter()
-            .filter_map(|key| scope.get(&key).map(|value| value.len()))
-            .max()
-            .unwrap_or(0)
-    });
+    let max_secret_len = secrets.map_or(0, SecretScope::max_secret_len);
     RAW_OVERFLOW_GUARD_BYTES.max(max_secret_len.saturating_mul(2))
 }
 
@@ -2589,6 +2621,119 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+/// Base64url prefix shared by the header segment of every JSON Web Token.
+const JWT_HEADER_PREFIX: &[u8] = b"eyJ";
+
+/// Placeholder the redactor substitutes for a complete secret.
+const JWT_REDACTED_PLACEHOLDER: &[u8] = b"[REDACTED]";
+
+/// Minimum length of a truncated `eyJ...` header prefix that carries no `.`
+/// separator yet but is long enough to be a real token header rather than an
+/// ordinary word that merely starts with `eyJ`.
+const MIN_TRUNCATED_JWT_HEADER_BYTES: usize = 16;
+
+/// Whether `byte` belongs to the base64url alphabet used by JWT segments.
+fn is_jwt_segment_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+}
+
+/// Whether `byte` can appear in a JWT segment or in its `.` separator.
+fn is_jwt_run_byte(byte: u8) -> bool {
+    is_jwt_segment_byte(byte) || byte == b'.'
+}
+
+/// Whether `start` sits on a token boundary, so a preceding alphanumeric,
+/// `_`, or `-` keeps an embedded `eyJ` (like `noteyJordinary`) from being
+/// mistaken for a token header.
+fn is_jwt_token_boundary(bytes: &[u8], start: usize) -> bool {
+    match start.checked_sub(1).and_then(|index| bytes.get(index)) {
+        Some(&byte) => !is_jwt_segment_byte(byte),
+        None => true,
+    }
+}
+
+/// Whether the bytes after the `eyJ` header prefix form a credible truncated
+/// token that reaches the overflow cut.
+///
+/// A token whose `.` separator already arrived accepts any trailing run of
+/// base64url bytes, `.` separators, and already-redacted `[REDACTED]`
+/// placeholders. A token cut before its first separator is accepted only when
+/// its base64url-only header prefix is long enough to be unambiguous.
+fn jwt_continuation_reaches_cut(continuation: &[u8]) -> bool {
+    let mut index = 0_usize;
+    let mut saw_separator = false;
+    let mut saw_placeholder = false;
+    let mut segment_bytes = 0_usize;
+    while let Some(&byte) = continuation.get(index) {
+        if continuation
+            .get(index..)
+            .is_some_and(|tail| tail.starts_with(JWT_REDACTED_PLACEHOLDER))
+        {
+            saw_placeholder = true;
+            index += JWT_REDACTED_PLACEHOLDER.len();
+            continue;
+        }
+        if byte == b'.' {
+            saw_separator = true;
+        } else if is_jwt_segment_byte(byte) {
+            segment_bytes += 1;
+        } else {
+            return false;
+        }
+        index += 1;
+    }
+    if saw_separator {
+        segment_bytes > 0
+    } else {
+        !saw_placeholder
+            && JWT_HEADER_PREFIX.len().saturating_add(segment_bytes)
+                >= MIN_TRUNCATED_JWT_HEADER_BYTES
+    }
+}
+
+/// Earliest byte offset of an incomplete JSON Web Token that runs into the
+/// end of `bytes`.
+///
+/// The redaction patterns replace only complete three-segment tokens. When the
+/// raw capture ceiling cuts a token before its second dot or before the
+/// signature segment ends, the retained header and payload prefix matches no
+/// complete pattern and the fixed guard band may be shorter than the token, so
+/// that prefix would otherwise be surfaced verbatim. Only the trailing
+/// base64url-and-dot run is inspected, stepping back across any already-redacted
+/// `[REDACTED]` interstitial, and a candidate `eyJ` must sit on a token
+/// boundary. A token followed by any other byte does not reach the cut and
+/// stays untouched, as does every already-redacted `[REDACTED]` placeholder.
+fn incomplete_trailing_jwt_start(bytes: &[u8]) -> Option<usize> {
+    let mut run_start = bytes.len();
+    while run_start > 0 {
+        if bytes
+            .get(..run_start)
+            .is_some_and(|head| head.ends_with(JWT_REDACTED_PLACEHOLDER))
+        {
+            run_start = run_start.saturating_sub(JWT_REDACTED_PLACEHOLDER.len());
+            continue;
+        }
+        match bytes.get(run_start - 1) {
+            Some(&byte) if is_jwt_run_byte(byte) => run_start -= 1,
+            _ => break,
+        }
+    }
+    let run = bytes.get(run_start..)?;
+    let mut search = 0_usize;
+    while let Some(relative) = find_bytes(run.get(search..)?, JWT_HEADER_PREFIX) {
+        let offset = search.checked_add(relative)?;
+        let start = run_start.checked_add(offset)?;
+        if is_jwt_token_boundary(bytes, start) {
+            let continuation = run.get(offset.saturating_add(JWT_HEADER_PREFIX.len())..)?;
+            if jwt_continuation_reaches_cut(continuation) {
+                return Some(start);
+            }
+        }
+        search = offset.checked_add(1)?;
+    }
+    None
 }
 
 /// Return the label of a `-----BEGIN`/`-----END` marker whose prefix ends at
@@ -2673,21 +2818,27 @@ fn pem_status(bytes: &[u8]) -> PemScan {
 }
 
 /// Trim `guard_bytes` from the end of `redacted` on a UTF-8 boundary, plus any
-/// trailing unclosed PEM block whose closing footer was discarded past
-/// [`RAW_CAPTURE_CEILING`].
+/// trailing unclosed PEM block or incomplete JSON Web Token whose remaining
+/// bytes were discarded past [`RAW_CAPTURE_CEILING`].
 ///
-/// The scan follows the earliest unclosed `-----BEGIN` marker from left to
+/// The PEM scan follows the earliest unclosed `-----BEGIN` marker from left to
 /// right, so a decoy or trailing marker after a truncated private-key block
 /// can never coax the trim into keeping that block's body: the cut always
 /// lands at the earliest block whose `-----END <label>-----` footer never
-/// arrived.
+/// arrived. The JWT scan independently cuts at the earliest boundary-aligned
+/// `eyJ` whose truncated continuation reaches the same cut, so a token
+/// truncated before its second dot or signature cannot leave header and
+/// payload bytes visible. The earliest of both cuts wins.
 fn trim_overflow_tail(redacted: &str, guard_bytes: usize) -> &str {
     let end = redacted.floor_char_boundary(redacted.len().saturating_sub(guard_bytes));
     let prefix = &redacted[..end];
-    match pem_status(prefix.as_bytes()) {
-        PemScan::ClearAbove(_) => prefix,
-        PemScan::Unclosed(begin) => &prefix[..begin],
-    }
+    let bytes = prefix.as_bytes();
+    let pem_cut = match pem_status(bytes) {
+        PemScan::ClearAbove(_) => prefix.len(),
+        PemScan::Unclosed(begin) => begin,
+    };
+    let jwt_cut = incomplete_trailing_jwt_start(bytes).unwrap_or(prefix.len());
+    prefix.get(..pem_cut.min(jwt_cut)).unwrap_or_default()
 }
 
 /// Filter caller-supplied environment entries before they reach
@@ -3583,10 +3734,42 @@ mod tests {
             "failed session path must stay registered for retry"
         );
 
-        // The existing scratch-root sweep removed the blocking file, so a
-        // retry observes NotFound, counts it as removed, and unregisters it.
+        // The failed path stays in the shared root, so the non-recursive root
+        // removal reports `DirectoryNotEmpty` without clearing it. Once an
+        // operator removes the blocking file, a retry observes NotFound,
+        // counts it as removed, and unregisters it.
+        std::fs::remove_file(&failed).unwrap();
         assert_eq!(kernel.shutdown().unwrap(), 1);
         assert_eq!(kernel.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn kernel_shutdown_preserves_sessions_owned_by_a_sibling_kernel() {
+        let directory = tempdir().unwrap();
+        let kernel_a = kernel(&directory);
+        let kernel_b = kernel(&directory);
+        let (session_a, guard_a) = kernel_a.create_session().unwrap();
+        let (session_b, guard_b) = kernel_b.create_session().unwrap();
+        std::fs::write(session_b.join("kept.txt"), "x").unwrap();
+
+        assert_eq!(kernel_a.shutdown().unwrap(), 1);
+        assert!(!session_a.exists());
+        assert!(
+            session_b.is_dir(),
+            "a sibling kernel's live session must survive"
+        );
+        assert!(session_b.join("kept.txt").is_file());
+        assert_eq!(kernel_a.active_session_count(), 0);
+        assert_eq!(kernel_b.active_session_count(), 1);
+
+        // The root is shared, but it is removed once its last tracked session
+        // is gone and no other kernel's entries remain.
+        assert_eq!(kernel_b.shutdown().unwrap(), 1);
+        assert!(!session_b.exists());
+        assert!(!scratch_root(&directory).exists());
+
+        drop(guard_a);
+        drop(guard_b);
     }
 
     #[tokio::test]
@@ -3683,6 +3866,51 @@ mod tests {
         assert!(pem_truncated);
         assert!(!pem_captured.contains("PRIVATE KEY"), "{pem_captured}");
         assert!(!pem_captured.contains("MMMM"), "{pem_captured}");
+    }
+
+    #[test]
+    fn overflow_guard_covers_a_long_percent_encoded_secret_variant() {
+        let mut secrets = SecretScope::in_memory();
+        let raw_len = 2048_usize;
+        // Every colon expands to three bytes when percent-encoded, so the
+        // encoded variant is half again longer than twice the raw value.
+        let secret = ":".repeat(raw_len);
+        let encoded = "%3A".repeat(raw_len);
+        assert!(
+            encoded.len() > raw_len.saturating_mul(2),
+            "the encoded variant must exceed twice the raw length"
+        );
+        secrets.set("WIDE_OVERFLOW_SECRET", secret).unwrap();
+        assert!(
+            secrets.max_secret_len() >= encoded.len(),
+            "the scope must measure the longest encoded variant"
+        );
+
+        // Only the leading part of the encoded form fits before the raw
+        // ceiling; the rest of the value is discarded by the capped reader.
+        // The retained part is longer than the old raw-length guard band but
+        // shorter than twice the encoded variant, so only the encoded length
+        // can remove it completely.
+        let tail_len = raw_len.saturating_mul(2).saturating_add(1024);
+        let filler_len = RAW_CAPTURE_CEILING.saturating_sub(tail_len);
+        let mut retained = vec![b'a'; filler_len];
+        retained.extend_from_slice(encoded.as_bytes().get(..tail_len).unwrap());
+        assert_eq!(retained.len(), RAW_CAPTURE_CEILING);
+
+        let sink = Mutex::new(CapturedStream {
+            retained,
+            overflow: true,
+        });
+        let (captured, truncated) = finish_stream(&sink, 4096, Some(&secrets));
+        assert!(truncated);
+        assert!(
+            !captured.contains('%'),
+            "an encoded secret tail survived overflow trimming: {captured}"
+        );
+        assert!(
+            !captured.contains("3A"),
+            "encoded secret bytes survived overflow trimming: {captured}"
+        );
     }
 
     #[test]
@@ -3793,6 +4021,75 @@ mod tests {
                 "RSA PRIVATE KEY-----",
             )
         );
+    }
+
+    #[test]
+    fn finish_stream_drops_an_incomplete_jwt_prefix_at_the_overflow_cut() {
+        // A token whose first segment separator is visible but whose second
+        // dot and signature never arrive before the raw ceiling.
+        let token = format!("eyJ{}.eyJ{}", "A".repeat(200), "B".repeat(5 * 1024));
+        assert!(token.len() > 5 * 1024);
+        let prefix = b"safe-prefix\n";
+        let delimiter = b"\n";
+        let filler_len = RAW_CAPTURE_CEILING
+            .saturating_sub(prefix.len())
+            .saturating_sub(delimiter.len())
+            .saturating_sub(token.len());
+        let mut retained = Vec::with_capacity(RAW_CAPTURE_CEILING);
+        retained.extend_from_slice(prefix);
+        retained.extend(std::iter::repeat_n(b'x', filler_len));
+        retained.extend_from_slice(delimiter);
+        retained.extend_from_slice(token.as_bytes());
+        assert_eq!(retained.len(), RAW_CAPTURE_CEILING);
+
+        // The fixed guard band is shorter than the token, so only the
+        // incomplete-token scan can remove the retained header and payload
+        // prefix that runs into the overflow cut.
+        let sink = Mutex::new(CapturedStream {
+            retained,
+            overflow: true,
+        });
+        let (captured, truncated) = finish_stream(&sink, 4096, None);
+        assert!(truncated);
+        assert!(
+            !captured.contains("eyJ"),
+            "a truncated JWT header survived the overflow cut: {captured}"
+        );
+        assert!(
+            !captured.contains("BBBB"),
+            "truncated JWT payload bytes survived the overflow cut: {captured}"
+        );
+        // A complete token has already been replaced by the redaction
+        // placeholder, which the overflow trim must leave untouched.
+        assert_eq!(trim_overflow_tail("[REDACTED]", 0), "[REDACTED]");
+
+        // A stream that did not overflow is never trimmed, even when it ends
+        // with a JWT-shaped text fragment.
+        let complete = Mutex::new(CapturedStream {
+            retained: b"notice: eyJAAAAAAAA\n".to_vec(),
+            overflow: false,
+        });
+        let (captured, truncated) = finish_stream(&complete, 1024, None);
+        assert_eq!(captured, "notice: eyJAAAAAAAA\n");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn trim_overflow_tail_requires_a_jwt_token_boundary() {
+        assert_eq!(
+            trim_overflow_tail("safe\nnoteyJordinary", 0),
+            "safe\nnoteyJordinary"
+        );
+    }
+
+    #[test]
+    fn trim_overflow_tail_cuts_a_jwt_with_a_redacted_interstitial() {
+        let truncated = format!(
+            "prefix eyJ{}.eyJ{}[REDACTED]CCCC",
+            "A".repeat(20),
+            "B".repeat(20),
+        );
+        assert_eq!(trim_overflow_tail(&truncated, 0), "prefix ");
     }
 
     #[test]
@@ -5638,10 +5935,10 @@ wait"#;
         }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-        // A walk capped before the revoked subdirectory cannot make the tree
-        // removable on its own; the restoration plus removal retry finishes
-        // the job instead of leaving an undeletable directory behind.
-        assert_eq!(restore_owner_permissions_no_follow_bounded(&root, 3), 3);
+        // A walk capped at the root itself counts no child, so it cannot
+        // reach the revoked subdirectory; the restoration plus removal retry
+        // finishes the job instead of leaving an undeletable directory behind.
+        assert_eq!(restore_owner_permissions_no_follow_bounded(&root, 1), 1);
         assert_eq!(
             std::fs::symlink_metadata(&locked)
                 .unwrap()
@@ -5649,11 +5946,82 @@ wait"#;
                 .mode()
                 & 0o777,
             0o000,
-            "capped walk must leave the fourth directory untouched at 0o000"
+            "a walk capped before the revoked subdirectory must leave it at 0o000"
         );
         if std::fs::symlink_metadata(&locked).unwrap().uid() != 0 {
             assert!(std::fs::remove_dir_all(&root).is_err());
         }
+        remove_session_tree(&root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capped_permission_restore_repairs_every_counted_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let width = 16_usize;
+        let branch_path = |index: usize| root.join(format!("branch-{index:02}"));
+        for index in 0..width {
+            let branch = branch_path(index);
+            std::fs::create_dir(&branch).unwrap();
+            std::fs::write(branch.join("payload"), "x").unwrap();
+            std::fs::set_permissions(&branch, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let branch_mode = |index: usize| {
+            std::fs::symlink_metadata(branch_path(index))
+                .map_or(0, |metadata| metadata.permissions().mode() & 0o777)
+        };
+        let repaired = || {
+            (0..width)
+                .filter(|&index| branch_mode(index) == 0o700)
+                .count()
+        };
+        let present = || {
+            (0..width)
+                .filter(|&index| branch_path(index).exists())
+                .count()
+        };
+
+        // The root consumes one entry slot, so the counted batch holds exactly
+        // `cap - 1` directories even though the tree is wider than the bound.
+        let cap = 8_usize;
+        assert_eq!(restore_owner_permissions_no_follow_bounded(&root, cap), cap);
+        assert_eq!(
+            repaired(),
+            cap - 1,
+            "every counted child must have owner permissions restored"
+        );
+
+        // Removing the repaired batch, as `remove_dir_all` does after each
+        // pass, lets the next bounded pass reach fresh entries. Repeated
+        // passes must keep repairing a positive batch instead of re-scanning
+        // a discarded one and making no progress.
+        let mut passes = 1_usize;
+        while present() > 0 {
+            for index in 0..width {
+                if branch_mode(index) == 0o700 {
+                    std::fs::remove_dir_all(branch_path(index)).unwrap();
+                }
+            }
+            if present() == 0 {
+                break;
+            }
+            assert!(
+                restore_owner_permissions_no_follow_bounded(&root, cap) > 0,
+                "a bounded retry must consume its entry budget"
+            );
+            assert!(
+                repaired() > 0,
+                "a bounded retry must repair the batch it counted"
+            );
+            passes += 1;
+            assert!(passes <= width, "bounded cleanup must converge");
+        }
+        assert!(passes >= 2, "the capped walk must need more than one pass");
         remove_session_tree(&root).unwrap();
         assert!(!root.exists());
     }
