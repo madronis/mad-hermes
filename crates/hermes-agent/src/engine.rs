@@ -31,6 +31,7 @@ use hermes_providers::types::{
     ChatRequest, ChatResponse, CompletionMetadata, LlmProvider, MockProvider, ProviderCompletion,
     StreamChunk, StreamUsageReceipt, ToolDefinition,
 };
+use hermes_providers::{RetryConfig, compute_backoff};
 use hermes_security::approval::{PreapprovedEnableOutcome, PreapprovedRegistry, SkippedReport};
 use hermes_security::{
     ApprovalDecision, ApprovalEngine, ConnectorApprovalLedger, ConnectorEffect,
@@ -74,6 +75,7 @@ use crate::observer::{ActiveTurnObservation, TurnExit, TurnObserver};
 use crate::plan::{PlanMode, PlanModeInterceptor};
 use crate::prompt;
 use crate::trajectory::TrajectoryWriter;
+use crate::turn_loop_errors::{OuterLoopError, handle_outer_loop_error, provider_handled_failure};
 use crate::turn_retry_receipt::{RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog};
 use crate::usage_anchor::{
     UsageAnchor, anchored_context_tokens, capture_usage_anchor, release_discarded_reply,
@@ -312,6 +314,40 @@ pub const MAX_MALFORMED_ARGUMENT_RECOVERY_ROUNDS: usize = 2;
 
 /// Maximum retries after consecutive blank stopped replies.
 pub const MAX_BLANK_STOP_RETRIES: usize = 2;
+
+/// Maximum escaped outer-loop errors per turn before the turn aborts.
+///
+/// Only raw transient errors that already exhausted the provider call's own
+/// recovery (see [`MAX_TRANSPORT_RECOVERY_ATTEMPTS`]) are counted here, so the
+/// cap stays small even with a large iteration budget. Permanent failures and
+/// failures the provider boundary already handled (see
+/// [`crate::turn_loop_errors::provider_handled_failure`]) never reach this
+/// budget: their verdict aborts the turn on the first escape.
+const MAX_OUTER_LOOP_ERRORS: usize = 8;
+
+/// Total attempts (initial plus retries) one completion may spend recovering a
+/// transport failure inside the provider-call boundary.
+///
+/// A retryable failure that emitted no stream output is re-issued up to this
+/// many times inside `complete_with_origin`, so a transient drop is repaired
+/// before outer turn-loop error handling ever sees it. Providers with their own
+/// retry machinery spend that budget first; this recovery backs them up. Only
+/// raw, unrecorded transport failures qualify: an attempt that recorded
+/// failures on the turn tracker, or an error naming a classified provider HTTP
+/// status, was already handled at the provider boundary and never spends this
+/// budget (see [`crate::turn_loop_errors::provider_handled_failure`]).
+const MAX_TRANSPORT_RECOVERY_ATTEMPTS: usize = 3;
+
+/// Bounded backoff between provider-internal transport recovery attempts.
+///
+/// Lighter than the transports' own retry ladder: an escaped retryable failure
+/// already spent the transport's backoff, so this only paces the backup
+/// re-issues that cover providers without internal retries.
+const TRANSPORT_RECOVERY_BACKOFF: RetryConfig = RetryConfig {
+    max_retries: MAX_TRANSPORT_RECOVERY_ATTEMPTS - 1,
+    base_delay_ms: 50,
+    max_delay_ms: 500,
+};
 
 /// Default maximum delegation nesting depth exposed to tool contexts.
 const DEFAULT_MAX_DELEGATION_DEPTH: usize = 3;
@@ -2942,6 +2978,8 @@ impl AIAgent {
         let mut malformed_argument_retries = 0_usize;
         let mut malformed_recovery_rounds = 0_usize;
         let mut blank_stop_retries = 0_usize;
+        let mut outer_loop_errors = 0_usize;
+        let outer_error_cap = MAX_OUTER_LOOP_ERRORS.min(max_iterations);
         let mut nudge_evaluated = false;
         let mut next_reply_segment = 2_u64;
         let mut turn_checkpoint: Option<CheckpointInfo> = None;
@@ -2983,9 +3021,9 @@ impl AIAgent {
             let completion_cancel = cancel.clone();
             // The completion builder stamps dispatch only after its final fit check.
             let stream_usage = Arc::new(Mutex::new(StreamUsageReceipt::new()));
-            let completion = match Self::await_with_cancel(
+            let completion = Self::await_with_cancel(
                 &mut cancel,
-                self.complete(
+                self.complete_with_origin(
                     session_id,
                     messages.clone(),
                     self.tool_definitions(),
@@ -2995,16 +3033,51 @@ impl AIAgent {
                 ),
             )
             .await
-            {
-                Ok(Ok(completion)) => completion,
-                Ok(Err(error)) | Err(error) => {
+            .map_err(OuterLoopError::from)
+            .and_then(std::convert::identity);
+            let completion = match completion {
+                Ok(completion) => completion,
+                Err(error) => {
                     // A stream that reported metered usage before failing is
-                    // billable even though no response was returned.
-                    if let Some(interrupted_usage) = take_stream_usage(&stream_usage) {
+                    // billable even though no response was returned, and a
+                    // billable partial attempt is never replayed: its failure
+                    // surfaces with the usage booked.
+                    let metered_partial = take_stream_usage(&stream_usage);
+                    if let Some(interrupted_usage) = metered_partial {
                         usage.add_assign(interrupted_usage);
                     }
+                    let verdict = handle_outer_loop_error(&error);
+                    outer_loop_errors = outer_loop_errors.saturating_add(1);
+                    // The verdict drives the outer turn loop: a transient
+                    // escaped provider failure re-enters the iteration while
+                    // the per-turn error budget and the iteration budget last;
+                    // every terminal or local verdict aborts immediately and
+                    // surfaces the classified error unchanged. The retry stays
+                    // inside the iteration budget so an error can never be
+                    // swallowed by a normal loop exit.
+                    if verdict.retryable()
+                        && metered_partial.is_none()
+                        && outer_loop_errors < outer_error_cap
+                        && iterations < max_iterations
+                    {
+                        had_error_recovery = true;
+                        tracing::debug!(
+                            session_id = %session_id,
+                            reason = verdict.reason(),
+                            attempt = outer_loop_errors,
+                            of = outer_error_cap,
+                            "outer turn-loop error classified; retrying the iteration"
+                        );
+                        continue;
+                    }
+                    tracing::warn!(
+                        session_id = %session_id,
+                        reason = verdict.reason(),
+                        attempt = outer_loop_errors,
+                        "outer turn-loop error aborted the turn"
+                    );
                     self.persist_turn_usage(session_id, session.usage, usage)?;
-                    return Err(error);
+                    return Err(error.into_error());
                 }
             };
             // A model response returned, so every steer the request carried was read.
@@ -4905,6 +4978,120 @@ impl AIAgent {
         turn_fast_retry: Option<Arc<TurnFastRetryState>>,
         stream_usage: Arc<Mutex<StreamUsageReceipt>>,
     ) -> HermesResult<ProviderCompletion> {
+        self.complete_with_origin(
+            session_id,
+            messages,
+            tools,
+            cancel,
+            turn_fast_retry,
+            stream_usage,
+        )
+        .await
+        .map_err(OuterLoopError::into_error)
+    }
+
+    /// Issue one provider request, recovering raw transient transport failures.
+    ///
+    /// This is the provider call's own recovery boundary: a retryable failure
+    /// whose attempt delivered nothing on the stream is re-issued up to
+    /// [`MAX_TRANSPORT_RECOVERY_ATTEMPTS`] times inside this call, so a
+    /// transient transport drop is repaired before outer turn-loop error
+    /// handling ever sees it. Only a raw, unrecorded transport failure
+    /// qualifies: an attempt that recorded failures on the turn tracker, or an
+    /// error naming a classified provider HTTP status, was already handled by
+    /// the provider's own retry machinery and is never re-issued here (see
+    /// [`crate::turn_loop_errors::provider_handled_failure`]). Each attempt
+    /// owns its stream channel, and the forwarder is fully drained before the
+    /// retry decision, so an attempt that already delivered (or metered)
+    /// anything - or that the provider merely started streaming frames to,
+    /// even empty ones - is never replayed.
+    async fn complete_with_transport_recovery(
+        &self,
+        session_id: &SessionId,
+        request: &ChatRequest,
+        cancel: &mut watch::Receiver<bool>,
+        saw_stream_output: &Arc<AtomicBool>,
+        saw_any_stream_frame: &Arc<AtomicBool>,
+        stream_usage: &Arc<Mutex<StreamUsageReceipt>>,
+    ) -> HermesResult<ProviderCompletion> {
+        let mut recovery_attempt = 1_usize;
+        loop {
+            let (sender, receiver) = mpsc::channel::<StreamChunk>(128);
+            let forwarder = spawn_stream_forwarder(
+                self.clone(),
+                session_id.clone(),
+                receiver,
+                Arc::clone(saw_stream_output),
+                Arc::clone(saw_any_stream_frame),
+                Arc::clone(stream_usage),
+            );
+            let provider_turn = current_provider_turn();
+            let attempt_revision = provider_turn
+                .as_ref()
+                .map_or(0, ProviderTurnTracker::failure_revision);
+            let attempt = self
+                .provider
+                .complete_with_cancellation_metadata(request, Some(sender), cancel.clone())
+                .await;
+            let forward_result = forwarder.await;
+            if let Err(error) = &forward_result {
+                tracing::warn!(error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())), "stream forwarding task failed");
+            }
+            // A forwarding failure leaves emission unknown: fail closed and
+            // never replay the attempt.
+            let emitted_any = forward_result.unwrap_or(true);
+            match attempt {
+                Ok(completion) => return Ok(completion),
+                Err(error) => {
+                    let retry_transport = recovery_attempt < MAX_TRANSPORT_RECOVERY_ATTEMPTS
+                        && !emitted_any
+                        && !saw_any_stream_frame.load(Ordering::Relaxed)
+                        && !*cancel.borrow()
+                        && !provider_handled_failure(
+                            &error,
+                            provider_turn.as_ref(),
+                            attempt_revision,
+                        )
+                        && ProviderFailureClass::from_agent_error(&error)
+                            .is_some_and(ProviderFailureClass::is_retryable);
+                    if !retry_transport {
+                        return Err(error);
+                    }
+                    recovery_attempt = recovery_attempt.saturating_add(1);
+                    tracing::warn!(
+                        provider = %self.provider.name(),
+                        attempt = recovery_attempt,
+                        of = MAX_TRANSPORT_RECOVERY_ATTEMPTS,
+                        "provider-internal transport recovery retrying the completion"
+                    );
+                    Self::wait_transport_recovery_backoff(cancel, recovery_attempt).await;
+                    if *cancel.borrow() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue one provider request, retaining the origin of every escaped error.
+    ///
+    /// Errors keep the origin the outer turn loop needs to retry correctly: a
+    /// raw transient transport failure escapes as a retryable API error, a
+    /// failure the provider boundary already handled escapes marked so the
+    /// loop stops after that single classified attempt, local response
+    /// validation stays a deterministic local error, and an interrupted or
+    /// refused stream - or a stream the provider merely started, even with no
+    /// visible output yet - always terminates the turn without a replay.
+    #[allow(clippy::needless_pass_by_value)]
+    async fn complete_with_origin(
+        &self,
+        session_id: &SessionId,
+        messages: Vec<Message>,
+        tools: Vec<ToolDefinition>,
+        mut cancel: watch::Receiver<bool>,
+        turn_fast_retry: Option<Arc<TurnFastRetryState>>,
+        stream_usage: Arc<Mutex<StreamUsageReceipt>>,
+    ) -> Result<ProviderCompletion, OuterLoopError> {
         let model = self.current_model();
         let service_tier = self.configured_service_tier();
         let messages = model_context_messages(messages);
@@ -4931,52 +5118,8 @@ impl AIAgent {
             watched_turn_fast_retry: turn_fast_retry,
         };
         self.ensure_request_sendable(session_id, &request)?;
-        let (sender, mut receiver) = mpsc::channel::<StreamChunk>(128);
-        let agent = self.clone();
-        let target_session = session_id.clone();
         let saw_stream_output = Arc::new(AtomicBool::new(false));
-        let chunk_flag = Arc::clone(&saw_stream_output);
-        let stream_usage_holder = Arc::clone(&stream_usage);
-        let forwarder = tokio::spawn(async move {
-            while let Some(chunk) = receiver.recv().await {
-                match chunk {
-                    StreamChunk::TextDelta(delta) => {
-                        if !delta.is_empty() {
-                            chunk_flag.store(true, Ordering::Relaxed);
-                        }
-                        agent.emit_for_session(&target_session, AgentEvent::TextDelta { delta });
-                    }
-                    StreamChunk::ReasoningDelta(delta) => {
-                        if !delta.is_empty() {
-                            chunk_flag.store(true, Ordering::Relaxed);
-                        }
-                        agent.emit_for_session(
-                            &target_session,
-                            AgentEvent::ReasoningDelta { delta },
-                        );
-                    }
-                    StreamChunk::ToolCallDelta {
-                        id,
-                        name,
-                        arguments_delta,
-                        ..
-                    } => {
-                        if id.as_deref().is_some_and(|s| !s.is_empty())
-                            || name.as_deref().is_some_and(|s| !s.is_empty())
-                            || !arguments_delta.is_empty()
-                        {
-                            chunk_flag.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    StreamChunk::Usage(reported) => {
-                        // Hold the latest cumulative report before the turn can
-                        // fail, so an interrupted stream stays billable.
-                        observe_stream_usage(&stream_usage_holder, reported);
-                    }
-                    StreamChunk::Done { .. } => {}
-                }
-            }
-        });
+        let saw_any_stream_frame = Arc::new(AtomicBool::new(false));
 
         let provider_turn = current_provider_turn();
         let failure_revision = provider_turn
@@ -4986,17 +5129,33 @@ impl AIAgent {
             tracker.set_terminal_failure(None);
         }
         let result = self
-            .provider
-            .complete_with_cancellation_metadata(&request, Some(sender), cancel)
-            .await;
+            .complete_with_transport_recovery(
+                session_id,
+                &request,
+                &mut cancel,
+                &saw_stream_output,
+                &saw_any_stream_frame,
+                &stream_usage,
+            )
+            .await
+            .map_err(|error| {
+                // A failure the provider boundary already handled spent the
+                // provider's own retry budget: the call recorded attempts on
+                // the turn tracker, or the error names a classified provider
+                // HTTP status. The outer turn loop must not re-run that call,
+                // so the provider-handled origin keeps the verdict terminal
+                // and the classified error surfaces after a single attempt.
+                if provider_handled_failure(&error, provider_turn.as_ref(), failure_revision) {
+                    OuterLoopError::provider_handled(error)
+                } else {
+                    OuterLoopError::api(error)
+                }
+            });
         if result.is_ok() {
             // The request reached the provider, so the pixels it carried are
             // model-visible: record every pending screenshot delivery ticket
             // so the next identical capture is omitted instead of re-sent.
             self.confirm_delivered_screenshots(session_id, &request.messages);
-        }
-        if let Err(error) = forwarder.await {
-            tracing::warn!(error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())), "stream forwarding task failed");
         }
         let result = result.and_then(|completion| {
             if let Err(error) =
@@ -5004,7 +5163,7 @@ impl AIAgent {
             {
                 // A rejected completion was still metered by the provider.
                 observe_stream_usage(&stream_usage, completion.response.usage);
-                return Err(error);
+                return Err(OuterLoopError::session_turn(error));
             }
             Ok(completion)
         });
@@ -5026,12 +5185,13 @@ impl AIAgent {
                 let failure = tracker.latest_failure();
                 tracker.set_terminal_failure(failure);
             }
-            return Err(HermesError::Provider(
+            return Err(OuterLoopError::api(HermesError::Provider(
                 CONTENT_POLICY_REFUSAL_ERROR.to_owned(),
-            ));
+            ))
+            .into_terminal());
         }
         if let Err(error) = &result
-            && let Some(failure_class) = ProviderFailureClass::from_agent_error(error)
+            && let Some(failure_class) = ProviderFailureClass::from_agent_error(error.error())
             && let Some(tracker) = &provider_turn
         {
             if tracker.failure_revision() == failure_revision
@@ -5046,6 +5206,16 @@ impl AIAgent {
         }
         if result.is_err() && saw_stream_output.load(Ordering::Relaxed) {
             self.persist_interrupted_stream(session_id)?;
+            return result.map_err(OuterLoopError::into_terminal);
+        }
+        // Any frame the provider already put on the wire - even an empty
+        // incremental call fragment - proves it started serving this request,
+        // so the outer turn loop must never replay the attempt. Visible output
+        // alone earns the interrupted-stream marker above: a stream cut
+        // before any visible content stays unrecorded while still being
+        // non-replayable.
+        if result.is_err() && saw_any_stream_frame.load(Ordering::Relaxed) {
+            return result.map_err(OuterLoopError::into_terminal);
         }
         result
     }
@@ -6253,6 +6423,41 @@ impl AIAgent {
     /// Build the stable cancellation error used by all turn phases.
     fn cancelled_error() -> HermesError {
         HermesError::Cancelled("agent turn cancelled by user".to_owned())
+    }
+
+    /// Wait the bounded provider-internal recovery backoff for one attempt.
+    ///
+    /// The wait returns early when cancellation is requested; a dropped watch
+    /// sender that never signalled is treated as "cancellation unavailable"
+    /// and the delay simply elapses.
+    async fn wait_transport_recovery_backoff(
+        cancel: &mut watch::Receiver<bool>,
+        recovery_attempt: usize,
+    ) {
+        let delay = compute_backoff(
+            &TRANSPORT_RECOVERY_BACKOFF,
+            recovery_attempt.saturating_sub(1),
+        );
+        let deadline = tokio::time::Instant::now() + delay;
+        loop {
+            if *cancel.borrow() {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(remaining) => return,
+                changed = cancel.changed() => {
+                    if changed.is_err() {
+                        // The watch sender is gone: no cancellation can arrive.
+                        tokio::time::sleep(remaining).await;
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     /// Await `future` while honoring a cancellation watch channel.
@@ -7503,6 +7708,69 @@ fn take_stream_usage(stream_usage: &Arc<Mutex<StreamUsageReceipt>>) -> Option<To
     receipt.take()
 }
 
+/// Spawn the stream chunk forwarder for one provider attempt.
+///
+/// Each provider-internal recovery attempt owns its channel; the forwarder
+/// drains it completely and reports whether any chunk was received before the
+/// retry decision is taken, so the emitted-output check can never race an
+/// in-flight chunk and a stream that already delivered (or metered) anything
+/// is never replayed. Two shared flags outlive the forwarder:
+/// `saw_stream_output` records non-empty visible output, the only signal
+/// that earns an interrupted-stream transcript marker, while
+/// `saw_any_stream_frame` records that the provider started streaming at
+/// all - even an empty incremental call fragment proves the attempt reached
+/// the wire and must never be re-issued.
+fn spawn_stream_forwarder(
+    agent: AIAgent,
+    session_id: SessionId,
+    mut receiver: mpsc::Receiver<StreamChunk>,
+    saw_stream_output: Arc<AtomicBool>,
+    saw_any_stream_frame: Arc<AtomicBool>,
+    stream_usage: Arc<Mutex<StreamUsageReceipt>>,
+) -> tokio::task::JoinHandle<bool> {
+    tokio::spawn(async move {
+        let mut emitted_any = false;
+        while let Some(chunk) = receiver.recv().await {
+            emitted_any = true;
+            saw_any_stream_frame.store(true, Ordering::Relaxed);
+            match chunk {
+                StreamChunk::TextDelta(delta) => {
+                    if !delta.is_empty() {
+                        saw_stream_output.store(true, Ordering::Relaxed);
+                    }
+                    agent.emit_for_session(&session_id, AgentEvent::TextDelta { delta });
+                }
+                StreamChunk::ReasoningDelta(delta) => {
+                    if !delta.is_empty() {
+                        saw_stream_output.store(true, Ordering::Relaxed);
+                    }
+                    agent.emit_for_session(&session_id, AgentEvent::ReasoningDelta { delta });
+                }
+                StreamChunk::ToolCallDelta {
+                    id,
+                    name,
+                    arguments_delta,
+                    ..
+                } => {
+                    if id.as_deref().is_some_and(|s| !s.is_empty())
+                        || name.as_deref().is_some_and(|s| !s.is_empty())
+                        || !arguments_delta.is_empty()
+                    {
+                        saw_stream_output.store(true, Ordering::Relaxed);
+                    }
+                }
+                StreamChunk::Usage(reported) => {
+                    // Hold the latest cumulative report before the turn can
+                    // fail, so an interrupted stream stays billable.
+                    observe_stream_usage(&stream_usage, reported);
+                }
+                StreamChunk::Done { .. } => {}
+            }
+        }
+        emitted_any
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -7511,9 +7779,14 @@ mod tests {
 
     use crate::{DeferredRoute, SteerTicket, is_request_deferred_error};
     use hermes_core::{
-        ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult, Message, Role,
-        STEER_DISPLAY_KIND, SecretScope, SessionId, TokenUsage,
+        ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult,
+        INTERRUPTED_STREAM_DISPLAY_KIND, Message, Role, STEER_DISPLAY_KIND, SecretScope, SessionId,
+        TokenUsage,
     };
+    use hermes_providers::diagnostics::{
+        ProviderFailureClass, ProviderTurnTracker, current_provider_turn,
+    };
+    use hermes_providers::router::ProviderRoute;
     use hermes_providers::types::{
         ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, MockProvider,
         ProviderCompletion, StreamChunk, StreamUsageReceipt,
@@ -13493,6 +13766,470 @@ mod tests {
             finish_reason: "stop".to_owned(),
             model: "mock-model".to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn session_turn_validation_bug_does_not_burn_provider_retries() {
+        let calls = (0..=MAX_TOOL_CALLS_PER_RESPONSE)
+            .map(|index| ToolCall {
+                id: format!("call-{index}"),
+                name: "noop".to_owned(),
+                arguments: serde_json::json!({}),
+            })
+            .collect();
+        let invalid_turn = ChatResponse {
+            message: Message::assistant("", None, calls),
+            usage: TokenUsage::default(),
+            finish_reason: "tool_calls".to_owned(),
+            model: "mock-model".to_owned(),
+        };
+        let (agent, provider, _directory) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![invalid_turn, stop_response()],
+        );
+        let session = agent.new_session("local-turn-bug", "cli").unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, HermesError::Protocol(_)), "{error}");
+        assert_eq!(provider.recorded_requests().len(), 1);
+    }
+
+    /// Fails the first `failures` attempts with a transient transport drop,
+    /// then answers with a completed response.
+    struct RecoveringTransportProvider {
+        failures: usize,
+        attempts: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RecoveringTransportProvider {
+        fn name(&self) -> &'static str {
+            "recovering-transport"
+        }
+
+        async fn complete(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt <= self.failures {
+                return Err(HermesError::Provider("transient transport drop".to_owned()));
+            }
+            Ok(stop_response())
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_internal_transport_recovery_skips_outer_error_handling() {
+        let provider = Arc::new(RecoveringTransportProvider {
+            failures: 2,
+            attempts: AtomicUsize::new(0),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider.clone());
+        let session = agent.new_session("transport-recovery", "cli").unwrap();
+
+        // A one-iteration budget makes an outer-loop retry impossible: the
+        // only way this turn can spend three provider attempts and still
+        // answer is provider-internal recovery that never lets the failure
+        // escape to outer error handling.
+        let outcome = agent
+            .run_turn_with_limit(&session.id, "hello", watch::channel(false).1, 1, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.final_response, "done");
+        assert_eq!(provider.attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn outer_loop_retries_transient_errors_once_recovery_budget_is_spent() {
+        // More transient failures than one provider-internal recovery budget:
+        // the first iteration exhausts its attempts, the escaped error earns
+        // an outer-loop retry verdict, and the second iteration recovers.
+        let provider = Arc::new(RecoveringTransportProvider {
+            failures: 5,
+            attempts: AtomicUsize::new(0),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider.clone());
+        let session = agent.new_session("outer-retry", "cli").unwrap();
+
+        let outcome = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.final_response, "done");
+        assert_eq!(provider.attempts.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn outer_loop_error_budget_bounds_transient_failures_and_surfaces_the_error() {
+        let provider = Arc::new(RecoveringTransportProvider {
+            failures: usize::MAX,
+            attempts: AtomicUsize::new(0),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider.clone());
+        let session = agent.new_session("outer-budget", "cli").unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, HermesError::Provider(message) if message == "transient transport drop"),
+            "{error}"
+        );
+        assert_eq!(
+            provider.attempts.load(Ordering::SeqCst),
+            super::MAX_TRANSPORT_RECOVERY_ATTEMPTS * super::MAX_OUTER_LOOP_ERRORS
+        );
+    }
+
+    /// Records several rate-limit attempts on the turn tracker per call, the
+    /// way production providers record their own internal retries, then fails.
+    struct ExhaustedRateLimitProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ExhaustedRateLimitProvider {
+        fn name(&self) -> &'static str {
+            "exhausted-rate-limit"
+        }
+
+        async fn complete(
+            &self,
+            request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let tracker = current_provider_turn().expect("agent must install the turn tracker");
+            let route = ProviderRoute::new("exhausted-rate-limit", &request.model);
+            for _ in 0..3 {
+                tracker.record_failure(&route, ProviderFailureClass::RateLimit, None);
+            }
+            Err(HermesError::Provider(
+                "HTTP 429: internal retry budget exhausted".to_owned(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_provider_retries_are_never_amplified_by_recovery_or_outer_loop() {
+        let provider = Arc::new(ExhaustedRateLimitProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider.clone());
+        let session = agent.new_session("exhausted-provider", "cli").unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, HermesError::Provider(message) if message.contains("internal retry budget exhausted")),
+            "{error}"
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Returns a single classified overload failure without recording it, the
+    /// way an unrecording custom provider surfaces a provider HTTP response.
+    struct OnceOverloadedProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for OnceOverloadedProvider {
+        fn name(&self) -> &'static str {
+            "once-overloaded"
+        }
+
+        async fn complete(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(HermesError::Provider(
+                "HTTP 503: scripted overload".to_owned(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn classified_provider_http_failure_is_surfaced_after_a_single_call() {
+        let provider = Arc::new(OnceOverloadedProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider.clone());
+        let session = agent.new_session("once-overloaded", "cli").unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, HermesError::Provider(message) if message == "HTTP 503: scripted overload"),
+            "{error}"
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Records one stale transient failure per call, then returns its single
+    /// scripted terminal error: a re-invocation would exhaust the script.
+    struct StaleTransientThenTerminalProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for StaleTransientThenTerminalProvider {
+        fn name(&self) -> &'static str {
+            "stale-transient-terminal"
+        }
+
+        async fn complete(
+            &self,
+            request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let tracker = current_provider_turn().expect("agent must install the turn tracker");
+            let route = ProviderRoute::new("stale-transient-terminal", &request.model);
+            tracker.record_failure(&route, ProviderFailureClass::RateLimit, None);
+            Err(HermesError::Timeout("request timed out".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_call_that_recorded_a_stale_transient_failure_is_never_reissued() {
+        let provider = Arc::new(StaleTransientThenTerminalProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider.clone());
+        let session = agent.new_session("stale-transient", "cli").unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, HermesError::Timeout(_)), "{error}");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn permanent_provider_errors_abort_without_any_retry() {
+        struct AuthRejectedProvider {
+            attempts: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl LlmProvider for AuthRejectedProvider {
+            fn name(&self) -> &'static str {
+                "auth-rejected"
+            }
+            async fn complete(
+                &self,
+                _request: &ChatRequest,
+                _stream_tx: Option<ChunkSender>,
+            ) -> HermesResult<ChatResponse> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                Err(HermesError::Provider(
+                    "HTTP 401: authentication failed".to_owned(),
+                ))
+            }
+        }
+        let provider = Arc::new(AuthRejectedProvider {
+            attempts: AtomicUsize::new(0),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider.clone());
+        let session = agent.new_session("auth-rejected", "cli").unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, HermesError::Provider(message) if message.contains("HTTP 401")),
+            "{error}"
+        );
+        assert_eq!(provider.attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_provider_errors_are_never_retried() {
+        struct CancelledProvider {
+            attempts: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl LlmProvider for CancelledProvider {
+            fn name(&self) -> &'static str {
+                "cancelled-transport"
+            }
+            async fn complete(
+                &self,
+                _request: &ChatRequest,
+                _stream_tx: Option<ChunkSender>,
+            ) -> HermesResult<ChatResponse> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                Err(HermesError::Cancelled("stop requested".to_owned()))
+            }
+        }
+        let provider = Arc::new(CancelledProvider {
+            attempts: AtomicUsize::new(0),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider.clone());
+        let session = agent.new_session("cancelled-provider", "cli").unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, HermesError::Cancelled(_)), "{error}");
+        assert_eq!(provider.attempts.load(Ordering::SeqCst), 1);
+    }
+
+    /// Fails every call with a fixed deterministic error and captures the
+    /// installed turn tracker, so the test can prove both the call count and
+    /// that no failure was ever recorded on the tracker.
+    struct DeterministicErrorProvider {
+        error: fn() -> HermesError,
+        calls: AtomicUsize,
+        tracker: Mutex<Option<ProviderTurnTracker>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for DeterministicErrorProvider {
+        fn name(&self) -> &'static str {
+            "deterministic-error"
+        }
+
+        async fn complete(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(tracker) = current_provider_turn() {
+                *self.tracker.lock().unwrap() = Some(tracker);
+            }
+            Err((self.error)())
+        }
+    }
+
+    #[tokio::test]
+    async fn deterministic_local_api_errors_stop_after_a_single_provider_call() {
+        let errors: [fn() -> HermesError; 2] = [
+            || HermesError::Security("security boundary refused the provider target".to_owned()),
+            || HermesError::Validation("request failed local validation".to_owned()),
+        ];
+        for build_error in errors {
+            let provider = Arc::new(DeterministicErrorProvider {
+                error: build_error,
+                calls: AtomicUsize::new(0),
+                tracker: Mutex::new(None),
+            });
+            let (agent, _directory) = agent_with_provider_handle(provider.clone());
+            let session = agent
+                .new_session("deterministic-local-error", "cli")
+                .unwrap();
+
+            let surfaced = agent
+                .run_turn(&session.id, "hello", watch::channel(false).1)
+                .await
+                .unwrap_err();
+
+            assert_eq!(surfaced.to_string(), build_error().to_string());
+            // Zero retries: an unclassified deterministic error stops the turn
+            // on the first provider call.
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            // The unclassified error never touched the turn tracker.
+            let tracker = provider
+                .tracker
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("agent must install the turn tracker");
+            assert_eq!(tracker.failure_revision(), 0);
+            assert!(tracker.latest_failure().is_none());
+        }
+    }
+
+    /// Sends one empty incremental call fragment, then fails the request with
+    /// a raw transient transport error: the provider already started serving
+    /// this request on the wire.
+    struct EmptyFrameThenDropProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for EmptyFrameThenDropProvider {
+        fn name(&self) -> &'static str {
+            "empty-frame-drop"
+        }
+
+        async fn complete(
+            &self,
+            _request: &ChatRequest,
+            stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = stream_tx {
+                let _ = tx
+                    .send(StreamChunk::ToolCallDelta {
+                        index: 0,
+                        id: None,
+                        name: None,
+                        arguments_delta: String::new(),
+                    })
+                    .await;
+            }
+            Err(HermesError::Provider(
+                "stream connection dropped after an empty fragment".to_owned(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_started_on_the_wire_is_never_replayed() {
+        let provider = Arc::new(EmptyFrameThenDropProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider.clone());
+        let session = agent.new_session("empty-frame-drop", "cli").unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, HermesError::Provider(message) if message.contains("empty fragment")),
+            "{error}"
+        );
+        // Neither the provider-internal transport recovery nor the outer
+        // turn loop may re-issue a request the provider started streaming.
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        // No visible output arrived, so no interrupted-stream marker was
+        // recorded: the failed attempt left only the user turn in storage.
+        let messages = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(messages[1].role, Role::User);
+        assert!(messages.iter().all(|message| {
+            message.display_kind.as_deref() != Some(INTERRUPTED_STREAM_DISPLAY_KIND)
+        }));
     }
 
     /// Emits one metered usage report, then fails or returns a matching response.

@@ -7,6 +7,9 @@
 //! - writes the snippet to a fresh per-session directory and invokes the
 //!   language interpreter through argv only, never through `sh -c` string
 //!   concatenation;
+//! - launches the interpreter under the configured agent-job CPU priority
+//!   (`nice -n <level> --` on Unix, honoring `HERMES_AGENT_JOB_NICE`), so
+//!   untrusted snippet work cannot starve the agent's own processes;
 //! - gates execution on interpreter availability: a language whose
 //!   interpreter does not resolve to an executable regular file on the
 //!   effective `PATH` (an injected search list when the kernel was built
@@ -98,7 +101,8 @@ use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{HermesError, HermesResult, SecretScope};
 use hermes_security::Redactor;
 use hermes_terminal::{
-    build_clean_env, capture_bounded, kill_optional_process_group, wait_and_cleanup_group,
+    agent_job_priority_argv, build_clean_env, capture_bounded, kill_optional_process_group,
+    wait_and_cleanup_group,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -1492,6 +1496,20 @@ fn validate_snippet_file_name(file_name: &str) -> HermesResult<()> {
     Ok(())
 }
 
+/// Build the child [`Command`] from one full argv.
+///
+/// The first element names the program to spawn and the rest become its
+/// arguments verbatim. An empty argv is a caller bug and fails closed with a
+/// validation error instead of panicking.
+fn argv_command(argv: &[OsString]) -> HermesResult<Command> {
+    let (program, arguments) = argv
+        .split_first()
+        .ok_or_else(|| HermesError::Validation("child argv must not be empty".to_owned()))?;
+    let mut command = Command::new(program);
+    command.args(arguments);
+    Ok(command)
+}
+
 /// Build the interpreter [`Command`] with a cleaned environment, piped I/O, and
 /// (on Unix) its own process group so timeouts and cancellations can terminate
 /// grandchildren.
@@ -1510,6 +1528,12 @@ fn validate_snippet_file_name(file_name: &str) -> HermesResult<()> {
 /// wrapper from [`build_bwrap_args_and_bound_tmp_dirs`] and the working
 /// directory is taken from the wrapper's `--chdir /work` inside the sandbox. Building the
 /// wrapper fails closed when the session directory cannot be canonicalized.
+///
+/// Both launch branches run under the configured agent-job CPU priority (see
+/// [`hermes_terminal::agent_job_priority_argv`]): on Unix the child launches
+/// through `nice -n <level> --`, so untrusted snippet work cannot starve the
+/// agent's own processes, and the priority wrapper never changes how the
+/// child's argv is constructed.
 fn build_interpreter_command(
     language: CodeLanguage,
     file_name: &str,
@@ -1533,14 +1557,13 @@ fn build_interpreter_command(
             &executable,
             file_name,
         )?;
-        let mut command = Command::new(&spec.binary);
-        for arg in args {
-            command.arg(arg);
-        }
-        (command, bound_tmp_dirs)
+        let command_argv = agent_job_priority_argv(spec.binary.as_os_str().to_owned(), args);
+        (argv_command(&command_argv)?, bound_tmp_dirs)
     } else {
-        let mut command = Command::new(&executable);
-        command.arg(file_name).current_dir(session_dir);
+        let argv =
+            agent_job_priority_argv(executable.into_os_string(), vec![OsString::from(file_name)]);
+        let mut command = argv_command(&argv)?;
+        command.current_dir(session_dir);
         (command, Vec::new())
     };
     command
@@ -3410,7 +3433,24 @@ mod tests {
         .unwrap();
         let resolved = normalized_absolute_path(&bin.join("sh")).unwrap();
         assert!(resolved.is_absolute());
-        assert_eq!(command.as_std().get_program(), resolved.as_os_str());
+        // The interpreter stays the verbatim payload after the priority
+        // wrapper's `--` separator.
+        let program = command.as_std().get_program();
+        assert_eq!(
+            Path::new(program).file_name(),
+            Some(OsStr::new("nice")),
+            "interpreter must launch under the priority wrapper: {program:?}"
+        );
+        let arguments: Vec<OsString> = command.as_std().get_args().map(OsString::from).collect();
+        let separator = arguments
+            .iter()
+            .position(|argument| argument == "--")
+            .unwrap();
+        assert_eq!(arguments[separator + 1].as_os_str(), resolved.as_os_str());
+        assert_eq!(
+            arguments[separator + 2].as_os_str(),
+            OsStr::new("snippet.sh")
+        );
 
         let unnormalizable = Path::new("/..")
             .join(directory.path().strip_prefix("/").unwrap())
@@ -3431,6 +3471,93 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, HermesError::Validation(_)), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interpreter_command_applies_the_agent_job_priority_lowering() {
+        let directory = tempdir().unwrap();
+        let bin = directory.path().join("bin");
+        let session = directory.path().join("session");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&session).unwrap();
+        write_interpreter_stub(&bin.join("sh"), 0o755);
+        let path_value = std::env::join_paths([bin.as_os_str()]).unwrap();
+
+        let command = build_interpreter_command(
+            CodeLanguage::Sh,
+            "snippet.sh",
+            &session,
+            &BTreeMap::new(),
+            Some(path_value.as_os_str()),
+            false,
+            None,
+        )
+        .unwrap();
+        let resolved = normalized_absolute_path(&bin.join("sh")).unwrap();
+
+        // The child launches through a resolved `nice` with the configured
+        // level, and the `--` separator keeps the interpreter argv verbatim.
+        let program = command.as_std().get_program();
+        assert_eq!(
+            Path::new(program).file_name(),
+            Some(OsStr::new("nice")),
+            "child must launch through nice: {program:?}"
+        );
+        let arguments: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(arguments.first().map(String::as_str), Some("-n"));
+        let level: u8 = arguments
+            .get(1)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            (1..=19).contains(&level),
+            "unexpected nice level: {arguments:?}"
+        );
+        assert_eq!(arguments.get(2).map(String::as_str), Some("--"));
+        assert_eq!(arguments.get(3).map(String::as_str), resolved.to_str());
+        assert_eq!(arguments.get(4).map(String::as_str), Some("snippet.sh"));
+
+        // The OS-level sandbox branch wraps the same way: `bwrap` itself runs
+        // under the priority wrapper, and the interpreter argv follows the
+        // wrapper's `--` separator unchanged.
+        let sandboxed = build_interpreter_command(
+            CodeLanguage::Sh,
+            "snippet.sh",
+            &session,
+            &BTreeMap::new(),
+            Some(path_value.as_os_str()),
+            false,
+            Some(&SandboxSpec {
+                binary: PathBuf::from("bwrap"),
+                allow_network: false,
+            }),
+        )
+        .unwrap();
+        let program = sandboxed.as_std().get_program();
+        assert_eq!(
+            Path::new(program).file_name(),
+            Some(OsStr::new("nice")),
+            "sandbox wrapper must launch through nice: {program:?}"
+        );
+        let arguments: Vec<String> = sandboxed
+            .as_std()
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        let separator = arguments
+            .iter()
+            .position(|argument| argument == "--")
+            .unwrap();
+        assert_eq!(
+            arguments.get(separator + 1).map(String::as_str),
+            Some("bwrap")
+        );
+        assert!(arguments.iter().any(|argument| argument == "snippet.sh"));
     }
 
     #[cfg(unix)]

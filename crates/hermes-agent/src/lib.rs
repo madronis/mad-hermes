@@ -22,6 +22,7 @@ pub mod prompt;
 pub mod receipts;
 pub mod stream_fence;
 pub mod trajectory;
+mod turn_loop_errors;
 pub mod turn_policy;
 pub mod turn_retry_receipt;
 pub mod usage_anchor;

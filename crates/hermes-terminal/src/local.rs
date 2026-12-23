@@ -177,9 +177,9 @@ impl TerminalBackend for LocalTerminal {
 
     async fn execute(&self, req: &ExecRequest) -> HermesResult<ExecOutput> {
         #[cfg(not(windows))]
-        let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), req.command.clone()];
+        let argv = crate::agent_job::shell_command_argv("/bin/sh".to_owned(), &req.command);
         #[cfg(windows)]
-        let argv = vec!["sh".to_owned(), "-c".to_owned(), req.command.clone()];
+        let argv = crate::agent_job::shell_command_argv("sh".to_owned(), &req.command);
         // Enforce the per-worker memory bound where the worker starts: on
         // Linux, when a systemd user manager is reachable, the argv below is
         // prefixed with a `systemd-run --user --scope` wrapper carrying

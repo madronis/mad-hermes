@@ -9,6 +9,7 @@
 use hermes_security::boundary::Knowledge;
 
 pub mod adapters;
+mod agent_job;
 pub mod background;
 pub mod bounded;
 pub mod docker;
@@ -26,6 +27,7 @@ pub use adapters::{
     DockerTerminal, KubernetesTerminal, MAX_DOCKER_MEMORY_MB, MAX_DOCKER_PIDS_LIMIT,
     MIN_DOCKER_MEMORY_MB, MIN_DOCKER_PIDS_LIMIT, SshTerminal, backend_from_config,
 };
+pub use agent_job::agent_job_priority_argv;
 pub use background::{BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS};
 pub use bounded::{
     TRUNCATION_MARKER, build_clean_env, capture_bounded, capture_bounded_redacted,

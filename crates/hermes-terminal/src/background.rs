@@ -2395,7 +2395,7 @@ fn background_spawn_argv_with_shell(
     shell: String,
     wrapper_argv: Option<&[String]>,
 ) -> Vec<String> {
-    let payload = vec![shell.clone(), "-c".to_owned(), command.to_owned()];
+    let payload = crate::agent_job::shell_command_argv(shell.clone(), command);
     match wrapper_argv {
         Some(prefix) => {
             let mut relay = scope_payload_argv(&payload);
@@ -2716,14 +2716,15 @@ mod tests {
         let expected_shell = super::trusted_shell_program().unwrap();
         assert_eq!(relayed[0], expected_shell);
         assert_eq!(relayed[3], "sh");
-        assert_eq!(relayed[4], expected_shell);
+        let payload = &relayed[relayed.len() - 3..];
+        assert_eq!(payload[0], expected_shell);
         assert!(
-            std::path::Path::new(&relayed[4]).is_absolute(),
+            std::path::Path::new(&payload[0]).is_absolute(),
             "payload shell {} is not an absolute path",
-            relayed[4]
+            payload[0]
         );
-        assert_eq!(relayed[5], "-c");
-        assert_eq!(relayed[6], "printf worker-ran");
+        assert_eq!(payload[1], "-c");
+        assert_eq!(payload[2], "printf worker-ran");
 
         let fallback_argv = super::background_spawn_argv_with_shell(
             "printf worker-ran",
@@ -2732,7 +2733,7 @@ mod tests {
         );
         let fallback_relayed = &fallback_argv[wrapper.len()..];
         assert_eq!(fallback_relayed[0], "/usr/bin/sh");
-        assert_eq!(fallback_relayed[4], "/usr/bin/sh");
+        assert_eq!(fallback_relayed[fallback_relayed.len() - 3], "/usr/bin/sh");
     }
 
     /// The resolved shell must actually run a worker, and a runnable decoy

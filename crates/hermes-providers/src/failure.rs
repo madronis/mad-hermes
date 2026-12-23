@@ -141,6 +141,17 @@ impl ProviderFailureClass {
     }
 }
 
+/// Return whether a public agent error names a classified provider HTTP status.
+///
+/// Every transport wraps an unsuccessful HTTP response as `HTTP <status>: <body>`
+/// only after its own retry and classification machinery has run. Such an error
+/// has therefore already been handled at the provider boundary, and an outer
+/// retry loop must not re-issue the request on top of that spent budget.
+#[must_use]
+pub fn names_http_status(error: &HermesError) -> bool {
+    matches!(error, HermesError::Provider(message) if parse_http_status(message).is_some())
+}
+
 /// The four structured values exposed for one terminal provider failure.
 ///
 /// This type deliberately has no message, body, transcript, endpoint, or credential field.
@@ -1368,6 +1379,29 @@ mod tests {
         assert_eq!(parse_http_status("HTTP nope"), None);
         assert_eq!(parse_http_status("HTTP 4xx"), None);
         assert_eq!(parse_http_status("429 Too Many Requests: slow down"), None);
+    }
+
+    #[test]
+    fn http_status_predicate_names_only_status_carrying_provider_errors() {
+        for message in [
+            "HTTP 429 Too Many Requests: slow down",
+            "HTTP 503: overloaded",
+            "HTTP 401: authentication failed",
+        ] {
+            assert!(
+                names_http_status(&HermesError::Provider(message.to_owned())),
+                "{message}"
+            );
+        }
+        for error in [
+            HermesError::Provider("transient transport drop".to_owned()),
+            HermesError::Provider("request failed: connection reset".to_owned()),
+            HermesError::Protocol("broken stream".to_owned()),
+            HermesError::Timeout("request timed out".to_owned()),
+            HermesError::Cancelled("stop requested".to_owned()),
+        ] {
+            assert!(!names_http_status(&error), "{error}");
+        }
     }
 
     #[test]
