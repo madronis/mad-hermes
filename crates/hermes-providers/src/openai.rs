@@ -372,6 +372,7 @@ impl OpenAiCompatibleProvider {
         slept_for_429_cooldown: &mut bool,
         cooldown_threshold: Duration,
         excluded_keys: &[&str],
+        auth_excluded_keys: &[&str],
         cancel: Option<&watch::Receiver<bool>>,
     ) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
         let mut credential = rotated_credential
@@ -394,7 +395,12 @@ impl OpenAiCompatibleProvider {
                 .next_key_for_endpoint_excluding(&self.endpoint, excluded_keys);
         }
         if credential.is_none() && !excluded_keys.is_empty() {
-            credential = self.pool.next_key_for_endpoint(&self.endpoint);
+            // Fall back only across transiently failed keys. Authentication
+            // rejections remain excluded so a 401/403 key is never retried in
+            // this call merely because every other key also failed.
+            credential = self
+                .pool
+                .next_key_for_endpoint_excluding(&self.endpoint, auth_excluded_keys);
         }
         *slept_for_429_cooldown = false;
         if credential.is_none() && !self.pool.is_empty() {
@@ -482,10 +488,15 @@ impl OpenAiCompatibleProvider {
         let mut immediate_401_retry_used = false;
         let mut rotated_credential = None;
         let mut failed_credentials: Vec<zeroize::Zeroizing<String>> = Vec::new();
+        let mut auth_excluded_credentials: Vec<zeroize::Zeroizing<String>> = Vec::new();
         let mut slept_for_429_cooldown = false;
         loop {
             ensure_not_cancelled(cancel.as_ref())?;
             let excluded_keys = failed_credentials
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>();
+            let auth_excluded_keys = auth_excluded_credentials
                 .iter()
                 .map(|key| key.as_str())
                 .collect::<Vec<_>>();
@@ -495,6 +506,7 @@ impl OpenAiCompatibleProvider {
                     &mut slept_for_429_cooldown,
                     Duration::from_millis(5),
                     &excluded_keys,
+                    &auth_excluded_keys,
                     cancel.as_ref(),
                 )
                 .await?;
@@ -562,6 +574,7 @@ impl OpenAiCompatibleProvider {
                         );
                     }
                     if let Some(rejected) = credential {
+                        auth_excluded_credentials.push(rejected.clone());
                         failed_credentials.push(rejected);
                     }
                     tracing::info!(
@@ -598,6 +611,7 @@ impl OpenAiCompatibleProvider {
                     );
                 }
                 if let Some(key) = credential {
+                    auth_excluded_credentials.push(key.clone());
                     failed_credentials.push(key);
                 }
                 let excluded_keys = failed_credentials
@@ -3490,6 +3504,32 @@ mod tests {
         let keys = server.keys.lock().unwrap();
         assert_eq!(keys[0], "Bearer bad-key");
         assert_eq!(keys[1], "Bearer healthy-key");
+    }
+
+    #[tokio::test]
+    async fn forbidden_key_is_not_reselected_after_sibling_service_unavailable() {
+        let forbidden_key = ["sk", "-openai-", "forbidden-123"].concat();
+        let transient_key = ["sk", "-openai-", "transient-456"].concat();
+        let (server, base_url) = mock_pool(vec![
+            StatusCode::FORBIDDEN,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::OK,
+        ])
+        .await;
+        let provider = pool_provider_with_retry(
+            &base_url,
+            &[forbidden_key.as_str(), transient_key.as_str()],
+            2,
+            1,
+        );
+
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 3);
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(keys[0], format!("Bearer {forbidden_key}"));
+        assert_eq!(keys[1], format!("Bearer {transient_key}"));
+        assert_eq!(keys[2], format!("Bearer {transient_key}"));
     }
 
     #[tokio::test]

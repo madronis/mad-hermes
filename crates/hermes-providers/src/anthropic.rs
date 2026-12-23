@@ -63,6 +63,10 @@ const MAX_LIVE_RETRY_ATTEMPTS: usize = 8;
 /// wait is additionally capped by [`LIVE_RETRY_WAIT_CAP`].
 const MAX_LIVE_RETRY_WINDOW: Duration = Duration::from_secs(120);
 
+/// Short cooldown applied to a pooled credential rejected by HTTP 401 while
+/// live reload may heal it.
+const AUTH_REJECTION_COOLDOWN: Duration = Duration::from_secs(30);
+
 /// A provider implementing Anthropic's `/messages` JSON and SSE protocols.
 #[derive(Debug, Clone)]
 pub struct AnthropicProvider {
@@ -399,13 +403,18 @@ impl AnthropicProvider {
         excluded_keys: &[&str],
         cancel: Option<&watch::Receiver<bool>>,
     ) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
-        let mut credential = rotated_credential.take().or_else(|| {
-            self.pool
-                .next_key_for_endpoint_excluding(&self.endpoint, excluded_keys)
-        });
+        let mut credential = rotated_credential
+            .take()
+            .filter(|key| !excluded_keys.contains(&key.as_str()))
+            .or_else(|| {
+                self.pool
+                    .next_key_for_endpoint_excluding(&self.endpoint, excluded_keys)
+            });
         if credential.is_none()
             && *slept_for_429_cooldown
-            && let Some(remaining) = self.pool.next_cooldown_remaining(&self.endpoint)
+            && let Some(remaining) = self
+                .pool
+                .next_cooldown_remaining_excluding(&self.endpoint, excluded_keys)
             && remaining <= cooldown_threshold
         {
             sleep_or_cancel(remaining.saturating_add(Duration::from_millis(1)), cancel).await?;
@@ -486,9 +495,9 @@ impl AnthropicProvider {
     /// later call selects it again; a 403 is request-scoped (model,
     /// organization, permission, or policy) far more often than it is a
     /// revoked key, so the key stays selectable for later requests and is only
-    /// excluded from this request's rotation. When a distinct usable
-    /// credential remains within the live attempt budget, the loop rotates to
-    /// it immediately; otherwise the authentication error is surfaced.
+    /// excluded from this request's rotation. Both responses rotate to a
+    /// distinct usable credential while one remains within the live attempt
+    /// budget; otherwise the authentication error is surfaced.
     fn handle_pooled_auth_failure(
         &self,
         status: StatusCode,
@@ -513,7 +522,7 @@ impl AnthropicProvider {
         if let Some(key) = credential {
             failed_credentials.push(key);
         }
-        if status == StatusCode::FORBIDDEN {
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             let excluded_keys = failed_credentials
                 .iter()
                 .map(|key| key.as_str())
@@ -527,7 +536,7 @@ impl AnthropicProvider {
                     provider = "anthropic",
                     status = status.as_u16(),
                     total_attempts,
-                    "rotating to a distinct credential after a request-scoped HTTP 403"
+                    "rotating to a distinct credential after an authentication rejection"
                 );
                 return AuthFailureAction::Rotate;
             }
@@ -658,7 +667,16 @@ impl AnthropicProvider {
                     cancel.as_ref(),
                 )
                 .await?
+                && !failed_credentials
+                    .iter()
+                    .any(|failed| failed.as_str() == fresh.as_str())
             {
+                if self.credential_reload.is_some()
+                    && let Some(rejected) = credential.as_deref()
+                {
+                    self.pool
+                        .mark_rate_limited(rejected, AUTH_REJECTION_COOLDOWN);
+                }
                 if let Some(rejected) = credential.as_ref() {
                     failed_credentials.push(rejected.clone());
                 }
@@ -731,7 +749,7 @@ impl AnthropicProvider {
 #[derive(Debug)]
 enum AuthFailureAction {
     /// Exclude the failed credential and retry immediately with a distinct
-    /// pooled key (request-scoped HTTP 403).
+    /// pooled key after an HTTP 401/403 rejection.
     Rotate,
     /// Stop retrying and surface the authentication error to the caller.
     Fatal(ProviderError),
@@ -3095,8 +3113,8 @@ mod tests {
         .await;
         let provider = pool_provider(&base_url, &[FIRST_KEY, SECOND_KEY]);
 
-        let error = chat(&provider).await.unwrap_err();
-        assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
         let summary = provider.pool.summary();
         assert_eq!(summary.dead, 1);
         assert_eq!(summary.active, 1);
@@ -3108,8 +3126,7 @@ mod tests {
                 .unwrap()
                 .relogin_required
         );
-
-        assert_eq!(chat(&provider).await.unwrap().message.content, "ok");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
 
         let error = chat(&provider).await.unwrap_err();
         assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
@@ -3190,6 +3207,136 @@ mod tests {
         assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
         assert_eq!(provider.pool.summary().dead, 0);
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn select_credential_skips_an_excluded_rotated_credential() {
+        let excluded_key = ["sk", "-ant-test-", "excluded-123"].concat();
+        let fallback_key = ["sk", "-ant-test-", "fallback-456"].concat();
+        let provider = pool_provider(
+            "http://127.0.0.1:9/v1",
+            &[excluded_key.as_str(), fallback_key.as_str()],
+        );
+        let mut rotated_credential = Some(Zeroizing::new(excluded_key.clone()));
+        let mut slept_for_429_cooldown = false;
+
+        let selected = provider
+            .select_credential(
+                &mut rotated_credential,
+                &mut slept_for_429_cooldown,
+                Duration::ZERO,
+                &[excluded_key.as_str()],
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            selected.as_ref().map(|key| key.as_str()),
+            Some(fallback_key.as_str())
+        );
+        assert!(rotated_credential.is_none());
+    }
+
+    #[tokio::test]
+    async fn select_credential_does_not_wait_for_an_excluded_cooldown() {
+        let cooling_key = ["sk", "-ant-test-", "cooling-123"].concat();
+        let other_key = ["sk", "-ant-test-", "other-456"].concat();
+        let provider = pool_provider(
+            "http://127.0.0.1:9/v1",
+            &[cooling_key.as_str(), other_key.as_str()],
+        );
+        provider
+            .pool
+            .mark_rate_limited(&cooling_key, Duration::from_secs(30));
+        let mut rotated_credential = None;
+        let mut slept_for_429_cooldown = true;
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(250),
+            provider.select_credential(
+                &mut rotated_credential,
+                &mut slept_for_429_cooldown,
+                Duration::from_secs(60),
+                &[cooling_key.as_str(), other_key.as_str()],
+                None,
+            ),
+        )
+        .await
+        .expect("an excluded cooldown must not be awaited")
+        .unwrap_err();
+
+        assert!(
+            matches!(&result, ProviderError::RateLimited { .. }),
+            "{result}"
+        );
+        assert!(!slept_for_429_cooldown);
+    }
+
+    #[tokio::test]
+    async fn successful_401_reload_rate_limits_rejected_pooled_key() {
+        let rejected_key = ["sk", "-ant-test-", "rejected-123"].concat();
+        let fresh_key = concat!("sk", "-ant-test-", "fresh-456");
+        let (server, base_url) = mock_pool(vec![StatusCode::UNAUTHORIZED, StatusCode::OK]).await;
+        let provider = pool_provider(&base_url, &[rejected_key.as_str()])
+            .with_credential_reload(Arc::new(StaticCredentialReload { key: fresh_key }));
+
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+        assert_eq!(
+            provider.pool.state_of(0, Instant::now()),
+            Some(crate::pool::CredentialState::Exhausted)
+        );
+        assert_eq!(provider.pool.dead_count(), 0);
+
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], rejected_key);
+        assert_eq!(keys[1], fresh_key);
+    }
+
+    #[tokio::test]
+    async fn failed_401_reload_credential_is_not_retried() {
+        let first_key = ["sk", "-ant-test-", "first-123"].concat();
+        let second_key = ["sk", "-ant-test-", "second-456"].concat();
+        let (server, base_url) =
+            mock_pool(vec![StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED]).await;
+        let provider = pool_provider(&base_url, &[first_key.as_str(), second_key.as_str()])
+            .with_credential_reload(Arc::new(ScriptedCredentialReload {
+                keys: Mutex::new(vec![second_key.clone(), first_key.clone()].into()),
+            }));
+
+        let error = chat(&provider).await.unwrap_err();
+        assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], first_key);
+        assert_eq!(keys[1], second_key);
+    }
+
+    #[tokio::test]
+    async fn reloadable_pool_rotates_to_sibling_after_401_without_fresh_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("anthropic-key");
+        let first_key = ["sk", "-ant-test-", "first-rotation-123"].concat();
+        let second_key = ["sk", "-ant-test-", "second-rotation-456"].concat();
+        std::fs::write(&path, first_key.as_bytes()).unwrap();
+        let (server, base_url) = mock_pool(vec![StatusCode::UNAUTHORIZED, StatusCode::OK]).await;
+        let provider = pool_provider(&base_url, &[first_key.as_str(), second_key.as_str()])
+            .with_credential_reload(Arc::new(
+                FileCredentialReload::new(&path, "ANTHROPIC_API_KEY").unwrap(),
+            ));
+
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.pool.summary().dead, 0);
+
+        let keys = server.keys.lock().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], first_key);
+        assert_eq!(keys[1], second_key);
     }
 
     async fn parse_sse_events(
@@ -3907,6 +4054,18 @@ mod tests {
     impl CredentialReload for StaticCredentialReload {
         async fn reload(&self) -> HermesResult<Option<Zeroizing<String>>> {
             Ok(Some(Zeroizing::new(self.key.to_owned())))
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedCredentialReload {
+        keys: Mutex<VecDeque<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialReload for ScriptedCredentialReload {
+        async fn reload(&self) -> HermesResult<Option<Zeroizing<String>>> {
+            Ok(self.keys.lock().unwrap().pop_front().map(Zeroizing::new))
         }
     }
 
