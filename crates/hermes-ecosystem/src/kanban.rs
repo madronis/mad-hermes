@@ -4,13 +4,13 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, SecretScope};
-use hermes_security::Redactor;
+use hermes_security::{PathPolicy, Redactor};
 use hermes_tools::{Tool, ToolContext, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,6 +40,7 @@ const MAX_COMMENT_AUTHOR_CHARS: usize = 128;
 const MAX_LINKS_PER_CARD: usize = 32;
 const MAX_LINKED_CARD_ID_CHARS: usize = 128;
 const MAX_REVIEW_NOTE_CHARS: usize = 1_000;
+const MAX_WORKSPACE_PATH_CHARS: usize = 4_096;
 
 /// Workflow column of a Kanban card.
 #[derive(
@@ -188,6 +189,9 @@ pub struct KanbanCard {
     /// IDs of other cards linked from this card.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_card_ids: Vec<String>,
+    /// Optional task workspace considered by deferred recursive cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
     /// UTC timestamp of the most recent heartbeat.
     #[serde(
         default,
@@ -218,6 +222,21 @@ pub struct KanbanCardPatch {
     pub assignee: Option<Option<String>>,
     /// Replacement label list, if provided.
     pub labels: Option<Vec<String>>,
+    /// Replacement workspace (`Some(None)` clears it, `None` leaves it unchanged).
+    pub workspace_path: Option<Option<String>>,
+}
+
+/// Result of attempting recursive cleanup for one terminal card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceCleanupOutcome {
+    /// The workspace tree was removed.
+    Removed,
+    /// Another live card uses the workspace, one of its descendants, or an ancestor.
+    DeferredShared,
+    /// The terminal card has no configured workspace.
+    NotConfigured,
+    /// The configured workspace no longer exists.
+    AlreadyAbsent,
 }
 
 /// Persistent Kanban board document serialized to JSON.
@@ -316,6 +335,7 @@ impl KanbanStore {
             review_note: None,
             comments: Vec::new(),
             linked_card_ids: Vec::new(),
+            workspace_path: None,
             last_heartbeat_at: None,
             created_at: now,
             updated_at: now,
@@ -375,6 +395,11 @@ impl KanbanStore {
             }
             if let Some(labels) = patch.labels {
                 card.labels = sanitize_labels(labels);
+            }
+            if let Some(workspace_path) = patch.workspace_path {
+                card.workspace_path = workspace_path
+                    .map(|path| path.trim().to_owned())
+                    .filter(|path| !path.is_empty());
             }
             card.updated_at = OffsetDateTime::now_utc();
             Ok(card.clone())
@@ -629,6 +654,69 @@ impl KanbanStore {
             .collect())
     }
 
+    /// Remove a terminal card's board-confined workspace unless another live card
+    /// uses that workspace, one of its descendants, or one of its ancestors. Call
+    /// this again for deferred cards after the final live user finishes.
+    pub fn cleanup_workspace_for_card(&self, id: &str) -> HermesResult<WorkspaceCleanupOutcome> {
+        let _board_guard = self.lock_board()?;
+        let _lock_file = lock_file(&self.path)?;
+        let board = load_board_from_disk(&self.path)?;
+        let card = board
+            .cards
+            .iter()
+            .find(|card| card.id == id)
+            .ok_or_else(|| HermesError::NotFound(format!("kanban card '{id}'")))?;
+        if card.column != KanbanColumn::Done {
+            return Err(HermesError::Validation(
+                "kanban workspace cleanup requires a done card".to_owned(),
+            ));
+        }
+        let Some(workspace_path) = card.workspace_path.as_deref() else {
+            return Ok(WorkspaceCleanupOutcome::NotConfigured);
+        };
+        let board_directory = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let workspace_policy = PathPolicy::new(board_directory)?;
+        let target = resolved_workspace_path(workspace_policy.root(), Path::new(workspace_path))?;
+
+        for other in &board.cards {
+            if other.id == card.id || other.column == KanbanColumn::Done {
+                continue;
+            }
+            let Some(other_workspace) = other.workspace_path.as_deref() else {
+                continue;
+            };
+            let live_workspace =
+                resolved_workspace_path(workspace_policy.root(), Path::new(other_workspace))?;
+            if live_workspace.starts_with(&target) || target.starts_with(&live_workspace) {
+                return Ok(WorkspaceCleanupOutcome::DeferredShared);
+            }
+        }
+
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(HermesError::Security(
+                    "refusing recursive cleanup through a workspace symlink".to_owned(),
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(HermesError::Validation(
+                    "kanban workspace path is not a directory".to_owned(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(WorkspaceCleanupOutcome::AlreadyAbsent);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        workspace_policy.remove_dir_recursive(&target)?;
+        Ok(WorkspaceCleanupOutcome::Removed)
+    }
+
     fn lock_board(&self) -> HermesResult<MutexGuard<'_, KanbanBoard>> {
         self.board
             .lock()
@@ -670,6 +758,39 @@ fn load_board_from_disk(path: &Path) -> HermesResult<KanbanBoard> {
     };
     validate_board(&board)?;
     Ok(board)
+}
+
+fn resolved_workspace_path(allowed_root: &Path, path: &Path) -> HermesResult<PathBuf> {
+    if path.starts_with("~") {
+        return Err(HermesError::Security(
+            "kanban workspace path must not be user-relative".to_owned(),
+        ));
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        allowed_root.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(HermesError::Security(
+                    "kanban workspace path must not contain '..' components".to_owned(),
+                ));
+            }
+        }
+    }
+    if normalized == allowed_root || !normalized.starts_with(allowed_root) {
+        return Err(HermesError::Security(
+            "kanban workspace path escapes the board-managed workspace root".to_owned(),
+        ));
+    }
+    Ok(normalized)
 }
 
 fn sanitize_labels(labels: Vec<String>) -> Vec<String> {
@@ -784,6 +905,19 @@ fn validate_card(card: &KanbanCard) -> HermesResult<()> {
     )?;
     if let Some(assignee) = card.assignee.as_deref() {
         validate_text_chars("assignee", assignee, MAX_ASSIGNEE_CHARS, false)?;
+    }
+    if let Some(workspace_path) = card.workspace_path.as_deref() {
+        if workspace_path.trim().is_empty() {
+            return Err(HermesError::Validation(
+                "kanban card workspace_path must not be empty".to_owned(),
+            ));
+        }
+        validate_text_chars(
+            "workspace_path",
+            workspace_path,
+            MAX_WORKSPACE_PATH_CHARS,
+            false,
+        )?;
     }
     if let Some(blocked_reason) = card.blocked_reason.as_deref() {
         validate_text_chars(
@@ -1090,6 +1224,7 @@ impl KanbanTool {
                 priority,
                 assignee,
                 labels,
+                workspace_path: None,
             },
         )?;
         card_tool_result("update", card, secrets)
@@ -1255,6 +1390,9 @@ fn redact_card(mut card: KanbanCard, secrets: Option<&SecretScope>) -> KanbanCar
     if let Some(assignee) = card.assignee.as_mut() {
         *assignee = Redactor::redact_text(assignee, secrets);
     }
+    if let Some(workspace_path) = card.workspace_path.as_mut() {
+        *workspace_path = Redactor::redact_text(workspace_path, secrets);
+    }
     if let Some(blocked_reason) = card.blocked_reason.as_mut() {
         *blocked_reason = Redactor::redact_text(blocked_reason, secrets);
     }
@@ -1367,6 +1505,7 @@ mod tests {
             review_note: None,
             comments: Vec::new(),
             linked_card_ids: Vec::new(),
+            workspace_path: None,
             last_heartbeat_at: None,
             created_at: now,
             updated_at: now,
@@ -1988,12 +2127,14 @@ mod tests {
         assert_eq!(card.review_note, None);
         assert_eq!(card.comments.len(), 0);
         assert_eq!(card.linked_card_ids.len(), 0);
+        assert_eq!(card.workspace_path, None);
         assert_eq!(card.last_heartbeat_at, None);
         let serialized = serde_json::to_value(&card).unwrap();
         for field in [
             "review_note",
             "comments",
             "linked_card_ids",
+            "workspace_path",
             "last_heartbeat_at",
         ] {
             assert_eq!(serialized.get(field), None);
@@ -2546,5 +2687,202 @@ mod tests {
             let target = format!("bad{character}id");
             assert_validation(reloaded.link_cards(&card.id, target.as_str()));
         }
+    }
+
+    fn card_with_workspace(
+        store: &KanbanStore,
+        title: &str,
+        column: KanbanColumn,
+        workspace: &Path,
+    ) -> KanbanCard {
+        let card = store
+            .create_card(title, "", column, KanbanPriority::Medium, None, Vec::new())
+            .unwrap();
+        store
+            .update_card(
+                &card.id,
+                KanbanCardPatch {
+                    workspace_path: Some(Some(workspace.to_string_lossy().into_owned())),
+                    ..KanbanCardPatch::default()
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn cleanup_keeps_a_nested_live_workspace_until_the_last_user_finishes() {
+        let dir = tempdir().unwrap();
+        let store = KanbanStore::open(dir.path().join("kanban.json")).unwrap();
+        let parent = dir.path().join("work");
+        let child = parent.join("build").join("worker");
+        std::fs::create_dir_all(&child).unwrap();
+        let note = child.join("draft.txt");
+        std::fs::write(&note, "live work").unwrap();
+        let archived = card_with_workspace(&store, "archived", KanbanColumn::Done, &parent);
+        let live = card_with_workspace(&store, "live", KanbanColumn::InProgress, &child);
+
+        assert_eq!(
+            store.cleanup_workspace_for_card(&archived.id).unwrap(),
+            WorkspaceCleanupOutcome::DeferredShared
+        );
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "live work");
+
+        store.complete_card(&live.id).unwrap();
+        assert_eq!(
+            store.cleanup_workspace_for_card(&archived.id).unwrap(),
+            WorkspaceCleanupOutcome::Removed
+        );
+        assert!(!parent.exists());
+    }
+
+    #[test]
+    fn cleanup_does_not_confuse_a_common_prefix_with_a_live_child() {
+        let dir = tempdir().unwrap();
+        let store = KanbanStore::open(dir.path().join("kanban.json")).unwrap();
+        let parent = dir.path().join("work");
+        let sibling = parent.with_file_name("work-other");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let note = sibling.join("draft.txt");
+        std::fs::write(&note, "live work").unwrap();
+        let archived = card_with_workspace(&store, "archived", KanbanColumn::Done, &parent);
+        card_with_workspace(&store, "live", KanbanColumn::InProgress, &sibling);
+
+        assert_eq!(
+            store.cleanup_workspace_for_card(&archived.id).unwrap(),
+            WorkspaceCleanupOutcome::Removed
+        );
+        assert!(!parent.exists());
+        assert_eq!(std::fs::read_to_string(note).unwrap(), "live work");
+    }
+
+    #[test]
+    fn cleanup_defers_an_exactly_shared_workspace_and_retries_after_completion() {
+        let dir = tempdir().unwrap();
+        let store = KanbanStore::open(dir.path().join("kanban.json")).unwrap();
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let archived = card_with_workspace(&store, "archived", KanbanColumn::Done, &workspace);
+        let live = card_with_workspace(&store, "live", KanbanColumn::Review, &workspace);
+
+        assert_eq!(
+            store.cleanup_workspace_for_card(&archived.id).unwrap(),
+            WorkspaceCleanupOutcome::DeferredShared
+        );
+        store.complete_card(&live.id).unwrap();
+        assert_eq!(
+            store.cleanup_workspace_for_card(&archived.id).unwrap(),
+            WorkspaceCleanupOutcome::Removed
+        );
+    }
+
+    #[test]
+    fn cleanup_defers_a_done_workspace_nested_in_a_live_parent() {
+        let dir = tempdir().unwrap();
+        let store = KanbanStore::open(dir.path().join("kanban.json")).unwrap();
+        let parent = dir.path().join("work");
+        let child = parent.join("archived");
+        std::fs::create_dir_all(&child).unwrap();
+        let note = child.join("draft.txt");
+        std::fs::write(&note, "preserve until the live parent finishes").unwrap();
+        let archived = card_with_workspace(&store, "archived", KanbanColumn::Done, &child);
+        let live = card_with_workspace(&store, "live", KanbanColumn::InProgress, &parent);
+
+        assert_eq!(
+            store.cleanup_workspace_for_card(&archived.id).unwrap(),
+            WorkspaceCleanupOutcome::DeferredShared
+        );
+        assert_eq!(
+            std::fs::read_to_string(&note).unwrap(),
+            "preserve until the live parent finishes"
+        );
+
+        store.complete_card(&live.id).unwrap();
+        assert_eq!(
+            store.cleanup_workspace_for_card(&archived.id).unwrap(),
+            WorkspaceCleanupOutcome::Removed
+        );
+        assert!(!child.exists());
+        assert!(parent.is_dir());
+    }
+
+    #[test]
+    fn cleanup_refuses_external_root_home_and_parent_traversal_paths() {
+        let dir = tempdir().unwrap();
+        let board_root = dir.path().join("board");
+        std::fs::create_dir(&board_root).unwrap();
+        let store = KanbanStore::open(board_root.join("kanban.json")).unwrap();
+        let external = dir.path().join("external");
+        std::fs::create_dir(&external).unwrap();
+        let marker = external.join("keep.txt");
+        std::fs::write(&marker, "keep").unwrap();
+
+        let refused = [
+            external.clone(),
+            board_root.join("..").join("external"),
+            PathBuf::from("~"),
+            PathBuf::from("/"),
+            board_root.clone(),
+        ];
+        for (index, workspace) in refused.into_iter().enumerate() {
+            let card = card_with_workspace(
+                &store,
+                &format!("refused-{index}"),
+                KanbanColumn::Done,
+                &workspace,
+            );
+            let error = store.cleanup_workspace_for_card(&card.id).unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Security(_)),
+                "cleanup accepted {workspace:?}: {error}"
+            );
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
+            assert!(store.path().is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_refuses_a_leaf_symlink_without_deleting_its_target() {
+        let dir = tempdir().unwrap();
+        let store = KanbanStore::open(dir.path().join("kanban.json")).unwrap();
+        let actual = dir.path().join("actual");
+        std::fs::create_dir(&actual).unwrap();
+        let marker = actual.join("keep.txt");
+        std::fs::write(&marker, "keep").unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&actual, &linked).unwrap();
+        let card = card_with_workspace(&store, "linked", KanbanColumn::Done, &linked);
+
+        let error = store.cleanup_workspace_for_card(&card.id).unwrap_err();
+        assert!(matches!(&error, HermesError::Security(_)), "{error}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
+        assert!(
+            std::fs::symlink_metadata(&linked)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_refuses_an_intermediate_symlink_without_deleting_its_target() {
+        let dir = tempdir().unwrap();
+        let store = KanbanStore::open(dir.path().join("kanban.json")).unwrap();
+        let actual_parent = dir.path().join("actual-parent");
+        let actual = actual_parent.join("child");
+        std::fs::create_dir_all(&actual).unwrap();
+        let marker = actual.join("keep.txt");
+        std::fs::write(&marker, "keep").unwrap();
+        let linked_parent = dir.path().join("linked-parent");
+        std::os::unix::fs::symlink(&actual_parent, &linked_parent).unwrap();
+        let linked = linked_parent.join("child");
+        let card = card_with_workspace(&store, "linked-child", KanbanColumn::Done, &linked);
+
+        let error = store.cleanup_workspace_for_card(&card.id).unwrap_err();
+        assert!(matches!(&error, HermesError::Security(_)), "{error}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
+        assert!(actual.is_dir());
     }
 }

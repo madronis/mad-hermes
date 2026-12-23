@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::Path;
-use std::sync::LazyLock;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
@@ -158,6 +158,16 @@ pub struct HermesConfig {
     /// helpers, so a configuration using a newer upstream section deserializes
     /// without discarding it.
     pub upstream: BTreeMap<String, serde_json::Value>,
+}
+
+static MISSING_FILE_CONFIG_CACHE: LazyLock<Mutex<BTreeMap<PathBuf, HermesConfig>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn missing_file_config_cache() -> HermesResult<MutexGuard<'static, BTreeMap<PathBuf, HermesConfig>>>
+{
+    MISSING_FILE_CONFIG_CACHE
+        .lock()
+        .map_err(|_| HermesError::Storage("config default cache mutex poisoned".to_owned()))
 }
 
 /// Accepted forms for the top-level `model` key.
@@ -626,6 +636,10 @@ const fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
+    /// Redact secrets in displayed output. Missing-file defaults enable this
+    /// policy on every read, including reads served from the default cache.
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
     /// Require HTTPS for remote downloads, while retaining HTTP loopback access
     /// for local mirrors and test infrastructure. Enabled by default; set to
     /// `false` only when explicitly opting into plaintext internal mirrors.
@@ -668,6 +682,7 @@ pub struct SecurityConfig {
 impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
+            redact_secrets: true,
             require_https_downloads: true,
             allow_private_urls: false,
             allowed_private_provider_hosts: Vec::new(),
@@ -2242,6 +2257,10 @@ pub fn validate_fallbacks(fallbacks: &[FallbackProviderConfig]) -> HermesResult<
 impl HermesConfig {
     /// Load configuration from `path`, returning [`HermesConfig::default`] if the file does not exist.
     ///
+    /// Defaults for a missing file are cached and deep-cloned for every read.
+    /// The cache key includes the path, and every hit rechecks that the file is
+    /// still absent, so creating it immediately invalidates the cached view.
+    ///
     /// The top-level `model` key accepts either a model identifier string or a
     /// mapping with optional `default`/`model`, `provider`, `base_url`,
     /// `max_tokens`, `reasoning_effort`, and `thinking_budget` fields. A
@@ -2250,6 +2269,10 @@ impl HermesConfig {
     /// string plus top-level provider, endpoint, and generation controls. The
     /// mapping syntax is accepted only while loading and is not preserved when saving.
     pub fn load(path: &Path) -> HermesResult<Self> {
+        Self::load_cached(path, None, &mut || {})
+    }
+
+    fn load_uncached(path: &Path) -> HermesResult<Self> {
         let Some(raw) = crate::paths::read_regular_string_bounded(
             path,
             crate::paths::MAX_YAML_FILE_BYTES,
@@ -2266,6 +2289,86 @@ impl HermesConfig {
         let cfg = Self::from_seed(seed)?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    fn load_cached(
+        path: &Path,
+        home: Option<&crate::paths::HermesHome>,
+        on_default_build: &mut dyn FnMut(),
+    ) -> HermesResult<Self> {
+        if !Self::config_file_is_missing(path)? {
+            return Self::load_uncached(path);
+        }
+
+        let cache_key = path.to_path_buf();
+        let mut cache = missing_file_config_cache()?;
+        if !Self::config_file_is_missing(path)? {
+            drop(cache);
+            return Self::load_uncached(path);
+        }
+        if let Some(home) = home {
+            Self::require_home_present(home)?;
+        }
+        if let Some(config) = cache.get(&cache_key) {
+            return Ok(config.clone());
+        }
+
+        let config = Self::default();
+        if let Some(home) = home {
+            Self::require_home_present(home)?;
+        }
+        if !Self::config_file_is_missing(path)? {
+            drop(cache);
+            return Self::load_uncached(path);
+        }
+        on_default_build();
+        cache.insert(cache_key, config.clone());
+        Ok(config)
+    }
+
+    fn config_file_is_missing(path: &Path) -> HermesResult<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn require_home_present(home: &crate::paths::HermesHome) -> HermesResult<()> {
+        match std::fs::symlink_metadata(home.root()) {
+            Ok(metadata) if metadata.file_type().is_symlink() => Err(HermesError::Security(
+                "refusing symlink profile home".to_owned(),
+            )),
+            Ok(metadata) if metadata.is_dir() => Ok(()),
+            Ok(_) => Err(HermesError::Validation(
+                "profile home is not a directory".to_owned(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(HermesError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "Named profile home does not exist: {}",
+                        home.root().display()
+                    ),
+                )))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn prepare_home(home: &crate::paths::HermesHome) -> HermesResult<()> {
+        match Self::require_home_present(home) {
+            Ok(()) => home.ensure_layout(),
+            Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                let cache = missing_file_config_cache()?;
+                if cache.contains_key(&home.config_file()) {
+                    return Err(HermesError::Io(error));
+                }
+                drop(cache);
+                home.ensure_layout()
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Load an existing, non-empty configuration mapping strictly without
@@ -2303,12 +2406,29 @@ impl HermesConfig {
 
     /// Load configuration from the active profile's default path.
     ///
-    /// Missing configuration returns [`HermesConfig::default`]; an unreadable
-    /// or invalid file is an error so callers can fail closed instead of
-    /// silently assuming defaults.
+    /// Missing configuration returns a private clone of cached defaults;
+    /// unreadable or invalid files remain errors. Home initialization and the
+    /// returned redaction policy are refreshed even on a default-cache hit.
     pub fn load_default() -> HermesResult<Self> {
         let home = crate::paths::HermesHome::resolve(None, None)?;
-        Self::load(&home.config_file())
+        Self::load_for_home(&home)
+    }
+
+    /// Load configuration for one resolved profile home.
+    ///
+    /// Home layout initialization is never skipped by caching. Once a missing
+    /// file has cached defaults, removing that home fails rather than serving
+    /// stale defaults or silently recreating a retired profile.
+    pub fn load_for_home(home: &crate::paths::HermesHome) -> HermesResult<Self> {
+        Self::load_home_with_observer(home, &mut || {})
+    }
+
+    fn load_home_with_observer(
+        home: &crate::paths::HermesHome,
+        on_default_build: &mut dyn FnMut(),
+    ) -> HermesResult<Self> {
+        Self::prepare_home(home)?;
+        Self::load_cached(&home.config_file(), Some(home), on_default_build)
     }
 
     /// Names of the MCP servers enabled in this configuration, sorted by name.
@@ -2744,6 +2864,135 @@ fn parse_scalar_or_json(raw: &str) -> serde_json::Value {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_home_config_caches_defaults_and_keeps_every_read_private() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = crate::paths::HermesHome::new(directory.path(), "cache-isolation").unwrap();
+        let path = home.config_file();
+        let mut builds = 0_usize;
+        let mut observer = || builds += 1;
+        let mut first = HermesConfig::load_home_with_observer(&home, &mut observer).unwrap();
+        drop(observer);
+        first
+            .upstream
+            .insert("e94_leak".to_owned(), serde_json::json!(1));
+        first.display.language = "LEAK".to_owned();
+        first.security.redact_secrets = false;
+
+        for explicit_path in [false, true] {
+            let fresh = if explicit_path {
+                HermesConfig::load(&path).unwrap()
+            } else {
+                HermesConfig::load_home_with_observer(&home, &mut || builds += 1).unwrap()
+            };
+            assert!(!fresh.upstream.contains_key("e94_leak"));
+            assert_ne!(fresh.display.language, "LEAK");
+            assert!(fresh.security.redact_secrets);
+        }
+        assert_eq!(builds, 1);
+
+        std::fs::write(&path, "model:\n  default: created-later\n").unwrap();
+        assert_eq!(
+            HermesConfig::load_for_home(&home).unwrap().model,
+            "created-later"
+        );
+        assert_eq!(builds, 1);
+    }
+
+    #[test]
+    fn cached_defaults_initialize_the_home_and_restore_redaction_policy() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        let home = crate::paths::HermesHome::new(&root, "cache-policy").unwrap();
+        let path = home.config_file();
+        std::fs::write(&path, "security:\n  redact_secrets: false\n").unwrap();
+        assert!(
+            !HermesConfig::load_for_home(&home)
+                .unwrap()
+                .security
+                .redact_secrets
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(home.logs_dir()).unwrap();
+        assert!(HermesConfig::load(&path).unwrap().security.redact_secrets);
+        let mut cached = HermesConfig::load_for_home(&home).unwrap();
+        assert!(cached.security.redact_secrets);
+        assert!(home.logs_dir().is_dir());
+
+        cached.security.redact_secrets = false;
+        assert!(
+            HermesConfig::load_for_home(&home)
+                .unwrap()
+                .security
+                .redact_secrets
+        );
+    }
+
+    #[test]
+    fn cached_defaults_do_not_outlive_a_removed_or_renamed_home() {
+        for retirement in ["removed", "tombstoned"] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("profile");
+            let home = crate::paths::HermesHome::new(&root, "cache-retired").unwrap();
+            HermesConfig::load_for_home(&home).unwrap();
+            if retirement == "removed" {
+                std::fs::remove_dir_all(&root).unwrap();
+            } else {
+                std::fs::rename(&root, root.with_extension("deleted")).unwrap();
+            }
+
+            for _ in 0..2 {
+                let error = HermesConfig::load_for_home(&home).unwrap_err();
+                assert!(
+                    matches!(
+                        &error,
+                        HermesError::Io(io)
+                            if io.kind() == std::io::ErrorKind::NotFound
+                            && error.to_string().contains("Named profile home does not exist")
+                    ),
+                    "{retirement}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_missing_file_reads_build_once_and_stay_isolated() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let directory = tempfile::tempdir().unwrap();
+        let home =
+            Arc::new(crate::paths::HermesHome::new(directory.path(), "cache-threads").unwrap());
+        home.ensure_layout().unwrap();
+        let builds = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let mut threads = Vec::new();
+        for index in 0..8 {
+            let home = Arc::clone(&home);
+            let builds = Arc::clone(&builds);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || -> HermesResult<()> {
+                barrier.wait();
+                let thread_builds = Arc::clone(&builds);
+                let mut config = HermesConfig::load_home_with_observer(&home, &mut move || {
+                    thread_builds.fetch_add(1, Ordering::SeqCst);
+                })?;
+                config.display.language = format!("LEAK-{index}");
+                let fresh = HermesConfig::load_for_home(&home)?;
+                assert_ne!(fresh.display.language, config.display.language);
+                assert!(fresh.security.redact_secrets);
+                Ok(())
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn generation_controls_round_trip_from_model_mapping() -> HermesResult<()> {
