@@ -29,6 +29,9 @@ const SEARCH_QUERY_PLACEHOLDER_SENTINEL: &str = "hermes-query-placeholder";
 /// Maximum number of URLs accepted by one `web_fetch` batch call.
 pub const MAX_FETCH_URLS: usize = 5;
 
+/// Maximum length in bytes accepted for a single URL argument to `web_fetch`.
+pub const MAX_WEB_URL_BYTES: usize = 8192;
+
 /// Maximum number of results returned by one `web_search` call.
 pub const MAX_SEARCH_RESULTS: usize = 10;
 
@@ -56,6 +59,14 @@ pub(crate) async fn resolve_and_validate_url_bounded(
     raw_url: String,
     allow_private: bool,
 ) -> HermesResult<(Url, Vec<SocketAddr>)> {
+    resolve_and_validate_url_bounded_with_secrets(raw_url, allow_private, None).await
+}
+
+async fn resolve_and_validate_url_bounded_with_secrets(
+    raw_url: String,
+    allow_private: bool,
+    secrets: Option<&SecretScope>,
+) -> HermesResult<(Url, Vec<SocketAddr>)> {
     let permit = tokio::time::timeout(
         DNS_LOOKUP_TIMEOUT,
         Arc::clone(&DNS_SEMAPHORE).acquire_owned(),
@@ -63,38 +74,52 @@ pub(crate) async fn resolve_and_validate_url_bounded(
     .await
     .map_err(|_| HermesError::Timeout("timed out waiting for a DNS lookup slot".to_owned()))?
     .map_err(|error| HermesError::Tool(format!("DNS lookup semaphore failed: {error}")))?;
+    let lookup_url = raw_url.clone();
     let lookup = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        SsrfPolicy::resolve_and_validate_url(&raw_url, allow_private)
-            .map_err(|error| sanitize_url_error(error, &raw_url))
+        SsrfPolicy::resolve_and_validate_url(&lookup_url, allow_private)
     });
     tokio::time::timeout(DNS_LOOKUP_TIMEOUT, lookup)
         .await
         .map_err(|_| HermesError::Timeout("DNS lookup timed out".to_owned()))?
         .map_err(|error| HermesError::Tool(format!("URL resolution task failed: {error}")))?
+        .map_err(|error| sanitize_url_error(error, &raw_url, secrets))
 }
 
-fn sanitize_url_error(error: HermesError, raw_url: &str) -> HermesError {
-    if raw_url.is_empty() {
-        return error;
-    }
-    let replacement = Url::parse(raw_url).map_or_else(
-        |_| "[REDACTED_URL]".to_owned(),
-        |url| {
-            if url.cannot_be_a_base() || url.host_str().is_none() {
-                "[REDACTED_URL]".to_owned()
-            } else {
-                sanitized_endpoint_for_output(&url)
+fn sanitize_url_error(
+    error: HermesError,
+    raw_url: &str,
+    secrets: Option<&SecretScope>,
+) -> HermesError {
+    let parsed = Url::parse(raw_url).ok();
+    let replacement = if raw_url.is_empty() {
+        None
+    } else {
+        Some(parsed.as_ref().map_or_else(
+            || "[REDACTED_URL]".to_owned(),
+            |url| {
+                if url.cannot_be_a_base() || url.host_str().is_none() {
+                    "[REDACTED_URL]".to_owned()
+                } else {
+                    sanitized_endpoint_for_output(url)
+                }
+            },
+        ))
+    };
+    let scrub_message = |message: String| {
+        let mut scrubbed = message;
+        if let Some(replacement) = replacement.as_ref() {
+            scrubbed = scrubbed.replace(raw_url, replacement.as_str());
+            if let Some(url) = parsed.as_ref() {
+                scrubbed = scrubbed.replace(url.as_str(), replacement.as_str());
             }
-        },
-    );
+        }
+        Redactor::redact_text(&scrubbed, secrets)
+    };
     match error {
-        HermesError::Security(message) => {
-            HermesError::Security(message.replace(raw_url, &replacement))
-        }
-        HermesError::Validation(message) => {
-            HermesError::Validation(message.replace(raw_url, &replacement))
-        }
+        HermesError::Security(message) => HermesError::Security(scrub_message(message)),
+        HermesError::Validation(message) => HermesError::Validation(scrub_message(message)),
+        HermesError::Tool(message) => HermesError::Tool(scrub_message(message)),
         other => other,
     }
 }
@@ -151,6 +176,7 @@ struct FetchedPage {
 }
 
 /// Which URLs a single `web_fetch` invocation should retrieve.
+#[derive(Debug)]
 enum FetchTarget {
     /// One URL, keeping the historical single-result response shape.
     Single(String),
@@ -220,8 +246,12 @@ impl WebFetchTool {
         format: OutputFormat,
         secrets: Option<&SecretScope>,
     ) -> HermesResult<FetchedPage> {
-        let (validated_url, pinned_addrs) =
-            resolve_and_validate_url_bounded(raw_url.to_owned(), self.allow_private).await?;
+        let (validated_url, pinned_addrs) = resolve_and_validate_url_bounded_with_secrets(
+            raw_url.to_owned(),
+            self.allow_private,
+            secrets,
+        )
+        .await?;
         let client = web_client(&validated_url, &pinned_addrs, secrets)?;
         let response = client
             .get(validated_url.clone())
@@ -261,10 +291,13 @@ impl WebFetchTool {
             sanitize_payload_text(&decoded)
         };
         Ok(FetchedPage {
-            url: validated_url.to_string(),
+            url: Redactor::redact_text(
+                &redact_url_userinfo_for_output(validated_url.as_str()),
+                secrets,
+            ),
             status,
             content_type,
-            text,
+            text: Redactor::redact_text(&text, secrets),
             bytes_read: body.bytes.len(),
             truncated: body.truncated,
         })
@@ -300,7 +333,7 @@ impl WebFetchTool {
                 Err(error) => entries.push(json!({
                     "url": Redactor::redact_text(&redact_url_userinfo_for_output(raw_url), secrets),
                     "ok": false,
-                    "error": error.to_string(),
+                    "error": Redactor::redact_text(&error.to_string(), secrets),
                 })),
             }
         }
@@ -308,38 +341,151 @@ impl WebFetchTool {
     }
 }
 
+/// Whether `scheme` is a valid RFC 3986 scheme name.
+fn is_valid_url_scheme(scheme: &str) -> bool {
+    !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
 fn redact_url_userinfo_for_output(raw: &str) -> String {
     if let Ok(mut url) = Url::parse(raw) {
+        if url.cannot_be_a_base() || url.host_str().is_none() {
+            return "[REDACTED_URL]".to_owned();
+        }
         let has_userinfo = !url.username().is_empty() || url.password().is_some();
-        if !has_userinfo && url.fragment().is_none() {
+        let has_credential_query = url
+            .query_pairs()
+            .any(|(key, value)| is_credential_query_pair(&key, &value));
+        if !has_userinfo && !has_credential_query && url.fragment().is_none() {
             return raw.to_owned();
         }
         let _ = url.set_username("");
         let _ = url.set_password(None);
         url.set_fragment(None);
+        if has_credential_query {
+            let kept: Vec<(String, String)> = url
+                .query_pairs()
+                .filter(|(key, value)| !is_credential_query_pair(key, value))
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect();
+            if kept.is_empty() {
+                url.set_query(None);
+            } else {
+                url.query_pairs_mut().clear().extend_pairs(kept);
+            }
+        }
         return url.to_string();
     }
 
     let Some((scheme, remainder)) = raw.split_once("://") else {
-        return raw.to_owned();
+        // No scheme separator (scheme-relative or relative input): never
+        // return the input byte-for-byte. The query is still scrubbed, and
+        // userinfo before the path is still dropped.
+        let leading = if raw.starts_with("//") { "//" } else { "" };
+        let after_slashes = raw.strip_prefix("//").unwrap_or(raw);
+        let authority_end = after_slashes
+            .find(['/', '\\', '?', '#'])
+            .unwrap_or(after_slashes.len());
+        let (authority, tail) = after_slashes.split_at(authority_end);
+        let scrubbed_tail = scrub_fallback_query(tail);
+        if let Some(at) = authority.rfind('@') {
+            let host = &authority[at + 1..];
+            if host.is_empty() {
+                return "[REDACTED_URL]".to_owned();
+            }
+            return format!("{leading}{host}{scrubbed_tail}");
+        }
+        if raw.contains('@') {
+            return "[REDACTED_URL]".to_owned();
+        }
+        return format!("{leading}{authority}{scrubbed_tail}");
     };
+    if !is_valid_url_scheme(scheme) {
+        return "[REDACTED_URL]".to_owned();
+    }
     let authority_end = remainder
         .find(['/', '\\', '?', '#'])
         .unwrap_or(remainder.len());
     let (authority, tail) = remainder.split_at(authority_end);
+    let scrubbed_tail = scrub_fallback_query(tail);
     let Some(at) = authority.rfind('@') else {
         if raw.contains('@') {
             return format!("{scheme}://[REDACTED_URL]");
         }
-        return raw.to_owned();
+        return format!("{scheme}://{authority}{scrubbed_tail}");
     };
     let Some(host) = authority.get(at + 1..) else {
         return format!("{scheme}://[REDACTED_URL]");
     };
-    if scheme.is_empty() || host.is_empty() {
+    if host.is_empty() {
         return format!("{scheme}://[REDACTED_URL]");
     }
-    format!("{scheme}://{host}{tail}")
+    format!("{scheme}://{host}{scrubbed_tail}")
+}
+
+/// Drop credential query pairs from the query portion of an unparsable URL tail.
+fn scrub_fallback_query(tail: &str) -> String {
+    let Some((path, rest)) = tail.split_once('?') else {
+        return tail.to_owned();
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((query, fragment)) => (query, format!("#{fragment}")),
+        None => (rest, String::new()),
+    };
+    let scrubbed = query
+        .split('&')
+        .filter(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            // Compare both the raw and the percent-decoded key so encoded
+            // names like `app%5fkey` cannot dodge the credential scrub.
+            let decoded_key = percent_decode_query_component(key);
+            !is_credential_query_pair(key, value) && !is_credential_query_pair(&decoded_key, value)
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    if scrubbed.is_empty() {
+        return format!("{path}{fragment}");
+    }
+    format!("{path}?{scrubbed}{fragment}")
+}
+
+/// Percent-decode a query key for credential inspection.
+///
+/// Decodes `%XX` hex escapes (case-insensitive digits) and `+` as a space;
+/// malformed escapes are kept as-is. Keys are short, so this bounded copy is
+/// enough without a separate decoding dependency.
+fn percent_decode_query_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'%' && index + 2 < bytes.len() {
+            let hi = hex_digit_value(bytes[index + 1]);
+            let lo = hex_digit_value(bytes[index + 2]);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                decoded.push(hi * 16 + lo);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(if byte == b'+' { b' ' } else { byte });
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Numeric value of one ASCII hex digit.
+fn hex_digit_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn output_format_from_args(args: &Value) -> HermesResult<OutputFormat> {
@@ -370,9 +516,11 @@ fn fetch_target_from_args(args: &Value) -> HermesResult<FetchTarget> {
         (None, None) => Err(HermesError::Validation(
             "one of 'url' or 'urls' is required".to_owned(),
         )),
-        (Some(_), None) => Ok(FetchTarget::Single(
-            required_string(args, "url")?.to_owned(),
-        )),
+        (Some(_), None) => {
+            let url = required_string(args, "url")?.to_owned();
+            ensure_url_length(&url, "'url'")?;
+            Ok(FetchTarget::Single(url))
+        }
         (None, Some(_)) => Ok(FetchTarget::Batch(urls_from_args(args)?)),
     }
 }
@@ -393,7 +541,8 @@ fn urls_from_args(args: &Value) -> HermesResult<Vec<String>> {
     }
     raw.iter()
         .map(|item| {
-            item.as_str()
+            let url = item
+                .as_str()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
@@ -401,9 +550,24 @@ fn urls_from_args(args: &Value) -> HermesResult<Vec<String>> {
                     HermesError::Validation(
                         "'urls' must contain only non-empty string URLs".to_owned(),
                     )
-                })
+                })?;
+            ensure_url_length(&url, "'urls' entries")?;
+            Ok(url)
         })
         .collect()
+}
+
+/// Reject a `web_fetch` URL argument longer than [`MAX_WEB_URL_BYTES`].
+///
+/// `label` names the argument in the error message, for example `'url'` or
+/// `'urls' entries`.
+fn ensure_url_length(url: &str, label: &str) -> HermesResult<()> {
+    if url.len() > MAX_WEB_URL_BYTES {
+        return Err(HermesError::Validation(format!(
+            "{label} must be at most {MAX_WEB_URL_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 fn truncate_text_to_budget(
@@ -443,27 +607,27 @@ fn bounded_batch_output(entries: Vec<Value>) -> HermesResult<ToolResult> {
 }
 
 fn shrink_longest_batch_text(entries: &mut [Value]) -> bool {
-    let mut longest_index = None;
+    let mut longest = None;
     let mut longest_len = 0_usize;
     for (index, entry) in entries.iter().enumerate() {
-        if entry.get("ok").and_then(Value::as_bool) != Some(true) {
+        let Some(field) = batch_entry_text_field(entry) else {
             continue;
-        }
-        let Some(text) = entry.get("text").and_then(Value::as_str) else {
+        };
+        let Some(text) = entry.get(field).and_then(Value::as_str) else {
             continue;
         };
         if text.len() > longest_len {
             longest_len = text.len();
-            longest_index = Some(index);
+            longest = Some((index, field));
         }
     }
-    let Some(index) = longest_index else {
+    let Some((index, field)) = longest else {
         return false;
     };
     let Some(object) = entries[index].as_object_mut() else {
         return false;
     };
-    let Some(kept) = object.get("text").and_then(Value::as_str).map(|text| {
+    let Some(kept) = object.get(field).and_then(Value::as_str).map(|text| {
         let kept = &text[..text.floor_char_boundary(longest_len / 2)];
         kept.to_owned()
     }) else {
@@ -472,9 +636,22 @@ fn shrink_longest_batch_text(entries: &mut [Value]) -> bool {
     if kept.len() >= longest_len {
         return false;
     }
-    object.insert("text".to_owned(), Value::String(kept));
+    object.insert(field.to_owned(), Value::String(kept));
     object.insert("truncated".to_owned(), Value::Bool(true));
     true
+}
+
+/// Name of the shrinkable text field of a batch entry: `text` for successful
+/// fetches and `error` for failures, so oversize error payloads get trimmed
+/// instead of failing batch serialization.
+fn batch_entry_text_field(entry: &Value) -> Option<&'static str> {
+    let field = if entry.get("ok").and_then(Value::as_bool) == Some(true) {
+        "text"
+    } else {
+        "error"
+    };
+    entry.get(field).and_then(Value::as_str)?;
+    Some(field)
 }
 
 fn response_content_type(headers: &reqwest::header::HeaderMap) -> HermesResult<Option<String>> {
@@ -529,10 +706,11 @@ impl WebSearchTool {
         &self,
         endpoint: &str,
         query: &str,
+        secrets: Option<&SecretScope>,
     ) -> HermesResult<(Url, Vec<SocketAddr>)> {
         let (raw, has_placeholder) = expand_search_endpoint(endpoint, query)?;
         let (mut validated_url, pinned_addrs) =
-            resolve_and_validate_url_bounded(raw, self.allow_private).await?;
+            resolve_and_validate_url_bounded_with_secrets(raw, self.allow_private, secrets).await?;
         if !has_placeholder {
             validated_url.query_pairs_mut().append_pair("q", query);
         }
@@ -547,12 +725,15 @@ impl WebSearchTool {
         query: &str,
         ctx: &ToolContext,
     ) -> HermesResult<ToolResult> {
+        // This path never sends `SECRET_CUSTOM_API_KEY` or any provider secret,
+        // so only credentials carried by the URL itself guard cleartext HTTP.
         if let Ok(parsed) = Url::parse(endpoint) {
-            reject_cleartext_api_key(SearchProvider::Custom, &parsed, ctx.secrets.as_ref())?;
+            reject_cleartext_url_credentials(&parsed, None)?;
         }
-        let (endpoint_url, pinned_addrs) = self.endpoint_for_query(endpoint, query).await?;
-        reject_cleartext_api_key(SearchProvider::Custom, &endpoint_url, ctx.secrets.as_ref())?;
         let secrets = Some(ctx.secrets.as_ref());
+        let (endpoint_url, pinned_addrs) =
+            self.endpoint_for_query(endpoint, query, secrets).await?;
+        reject_cleartext_url_credentials(&endpoint_url, Some(&pinned_addrs))?;
         let client = web_client(&endpoint_url, &pinned_addrs, secrets)?;
         let response = client
             .get(endpoint_url.clone())
@@ -587,11 +768,15 @@ impl WebSearchTool {
         secrets: &SecretScope,
     ) -> HermesResult<ToolResult> {
         if let Ok(parsed) = Url::parse(&plan.url) {
-            reject_cleartext_api_key(plan.provider, &parsed, secrets)?;
+            reject_cleartext_api_key(plan.provider, &parsed, None, secrets)?;
         }
-        let (validated_url, pinned_addrs) =
-            resolve_and_validate_url_bounded(plan.url.clone(), self.allow_private).await?;
-        reject_cleartext_api_key(plan.provider, &validated_url, secrets)?;
+        let (validated_url, pinned_addrs) = resolve_and_validate_url_bounded_with_secrets(
+            plan.url.clone(),
+            self.allow_private,
+            Some(secrets),
+        )
+        .await?;
+        reject_cleartext_api_key(plan.provider, &validated_url, Some(&pinned_addrs), secrets)?;
         let secrets_ref = Some(secrets);
         let client = web_client(&validated_url, &pinned_addrs, secrets_ref)?;
         let mut request = match plan.body.as_ref() {
@@ -608,10 +793,18 @@ impl WebSearchTool {
         let status = response.status().as_u16();
         let body = read_bounded_response(response, secrets_ref).await?;
         let payload = serde_json::from_slice::<Value>(&body.bytes).map_err(|_| {
-            HermesError::Tool(format!(
-                "{} search response was not valid JSON",
-                plan.provider.tag()
-            ))
+            if body.truncated {
+                HermesError::Tool(format!(
+                    "{} search response was truncated at the {}-byte limit and could not be parsed as JSON",
+                    plan.provider.tag(),
+                    MAX_WEB_BODY_BYTES
+                ))
+            } else {
+                HermesError::Tool(format!(
+                    "{} search response was not valid JSON",
+                    plan.provider.tag()
+                ))
+            }
         })?;
         let hits = plan.provider.parse_results(&payload, limit)?;
         let results: Vec<Value> = hits
@@ -840,7 +1033,7 @@ fn plan_secret_search(
         let (raw, has_placeholder) = expand_search_endpoint(&endpoint, query)?;
         let url = with_default_query_parameter(raw, has_placeholder, query);
         if let Ok(parsed) = Url::parse(&url) {
-            reject_cleartext_api_key(SearchProvider::Custom, &parsed, secrets)?;
+            reject_cleartext_api_key(SearchProvider::Custom, &parsed, None, secrets)?;
         }
         return Ok(Some(SearchPlan {
             provider: SearchProvider::Custom,
@@ -851,7 +1044,7 @@ fn plan_secret_search(
     if let Some(base_url) = non_empty_secret(secrets, SECRET_SEARXNG_URL) {
         let plan = build_searxng_plan(&base_url, query)?;
         if let Ok(parsed) = Url::parse(&plan.url) {
-            reject_cleartext_api_key(SearchProvider::SearxNg, &parsed, secrets)?;
+            reject_cleartext_api_key(SearchProvider::SearxNg, &parsed, None, secrets)?;
         }
         return Ok(Some(plan));
     }
@@ -915,29 +1108,56 @@ fn is_loopback_host(url: &Url) -> bool {
     })
 }
 
+/// Query parameter keys whose non-empty values are treated as credentials:
+/// refused over cleartext HTTP and scrubbed from URLs rendered into tool output.
+const CREDENTIAL_QUERY_KEYS: &[&str] = &[
+    "key",
+    "api_key",
+    "apikey",
+    "api-key",
+    "x-api-key",
+    "bearer",
+    "token",
+    "access_token",
+    "auth_token",
+    "password",
+    "client_secret",
+    "app_key",
+    "auth",
+    "secret",
+    "subscription-key",
+];
+
+fn is_credential_query_pair(key: &str, value: &str) -> bool {
+    !value.is_empty()
+        && CREDENTIAL_QUERY_KEYS
+            .iter()
+            .any(|candidate| key.eq_ignore_ascii_case(candidate))
+}
+
 fn url_query_has_credential(url: &Url) -> bool {
-    const CREDENTIAL_KEYS: &[&str] = &[
-        "key",
-        "api_key",
-        "apikey",
-        "api-key",
-        "token",
-        "access_token",
-        "auth",
-        "secret",
-        "subscription-key",
-    ];
-    url.query_pairs().any(|(key, value)| {
-        !value.is_empty()
-            && CREDENTIAL_KEYS
-                .iter()
-                .any(|candidate| key.eq_ignore_ascii_case(candidate))
-    })
+    url.query_pairs()
+        .any(|(key, value)| is_credential_query_pair(&key, &value))
+}
+
+/// Whether cleartext HTTP to this destination is confined to loopback.
+///
+/// A resolved address list is required when known: a `localhost` host that
+/// actually resolves to a non-loopback address must not be treated as loopback.
+fn is_loopback_target(url: &Url, pinned_addrs: Option<&[SocketAddr]>) -> bool {
+    if !is_loopback_host(url) {
+        return false;
+    }
+    match pinned_addrs {
+        None => true,
+        Some(addrs) => !addrs.is_empty() && addrs.iter().all(|addr| addr.ip().is_loopback()),
+    }
 }
 
 fn reject_cleartext_api_key(
     provider: SearchProvider,
     url: &Url,
+    pinned_addrs: Option<&[SocketAddr]>,
     secrets: &SecretScope,
 ) -> HermesResult<()> {
     let has_api_key = match provider {
@@ -945,11 +1165,32 @@ fn reject_cleartext_api_key(
         SearchProvider::SearxNg => non_empty_secret(secrets, SECRET_SEARXNG_API_KEY).is_some(),
         SearchProvider::Brave | SearchProvider::Tavily | SearchProvider::Exa => false,
     } || url_query_has_credential(url);
-    if has_api_key && url.scheme() == "http" && !is_loopback_host(url) {
+    if has_api_key && url.scheme() == "http" && !is_loopback_target(url, pinned_addrs) {
         return Err(HermesError::Validation(format!(
             "refusing to send {} API key over cleartext HTTP to a non-loopback host",
             provider.tag()
         )));
+    }
+    Ok(())
+}
+
+/// Refuse cleartext HTTP to non-loopback hosts when the URL itself carries
+/// credentials, either as userinfo or as a credential query pair.
+///
+/// Unlike [`reject_cleartext_api_key`], this does not consider provider
+/// secrets, so endpoints that never apply authentication are not rejected
+/// merely because an unrelated API key is configured.
+fn reject_cleartext_url_credentials(
+    url: &Url,
+    pinned_addrs: Option<&[SocketAddr]>,
+) -> HermesResult<()> {
+    let has_url_credentials =
+        url_query_has_credential(url) || !url.username().is_empty() || url.password().is_some();
+    if has_url_credentials && url.scheme() == "http" && !is_loopback_target(url, pinned_addrs) {
+        return Err(HermesError::Validation(
+            "refusing to send URL credentials over cleartext HTTP to a non-loopback host"
+                .to_owned(),
+        ));
     }
     Ok(())
 }
@@ -1277,8 +1518,10 @@ async fn read_bounded_response(
     secrets: Option<&SecretScope>,
 ) -> HermesResult<BoundedBody> {
     let mut bytes = Vec::new();
-    let content_length = response.content_length();
-    let mut truncated = content_length.is_some_and(|length| length > MAX_WEB_BODY_BYTES as u64);
+    // Truncation is tracked strictly by the incoming chunk bytes: a spoofed or
+    // compressed `Content-Length` never marks a complete body truncated, and
+    // never lets a body that actually exceeds the cap pass as complete.
+    let mut truncated = false;
     while let Some(chunk) = response
         .chunk()
         .await
@@ -1291,15 +1534,36 @@ async fn read_bounded_response(
             break;
         }
         bytes.extend_from_slice(&chunk);
-        // When `Content-Length` is absent (e.g. chunked transfer), continue polling once at the
-        // cap so an exact-cap body reports `truncated: false` and `cap + 1` reports `true`.
-        if bytes.len() == MAX_WEB_BODY_BYTES
-            && (truncated || content_length == Some(MAX_WEB_BODY_BYTES as u64))
-        {
-            break;
-        }
+    }
+    if truncated {
+        // A multi-byte character split at the byte cap must not surface as a
+        // spurious replacement character, so drop the incomplete tail sequence.
+        bytes.truncate(utf8_complete_prefix_len(&bytes));
     }
     Ok(BoundedBody { bytes, truncated })
+}
+
+/// Length of the longest prefix of `bytes` that ends on a UTF-8 character boundary.
+///
+/// Only an incomplete sequence at the very end is trimmed; interior invalid
+/// bytes are left for `String::from_utf8_lossy` to replace. Interior invalid
+/// bytes are skipped while scanning so a truncated trailing multi-byte
+/// sequence after them is still trimmed.
+fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match std::str::from_utf8(&bytes[offset..]) {
+            Ok(_) => return bytes.len(),
+            Err(error) => match error.error_len() {
+                // A definite interior invalid sequence: skip past it and keep
+                // checking the remainder for a truncated tail.
+                Some(invalid) => offset += error.valid_up_to() + invalid,
+                // Incomplete trailing multi-byte sequence: trim here.
+                None => return offset + error.valid_up_to(),
+            },
+        }
+    }
+    bytes.len()
 }
 
 fn web_client(
@@ -1412,9 +1676,12 @@ static HTML_TAG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?s)
 fn html_to_text(input: &str) -> HermesResult<String> {
     let without_scripts = replace_pattern(input, &HTML_SCRIPT_RE, "")?;
     let without_styles = replace_pattern(&without_scripts, &HTML_STYLE_RE, "")?;
-    let without_unclosed_blocks = replace_pattern(&without_styles, &HTML_UNCLOSED_BLOCK_RE, "")?;
-    let without_comments = replace_pattern(&without_unclosed_blocks, &HTML_COMMENT_RE, "")?;
-    let with_breaks = replace_pattern(&without_comments, &HTML_BREAK_TAG_RE, "\n")?;
+    // Comments are stripped before the unclosed-block fallback: a comment like
+    // `<!-- <script> -->` would otherwise let the fallback wipe out the rest
+    // of the document.
+    let without_comments = replace_pattern(&without_styles, &HTML_COMMENT_RE, "")?;
+    let without_unclosed_blocks = replace_pattern(&without_comments, &HTML_UNCLOSED_BLOCK_RE, "")?;
+    let with_breaks = replace_pattern(&without_unclosed_blocks, &HTML_BREAK_TAG_RE, "\n")?;
     let without_tags = replace_pattern(&with_breaks, &HTML_TAG_RE, "")?;
     let decoded = decode_html_entities(&without_tags);
     Ok(normalize_text(&decoded))
@@ -1457,8 +1724,10 @@ fn decode_html_entities(input: &str) -> String {
             output.push(character);
             rest = &candidate[semicolon + 1..];
         } else {
-            output.push_str(&candidate[..=semicolon]);
-            rest = &candidate[semicolon + 1..];
+            // Unrecognized entity: emit only the ampersand and rescan right
+            // after it so a following valid entity (`a & b &lt;`) still decodes.
+            output.push('&');
+            rest = &rest[ampersand + 1..];
         }
     }
     output.push_str(rest);
@@ -1499,19 +1768,6 @@ fn normalize_text(input: &str) -> String {
     lines.join("\n")
 }
 
-static MD_NAV_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?is)<nav\b[^>]*>.*?</nav\s*>").ok());
-static MD_FOOTER_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?is)<footer\b[^>]*>.*?</footer\s*>").ok());
-static MD_ASIDE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?is)<aside\b[^>]*>.*?</aside\s*>").ok());
-static MD_NOSCRIPT_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?is)<noscript\b[^>]*>.*?</noscript\s*>").ok());
-static MD_SVG_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?is)<svg\b[^>]*>.*?</svg\s*>").ok());
-static MD_UNCLOSED_BLOCK_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?is)<(?:script|style|nav|footer|aside|noscript|svg)\b[^>]*>.*$").ok()
-});
 static MD_COMMENT_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->|<!--.*$").ok());
 static MD_PRE_RE: LazyLock<Option<Regex>> =
@@ -1546,12 +1802,16 @@ fn html_to_markdown(input: &str) -> HermesResult<String> {
     // Strip NUL bytes first so `\0M<index>\0` placeholders cannot collide with input
     // (`decode_numeric_entity` also rejects NUL), avoiding double-decoding of stashed tokens.
     let without_nul = input.replace('\0', "");
-    let without_comments = replace_pattern(&without_nul, &MD_COMMENT_RE, "")?;
-    let without_blocks = strip_markdown_blocks(&without_comments)?;
+    // Script/style pairs are stripped and <pre>/<code> stashed before comments:
+    // a `<!--` inside JS or code would otherwise swallow the rest of the page.
+    let without_scripts = replace_pattern(&without_nul, &HTML_SCRIPT_RE, "")?;
+    let without_styles = replace_pattern(&without_scripts, &HTML_STYLE_RE, "")?;
     let mut tokens = Vec::new();
-    let with_pre = replace_pre_blocks(&without_blocks, &mut tokens)?;
+    let with_pre = replace_pre_blocks(&without_styles, &mut tokens)?;
     let with_code = replace_code_spans(&with_pre, &mut tokens)?;
-    let with_links = replace_links(&with_code, &mut tokens)?;
+    let without_comments = replace_pattern(&with_code, &MD_COMMENT_RE, "")?;
+    let without_blocks = strip_markdown_blocks(&without_comments)?;
+    let with_links = replace_links(&without_blocks, &mut tokens)?;
     let with_heading_closes = replace_pattern(&with_links, &MD_HEADING_CLOSE_RE, "\n\n")?;
     let with_heading_opens = replace_heading_opens(&with_heading_closes)?;
     let with_list_closes = replace_pattern(&with_heading_opens, &MD_LIST_CLOSE_RE, "")?;
@@ -1565,19 +1825,272 @@ fn html_to_markdown(input: &str) -> HermesResult<String> {
 }
 
 fn strip_markdown_blocks(input: &str) -> HermesResult<String> {
-    let mut current = input.to_owned();
-    for pattern in [
-        &HTML_SCRIPT_RE,
-        &HTML_STYLE_RE,
-        &MD_NOSCRIPT_RE,
-        &MD_SVG_RE,
-        &MD_ASIDE_RE,
-        &MD_FOOTER_RE,
-        &MD_NAV_RE,
-    ] {
-        current = replace_pattern(&current, pattern, "")?;
+    let without_noscript = strip_nested_block_spans(input, "noscript");
+    let without_svg = strip_nested_block_spans(&without_noscript, "svg");
+    let without_aside = strip_nested_block_spans(&without_svg, "aside");
+    let without_footer = strip_nested_block_spans(&without_aside, "footer");
+    let without_nav = strip_nested_block_spans(&without_footer, "nav");
+    replace_pattern(&without_nav, &HTML_UNCLOSED_BLOCK_RE, "")
+}
+
+/// Removes every `<tag ...> ... </tag>` span, nested same-name spans included,
+/// with a single depth-tracking linear pass per tag so nested blocks cannot
+/// leak their outer content and pathological nesting cannot blow up into
+/// quadratic rescanning. An open tag with no matching close strips to the end
+/// of the input, mirroring the unclosed-block fallback it replaces.
+fn strip_nested_block_spans(input: &str, tag: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some((open_at, open)) = find_block_open(rest, tag) {
+        output.push_str(&rest[..open_at]);
+        match open {
+            TagOpenOutcome::Closed { len, self_closing } => {
+                if self_closing {
+                    // A self-closing tag carries no content and waits for no close.
+                    rest = &rest[open_at + len..];
+                    continue;
+                }
+                let content = &rest[open_at + len..];
+                match find_block_close(content, tag) {
+                    Some(consumed) => {
+                        rest = &content[consumed..];
+                    }
+                    None => {
+                        // Unclosed block: the remainder of the document is dropped.
+                        rest = "";
+                    }
+                }
+            }
+            TagOpenOutcome::Unterminated | TagOpenOutcome::NotAtTag => {
+                // `find_block_open` only yields Closed or Unterminated. Fail
+                // closed and drop everything from the candidate to EOF.
+                rest = "";
+                break;
+            }
+        }
     }
-    replace_pattern(&current, &MD_UNCLOSED_BLOCK_RE, "")
+    output.push_str(rest);
+    output
+}
+
+/// Position and outcome of the next `<tag ...>` candidate for `tag`.
+fn find_block_open(input: &str, tag: &str) -> Option<(usize, TagOpenOutcome)> {
+    let mut scan = 0_usize;
+    while let Some(offset) = input[scan..].find('<') {
+        let at = scan + offset;
+        match tag_open_len(&input[at..], tag) {
+            TagOpenOutcome::NotAtTag => scan = at + 1,
+            outcome => return Some((at, outcome)),
+        }
+    }
+    None
+}
+
+/// Byte length consumed up to and including the `</tag>` close that matches
+/// the already-consumed opening tag, skipping over nested same-name opens.
+/// Returns `None` when the open tag is never closed or an inner tag is
+/// unterminated, so the caller can drop the outer block without rescanning.
+fn find_block_close(content: &str, tag: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut scan = 0_usize;
+    while let Some(offset) = content[scan..].find('<') {
+        let at = scan + offset;
+        if let Some(close_len) = tag_close_len(&content[at..], tag) {
+            if depth == 0 {
+                return Some(at + close_len);
+            }
+            depth -= 1;
+            scan = at + close_len;
+        } else {
+            match tag_open_len(&content[at..], tag) {
+                TagOpenOutcome::Closed { len, self_closing } => {
+                    if !self_closing {
+                        depth += 1;
+                    }
+                    scan = at + len;
+                }
+                TagOpenOutcome::Unterminated => return None,
+                TagOpenOutcome::NotAtTag => match any_tag_len(&content[at..]) {
+                    TagOpenOutcome::Closed { len, .. } => {
+                        // Skip whole other tags so tag-like text inside their
+                        // quoted attribute values is never mistaken for a
+                        // block boundary.
+                        scan = at + len;
+                    }
+                    TagOpenOutcome::Unterminated => return None,
+                    TagOpenOutcome::NotAtTag => scan = at + 1,
+                },
+            }
+        }
+    }
+    None
+}
+
+/// Outcome of inspecting an opening tag at a `<` boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TagOpenOutcome {
+    /// The input does not start with the tag sought by the caller.
+    NotAtTag,
+    /// The tag closes after `len` bytes, optionally self-closing.
+    Closed { len: usize, self_closing: bool },
+    /// A tag candidate starts here but has no unquoted `>` before EOF.
+    Unterminated,
+}
+
+/// Attribute parsing state used only to classify a trailing `/>`.
+#[derive(Clone, Copy)]
+enum AttributeState {
+    Space,
+    AttrName,
+    AfterEq,
+    Quoted(u8),
+    UnquotedValue,
+}
+
+/// Outcome of scanning an opening tag `<tag ...>` at the start of `input`.
+/// The tag name must be followed by a non-name byte so `<naval>` never
+/// matches a `nav` block. Quoted attribute values may contain `>`, `/`, and
+/// tag-like text, none of which terminate the tag. Attribute state ensures a
+/// slash before `>` self-closes only when it is not part of an unquoted
+/// attribute value. Scanning that reaches EOF without an unquoted `>` returns
+/// `Unterminated`.
+fn tag_open_len(input: &str, tag: &str) -> TagOpenOutcome {
+    let Some(after_lt) = input.strip_prefix('<') else {
+        return TagOpenOutcome::NotAtTag;
+    };
+    if after_lt.len() < tag.len()
+        || !after_lt.is_char_boundary(tag.len())
+        || !after_lt[..tag.len()].eq_ignore_ascii_case(tag)
+    {
+        return TagOpenOutcome::NotAtTag;
+    }
+    let after_name = &after_lt[tag.len()..];
+    let Some(boundary) = after_name.chars().next() else {
+        return TagOpenOutcome::Unterminated;
+    };
+    if matches!(
+        boundary,
+        'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | ':'
+    ) {
+        return TagOpenOutcome::NotAtTag;
+    }
+    let bytes = after_name.as_bytes();
+    let mut state = AttributeState::Space;
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match state {
+            AttributeState::Quoted(open_quote) => {
+                if byte == open_quote {
+                    state = AttributeState::Space;
+                }
+            }
+            AttributeState::Space => match byte {
+                b'>' => {
+                    let self_closing = index > 0 && bytes[index - 1] == b'/';
+                    return TagOpenOutcome::Closed {
+                        len: 1 + tag.len() + index + 1,
+                        self_closing,
+                    };
+                }
+                b'"' | b'\'' => state = AttributeState::Quoted(byte),
+                b'/' => {}
+                byte if byte.is_ascii_whitespace() => {}
+                _ => state = AttributeState::AttrName,
+            },
+            AttributeState::AttrName => match byte {
+                b'>' => {
+                    let self_closing = index > 0 && bytes[index - 1] == b'/';
+                    return TagOpenOutcome::Closed {
+                        len: 1 + tag.len() + index + 1,
+                        self_closing,
+                    };
+                }
+                b'=' => state = AttributeState::AfterEq,
+                b'"' | b'\'' => state = AttributeState::Quoted(byte),
+                b'/' => {}
+                byte if byte.is_ascii_whitespace() => state = AttributeState::Space,
+                _ => {}
+            },
+            AttributeState::AfterEq => match byte {
+                b'>' => {
+                    return TagOpenOutcome::Closed {
+                        len: 1 + tag.len() + index + 1,
+                        self_closing: false,
+                    };
+                }
+                b'"' | b'\'' => state = AttributeState::Quoted(byte),
+                byte if byte.is_ascii_whitespace() => {}
+                _ => state = AttributeState::UnquotedValue,
+            },
+            AttributeState::UnquotedValue => match byte {
+                b'>' => {
+                    return TagOpenOutcome::Closed {
+                        len: 1 + tag.len() + index + 1,
+                        self_closing: false,
+                    };
+                }
+                byte if byte.is_ascii_whitespace() => state = AttributeState::Space,
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    TagOpenOutcome::Unterminated
+}
+
+/// Outcome of scanning any tag `<...>` at the start of `input`.
+/// Quoted attribute values may contain `>` and `<tag`-like text without
+/// terminating the tag; an unquoted `<` means this is plain text, not a tag.
+/// Reaching EOF without an unquoted `>` returns `Unterminated`.
+fn any_tag_len(input: &str) -> TagOpenOutcome {
+    let Some(after_lt) = input.strip_prefix('<') else {
+        return TagOpenOutcome::NotAtTag;
+    };
+    let bytes = after_lt.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (index, &byte) in bytes.iter().enumerate() {
+        match quote {
+            Some(open_quote) if byte == open_quote => quote = None,
+            Some(_) => {}
+            None => match byte {
+                b'>' => {
+                    return TagOpenOutcome::Closed {
+                        len: index + 2,
+                        // Self-closing state is irrelevant when skipping
+                        // non-target tags.
+                        self_closing: false,
+                    };
+                }
+                b'"' | b'\'' => quote = Some(byte),
+                b'<' => return TagOpenOutcome::NotAtTag,
+                _ => {}
+            },
+        }
+    }
+    TagOpenOutcome::Unterminated
+}
+
+/// Byte length of a closing tag `</tag>` (with optional trailing whitespace)
+/// at the start of `input`, if any.
+fn tag_close_len(input: &str, tag: &str) -> Option<usize> {
+    let after_close = input.strip_prefix("</")?;
+    if !matches_name_prefix(after_close, tag) {
+        return None;
+    }
+    let after_name = &after_close[tag.len()..];
+    let trimmed = after_name.trim_start();
+    trimmed.strip_prefix('>')?;
+    Some(input.len() - trimmed.len() + 1)
+}
+
+/// ASCII case-insensitive check that `input` starts with `tag` as a whole
+/// name (followed by at least one more byte on a char boundary).
+fn matches_name_prefix(input: &str, tag: &str) -> bool {
+    let name_len = tag.len();
+    input.len() > name_len
+        && input.is_char_boundary(name_len)
+        && input[..name_len].eq_ignore_ascii_case(tag)
 }
 
 fn stash_markdown_token(tokens: &mut Vec<String>, rendered: String) -> String {
@@ -1654,7 +2167,10 @@ fn replace_links(input: &str, tokens: &mut Vec<String>) -> HermesResult<String> 
             if label.is_empty() {
                 escaped_url
             } else {
-                let escaped_label = label.replace('[', "\\[").replace(']', "\\]");
+                let escaped_label = label
+                    .replace('\\', "\\\\")
+                    .replace('[', "\\[")
+                    .replace(']', "\\]");
                 format!("[{escaped_label}]({escaped_url})")
             }
         } else {
@@ -1735,11 +2251,15 @@ fn normalize_markdown_text(input: &str) -> String {
         let trimmed = line.trim_end();
         if let Some(ticks) = fence_backtick_count(trimmed) {
             match open_fence {
-                None => open_fence = Some(ticks),
-                Some(expected) if ticks == expected && trimmed.len() == ticks => {
+                // Open only on a clean fence line: backticks after the fence
+                // mean content, never an opener that could lock the fence
+                // state open for the rest of the document.
+                None if !trimmed[ticks..].contains('`') => open_fence = Some(ticks),
+                // A closing fence may be longer than the opening one.
+                Some(expected) if ticks >= expected && trimmed.len() == ticks => {
                     open_fence = None;
                 }
-                Some(_) => {}
+                _ => {}
             }
             kept.push(trimmed);
             previous_blank = false;
@@ -2050,12 +2570,47 @@ mod tests {
                 "SSRF policy violation: URL 'https://api.example.com/search?apikey=supersecret' resolved to no addresses".to_owned(),
             ),
             "https://api.example.com/search?apikey=supersecret",
+            None,
         );
         assert!(matches!(empty_dns, HermesError::Security(_)));
         assert_eq!(
             empty_dns.to_string(),
             "security refusal: SSRF policy violation: URL 'https://api.example.com/search' resolved to no addresses"
         );
+
+        // The `Url`-normalized spelling of the input is replaced as well, and
+        // Security, Validation, and Tool variants all have secret values redacted.
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("SEARCH_TOKEN", "synthetic-search-secret-999")
+            .unwrap();
+        let normalized = sanitize_url_error(
+            HermesError::Tool(
+                "request to 'http://example.com/a?apikey=supersecret' failed".to_owned(),
+            ),
+            "HTTP://Example.com:80/a?apikey=supersecret",
+            None,
+        );
+        assert_eq!(
+            normalized.to_string(),
+            "tool error: request to 'http://example.com/a' failed"
+        );
+        for error in [
+            HermesError::Security("leaked synthetic-search-secret-999".to_owned()),
+            HermesError::Validation("leaked synthetic-search-secret-999".to_owned()),
+            HermesError::Tool("leaked synthetic-search-secret-999".to_owned()),
+        ] {
+            let rendered = sanitize_url_error(
+                error,
+                "https://api.example.com/search?q=rust",
+                Some(&secrets),
+            )
+            .to_string();
+            assert!(
+                !rendered.contains("synthetic-search-secret-999"),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]
@@ -2174,6 +2729,185 @@ mod tests {
             assert_eq!(body.bytes.len(), MAX_WEB_BODY_BYTES);
             assert_eq!(body.truncated, expect_truncated, "total_len={total_len}");
         }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_response_ignores_content_length_and_trims_split_utf8() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // A Content-Length equal to the cap is not trusted to end the body early:
+        // truncation still depends purely on whether more bytes arrive.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut framed = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {MAX_WEB_BODY_BYTES}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        framed.resize(framed.len() + MAX_WEB_BODY_BYTES, b'a');
+        let _srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let stream = reader.into_inner();
+            let _ = stream.write_all(&framed).await;
+            let _ = stream.flush().await;
+        });
+        let response = Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        let body = read_bounded_response(response, None).await.unwrap();
+        assert_eq!(body.bytes.len(), MAX_WEB_BODY_BYTES);
+        assert!(!body.truncated);
+
+        // A multi-byte character split at the cap is trimmed instead of decoding
+        // to a spurious replacement character.
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp.local_addr().unwrap();
+        let _split = tokio::spawn(async move {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let stream = reader.into_inner();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut payload = vec![b'a'; MAX_WEB_BODY_BYTES - 2];
+            payload.extend_from_slice("\u{1F600}".as_bytes());
+            assert_eq!(payload.len(), MAX_WEB_BODY_BYTES + 2);
+            for part in payload.chunks(65_536) {
+                let header = format!("{:x}\r\n", part.len());
+                if stream.write_all(header.as_bytes()).await.is_err()
+                    || stream.write_all(part).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+            let _ = stream.flush().await;
+        });
+        let response = Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{tcp_addr}/"))
+            .send()
+            .await
+            .unwrap();
+        let body = read_bounded_response(response, None).await.unwrap();
+        assert!(body.truncated);
+        assert_eq!(body.bytes.len(), MAX_WEB_BODY_BYTES - 2);
+        let decoded = String::from_utf8_lossy(&body.bytes);
+        assert!(!decoded.contains('\u{FFFD}'), "{decoded}");
+        assert_eq!(decoded.len(), MAX_WEB_BODY_BYTES - 2);
+    }
+
+    #[test]
+    fn utf8_complete_prefix_len_trims_only_incomplete_trailing_sequences() {
+        assert_eq!(utf8_complete_prefix_len(b""), 0);
+        assert_eq!(
+            utf8_complete_prefix_len(b"plain ascii"),
+            b"plain ascii".len()
+        );
+        assert_eq!(utf8_complete_prefix_len("h\u{e9}llo".as_bytes()), 6);
+        let emoji = "\u{1F600}";
+        assert_eq!(emoji.len(), 4);
+        assert_eq!(utf8_complete_prefix_len(emoji.as_bytes()), 4);
+
+        // Split multi-byte sequences trim back to the last complete character.
+        let split_emoji = &emoji.as_bytes()[..3];
+        assert_eq!(utf8_complete_prefix_len(split_emoji), 0);
+        let mixed = format!("a{emoji}");
+        assert_eq!(
+            utf8_complete_prefix_len(&mixed.as_bytes()[..mixed.len() - 1]),
+            1
+        );
+        let split_two_byte = &"\u{e9}".as_bytes()[..1];
+        assert_eq!(utf8_complete_prefix_len(split_two_byte), 0);
+
+        // Interior invalid bytes are left in place for lossy decoding.
+        let interior_invalid = [b'a', 0xFF, b'b'];
+        assert_eq!(utf8_complete_prefix_len(&interior_invalid), 3);
+    }
+
+    #[tokio::test]
+    async fn run_search_plan_reports_truncation_for_oversized_responses() {
+        use axum::routing::get;
+
+        let app = Router::new()
+            .route(
+                "/truncated",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                        format!("{{\"results\": [\"{}\"]}}", "x".repeat(300_000)),
+                    )
+                }),
+            )
+            .route(
+                "/not-json",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                        "definitely not json",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path(), SecretScope::in_memory());
+        let tool = WebSearchTool::new_allow_private(None);
+
+        let truncated_plan = SearchPlan {
+            provider: SearchProvider::Custom,
+            url: format!("http://{addr}/truncated?q=rust"),
+            body: None,
+        };
+        let error = tool
+            .run_search_plan(&truncated_plan, "rust", 5, ctx.secrets.as_ref())
+            .await
+            .unwrap_err();
+        let rendered = error.to_string();
+        assert!(rendered.contains("was truncated at the"), "{rendered}");
+        assert!(!rendered.contains("was not valid JSON"), "{rendered}");
+
+        let not_json_plan = SearchPlan {
+            provider: SearchProvider::Custom,
+            url: format!("http://{addr}/not-json?q=rust"),
+            body: None,
+        };
+        let error = tool
+            .run_search_plan(&not_json_plan, "rust", 5, ctx.secrets.as_ref())
+            .await
+            .unwrap_err();
+        let rendered = error.to_string();
+        assert!(rendered.contains("was not valid JSON"), "{rendered}");
+        assert!(!rendered.contains("was truncated at the"), "{rendered}");
     }
 
     #[test]
@@ -2933,6 +3667,84 @@ mod tests {
         );
     }
 
+    #[test]
+    fn redact_url_userinfo_for_output_rejects_malformed_scheme() {
+        assert_eq!(
+            redact_url_userinfo_for_output("bad scheme:supersecret@://example.invalid/p"),
+            "[REDACTED_URL]"
+        );
+    }
+
+    #[test]
+    fn redact_url_userinfo_for_output_redacts_opaque_urls_and_credential_queries() {
+        // Opaque (cannot-be-a-base) and hostless URLs never render their payload.
+        for opaque in [
+            "mailto:user:secret@example.com",
+            "data:text/plain,user:secret@example.com",
+            "user:secret@example.invalid",
+        ] {
+            assert_eq!(redact_url_userinfo_for_output(opaque), "[REDACTED_URL]");
+        }
+
+        // Credential query pairs are dropped; ordinary pairs and empty values survive.
+        assert_eq!(
+            redact_url_userinfo_for_output(
+                "https://api.example.com/v1/search?apikey=supersecret&q=rust&mode=raw"
+            ),
+            "https://api.example.com/v1/search?q=rust&mode=raw"
+        );
+        assert_eq!(
+            redact_url_userinfo_for_output("https://api.example.com/v1/search?password=hunter2"),
+            "https://api.example.com/v1/search"
+        );
+        assert_eq!(
+            redact_url_userinfo_for_output("https://api.example.com/v1/search?token=&q=rust"),
+            "https://api.example.com/v1/search?token=&q=rust"
+        );
+
+        // Userinfo, credential query, and fragment stripping combine cleanly.
+        assert_eq!(
+            redact_url_userinfo_for_output(
+                "https://user:pass@api.example.com:8443/v1/search?x-api-key=abc&q=rust#top"
+            ),
+            "https://api.example.com:8443/v1/search?q=rust"
+        );
+
+        // Unparsable fallback URLs also drop credential query pairs.
+        assert_eq!(
+            redact_url_userinfo_for_output(
+                "https://user:secret@ho st/p?api_key=supersecret&q=rust"
+            ),
+            "https://ho st/p?q=rust"
+        );
+        assert_eq!(
+            redact_url_userinfo_for_output("https://ho st/p?app_key=abc#frag"),
+            "https://ho st/p#frag"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_batch_redacts_secret_values_in_failure_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("FAILED_HOST_WORD", "loopback").unwrap();
+        let ctx = test_context(dir.path(), secrets);
+        // 127.0.0.1 is refused by SSRF before any DNS or connection attempt.
+        let result = WebFetchTool::new()
+            .execute(json!({"urls": ["http://127.0.0.1:9/private"]}), &ctx)
+            .await
+            .unwrap();
+        let metadata = serde_json::to_string(&result.metadata).unwrap();
+        for rendered in [&result.output, &metadata] {
+            assert!(!rendered.contains("loopback"), "{rendered}");
+        }
+        assert_eq!(result.metadata["results"][0]["ok"], false);
+        assert_eq!(
+            result.metadata["results"][0]["url"],
+            "http://127.0.0.1:9/private"
+        );
+    }
+
     #[tokio::test]
     async fn configured_endpoint_rejects_cleartext_query_credentials() {
         let secrets = SecretScope::in_memory();
@@ -2941,8 +3753,16 @@ mod tests {
             "API_KEY",
             "ApiKey",
             "api-key",
+            "x-api-key",
+            "X-Api-Key",
+            "bearer",
             "TOKEN",
             "access_token",
+            "auth_token",
+            "password",
+            "PASSWORD",
+            "client_secret",
+            "app_key",
             "Auth",
             "secret",
             "subscription-key",
@@ -2951,7 +3771,7 @@ mod tests {
             let url = Url::parse(&endpoint).unwrap();
             assert!(
                 matches!(
-                    reject_cleartext_api_key(SearchProvider::Custom, &url, &secrets),
+                    reject_cleartext_url_credentials(&url, None),
                     Err(HermesError::Validation(_))
                 ),
                 "cleartext query key {key} should be refused"
@@ -2967,10 +3787,23 @@ mod tests {
         ] {
             let url = Url::parse(allowed).unwrap();
             assert!(
-                reject_cleartext_api_key(SearchProvider::Custom, &url, &secrets).is_ok(),
+                reject_cleartext_url_credentials(&url, None).is_ok(),
                 "allowed endpoint {allowed} should not be refused"
             );
         }
+        // Loopback allowance survives a resolved address check, and cleartext
+        // userinfo is refused just like query credentials.
+        let local = Url::parse("http://localhost:8080/search?token=credential-value").unwrap();
+        let loopback = [SocketAddr::from(([127, 0, 0, 1], 8080))];
+        assert!(reject_cleartext_url_credentials(&local, Some(&loopback)).is_ok());
+        let userinfo = Url::parse("http://user:secret@search.example.invalid/search").unwrap();
+        assert!(matches!(
+            reject_cleartext_url_credentials(&userinfo, None),
+            Err(HermesError::Validation(_))
+        ));
+        let https_userinfo =
+            Url::parse("https://user:secret@search.example.invalid/search").unwrap();
+        assert!(reject_cleartext_url_credentials(&https_userinfo, None).is_ok());
 
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path(), secrets);
@@ -2982,6 +3815,100 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, HermesError::Validation(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn configured_endpoint_http_without_url_credentials_ignores_api_key_secret() {
+        // The configured-endpoint path never applies `SECRET_CUSTOM_API_KEY`,
+        // so an HTTP endpoint without URL credentials must not be refused merely
+        // because that secret is present in the scope; it fails later at SSRF.
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set(SECRET_CUSTOM_API_KEY, "synthetic-custom-key-123")
+            .unwrap();
+        let plain = Url::parse("http://search.example.invalid/search?q=rust").unwrap();
+        assert!(reject_cleartext_url_credentials(&plain, None).is_ok());
+        assert!(matches!(
+            reject_cleartext_api_key(SearchProvider::Custom, &plain, None, &secrets),
+            Err(HermesError::Validation(_))
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path(), secrets);
+        let tool = WebSearchTool::new(Some("http://203.0.113.10/search?q={query}".to_owned()));
+        let error = tool
+            .execute(json!({"query": "rust"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[test]
+    fn cleartext_api_key_guard_requires_loopback_pinned_addresses() {
+        let secrets = SecretScope::in_memory();
+        let url = Url::parse("http://localhost:8080/search?token=credential-value").unwrap();
+
+        // A `localhost` host that resolves to a non-loopback address is refused.
+        let public = [SocketAddr::from(([203, 0, 113, 10], 8080))];
+        assert!(matches!(
+            reject_cleartext_api_key(SearchProvider::Custom, &url, Some(&public), &secrets),
+            Err(HermesError::Validation(_))
+        ));
+        assert!(matches!(
+            reject_cleartext_url_credentials(&url, Some(&public)),
+            Err(HermesError::Validation(_))
+        ));
+
+        // Resolved loopback addresses are still allowed, as is the pre-resolution
+        // host check before any address is known.
+        let loopback = [
+            SocketAddr::from(([127, 0, 0, 1], 8080)),
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 8080)),
+        ];
+        assert!(
+            reject_cleartext_api_key(SearchProvider::Custom, &url, Some(&loopback), &secrets)
+                .is_ok()
+        );
+        assert!(reject_cleartext_url_credentials(&url, Some(&loopback)).is_ok());
+        assert!(reject_cleartext_api_key(SearchProvider::Custom, &url, None, &secrets).is_ok());
+
+        // An empty resolution is treated as non-loopback.
+        assert!(matches!(
+            reject_cleartext_api_key(SearchProvider::Custom, &url, Some(&[]), &secrets),
+            Err(HermesError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn url_query_has_credential_covers_expanded_key_set() {
+        for key in CREDENTIAL_QUERY_KEYS {
+            let url = Url::parse(&format!(
+                "https://api.example.com/search?{key}=credential-value"
+            ))
+            .unwrap();
+            assert!(url_query_has_credential(&url), "{key}");
+            let upper = Url::parse(&format!(
+                "https://api.example.com/search?{}=credential-value",
+                key.to_uppercase()
+            ))
+            .unwrap();
+            assert!(url_query_has_credential(&upper), "{key}");
+        }
+        for benign in [
+            "q",
+            "query",
+            "count",
+            "format",
+            "categories",
+            "mode",
+            "page",
+        ] {
+            let url =
+                Url::parse(&format!("https://api.example.com/search?{benign}=value")).unwrap();
+            assert!(!url_query_has_credential(&url), "{benign}");
+        }
+        let empty = Url::parse("https://api.example.com/search?token=").unwrap();
+        assert!(!url_query_has_credential(&empty));
     }
 
     #[tokio::test]
@@ -3053,5 +3980,279 @@ mod tests {
                 !character.is_control() && !crate::mcp::is_dangerous_invisible(character)
             }));
         }
+    }
+
+    #[test]
+    fn html_to_text_strips_comments_before_unclosed_block_fallback() {
+        let text = html_to_text("A<!-- <script> -->B<p>tail</p>").unwrap();
+        assert_eq!(text, "AB\ntail");
+    }
+
+    #[test]
+    fn html_to_markdown_strips_scripts_and_stashes_code_before_comments() {
+        let markdown = html_to_markdown(concat!(
+            "<p>start</p>",
+            "<code>&lt;!-- keep --&gt;</code>",
+            "<pre>literal <!-- open</pre>",
+            "<script>var x = \"<!--\";</script>",
+            "<p>end</p>"
+        ))
+        .unwrap();
+        assert!(markdown.contains("start"), "{markdown}");
+        assert!(markdown.contains("<!-- keep -->"), "{markdown}");
+        assert!(markdown.contains("literal <!-- open"), "{markdown}");
+        assert!(markdown.contains("end"), "{markdown}");
+        assert!(!markdown.contains("var x"), "{markdown}");
+    }
+
+    #[test]
+    fn html_to_markdown_strips_nested_block_tags_without_leaking_outer_content() {
+        let markdown = html_to_markdown(concat!(
+            "<nav>nav-outer<nav>nav-inner</nav>nav-leak</nav>",
+            "<footer>footer-outer<footer>footer-inner</footer>footer-leak</footer>",
+            "<aside>aside-outer<aside>aside-inner</aside>aside-leak</aside>",
+            "<noscript>ns-outer<noscript>ns-inner</noscript>ns-leak</noscript>",
+            "<svg>svg-outer<svg>svg-inner</svg>svg-leak</svg>",
+            "<p>kept</p>"
+        ))
+        .unwrap();
+        for leaked in [
+            "nav-outer",
+            "nav-inner",
+            "nav-leak",
+            "footer-outer",
+            "footer-inner",
+            "footer-leak",
+            "aside-outer",
+            "aside-inner",
+            "aside-leak",
+            "ns-outer",
+            "ns-inner",
+            "ns-leak",
+            "svg-outer",
+            "svg-inner",
+            "svg-leak",
+        ] {
+            assert!(!markdown.contains(leaked), "{leaked} leaked: {markdown}");
+        }
+        assert!(markdown.contains("kept"), "{markdown}");
+    }
+
+    #[test]
+    fn html_to_markdown_unclosed_nested_block_wipes_to_end() {
+        let markdown = html_to_markdown("<nav>nav-outer<nav>nav-inner</nav>nav-tail").unwrap();
+        assert_eq!(markdown, "");
+    }
+
+    #[test]
+    fn html_to_markdown_stashes_code_before_block_stripping() {
+        let markdown = html_to_markdown("<pre>code with <nav> inside</pre><p>after</p>").unwrap();
+        assert!(markdown.contains("code with"), "{markdown}");
+        assert!(markdown.contains("inside"), "{markdown}");
+        assert!(markdown.contains("after"), "{markdown}");
+    }
+
+    #[test]
+    fn decode_html_entities_bare_ampersand_does_not_swallow_following_entities() {
+        assert_eq!(
+            decode_html_entities("a & b &lt;script&gt;"),
+            "a & b <script>"
+        );
+        assert_eq!(decode_html_entities("&&amp;"), "&&");
+        assert_eq!(decode_html_entities("&unknown;tail"), "&unknown;tail");
+    }
+
+    #[test]
+    fn html_to_markdown_escapes_backslashes_in_link_labels() {
+        let markdown =
+            html_to_markdown("<a href=\"https://example.com/back\">la\\bel [x]</a>").unwrap();
+        assert_eq!(markdown, "[la\\\\bel \\[x\\]](https://example.com/back)");
+    }
+
+    #[test]
+    fn normalize_markdown_text_never_locks_code_fence_state() {
+        // A backtick-heavy line is not a fence opener (info strings may not
+        // contain backticks), so blank-line collapsing still applies after it.
+        let unlocked = normalize_markdown_text("``` `not-a-fence\na\n\n\n\nb\n");
+        assert_eq!(unlocked, "``` `not-a-fence\na\n\nb");
+
+        // A longer all-backtick line closes a shorter open fence.
+        let closed = normalize_markdown_text("```\n`````\n\n\nend");
+        assert_eq!(closed, "```\n`````\n\nend");
+    }
+
+    #[test]
+    fn urls_from_args_enforces_per_url_length_cap() {
+        let args = json!({"urls": ["https://example.com/one"]});
+        assert_eq!(
+            urls_from_args(&args).unwrap(),
+            vec!["https://example.com/one".to_owned()]
+        );
+
+        let base = "https://example.com/?q=";
+        let exact = format!("{base}{}", "a".repeat(MAX_WEB_URL_BYTES - base.len()));
+        let args = json!({"urls": [exact]});
+        assert!(urls_from_args(&args).is_ok());
+
+        let oversized = json!({"urls": [format!("{base}{}", "a".repeat(MAX_WEB_URL_BYTES))]});
+        let error = urls_from_args(&oversized).unwrap_err();
+        assert!(error.to_string().contains("8192"), "{error}");
+    }
+
+    #[test]
+    fn bounded_batch_output_trims_error_strings_instead_of_failing() {
+        let entries = vec![json!({
+            "url": "https://example.com/",
+            "ok": false,
+            "error": "x".repeat(MAX_WEB_BODY_BYTES * 2),
+        })];
+        let result = bounded_batch_output(entries).unwrap();
+        let parsed: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(parsed["results"][0]["ok"], false);
+        let error_len = parsed["results"][0]["error"].as_str().unwrap().len();
+        assert!(
+            error_len < MAX_WEB_BODY_BYTES,
+            "error_len={error_len}, output={}",
+            result.output.len()
+        );
+        assert_eq!(parsed["results"][0]["truncated"], true);
+    }
+
+    #[test]
+    fn redact_url_userinfo_for_output_scrubs_schemeless_credential_queries() {
+        // Scheme-relative and relative inputs never bypass the query scrub.
+        let scheme_relative =
+            redact_url_userinfo_for_output("//example.invalid/p?app_key=supersecret");
+        assert_eq!(scheme_relative, "//example.invalid/p");
+        assert!(
+            !scheme_relative.contains("supersecret"),
+            "{scheme_relative}"
+        );
+
+        assert_eq!(
+            redact_url_userinfo_for_output("/p?app_key=supersecret&keep=yes"),
+            "/p?keep=yes"
+        );
+
+        // Userinfo before the path is dropped even without a scheme.
+        assert_eq!(
+            redact_url_userinfo_for_output("//user:secret@example.invalid/p?q=1"),
+            "//example.invalid/p?q=1"
+        );
+        assert_eq!(
+            redact_url_userinfo_for_output("//user:secret@/p?q=1"),
+            "[REDACTED_URL]"
+        );
+    }
+
+    #[test]
+    fn redact_url_userinfo_for_output_percent_decodes_fallback_query_keys() {
+        // Percent-encoded credential keys must not dodge the fallback scrub.
+        let encoded = redact_url_userinfo_for_output("https://ho st/p?app%5fkey=supersecret");
+        assert_eq!(encoded, "https://ho st/p");
+        assert!(!encoded.contains("supersecret"), "{encoded}");
+
+        assert_eq!(
+            redact_url_userinfo_for_output("https://ho st/p?api%5Fkey=secret&q=rust"),
+            "https://ho st/p?q=rust"
+        );
+        assert_eq!(
+            redact_url_userinfo_for_output("https://ho st/p?subscription%2Dkey=abc"),
+            "https://ho st/p"
+        );
+
+        // Kept pairs render byte-for-byte; decoding is inspection only.
+        assert_eq!(
+            redact_url_userinfo_for_output("https://ho st/p?q=a+b&app%5Fkey=secret"),
+            "https://ho st/p?q=a+b"
+        );
+    }
+
+    #[test]
+    fn strip_nested_block_spans_ignores_tag_text_inside_quoted_attributes() {
+        // A quoted `>` must not end the open tag, and the quoted `<nav>` must
+        // not count as a nested open: only the real `</nav>` closes.
+        let quoted_gt = "<nav title=\"> <nav> \">blocked</nav><p>must-survive</p>";
+        let stripped_gt = strip_nested_block_spans(quoted_gt, "nav");
+        assert_eq!(stripped_gt, "<p>must-survive</p>");
+        assert!(!stripped_gt.contains("blocked"), "{stripped_gt}");
+
+        // A quoted `</nav>` must not close the block early.
+        let quoted_close = "<nav title=\"</nav>\">blocked</nav><p>must-survive</p>";
+        let stripped_close = strip_nested_block_spans(quoted_close, "nav");
+        assert_eq!(stripped_close, "<p>must-survive</p>");
+        assert!(!stripped_close.contains("blocked"), "{stripped_close}");
+
+        // Tag-like text inside another tag's quoted attribute is skipped.
+        let other_tag = "<nav><span title=\"<nav>\">inner</span></nav>after";
+        assert_eq!(strip_nested_block_spans(other_tag, "nav"), "after");
+    }
+
+    #[test]
+    fn strip_nested_block_spans_strips_self_closing_tags() {
+        // A self-closing tag is stripped without waiting for a close.
+        assert_eq!(strip_nested_block_spans("<nav/>kept", "nav"), "kept");
+        assert_eq!(
+            strip_nested_block_spans("<nav title=\"x\"/>kept", "nav"),
+            "kept"
+        );
+        assert_eq!(
+            strip_nested_block_spans("<nav><nav />inner</nav>after", "nav"),
+            "after"
+        );
+    }
+
+    #[test]
+    fn strip_nested_block_spans_does_not_self_close_unquoted_slash() {
+        let stripped = strip_nested_block_spans("<nav title=x/>blocked</nav>kept", "nav");
+        assert_eq!(stripped, "kept");
+        assert!(!stripped.contains("blocked"), "{stripped}");
+    }
+
+    #[test]
+    fn strip_nested_block_spans_fails_closed_on_unterminated_tags() {
+        let unterminated_quote = "<nav title='>blocked</nav><p>must-survive</p>";
+        let stripped = strip_nested_block_spans(unterminated_quote, "nav");
+        assert_eq!(stripped, "");
+        assert!(!stripped.contains("blocked"), "{stripped}");
+
+        // The close scan must also fail closed for unterminated target and
+        // non-target tags rather than rescanning the remainder.
+        for input in [
+            "<nav><nav title='>blocked</nav>kept",
+            "<nav><span title='>blocked</nav>kept",
+        ] {
+            let stripped = strip_nested_block_spans(input, "nav");
+            assert_eq!(stripped, "", "{input}");
+            assert!(!stripped.contains("blocked"), "{input}: {stripped}");
+        }
+
+        // This would be quadratic if each unterminated candidate were rescanned.
+        let repeated = "<nav ".repeat(5_000);
+        assert_eq!(strip_nested_block_spans(&repeated, "nav"), "");
+    }
+
+    #[test]
+    fn utf8_complete_prefix_len_trims_tail_after_interior_invalid_bytes() {
+        // Interior invalid bytes are skipped for lossy decoding, and the
+        // truncated trailing sequence behind them is still trimmed.
+        assert_eq!(utf8_complete_prefix_len(&[0xFF, 0xF0, 0x9F, 0x98]), 1);
+        assert_eq!(utf8_complete_prefix_len(b"ok\xFF\xF0\x9F\x98"), 3);
+        assert_eq!(utf8_complete_prefix_len(&[0xFF, 0xF0, 0x9F, 0x98, 0x98]), 5);
+    }
+
+    #[test]
+    fn fetch_target_from_args_enforces_single_url_length_cap() {
+        let base = "https://example.com/?q=";
+
+        let exact = format!("{base}{}", "a".repeat(MAX_WEB_URL_BYTES - base.len()));
+        let args = json!({"url": exact});
+        assert!(fetch_target_from_args(&args).is_ok());
+
+        let oversized = format!("{base}{}", "a".repeat(MAX_WEB_URL_BYTES + 1 - base.len()));
+        let args = json!({"url": oversized});
+        let error = fetch_target_from_args(&args).unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(error.to_string().contains("8192"), "{error}");
     }
 }
