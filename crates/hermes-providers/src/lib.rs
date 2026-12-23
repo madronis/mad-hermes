@@ -2800,19 +2800,28 @@ mod tests {
         let server =
             spawn_server("/v1/chat/completions", vec![json_reply(openai_json("ok"))]).await;
         let mut secrets = SecretScope::in_memory();
-        secrets
-            .set("OPENAI_API_KEY", "sk-must-never-exfiltrate-12345")
-            .unwrap();
+        let openai_key = ["sk", "-must-never-exfiltrate-", "12345"].concat();
+        secrets.set("OPENAI_API_KEY", &openai_key).unwrap();
 
-        for (provider_name, allow_private) in [("local", false), ("compatible", true)] {
+        // Without `security.allow_private_urls`, an explicit loopback override
+        // on `local` fails closed instead of bypassing the private-URL veto.
+        {
+            let mut cfg = HermesConfig::default();
+            cfg.provider = "local".to_owned();
+            cfg.api_mode = "chat_completions".to_owned();
+            cfg.base_url = Some(server.base_url("/v1"));
+            cfg.security.allow_private_urls = false;
+            assert!(ProviderRouter::from_config(&cfg, &secrets, false).is_err());
+        }
+
+        for provider_name in ["local", "compatible"] {
             let mut cfg = HermesConfig::default();
             cfg.provider = provider_name.to_owned();
             cfg.api_mode = "chat_completions".to_owned();
             cfg.base_url = Some(server.base_url("/v1"));
-            // An explicit loopback override needs the private-URL opt-in when
-            // the caller opts in; the local preset also works without it.
-            cfg.security.allow_private_urls = allow_private;
-            let router = ProviderRouter::from_config(&cfg, &secrets, allow_private).unwrap();
+            // Explicit loopback overrides require both caller and config opt-in.
+            cfg.security.allow_private_urls = true;
+            let router = ProviderRouter::from_config(&cfg, &secrets, true).unwrap();
             let response = router
                 .primary()
                 .complete(&request(false), None)

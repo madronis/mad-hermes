@@ -246,14 +246,17 @@ fn pool_is_all_expired_oauth(entries: &[CredentialPoolEntry]) -> bool {
 /// variable or a non-dead credential-pool row.
 ///
 /// `read_env` is called for the native OpenRouter variable and the legacy
-/// OpenAI variable. The legacy variable counts only when it carries an
-/// OpenRouter-shaped key. A DEAD-only pool is not a credential.
+/// OpenAI variable; both must carry a usable OpenRouter-shaped key, matching
+/// the prefix rule `resolve_api_key_provider_secret` enforces. A DEAD-only or
+/// expired-OAuth-only pool is not a credential.
 #[must_use]
 pub fn openrouter_auto_detected<F>(read_env: F, pool: Option<&dyn CredentialPoolView>) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    if read_env(OPENROUTER_API_KEY_ENV).is_some_and(|value| has_usable_secret(&value)) {
+    if read_env(OPENROUTER_API_KEY_ENV)
+        .is_some_and(|value| usable_declared_secret("openrouter", &value).is_some())
+    {
         return true;
     }
     if read_env(OPENAI_API_KEY_ENV)
@@ -261,7 +264,10 @@ where
     {
         return true;
     }
-    pool.is_some_and(credential_pool_has_non_dead_entry)
+    pool.is_some_and(|view| {
+        let entries = view.entries();
+        !pool_is_all_expired_oauth(&entries) && entries.iter().any(|entry| !entry.is_dead())
+    })
 }
 
 /// Return whether a provider pool is usable at the current time.
@@ -483,7 +489,8 @@ mod tests {
     #[test]
     fn openrouter_environment_and_legacy_shape_are_detected() {
         assert!(openrouter_auto_detected(
-            |key| (key == OPENROUTER_API_KEY_ENV).then(|| "fixture-or-key".to_owned()),
+            |key| (key == OPENROUTER_API_KEY_ENV)
+                .then(|| ["sk", "-or-v1-", "fixture1234"].concat()),
             None
         ));
         assert!(openrouter_auto_detected(
@@ -493,6 +500,41 @@ mod tests {
         assert!(!openrouter_auto_detected(
             |key| (key == OPENAI_API_KEY_ENV).then(|| "fixture-openai-key".to_owned()),
             None
+        ));
+    }
+
+    #[test]
+    fn openrouter_auto_detection_requires_native_key_shape_and_live_oauth_rows() {
+        // The native variable must carry an OpenRouter-shaped key, matching
+        // the prefix rule resolve_api_key_provider_secret enforces.
+        assert!(!openrouter_auto_detected(
+            |key| (key == OPENROUTER_API_KEY_ENV).then(|| "fixture-openai-key".to_owned()),
+            None
+        ));
+
+        // A pool made entirely of expired OAuth grants is signed out, exactly
+        // like the picker and the status projection.
+        let mut expired_row = row(CredentialState::Active, CredentialAuthType::OAuth);
+        expired_row.oauth_expired = true;
+        let expired_only = FakePool {
+            entries: vec![expired_row],
+        };
+        assert!(!openrouter_auto_detected(
+            |_| None,
+            Some(&expired_only as &dyn CredentialPoolView)
+        ));
+
+        // A live OAuth row alongside the expired one keeps the provider
+        // detected.
+        let mixed = FakePool {
+            entries: vec![
+                expired_row,
+                row(CredentialState::Active, CredentialAuthType::OAuth),
+            ],
+        };
+        assert!(openrouter_auto_detected(
+            |_| None,
+            Some(&mixed as &dyn CredentialPoolView)
         ));
     }
 

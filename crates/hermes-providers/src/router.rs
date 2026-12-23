@@ -780,13 +780,27 @@ impl ProviderRouter {
     ///
     /// Video understanding falls back to the vision route when no dedicated
     /// video route is configured, mirroring upstream `tools/vision_tools.py`
-    /// resolving `("video", "vision")` in that order.
+    /// resolving `("video", "vision")` in that order. A dedicated video route
+    /// whose provider is currently disabled is skipped the same way, so video
+    /// understanding still reaches an enabled vision route.
     fn auxiliary_route(&self, task: AuxiliaryTask) -> Option<&AuxiliaryRouteConfig> {
         let route = self.auxiliary.get(task.config_key());
         if task == AuxiliaryTask::Video {
+            if route.is_some_and(|route| self.route_provider_disabled(route)) {
+                return self.auxiliary.get(AuxiliaryTask::Vision.config_key());
+            }
             return route.or_else(|| self.auxiliary.get(AuxiliaryTask::Vision.config_key()));
         }
         route
+    }
+
+    /// Return whether an auxiliary route names a provider that is currently
+    /// disabled in the enablement snapshot. A route without an explicit
+    /// provider inherits the primary provider's enablement instead.
+    fn route_provider_disabled(&self, route: &AuxiliaryRouteConfig) -> bool {
+        normalized_optional_str(route.provider.as_deref())
+            .map(canonical_provider_name)
+            .is_some_and(|provider| !self.provider_enabled(&provider))
     }
 
     /// Resolve a side task to `(provider, model)`, applying explicit overrides first.
@@ -794,6 +808,8 @@ impl ProviderRouter {
     /// The resolved provider is rechecked against the current enablement
     /// snapshot on every call (including a cached answer), so a route whose
     /// provider was just disabled falls back to the primary route immediately.
+    /// The compression task keeps the configured compression model on that
+    /// fallback so history compression still uses the smaller model.
     pub fn resolve_auxiliary(&self, task: AuxiliaryTask) -> (String, String) {
         let route = self.auxiliary_route(task);
         let provider = route
@@ -802,7 +818,14 @@ impl ProviderRouter {
             .unwrap_or_else(|| self.provider.clone());
         let provider = canonical_provider_name(&provider);
         if !self.provider_enabled(&provider) {
-            return (self.provider.clone(), self.model.clone());
+            let model = if task == AuxiliaryTask::Compression {
+                self.compression_model
+                    .clone()
+                    .unwrap_or_else(|| self.model.clone())
+            } else {
+                self.model.clone()
+            };
+            return (self.provider.clone(), model);
         }
         let model = route
             .and_then(|route| route.model.clone())
@@ -830,10 +853,13 @@ impl ProviderRouter {
     ) -> HermesResult<(Arc<dyn LlmProvider>, String)> {
         let (provider, model) = self.resolve_auxiliary(task);
         let normalized = canonical_provider_name(&provider);
-        let route_base_url = normalized_optional_str(
-            self.auxiliary_route(task)
-                .and_then(|route| route.base_url.as_deref()),
-        );
+        // A disabled route's base_url must never be applied to the fallback
+        // primary provider: the disabled endpoint stays out of every request.
+        let route_base_url = match self.auxiliary_route(task) {
+            Some(route) if !self.route_provider_disabled(route) => route.base_url.as_deref(),
+            _ => None,
+        };
+        let route_base_url = normalized_optional_str(route_base_url);
         if normalized == self.provider
             && route_base_url
                 .is_none_or(|route_base_url| same_base_url(route_base_url, &self.base_url))
@@ -880,7 +906,8 @@ fn build_fallback_chain(
         .iter()
         .enumerate()
         .map(|(index, fallback)| {
-            let provider_name = fallback.provider.trim().to_ascii_lowercase();
+            let provider_name = canonical_provider_name(&fallback.provider);
+            let api_key_env = normalized_optional_str(fallback.api_key_env.as_deref());
             let default_credential = match provider_name.as_str() {
                 "anthropic" => Some("ANTHROPIC_API_KEY"),
                 "openai" => Some("OPENAI_API_KEY"),
@@ -888,7 +915,7 @@ fn build_fallback_chain(
                 "nous" => Some("NOUS_API_KEY"),
                 _ => None,
             };
-            if let Some(credential_name) = fallback.api_key_env.as_deref().or(default_credential)
+            if let Some(credential_name) = api_key_env.or(default_credential)
                 && credential_pool(secrets, credential_name).is_empty()
             {
                 return Err(HermesError::Config(format!(
@@ -898,20 +925,19 @@ fn build_fallback_chain(
             let fallback_secrets = fallback_route_secrets(
                 &provider_name,
                 fallback.base_url.as_deref(),
-                fallback.api_key_env.as_deref(),
+                api_key_env,
                 secrets,
             );
             let secondary_mode = effective_secondary_api_mode(&fallback.provider, api_mode);
-            let fallback_default = canonical_provider_name(&fallback.provider);
             let effective_base_url = configured_base_url(
                 fallback.base_url.as_deref(),
-                default_base_url(&fallback_default),
+                default_base_url(&provider_name),
             );
             let allow_private = private_policy.allow_private_for_url(&effective_base_url);
             let provider = build_provider(
                 &fallback.provider,
                 fallback.base_url.as_deref(),
-                fallback.api_key_env.as_deref(),
+                api_key_env,
                 secondary_mode,
                 &fallback_secrets,
                 allow_private,
@@ -1085,9 +1111,10 @@ fn build_preset_provider_with_reload(
             preset.id
         )));
     }
-    // A loopback-default preset only inherits private-endpoint access while it
-    // still targets a loopback host; a custom remote override, including TLS,
-    // never widens the SSRF policy without an explicit caller opt-in.
+    // A loopback-default preset inherits private-endpoint access only from
+    // its built-in default while it targets a loopback host; any configured
+    // override, loopback or remote, never widens the SSRF policy without an
+    // explicit caller opt-in.
     let implicit_private = if preset.allow_private_default {
         ImplicitPrivatePolicy::LoopbackOnly
     } else {
@@ -1221,9 +1248,11 @@ fn configured_base_url(configured: Option<&str>, default: &str) -> String {
 ///
 /// A cross-provider route may reuse caller-scoped secrets only for the target
 /// provider's official origin (no override, or an override sharing the default
-/// base URL's origin). A same-provider route keeps the primary secret only on
-/// the primary origin. Every other route gets a fresh isolated in-memory scope
-/// that inherits neither caller secrets nor process-environment fallback.
+/// base URL's origin). A same-provider route keeps the primary secret on the
+/// primary origin or on the provider's official origin, so a route overriding a
+/// proxied primary back to the official endpoint keeps its credentials. Every
+/// other route gets a fresh isolated in-memory scope that inherits neither
+/// caller secrets nor process-environment fallback.
 fn auxiliary_route_secrets(
     route_provider: &str,
     primary_provider: &str,
@@ -1231,17 +1260,21 @@ fn auxiliary_route_secrets(
     route_base_url: Option<&str>,
     primary_secrets: &SecretScope,
 ) -> SecretScope {
+    let target_default = default_base_url(route_provider);
+    let official_origin = !target_default.is_empty();
     let reuses_scoped_secrets = if route_provider == primary_provider {
         match route_base_url {
-            Some(route_base_url) => shares_origin(primary_base_url, route_base_url),
             None => true,
+            Some(route_base_url) => {
+                shares_origin(primary_base_url, route_base_url)
+                    || (official_origin && shares_origin(target_default, route_base_url))
+            }
         }
     } else {
         match route_base_url {
             None => true,
             Some(route_base_url) => {
-                let target_default = default_base_url(route_provider);
-                !target_default.is_empty() && shares_origin(target_default, route_base_url)
+                official_origin && shares_origin(target_default, route_base_url)
             }
         }
     };
@@ -1317,17 +1350,17 @@ fn shares_origin(left: &str, right: &str) -> bool {
 enum ImplicitPrivatePolicy {
     /// Require an explicit caller opt-in for every private endpoint.
     Disabled,
-    /// Trust only the built-in loopback default or a strictly loopback override.
+    /// Trust only the built-in loopback default, never a configured override.
     LoopbackOnly,
 }
 
 /// Resolve whether a provider implicitly allows private endpoints.
 ///
-/// A caller opt-in always wins. Otherwise the provider's policy decides whether
-/// its built-in loopback default or a strictly loopback override inherits
-/// private access; a non-loopback host - including TLS endpoints addressed by a
-/// DNS hostname such as `https://router.internal.local/v1` - never gains
-/// implicit private access and must pass the explicit
+/// A caller opt-in always wins. Otherwise the provider's policy decides
+/// whether its built-in loopback default inherits private access, and only
+/// while the effective base URL still targets a loopback host. A configured
+/// `base_url` override never gains implicit private access - not even when
+/// it targets a loopback host or port - so it must pass the explicit
 /// `security.allow_private_urls` + `security.allowed_private_provider_hosts`
 /// gates instead. Cloud metadata destinations remain blocked by the base-URL
 /// validator even when this returns `true`.
@@ -1343,7 +1376,7 @@ fn allow_implicit_private_endpoint(
     match implicit_policy {
         ImplicitPrivatePolicy::Disabled => false,
         ImplicitPrivatePolicy::LoopbackOnly => {
-            configured_base_url.is_none() || is_loopback_base_url(effective_base_url)
+            configured_base_url.is_none() && is_loopback_base_url(effective_base_url)
         }
     }
 }
@@ -2011,6 +2044,110 @@ mod tests {
     }
 
     #[test]
+    fn disabled_video_route_falls_back_to_enabled_vision_route() {
+        let mut cfg = HermesConfig::default();
+        cfg.auxiliary.insert(
+            "video".to_owned(),
+            AuxiliaryRouteConfig {
+                provider: Some("openrouter".to_owned()),
+                model: Some("video-model".to_owned()),
+                ..AuxiliaryRouteConfig::default()
+            },
+        );
+        cfg.auxiliary.insert(
+            "vision".to_owned(),
+            AuxiliaryRouteConfig {
+                provider: Some("nous".to_owned()),
+                model: Some("vision-model".to_owned()),
+                ..AuxiliaryRouteConfig::default()
+            },
+        );
+        let router = ProviderRouter::from_config(&cfg, &SecretScope::in_memory(), false).unwrap();
+        router.set_provider_enablement(ProviderEnablement::only(["openai", "nous"]));
+        // The disabled dedicated video route must not shadow the vision route.
+        assert_eq!(
+            router.resolve_auxiliary(AuxiliaryTask::Video),
+            ("nous".to_owned(), "vision-model".to_owned())
+        );
+        let (provider, model) = router
+            .build_auxiliary_provider(AuxiliaryTask::Video)
+            .unwrap();
+        assert_eq!(provider.name(), "nous");
+        assert_eq!(model, "vision-model");
+
+        // With the vision route's provider disabled too, video falls back to
+        // the primary instead of returning either disabled route.
+        router.set_provider_enablement(ProviderEnablement::only(["openai"]));
+        assert_eq!(
+            router.resolve_auxiliary(AuxiliaryTask::Video),
+            ("openai".to_owned(), cfg.model.clone())
+        );
+        let (provider, model) = router
+            .build_auxiliary_provider(AuxiliaryTask::Video)
+            .unwrap();
+        assert!(Arc::ptr_eq(&provider, &router.primary()));
+        assert_eq!(model, cfg.model);
+    }
+
+    #[test]
+    fn disabled_auxiliary_route_keeps_compression_model_and_primary_endpoint() {
+        let mut cfg = HermesConfig::default();
+        cfg.compression.model = Some("small-compression-model".to_owned());
+        cfg.auxiliary.insert(
+            "compression".to_owned(),
+            AuxiliaryRouteConfig {
+                provider: Some("openrouter".to_owned()),
+                model: Some("openrouter-compression-model".to_owned()),
+                ..AuxiliaryRouteConfig::default()
+            },
+        );
+        cfg.auxiliary.insert(
+            "title".to_owned(),
+            AuxiliaryRouteConfig {
+                provider: Some("openrouter".to_owned()),
+                model: Some("openrouter-title-model".to_owned()),
+                base_url: Some("https://alt.openrouter.example/v1".to_owned()),
+                ..AuxiliaryRouteConfig::default()
+            },
+        );
+        let router = ProviderRouter::from_config(&cfg, &SecretScope::in_memory(), false).unwrap();
+        router.set_provider_enablement(ProviderEnablement::only(["openai"]));
+
+        // The disabled compression route keeps the configured compression
+        // model instead of dropping back to the full primary model.
+        assert_eq!(
+            router.resolve_auxiliary(AuxiliaryTask::Compression),
+            ("openai".to_owned(), "small-compression-model".to_owned())
+        );
+        let (provider, model) = router
+            .build_auxiliary_provider(AuxiliaryTask::Compression)
+            .unwrap();
+        assert!(Arc::ptr_eq(&provider, &router.primary()));
+        assert_eq!(model, "small-compression-model");
+
+        // The disabled title route's base_url is never applied to the
+        // fallback primary provider: the primary transport keeps serving.
+        assert_eq!(
+            router.resolve_auxiliary(AuxiliaryTask::TitleGeneration),
+            ("openai".to_owned(), cfg.model.clone())
+        );
+        let (provider, model) = router
+            .build_auxiliary_provider(AuxiliaryTask::TitleGeneration)
+            .unwrap();
+        assert!(Arc::ptr_eq(&provider, &router.primary()));
+        assert_eq!(model, cfg.model);
+
+        // Without a configured compression model, the primary model applies.
+        cfg.compression.model = None;
+        let router = ProviderRouter::from_config(&cfg, &SecretScope::in_memory(), false).unwrap();
+        router.set_provider_enablement(ProviderEnablement::only(["openai"]));
+        assert_eq!(
+            router.resolve_auxiliary(AuxiliaryTask::Compression),
+            ("openai".to_owned(), cfg.model.clone())
+        );
+    }
+
+    #[test]
     fn keyless_builtin_first_fallback_fails_before_keyed_second() {
         for (provider, credential_name, configured_name) in [
             ("anthropic", "ANTHROPIC_API_KEY", None),
@@ -2154,15 +2291,41 @@ mod tests {
             );
         }
 
+        // The built-in loopback default keeps its implicit private access.
+        let provider = build_provider("local", None, None, "chat_completions", &secrets, false)
+            .expect("default loopback local endpoint must construct without opt-in");
+        assert_eq!(provider.name(), "local");
+
+        // An explicit loopback override never inherits implicit private access:
+        // it fails closed without the caller opt-in and constructs with it.
         for base_url in [
-            None,
-            Some("http://127.0.0.1:11434/v1"),
-            Some("http://localhost:11434/v1"),
-            Some("http://[::1]:11434/v1"),
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:11434/v1",
         ] {
-            let provider =
-                build_provider("local", base_url, None, "chat_completions", &secrets, false)
-                    .expect("loopback local endpoint must construct");
+            let error = build_provider(
+                "local",
+                Some(base_url),
+                None,
+                "chat_completions",
+                &secrets,
+                false,
+            )
+            .err()
+            .expect("explicit loopback override must not inherit private access");
+            assert!(
+                matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+                "{base_url}: {error}"
+            );
+            let provider = build_provider(
+                "local",
+                Some(base_url),
+                None,
+                "chat_completions",
+                &secrets,
+                true,
+            )
+            .expect("explicit loopback override constructs with the caller opt-in");
             assert_eq!(provider.name(), "local");
         }
 
@@ -2204,12 +2367,36 @@ mod tests {
             );
         }
 
-        for base_url in [None, Some("http://127.0.0.1:1234/v1")] {
-            let provider =
-                build_preset_provider(preset, base_url, None, "chat_completions", &secrets, false)
-                    .expect("loopback preset endpoint must construct");
-            assert_eq!(provider.name(), "lmstudio");
-        }
+        let provider =
+            build_preset_provider(preset, None, None, "chat_completions", &secrets, false)
+                .expect("loopback preset default must construct");
+        assert_eq!(provider.name(), "lmstudio");
+
+        // An explicit loopback override needs the caller opt-in.
+        let error = build_preset_provider(
+            preset,
+            Some("http://127.0.0.1:1234/v1"),
+            None,
+            "chat_completions",
+            &secrets,
+            false,
+        )
+        .err()
+        .expect("explicit loopback override must not inherit private access");
+        assert!(
+            matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+            "{error}"
+        );
+        let provider = build_preset_provider(
+            preset,
+            Some("http://127.0.0.1:1234/v1"),
+            None,
+            "chat_completions",
+            &secrets,
+            true,
+        )
+        .expect("explicit loopback override constructs with the caller opt-in");
+        assert_eq!(provider.name(), "lmstudio");
 
         let private = build_preset_provider(
             preset,
@@ -3056,6 +3243,91 @@ mod tests {
     }
 
     #[test]
+    fn same_provider_auxiliary_route_reuses_scoped_secrets_on_official_origin() {
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("OPENAI_API_KEY", "openai-secret").unwrap();
+        let primary_url = "https://proxy.openai.example/v1";
+
+        // Overriding a proxied primary back to the provider's official
+        // endpoint keeps the scoped credential instead of dropping it.
+        let official = auxiliary_route_secrets(
+            "openai",
+            "openai",
+            primary_url,
+            Some("https://api.openai.com/v1"),
+            &secrets,
+        );
+        assert!(official.get("OPENAI_API_KEY").is_some());
+
+        // The primary origin keeps the credential.
+        let same =
+            auxiliary_route_secrets("openai", "openai", primary_url, Some(primary_url), &secrets);
+        assert!(same.get("OPENAI_API_KEY").is_some());
+
+        // A foreign origin still gets an isolated scope.
+        let foreign = auxiliary_route_secrets(
+            "openai",
+            "openai",
+            primary_url,
+            Some("https://attacker.example/v1"),
+            &secrets,
+        );
+        assert!(foreign.get("OPENAI_API_KEY").is_none());
+        assert_eq!(foreign.keys(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn fallback_chain_normalizes_blank_api_key_env_and_canonical_provider_names() {
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("OPENAI_API_KEY", "openai-secret").unwrap();
+        let policy_cfg = HermesConfig::default();
+        let private_policy = PrivateProviderPolicy::from_config(&policy_cfg, false).unwrap();
+
+        // A blank api_key_env behaves like an absent one: the default
+        // credential requirement applies and a foreign base_url never
+        // inherits the scoped secret through the explicit-key opt-in.
+        for blank in ["   ", ""] {
+            let chain = build_fallback_chain(
+                Arc::new(ScriptedProvider::new("primary", Vec::new())),
+                &[FallbackProviderConfig {
+                    provider: "openai".to_owned(),
+                    base_url: Some("https://foreign.example/v1".to_owned()),
+                    api_key_env: Some(blank.to_owned()),
+                    ..FallbackProviderConfig::default()
+                }],
+                "chat_completions",
+                &secrets,
+                &private_policy,
+            );
+            let failure = chain.as_ref().err().map(ToString::to_string);
+            assert!(
+                chain.is_ok(),
+                "blank api_key_env '{blank}' must behave like an absent one: {failure:?}"
+            );
+        }
+
+        // The missing-secret error names the canonical provider id, so an
+        // aliased or padded fallback provider is reported canonically.
+        let error = build_fallback_chain(
+            Arc::new(ScriptedProvider::new("primary", Vec::new())),
+            &[FallbackProviderConfig {
+                provider: " grok ".to_owned(),
+                api_key_env: Some("MISSING_FALLBACK_KEY".to_owned()),
+                ..FallbackProviderConfig::default()
+            }],
+            "chat_completions",
+            &secrets,
+            &private_policy,
+        )
+        .err()
+        .expect("missing explicit api_key_env must fail closed");
+        assert!(
+            error.to_string().contains("provider 'xai'"),
+            "canonical provider id missing: {error}"
+        );
+    }
+
+    #[test]
     fn local_provider_rejects_raw_private_ip_https_without_explicit_opt_in() {
         let secrets = SecretScope::in_memory();
         for base_url in [
@@ -3080,7 +3352,9 @@ mod tests {
                 "{base_url}: {error}"
             );
         }
-        let allowed = build_provider(
+        // An explicit loopback override no longer inherits implicit private
+        // access: it fails closed without the caller opt-in.
+        let error = build_provider(
             "local",
             Some("http://127.0.0.1:11434/v1"),
             None,
@@ -3088,7 +3362,21 @@ mod tests {
             &secrets,
             false,
         )
-        .expect("explicit loopback override must still construct");
+        .err()
+        .expect("explicit loopback override must not inherit private access");
+        assert!(
+            matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+            "{error}"
+        );
+        let allowed = build_provider(
+            "local",
+            Some("http://127.0.0.1:11434/v1"),
+            None,
+            "chat_completions",
+            &secrets,
+            true,
+        )
+        .expect("explicit loopback override constructs with the caller opt-in");
         assert_eq!(allowed.name(), "local");
     }
 
@@ -3372,6 +3660,46 @@ mod tests {
             assert!(
                 matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
                 "{base_url}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_default_providers_admit_explicit_loopback_overrides_only_with_opt_in() {
+        let secrets = SecretScope::in_memory();
+        for provider in ["local", "lm-studio"] {
+            // The built-in loopback default keeps its implicit private access.
+            let cfg = private_allowlist_config(provider, None, false, &[]);
+            assert!(
+                ProviderRouter::from_config(&cfg, &secrets, false).is_ok(),
+                "built-in loopback default '{provider}' must construct without opt-in"
+            );
+
+            // An explicit loopback override cannot bypass the caller opt-in
+            // or the security.allow_private_urls veto, even though loopback
+            // hosts never need an allowlist entry.
+            for (allow_private_urls, caller) in [(false, false), (false, true), (true, false)] {
+                let cfg = private_allowlist_config(
+                    provider,
+                    Some("http://127.0.0.1:8080/v1"),
+                    allow_private_urls,
+                    &[],
+                );
+                let error = ProviderRouter::from_config(&cfg, &secrets, caller)
+                    .err()
+                    .expect("explicit loopback override must fail closed");
+                assert!(
+                    matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+                    "{provider} allow_private_urls={allow_private_urls} caller={caller}: {error}"
+                );
+            }
+
+            // Both gates open: the loopback override constructs.
+            let cfg =
+                private_allowlist_config(provider, Some("http://127.0.0.1:8080/v1"), true, &[]);
+            assert!(
+                ProviderRouter::from_config(&cfg, &secrets, true).is_ok(),
+                "{provider}: opted-in loopback override must construct"
             );
         }
     }
