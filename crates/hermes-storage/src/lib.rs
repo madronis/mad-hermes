@@ -13,13 +13,14 @@ pub mod store;
 
 pub use models::{
     CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessagePage,
-    SearchHit, SenderScope, SessionOrigin, SessionStop, StoredResponse,
+    SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse,
 };
 pub use schema::{HERMES_RUST_APPLICATION_ID, SCHEMA_VERSION};
 pub use store::{
-    DetachedStoreOutcome, LOCAL_OWNER_PREFIX, LOCAL_SESSION_SOURCES, MAX_WEBHOOK_REPLY_BYTES,
-    REFUSED_ASK_DISPLAY_KIND, StateStore, WebhookEventClaim, WebhookEventStatus,
-    is_refused_ask_row,
+    DEFAULT_COMPRESSION_LOCK_TTL_SECS, DetachedStoreOutcome, InPlaceCompactionOutcome,
+    LOCAL_OWNER_PREFIX, LOCAL_SESSION_SOURCES, MAX_COMPRESSION_LOCK_HOLDER_BYTES,
+    MAX_WEBHOOK_REPLY_BYTES, REFUSED_ASK_DISPLAY_KIND, StateStore, WebhookEventClaim,
+    WebhookEventStatus, is_refused_ask_row,
 };
 
 /// Crate version string.
@@ -1292,10 +1293,7 @@ mod tests {
             .execute("UPDATE messages SET message_uid = NULL", [])
             .unwrap();
         connection
-            .execute(
-                "DELETE FROM schema_version WHERE version IN (10, 11, 12, 13)",
-                [],
-            )
+            .execute("DELETE FROM schema_version WHERE version >= 10", [])
             .unwrap();
         drop(connection);
 
@@ -1325,7 +1323,7 @@ mod tests {
 
     #[test]
     fn schema_v11_adds_display_kind_and_round_trips_message_classification() {
-        assert_eq!(SCHEMA_VERSION, 13);
+        assert_eq!(SCHEMA_VERSION, 15);
         let directory = tempdir().unwrap();
         let database = directory.path().join("v10-to-v11.db");
         let connection = Connection::open(&database).unwrap();
@@ -1418,6 +1416,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(origin_columns, 3);
+        let compression_lock_tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'session_compression_locks'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(compression_lock_tables, 1);
         drop(connection);
 
         let store = StateStore::open(&database).unwrap();
@@ -2222,7 +2229,7 @@ mod tests {
 
     #[test]
     fn schema_v8_through_v11_upgrade_v7_databases() {
-        assert_eq!(SCHEMA_VERSION, 13);
+        assert_eq!(SCHEMA_VERSION, 15);
         let directory = tempdir().unwrap();
         let database = directory.path().join("state.db");
         {
@@ -2243,7 +2250,9 @@ mod tests {
             .execute_batch(
                 "DROP TABLE responses;
                  DROP TABLE detached_results;
-                 DELETE FROM schema_version WHERE version IN (8, 9, 10, 11, 12, 13);",
+                 DROP TABLE steer_evidence;
+                 DROP TABLE session_compression_locks;
+                 DELETE FROM schema_version WHERE version >= 8;",
             )
             .unwrap();
         drop(connection);
@@ -2306,6 +2315,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index_count, 1);
+        let compression_lock_tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'session_compression_locks'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(compression_lock_tables, 1);
     }
 
     #[test]

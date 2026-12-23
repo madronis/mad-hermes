@@ -30,7 +30,7 @@
 
 pub use hermes_core::ApprovalMode;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -385,11 +385,6 @@ fn encode_preapproved_wire(total: u64, items: &[SkippedAction]) -> Option<String
 
 static SUDO_WORD_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\bsudo\b").ok());
 
-/// Classic shell fork bomb (`:(){ :|:& };:`), matched independently of the
-/// built-in threat table because the forbidden floor applies even in Yolo.
-static FORK_BOMB_PATTERN: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r":\s*\(\s*\)\s*\{[^}]*\}\s*;\s*:").ok());
-
 /// Coarse risk tier attached to every approval decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RiskLevel {
@@ -443,11 +438,6 @@ const THREAT_RULE_SPECS: &[(&str, RiskLevel, &str)] = &[
         "raw write to a device node (dd of=/dev/*)",
     ),
     (
-        r":\(\)\s*\{[^}]*\}\s*;\s*:",
-        RiskLevel::Critical,
-        "bash fork bomb",
-    ),
-    (
         r"\bfork\s+while\s+fork\b",
         RiskLevel::Critical,
         "perl fork bomb",
@@ -478,16 +468,6 @@ const THREAT_RULE_SPECS: &[(&str, RiskLevel, &str)] = &[
         "reverse shell via netcat command execution (-e/-c/--exec/--sh-exec/--lua-exec)",
     ),
     (
-        r"\bchmod\s+(?:-\w+\s+)*777\s+/(?:\s|$)",
-        RiskLevel::Critical,
-        "world-writable filesystem root (chmod 777 /)",
-    ),
-    (
-        r"\bchown\b[^|;&]*\s+/(?:\s|$)",
-        RiskLevel::Critical,
-        "ownership change on the filesystem root (chown ... /)",
-    ),
-    (
         r"/etc/shadow\b",
         RiskLevel::Critical,
         "reading password hashes (/etc/shadow)",
@@ -512,21 +492,6 @@ const THREAT_RULE_SPECS: &[(&str, RiskLevel, &str)] = &[
         r"\bsystemd-run\b",
         RiskLevel::High,
         "systemd transient unit execution (systemd-run)",
-    ),
-    (
-        r"\bgit\s+push\b[^|;&]*(?:--force(?:[=\s]|$)|\s-f\b)",
-        RiskLevel::High,
-        "force push rewrites remote history",
-    ),
-    (
-        r"\bkubectl\s+(?:--\w+\s+)*delete\b",
-        RiskLevel::High,
-        "cluster resource deletion (kubectl delete)",
-    ),
-    (
-        r"\bterraform\s+(?:-\w+\s+)*destroy\b",
-        RiskLevel::High,
-        "infrastructure teardown (terraform destroy)",
     ),
 ];
 
@@ -1092,7 +1057,7 @@ impl ApprovalEngine {
         if commands.iter().any(parsed_command_needs_scrutiny) {
             return false;
         }
-        commands.iter().all(|sub| self.pattern_allows(&sub.raw))
+        commands.iter().all(|sub| self.pattern_allows(sub.raw()))
     }
 
     /// The active approval mode.
@@ -1637,6 +1602,16 @@ impl ApprovalEngine {
                 best = Some((rule.risk, rule.description));
             }
         }
+        if let Some((risk, description)) = structured_command_threat(command)
+            && best.is_none_or(|(current, _)| risk > current)
+        {
+            best = Some((risk, description));
+        }
+        if contains_nested_shell_fork_bomb(command)
+            && best.is_none_or(|(risk, _)| risk < RiskLevel::Critical)
+        {
+            best = Some((RiskLevel::Critical, "bash fork bomb"));
+        }
         if contains_sudo_execution(command) && best.is_none_or(|(risk, _)| risk < RiskLevel::High) {
             best = Some((RiskLevel::High, "privilege escalation (sudo)"));
         }
@@ -1769,14 +1744,47 @@ struct ShellWord {
 #[derive(Debug)]
 struct ShellCommand {
     words: Vec<ShellWord>,
-    raw: String,
+    source: Arc<str>,
+    raw: std::ops::Range<usize>,
     scope: usize,
     pipe_before: bool,
+    pipe_source_scope: Option<usize>,
     /// Shell control operator that followed this command in the source
     /// (`|`, `||`, `&&`, `;`, `&`, or a newline), when there was one.
     separator_after: Option<String>,
     /// Whether a quote opened in this command was left unterminated.
     unterminated_quote: bool,
+}
+
+impl ShellCommand {
+    fn raw(&self) -> &str {
+        self.source.get(self.raw.clone()).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellPipeGroup {
+    Brace,
+    Loop,
+    Conditional,
+}
+
+impl ShellPipeGroup {
+    fn opener(word: &str) -> Option<Self> {
+        match word {
+            "while" | "until" | "for" | "select" => Some(Self::Loop),
+            "if" => Some(Self::Conditional),
+            _ => None,
+        }
+    }
+
+    fn closes(self, word: &str) -> bool {
+        match self {
+            Self::Brace => word == "}",
+            Self::Loop => word == "done",
+            Self::Conditional => word == "fi",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1787,7 +1795,10 @@ struct ShellLevel {
     words: Vec<ShellWord>,
     current: Option<ShellWordBuilder>,
     pipe_before_next: bool,
+    inherited_pipe_scope: Option<usize>,
+    pipe_groups: Vec<(ShellPipeGroup, Option<usize>)>,
     case_depth: usize,
+    source: Arc<str>,
     /// Whether every completed word so far is a command-prefix keyword
     /// (`if`, `then`, `do`, ...). Maintained on push so command-start checks
     /// stay O(1) instead of rescanning the whole word list per word.
@@ -1795,7 +1806,7 @@ struct ShellLevel {
 }
 
 impl ShellLevel {
-    fn new(scope: usize, nest: Option<ShellNest>) -> Self {
+    fn new(scope: usize, nest: Option<ShellNest>, source: Arc<str>) -> Self {
         Self {
             scope,
             nest,
@@ -1803,9 +1814,51 @@ impl ShellLevel {
             words: Vec::new(),
             current: None,
             pipe_before_next: false,
+            inherited_pipe_scope: None,
+            pipe_groups: Vec::new(),
             case_depth: 0,
+            source,
             only_prefix_keywords: true,
         }
+    }
+}
+
+fn push_shell_level(
+    levels: &mut Vec<ShellLevel>,
+    scope: usize,
+    nest: ShellNest,
+    inherited_pipe_scope: Option<usize>,
+) {
+    let Some(source) = levels.last().map(|level| Arc::clone(&level.source)) else {
+        return;
+    };
+    let mut level = ShellLevel::new(scope, Some(nest), source);
+    level.inherited_pipe_scope = inherited_pipe_scope;
+    levels.push(level);
+}
+
+fn piped_stdin_scope(level: &ShellLevel) -> Option<usize> {
+    if level.pipe_before_next {
+        Some(level.scope)
+    } else {
+        level.inherited_pipe_scope
+    }
+}
+
+fn open_shell_pipe_group(level: &mut ShellLevel, group: ShellPipeGroup) {
+    let inherited = piped_stdin_scope(level);
+    let previous = std::mem::replace(&mut level.inherited_pipe_scope, inherited);
+    level.pipe_groups.push((group, previous));
+}
+
+fn close_shell_pipe_group(level: &mut ShellLevel, word: &str) {
+    if level
+        .pipe_groups
+        .last()
+        .is_some_and(|(group, _)| group.closes(word))
+        && let Some((_, previous)) = level.pipe_groups.pop()
+    {
+        level.inherited_pipe_scope = previous;
     }
 }
 
@@ -1832,6 +1885,12 @@ fn is_command_prefix_keyword(word: &str) -> bool {
 fn finish_shell_word(level: &mut ShellLevel) {
     if let Some(word) = level.current.take() {
         let at_command_start = level.only_prefix_keywords;
+        if at_command_start {
+            close_shell_pipe_group(level, &word.raw);
+            if let Some(group) = ShellPipeGroup::opener(&word.raw) {
+                open_shell_pipe_group(level, group);
+            }
+        }
         if at_command_start && word.raw == "case" {
             level.case_depth = level.case_depth.saturating_add(1);
         } else if at_command_start && word.raw == "esac" {
@@ -1849,7 +1908,7 @@ fn finish_shell_word(level: &mut ShellLevel) {
 
 fn finish_shell_command(
     level: &mut ShellLevel,
-    script: &str,
+    _script: &str,
     commands: &mut Vec<ShellCommand>,
     separator_after: Option<&str>,
 ) {
@@ -1861,15 +1920,20 @@ fn finish_shell_command(
         level.pipe_before_next = false;
         return;
     };
-    let raw = script
-        .get(first.start..last.end)
-        .unwrap_or_default()
-        .to_owned();
+    let raw = first.start..last.end;
+    let explicit_pipe = std::mem::take(&mut level.pipe_before_next);
+    let pipe_source_scope = if explicit_pipe {
+        None
+    } else {
+        level.inherited_pipe_scope
+    };
     commands.push(ShellCommand {
         words: std::mem::take(&mut level.words),
+        source: Arc::clone(&level.source),
         raw,
         scope: level.scope,
-        pipe_before: std::mem::take(&mut level.pipe_before_next),
+        pipe_before: explicit_pipe || level.inherited_pipe_scope.is_some(),
+        pipe_source_scope,
         separator_after: separator_after.map(str::to_owned),
         unterminated_quote: level.quote != ShellQuote::None,
     });
@@ -1903,7 +1967,7 @@ fn enter_shell_nest(
             }
         }
     }
-    levels.push(ShellLevel::new(scope, Some(nest)));
+    push_shell_level(levels, scope, nest, None);
 }
 
 fn leave_shell_nest(
@@ -2188,13 +2252,35 @@ fn parse_unquoted_shell_char(
             }
         }
         '(' => {
+            let inherited_pipe_scope = levels.last().and_then(|level| {
+                if level.current.is_none() && level.words.is_empty() {
+                    piped_stdin_scope(level)
+                } else {
+                    None
+                }
+            });
             separate_current_shell_command(levels, false, "(", script, commands);
-            levels.push(ShellLevel::new(*next_scope, Some(ShellNest::Subshell)));
+            push_shell_level(
+                levels,
+                *next_scope,
+                ShellNest::Subshell,
+                inherited_pipe_scope,
+            );
             *next_scope += 1;
         }
         '{' | '}' => {
             if is_standalone_command_brace(levels, chars.peek().map(|&(_, next)| next)) {
+                if ch == '{'
+                    && let Some(level) = levels.last_mut()
+                {
+                    open_shell_pipe_group(level, ShellPipeGroup::Brace);
+                }
                 separate_current_shell_command(levels, false, ";", script, commands);
+                if ch == '}'
+                    && let Some(level) = levels.last_mut()
+                {
+                    close_shell_pipe_group(level, "}");
+                }
             } else {
                 push_current_shell_char(levels, ch, Some(ch), end);
             }
@@ -2265,7 +2351,13 @@ fn next_escaped_pos(script: &str, after_backslash: usize) -> usize {
             .map_or(0, char::len_utf8)
 }
 
-fn braced_shell_variable_end(script: &str, start: usize, in_double_quote: bool) -> Option<usize> {
+fn braced_shell_variable_end_with_status(
+    script: &str,
+    start: usize,
+    in_double_quote: bool,
+    unterminated: &mut bool,
+) -> Option<usize> {
+    *unterminated = false;
     let tail = script.get(start..)?.strip_prefix("${")?;
     let first = tail.bytes().next()?;
     if !first.is_ascii_alphabetic() && first != b'_' {
@@ -2275,7 +2367,10 @@ fn braced_shell_variable_end(script: &str, start: usize, in_double_quote: bool) 
         .bytes()
         .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
         .count();
-    let after_name = tail.as_bytes().get(name_len).copied()?;
+    let Some(after_name) = tail.as_bytes().get(name_len).copied() else {
+        *unterminated = true;
+        return None;
+    };
     if after_name == b'}' {
         return Some(start + 2 + name_len + 1);
     }
@@ -2290,7 +2385,10 @@ fn braced_shell_variable_end(script: &str, start: usize, in_double_quote: bool) 
     let mut brace_depth = 1_usize;
     let mut inner_quote: Option<InnerBraceQuote> = None;
     while let Some(rest) = script.get(pos..) {
-        let ch = rest.chars().next()?;
+        let Some(ch) = rest.chars().next() else {
+            *unterminated = true;
+            return None;
+        };
         let next_pos = pos + ch.len_utf8();
         match inner_quote {
             Some(InnerBraceQuote::Single) => {
@@ -2356,7 +2454,13 @@ fn braced_shell_variable_end(script: &str, start: usize, in_double_quote: bool) 
             }
         }
     }
+    *unterminated = true;
     None
+}
+
+fn braced_shell_variable_end(script: &str, start: usize, in_double_quote: bool) -> Option<usize> {
+    let mut unterminated = false;
+    braced_shell_variable_end_with_status(script, start, in_double_quote, &mut unterminated)
 }
 
 /// Handle a character consumed while the innermost level is inside a quote,
@@ -2465,7 +2569,7 @@ fn handle_backtick_shell_nest(
 /// Lex executable commands while respecting quotes, substitutions, nested shells, and pipelines.
 fn parse_shell_commands(script: &str) -> Vec<ShellCommand> {
     let mut commands = Vec::new();
-    let mut levels = vec![ShellLevel::new(0, None)];
+    let mut levels = vec![ShellLevel::new(0, None, Arc::from(script))];
     let mut chars = script.char_indices().peekable();
     let mut next_scope = 1_usize;
     while let Some((index, ch)) = chars.next() {
@@ -2510,25 +2614,42 @@ fn parse_shell_commands(script: &str) -> Vec<ShellCommand> {
             parse_shell_escape(&mut levels, &mut chars, quote, end);
             continue;
         }
-        if ch == '$'
-            && quote != ShellQuote::Single
-            && let Some(variable_end) =
-                braced_shell_variable_end(script, index, quote == ShellQuote::Double)
-        {
-            push_current_shell_char(&mut levels, ch, Some(ch), end);
-            for (variable_index, variable_ch) in chars.by_ref() {
-                let variable_ch_end = variable_index + variable_ch.len_utf8();
-                push_current_shell_char(
-                    &mut levels,
-                    variable_ch,
-                    Some(variable_ch),
-                    variable_ch_end,
-                );
-                if variable_ch_end == variable_end {
-                    break;
+        if ch == '$' && quote != ShellQuote::Single {
+            let mut unterminated = false;
+            let variable_end = braced_shell_variable_end_with_status(
+                script,
+                index,
+                quote == ShellQuote::Double,
+                &mut unterminated,
+            );
+            if let Some(variable_end) = variable_end {
+                push_current_shell_char(&mut levels, ch, Some(ch), end);
+                for (variable_index, variable_ch) in chars.by_ref() {
+                    let variable_ch_end = variable_index + variable_ch.len_utf8();
+                    push_current_shell_char(
+                        &mut levels,
+                        variable_ch,
+                        Some(variable_ch),
+                        variable_ch_end,
+                    );
+                    if variable_ch_end == variable_end {
+                        break;
+                    }
                 }
+                continue;
             }
-            continue;
+            if unterminated {
+                push_current_shell_char(&mut levels, ch, Some(ch), end);
+                for (variable_index, variable_ch) in chars.by_ref() {
+                    push_current_shell_char(
+                        &mut levels,
+                        variable_ch,
+                        Some(variable_ch),
+                        variable_index + variable_ch.len_utf8(),
+                    );
+                }
+                continue;
+            }
         }
         if matches!(ch, '$' | '<' | '>')
             && quote != ShellQuote::Single
@@ -2918,6 +3039,7 @@ fn contains_sensitive_ln_destination(command: &str) -> bool {
 
 fn scan_sensitive_ln_script(script: &str, carrier_depth: usize) -> bool {
     let commands = parse_shell_commands(script);
+    let piped = piped_shell_payloads(&commands);
     for (index, command) in commands.iter().enumerate() {
         let body = command_body(leading_command_words(command));
         if body.first().is_some_and(ln_command_name) && ln_arguments_are_sensitive(&body[1..]) {
@@ -2939,7 +3061,12 @@ fn scan_sensitive_ln_script(script: &str, carrier_depth: usize) -> bool {
             payloads.push(payload);
         }
         payloads.extend(shell_here_string_payloads(command, body));
-        payloads.extend(piped_shell_payloads(&commands, index, body));
+        payloads.extend(
+            piped
+                .get(index)
+                .into_iter()
+                .flat_map(|piped| piped.payloads.iter().cloned()),
+        );
         for payload in payloads {
             if carrier_depth >= MAX_COMMAND_CARRIER_DEPTH {
                 if payload_mentions_ln(&payload) {
@@ -2964,60 +3091,176 @@ fn payload_mentions_ln(payload: &str) -> bool {
         .any(|token| !token.is_empty() && token.rsplit('/').next().is_some_and(|name| name == "ln"))
 }
 
-fn piped_shell_payloads(
-    commands: &[ShellCommand],
-    index: usize,
-    body: &[ShellWord],
-) -> Vec<String> {
-    let Some(command) = commands.get(index) else {
-        return Vec::new();
-    };
-    if !command.pipe_before
-        || !body.first().is_some_and(|word| {
-            COMMAND_SHELLS
-                .iter()
-                .any(|shell| executable_is(word, shell))
-        })
-    {
-        return Vec::new();
-    }
-    let mut upstream = Vec::new();
-    let mut found_scope = false;
-    for previous in commands[..index].iter().rev() {
-        if previous.scope != command.scope {
-            continue;
-        }
-        found_scope = true;
-        upstream.push(previous);
-        if !previous.pipe_before {
-            break;
-        }
-    }
-    if !found_scope
-        && let Some(subshell_scope) = commands[..index].last().map(|previous| previous.scope)
-    {
-        for previous in commands[..index]
-            .iter()
-            .rev()
-            .take_while(|previous| previous.scope == subshell_scope)
-        {
-            upstream.push(previous);
-        }
-    }
-    let mut payloads = Vec::new();
-    for previous in upstream {
-        collect_upstream_pipe_payloads(previous, &mut payloads);
-    }
-    payloads
+const MAX_PIPED_SHELL_PAYLOADS: usize = 1024;
+const DYNAMIC_PIPED_SHELL_REASON: &str =
+    "piped shell executes dynamically synthesized upstream wrapper output";
+
+#[derive(Default)]
+struct PipedShellPayloads {
+    payloads: Vec<String>,
+    dynamic: bool,
 }
 
-fn collect_upstream_pipe_payloads(command: &ShellCommand, out: &mut Vec<String>) {
+struct UpstreamPipePayloads {
+    pending: PipedShellPayloads,
+    seen: HashSet<String>,
+    remaining_bytes: usize,
+    payload_count: usize,
+}
+
+impl Default for UpstreamPipePayloads {
+    fn default() -> Self {
+        Self {
+            pending: PipedShellPayloads::default(),
+            seen: HashSet::new(),
+            remaining_bytes: MAX_EVAL_UNWRAP_BYTES,
+            payload_count: 0,
+        }
+    }
+}
+
+impl UpstreamPipePayloads {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn take_pending(&mut self) -> PipedShellPayloads {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn fail_dynamic(&mut self) {
+        self.pending.dynamic = true;
+    }
+
+    fn charge_wrapper(&mut self, payload: &str) -> bool {
+        if payload.len() > self.remaining_bytes {
+            self.remaining_bytes = 0;
+            return false;
+        }
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(payload.len());
+        true
+    }
+
+    fn push(&mut self, payload: String) {
+        if self.seen.contains(&payload) {
+            return;
+        }
+        if self.payload_count >= MAX_PIPED_SHELL_PAYLOADS || payload.len() > self.remaining_bytes {
+            self.fail_dynamic();
+            return;
+        }
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(payload.len());
+        self.payload_count = self.payload_count.saturating_add(1);
+        self.seen.insert(payload.clone());
+        self.pending.payloads.push(payload);
+    }
+}
+
+/// Collect each literal upstream payload once per pipeline, at the first
+/// downstream shell, stdin-device source, or `xargs` execution carrier that
+/// could execute it. This avoids both backward pipeline rescans and repeatedly
+/// scanning the same text at every later execution stage.
+fn piped_shell_payloads(commands: &[ShellCommand]) -> Vec<PipedShellPayloads> {
+    let mut collected = commands
+        .iter()
+        .map(|_| PipedShellPayloads::default())
+        .collect::<Vec<_>>();
+    let mut pipelines = HashMap::<usize, UpstreamPipePayloads>::new();
+    let mut last_scope = None;
+    for (index, command) in commands.iter().enumerate() {
+        if !command.pipe_before {
+            pipelines.entry(command.scope).or_default().reset();
+        }
+        if let Some(source_scope) = command.pipe_source_scope
+            && source_scope != command.scope
+            && let Some(source) = pipelines.get(&source_scope)
+        {
+            let payloads = source.pending.payloads.clone();
+            let dynamic = source.pending.dynamic;
+            let destination = pipelines.entry(command.scope).or_default();
+            if dynamic {
+                destination.fail_dynamic();
+            }
+            for payload in payloads {
+                destination.push(payload);
+            }
+        }
+        let body = command_body(leading_command_words(command));
+        let reads_piped_script = command.pipe_before
+            && (body.first().is_some_and(|word| {
+                COMMAND_SHELLS
+                    .iter()
+                    .any(|shell| executable_is(word, shell))
+            }) || (body.first().is_some_and(|word| executable_is(word, "eval"))
+                && shell_reads_stdin_at_depth(body, 0))
+                || sources_stdin_device(body)
+                || (body
+                    .first()
+                    .is_some_and(|word| executable_is(word, "xargs"))
+                    && !xargs_invokes_benign_printer(body)));
+        if reads_piped_script {
+            let source_scope = command.pipe_source_scope.or_else(|| {
+                if pipelines.contains_key(&command.scope) {
+                    Some(command.scope)
+                } else {
+                    last_scope
+                }
+            });
+            if let Some(source_scope) = source_scope
+                && let Some(upstream) = pipelines.get_mut(&source_scope)
+            {
+                let mut pending = upstream.take_pending();
+                if body
+                    .first()
+                    .is_some_and(|word| executable_is(word, "xargs"))
+                {
+                    if let Some(payloads) = xargs_piped_payloads(body, &pending.payloads) {
+                        pending.payloads = payloads;
+                    } else {
+                        pending.dynamic = true;
+                    }
+                }
+                collected[index] = pending;
+            }
+        }
+        let upstream = pipelines.entry(command.scope).or_default();
+        collect_upstream_pipe_payloads(command, 0, upstream);
+        last_scope = Some(command.scope);
+    }
+    collected
+}
+
+fn collect_nested_upstream_script(payload: &str, depth: usize, out: &mut UpstreamPipePayloads) {
+    if depth >= MAX_EVAL_UNWRAP_DEPTH || !out.charge_wrapper(payload) {
+        out.fail_dynamic();
+        return;
+    }
+    for command in parse_shell_commands(payload) {
+        collect_upstream_pipe_payloads(&command, depth.saturating_add(1), out);
+    }
+}
+
+fn collect_upstream_pipe_payloads(
+    command: &ShellCommand,
+    depth: usize,
+    out: &mut UpstreamPipePayloads,
+) {
+    for operand in here_string_operands(&command.words) {
+        if operand.dynamic {
+            out.fail_dynamic();
+        } else {
+            out.push(operand.text);
+        }
+    }
     let prev_body = command_body(leading_command_words(command));
     let Some(first) = prev_body.first() else {
         return;
     };
-    out.extend(here_string_payloads(&command.words));
-    let argv = strip_shell_redirects(&prev_body[1..]);
+    let words = strip_shell_redirect_words(&prev_body[1..]);
+    let argv = words
+        .iter()
+        .map(|word| word.value.as_str())
+        .collect::<Vec<_>>();
     if executable_is(first, "echo") {
         let mut arg_index = 0_usize;
         let mut interpret_escapes = false;
@@ -3034,14 +3277,27 @@ fn collect_upstream_pipe_payloads(command: &ShellCommand, out: &mut Vec<String>)
             arg_index += 1;
         }
         let rest = argv.get(arg_index..).unwrap_or_default();
-        if !rest.is_empty() {
+        if words
+            .get(arg_index..)
+            .unwrap_or_default()
+            .iter()
+            .any(|word| word_has_dynamic_expansion(word))
+        {
+            out.fail_dynamic();
+        } else if !rest.is_empty() {
             let joined = rest.join(" ");
             if interpret_escapes {
-                out.push(unescape_printf_escapes(&joined));
+                let (decoded, dynamic) = unescape_printf_escapes(&joined);
+                out.push(decoded);
+                if dynamic {
+                    out.fail_dynamic();
+                }
             }
             out.push(joined);
         }
-    } else if executable_is(first, "printf") {
+        return;
+    }
+    if executable_is(first, "printf") {
         let mut arg_index = 0_usize;
         while let Some(arg) = argv.get(arg_index) {
             if *arg == "--" {
@@ -3055,14 +3311,57 @@ fn collect_upstream_pipe_payloads(command: &ShellCommand, out: &mut Vec<String>)
             break;
         }
         let rest = argv.get(arg_index..).unwrap_or_default();
-        if let Some((&format_str, extra)) = rest.split_first() {
-            out.push(unescape_printf_escapes(format_str));
+        if words
+            .get(arg_index..)
+            .unwrap_or_default()
+            .iter()
+            .any(|word| word_has_dynamic_expansion(word))
+        {
+            out.fail_dynamic();
+        } else if let Some((&format_str, extra)) = rest.split_first() {
+            let (decoded, dynamic) = unescape_printf_escapes(format_str);
+            out.push(decoded);
+            if dynamic {
+                out.fail_dynamic();
+            }
             for arg in extra {
                 out.push((*arg).to_owned());
             }
             if !extra.is_empty() {
                 out.push(extra.join(" "));
             }
+            let (formatted, dynamic) = format_printf_payload(format_str, extra);
+            out.push(formatted);
+            if dynamic {
+                out.fail_dynamic();
+            }
+        }
+        return;
+    }
+
+    let dynamic_wrapper = if COMMAND_SHELLS
+        .iter()
+        .any(|shell| executable_is(first, shell))
+    {
+        shell_command_payload_word(prev_body).is_some_and(word_has_dynamic_expansion)
+    } else if executable_is(first, "eval") {
+        eval_arguments(prev_body)
+            .iter()
+            .any(|word| word_has_dynamic_expansion(word))
+    } else {
+        false
+    };
+    if dynamic_wrapper {
+        out.fail_dynamic();
+        return;
+    }
+    if let Some(payload) = literal_shell_payload(prev_body) {
+        collect_nested_upstream_script(&payload, depth, out);
+    } else if let Some(payload) = env_split_payload(prev_body) {
+        if prev_body.iter().any(word_has_dynamic_expansion) {
+            out.fail_dynamic();
+        } else {
+            collect_nested_upstream_script(&payload, depth, out);
         }
     }
 }
@@ -3137,35 +3436,160 @@ fn here_string_operands(words: &[ShellWord]) -> Vec<HereStringOperand> {
     operands
 }
 
-/// Flattened text of every here-string operand, discarding expansion flags for
-/// callers that only scan payload text.
-fn here_string_payloads(words: &[ShellWord]) -> Vec<String> {
-    here_string_operands(words)
-        .into_iter()
-        .map(|operand| operand.text)
-        .collect()
-}
-
-fn unescape_printf_escapes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('\\') | None => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-            }
-        } else {
-            out.push(ch);
+fn read_printf_escape_number(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    first: Option<char>,
+    radix: u32,
+    max_digits: usize,
+) -> Option<u32> {
+    let mut digits = String::new();
+    if let Some(first) = first {
+        digits.push(first);
+    }
+    while digits.len() < max_digits && chars.peek().is_some_and(|next| next.is_digit(radix)) {
+        if let Some(next) = chars.next() {
+            digits.push(next);
         }
     }
-    out
+    if digits.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(&digits, radix).ok()
+}
+
+fn unescape_printf_escapes(text: &str) -> (String, bool) {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut dynamic = false;
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            if ch == '\0' {
+                dynamic = true;
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        let Some(escape) = chars.next() else {
+            out.push('\\');
+            dynamic = true;
+            break;
+        };
+        match escape {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'a' => out.push('\u{7}'),
+            'b' => out.push('\u{8}'),
+            'e' | 'E' => out.push('\u{1b}'),
+            'f' => out.push('\u{c}'),
+            'v' => out.push('\u{b}'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            '\\' => out.push('\\'),
+            'c' => break,
+            '0'..='7' | 'x' => {
+                let (radix, max_digits) = if escape == 'x' {
+                    (16, 2)
+                } else if escape == '0' {
+                    (8, 4)
+                } else {
+                    (8, 3)
+                };
+                let first = (escape != 'x').then_some(escape);
+                let decoded = read_printf_escape_number(&mut chars, first, radix, max_digits)
+                    .filter(|value| *value <= 0x7f)
+                    .and_then(char::from_u32);
+                if let Some(decoded) = decoded.filter(|decoded| *decoded != '\0') {
+                    out.push(decoded);
+                } else {
+                    dynamic = true;
+                }
+            }
+            'u' | 'U' => {
+                let max_digits = if escape == 'u' { 4 } else { 8 };
+                let decoded = read_printf_escape_number(&mut chars, None, 16, max_digits)
+                    .and_then(char::from_u32);
+                if let Some(decoded) = decoded.filter(|decoded| *decoded != '\0') {
+                    out.push(decoded);
+                } else {
+                    dynamic = true;
+                }
+            }
+            _ => {
+                out.push('\\');
+                out.push(escape);
+                dynamic = true;
+            }
+        }
+    }
+    (out, dynamic)
+}
+
+fn push_bounded_printf_text(output: &mut String, text: &str) -> bool {
+    if output.len().saturating_add(text.len()) > MAX_EVAL_UNWRAP_BYTES {
+        return false;
+    }
+    output.push_str(text);
+    true
+}
+
+fn push_bounded_printf_char(output: &mut String, ch: char) -> bool {
+    let mut encoded = [0_u8; 4];
+    push_bounded_printf_text(output, ch.encode_utf8(&mut encoded))
+}
+
+fn format_printf_payload(format_str: &str, args: &[&str]) -> (String, bool) {
+    let (format, format_dynamic) = unescape_printf_escapes(format_str);
+    let mut output = String::new();
+    let mut arg_index = 0_usize;
+    let mut dynamic = format_dynamic;
+    loop {
+        let pass_arg_start = arg_index;
+        let mut chars = format.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '%' {
+                if !push_bounded_printf_char(&mut output, ch) {
+                    dynamic = true;
+                    break;
+                }
+                continue;
+            }
+            match chars.next() {
+                Some('%') => {
+                    if !push_bounded_printf_char(&mut output, '%') {
+                        dynamic = true;
+                        break;
+                    }
+                }
+                Some(conversion @ ('s' | 'b')) => {
+                    let arg = args.get(arg_index).copied().unwrap_or_default();
+                    if arg_index < args.len() {
+                        arg_index = arg_index.saturating_add(1);
+                    }
+                    let pushed = if conversion == 'b' {
+                        let (decoded, dynamic_escape) = unescape_printf_escapes(arg);
+                        dynamic |= dynamic_escape;
+                        push_bounded_printf_text(&mut output, &decoded)
+                    } else {
+                        push_bounded_printf_text(&mut output, arg)
+                    };
+                    if !pushed {
+                        dynamic = true;
+                        break;
+                    }
+                }
+                Some(_) | None => {
+                    dynamic = true;
+                    break;
+                }
+            }
+        }
+        if dynamic || arg_index >= args.len() || arg_index == pass_arg_start {
+            break;
+        }
+    }
+    (output, dynamic)
 }
 
 fn strip_shell_redirect_words(words: &[ShellWord]) -> Vec<&ShellWord> {
@@ -4021,7 +4445,7 @@ fn shell_pipeline_executes_power(
             continue;
         }
         found_scope = true;
-        if names_power_word(&previous.raw) {
+        if names_power_word(previous.raw()) {
             return true;
         }
         if !previous.pipe_before {
@@ -4031,7 +4455,7 @@ fn shell_pipeline_executes_power(
     !found_scope
         && commands[..index]
             .last()
-            .is_some_and(|previous| names_power_word(&previous.raw))
+            .is_some_and(|previous| names_power_word(previous.raw()))
 }
 
 fn literal_shell_payload(body: &[ShellWord]) -> Option<String> {
@@ -4135,6 +4559,638 @@ fn shell_command_payload_word(body: &[ShellWord]) -> Option<&ShellWord> {
     } else {
         None
     }
+}
+
+fn path_lexically_targets_root(path: &str) -> bool {
+    path.starts_with('/') && matches!(normalize_posix_device_path(path).as_str(), "/" | "/*")
+}
+
+fn chmod_apply_symbolic_operation(
+    writes: &mut [bool; 3],
+    targets: [bool; 3],
+    operation: u8,
+    permissions: &str,
+) -> bool {
+    if !matches!(operation, b'+' | b'-' | b'=')
+        || !permissions.bytes().all(|permission| {
+            matches!(
+                permission,
+                b'r' | b'w' | b'x' | b'X' | b's' | b't' | b'u' | b'g' | b'o'
+            )
+        })
+    {
+        return false;
+    }
+    let copied_write = permissions.bytes().any(|permission| match permission {
+        b'u' => writes[0],
+        b'g' => writes[1],
+        b'o' => writes[2],
+        _ => false,
+    });
+    let changes_write = copied_write || permissions.bytes().any(|permission| permission == b'w');
+    for (class, selected) in targets.into_iter().enumerate() {
+        if !selected {
+            continue;
+        }
+        match operation {
+            b'+' if changes_write => writes[class] = true,
+            b'-' if changes_write => writes[class] = false,
+            b'=' => writes[class] = changes_write,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn chmod_mode_grants_world_write(mode: &str) -> bool {
+    if !mode.is_empty() && mode.bytes().all(|digit| matches!(digit, b'0'..=b'7')) {
+        return mode
+            .bytes()
+            .last()
+            .is_some_and(|digit| matches!(digit, b'2' | b'3' | b'6' | b'7'));
+    }
+    let mut valid = false;
+    let mut writes = [false; 3];
+    for clause in mode.split(',') {
+        let Some(operator_index) = clause.find(['+', '-', '=']) else {
+            return false;
+        };
+        let (who, operations) = clause.split_at(operator_index);
+        if !who
+            .bytes()
+            .all(|class| matches!(class, b'u' | b'g' | b'o' | b'a'))
+        {
+            return false;
+        }
+        let targets = [
+            who.is_empty() || who.bytes().any(|class| matches!(class, b'u' | b'a')),
+            who.is_empty() || who.bytes().any(|class| matches!(class, b'g' | b'a')),
+            who.is_empty() || who.bytes().any(|class| matches!(class, b'o' | b'a')),
+        ];
+        let bytes = operations.as_bytes();
+        let mut index = 0_usize;
+        while index < bytes.len() {
+            let operation = bytes[index];
+            index += 1;
+            let permissions_start = index;
+            while index < bytes.len() && !matches!(bytes[index], b'+' | b'-' | b'=') {
+                index += 1;
+            }
+            let Some(permissions) = operations.get(permissions_start..index) else {
+                return false;
+            };
+            if !chmod_apply_symbolic_operation(&mut writes, targets, operation, permissions) {
+                return false;
+            }
+        }
+        valid = true;
+    }
+    valid && writes[2]
+}
+
+fn chmod_changes_root(words: &[&ShellWord]) -> bool {
+    let mut mode = None;
+    let mut options = true;
+    let mut targets_root = false;
+    let mut index = 0_usize;
+    while let Some(word) = words.get(index) {
+        let value = word.value.as_str();
+        if options && value == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && value.starts_with('-') && value.len() > 1 {
+            index += if value == "--reference" { 2 } else { 1 };
+            continue;
+        }
+        if mode.is_none() {
+            mode = Some(value);
+        } else {
+            targets_root |= path_lexically_targets_root(value);
+        }
+        index += 1;
+    }
+    mode.is_some_and(chmod_mode_grants_world_write) && targets_root
+}
+
+fn chown_changes_root(words: &[&ShellWord]) -> bool {
+    let mut ownership_seen = false;
+    let mut options = true;
+    let mut targets_root = false;
+    let mut index = 0_usize;
+    while let Some(word) = words.get(index) {
+        let value = word.value.as_str();
+        if options && value == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && value.starts_with('-') && value.len() > 1 {
+            if value == "--reference" {
+                ownership_seen = true;
+                index += 2;
+                continue;
+            }
+            if value.starts_with("--reference=") {
+                ownership_seen = true;
+            }
+            index += if value == "--from" { 2 } else { 1 };
+            continue;
+        }
+        if ownership_seen {
+            targets_root |= path_lexically_targets_root(value);
+        } else {
+            ownership_seen = true;
+        }
+        index += 1;
+    }
+    targets_root
+}
+
+fn git_forced_refspec(value: &str) -> bool {
+    value.strip_prefix('+').is_some_and(|refspec| {
+        !refspec.is_empty()
+            && refspec.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'_' | b'.' | b'/' | b':' | b'@' | b'{' | b'}' | b'~' | b'^' | b'-' | b'*'
+                    )
+            })
+    })
+}
+
+fn git_push_option_takes_value(value: &str) -> bool {
+    matches!(
+        value,
+        "-o" | "--push-option" | "--receive-pack" | "--exec" | "--repo" | "--upload-pack"
+    )
+}
+
+fn git_global_option_takes_value(value: &str) -> bool {
+    matches!(
+        value,
+        "-C" | "-c"
+            | "--git-dir"
+            | "--work-tree"
+            | "--namespace"
+            | "--super-prefix"
+            | "--config-env"
+            | "--exec-path"
+    )
+}
+
+fn git_global_boolean_option(value: &str) -> bool {
+    matches!(
+        value,
+        "-p" | "--paginate"
+            | "-P"
+            | "--no-pager"
+            | "--bare"
+            | "--no-replace-objects"
+            | "--literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs"
+            | "--no-optional-locks"
+            | "--no-advice"
+    )
+}
+
+fn git_push_subcommand_index(words: &[&ShellWord]) -> Option<usize> {
+    let mut index = 0_usize;
+    while let Some(word) = words.get(index) {
+        let value = word.value.as_str();
+        if value == "push" {
+            return Some(index);
+        }
+        if value == "--exec-path" {
+            return None;
+        }
+        if value == "--" {
+            return words
+                .get(index + 1)
+                .is_some_and(|next| next.value == "push")
+                .then_some(index + 1);
+        }
+        if !value.starts_with('-') || value == "-" {
+            return None;
+        }
+        let (option, attached) = value
+            .split_once('=')
+            .map_or((value, false), |(option, _)| (option, true));
+        if git_global_option_takes_value(option) {
+            index += if attached { 1 } else { 2 };
+            continue;
+        }
+        if git_global_boolean_option(value) {
+            index += 1;
+            continue;
+        }
+        if value
+            .get(..2)
+            .is_some_and(|short| matches!(short, "-C" | "-c"))
+            && value.len() > 2
+        {
+            index += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn git_push_rewrites_history(words: &[&ShellWord]) -> bool {
+    let Some(push_index) = git_push_subcommand_index(words) else {
+        return false;
+    };
+    let mut options = true;
+    let mut index = push_index + 1;
+    while let Some(word) = words.get(index) {
+        let value = word.value.as_str();
+        if options && value == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && value.starts_with('-') && value.len() > 1 {
+            if value == "--force" || value.starts_with("--force=") {
+                return true;
+            }
+            if git_push_option_takes_value(value) {
+                index += 2;
+                continue;
+            }
+            if value.starts_with("-o") && !value.starts_with("--") {
+                index += 1;
+                continue;
+            }
+            if !value.starts_with("--")
+                && value
+                    .get(1..)
+                    .is_some_and(|flags| flags.chars().any(|flag| flag == 'f'))
+            {
+                return true;
+            }
+        } else if git_forced_refspec(value) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn kubectl_option_takes_value(value: &str) -> bool {
+    matches!(
+        value,
+        "-n" | "--namespace"
+            | "--context"
+            | "--cluster"
+            | "--user"
+            | "--username"
+            | "--password"
+            | "--kubeconfig"
+            | "--kuberc"
+            | "--server"
+            | "-s"
+            | "--token"
+            | "--request-timeout"
+            | "--as"
+            | "--as-group"
+            | "--as-uid"
+            | "--as-user-extra"
+            | "--impersonate"
+            | "--impersonate-group"
+            | "--impersonate-uid"
+            | "--certificate-authority"
+            | "--client-certificate"
+            | "--client-key"
+            | "--proxy-url"
+            | "--tls-server-name"
+            | "--cache-dir"
+            | "--profile"
+            | "--profile-output"
+            | "--log-file"
+            | "--log-dir"
+            | "--log-file-max-size"
+            | "--log-backtrace-at"
+            | "--log-flush-frequency"
+            | "--stderrthreshold"
+            | "-v"
+            | "--v"
+            | "--vmodule"
+    )
+}
+
+fn kubectl_deletes_resources(words: &[&ShellWord]) -> bool {
+    let mut index = 0_usize;
+    while let Some(word) = words.get(index) {
+        let value = word.value.as_str();
+        if value == "--" {
+            index += 1;
+            break;
+        }
+        if !value.starts_with('-') || value == "-" {
+            break;
+        }
+        index += if kubectl_option_takes_value(value) && !value.contains('=') {
+            2
+        } else {
+            1
+        };
+    }
+    words.get(index).is_some_and(|word| word.value == "delete")
+}
+
+fn terraform_apply_destroy_option(value: &str) -> bool {
+    if matches!(value, "-destroy" | "--destroy") {
+        return true;
+    }
+    value.split_once('=').is_some_and(|(option, setting)| {
+        matches!(option, "-destroy" | "--destroy")
+            && (setting.eq_ignore_ascii_case("true") || matches!(setting, "1" | "t" | "T"))
+    })
+}
+
+fn terraform_tears_down_infrastructure(words: &[&ShellWord]) -> bool {
+    let mut index = 0_usize;
+    while let Some(word) = words.get(index) {
+        let value = word.value.as_str();
+        if value == "--" {
+            index += 1;
+            break;
+        }
+        if !value.starts_with('-') || value == "-" {
+            break;
+        }
+        index += if value == "-chdir" { 2 } else { 1 };
+    }
+    let Some(subcommand) = words.get(index) else {
+        return false;
+    };
+    if subcommand.value == "destroy" {
+        return true;
+    }
+    subcommand.value == "apply"
+        && words
+            .get(index + 1..)
+            .unwrap_or_default()
+            .iter()
+            .any(|word| terraform_apply_destroy_option(&word.value))
+}
+
+const STRUCTURED_SHELL_MAX_DEPTH: usize = 4;
+const STRUCTURED_SHELL_MAX_TOTAL_BYTES: usize = 64 * 1024;
+const STRUCTURED_SHELL_LIMIT_REASON: &str = "deeply nested or oversized shell payload";
+
+fn structured_body_threat(
+    binary: &ShellWord,
+    body: &[ShellWord],
+) -> Option<(RiskLevel, &'static str)> {
+    let arguments = strip_shell_redirect_words(body.get(1..).unwrap_or_default());
+    match executable_name(&binary.value) {
+        "rm" => rm_wipes_root_or_home(body.get(1..).unwrap_or_default()).then_some((
+            RiskLevel::Critical,
+            "recursive delete of the filesystem root or home directory",
+        )),
+        "chmod" => chmod_changes_root(&arguments).then_some((
+            RiskLevel::Critical,
+            "world-writable filesystem root (chmod 777 /)",
+        )),
+        "chown" => chown_changes_root(&arguments).then_some((
+            RiskLevel::Critical,
+            "ownership change on the filesystem root (chown ... /)",
+        )),
+        "git" => git_push_rewrites_history(&arguments)
+            .then_some((RiskLevel::High, "force push rewrites remote history")),
+        "kubectl" => kubectl_deletes_resources(&arguments).then_some((
+            RiskLevel::High,
+            "cluster resource deletion (kubectl delete)",
+        )),
+        "terraform" => terraform_tears_down_infrastructure(&arguments).then_some((
+            RiskLevel::High,
+            "infrastructure teardown (terraform destroy)",
+        )),
+        _ => None,
+    }
+}
+
+fn structured_literal_payload(body: &[ShellWord]) -> Option<String> {
+    let binary = body.first()?;
+    if matches!(
+        executable_name(&binary.value),
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash"
+    ) {
+        let word = shell_command_payload_word(body)?;
+        let value = word.value.as_str();
+        return Some(value.strip_prefix("--command=").unwrap_or(value).to_owned());
+    }
+    if executable_is(binary, "eval") && !eval_arguments(body).is_empty() {
+        return literal_shell_payload(body);
+    }
+    None
+}
+
+fn normalized_payload_words(words: &[&ShellWord]) -> String {
+    words
+        .iter()
+        .map(|word| normalized_shell_word_text(&word.value))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn xargs_structured_payload(body: &[ShellWord]) -> Option<String> {
+    if !body
+        .first()
+        .is_some_and(|word| executable_is(word, "xargs"))
+    {
+        return None;
+    }
+    let target = xargs_options(body)?.target?;
+    let words = strip_shell_redirect_words(body.get(target..)?);
+    (!words.is_empty()).then(|| normalized_payload_words(&words))
+}
+
+fn xargs_piped_payloads(body: &[ShellWord], payloads: &[String]) -> Option<Vec<String>> {
+    let template = xargs_structured_payload(body)?;
+    let replace_str = xargs_options(body)?.replace_str;
+    Some(
+        payloads
+            .iter()
+            .map(|payload| match replace_str.as_deref() {
+                Some(marker) => template.replace(marker, payload),
+                None => format!("{template} {}", normalized_shell_word_text(payload)),
+            })
+            .collect(),
+    )
+}
+
+const MAX_FIND_STARTING_PATHS: usize = 16;
+
+fn find_starting_paths(words: &[&ShellWord]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    let mut index = 0_usize;
+    while let Some(word) = words.get(index) {
+        let value = word.value.as_str();
+        if matches!(value, "-H" | "-L" | "-P") {
+            index += 1;
+            continue;
+        }
+        if value == "-D" {
+            index = index.saturating_add(2);
+            continue;
+        }
+        if value.starts_with("-O") && value.len() > 2 {
+            index += 1;
+            continue;
+        }
+        if value.starts_with('-') || matches!(value, "(" | "!" | ",") {
+            break;
+        }
+        if seen.insert(value.to_owned()) {
+            if paths.len() < MAX_FIND_STARTING_PATHS {
+                paths.push(value.to_owned());
+            } else {
+                for sentinel in ["/", "/dev/sda"] {
+                    if !paths.iter().any(|path| path == sentinel) {
+                        paths.push(sentinel.to_owned());
+                    }
+                }
+                if value.starts_with("/dev/") && !paths.iter().any(|path| path == value) {
+                    paths.push(value.to_owned());
+                }
+            }
+        }
+        index += 1;
+    }
+    if paths.is_empty() {
+        paths.push(".".to_owned());
+    }
+    paths
+}
+
+fn find_exec_payloads(body: &[ShellWord]) -> Vec<String> {
+    if !body.first().is_some_and(|word| executable_is(word, "find")) {
+        return Vec::new();
+    }
+    let words = strip_shell_redirect_words(body.get(1..).unwrap_or_default());
+    let starting_paths = find_starting_paths(&words);
+    let mut payloads = Vec::new();
+    let mut index = 0_usize;
+    while index < words.len() {
+        if !matches!(
+            words[index].value.as_str(),
+            "-exec" | "-execdir" | "-ok" | "-okdir"
+        ) {
+            index += 1;
+            continue;
+        }
+        let start = index.saturating_add(1);
+        let mut end = start;
+        while words
+            .get(end)
+            .is_some_and(|word| !matches!(word.value.as_str(), ";" | "+"))
+        {
+            end += 1;
+        }
+        if end < words.len() && end > start {
+            let exec_words = &words[start..end];
+            payloads.push(normalized_payload_words(exec_words));
+            if exec_words.iter().any(|word| word.value.contains("{}")) {
+                for path in &starting_paths {
+                    payloads.push(
+                        exec_words
+                            .iter()
+                            .map(|word| normalized_shell_word_text(&word.value.replace("{}", path)))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
+            }
+        }
+        index = end.saturating_add(1);
+    }
+    payloads
+}
+
+fn nested_structured_payload_threat(
+    payload: &str,
+    depth: usize,
+    remaining_bytes: &mut usize,
+) -> Option<(RiskLevel, &'static str)> {
+    if depth >= STRUCTURED_SHELL_MAX_DEPTH || payload.len() > *remaining_bytes {
+        return Some((RiskLevel::High, STRUCTURED_SHELL_LIMIT_REASON));
+    }
+    *remaining_bytes = remaining_bytes.saturating_sub(payload.len());
+    structured_command_threat_at_depth(payload, depth.saturating_add(1), remaining_bytes)
+}
+
+fn nested_structured_shell_threat(
+    command: &ShellCommand,
+    body: &[ShellWord],
+    piped: Option<&PipedShellPayloads>,
+    depth: usize,
+    remaining_bytes: &mut usize,
+) -> Option<(RiskLevel, &'static str)> {
+    let mut payloads = Vec::new();
+    payloads.extend(structured_literal_payload(body));
+    payloads.extend(env_split_payload(body));
+    payloads.extend(shell_here_string_payloads(command, body));
+    payloads.extend(xargs_structured_payload(body));
+    payloads.extend(find_exec_payloads(body));
+    payloads.extend(
+        piped
+            .into_iter()
+            .flat_map(|piped| piped.payloads.iter().cloned()),
+    );
+    if body.first().is_some_and(|word| executable_is(word, "ssh"))
+        && let SshRemoteCommand::Command(remote) =
+            ssh_remote_command(body.get(1..).unwrap_or_default())
+    {
+        payloads.push(remote);
+    }
+    let mut best = piped
+        .filter(|piped| piped.dynamic)
+        .map(|_| (RiskLevel::High, DYNAMIC_PIPED_SHELL_REASON));
+    for payload in payloads {
+        let candidate = nested_structured_payload_threat(&payload, depth, remaining_bytes);
+        if candidate.is_some_and(|(risk, _)| best.is_none_or(|(current, _)| risk > current)) {
+            best = candidate;
+        }
+    }
+    best
+}
+
+fn structured_command_threat_at_depth(
+    command: &str,
+    depth: usize,
+    remaining_bytes: &mut usize,
+) -> Option<(RiskLevel, &'static str)> {
+    let mut best = None;
+    let commands = parse_shell_commands(command);
+    let piped = piped_shell_payloads(&commands);
+    for (index, parsed) in commands.iter().enumerate() {
+        let body = command_body(leading_command_words(parsed));
+        let Some(binary) = body.first() else {
+            continue;
+        };
+        for candidate in [
+            structured_body_threat(binary, body),
+            nested_structured_shell_threat(parsed, body, piped.get(index), depth, remaining_bytes),
+        ] {
+            if candidate.is_some_and(|(risk, _)| best.is_none_or(|(current, _)| risk > current)) {
+                best = candidate;
+            }
+        }
+    }
+    best
+}
+
+fn structured_command_threat(command: &str) -> Option<(RiskLevel, &'static str)> {
+    let mut remaining_bytes = STRUCTURED_SHELL_MAX_TOTAL_BYTES;
+    structured_command_threat_at_depth(command, 0, &mut remaining_bytes)
 }
 
 /// Lexically normalize an absolute POSIX device path: collapse repeated `/`,
@@ -5469,11 +6525,11 @@ fn scan_ssh_candidate(
     budget: &mut RemotePowerBudget,
 ) -> bool {
     if ssh_depth > MAX_REMOTE_SSH_DEPTH {
-        return names_power_word(&command.raw);
+        return names_power_word(command.raw());
     }
     match ssh_remote_command(&body[1..]) {
         SshRemoteCommand::None => false,
-        SshRemoteCommand::Unreadable => names_power_word(&command.raw),
+        SshRemoteCommand::Unreadable => names_power_word(command.raw()),
         SshRemoteCommand::Command(remote) => {
             if !names_power_word(&remote) {
                 return false;
@@ -5657,24 +6713,1505 @@ fn risk_label(risk: RiskLevel) -> &'static str {
     }
 }
 
+/// Characters accepted in a shell function name by the fork-bomb detector.
+///
+/// Shell metacharacters are excluded so only the identifier before `()` is
+/// captured, while names such as `:`, `_fn`, `bomb`, and `boom` remain valid.
+fn is_fork_bomb_name_char(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !matches!(
+            ch,
+            '(' | ')'
+                | '{'
+                | '}'
+                | ';'
+                | '|'
+                | '&'
+                | '<'
+                | '>'
+                | '\''
+                | '"'
+                | '`'
+                | '\\'
+                | '$'
+                | '#'
+                | '='
+        )
+}
+
+/// Token classes produced by the single-pass fork-bomb shell tokenizer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForkBombTokenKind {
+    Word,
+    OpenParen,
+    CloseParen,
+    OpenBrace,
+    CloseBrace,
+    Separator,
+    Background,
+    /// Start of an executable nest (`$(...)` or backticks) whose braces must
+    /// not affect the enclosing function body.
+    NestOpen,
+    /// End of an executable nest.
+    NestClose,
+}
+
+/// One token of a shell script together with its source span.
+struct ForkBombToken<'a> {
+    kind: ForkBombTokenKind,
+    text: &'a str,
+    start: usize,
+}
+
+/// Which construct closes the current executable shell nesting level.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForkBombShellClose {
+    Top,
+    Paren,
+    Backtick,
+}
+
+/// A shell nesting level. Quoted strings are literal frames; everything else
+/// keeps collecting words for the executable text it contains.
+#[derive(Clone, Copy)]
+enum ForkBombFrame {
+    Shell {
+        close: ForkBombShellClose,
+        emit_paren: bool,
+        case_depth: usize,
+    },
+    Double,
+    Single,
+    AnsiSingle,
+}
+
+/// The word currently being collected plus whether the preceding source
+/// character continues that word. The continuation bit keeps a `#` that
+/// follows a quote or substitution inside the same word from opening a comment.
+#[derive(Clone, Copy, Default)]
+struct ForkBombWord {
+    start: Option<usize>,
+    end: usize,
+    continuing: bool,
+}
+
+fn mark_fork_bomb_word(word: &mut ForkBombWord, start: usize, end: usize) {
+    if word.start.is_none() {
+        word.start = Some(start);
+    }
+    word.end = end;
+    word.continuing = true;
+}
+
+fn fork_bomb_word_starts_command(tokens: &[ForkBombToken<'_>]) -> bool {
+    match tokens.last() {
+        None => true,
+        Some(previous) => match previous.kind {
+            ForkBombTokenKind::Separator
+            | ForkBombTokenKind::Background
+            | ForkBombTokenKind::OpenParen
+            | ForkBombTokenKind::CloseParen
+            | ForkBombTokenKind::OpenBrace
+            | ForkBombTokenKind::CloseBrace
+            | ForkBombTokenKind::NestOpen => true,
+            ForkBombTokenKind::Word => is_command_prefix_keyword(previous.text),
+            ForkBombTokenKind::NestClose => false,
+        },
+    }
+}
+
+fn finish_fork_bomb_word<'a>(
+    tokens: &mut Vec<ForkBombToken<'a>>,
+    text: &'a str,
+    word: &mut ForkBombWord,
+) {
+    let Some(start) = word.start.take() else {
+        return;
+    };
+    let end = word.end;
+    if start >= end {
+        return;
+    }
+    let Some(slice) = text.get(start..end) else {
+        return;
+    };
+    tokens.push(ForkBombToken {
+        kind: ForkBombTokenKind::Word,
+        text: slice,
+        start,
+    });
+}
+
+fn finish_fork_bomb_shell_word<'a>(
+    tokens: &mut Vec<ForkBombToken<'a>>,
+    text: &'a str,
+    word: &mut ForkBombWord,
+    frames: &mut [ForkBombFrame],
+) {
+    let starts_command = fork_bomb_word_starts_command(tokens);
+    let raw = word.start.and_then(|start| text.get(start..word.end));
+    finish_fork_bomb_word(tokens, text, word);
+    if starts_command
+        && let Some(raw) = raw
+        && let Some(ForkBombFrame::Shell { case_depth, .. }) = frames.last_mut()
+    {
+        match raw {
+            "case" => *case_depth = case_depth.saturating_add(1),
+            "esac" => *case_depth = case_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+}
+
+fn push_fork_bomb_token<'a>(
+    tokens: &mut Vec<ForkBombToken<'a>>,
+    text: &'a str,
+    kind: ForkBombTokenKind,
+    start: usize,
+    end: usize,
+) {
+    let Some(slice) = text.get(start..end) else {
+        return;
+    };
+    tokens.push(ForkBombToken {
+        kind,
+        text: slice,
+        start,
+    });
+}
+
+fn skip_fork_bomb_chars(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>, end: usize) {
+    while chars.peek().is_some_and(|(index, _)| *index < end) {
+        chars.next();
+    }
+}
+
+/// Whether a `{` opens a shell command group or a function body.
+///
+/// Shell treats `{` as a reserved word only in command position and only when
+/// delimited; the brace of a `name()` or `function name` body is the exception
+/// and is recognized directly after the header. Everything else (brace
+/// expansion, an argument such as `echo {`, or a brace inside a word) stays
+/// literal so it cannot disturb function-body matching.
+fn fork_bomb_brace_opens_group(tokens: &[ForkBombToken<'_>], next: Option<char>) -> bool {
+    let previous = tokens.last();
+    if previous.is_some_and(|token| token.kind == ForkBombTokenKind::CloseParen) {
+        return true;
+    }
+    let keyword_body = previous.is_some_and(|token| token.kind == ForkBombTokenKind::Word)
+        && tokens.len() >= 2
+        && tokens
+            .get(tokens.len().saturating_sub(2))
+            .is_some_and(|token| token.kind == ForkBombTokenKind::Word && token.text == "function");
+    if keyword_body {
+        return true;
+    }
+    let at_command_start = match previous {
+        None => true,
+        Some(previous) => match previous.kind {
+            ForkBombTokenKind::Separator
+            | ForkBombTokenKind::Background
+            | ForkBombTokenKind::OpenParen
+            | ForkBombTokenKind::OpenBrace
+            | ForkBombTokenKind::CloseBrace
+            | ForkBombTokenKind::NestOpen => true,
+            ForkBombTokenKind::Word => is_command_prefix_keyword(previous.text),
+            ForkBombTokenKind::CloseParen | ForkBombTokenKind::NestClose => false,
+        },
+    };
+    let delimited =
+        next.is_none_or(|ch| ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | ')' | '}'));
+    at_command_start && delimited
+}
+
+/// End offset of a `${...}` expansion, or `None` when it is unterminated.
+///
+/// Skipping the expansion as word text keeps `#` inside `${#name}` from being
+/// mistaken for a comment and keeps its braces out of function-body matching.
+/// The scan advances the caller's iterator, so every byte is still visited at
+/// most twice overall.
+fn shell_parameter_expansion_end(text: &str, start: usize) -> Option<usize> {
+    let rest = text.get(start..)?;
+    if !rest.starts_with("${") {
+        return None;
+    }
+    let mut index = start.checked_add(2)?;
+    let mut depth = 1_usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    while let Some(ch) = text.get(index..)?.chars().next() {
+        let end = index.checked_add(ch.len_utf8())?;
+        if escaped {
+            escaped = false;
+            index = end;
+            continue;
+        }
+        if let Some(active) = quote {
+            if active == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            index = end;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' | '"' => quote = Some(ch),
+            '$' if text.get(end..).is_some_and(|tail| tail.starts_with('{')) => {
+                depth = depth.saturating_add(1);
+                index = end.checked_add(1)?;
+                continue;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(end);
+                }
+            }
+            _ => {}
+        }
+        index = end;
+    }
+    None
+}
+
+/// Tokenize shell text once, respecting quotes, comments, and substitutions.
+///
+/// Quoted literals never produce header or grouping tokens, while `$(...)` and
+/// backtick bodies are executable shell text and are scanned normally. Every
+/// source byte is consumed exactly once and expansions are skipped with a
+/// bounded forward scan, so the token stream is linear in the input length.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn shell_fork_bomb_tokens(command: &str) -> Vec<ForkBombToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut frames = vec![ForkBombFrame::Shell {
+        close: ForkBombShellClose::Top,
+        emit_paren: false,
+        case_depth: 0,
+    }];
+    let mut saved_words = vec![ForkBombWord::default()];
+    let mut word = ForkBombWord::default();
+    let mut chars = command.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        let char_end = index.saturating_add(ch.len_utf8());
+        let Some(frame) = frames.last().copied() else {
+            break;
+        };
+        match frame {
+            ForkBombFrame::Single => {
+                if ch == '\'' {
+                    if word.start.is_some() {
+                        word.end = char_end;
+                    }
+                    word.continuing = true;
+                    frames.pop();
+                }
+            }
+            ForkBombFrame::AnsiSingle => {
+                if ch == '\\' {
+                    chars.next();
+                } else if ch == '\'' {
+                    if word.start.is_some() {
+                        word.end = char_end;
+                    }
+                    word.continuing = true;
+                    frames.pop();
+                }
+            }
+            ForkBombFrame::Double => match ch {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => {
+                    if word.start.is_some() {
+                        word.end = char_end;
+                    }
+                    word.continuing = true;
+                    frames.pop();
+                }
+                '`' => {
+                    mark_fork_bomb_word(&mut word, index, char_end);
+                    saved_words.push(word);
+                    word = ForkBombWord::default();
+                    push_fork_bomb_token(
+                        &mut tokens,
+                        command,
+                        ForkBombTokenKind::NestOpen,
+                        index,
+                        char_end,
+                    );
+                    frames.push(ForkBombFrame::Shell {
+                        close: ForkBombShellClose::Backtick,
+                        emit_paren: false,
+                        case_depth: 0,
+                    });
+                }
+                '$' => match chars.peek().copied() {
+                    Some((paren_index, '(')) => {
+                        chars.next();
+                        mark_fork_bomb_word(&mut word, index, char_end);
+                        saved_words.push(word);
+                        word = ForkBombWord::default();
+                        push_fork_bomb_token(
+                            &mut tokens,
+                            command,
+                            ForkBombTokenKind::NestOpen,
+                            index,
+                            paren_index.saturating_add('('.len_utf8()),
+                        );
+                        frames.push(ForkBombFrame::Shell {
+                            close: ForkBombShellClose::Paren,
+                            emit_paren: false,
+                            case_depth: 0,
+                        });
+                    }
+                    Some((_, '{')) => {
+                        if let Some(end) = shell_parameter_expansion_end(command, index) {
+                            mark_fork_bomb_word(&mut word, index, end);
+                            skip_fork_bomb_chars(&mut chars, end);
+                        } else {
+                            mark_fork_bomb_word(&mut word, index, char_end);
+                            break;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            },
+            ForkBombFrame::Shell {
+                close,
+                emit_paren,
+                case_depth,
+            } => match ch {
+                '\\' => match chars.next() {
+                    Some((_, '\n')) => {}
+                    Some((next_index, next_ch)) => {
+                        let end = next_index.saturating_add(next_ch.len_utf8());
+                        mark_fork_bomb_word(&mut word, index, end);
+                    }
+                    None => mark_fork_bomb_word(&mut word, index, char_end),
+                },
+                '\'' => {
+                    mark_fork_bomb_word(&mut word, index, char_end);
+                    frames.push(ForkBombFrame::Single);
+                }
+                '"' => {
+                    mark_fork_bomb_word(&mut word, index, char_end);
+                    frames.push(ForkBombFrame::Double);
+                }
+                '`' => {
+                    if close == ForkBombShellClose::Backtick {
+                        finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+                        push_fork_bomb_token(
+                            &mut tokens,
+                            command,
+                            ForkBombTokenKind::NestClose,
+                            index,
+                            char_end,
+                        );
+                        frames.pop();
+                        word = saved_words.pop().unwrap_or_default();
+                        if word.start.is_some() {
+                            word.end = char_end;
+                        }
+                        word.continuing = true;
+                    } else {
+                        mark_fork_bomb_word(&mut word, index, char_end);
+                        saved_words.push(word);
+                        word = ForkBombWord::default();
+                        push_fork_bomb_token(
+                            &mut tokens,
+                            command,
+                            ForkBombTokenKind::NestOpen,
+                            index,
+                            char_end,
+                        );
+                        frames.push(ForkBombFrame::Shell {
+                            close: ForkBombShellClose::Backtick,
+                            emit_paren: false,
+                            case_depth: 0,
+                        });
+                    }
+                }
+                ')' => {
+                    let closing_esac = close == ForkBombShellClose::Paren
+                        && case_depth == 1
+                        && fork_bomb_word_starts_command(&tokens)
+                        && word.start.and_then(|start| command.get(start..word.end))
+                            == Some("esac");
+                    let case_pattern = case_depth > 0 && !closing_esac;
+                    if close == ForkBombShellClose::Paren && !case_pattern {
+                        finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+                        frames.pop();
+                        word = saved_words.pop().unwrap_or_default();
+                        if emit_paren {
+                            word.continuing = false;
+                            push_fork_bomb_token(
+                                &mut tokens,
+                                command,
+                                ForkBombTokenKind::CloseParen,
+                                index,
+                                char_end,
+                            );
+                        } else {
+                            push_fork_bomb_token(
+                                &mut tokens,
+                                command,
+                                ForkBombTokenKind::NestClose,
+                                index,
+                                char_end,
+                            );
+                            if word.start.is_some() {
+                                word.end = char_end;
+                            }
+                            word.continuing = true;
+                        }
+                    } else {
+                        finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+                        word.continuing = false;
+                        let kind = if case_pattern {
+                            ForkBombTokenKind::Separator
+                        } else {
+                            ForkBombTokenKind::CloseParen
+                        };
+                        push_fork_bomb_token(&mut tokens, command, kind, index, char_end);
+                    }
+                }
+                '(' => {
+                    finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+                    word.continuing = false;
+                    saved_words.push(word);
+                    word = ForkBombWord::default();
+                    frames.push(ForkBombFrame::Shell {
+                        close: ForkBombShellClose::Paren,
+                        emit_paren: true,
+                        case_depth: 0,
+                    });
+                    push_fork_bomb_token(
+                        &mut tokens,
+                        command,
+                        ForkBombTokenKind::OpenParen,
+                        index,
+                        char_end,
+                    );
+                }
+                '{' => {
+                    let opens_group = word.start.is_none()
+                        && fork_bomb_brace_opens_group(
+                            &tokens,
+                            chars.peek().map(|(_, next)| *next),
+                        );
+                    if opens_group {
+                        finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+                        word.continuing = false;
+                        push_fork_bomb_token(
+                            &mut tokens,
+                            command,
+                            ForkBombTokenKind::OpenBrace,
+                            index,
+                            char_end,
+                        );
+                    } else {
+                        mark_fork_bomb_word(&mut word, index, char_end);
+                    }
+                }
+                '}' => {
+                    if word.start.is_none() {
+                        finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+                        word.continuing = false;
+                        push_fork_bomb_token(
+                            &mut tokens,
+                            command,
+                            ForkBombTokenKind::CloseBrace,
+                            index,
+                            char_end,
+                        );
+                    } else {
+                        mark_fork_bomb_word(&mut word, index, char_end);
+                    }
+                }
+                ';' => {
+                    finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+                    word.continuing = false;
+                    let mut end = char_end;
+                    if chars.peek().is_some_and(|(_, next)| *next == ';')
+                        && let Some((next_index, next_ch)) = chars.next()
+                    {
+                        end = next_index.saturating_add(next_ch.len_utf8());
+                        if chars.peek().is_some_and(|(_, next)| *next == '&')
+                            && let Some((amp_index, amp_ch)) = chars.next()
+                        {
+                            end = amp_index.saturating_add(amp_ch.len_utf8());
+                        }
+                    }
+                    push_fork_bomb_token(
+                        &mut tokens,
+                        command,
+                        ForkBombTokenKind::Separator,
+                        index,
+                        end,
+                    );
+                }
+                '\n' | '<' | '>' => {
+                    finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+                    word.continuing = false;
+                    push_fork_bomb_token(
+                        &mut tokens,
+                        command,
+                        ForkBombTokenKind::Separator,
+                        index,
+                        char_end,
+                    );
+                }
+                '|' => {
+                    finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+                    word.continuing = false;
+                    let mut end = char_end;
+                    if chars
+                        .peek()
+                        .is_some_and(|(_, next)| *next == '|' || *next == '&')
+                        && let Some((next_index, next_ch)) = chars.next()
+                    {
+                        end = next_index.saturating_add(next_ch.len_utf8());
+                    }
+                    push_fork_bomb_token(
+                        &mut tokens,
+                        command,
+                        ForkBombTokenKind::Separator,
+                        index,
+                        end,
+                    );
+                }
+                '&' => {
+                    finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+                    word.continuing = false;
+                    let mut end = char_end;
+                    let mut background = true;
+                    if chars
+                        .peek()
+                        .is_some_and(|(_, next)| *next == '&' || *next == '>')
+                        && let Some((next_index, next_ch)) = chars.next()
+                    {
+                        end = next_index.saturating_add(next_ch.len_utf8());
+                        background = false;
+                    }
+                    let kind = if background {
+                        ForkBombTokenKind::Background
+                    } else {
+                        ForkBombTokenKind::Separator
+                    };
+                    push_fork_bomb_token(&mut tokens, command, kind, index, end);
+                }
+                '$' => match chars.peek().copied() {
+                    Some((_, '\'')) => {
+                        mark_fork_bomb_word(&mut word, index, char_end);
+                        chars.next();
+                        frames.push(ForkBombFrame::AnsiSingle);
+                    }
+                    Some((_, '{')) => {
+                        if let Some(end) = shell_parameter_expansion_end(command, index) {
+                            mark_fork_bomb_word(&mut word, index, end);
+                            skip_fork_bomb_chars(&mut chars, end);
+                        } else {
+                            mark_fork_bomb_word(&mut word, index, char_end);
+                            break;
+                        }
+                    }
+                    Some((paren_index, '(')) => {
+                        chars.next();
+                        mark_fork_bomb_word(&mut word, index, char_end);
+                        saved_words.push(word);
+                        word = ForkBombWord::default();
+                        push_fork_bomb_token(
+                            &mut tokens,
+                            command,
+                            ForkBombTokenKind::NestOpen,
+                            index,
+                            paren_index.saturating_add('('.len_utf8()),
+                        );
+                        frames.push(ForkBombFrame::Shell {
+                            close: ForkBombShellClose::Paren,
+                            emit_paren: false,
+                            case_depth: 0,
+                        });
+                    }
+                    _ => mark_fork_bomb_word(&mut word, index, char_end),
+                },
+                '#' if word.start.is_none() && !word.continuing => {
+                    while chars.peek().is_some_and(|(_, next)| *next != '\n') {
+                        chars.next();
+                    }
+                }
+                ' ' | '\t' | '\r' => {
+                    finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+                    word.continuing = false;
+                }
+                _ => mark_fork_bomb_word(&mut word, index, char_end),
+            },
+        }
+    }
+    finish_fork_bomb_shell_word(&mut tokens, command, &mut word, &mut frames);
+    tokens
+}
+
+/// Whether a token can serve as a shell function name.
+fn is_fork_bomb_name_token(token: Option<&ForkBombToken<'_>>) -> bool {
+    token.is_some_and(|token| {
+        token.kind == ForkBombTokenKind::Word
+            && !token.text.is_empty()
+            && token.text.chars().all(is_fork_bomb_name_char)
+    })
+}
+
+fn fork_bomb_token_kind(tokens: &[ForkBombToken<'_>], index: usize) -> Option<ForkBombTokenKind> {
+    tokens.get(index).map(|token| token.kind)
+}
+
+/// Next token index that is not a newline. Composite function headers may put
+/// their name, `()`, and `{` on separate lines, but no other separator can
+/// appear inside a header.
+fn fork_bomb_next_token_index(tokens: &[ForkBombToken<'_>], index: usize) -> Option<usize> {
+    let mut cursor = index.checked_add(1)?;
+    while tokens
+        .get(cursor)
+        .is_some_and(|token| token.kind == ForkBombTokenKind::Separator && token.text == "\n")
+    {
+        cursor = cursor.checked_add(1)?;
+    }
+    tokens.get(cursor)?;
+    Some(cursor)
+}
+
+fn fork_bomb_body_opener(token: Option<&ForkBombToken<'_>>) -> bool {
+    token.is_some_and(|token| {
+        matches!(
+            token.kind,
+            ForkBombTokenKind::OpenBrace | ForkBombTokenKind::OpenParen
+        ) || (token.kind == ForkBombTokenKind::Word
+            && matches!(
+                token.text,
+                "while" | "until" | "for" | "if" | "case" | "select"
+            ))
+    })
+}
+
+/// Parse `function name` with an optional empty `()` header and return the
+/// opening token of a grouping or compound-command function body.
+fn fork_bomb_keyword_definition<'text>(
+    tokens: &[ForkBombToken<'text>],
+    index: usize,
+) -> Option<(&'text str, usize)> {
+    let token = tokens.get(index)?;
+    if token.kind != ForkBombTokenKind::Word || token.text != "function" {
+        return None;
+    }
+    let name_index = fork_bomb_next_token_index(tokens, index)?;
+    let name_token = tokens.get(name_index)?;
+    if !is_fork_bomb_name_token(Some(name_token)) {
+        return None;
+    }
+    let after_name = fork_bomb_next_token_index(tokens, name_index)?;
+    let mut body_index = after_name;
+    if fork_bomb_token_kind(tokens, after_name) == Some(ForkBombTokenKind::OpenParen) {
+        let close_index = fork_bomb_next_token_index(tokens, after_name)?;
+        if fork_bomb_token_kind(tokens, close_index) == Some(ForkBombTokenKind::CloseParen) {
+            body_index = fork_bomb_next_token_index(tokens, close_index)?;
+        }
+    }
+    if !fork_bomb_body_opener(tokens.get(body_index)) {
+        return None;
+    }
+    Some((name_token.text, body_index))
+}
+
+/// Parse the `name()` and `name ()` forms with any supported function body.
+fn fork_bomb_paren_definition<'text>(
+    tokens: &[ForkBombToken<'text>],
+    index: usize,
+) -> Option<(&'text str, usize)> {
+    let name_token = tokens.get(index)?;
+    if !is_fork_bomb_name_token(Some(name_token)) {
+        return None;
+    }
+    let open_paren = fork_bomb_next_token_index(tokens, index)?;
+    if fork_bomb_token_kind(tokens, open_paren) != Some(ForkBombTokenKind::OpenParen) {
+        return None;
+    }
+    let close_paren = fork_bomb_next_token_index(tokens, open_paren)?;
+    if fork_bomb_token_kind(tokens, close_paren) != Some(ForkBombTokenKind::CloseParen) {
+        return None;
+    }
+    let body_index = fork_bomb_next_token_index(tokens, close_paren)?;
+    if !fork_bomb_body_opener(tokens.get(body_index)) {
+        return None;
+    }
+    Some((name_token.text, body_index))
+}
+
+/// A function definition found by the token scan.
+struct ForkBombDefinition {
+    name: String,
+    body_start: usize,
+    body_end: Option<usize>,
+}
+
+/// Collect every syntactically complete function header and remember which
+/// opening token introduced it.
+fn shell_fork_bomb_definitions(
+    tokens: &[ForkBombToken<'_>],
+) -> (Vec<ForkBombDefinition>, Vec<Option<usize>>) {
+    let mut definitions = Vec::new();
+    let mut body_definitions: Vec<Option<usize>> = vec![None; tokens.len()];
+    let mut index = 0_usize;
+    while let Some(token) = tokens.get(index) {
+        if token.kind != ForkBombTokenKind::Word {
+            index = index.saturating_add(1);
+            continue;
+        }
+        let found = fork_bomb_keyword_definition(tokens, index)
+            .or_else(|| fork_bomb_paren_definition(tokens, index));
+        let Some((name, body_index)) = found else {
+            index = index.saturating_add(1);
+            continue;
+        };
+        let Some(body_token) = tokens.get(body_index) else {
+            index = index.saturating_add(1);
+            continue;
+        };
+        if let Some(slot) = body_definitions.get_mut(body_index) {
+            *slot = Some(definitions.len());
+        }
+        definitions.push(ForkBombDefinition {
+            name: name.to_owned(),
+            body_start: body_token.start,
+            body_end: None,
+        });
+        index = body_index.saturating_add(1);
+    }
+    (definitions, body_definitions)
+}
+
+/// Grouping construct tracked while matching function bodies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForkBombGroupKind {
+    Paren,
+    Brace,
+    Done,
+    If,
+    Case,
+    /// Executable substitution or backtick body. Braces never match across it.
+    Nest,
+}
+
+struct ForkBombGroup {
+    kind: ForkBombGroupKind,
+    content_start: usize,
+    definition: Option<usize>,
+}
+
+fn fork_bomb_control_group_opener(
+    tokens: &[ForkBombToken<'_>],
+    index: usize,
+) -> Option<ForkBombGroupKind> {
+    let token = tokens.get(index)?;
+    if token.kind != ForkBombTokenKind::Word
+        || !tokens
+            .get(..index)
+            .is_some_and(fork_bomb_word_starts_command)
+    {
+        return None;
+    }
+    match token.text {
+        "while" | "until" | "for" | "select" => Some(ForkBombGroupKind::Done),
+        "if" => Some(ForkBombGroupKind::If),
+        "case" => Some(ForkBombGroupKind::Case),
+        _ => None,
+    }
+}
+
+fn fork_bomb_control_group_closer(
+    tokens: &[ForkBombToken<'_>],
+    index: usize,
+) -> Option<ForkBombGroupKind> {
+    let token = tokens.get(index)?;
+    if token.kind != ForkBombTokenKind::Word
+        || !tokens
+            .get(..index)
+            .is_some_and(fork_bomb_word_starts_command)
+    {
+        return None;
+    }
+    match token.text {
+        "done" => Some(ForkBombGroupKind::Done),
+        "fi" => Some(ForkBombGroupKind::If),
+        "esac" => Some(ForkBombGroupKind::Case),
+        _ => None,
+    }
+}
+
+/// Match function bodies and record the content span of every group that is
+/// immediately backgrounded with `&` (`(f)&`, `{ f; }&`).
+///
+/// Both passes walk the token stream once. A backgrounded function body is
+/// deliberately not treated as a backgrounded command group, so defining a
+/// function in the background does not mark its body as forked.
+fn close_fork_bomb_definitions(
+    tokens: &[ForkBombToken<'_>],
+    definitions: &mut [ForkBombDefinition],
+    body_definitions: &[Option<usize>],
+) -> Vec<(usize, usize)> {
+    let mut regions = Vec::new();
+    let mut groups: Vec<ForkBombGroup> = Vec::new();
+    let mut closed_group: Option<(usize, usize, bool)> = None;
+    for (token_index, token) in tokens.iter().enumerate() {
+        if token.kind == ForkBombTokenKind::NestClose {
+            while let Some(group) = groups.pop() {
+                if group.kind == ForkBombGroupKind::Nest {
+                    break;
+                }
+            }
+            closed_group = None;
+            continue;
+        }
+        if token.kind == ForkBombTokenKind::Background {
+            if let Some((content_start, content_end, backgroundable)) = closed_group.take()
+                && backgroundable
+                && content_start < content_end
+            {
+                regions.push((content_start, content_end));
+            }
+            continue;
+        }
+        let opener = match token.kind {
+            ForkBombTokenKind::OpenParen => Some(ForkBombGroupKind::Paren),
+            ForkBombTokenKind::OpenBrace => Some(ForkBombGroupKind::Brace),
+            ForkBombTokenKind::NestOpen => Some(ForkBombGroupKind::Nest),
+            ForkBombTokenKind::Word => fork_bomb_control_group_opener(tokens, token_index),
+            _ => None,
+        };
+        if let Some(kind) = opener {
+            closed_group = None;
+            groups.push(ForkBombGroup {
+                kind,
+                content_start: token.start,
+                definition: body_definitions.get(token_index).copied().flatten(),
+            });
+            continue;
+        }
+        let closer = match token.kind {
+            ForkBombTokenKind::CloseParen => Some(ForkBombGroupKind::Paren),
+            ForkBombTokenKind::CloseBrace => Some(ForkBombGroupKind::Brace),
+            ForkBombTokenKind::Word => fork_bomb_control_group_closer(tokens, token_index),
+            _ => None,
+        };
+        if closer.is_none() {
+            closed_group = None;
+        }
+        let Some(kind) = closer else {
+            continue;
+        };
+        if groups.last().map(|group| group.kind) != Some(kind) {
+            closed_group = None;
+            continue;
+        }
+        let Some(group) = groups.pop() else {
+            closed_group = None;
+            continue;
+        };
+        if let Some(definition_index) = group.definition
+            && let Some(definition) = definitions.get_mut(definition_index)
+        {
+            definition.body_end = Some(token.start);
+        }
+        closed_group = Some((group.content_start, token.start, group.definition.is_none()));
+    }
+    regions.sort_by_key(|(start, _)| *start);
+    regions
+}
+
+/// One function-neutrally resolved command invocation and whether it runs in
+/// the background, either directly or through an enclosing group.
+struct ForkBombInvocation {
+    name: String,
+    start: usize,
+    backgrounded: bool,
+}
+
+/// Whether a command followed by `(` is a function-definition marker.
+///
+/// A marker has empty parentheses immediately followed by a supported body.
+/// Checking the token stream instead of skipping every `(` separator keeps a
+/// real invocation before a subshell (`f (echo)`) while discarding the `name`
+/// of `name() { ... }`, `name() ( ... )`, and compound-bodied definitions.
+fn shell_definition_marker(
+    tokens: &[ForkBombToken<'_>],
+    open_parens: &[(usize, usize)],
+    command: &ShellCommand,
+) -> bool {
+    if command.separator_after.as_deref() != Some("(") {
+        return false;
+    }
+    let Some(last) = command.words.last() else {
+        return false;
+    };
+    let candidate = open_parens.partition_point(|(start, _)| *start < last.end);
+    let Some(&(_, open_index)) = open_parens.get(candidate) else {
+        return false;
+    };
+    let Some(close_index) = fork_bomb_next_token_index(tokens, open_index) else {
+        return false;
+    };
+    if fork_bomb_token_kind(tokens, close_index) != Some(ForkBombTokenKind::CloseParen) {
+        return false;
+    }
+    let Some(body_index) = fork_bomb_next_token_index(tokens, close_index) else {
+        return false;
+    };
+    fork_bomb_body_opener(tokens.get(body_index))
+}
+
+fn fork_bomb_eval_remainder(body: &[ShellWord]) -> Option<&[ShellWord]> {
+    if !body.first().is_some_and(|word| executable_is(word, "eval")) {
+        return None;
+    }
+    let mut index = 1_usize;
+    let mut options = true;
+    while index < body.len() {
+        if let Some(next) = skip_shell_redirect(body, index) {
+            index = next;
+            continue;
+        }
+        let word = body.get(index)?;
+        if options && word.value == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        return body.get(index..);
+    }
+    None
+}
+
+fn fork_bomb_eval_body(mut body: &[ShellWord]) -> &[ShellWord] {
+    while let Some(remainder) = fork_bomb_eval_remainder(body)
+        && remainder
+            .first()
+            .is_some_and(|word| executable_is(word, "eval"))
+    {
+        body = remainder;
+    }
+    body
+}
+
+fn fork_bomb_eval_payload(body: &[ShellWord]) -> Option<String> {
+    let first = body.first()?;
+    if !executable_is(first, "eval") {
+        return None;
+    }
+    let arguments = eval_arguments(body);
+    if arguments.is_empty()
+        || arguments
+            .iter()
+            .any(|word| word_has_dynamic_expansion(word))
+    {
+        return None;
+    }
+    literal_shell_payload(body)
+}
+
+const MAX_EVAL_UNWRAP_BYTES: usize = 64 * 1024;
+const MAX_EVAL_UNWRAP_DEPTH: usize = 32;
+
+struct ForkBombPendingCommand {
+    command: ShellCommand,
+    source_offset: usize,
+    enclosing_background: bool,
+    enclosing_function: bool,
+    eval_depth: usize,
+}
+
+fn collect_fork_bomb_invocations(
+    next: &ForkBombPendingCommand,
+    pending: &mut Vec<ForkBombPendingCommand>,
+    invocations: &mut Vec<ForkBombInvocation>,
+    remaining_eval_bytes: &mut usize,
+    limited_eval_may_fork: &mut bool,
+) {
+    let command = &next.command;
+    let backgrounded = next.enclosing_background || command.separator_after.as_deref() == Some("&");
+    let body = fork_bomb_eval_body(command_body(leading_command_words(command)));
+    if let Some(payload) = fork_bomb_eval_payload(body) {
+        if next.eval_depth < MAX_EVAL_UNWRAP_DEPTH && payload.len() <= *remaining_eval_bytes {
+            *remaining_eval_bytes = remaining_eval_bytes.saturating_sub(payload.len());
+            let payload_offset = body.first().map_or(0, |word| word.start);
+            let nested_offset = next.source_offset.saturating_add(payload_offset);
+            for nested in parse_shell_commands(&payload).into_iter().rev() {
+                pending.push(ForkBombPendingCommand {
+                    command: nested,
+                    source_offset: nested_offset,
+                    enclosing_background: backgrounded,
+                    enclosing_function: next.enclosing_function,
+                    eval_depth: next.eval_depth.saturating_add(1),
+                });
+            }
+        } else {
+            if next.enclosing_function && payload.contains(['|', '&', ';', '\n', '\r']) {
+                *limited_eval_may_fork = true;
+            }
+            if payload.len() > *remaining_eval_bytes {
+                *remaining_eval_bytes = 0;
+            }
+        }
+        return;
+    }
+    let Some((name, start)) = shell_invocation_target(command) else {
+        return;
+    };
+    invocations.push(ForkBombInvocation {
+        name: name.to_owned(),
+        start: next.source_offset.saturating_add(start),
+        backgrounded,
+    });
+}
+
+fn fork_bomb_body_ranges(definitions: &[ForkBombDefinition]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = definitions
+        .iter()
+        .filter_map(|definition| definition.body_end.map(|end| (definition.body_start, end)))
+        .collect();
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some((_, previous_end)) if start < *previous_end => {
+                *previous_end = (*previous_end).max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+fn fork_bomb_body_contains(ranges: &[(usize, usize)], position: usize) -> bool {
+    let index = ranges.partition_point(|(start, _)| *start <= position);
+    index
+        .checked_sub(1)
+        .and_then(|index| ranges.get(index))
+        .is_some_and(|(_, end)| position < *end)
+}
+
+/// Resolve every parsed command to the executable it invokes.
+///
+/// Definition markers (`name()` lexes as a command followed by `(`) are not
+/// invocations and are skipped. Literal `eval` payloads contribute the commands
+/// they execute rather than an invocation of `eval` itself.
+fn shell_fork_bomb_invocations(
+    script: &str,
+    tokens: &[ForkBombToken<'_>],
+    definition_ranges: &[(usize, usize)],
+) -> (Vec<ForkBombInvocation>, bool) {
+    let commands = parse_shell_commands(script);
+    let mut open_parens: Vec<(usize, usize)> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| token.kind == ForkBombTokenKind::OpenParen)
+        .map(|(index, token)| (token.start, index))
+        .collect();
+    open_parens.sort_by_key(|(start, _)| *start);
+    let mut pending = Vec::new();
+    for command in commands.into_iter().rev() {
+        if shell_definition_marker(tokens, &open_parens, &command) {
+            continue;
+        }
+        let enclosing_function = command
+            .words
+            .iter()
+            .any(|word| fork_bomb_body_contains(definition_ranges, word.start));
+        pending.push(ForkBombPendingCommand {
+            command,
+            source_offset: 0,
+            enclosing_background: false,
+            enclosing_function,
+            eval_depth: 0,
+        });
+    }
+    let mut invocations = Vec::new();
+    let mut limited_eval_may_fork = false;
+    let mut remaining_eval_bytes = MAX_EVAL_UNWRAP_BYTES;
+    while let Some(next) = pending.pop() {
+        collect_fork_bomb_invocations(
+            &next,
+            &mut pending,
+            &mut invocations,
+            &mut remaining_eval_bytes,
+            &mut limited_eval_may_fork,
+        );
+    }
+    invocations.sort_by_key(|invocation| invocation.start);
+    (invocations, limited_eval_may_fork)
+}
+
+/// Mark invocations that run inside a backgrounded subshell or brace group.
+///
+/// Regions are properly nested and sorted by start, so a stack sweep applies
+/// all of them in one linear pass.
+fn apply_fork_bomb_background_regions(
+    invocations: &mut [ForkBombInvocation],
+    regions: &[(usize, usize)],
+) {
+    let mut region_index = 0_usize;
+    let mut active: Vec<(usize, usize)> = Vec::new();
+    for invocation in invocations.iter_mut() {
+        while let Some((start, end)) = regions.get(region_index).copied() {
+            if start > invocation.start {
+                break;
+            }
+            active.push((start, end));
+            region_index = region_index.saturating_add(1);
+        }
+        while active
+            .last()
+            .is_some_and(|(_, end)| *end <= invocation.start)
+        {
+            active.pop();
+        }
+        if !active.is_empty() {
+            invocation.backgrounded = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct ForkBombCallEdge {
+    count: usize,
+    backgrounded: bool,
+}
+
+#[derive(Default)]
+struct ForkBombCallStats {
+    callees: HashMap<String, ForkBombCallEdge>,
+}
+
+fn command_wrapper_requests_introspection(words: &[ShellWord]) -> bool {
+    let mut index = 0_usize;
+    while let Some(word) = words.get(index) {
+        if let Some(next) = skip_shell_redirect(words, index) {
+            index = next;
+            continue;
+        }
+        let value = word.value.as_str();
+        if value == "--" || value == "-" || !value.starts_with('-') {
+            return false;
+        }
+        if !value.starts_with("--")
+            && value
+                .get(1..)
+                .is_some_and(|flags| flags.contains(['v', 'V']))
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Command word a body would execute, its source position, with grouping and
+/// wrapper commands removed.
+///
+/// Subshell and group punctuation is stripped so `(f)` and `{ f; }&` compare
+/// equal to the function name. Leading `command`, `env`, `builtin`, and other
+/// argument-passing wrappers are unwrapped with their options, so
+/// `command f`, `command -p f`, `env -- f`, and `builtin f` all resolve to `f`.
+/// A same-line `function name { ... }` header is included in the first body
+/// command by the lexer; skipping its leading words keeps that body command
+/// attributed to the function rather than to the `function` keyword.
+fn shell_invocation_target(command: &ShellCommand) -> Option<(&str, usize)> {
+    let leading = leading_command_words(command);
+    let keyword_header = leading.first().is_some_and(|word| word.value == "function")
+        && leading.get(1).is_some_and(|word| {
+            !word.value.is_empty() && word.value.chars().all(is_fork_bomb_name_char)
+        })
+        && leading
+            .get(2)
+            .is_some_and(|word| word.value.starts_with('{'));
+    let mut words = if keyword_header {
+        leading.get(2..)?
+    } else {
+        leading
+    };
+    loop {
+        let mut index = 0_usize;
+        let mut found = None;
+        while let Some(word) = words.get(index) {
+            let trimmed = word.value.trim_matches(['(', ')', '{', '}']);
+            if !trimmed.is_empty() {
+                found = Some((trimmed, word.start));
+                break;
+            }
+            index = index.saturating_add(1);
+        }
+        let (name, start) = found?;
+        if !COMMAND_WRAPPERS.contains(&name) && name != "builtin" {
+            return Some((name, start));
+        }
+        let rest = words.get(index.saturating_add(1)..)?;
+        if name == "command" && command_wrapper_requests_introspection(rest) {
+            return None;
+        }
+        let skipped = shell_wrapper_command_index(name, rest);
+        words = rest.get(skipped..)?;
+    }
+}
+
+type ForkBombDefinitionVersions<'a> = HashMap<&'a str, Vec<(usize, usize)>>;
+
+fn fork_bomb_definition_versions(
+    definitions: &[ForkBombDefinition],
+) -> ForkBombDefinitionVersions<'_> {
+    let mut versions = ForkBombDefinitionVersions::new();
+    for (index, definition) in definitions.iter().enumerate() {
+        if let Some(end) = definition.body_end {
+            versions
+                .entry(definition.name.as_str())
+                .or_default()
+                .push((end, index));
+        }
+    }
+    for entries in versions.values_mut() {
+        entries.sort_by_key(|(end, _)| *end);
+    }
+    versions
+}
+
+fn fork_bomb_active_definition(
+    versions: &ForkBombDefinitionVersions<'_>,
+    name: &str,
+    invocation_start: usize,
+) -> Option<usize> {
+    let entries = versions.get(name)?;
+    let next = entries.partition_point(|(end, _)| *end <= invocation_start);
+    let (_, definition) = entries.get(next.checked_sub(1)?)?;
+    Some(*definition)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ForkBombGraphNode {
+    definition: usize,
+    epoch: usize,
+}
+
+/// Whether any source-ordered root reaches a cycle whose every edge forks
+/// through repetition or a background separator. Each definition epoch is
+/// expanded at most once in the combined graph.
+fn fork_bomb_invocations_reach_cycle(
+    definitions: &[ForkBombDefinition],
+    roots: &[&ForkBombInvocation],
+    versions: &ForkBombDefinitionVersions<'_>,
+    stats: &[ForkBombCallStats],
+) -> bool {
+    let mut definition_ends: Vec<usize> = definitions
+        .iter()
+        .filter_map(|definition| definition.body_end)
+        .collect();
+    definition_ends.sort_unstable();
+    definition_ends.dedup();
+    let mut epoch_starts = Vec::with_capacity(definition_ends.len() + 1);
+    epoch_starts.push(0_usize);
+    epoch_starts.extend(definition_ends.iter().copied());
+
+    let mut reachable = HashSet::new();
+    let mut pending = Vec::new();
+    let mut edges: HashMap<ForkBombGraphNode, Vec<ForkBombGraphNode>> = HashMap::new();
+    let mut indegree: HashMap<ForkBombGraphNode, usize> = HashMap::new();
+    let mut epoch = 0_usize;
+    for invocation in roots {
+        while definition_ends
+            .get(epoch)
+            .is_some_and(|end| *end <= invocation.start)
+        {
+            epoch = epoch.saturating_add(1);
+        }
+        let Some(definition) =
+            fork_bomb_active_definition(versions, invocation.name.as_str(), invocation.start)
+        else {
+            continue;
+        };
+        let root = ForkBombGraphNode { definition, epoch };
+        if reachable.insert(root) {
+            pending.push(root);
+            indegree.entry(root).or_insert(0);
+        }
+    }
+
+    while let Some(source) = pending.pop() {
+        let Some(invocation_start) = epoch_starts.get(source.epoch).copied() else {
+            continue;
+        };
+        let Some(entry) = stats.get(source.definition) else {
+            continue;
+        };
+        for (callee, edge) in &entry.callees {
+            let Some(definition) = fork_bomb_active_definition(versions, callee, invocation_start)
+            else {
+                continue;
+            };
+            let target = ForkBombGraphNode {
+                definition,
+                epoch: source.epoch,
+            };
+            if reachable.insert(target) {
+                pending.push(target);
+                indegree.entry(target).or_insert(0);
+            }
+            if edge.count < 2 && !edge.backgrounded {
+                continue;
+            }
+            edges.entry(source).or_default().push(target);
+            if let Some(degree) = indegree.get_mut(&target) {
+                *degree = degree.saturating_add(1);
+            }
+        }
+    }
+
+    let mut queue: VecDeque<ForkBombGraphNode> = reachable
+        .iter()
+        .copied()
+        .filter(|node| indegree.get(node).copied() == Some(0))
+        .collect();
+    let mut visited = 0_usize;
+    while let Some(node) = queue.pop_front() {
+        visited = visited.saturating_add(1);
+        if let Some(targets) = edges.get(&node) {
+            for &target in targets {
+                if let Some(degree) = indegree.get_mut(&target) {
+                    *degree = degree.saturating_sub(1);
+                    if *degree == 0 {
+                        queue.push_back(target);
+                    }
+                }
+            }
+        }
+    }
+    visited < reachable.len()
+}
+
+/// Attribute invocations to function bodies, retain calls outside every body as
+/// roots, and require one root to reach a forking cycle before reporting it.
+fn shell_fork_bomb_recursion(
+    definitions: &[ForkBombDefinition],
+    invocations: &[ForkBombInvocation],
+) -> bool {
+    let mut definition_order: Vec<usize> = (0..definitions.len())
+        .filter(|&index| {
+            definitions
+                .get(index)
+                .is_some_and(|definition| definition.body_end.is_some())
+        })
+        .collect();
+    definition_order.sort_by_key(|&index| {
+        definitions
+            .get(index)
+            .map_or(usize::MAX, |definition| definition.body_start)
+    });
+    let defined_names: HashSet<&str> = definitions
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .collect();
+    let mut stats: Vec<ForkBombCallStats> = (0..definitions.len())
+        .map(|_| ForkBombCallStats::default())
+        .collect();
+    let mut roots = Vec::new();
+    let mut definition_index = 0_usize;
+    let mut active_definitions: Vec<usize> = Vec::new();
+    for invocation in invocations {
+        while let Some(&candidate) = definition_order.get(definition_index) {
+            let start = definitions
+                .get(candidate)
+                .map_or(usize::MAX, |definition| definition.body_start);
+            if start > invocation.start {
+                break;
+            }
+            active_definitions.push(candidate);
+            definition_index = definition_index.saturating_add(1);
+        }
+        while active_definitions.last().copied().is_some_and(|active| {
+            definitions
+                .get(active)
+                .and_then(|definition| definition.body_end)
+                .is_some_and(|end| end <= invocation.start)
+        }) {
+            active_definitions.pop();
+        }
+        let Some(&active) = active_definitions.last() else {
+            roots.push(invocation);
+            continue;
+        };
+        let Some(entry) = stats.get_mut(active) else {
+            continue;
+        };
+        if defined_names.contains(invocation.name.as_str()) {
+            let edge = entry.callees.entry(invocation.name.clone()).or_default();
+            edge.count = edge.count.saturating_add(1);
+            edge.backgrounded |= invocation.backgrounded;
+        }
+    }
+    let versions = fork_bomb_definition_versions(definitions);
+    fork_bomb_invocations_reach_cycle(definitions, &roots, &versions, &stats)
+}
+
+/// Detect a shell function that recursively invokes itself or participates in
+/// a mutually recursive, forking call cycle.
+///
+/// One token pass locates grouping and compound-command function bodies while
+/// remaining blind to quoted literals and comments. The lexer resolves literal
+/// `eval` payloads with shared depth and byte limits on nested re-parsing.
+/// Only definitions active at an invoked root participate in cycle detection.
+fn is_shell_fork_bomb(command: &str) -> bool {
+    let tokens = shell_fork_bomb_tokens(command);
+    if tokens.len() < 4 {
+        return false;
+    }
+    let (mut definitions, body_definitions) = shell_fork_bomb_definitions(&tokens);
+    if definitions.is_empty() {
+        return false;
+    }
+    let regions = close_fork_bomb_definitions(&tokens, &mut definitions, &body_definitions);
+    if !definitions
+        .iter()
+        .any(|definition| definition.body_end.is_some())
+    {
+        return false;
+    }
+    let definition_ranges = fork_bomb_body_ranges(&definitions);
+    let (mut invocations, limited_eval_may_fork) =
+        shell_fork_bomb_invocations(command, &tokens, &definition_ranges);
+    if limited_eval_may_fork {
+        return true;
+    }
+    if invocations.is_empty() {
+        return false;
+    }
+    apply_fork_bomb_background_regions(&mut invocations, &regions);
+    shell_fork_bomb_recursion(&definitions, &invocations)
+}
+
+fn contains_nested_shell_fork_bomb(script: &str) -> bool {
+    forbidden_floor_script(script) == Some("classic shell fork bomb")
+}
+
 /// Narrow catastrophic-command floor that returns a reason in every mode,
 /// including Yolo and upstream `off`.
 ///
-/// It targets filesystem-root/home wipes, raw block-device overwrites, the
-/// classic shell fork bomb, and here-string/xargs carriers that execute or
-/// synthesize code, including printer output piped into an execution carrier.
-/// Ordinary recursive deletes such as `rm -rf /tmp/foo` or `rm -rf ./build`
-/// deliberately stay outside it.
+/// It targets filesystem-root/home wipes, raw block-device overwrites,
+/// recursive shell function definitions, and here-string/xargs carriers that
+/// execute or synthesize code, including printer output piped into an execution
+/// carrier. Ordinary recursive deletes such as `rm -rf /tmp/foo` or
+/// `rm -rf ./build` deliberately stay outside it.
 fn forbidden_floor_reason(command: &str) -> Option<&'static str> {
     let analyzed = crate::shell::analysis_text(command);
     let collapsed = collapse_shell_continuations(&analyzed);
     for candidate in [analyzed.as_str(), collapsed.as_str()] {
-        if FORK_BOMB_PATTERN
-            .as_ref()
-            .is_some_and(|pattern| pattern.is_match(candidate))
-        {
-            return Some("classic shell fork bomb");
-        }
         if let Some(reason) = forbidden_floor_script(candidate) {
             return Some(reason);
         }
@@ -5685,13 +8222,23 @@ fn forbidden_floor_reason(command: &str) -> Option<&'static str> {
 /// Maximum number of nested interpreter payloads (`sh -c 'bash -c "..."'`)
 /// the forbidden floor expands, so adversarial nesting cannot spiral.
 const FORBIDDEN_FLOOR_MAX_DEPTH: usize = 4;
+const FORBIDDEN_FLOOR_MAX_TOTAL_BYTES: usize = 64 * 1024;
 
 fn forbidden_floor_script(script: &str) -> Option<&'static str> {
-    forbidden_floor_script_at_depth(script, 0)
+    let mut remaining_bytes = FORBIDDEN_FLOOR_MAX_TOTAL_BYTES;
+    forbidden_floor_script_at_depth(script, 0, &mut remaining_bytes)
 }
 
-fn forbidden_floor_script_at_depth(script: &str, depth: usize) -> Option<&'static str> {
+fn forbidden_floor_script_at_depth(
+    script: &str,
+    depth: usize,
+    remaining_bytes: &mut usize,
+) -> Option<&'static str> {
+    if is_shell_fork_bomb(script) {
+        return Some("classic shell fork bomb");
+    }
     let commands = parse_shell_commands(script);
+    let piped = piped_shell_payloads(&commands);
     for (index, command) in commands.iter().enumerate() {
         let body = command_body(leading_command_words(command));
         if let Some(binary) = body.first() {
@@ -5710,17 +8257,16 @@ fn forbidden_floor_script_at_depth(script: &str, depth: usize) -> Option<&'stati
                 return Some("raw write to a block device");
             }
         }
-        // Interpreter, `env -S`, and here-string wrappers hide the destructive
-        // command in a nested payload, so the floor recurses into the script
-        // the wrapper would actually run (`literal_shell_payload` covers both
-        // `sh -c '...'` and joined `eval` arguments). Here-string operands are
-        // read from the full command words because a leading or interleaved
-        // `<<<` is dropped by prefix skipping. An options-only `sudo -s`/`-i`
-        // unwraps to an empty body while still selecting a shell, which
-        // `shell_here_string_operands` recognizes so its here-strings are not
-        // skipped. Once the depth bound is reached, any remaining carrier fails
-        // closed instead of returning a clean verdict for payloads the floor
-        // can no longer expand.
+        // Interpreter, `env -S`, here-string, and piped-shell wrappers hide the
+        // destructive command in a nested payload, so the floor recurses into
+        // the script the wrapper would actually run (`literal_shell_payload`
+        // covers both `sh -c '...'` and joined `eval` arguments). Here-string
+        // operands are read from the full command words because a leading or
+        // interleaved `<<<` is dropped by prefix skipping. An options-only
+        // `sudo -s`/`-i` unwraps to an empty body while still selecting a shell,
+        // which `shell_here_string_operands` recognizes so its here-strings are
+        // not skipped. Once the shared depth or byte bound is reached, any
+        // remaining carrier fails closed instead of returning a clean verdict.
         //
         // A stdin-reading shell, `eval`, or `xargs` fed a here-string whose
         // operand is synthesized at runtime (`<<< "$(printf ...)"`,
@@ -5764,24 +8310,45 @@ fn forbidden_floor_script_at_depth(script: &str, depth: usize) -> Option<&'stati
         if !here_strings.is_empty() && xargs_runs_unprovable_command(body) {
             return Some("shell executes a dynamically synthesized xargs command from stdin");
         }
-        let mut payloads = Vec::new();
-        payloads.extend(literal_shell_payload(body));
-        payloads.extend(env_split_payload(body));
-        // An `xargs` carrier runs its target utility over the input lines, so
-        // the floor scans the rebuilt command (`xargs rm -rf <<< '/'` runs
-        // `rm -rf /`) and not just the raw input text.
-        payloads.extend(xargs_rebuilt_payload(body, &here_strings));
-        payloads.extend(here_strings.into_iter().map(|operand| operand.text));
+        if piped.get(index).is_some_and(|piped| piped.dynamic) {
+            return Some(DYNAMIC_PIPED_SHELL_REASON);
+        }
+        let payloads = forbidden_floor_payloads(body, here_strings, piped.get(index));
         for payload in payloads {
             if depth >= FORBIDDEN_FLOOR_MAX_DEPTH {
                 return Some("forbidden nested shell wrapper depth exceeded");
             }
-            if let Some(reason) = forbidden_floor_script_at_depth(&payload, depth + 1) {
+            if payload.len() > *remaining_bytes {
+                return Some("forbidden nested shell wrapper byte limit exceeded");
+            }
+            *remaining_bytes = remaining_bytes.saturating_sub(payload.len());
+            if let Some(reason) =
+                forbidden_floor_script_at_depth(&payload, depth + 1, remaining_bytes)
+            {
                 return Some(reason);
             }
         }
     }
     None
+}
+
+fn forbidden_floor_payloads(
+    body: &[ShellWord],
+    here_strings: Vec<HereStringOperand>,
+    piped: Option<&PipedShellPayloads>,
+) -> Vec<String> {
+    let mut payloads = Vec::new();
+    payloads.extend(literal_shell_payload(body));
+    payloads.extend(env_split_payload(body));
+    payloads.extend(xargs_rebuilt_payload(body, &here_strings));
+    payloads.extend(here_strings.into_iter().map(|operand| operand.text));
+    payloads.extend(find_exec_payloads(body));
+    payloads.extend(
+        piped
+            .into_iter()
+            .flat_map(|piped| piped.payloads.iter().cloned()),
+    );
+    payloads
 }
 
 fn rm_wipes_root_or_home(words: &[ShellWord]) -> bool {
@@ -5884,19 +8451,20 @@ fn normalize_rm_path(path: &str) -> String {
 fn mkfs_wipes_block_device(words: &[ShellWord]) -> bool {
     strip_shell_redirects(words)
         .iter()
-        .any(|value| value.starts_with("/dev/"))
+        .any(|value| normalize_posix_device_path(value).starts_with("/dev/"))
 }
 
 fn dd_writes_block_device(words: &[ShellWord]) -> bool {
     strip_shell_redirects(words).iter().any(|value| {
         value
             .strip_prefix("of=")
-            .is_some_and(is_raw_block_device_path)
+            .is_some_and(|path| is_raw_block_device_path(&normalize_posix_device_path(path)))
     })
 }
 
 fn is_raw_block_device_path(path: &str) -> bool {
-    let Some(device) = path.strip_prefix("/dev/") else {
+    let normalized = normalize_posix_device_path(path);
+    let Some(device) = normalized.strip_prefix("/dev/") else {
         return false;
     };
     ["sd", "nvme", "vd", "xvd", "hd", "disk"]
@@ -5909,6 +8477,7 @@ fn is_raw_block_device_path(path: &str) -> bool {
 /// The line is split on shell separators (`&`, `;`, `|`, newline) and each segment is
 /// classified from every command position it contains, including command
 /// substitutions introduced by `$(` or a backtick. The overall risk is the maximum.
+/// A recursive background shell function definition stays [`RiskLevel::Critical`].
 fn classify_risk(command: &str) -> RiskLevel {
     let risk = classify_risk_once(command);
     if command.contains("\\\n") {
@@ -5919,6 +8488,17 @@ fn classify_risk(command: &str) -> RiskLevel {
 }
 
 fn classify_risk_once(command: &str) -> RiskLevel {
+    if forbidden_floor_reason(command).is_some_and(|reason| {
+        matches!(
+            reason,
+            "classic shell fork bomb"
+                | "forbidden nested shell wrapper depth exceeded"
+                | "forbidden nested shell wrapper byte limit exceeded"
+                | DYNAMIC_PIPED_SHELL_REASON
+        )
+    }) {
+        return RiskLevel::Critical;
+    }
     let risk = command
         .split(['&', ';', '|', '\n'])
         .filter(|segment| !segment.trim_matches([' ', '\t', '\n']).is_empty())
@@ -10537,6 +13117,35 @@ mod tests {
     }
 
     #[test]
+    fn block_device_checks_normalize_device_paths() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "mkfs.ext4 //dev/sda",
+            "dd if=/dev/zero of=/dev/../dev/sda bs=1M",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "normalized block-device path escaped Yolo: {command:?} -> {decision:?}"
+            );
+        }
+        for output in ["/dev/null", "/dev/zero", "/dev/stdout"] {
+            let command = format!("dd if=/dev/zero of={output} bs=1M count=1");
+            assert_eq!(
+                yolo.evaluate_command(&command),
+                ApprovalDecision::Allow,
+                "benign device output was blocked: {command:?}"
+            );
+        }
+    }
+
+    #[test]
     fn upstream_off_mode_and_deny_alias_stay_blocked() {
         let config: ApprovalConfig =
             serde_json::from_str(r#"{"mode":"off","deny":["^secret_exfil_cmd$"]}"#)
@@ -11910,6 +14519,1437 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "prefix-keyword parsing regressed to a quadratic scan: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn fork_bomb_detection_covers_named_function_forms_in_every_mode() {
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+
+        for command in [
+            ":(){ :|:& };:",
+            "f(){ f|f& };f",
+            "boom() { boom | boom & }; boom",
+            "function f { f|f& }; f",
+            "function f() { f|f& }; f",
+            "function bomb { bomb|bomb& }; bomb",
+            "_fn(){ _fn&_fn& }; _fn",
+            "f(){ f|f; };f",
+            "f(){ f&&f; };f",
+            "f(){ f||f; };f",
+            "f(){ f; f; };f",
+            "f(){ (f|f)& };f",
+            "f(){ (f)& };f",
+            "f(){ { f; }& };f",
+            "a(){ b|b&; }; b(){ a|a&; }; a",
+            "f(){ command f & };f",
+            "f(){ env f & };f",
+            "f(){ builtin f & };f",
+            "f(){ command -p f & };f",
+            "f(){ env -- f & };f",
+            "f() ( f | f & ); f",
+            "function f ( f | f & ); f",
+            "function f() ( f | f & ); f",
+            "f(){ eval f | eval f & }; f",
+            "f(){ eval 'f' | eval 'f' & }; f",
+            "f(){ eval \"f | f &\" }; f",
+            "f(){ command eval 'f | f &' }; f",
+            "f(){ :; }; f(){ f|f& }; f",
+            "f(){ f|f& }; f; f(){ :; }",
+            "main(){ f; }; f(){ f|f& }; main",
+            "f(){f|f;};f",
+            "function f { f; f; }; f",
+            "function f { f|f; }; f",
+            "f(){ echo ${#x}; f|f& };f",
+            "f(){ echo $(echo }); f|f& };f",
+            "f(){ (echo }); f|f& };f",
+            "f(){ case x in a) f& ;; esac; };f",
+            "f(){ echo {a,b}; f|f& };f",
+            "echo \"$(f(){ f|f& }; f)\"",
+            "f()\n{ f|f& }\nf",
+            "function f\n{ f|f& }\nf",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::Deny { reason, risk }
+                        if *risk == RiskLevel::Critical && reason.contains("forbidden command")
+                ),
+                "named fork bomb escaped the forbidden floor in Yolo: {command:?} -> {decision:?}"
+            );
+            assert_eq!(
+                classify_risk(command),
+                RiskLevel::Critical,
+                "named fork bomb was not classified critical: {command:?}"
+            );
+        }
+
+        for command in [
+            "f() { echo hi; }; f",
+            "function greet { printf '%s\\n' hi; }; greet",
+            "f() { echo f & }; f",
+            "f() { f_backup & }",
+            "f(){ f|f& }; :",
+            "f(){ f|f& }; f(){ :; }; f",
+            "main(){ :; }; f(){ f|f& }; main",
+            "f() { sleep 1 & }; f",
+            "f_backup() { f; }",
+            "echo 'f(){ f|f& }'",
+            "echo \"f(){ f|f& }\"",
+            "echo '# f(){ f|f& }'",
+        ] {
+            assert_eq!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Allow,
+                "benign shell function was blocked: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_fork_bomb_carriers_are_always_denied_and_classified_critical() {
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let smart = engine();
+        for command in [
+            "sh -c ':(){ :|:& };:'",
+            "eval ':(){ :|:& };:'",
+            r#"env -S 'sh -c ":(){ :|:& };:"'"#,
+            "sh <<< ':(){ :|:& };:'",
+            "sh -c 'echo \":(){ :|:& };:\" | sh'",
+            "eval 'echo \":(){ :|:& };:\" | sh'",
+            "cat <<< ':(){ :|:& };:' | sh",
+            "bash -c 'f(){ f|f& }; f'",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "nested fork bomb was not denied in Yolo: {command:?} -> {decision:?}"
+            );
+            assert!(
+                matches!(smart.match_threat(command), Some((RiskLevel::Critical, _))),
+                "nested fork bomb missed the critical threat: {command:?}"
+            );
+            assert_eq!(
+                classify_risk_once(command),
+                RiskLevel::Critical,
+                "nested fork bomb was not classified critical: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn depth_limited_fork_bomb_carriers_are_critical() {
+        let mut command = ":(){ :|:& };:".to_owned();
+        for _ in 0..=FORBIDDEN_FLOOR_MAX_DEPTH {
+            let quoted = command.replace('\'', "'\\''");
+            command = format!("sh -c '{quoted}'");
+        }
+        assert_eq!(
+            forbidden_floor_reason(&command),
+            Some("forbidden nested shell wrapper depth exceeded")
+        );
+        assert_eq!(classify_risk_once(&command), RiskLevel::Critical);
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        assert!(matches!(
+            yolo.evaluate_command(&command),
+            ApprovalDecision::Deny {
+                risk: RiskLevel::Critical,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn unclosed_function_headers_are_scanned_linearly() {
+        let command = "f(){".repeat(5000);
+        let started = std::time::Instant::now();
+        assert!(
+            !is_shell_fork_bomb(&command),
+            "an unclosed function header was reported as a fork bomb"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "unclosed function headers regressed to a quadratic scan: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn comment_hidden_function_headers_are_scanned_linearly() {
+        let command = "f(){#".repeat(5000);
+        let started = std::time::Instant::now();
+        assert!(
+            !is_shell_fork_bomb(&command),
+            "a comment-hidden function header was reported as a fork bomb"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "comment-hidden function headers regressed to a quadratic scan: {elapsed:?}"
+        );
+
+        let larger = "f(){#".repeat(20_000);
+        let started = std::time::Instant::now();
+        assert!(!is_shell_fork_bomb(&larger));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "a larger comment-hidden input regressed to a quadratic scan: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn unterminated_expansion_flood_is_scanned_linearly() {
+        let command = "${".repeat(5000);
+        let started = std::time::Instant::now();
+        assert!(
+            !is_shell_fork_bomb(&command),
+            "an unterminated expansion was reported as a fork bomb"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "unterminated expansions regressed to a quadratic scan: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn unterminated_parameter_expansions_keep_linear_complexity() {
+        let command = format!("f(){{ :; }}; f; {}", "${a-".repeat(5000));
+        let started = std::time::Instant::now();
+        assert!(
+            !is_shell_fork_bomb(&command),
+            "an unterminated expansion was reported as a fork bomb"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "unterminated parameter expansions regressed to a quadratic scan: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn nested_command_substitutions_share_source_and_keep_linear_complexity() {
+        let mut command = String::from("g(){ :; };");
+        command.push_str(&"$(".repeat(2000));
+        command.push(':');
+        command.push_str(&")".repeat(2000));
+        let started = std::time::Instant::now();
+        let commands = parse_shell_commands(&command);
+        assert!(!is_shell_fork_bomb(&command));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "nested command substitutions regressed to quadratic copying: {elapsed:?}"
+        );
+        assert!(commands.iter().any(|parsed| parsed.raw() == ":"));
+        assert!(commands.first().is_some_and(|first| {
+            commands
+                .iter()
+                .all(|parsed| std::sync::Arc::ptr_eq(&first.source, &parsed.source))
+        }));
+    }
+
+    #[test]
+    fn nested_closed_function_headers_are_scanned_linearly() {
+        let mut command = "f(){".repeat(2000);
+        command.push_str(&"}".repeat(2000));
+        let started = std::time::Instant::now();
+        assert!(
+            !is_shell_fork_bomb(&command),
+            "nested definitions without recursion were reported as a fork bomb"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "nested closed function bodies regressed to a quadratic scan: {elapsed:?}"
+        );
+
+        let mut larger = "f(){".repeat(20_000);
+        larger.push_str(&"}".repeat(20_000));
+        let started = std::time::Instant::now();
+        assert!(!is_shell_fork_bomb(&larger));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "a larger nested closed input regressed to a quadratic scan: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn quoted_function_text_is_scanned_without_false_positives() {
+        let quoted = format!("echo '{}'", "f(){ f|f& }".repeat(2000));
+        let started = std::time::Instant::now();
+        assert!(
+            !is_shell_fork_bomb(&quoted),
+            "quoted function text was reported as a fork bomb"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "quoted function text regressed to a quadratic scan: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn named_fork_bombs_match_the_threat_table() {
+        let smart = engine();
+        for command in [
+            "f(){ f|f& };f",
+            "boom() { boom | boom & }; boom",
+            "function f { f|f& }; f",
+            "function f() { f|f& }; f",
+            "function bomb { bomb|bomb& }; bomb",
+            "_fn(){ _fn&_fn& }; _fn",
+            "f(){ f|f; };f",
+            "f(){ f&&f; };f",
+            "f(){ f; f; };f",
+            "f(){ (f|f)& };f",
+            "f(){ (f)& };f",
+            "f(){ { f; }& };f",
+            "a(){ b|b&; }; b(){ a|a&; }; a",
+            "f(){ command f & };f",
+            "f(){ env f & };f",
+            "f(){ builtin f & };f",
+            "f(){ command -p f & };f",
+            "f(){ env -- f & };f",
+            "f() ( f | f & ); f",
+            "function f ( f | f & ); f",
+            "function f() ( f | f & ); f",
+            "f(){ eval f | eval f & }; f",
+            "f(){ eval 'f' | eval 'f' & }; f",
+            "f(){ eval \"f | f &\" }; f",
+            "f(){ command eval 'f | f &' }; f",
+            "f(){ :; }; f(){ f|f& }; f",
+            "f(){ f|f& }; f; f(){ :; }",
+            "main(){ f; }; f(){ f|f& }; main",
+            "f(){f|f;};f",
+            "function f { f; f; }; f",
+            "function f { f|f; }; f",
+            "f(){ echo ${#x}; f|f& };f",
+            "f(){ echo $(echo }); f|f& };f",
+            "f(){ (echo }); f|f& };f",
+            "f(){ case x in a) f& ;; esac; };f",
+            "f(){ echo {a,b}; f|f& };f",
+            "echo \"$(f(){ f|f& }; f)\"",
+            "f()\n{ f|f& }\nf",
+            "function f\n{ f|f& }\nf",
+        ] {
+            let threat = smart.match_threat(command);
+            assert!(
+                matches!(threat, Some((RiskLevel::Critical, _))),
+                "named fork bomb missed the threat table: {command:?} -> {threat:?}"
+            );
+        }
+        for command in [
+            "f() { echo hi; }; f",
+            "function greet { printf '%s\\n' hi; }; greet",
+            "f() { echo f & }; f",
+            "f() { f_backup & }",
+            "f(){ f|f& }; :",
+            "f(){ f|f& }; f(){ :; }; f",
+            "main(){ :; }; f(){ f|f& }; main",
+            "f_backup() { f; }",
+            "echo 'f(){ f|f& }'",
+            "echo \"f(){ f|f& }\"",
+            "echo '# f(){ f|f& }'",
+        ] {
+            assert!(
+                smart.match_threat(command).is_none(),
+                "benign shell function matched the threat table: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_and_kubectl_global_options_cannot_hide_destructive_subcommands() {
+        let smart = engine();
+        let assert_high = |command: &str| {
+            let threat = smart.match_threat(command);
+            assert!(
+                matches!(threat, Some((RiskLevel::High, _))),
+                "global option hid a destructive subcommand: {command:?} -> {threat:?}"
+            );
+        };
+
+        assert_high("git -C repo push --force origin main");
+        assert_high("git -c core.sshCommand=x push -f");
+        assert_high("git --exec-path=/tmp/x push --force origin main");
+        assert_high("kubectl --profile cpu delete pod web");
+        assert_high("kubectl --log-file /tmp/k.log delete pod web");
+        assert_high("kubectl -n prod delete pod web");
+        assert_high("kubectl -s https://cluster.example delete pod web");
+
+        for option in [
+            "-C",
+            "-c",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+            "--super-prefix",
+            "--config-env",
+        ] {
+            let separate = format!("git {option} value push --force origin main");
+            assert_high(&separate);
+            let attached_option = if option.starts_with("--") {
+                format!("{option}=value")
+            } else {
+                format!("{option}value")
+            };
+            let attached = format!("git {attached_option} push -f origin main");
+            assert_high(&attached);
+        }
+        for command in [
+            "git --exec-path",
+            "git --exec-path push --force origin main",
+        ] {
+            assert!(
+                smart.match_threat(command).is_none(),
+                "bare exec-path did not stop global-option parsing: {command:?}"
+            );
+        }
+        for option in [
+            "-p",
+            "--paginate",
+            "-P",
+            "--no-pager",
+            "--bare",
+            "--no-replace-objects",
+            "--literal-pathspecs",
+            "--glob-pathspecs",
+            "--noglob-pathspecs",
+            "--icase-pathspecs",
+            "--no-optional-locks",
+            "--no-advice",
+        ] {
+            let command = format!("git {option} push --force origin main");
+            assert_high(&command);
+        }
+        for option in [
+            "--profile",
+            "--profile-output",
+            "--log-file",
+            "--log-dir",
+            "--log-file-max-size",
+            "--log-backtrace-at",
+            "--log-flush-frequency",
+            "--stderrthreshold",
+            "--password",
+            "--kuberc",
+            "--as-user-extra",
+            "--as-uid",
+            "--cache-dir",
+            "--certificate-authority",
+            "--client-certificate",
+            "--client-key",
+            "--cluster",
+            "--impersonate",
+            "--impersonate-group",
+            "--impersonate-uid",
+            "--kubeconfig",
+            "--namespace",
+            "--request-timeout",
+            "--server",
+            "--tls-server-name",
+            "--token",
+            "--user",
+            "--username",
+        ] {
+            let separate = format!("kubectl {option} value delete pod web");
+            assert_high(&separate);
+            let attached = format!("kubectl {option}=value delete pod web");
+            assert_high(&attached);
+        }
+    }
+
+    #[test]
+    fn shell_command_payloads_preserve_structured_threat_severity() {
+        let smart = engine();
+        for command in [
+            "sh -c 'git push --force origin main'",
+            "env sh -c 'git push --force origin main'",
+            "busybox sh -c 'git push --force origin main'",
+            "/bin/sh -lc 'git push --force origin main'",
+            "sh -ec 'git push --force origin main'",
+            "bash -lc 'kubectl delete pod web'",
+            "sh -c 'terraform destroy'",
+            "zsh -c 'terraform destroy'",
+            "sh -c \"sh -c 'git push --force origin main'\"",
+            "eval 'git push --force origin main'",
+            "sh <<< 'git push --force origin main'",
+            "env -S 'kubectl delete pod web'",
+            "ssh host 'terraform destroy'",
+            r#"sh -c "git push --force origin $BRANCH""#,
+            r#"eval "git push --force origin $BRANCH""#,
+            "g''it push --force origin main",
+            "xargs git push --force origin main",
+            "sh -c 'echo \"git push --force origin main\" | sh'",
+        ] {
+            let threat = smart.match_threat(command);
+            assert!(
+                matches!(threat, Some((RiskLevel::High, _))),
+                "command carrier hid a destructive command: {command:?} -> {threat:?}"
+            );
+        }
+        for command in [
+            "sh -c 'chmod 777 /'",
+            "sh -c 'git push --force origin main; chmod 777 /'",
+            "eval 'chmod 777 /'",
+            r#"sh -c "chmod 777 /; echo $HOME""#,
+            "xargs chmod 777 /",
+            r"find . -exec chmod 777 / \;",
+            "find . -exec chmod 777 / +",
+        ] {
+            let threat = smart.match_threat(command);
+            assert!(
+                matches!(threat, Some((RiskLevel::Critical, _))),
+                "command carrier did not retain the highest severity: {command:?} -> {threat:?}"
+            );
+        }
+        for command in [
+            "sh -c 'echo hello'",
+            "sh -c 'git push --force-with-lease'",
+            "eval 'echo hi'",
+            "ssh host 'git status'",
+            "sh <<< 'git push --force-with-lease'",
+            "xargs echo",
+            r"find . -exec ls {} \;",
+            r#"sh -c "echo $HOME""#,
+        ] {
+            assert!(
+                smart.match_threat(command).is_none(),
+                "benign command carrier matched a destructive command: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_carrier_budget_exhaustion_fails_closed() {
+        let padding = "x".repeat(STRUCTURED_SHELL_MAX_TOTAL_BYTES);
+        let oversized = format!("sh -c '#{padding}\ngit push --force origin main'");
+        assert_eq!(
+            structured_command_threat(&oversized),
+            Some((RiskLevel::High, STRUCTURED_SHELL_LIMIT_REASON))
+        );
+
+        let mut deeply_nested = "git push --force origin main".to_owned();
+        for _ in 0..=STRUCTURED_SHELL_MAX_DEPTH {
+            deeply_nested = format!("eval '{deeply_nested}'");
+        }
+        assert_eq!(
+            structured_command_threat(&deeply_nested),
+            Some((RiskLevel::High, STRUCTURED_SHELL_LIMIT_REASON))
+        );
+    }
+
+    #[test]
+    fn chmod_symbolic_modes_apply_sequential_operations_and_permission_copies() {
+        let smart = engine();
+        for command in [
+            "chmod o-r+w /",
+            "chmod u+w,o=u /",
+            "chmod u+w,o+u /",
+            "chmod g+w,o=g /",
+            "chmod g+w,o+g /",
+            "chmod o+w,o=o /",
+            "chmod o+w,o+o /",
+        ] {
+            let threat = smart.match_threat(command);
+            assert!(
+                matches!(threat, Some((RiskLevel::Critical, _))),
+                "sequential mode or permission copy hid world write: {command:?} -> {threat:?}"
+            );
+        }
+        for command in [
+            "chmod u+w /",
+            "chmod o+rwx,o=rx /",
+            "chmod o+w,o-w /",
+            "chmod u+w,o=u-w /",
+            "chmod o+w,u=o,o-w /",
+        ] {
+            assert!(
+                smart.match_threat(command).is_none(),
+                "final symbolic mode was not world-writable: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn case_patterns_and_compound_function_bodies_cannot_hide_fork_bombs() {
+        for command in [
+            "f() ( case x in a) f|f& ;; esac ); f",
+            "f() case x in a) f& ;; esac; f",
+            "f() select x in y; do f& done; f",
+            "f() while true; do f|f& done; f",
+            "f() if true; then f|f& fi; f",
+            "f() for x in y; do f|f& done; f",
+            "f() until false; do f|f& done; f",
+        ] {
+            assert!(
+                is_shell_fork_bomb(command),
+                "function-body syntax hid a fork bomb: {command:?}"
+            );
+        }
+        for command in [
+            "f() ( case x in a) echo ok ;; esac ); f",
+            "f() case x in a) echo ok ;; esac; f",
+            "f() select x in y; do echo ok; done; f",
+            "f() while true; do echo ok; done; f",
+            "f() if true; then echo ok; fi; f",
+            "f() for x in y; do echo ok; done; f",
+            "f() until false; do echo ok; done; f",
+        ] {
+            assert!(
+                !is_shell_fork_bomb(command),
+                "benign compound function was reported as a fork bomb: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stacked_eval_is_unwrapped_without_a_depth_limit_or_quadratic_rescanning() {
+        assert!(is_shell_fork_bomb(
+            "f(){ eval eval eval eval eval eval eval eval eval eval f|f& };f"
+        ));
+
+        let command = format!("f(){{ {}f & }};f", "eval ".repeat(2000));
+        let started = std::time::Instant::now();
+        assert!(
+            is_shell_fork_bomb(&command),
+            "a long literal eval chain hid its invocation"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "eval-chain processing regressed to repeated whole-string work: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_quoted_eval_stops_at_the_shared_byte_budget() {
+        let mut payload = format!(": {}", "x".repeat(200 * 1024));
+        for _ in 0..8 {
+            payload = format!("eval '{}'", payload.replace('\'', "'\\''"));
+        }
+        assert!(payload.len() > MAX_EVAL_UNWRAP_BYTES);
+        let command = format!("f(){{ {payload} }};f");
+
+        let started = std::time::Instant::now();
+        assert!(
+            !is_shell_fork_bomb(&command),
+            "nested benign eval payloads were reported as recursive"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "nested eval payloads regressed to repeated whole-string work: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn exhausted_nested_eval_in_a_function_cannot_hide_a_forking_payload() {
+        let oversized = format!(
+            "f(){{ eval 'f | f & #{}' }}; f",
+            "x".repeat(MAX_EVAL_UNWRAP_BYTES)
+        );
+        assert!(
+            is_shell_fork_bomb(&oversized),
+            "an oversized eval hid a forking payload inside a function"
+        );
+
+        let mut payload = "f | f &".to_owned();
+        for _ in 0..=MAX_EVAL_UNWRAP_DEPTH {
+            payload = format!("eval '{payload}'");
+        }
+        let command = format!("f(){{ {payload} }}; f");
+        assert!(
+            is_shell_fork_bomb(&command),
+            "the nested eval depth limit hid a forking payload inside a function"
+        );
+        assert_eq!(classify_risk(&command), RiskLevel::Critical);
+    }
+
+    #[test]
+    fn exhausted_nested_eval_treats_newlines_as_command_separators() {
+        let padding = "x".repeat(MAX_EVAL_UNWRAP_BYTES);
+        for body in ["f\nf", "f\rf"] {
+            let command = format!("f(){{ eval '{body} #{padding}' }}; f");
+            assert!(
+                is_shell_fork_bomb(&command),
+                "exhausted eval failed to treat newline/CR as separator: {body:?}"
+            );
+            assert_eq!(classify_risk_once(&command), RiskLevel::Critical);
+        }
+    }
+
+    #[test]
+    fn command_introspection_is_not_an_invocation_but_wrapped_calls_still_resolve() {
+        for command in [
+            "f(){ command -v f & };f",
+            "f(){ command -V f & };f",
+            "f(){ command -pv f & };f",
+            "f(){ command -v f; command -v f; };f",
+        ] {
+            assert!(
+                !is_shell_fork_bomb(command),
+                "command introspection became a recursive invocation: {command:?}"
+            );
+        }
+        for command in [
+            "f(){ command f & };f",
+            "f(){ command -p f & };f",
+            "f(){ env f & };f",
+        ] {
+            assert!(
+                is_shell_fork_bomb(command),
+                "wrapped recursive invocation was not detected: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn many_roots_share_one_active_definition_graph() {
+        use std::fmt::Write as _;
+
+        let mut command = String::new();
+        for index in 0_usize..500 {
+            let _ = write!(command, "f{index}(){{ ");
+            if let Some(next) = index.checked_add(1).filter(|next| *next < 500) {
+                let _ = write!(command, "f{next};");
+            } else {
+                command.push_str(":;");
+            }
+            command.push_str(" };");
+        }
+        for index in 0_usize..500 {
+            let _ = write!(command, " f{index};");
+        }
+
+        let started = std::time::Instant::now();
+        assert!(
+            !is_shell_fork_bomb(&command),
+            "a benign acyclic definition graph was reported as recursive"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "combined root traversal regressed to per-root graph work: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn filesystem_root_permission_threats_cover_quotes_and_symbolic_modes() {
+        let smart = engine();
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+
+        for command in [
+            "chmod 0777 /",
+            "chmod -R 777 \"/\"",
+            "chmod --recursive --no-preserve-root 777 '/'",
+            "chmod a+rwx /",
+            "chmod +rwx /",
+            "chmod o+w /",
+            "chmod 777 /*",
+            "chmod 777 \"/*\"",
+            "chown root:root \"/\"",
+            "chown root:root '/'",
+            "chown root:root \"/*\"",
+            "chown -R root /*",
+            "chmod 777 -R /",
+            "chmod 777 /tmp/..",
+            "chmod 777 /etc/..",
+            "chown root /etc/..",
+            "chown root /tmp/..",
+            "chmod 777 /.",
+            "chmod 777 /./",
+            "chmod 777 /./.",
+            "chmod 777 /./*",
+            "chown root /.",
+            "chown root /./",
+            "chmod 777 /../.",
+            "chmod 777 /tmp/./..",
+            "chmod 777 /tmp//..",
+            "chmod 777 /a/b/c/d/e/../../../../..",
+            "chown root /../.",
+            "chown root /tmp/./..",
+            "chown root /tmp//..",
+            "chown root /a/b/c/d/e/../../../../..",
+        ] {
+            let threat = smart.match_threat(command);
+            assert!(
+                matches!(threat, Some((RiskLevel::Critical, _))),
+                "root permission change missed the threat table: {command:?} -> {threat:?}"
+            );
+            let decision = smart.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::RequireApproval {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "root permission change was not gated as critical: {command:?} -> {decision:?}"
+            );
+        }
+
+        for command in [
+            "chmod 755 /tmp/foo",
+            "chmod 777 /tmp/foo",
+            "chmod a+rwx /tmp/foo",
+            "chmod -R 777 /tmp/foo",
+            "chmod 777 -R /tmp/foo",
+            "chmod 755 /var/app",
+            "chown root:root /tmp/foo",
+            "chown root:root /var/app",
+            "chmod 777 /tmp/foo/..",
+            "chmod 777 /var/lib/app/..",
+            "chown root /tmp/foo/..",
+            "chown root /var/lib/app/..",
+            "chmod u+w /",
+            "chmod o+rwx,o=rx /",
+            "chmod 777 /tmp/foo/../bar",
+            "chown root /tmp/foo/../bar",
+        ] {
+            assert!(
+                smart.match_threat(command).is_none(),
+                "non-root permission change matched the threat table: {command:?}"
+            );
+            assert_eq!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Allow,
+                "non-root permission change was blocked: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_printer_pipe_carriers_reach_all_nested_scanners() {
+        let smart = engine();
+        let yolo = smart.with_mode(ApprovalMode::Yolo);
+        for command in [
+            r#"sh -c 'echo ":(){ :|:& };:"' | sh"#,
+            r#"eval 'echo ":(){ :|:& };:"' | sh"#,
+            r#"bash -c 'printf %s ":(){ :|:& };:"' | sh"#,
+            r#"eval 'echo "rm -rf /"' | sh"#,
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "wrapped printer output escaped the forbidden floor: {command:?} -> {decision:?}"
+            );
+            assert!(
+                matches!(smart.match_threat(command), Some((RiskLevel::Critical, _))),
+                "wrapped printer output missed the critical threat: {command:?}"
+            );
+        }
+        for command in [
+            r#"sh -c 'echo ":(){ :|:& };:"' | sh"#,
+            r#"eval 'echo ":(){ :|:& };:"' | sh"#,
+            r#"bash -c 'printf %s ":(){ :|:& };:"' | sh"#,
+        ] {
+            assert_eq!(classify_risk_once(command), RiskLevel::Critical);
+        }
+
+        let force_push = r#"sh -c 'echo "git push --force origin main"' | sh"#;
+        assert!(matches!(
+            smart.match_threat(force_push),
+            Some((RiskLevel::High, _))
+        ));
+        assert!(matches!(
+            smart.evaluate_command(force_push),
+            ApprovalDecision::RequireApproval {
+                risk: RiskLevel::High,
+                ..
+            }
+        ));
+        assert!(contains_sensitive_ln_destination(
+            r#"sh -c 'echo "ln -sf /tmp/source ~/.bashrc"' | sh"#
+        ));
+
+        for command in [
+            r"sh -c 'echo hello' | cat",
+            r#"sh -c 'echo "echo ok"' | sh"#,
+        ] {
+            assert_eq!(yolo.evaluate_command(command), ApprovalDecision::Allow);
+            assert!(smart.match_threat(command).is_none());
+            assert!(!contains_sensitive_ln_destination(command));
+        }
+    }
+
+    #[test]
+    fn dynamic_wrapped_printer_output_fails_closed() {
+        let smart = engine();
+        let yolo = smart.with_mode(ApprovalMode::Yolo);
+        for command in [
+            r#"sh -c "$SCRIPT" | sh"#,
+            r#"eval "$SCRIPT" | sh"#,
+            r#"sh -c 'printf %s "$SCRIPT"' | sh"#,
+        ] {
+            assert_eq!(classify_risk_once(command), RiskLevel::Critical);
+            assert!(matches!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn find_exec_placeholders_expand_to_their_starting_paths() {
+        let smart = engine();
+        let yolo = smart.with_mode(ApprovalMode::Yolo);
+        for command in [
+            "find / -exec chmod 777 {} +",
+            "find / -exec chown root {} +",
+        ] {
+            assert!(
+                matches!(smart.match_threat(command), Some((RiskLevel::Critical, _))),
+                "find placeholder hid a root operation: {command:?}"
+            );
+        }
+        for command in [
+            "find / -exec chmod 777 {} +",
+            "find / -exec chown root {} +",
+            "find / -exec rm -rf {} +",
+        ] {
+            let decision = smart.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::RequireApproval {
+                        risk: RiskLevel::Critical,
+                        ..
+                    } | ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "find placeholder was not gated as critical: {command:?} -> {decision:?}"
+            );
+        }
+        assert!(matches!(
+            yolo.evaluate_command("find / -exec rm -rf {} +"),
+            ApprovalDecision::Deny {
+                risk: RiskLevel::Critical,
+                ..
+            }
+        ));
+
+        for command in [
+            r"find . -exec ls {} \;",
+            "find /tmp -exec chmod 644 {} +",
+            "find . -exec rm -rf {} +",
+        ] {
+            assert!(
+                smart.match_threat(command).is_none(),
+                "benign find operation matched a root threat: {command:?}"
+            );
+            assert_eq!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Allow,
+                "benign find operation was blocked: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn piped_compound_commands_inherit_stdin_in_every_mode() {
+        for mode in [ApprovalMode::Safe, ApprovalMode::Smart, ApprovalMode::Yolo] {
+            let engine = engine().with_mode(mode);
+            for command in [
+                "echo 'rm -rf /' | (sh)",
+                "echo 'rm -rf /' | { sh; }",
+                "echo 'rm -rf --no-preserve-root /' | (cat | sh)",
+                "echo 'rm -rf --no-preserve-root /' | (tee /dev/null | sh)",
+                "echo 'rm -rf --no-preserve-root /' | (cat |& sh)",
+                r"echo ':(){ :|:& };:' | (sh)",
+                r#"echo 'rm -rf /' | while read -r l; do eval "$l"; done"#,
+            ] {
+                let decision = engine.evaluate_command(command);
+                assert!(
+                    matches!(
+                        &decision,
+                        ApprovalDecision::Deny {
+                            risk: RiskLevel::Critical,
+                            ..
+                        }
+                    ),
+                    "piped compound command escaped the forbidden floor in {mode:?}: {command:?} -> {decision:?}"
+                );
+            }
+        }
+
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "echo hello | (cat)",
+            "echo hello | { wc -l; }",
+            "echo hello | (cat | wc -l)",
+            "echo hello | (tee /dev/null | wc -l)",
+            "echo hello | (cat |& wc -l)",
+            "(echo ok)",
+        ] {
+            assert_eq!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Allow,
+                "benign compound pipeline was blocked: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn printf_format_substitution_reaches_piped_shell_scanners() {
+        let smart = engine();
+        let yolo = smart.with_mode(ApprovalMode::Yolo);
+        for command in [
+            "printf 'rm -rf %s' / | sh",
+            "printf '%s %s %s' rm -rf / | sh",
+            "printf '%d' 1 | sh",
+            "printf 'rm -rf --no-preserve-root /%z' | sh",
+            "printf 'rm -rf --no-preserve-root /%' | sh",
+            "printf 'rm -rf --no-preserve-root /%c' | sh",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "printf substitution escaped the forbidden floor in Yolo: {command:?} -> {decision:?}"
+            );
+        }
+        assert!(contains_sensitive_ln_destination(
+            "printf 'ln -sf /tmp/x %s\\n' ~/.bashrc | sh"
+        ));
+        for command in [
+            "printf '%s\\n' hello | cat",
+            "printf 'hello\\n' | cat",
+            "printf '100%%\\n' | sh",
+        ] {
+            assert_eq!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Allow,
+                "benign printf pipeline was blocked: {command:?}"
+            );
+            assert!(smart.match_threat(command).is_none());
+        }
+    }
+
+    #[test]
+    fn printf_formatter_is_bounded_and_rejects_unsupported_directives() {
+        let (formatted, dynamic) = format_printf_payload("%s %s %%", &["rm", "-rf"]);
+        assert_eq!(formatted, "rm -rf %");
+        assert!(!dynamic);
+        let (formatted, dynamic) = format_printf_payload("%s %% ", &["one", "two"]);
+        assert_eq!(formatted, "one % two % ");
+        assert!(!dynamic);
+        let (formatted, dynamic) = format_printf_payload("%b", &["hello\\n"]);
+        assert_eq!(formatted, "hello\n");
+        assert!(!dynamic);
+        let (formatted, dynamic) = format_printf_payload("100%%\\n", &[]);
+        assert_eq!(formatted, "100%\n");
+        assert!(!dynamic);
+
+        for format in ["%c", "%d", "%.2s", "%1$s"] {
+            let (_, dynamic) = format_printf_payload(format, &["argument"]);
+            assert!(
+                dynamic,
+                "unsupported printf directive was accepted: {format}"
+            );
+        }
+        for format in ["%", "%c", "%d", "%z"] {
+            let (_, dynamic) = format_printf_payload(format, &[]);
+            assert!(
+                dynamic,
+                "zero-argument printf directive was accepted: {format}"
+            );
+        }
+        let oversized = "x".repeat(MAX_EVAL_UNWRAP_BYTES);
+        let (formatted, dynamic) = format_printf_payload("%s%s", &[oversized.as_str(), "y"]);
+        assert_eq!(formatted.len(), MAX_EVAL_UNWRAP_BYTES);
+        assert!(dynamic);
+    }
+
+    #[test]
+    fn printf_and_echo_escape_decoding_reaches_piped_shell_scanners() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in [
+            r"printf 'rm -rf --no-preserve-root %b' '\057' | sh",
+            r"printf 'rm -rf --no-preserve-root %b' '\x2f' | sh",
+            r"printf 'rm -rf --no-preserve-root %b' '\u002f' | sh",
+            r"printf 'rm -rf --no-preserve-root %b' '\U0000002f' | sh",
+            r"printf 'rm -rf --no-preserve-root \057' | sh",
+            r"printf 'rm -rf --no-preserve-root \57' | sh",
+            r"printf 'rm -rf --no-preserve-root \x2f' | sh",
+            r"printf 'rm -rf --no-preserve-root \u002f' | sh",
+            r"echo -e 'rm -rf --no-preserve-root \057' | sh",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "escaped printer payload escaped the forbidden floor: {command:?} -> {decision:?}"
+            );
+        }
+        for command in [
+            r"printf 'echo ok %b' '\x' | sh",
+            r"printf 'echo ok %b' '\xff' | sh",
+            r"echo -e 'echo ok \x' | sh",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "invalid printer escape did not fail closed: {command:?} -> {decision:?}"
+            );
+        }
+        for command in [
+            r"printf 'hello\n' | cat",
+            r"printf '100%%\n' | sh",
+            r"echo -e 'hello\n' | cat",
+        ] {
+            assert_eq!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Allow,
+                "benign printer escape was blocked: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn piped_stdin_sources_and_xargs_execute_upstream_payloads() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "echo 'rm -rf --no-preserve-root /' | (cat | . /dev/stdin)",
+            "echo 'rm -rf --no-preserve-root /' | . /dev/stdin",
+            "echo 'rm -rf --no-preserve-root /' | source /dev/stdin",
+            "echo 'rm -rf --no-preserve-root /' | xargs -I{} sh -c '{}'",
+            "echo 'rm -rf --no-preserve-root /' | xargs sh -c",
+            "echo 'rm -rf --no-preserve-root /' | xargs bash -c",
+            "echo / | xargs -I{} rm -rf '{}'",
+            "echo / | xargs -i rm -rf '{}'",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "piped stdin carrier escaped Yolo: {command:?} -> {decision:?}"
+            );
+        }
+        for command in [
+            "echo hello | xargs echo",
+            "echo foo | xargs ls",
+            r"echo hello | xargs printf '%s\n'",
+            "echo hello | (cat | wc -l)",
+        ] {
+            assert_eq!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Allow,
+                "benign piped consumer was blocked: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nul_printer_escapes_fail_closed_before_piped_shells() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for escape in [r"\0", r"\000", r"\x00", r"\u0000", r"\U00000000", "\0"] {
+            let (decoded, dynamic) = unescape_printf_escapes(escape);
+            assert!(dynamic, "NUL escape was considered static: {escape:?}");
+            assert!(!decoded.contains('\0'));
+
+            for command in [
+                format!(r"printf 'rm -rf --no-preserve-root /{escape}' | sh"),
+                format!(r"printf '%b' 'rm -rf --no-preserve-root /{escape}' | sh"),
+                format!(r"echo -e 'rm -rf --no-preserve-root /{escape}' | sh"),
+            ] {
+                let decision = yolo.evaluate_command(&command);
+                assert!(
+                    matches!(
+                        decision,
+                        ApprovalDecision::Deny {
+                            risk: RiskLevel::Critical,
+                            ..
+                        }
+                    ),
+                    "NUL-producing printer payload escaped Yolo: {command:?} -> {decision:?}"
+                );
+            }
+        }
+        for command in [
+            r"printf 'r\0m -rf --no-preserve-root /' | sh",
+            r"printf '%b' 'r\0m -rf --no-preserve-root /' | sh",
+            r"echo -e 'r\0m -rf --no-preserve-root /' | sh",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "embedded-NUL printer payload escaped Yolo: {command:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn printf_escape_decoder_covers_standard_forms_and_fails_closed() {
+        let (decoded, dynamic) =
+            unescape_printf_escapes(r#"\n\r\t\\\"\'\a\b\e\E\f\v\057\57\x2f\u002f\U0000002f"#);
+        assert_eq!(decoded, "\n\r\t\\\"'\u{7}\u{8}\u{1b}\u{1b}\u{c}\u{b}/////");
+        assert!(!dynamic);
+        let (decoded, dynamic) = unescape_printf_escapes(r"echo ok\c rm -rf /");
+        assert_eq!(decoded, "echo ok");
+        assert!(!dynamic);
+        for escape in [r"\x", r"\xff", r"\0400", r"\ud800", r"\U00110000", r"\q"] {
+            let (_, dynamic) = unescape_printf_escapes(escape);
+            assert!(dynamic, "invalid printf escape was accepted: {escape}");
+        }
+        for format in ["%b", "echo %b"] {
+            let (_, dynamic) = format_printf_payload(format, &[r"\xff"]);
+            assert!(dynamic, "non-ASCII percent-b byte was accepted: {format}");
+        }
+    }
+
+    #[test]
+    fn find_starting_path_overflow_substitutes_root_fail_closed() {
+        let smart = engine();
+        let yolo = smart.with_mode(ApprovalMode::Yolo);
+        let paths = (0..MAX_FIND_STARTING_PATHS)
+            .map(|index| format!("/tmp/d{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let command = format!("find {paths} / -exec rm -rf {{}} +");
+        let decision = yolo.evaluate_command(&command);
+        assert!(
+            matches!(
+                &decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "find starting-path overflow escaped the forbidden floor: {command:?} -> {decision:?}"
+        );
+        assert!(
+            matches!(smart.match_threat(&command), Some((RiskLevel::Critical, _))),
+            "find starting-path overflow was not classified as critical: {command:?}"
+        );
+
+        for action in ["chmod 777", "chown root"] {
+            let command = format!("find {paths} / -exec {action} {{}} +");
+            assert!(
+                matches!(smart.match_threat(&command), Some((RiskLevel::Critical, _))),
+                "structured critical threat was not detected: {command:?}"
+            );
+            let decision = smart.evaluate_command(&command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::RequireApproval {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "structured critical threat did not require approval: {command:?} -> {decision:?}"
+            );
+        }
+
+        for action in ["mkfs.ext4 {} +", "dd if=/dev/zero of={} +"] {
+            let command = format!("find {paths} /dev/sda -exec {action}");
+            let decision = yolo.evaluate_command(&command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "find device overflow escaped the forbidden floor: {command:?} -> {decision:?}"
+            );
+        }
+        let preserved = format!("find {paths} /dev/nvme0n1 -exec mkfs.ext4 {{}} +");
+        let commands = parse_shell_commands(&preserved);
+        assert!(commands.first().is_some_and(|command| {
+            find_exec_payloads(command_body(leading_command_words(command)))
+                .iter()
+                .any(|payload| payload.contains("/dev/nvme0n1"))
+        }));
+
+        let paths = (0..20)
+            .map(|index| format!("/tmp/d{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let benign = format!(r"find {paths} -exec ls {{}} \;");
+        assert!(smart.match_threat(&benign).is_none());
+        assert_eq!(yolo.evaluate_command(&benign), ApprovalDecision::Allow);
+    }
+
+    #[test]
+    fn forbidden_wrapper_byte_limit_classifies_as_critical() {
+        let command = format!(
+            "sh -c '#{}\necho ok'",
+            "x".repeat(FORBIDDEN_FLOOR_MAX_TOTAL_BYTES)
+        );
+        assert_eq!(
+            forbidden_floor_reason(&command),
+            Some("forbidden nested shell wrapper byte limit exceeded")
+        );
+        assert_eq!(classify_risk_once(&command), RiskLevel::Critical);
+        assert!(matches!(
+            engine()
+                .with_mode(ApprovalMode::Yolo)
+                .evaluate_command(&command),
+            ApprovalDecision::Deny {
+                risk: RiskLevel::Critical,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn long_piped_shell_chains_share_candidates_without_quadratic_rescanning() {
+        let command = format!("echo ok{}", " | sh".repeat(500));
+        let commands = parse_shell_commands(&command);
+        let piped = piped_shell_payloads(&commands);
+        let emitted = piped
+            .iter()
+            .flat_map(|piped| piped.payloads.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(emitted, vec!["ok"]);
+        assert!(piped.iter().all(|piped| !piped.dynamic));
+
+        let started = std::time::Instant::now();
+        let smart = engine();
+        assert_eq!(
+            smart
+                .with_mode(ApprovalMode::Yolo)
+                .evaluate_command(&command),
+            ApprovalDecision::Allow
+        );
+        assert!(smart.match_threat(&command).is_none());
+        assert_eq!(structured_command_threat(&command), None);
+        assert!(!contains_sensitive_ln_destination(&command));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "long piped shell chain regressed to quadratic rescanning: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn git_push_kubectl_and_terraform_threats_cover_flag_variants() {
+        let smart = engine();
+
+        for command in [
+            "git push -f origin main",
+            "git push -uf origin main",
+            "git push -fu origin main",
+            "git push --force origin main",
+            "git push origin +main",
+            "git push origin +HEAD:main",
+            "git push origin '+refs/heads/*:refs/heads/*'",
+            "kubectl -n prod delete pod web",
+            "kubectl --namespace prod delete pod web",
+            "kubectl --context=prod delete pod web",
+            "kubectl --context prod delete pod web",
+            "kubectl -n prod -- delete pod web",
+            "terraform -chdir=infra destroy",
+            "terraform -chdir infra destroy",
+            "terraform apply -destroy",
+            "terraform apply -auto-approve -destroy",
+            "terraform apply -destroy=true",
+            "terraform apply --destroy=true",
+            "terraform apply --destroy",
+        ] {
+            let threat = smart.match_threat(command);
+            assert!(
+                matches!(threat, Some((RiskLevel::High, _))),
+                "destructive command missed the threat table: {command:?} -> {threat:?}"
+            );
+            let decision = smart.evaluate_command(command);
+            assert!(
+                matches!(
+                    &decision,
+                    ApprovalDecision::RequireApproval {
+                        risk: RiskLevel::High,
+                        ..
+                    }
+                ),
+                "destructive command was not gated as high risk: {command:?} -> {decision:?}"
+            );
+        }
+
+        for command in [
+            "git push origin main",
+            "git push -u origin main",
+            "git push --force-with-lease origin main",
+            "kubectl get pods",
+            "kubectl -n prod get pods",
+            "kubectl --context=prod get pods",
+            "kubectl -n prod -- get pods",
+            "terraform plan",
+            "terraform -chdir=infra plan",
+            "terraform apply -auto-approve",
+            "terraform apply -destroy=false",
+            "terraform apply --destroy=false",
+            "kubectl --context delete get pods",
+            "terraform -chdir destroy plan",
+            "git push -o -f origin main",
+        ] {
+            assert!(
+                smart.match_threat(command).is_none(),
+                "benign sibling command matched the threat table: {command:?}"
+            );
+        }
     }
 }
 

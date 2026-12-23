@@ -362,7 +362,9 @@ impl SecretScope {
         self.fallback_process_env
     }
 
-    /// Load configured Kubernetes-style `<KEY>_FILE` mounts into this scope.
+    /// Load configured Kubernetes-style `<KEY>_FILE` mounts into this scope,
+    /// consulting `file_env` instead of the process environment so callers
+    /// (and tests) can inject the mount paths deterministically.
     /// File contents replace literal values and trailing CR/LF bytes are removed;
     /// whitespace inside the secret itself is preserved. A malformed or unreadable
     /// configured file is an error rather than an empty credential fallback.
@@ -370,7 +372,8 @@ impl SecretScope {
         self.load_file_secrets_with(|key| std::env::var_os(key))
     }
 
-    fn load_file_secrets_with<F>(&mut self, file_env: F) -> HermesResult<()>
+    /// [`Self::load_file_secrets`] with an injectable `<KEY>_FILE` path lookup.
+    pub fn load_file_secrets_with<F>(&mut self, file_env: F) -> HermesResult<()>
     where
         F: Fn(&str) -> Option<std::ffi::OsString>,
     {
@@ -688,8 +691,40 @@ impl SecretScope {
         Ok(())
     }
 
+    /// Return every distinct secret value (length >= 6) this scope redacts:
+    /// both persistent and `<KEY>_FILE`-backed entries, longest first.
+    ///
+    /// A persistent value shadowed by a `<KEY>_FILE` mount is still returned,
+    /// because [`Self::redact`] substitutes both — callers building an
+    /// overlap-safe single-pass redactor must see the same complete surface,
+    /// or the shadowed value's uncovered prefix could survive.
+    #[must_use]
+    pub fn redaction_values(&self) -> Vec<Zeroizing<String>> {
+        let mut values: Vec<Zeroizing<String>> = self
+            .entries
+            .values()
+            .chain(self.file_entries.values())
+            .filter(|value| value.len() >= 6)
+            .cloned()
+            .collect();
+        values.sort_by(|left, right| {
+            right
+                .len()
+                .cmp(&left.len())
+                .then_with(|| left.as_str().cmp(right.as_str()))
+        });
+        values.dedup_by(|left, right| left.as_str() == right.as_str());
+        values
+    }
+
     /// Replace every known secret value (length >= 6) and its percent-encoded
-    /// and base64-encoded variants (longest-first) in `text` with `[REDACTED]`.
+    /// and base64-encoded variants in `text` with `[REDACTED]`.
+    ///
+    /// All match spans of all values are collected on the original input and
+    /// coalesced into maximal covered intervals in a single pass, so partially
+    /// overlapping secrets — one value covering the tail of another — cannot
+    /// leak an uncovered remainder, and a short secret can never match inside
+    /// an already-emitted `[REDACTED]` placeholder.
     ///
     /// When this scope was loaded with `fallback_process_env`, the current values of
     /// well-known environment secret keys (provider and gateway API keys, webhook
@@ -704,10 +739,8 @@ impl SecretScope {
         F: Fn(&str) -> Option<String>,
     {
         let mut values: Vec<String> = self
-            .entries
-            .values()
-            .chain(self.file_entries.values())
-            .filter(|value| value.len() >= 6)
+            .redaction_values()
+            .into_iter()
             .flat_map(|value| secret_redaction_variants(value.as_str()))
             .collect();
         if self.fallback_process_env {
@@ -721,12 +754,99 @@ impl SecretScope {
         }
         values.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
         values.dedup();
-        let mut out = text.to_owned();
-        for value in values {
-            out = out.replace(&value, "[REDACTED]");
-        }
-        out
+        redact_secret_value_spans(text, &values)
     }
+}
+
+/// Replace the union of all occurrences of `values` in `text` with one
+/// `[REDACTED]` placeholder per maximally covered interval.
+///
+/// Every match span of every value is collected on the original input —
+/// overlapping and adjacent occurrences of one value coalesce into maximal
+/// match clusters during the scan itself — then all spans are sorted and
+/// merged left to right, and each merged interval is emitted as a single
+/// `[REDACTED]`. Sequential per-value `replace` passes would let partially
+/// overlapping secrets leak the uncovered remainder of one value after
+/// another was substituted, and could match a short secret inside an
+/// already-inserted placeholder; scanning only the original input and
+/// emitting the output once makes both impossible.
+fn redact_secret_value_spans(text: &str, values: &[String]) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for value in values {
+        if value.is_empty() {
+            continue;
+        }
+        // Match cluster currently being coalesced for this value: every
+        // overlapping or adjacent occurrence extends it instead of pushing a
+        // separate span, bounding the collected spans by the number of
+        // separated match clusters rather than by the number of byte offsets.
+        let mut cluster: Option<(usize, usize)> = None;
+        let mut cursor = 0_usize;
+        while let Some(found) = text
+            .get(cursor..)
+            .and_then(|rest| rest.find(value.as_str()))
+        {
+            let start = cursor + found;
+            let Some(end) = start.checked_add(value.len()) else {
+                break;
+            };
+            match cluster {
+                Some((cluster_start, cluster_end)) if start < cluster_end => {
+                    cluster = Some((cluster_start, cluster_end.max(end)));
+                }
+                _ => {
+                    if let Some(span) = cluster.take() {
+                        spans.push(span);
+                    }
+                    cluster = Some((start, end));
+                }
+            }
+            // Advance one character past the match start so a value that
+            // overlaps itself contributes every overlapping span; every
+            // match start is a UTF-8 boundary, and advancing by the length
+            // of the character there keeps the cursor on one too.
+            let advance = text[start..].chars().next().map_or(1, char::len_utf8);
+            cursor = start.saturating_add(advance);
+        }
+        if let Some(span) = cluster.take() {
+            spans.push(span);
+        }
+    }
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_unstable();
+    let mut rendered = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    let mut pending: Option<(usize, usize)> = None;
+    for &(start, end) in &spans {
+        match pending {
+            Some((pending_start, pending_end)) if start < pending_end => {
+                pending = Some((pending_start, pending_end.max(end)));
+            }
+            _ => {
+                if let Some((pending_start, pending_end)) = pending.take() {
+                    if let Some(kept) = text.get(cursor..pending_start) {
+                        rendered.push_str(kept);
+                    }
+                    rendered.push_str("[REDACTED]");
+                    cursor = pending_end;
+                }
+                pending = Some((start, end));
+            }
+        }
+    }
+    if let Some((pending_start, pending_end)) = pending.take() {
+        if let Some(kept) = text.get(cursor..pending_start) {
+            rendered.push_str(kept);
+        }
+        rendered.push_str("[REDACTED]");
+        cursor = pending_end;
+    }
+    if let Some(tail) = text.get(cursor..) {
+        rendered.push_str(tail);
+    }
+    rendered
 }
 
 /// Move `split` left when `secret` would otherwise be bisected by it.
@@ -1930,6 +2050,38 @@ mod tests {
         let on_disk = std::fs::read_to_string(&env_path).unwrap();
         assert!(on_disk.contains("OPENAI_API_KEY=explicit-replacement"));
         assert!(!on_disk.contains(mounted_value));
+    }
+
+    #[test]
+    fn redaction_values_include_file_shadowed_persistent_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let mounted_path = directory.path().join("mounted-secret");
+        write_test_env(&mounted_path, "ABCDEF_123456\n");
+        let env_path = directory.path().join(".env");
+        write_test_env(&env_path, "OPENAI_API_KEY=token_ABCDEF\n");
+        let scope = super::SecretScope::load_with_file_env(&env_path, true, |key| {
+            (key == "OPENAI_API_KEY_FILE").then(|| mounted_path.as_os_str().to_os_string())
+        })
+        .unwrap();
+
+        // The `<KEY>_FILE` mount shadows the persistent value for lookups...
+        assert_eq!(
+            scope.get("OPENAI_API_KEY").unwrap().as_str(),
+            "ABCDEF_123456"
+        );
+        // ...but the redaction surface still exposes BOTH values, so an
+        // overlap of the shadowed and the effective secret cannot leak the
+        // shadowed value's uncovered prefix.
+        let values = scope.redaction_values();
+        assert!(
+            values.iter().any(|value| value.as_str() == "token_ABCDEF"),
+            "{values:?}"
+        );
+        assert!(
+            values.iter().any(|value| value.as_str() == "ABCDEF_123456"),
+            "{values:?}"
+        );
+        assert_eq!(scope.redact("token_ABCDEF_123456"), "[REDACTED]");
     }
 
     #[test]

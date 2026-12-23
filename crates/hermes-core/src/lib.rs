@@ -10,6 +10,7 @@ pub mod effect_fence;
 pub mod error;
 pub mod i18n;
 pub mod paths;
+pub mod profiles;
 pub mod replay_ids;
 pub mod replay_recovery;
 pub mod safe_continuation;
@@ -19,6 +20,7 @@ pub mod systemd_env;
 pub mod tool_outcomes;
 pub mod types;
 pub mod voice_transcripts;
+pub mod xai_retirement;
 pub mod yaml;
 
 pub use config::{
@@ -33,8 +35,8 @@ pub use context::{
     truncate_head_tail,
 };
 pub use display_kinds::{
-    INTERNAL_NOTIFICATION_DISPLAY_KIND, MACHINERY_DISPLAY_KINDS, PRODUCER_NOTICE_DISPLAY_KINDS,
-    is_machinery_display_kind,
+    INTERNAL_NOTIFICATION_DISPLAY_KIND, INTERRUPTED_STREAM_DISPLAY_KIND, MACHINERY_DISPLAY_KINDS,
+    PRODUCER_NOTICE_DISPLAY_KINDS, is_machinery_display_kind,
 };
 pub use effect_fence::{
     EffectFence, FenceKind, FenceStatus, FencedOperation, MAX_EFFECT_FENCE_OPS,
@@ -46,6 +48,14 @@ pub use error::{HermesError, HermesResult};
 pub use i18n::{I18nCatalog, normalize_language};
 pub use paths::{
     DEFAULT_PROFILE, HermesHome, ensure_private_dir, open_regular_nofollow, validate_profile_name,
+};
+pub use profiles::{
+    DanglingProfile, DanglingProfileLink, MAX_PROFILE_SCAN_ENTRIES, PROFILES_DIR_NAME, ProfileHome,
+    ProfileScan, ProfileStateCompatReport, check_profile_state_compat, check_state_compat_profiles,
+    dangling_profile_links, dangling_profile_links_in_dir, dangling_profile_warnings,
+    escape_terminal_text, scan_profile_homes, scan_profile_homes_best_effort, scan_profiles_dir,
+    scan_sibling_profile_homes, sibling_profile_homes, sibling_profile_homes_best_effort,
+    warn_dangling_profiles,
 };
 pub use replay_ids::{
     MAX_REPLAY_ID_BYTES, MAX_REPLAY_ID_SEGMENTS, MAX_REPLAY_TOOL_CALLS_PER_TURN, MAX_REPLAY_TURNS,
@@ -92,6 +102,10 @@ pub use voice_transcripts::{
     MAX_VOICE_METADATA_NODES, MAX_VOICE_WINDOW_BYTES, MAX_VOICE_WINDOWS, VOICE_CONTEXT_LIMIT,
     VOICE_TRANSCRIPT_HEADER, VOICE_TRANSCRIPT_METADATA_KEY, merge_voice_windows,
     merged_batch_display_metadata, user_row_content, without_voice_transcript,
+};
+pub use xai_retirement::{
+    ApplyResult, MIGRATION_GUIDE_URL, RETIREMENT_DATE, RetirementIssue, apply_migration,
+    find_retired_xai_refs, find_retired_xai_refs_in_file, format_issue,
 };
 pub use yaml::reject_yaml_aliases;
 

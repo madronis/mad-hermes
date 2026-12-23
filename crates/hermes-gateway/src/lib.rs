@@ -9,10 +9,14 @@
 pub mod a2a;
 pub mod acp;
 pub mod adapters;
+pub(crate) mod api_server;
+pub mod change_notice;
+pub mod compression_lock;
 pub mod dashboard_api;
 pub mod detached;
 pub mod drain_control;
 pub mod guard;
+pub mod http_compression;
 pub mod media_upload;
 pub mod native_loops;
 pub mod protocol;
@@ -36,8 +40,27 @@ pub use a2a::{
 };
 pub use acp::*;
 pub use adapters::*;
+pub use change_notice::{
+    ALWAYS_EXCLUDED_TREE_WORKER_SOURCES, ChangeNoticeLog, DELEGATE_CHILD_WORKER_SOURCES,
+    MAX_DELTA_SESSION_IDS, MAX_TRACKED_ROWS, ProfileSessionSig, ProfileSessionsChange,
+    SessionFingerprint, affects_project_tree, diff_profile_sessions, filter_session_listing,
+    has_lineage_transition, include_session_in_listing, is_tree_excluded_worker,
+};
+pub use compression_lock::{
+    CompressionDecision, CompressionHoldCoordinator, CompressionHoldGate, CompressionLockRead,
+    ConstHoldBudget, DECISION_PROBE_TIMEOUT, DEFAULT_TURN_HOLD_BUDGET, HOLD_POLL_INTERVAL,
+    HoldBudgetSource, HoldClocks, HoldDecision, HoldDisplacement, HoldTimers, LeaseBound,
+    ObservedWait, SPENT_LEDGER_MAX, StateStoreLockReader, SystemHoldClocks, TokioHoldTimers,
+    compression_active_for_decision, global_compression_coordinator, hold_for_inflight_compression,
+};
 pub use dashboard_api::check_managed_write_allowed;
 pub use guard::*;
+pub use http_compression::{
+    CACHE_CONTROL_NO_CACHE, CompressionRequest, CompressionResponse, ConditionalRevalidation,
+    MAX_ACCEPT_ENCODING_BYTES, MIN_GZIP_BYTES, RepresentationHeaders, VARY_ACCEPT_ENCODING,
+    accepts_gzip, build_etag, content_digest, evaluate_revalidation, if_none_match_matches,
+    should_compress_response,
+};
 pub use media_upload::{
     DEFAULT_MEDIA_PREPARATION_PERMITS, DEFAULT_OUTBOUND_MEDIA_MAX_BYTES, MultipartBody,
     MultipartField, OutboundMediaGuard, PreparedOutboundUpload, TelegramMediaKind,

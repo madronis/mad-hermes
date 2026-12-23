@@ -1071,6 +1071,25 @@ fn merge_thought_text(obj: &Value, prior: Option<String>, thought: &str) -> Opti
     merge_reasoning_text(prior, thought)
 }
 
+/// Metered usage carried by a completed Chat reply whose `choices` array is empty.
+///
+/// A nonempty router timeout shim is a different shape and stays a protocol
+/// error, as does an empty reply without positive prompt or completion tokens.
+fn metered_empty_completion_usage(value: &Value) -> Option<TokenUsage> {
+    let choices = value.get("choices")?.as_array()?;
+    if !choices.is_empty() {
+        return None;
+    }
+    let usage = value.get("usage")?;
+    let usage = parse_openai_usage_snapshot(usage)?;
+    (usage.input_tokens > 0 || usage.output_tokens > 0).then_some(usage)
+}
+
+/// Whether a Chat reply is empty-but-metered rather than a protocol failure.
+fn is_metered_empty_completion(value: &Value) -> bool {
+    metered_empty_completion_usage(value).is_some()
+}
+
 #[cfg(test)]
 fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, ProviderError> {
     parse_response_metadata(default_model, value).map(ProviderCompletion::into_response)
@@ -1080,6 +1099,29 @@ fn parse_response_metadata(
     default_model: &str,
     value: &Value,
 ) -> Result<ProviderCompletion, ProviderError> {
+    // A provider can complete a metered Chat request with no choices at all. The
+    // caller must book that usage before retry/fallback changes routes, so return
+    // an empty assistant reply instead of an unbilled protocol error. The blank
+    // stop keeps the reply out of the next request's context.
+    let metered_empty_usage = metered_empty_completion_usage(value);
+    if is_metered_empty_completion(value)
+        && let Some(usage) = metered_empty_usage
+    {
+        let model = value
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(default_model)
+            .to_owned();
+        return Ok(ProviderCompletion::with_metadata(
+            ChatResponse {
+                message: Message::assistant(String::new(), None, Vec::new()),
+                usage,
+                finish_reason: "stop".to_owned(),
+                model,
+            },
+            CompletionMetadata::default(),
+        ));
+    }
     let message = value
         .pointer("/choices/0/message")
         .ok_or_else(|| protocol_error("OpenAI response has no choices[0].message", None))?;
@@ -1278,6 +1320,7 @@ fn merge_openai_stream_usage(state: &mut OpenAiStreamState, update: &Value) {
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct OpenAiStreamState {
     content: String,
     reasoning: String,
@@ -1286,6 +1329,7 @@ struct OpenAiStreamState {
     metadata: CompletionMetadata,
     usage: TokenUsage,
     has_usage_snapshot: bool,
+    metered_empty_choices: bool,
     finish_reason: Option<String>,
     finished: bool,
     saw_terminal_event: bool,
@@ -1446,6 +1490,9 @@ async fn handle_stream_line(
             context.credential,
         )
     })?;
+    if metered_empty_completion_usage(&value).is_some() {
+        state.metered_empty_choices = true;
+    }
     if let Some(stream_usage) = value.get("usage").filter(|usage| !usage.is_null()) {
         merge_openai_stream_usage(state, stream_usage);
     }
@@ -1600,18 +1647,31 @@ async fn finish_stream(
     sender: Option<&ChunkSender>,
     timing: &ApiAttemptTiming,
 ) -> Result<ProviderCompletion, ProviderError> {
-    let finish_reason = timing
-        .refusal_reason()
-        .or_else(|| state.finish_reason.clone())
-        .unwrap_or_default();
-    emit_chunk(sender, timing, "", None, true, Some(finish_reason.as_str())).await?;
-    let mut metadata = state.metadata;
-    let mut content = state.content;
-    let mut reasoning = state.reasoning;
     let has_kept_call = state
         .pending
         .values()
         .any(|call| !call.name.trim().is_empty());
+    // A stream that ends on a metered usage event with no choices at all still
+    // completed: report the normal stop so the caller books the usage and keeps
+    // the blank reply out of the next request's context.
+    let metered_empty = state.metered_empty_choices
+        && state.content.trim().is_empty()
+        && state.reasoning.trim().is_empty()
+        && !has_kept_call;
+    let finish_reason = timing
+        .refusal_reason()
+        .or_else(|| state.finish_reason.clone())
+        .unwrap_or_else(|| {
+            if metered_empty {
+                "stop".to_owned()
+            } else {
+                String::new()
+            }
+        });
+    emit_chunk(sender, timing, "", None, true, Some(finish_reason.as_str())).await?;
+    let mut metadata = state.metadata;
+    let mut content = state.content;
+    let mut reasoning = state.reasoning;
     let refusal_active = timing.refusal_reason().is_some() || is_refusal_finish(&finish_reason);
     if refusal_active {
         // A structured refusal can arrive in a later delta than the thought or
@@ -2741,6 +2801,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stream_metered_empty_choices_report_normal_stop_and_usage() {
+        let payload = concat!(
+            "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 9000, ",
+            "\"completion_tokens\": 3}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let stream = futures_util::stream::iter([Ok::<Vec<u8>, std::convert::Infallible>(
+            payload.as_bytes().to_vec(),
+        )]);
+        let timing = ApiAttemptTiming::new("openai-test", "test-model", true);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let response = parse_stream_with_limits(
+            "test-model",
+            test_response(stream),
+            Some(tx),
+            None,
+            &timing,
+            Duration::from_secs(5),
+            100,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.message.content, "");
+        assert_eq!(response.message.tool_calls.len(), 0);
+        assert!(response.message.reasoning.is_none());
+        assert_eq!(response.usage.input_tokens, 9_000);
+        assert_eq!(response.usage.output_tokens, 3);
+        assert_eq!(response.finish_reason, "stop");
+        let mut done = None;
+        while let Some(chunk) = rx.recv().await {
+            if let StreamChunk::Done { finish_reason } = chunk {
+                done = Some(finish_reason);
+            }
+        }
+        assert_eq!(done.as_deref(), Some("stop"));
+    }
+
     #[test]
     fn parse_response_enforces_max_pending_tool_calls() {
         let make_response = |count: usize| {
@@ -2778,6 +2877,78 @@ mod tests {
             "model": "test-model",
             "choices": [{"message": message, "finish_reason": finish_reason}],
         })
+    }
+
+    #[test]
+    fn metered_empty_choices_book_usage_instead_of_a_protocol_error() {
+        let response = parse_response(
+            "test-model",
+            &json!({
+                "model": "served-model",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 9_000,
+                    "completion_tokens": 3,
+                    "total_tokens": 9_003,
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(response.message.content, "");
+        assert_eq!(response.message.tool_calls.len(), 0);
+        assert!(response.message.reasoning.is_none());
+        assert_eq!(response.usage.input_tokens, 9_000);
+        assert_eq!(response.usage.output_tokens, 3);
+        assert_eq!(response.finish_reason, "stop");
+        assert_eq!(response.model, "served-model");
+    }
+
+    #[test]
+    fn empty_choices_without_metered_usage_stay_protocol_errors() {
+        for value in [
+            json!({"model": "test-model", "choices": []}),
+            json!({"model": "test-model", "choices": [], "usage": null}),
+            json!({"model": "test-model", "choices": [], "usage": {}}),
+            json!({
+                "model": "test-model",
+                "choices": [],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+            }),
+            json!({
+                "model": "test-model",
+                "choices": [],
+                "usage": {"prompt_tokens": "9000", "completion_tokens": 3},
+            }),
+            json!({
+                "model": "test-model",
+                "choices": [{"finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9_000, "completion_tokens": 3},
+            }),
+        ] {
+            let error = parse_response("test-model", &value).unwrap_err();
+            assert!(
+                matches!(&error, ProviderError::InvalidResponse(message)
+                    if message.contains("no choices[0].message")),
+                "{error}"
+            );
+            assert_eq!(metered_empty_completion_usage(&value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn metered_empty_completion_usage_accepts_alias_counters() {
+        let value = json!({
+            "choices": [],
+            "usage": {"input_tokens": 7, "output_tokens": 0},
+        });
+        let usage = metered_empty_completion_usage(&value).unwrap();
+        assert_eq!(usage.input_tokens, 7);
+        assert_eq!(usage.output_tokens, 0);
+        assert!(is_metered_empty_completion(&value));
+        assert!(metered_empty_completion_usage(&json!({"choices": [{}]})).is_none());
+        assert!(!is_metered_empty_completion(&json!({"choices": [{}]})));
+        assert!(metered_empty_completion_usage(&json!({"choices": []})).is_none());
+        assert!(!is_metered_empty_completion(&json!({"choices": []})));
     }
 
     #[test]

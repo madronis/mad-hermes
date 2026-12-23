@@ -30,6 +30,7 @@ pub mod injection;
 pub mod ledger;
 pub mod linter;
 pub mod registry;
+pub mod warmup;
 
 pub use batch::{SkillBatchAction, SkillBatchApplied, SkillBatchOp, SkillBatchOutcome};
 pub use catalog::{CatalogClaim, CatalogMarker, CatalogMarkerState, LocalEditPolicy, MARKER_FILE};
@@ -43,6 +44,11 @@ pub use ledger::{
 };
 pub use linter::{LintFinding, LintReport, LintSeverity, lint_skill_dir, lint_skill_markdown};
 pub use registry::{SkillManager, SkillRecord, SkillSource};
+pub use warmup::{
+    ActivityGate, ActivityLease, MAX_WARMUP_DEPTH, MAX_WARMUP_FILE_BYTES, MAX_WARMUP_HEADERS,
+    SkillHeader, SkillHeaderMemo, SkillWarmup, WarmupCancelReason, WarmupCancellation,
+    WarmupConfig, WarmupController, WarmupReport, prepare_skill_headers,
+};
 
 /// Crate version string.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

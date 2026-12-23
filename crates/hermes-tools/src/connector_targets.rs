@@ -808,6 +808,85 @@ pub fn credentials_rejection_recorded(
     status == Some(401)
 }
 
+/// Whether an accepted connector action only reads state.
+///
+/// `display` and `status` observe the app without changing it, so a lost reply
+/// to one can never leave an effect behind.
+#[must_use]
+pub fn action_is_read_only(action: &str) -> bool {
+    matches!(action, "display" | "status")
+}
+
+/// Whether an accepted connector action may change state in the app.
+///
+/// Every action that is not read-only can execute remotely, so a lost reply to
+/// one is an unknown effect rather than a failed attempt that may simply be
+/// repeated. An unrecognized action fails closed here; [`validate_action`]
+/// rejects it before dispatch.
+#[must_use]
+pub fn action_may_have_effect(action: &str) -> bool {
+    !action_is_read_only(action)
+}
+
+/// Actions split by whether they can change state in the app.
+///
+/// Returns `(read_only, state_changing)` with both lists in [`ALL_ACTIONS`]
+/// order, so a batch can be summarized deterministically.
+#[must_use]
+pub fn partition_actions<'a>(actions: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str>) {
+    let mut read_only = Vec::new();
+    let mut state_changing = Vec::new();
+    for action in actions {
+        if action_is_read_only(action) {
+            read_only.push(*action);
+        } else {
+            state_changing.push(*action);
+        }
+    }
+    (read_only, state_changing)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod action_effect_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_actions_never_leave_an_effect() {
+        for action in ["display", "status"] {
+            assert!(action_is_read_only(action));
+            assert!(!action_may_have_effect(action));
+        }
+    }
+
+    #[test]
+    fn every_state_changing_action_is_treated_as_effectful() {
+        for action in ALL_ACTIONS {
+            assert_eq!(
+                action_may_have_effect(action),
+                !matches!(*action, "display" | "status"),
+                "unexpected classification for {action}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrecognized_action_fails_closed_as_effectful() {
+        assert!(!action_is_read_only("rotate"));
+        assert!(action_may_have_effect("rotate"));
+        assert!(!action_is_read_only(""));
+    }
+
+    #[test]
+    fn partition_preserves_input_order_in_both_groups() {
+        let actions = ["status", "connect", "display", "rename", "remove"];
+        let (read_only, state_changing) = partition_actions(&actions);
+        assert_eq!(read_only, vec!["status", "display"]);
+        assert_eq!(state_changing, vec!["connect", "rename", "remove"]);
+        assert_eq!(read_only.len() + state_changing.len(), actions.len());
+    }
+}
+
 fn normalize_item(
     item: &Value,
     hosted: &mut Vec<HostedTarget>,

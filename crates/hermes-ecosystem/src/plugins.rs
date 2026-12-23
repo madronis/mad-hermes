@@ -460,7 +460,7 @@ impl PluginCatalogClaims {
 /// A listing asks once per pinned repository link; probing a map built once per document keeps
 /// that from re-parsing the catalog for every record. Entries are indexed by normalized
 /// repository plus subdirectory with the first entry winning, and an entry whose name is
-/// malformed or whose repository is empty claims nothing.
+/// malformed, repository is empty, or reviewed pin is not a commit claims nothing.
 #[derive(Debug, Clone)]
 pub struct PluginCatalogDocument {
     entries: Vec<PluginCatalogEntry>,
@@ -468,14 +468,20 @@ pub struct PluginCatalogDocument {
     by_name: BTreeMap<String, usize>,
 }
 
+fn is_commit_sha(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 impl PluginCatalogDocument {
     /// Build one catalog document and its same-source index.
     #[must_use]
-    pub fn new(entries: Vec<PluginCatalogEntry>) -> Self {
+    pub fn new(mut entries: Vec<PluginCatalogEntry>) -> Self {
         let mut same_source_index = BTreeMap::new();
         let mut by_name = BTreeMap::new();
-        for (index, entry) in entries.iter().enumerate() {
+        for (index, entry) in entries.iter_mut().enumerate() {
+            entry.sha.make_ascii_lowercase();
             if entry.repo.is_empty()
+                || !is_commit_sha(entry.sha.as_str())
                 || validate_plugin_catalog_entry_name(entry.name.as_str()).is_err()
             {
                 continue;
@@ -690,39 +696,41 @@ fn stored_catalog_name(record: &PluginInstallRecord) -> Option<&str> {
 ///
 /// True when the checked-out commit is that pin, or when `pin` is an annotated tag object whose
 /// commit was checked out (`sha` records the peeled commit, `pin` the tag object the installer
-/// verified). An empty pin never matches.
+/// verified). Every identity must be a canonical 40-character hexadecimal object ID.
 #[must_use]
 pub fn at_catalog_pin(sha: &str, pin: &str, entry_pin: &str) -> bool {
-    !entry_pin.is_empty()
-        && (sha.eq_ignore_ascii_case(entry_pin) || pin.eq_ignore_ascii_case(entry_pin))
+    is_commit_sha(entry_pin)
+        && ((is_commit_sha(sha) && sha.eq_ignore_ascii_case(entry_pin))
+            || (is_commit_sha(pin) && pin.eq_ignore_ascii_case(entry_pin)))
 }
 
 fn revision_is_at_pin(revision: &str, entry_pin: &str, peeled_entry_pin: Option<&str>) -> bool {
-    if entry_pin.is_empty() {
+    if !is_commit_sha(revision) || !is_commit_sha(entry_pin) {
         return false;
     }
     at_catalog_pin(revision, "", entry_pin)
-        || peeled_entry_pin.is_some_and(|peeled| revision.eq_ignore_ascii_case(peeled))
+        || peeled_entry_pin
+            .is_some_and(|peeled| is_commit_sha(peeled) && revision.eq_ignore_ascii_case(peeled))
 }
 
 /// The catalog block an install made through `entry` records.
 ///
 /// `sha` is the commit that is checked out and `pin` the reviewed pin it satisfies — the
 /// annotated-tag object for a tag pin, whose commit the caller peeled into `peeled_entry_pin` —
-/// or empty when the install was made off that pin. `None` when the entry has no name or the
-/// install has no revision, so a record never carries an empty identity.
+/// or empty when the install was made off that pin. `None` when the entry has no name, its pin is
+/// not a canonical object ID, or the install has no canonical revision.
 #[must_use]
 pub fn catalog_block_for_install(
     entry: &PluginCatalogEntry,
     revision: &str,
     peeled_entry_pin: Option<&str>,
 ) -> Option<PluginCatalogBlock> {
-    if entry.name.is_empty() || revision.is_empty() {
+    if entry.name.is_empty() || !is_commit_sha(entry.sha.as_str()) || !is_commit_sha(revision) {
         return None;
     }
     let sha = revision.to_ascii_lowercase();
     let pin = if revision_is_at_pin(&sha, entry.sha.as_str(), peeled_entry_pin) {
-        entry.sha.clone()
+        entry.sha.to_ascii_lowercase()
     } else {
         String::new()
     };
@@ -780,7 +788,7 @@ pub fn same_source_link(
 ) -> Option<PluginCatalogBlock> {
     let source = record.source.as_str();
     let sha = record.revision.to_ascii_lowercase();
-    if source.is_empty() || sha.is_empty() || !record.pinned {
+    if source.is_empty() || !is_commit_sha(&sha) || !record.pinned {
         return None;
     }
     let entry = catalog.document().same_source(source)?;
@@ -789,11 +797,15 @@ pub fn same_source_link(
     if owned_elsewhere {
         return None;
     }
-    let reviewed = record.reviewed_pin.as_deref().unwrap_or("");
+    let reviewed = record
+        .reviewed_pin
+        .as_deref()
+        .filter(|candidate| is_commit_sha(candidate))
+        .unwrap_or("");
     let pin = if at_catalog_pin(&sha, reviewed, entry.sha.as_str()) {
         entry.sha.clone()
     } else {
-        reviewed.to_owned()
+        reviewed.to_ascii_lowercase()
     };
     let (repo, _subdir) = split_plugin_source(source);
     Some(PluginCatalogBlock {
@@ -833,9 +845,10 @@ pub fn recorded_catalog_name(
 ///
 /// A catalog install the user pinned to a commit of their choosing (`pinned` with an empty
 /// catalog pin) is held until an explicit `update <name>`: unattended paths would otherwise
-/// silently undo a deliberate rollback. A pinned repository link that predates installs
-/// recording the link is judged by the block adoption gives it, so it is held unless it is at
-/// the reviewed pin. Unpinned installs are never held.
+/// silently undo a deliberate rollback. A malformed or mutable catalog pin is also held. A
+/// pinned repository link that predates installs recording the link is judged by the block
+/// adoption gives it, so it is held unless it is at the reviewed pin. Unpinned installs are
+/// never held.
 #[must_use]
 pub fn held_with_ref(
     record: &PluginInstallRecord,
@@ -846,16 +859,16 @@ pub fn held_with_ref(
         return false;
     }
     if let Some(block) = &record.catalog {
-        return block.pin.is_empty();
+        return !is_commit_sha(&block.pin);
     }
     if record
         .catalog_name
         .as_deref()
         .is_some_and(|name| !name.is_empty())
     {
-        return false;
+        return !is_commit_sha(&record.revision);
     }
-    same_source_link(None, record, catalog, claims).is_some_and(|link| link.pin.is_empty())
+    same_source_link(None, record, catalog, claims).is_some_and(|link| !is_commit_sha(&link.pin))
 }
 
 /// Which catalog links a provenance read answers for.
@@ -877,8 +890,9 @@ pub enum PluginCatalogLinkMode {
 ///
 /// Reads only the installer-owned record; a repository that ships its own catalog file must not
 /// render as a reviewed catalog install. A record that predates the nested block and carries the
-/// older top-level fields yields the block the migration stores, without touching the record.
-/// `mode` decides whether a pinned repository link also answers for its entry.
+/// older top-level fields yields the block the migration stores, without touching the record,
+/// provided its revision is a commit. `mode` decides whether a pinned repository link also
+/// answers for its entry.
 #[must_use]
 pub fn read_catalog_provenance(
     owner: &str,
@@ -902,7 +916,7 @@ pub fn read_catalog_provenance(
         .as_deref()
         .filter(|name| !name.is_empty())
     {
-        return Some(legacy_catalog_block(record, name));
+        return legacy_catalog_block(record, name);
     }
     match mode {
         PluginCatalogLinkMode::StoredOnly => None,
@@ -912,29 +926,33 @@ pub fn read_catalog_provenance(
     }
 }
 
-fn legacy_catalog_block(record: &PluginInstallRecord, name: &str) -> PluginCatalogBlock {
+fn legacy_catalog_block(record: &PluginInstallRecord, name: &str) -> Option<PluginCatalogBlock> {
     let sha = record.revision.to_ascii_lowercase();
+    if !is_commit_sha(&sha) {
+        return None;
+    }
     let (repo, _subdir) = split_plugin_source(record.source.as_str());
     let tier = match record.catalog_tier.as_deref() {
         Some(tier) if !tier.is_empty() => tier.to_owned(),
         _ => "community".to_owned(),
     };
-    PluginCatalogBlock {
+    Some(PluginCatalogBlock {
         name: name.to_owned(),
         repo: repo.to_owned(),
         tier,
         pin: sha.clone(),
         sha,
-    }
+    })
 }
 
 /// The block a read-time migration may store for `current`, or `None` when it must not write.
 ///
 /// `expected` is the record the caller read before it resolved `block`; a reinstall can replace
 /// the record in between, so the identity resolved for the predecessor is never grafted onto a
-/// different source, revision or pin state. A record that already carries a catalog block keeps
-/// it: if that block names the same entry it is returned (a reader that lost the adoption race
-/// answers with what the winner stored), and a different entry declines the migration.
+/// different source, revision or pin state. A candidate or stored block without a commit, or with
+/// a non-commit pin, is never persisted. A record that already carries a valid catalog block
+/// keeps it: if that block names the same entry it is returned (a reader that lost the adoption
+/// race answers with what the winner stored), and a different entry declines the migration.
 #[must_use]
 pub fn catalog_migration_block(
     expected: &PluginInstallRecord,
@@ -942,6 +960,8 @@ pub fn catalog_migration_block(
     block: &PluginCatalogBlock,
 ) -> Option<PluginCatalogBlock> {
     if block.name.is_empty()
+        || !is_commit_sha(&block.sha)
+        || (!block.pin.is_empty() && !is_commit_sha(&block.pin))
         || current.source != expected.source
         || current.revision != expected.revision
         || current.pinned != expected.pinned
@@ -949,7 +969,13 @@ pub fn catalog_migration_block(
         return None;
     }
     match &current.catalog {
-        Some(stored) if stored.name == block.name => Some(stored.clone()),
+        Some(stored)
+            if stored.name == block.name
+                && is_commit_sha(&stored.sha)
+                && (stored.pin.is_empty() || is_commit_sha(&stored.pin)) =>
+        {
+            Some(stored.clone())
+        }
         Some(_) => None,
         None => Some(block.clone()),
     }
@@ -958,10 +984,13 @@ pub fn catalog_migration_block(
 /// Whether the catalog card offers `entry`'s reviewed pin to this install.
 ///
 /// False for an install that already satisfies the pin (including an annotated tag whose commit
-/// was checked out) and for a block without an installed commit.
+/// was checked out), for a block without an installed commit, and whenever either revision is not
+/// a commit.
 #[must_use]
 pub fn catalog_update_available(block: &PluginCatalogBlock, entry: &PluginCatalogEntry) -> bool {
-    !block.sha.is_empty() && !at_catalog_pin(&block.sha, &block.pin, entry.sha.as_str())
+    is_commit_sha(&block.sha)
+        && is_commit_sha(entry.sha.as_str())
+        && !at_catalog_pin(&block.sha, &block.pin, entry.sha.as_str())
 }
 
 /// Maximum allowed size of one hosted plugin locale catalog file (256 KiB).
@@ -1362,6 +1391,22 @@ pub fn hosted_ctx_call_is_served(method: &str, phase: HostedPluginLoadPhase) -> 
     match phase {
         HostedPluginLoadPhase::Current => true,
         HostedPluginLoadPhase::Retiring => !hosted_ctx_method_is_registration(method),
+    }
+}
+
+/// Map a hosted load phase to the plugin SDK v2 activation state it implies.
+///
+/// A current load is an active SDK activation; a load that is only running its
+/// cleanup has entered the SDK host's retiring state, where late registrations are
+/// refused but the hosted cleanup context keeps working until its last cleanup
+/// returns.
+#[must_use]
+pub fn hosted_sdk_activation_state(
+    phase: HostedPluginLoadPhase,
+) -> crate::plugin_sdk::ActivationState {
+    match phase {
+        HostedPluginLoadPhase::Current => crate::plugin_sdk::ActivationState::Active,
+        HostedPluginLoadPhase::Retiring => crate::plugin_sdk::ActivationState::Retiring,
     }
 }
 

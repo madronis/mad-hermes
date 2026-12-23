@@ -1,12 +1,14 @@
 //! Provider construction and auxiliary-model routing.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use hermes_core::config::{FallbackProviderConfig, validate_fallbacks};
-use hermes_core::{AuxiliaryRouteConfig, HermesConfig, HermesError, HermesResult, SecretScope};
+use hermes_core::{
+    AuxiliaryRouteConfig, HermesConfig, HermesError, HermesResult, SecretScope, TokenUsage,
+};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
@@ -16,7 +18,10 @@ use crate::failure::ProviderFailureClass;
 use crate::openai::OpenAiCompatibleProvider;
 use crate::pool::{CredentialPool, RetryConfig, is_retryable_status};
 use crate::responses::OpenAiResponsesProvider;
-use crate::types::{ChatRequest, ChatResponse, ChunkSender, LlmProvider, ProviderCompletion};
+use crate::types::{
+    ChatRequest, ChatResponse, ChunkSender, LlmProvider, ProviderCompletion, StreamChunk,
+    StreamUsageLedger, has_stream_usage_counts,
+};
 
 const STREAM_FORWARD_CAPACITY: usize = 64;
 
@@ -62,6 +67,10 @@ pub struct FallbackProvider {
     fallbacks: Vec<FallbackEntry>,
     cooldown: Duration,
     cooldowns: Mutex<Vec<Option<Instant>>>,
+    /// Usage of attempts that reported a metered trailer but never returned a
+    /// response, booked once so an interrupted stream's tokens are not lost.
+    stream_usage: Arc<StreamUsageLedger>,
+    next_usage_attempt: AtomicU64,
 }
 
 impl FallbackProvider {
@@ -72,6 +81,8 @@ impl FallbackProvider {
             cooldowns: Mutex::new(vec![None; fallbacks.len().saturating_add(1)]),
             fallbacks,
             cooldown: DEFAULT_FALLBACK_COOLDOWN,
+            stream_usage: Arc::new(StreamUsageLedger::new()),
+            next_usage_attempt: AtomicU64::new(0),
         }
     }
 
@@ -80,6 +91,20 @@ impl FallbackProvider {
     pub fn with_cooldown(mut self, cooldown: Duration) -> Self {
         self.cooldown = cooldown;
         self
+    }
+
+    /// Return the cumulative usage booked for failed or interrupted streams.
+    #[must_use]
+    pub fn booked_stream_usage(&self) -> TokenUsage {
+        self.stream_usage.booked_total()
+    }
+
+    /// Book one attempt's metered trailer exactly once.
+    fn book_stream_usage(&self, usage: TokenUsage) {
+        let attempt = self.next_usage_attempt.fetch_add(1, Ordering::Relaxed);
+        if self.stream_usage.hold(attempt, usage) {
+            let _ = self.stream_usage.book();
+        }
     }
 
     async fn complete_inner(
@@ -120,16 +145,23 @@ impl FallbackProvider {
             } else {
                 candidate.complete_metadata(request, attempt_tx).await
             };
-            let emitted = match forwarder {
+            let (emitted, attempt_usage) = match forwarder {
                 Some(fwd) => fwd.finish().await,
-                None => false,
+                None => (false, None),
             };
             match result {
                 Ok(response) => {
+                    // A returned response carries its own usage; the loop books it.
                     self.clear_failure(index);
                     return Ok(response);
                 }
                 Err(error) => {
+                    // A metered trailer that arrived before the failure is
+                    // billable: book it once before any retry or failover so an
+                    // interrupted stream never drops the provider's report.
+                    if let Some(usage) = attempt_usage {
+                        self.book_stream_usage(usage);
+                    }
                     check_not_cancelled(cancel.as_ref(), "during fallback attempt")?;
                     let missing_model = !emitted
                         && matches!(
@@ -222,6 +254,8 @@ impl FallbackProvider {
 struct StreamForwarder {
     inner_tx: ChunkSender,
     emitted: Arc<AtomicBool>,
+    /// Latest cumulative usage trailer forwarded by this attempt.
+    usage: Arc<Mutex<Option<TokenUsage>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -230,8 +264,21 @@ impl StreamForwarder {
         let (inner_tx, mut inner_rx) = mpsc::channel(STREAM_FORWARD_CAPACITY);
         let emitted = Arc::new(AtomicBool::new(false));
         let emitted_flag = Arc::clone(&emitted);
+        let usage = Arc::new(Mutex::new(None));
+        let usage_holder = Arc::clone(&usage);
         let task = tokio::spawn(async move {
             while let Some(chunk) = inner_rx.recv().await {
+                // Hold the latest cumulative report before sending, so a
+                // consumer that drops the chunk still leaves the attempt
+                // billable when the stream fails afterwards.
+                if let StreamChunk::Usage(reported) = &chunk
+                    && has_stream_usage_counts(reported)
+                {
+                    match usage_holder.lock() {
+                        Ok(mut held) => *held = Some(*reported),
+                        Err(poisoned) => *poisoned.into_inner() = Some(*reported),
+                    }
+                }
                 let sent = if let Some(rx) = cancel.as_mut() {
                     tokio::select! {
                         biased;
@@ -251,14 +298,19 @@ impl StreamForwarder {
         Self {
             inner_tx,
             emitted,
+            usage,
             task,
         }
     }
 
-    async fn finish(self) -> bool {
+    async fn finish(self) -> (bool, Option<TokenUsage>) {
         drop(self.inner_tx);
         let _ = self.task.await;
-        self.emitted.load(Ordering::Acquire)
+        let usage = match self.usage.lock() {
+            Ok(held) => *held,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        (self.emitted.load(Ordering::Acquire), usage)
     }
 }
 
@@ -498,6 +550,112 @@ impl PrivateProviderPolicy {
     }
 }
 
+/// Snapshot of which providers may currently be routed to.
+///
+/// `unrestricted` keeps every configured provider usable (the default). A
+/// restricted snapshot names the enabled providers; matching is done against
+/// the canonical provider identity, so trimming and case never hide a change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderEnablement {
+    enabled: Option<BTreeSet<String>>,
+}
+
+impl ProviderEnablement {
+    /// Every configured provider is enabled.
+    #[must_use]
+    pub fn unrestricted() -> Self {
+        Self::default()
+    }
+
+    /// Only the named providers are enabled.
+    #[must_use]
+    pub fn only<I, S>(providers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self {
+            enabled: Some(
+                providers
+                    .into_iter()
+                    .map(|provider| canonical_provider_name(provider.as_ref()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Return whether `provider` is enabled in this snapshot.
+    #[must_use]
+    pub fn is_enabled(&self, provider: &str) -> bool {
+        let provider = canonical_provider_name(provider);
+        match &self.enabled {
+            None => true,
+            Some(enabled) => enabled.contains(&provider),
+        }
+    }
+
+    /// Return whether this snapshot imposes no restriction.
+    #[must_use]
+    pub fn is_unrestricted(&self) -> bool {
+        self.enabled.is_none()
+    }
+}
+
+/// Cached provider-enablement answers that revalidate before every use.
+///
+/// A cached hit (a provider that was enabled) and a cached miss (a provider
+/// that was disabled) are both served only for the snapshot they were
+/// computed from. When the snapshot changes — a provider got enabled or
+/// disabled — every answer is dropped before the lookup is answered, so the
+/// change takes effect on the very next request.
+#[derive(Debug, Default)]
+pub struct ProviderEnablementCache {
+    inner: Mutex<ProviderEnablementCacheInner>,
+}
+
+#[derive(Debug, Default)]
+struct ProviderEnablementCacheInner {
+    snapshot: ProviderEnablement,
+    answers: BTreeMap<String, bool>,
+}
+
+impl ProviderEnablementCache {
+    /// Construct an empty cache seeded with the unrestricted snapshot.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Answer whether `provider` is enabled, revalidating `snapshot` first.
+    pub fn is_enabled(&self, provider: &str, snapshot: &ProviderEnablement) -> bool {
+        let provider = canonical_provider_name(provider);
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if inner.snapshot != *snapshot {
+            inner.snapshot = snapshot.clone();
+            // A hit and a miss are both stale now: never answer from them.
+            inner.answers.clear();
+        }
+        if let Some(answer) = inner.answers.get(&provider) {
+            return *answer;
+        }
+        let answer = snapshot.is_enabled(&provider);
+        inner.answers.insert(provider, answer);
+        answer
+    }
+
+    /// Return the number of cached answers (observability and tests).
+    #[must_use]
+    pub fn cached_answers(&self) -> usize {
+        match self.inner.lock() {
+            Ok(guard) => guard.answers.len(),
+            Err(poisoned) => poisoned.into_inner().answers.len(),
+        }
+    }
+}
+
 /// Owns the primary provider and resolves per-task provider/model overrides.
 pub struct ProviderRouter {
     primary: Arc<dyn LlmProvider>,
@@ -510,6 +668,10 @@ pub struct ProviderRouter {
     auxiliary: BTreeMap<String, AuxiliaryRouteConfig>,
     secrets: SecretScope,
     private_policy: PrivateProviderPolicy,
+    /// Current enablement snapshot; replaced by [`ProviderRouter::set_provider_enablement`].
+    enablement: Mutex<ProviderEnablement>,
+    /// Answers gated by the snapshot above, revalidated before every use.
+    enablement_cache: ProviderEnablementCache,
 }
 
 impl ProviderRouter {
@@ -563,7 +725,34 @@ impl ProviderRouter {
             auxiliary: cfg.auxiliary.clone(),
             secrets: secrets.clone(),
             private_policy,
+            enablement: Mutex::new(ProviderEnablement::unrestricted()),
+            enablement_cache: ProviderEnablementCache::new(),
         })
+    }
+
+    /// Replace the enabled-provider snapshot.
+    ///
+    /// The next lookup rechecks the snapshot before answering, so a newly
+    /// enabled or disabled provider takes effect immediately rather than
+    /// after a cache expiry.
+    pub fn set_provider_enablement(&self, enablement: ProviderEnablement) {
+        match self.enablement.lock() {
+            Ok(mut current) => *current = enablement,
+            Err(poisoned) => *poisoned.into_inner() = enablement,
+        }
+    }
+
+    /// Return whether `provider` may currently be routed to.
+    ///
+    /// A cached hit and a cached miss are both revalidated against the current
+    /// enablement snapshot before they are served.
+    #[must_use]
+    pub fn provider_enabled(&self, provider: &str) -> bool {
+        let snapshot = match self.enablement.lock() {
+            Ok(current) => current.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        self.enablement_cache.is_enabled(provider, &snapshot)
     }
 
     /// Return the shared primary provider or configured fallback chain.
@@ -595,12 +784,20 @@ impl ProviderRouter {
     }
 
     /// Resolve a side task to `(provider, model)`, applying explicit overrides first.
+    ///
+    /// The resolved provider is rechecked against the current enablement
+    /// snapshot on every call (including a cached answer), so a route whose
+    /// provider was just disabled falls back to the primary route immediately.
     pub fn resolve_auxiliary(&self, task: AuxiliaryTask) -> (String, String) {
         let route = self.auxiliary_route(task);
         let provider = route
             .and_then(|route| route.provider.clone())
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| self.provider.clone());
+        let provider = canonical_provider_name(&provider);
+        if !self.provider_enabled(&provider) {
+            return (self.provider.clone(), self.model.clone());
+        }
         let model = route
             .and_then(|route| route.model.clone())
             .filter(|value| !value.trim().is_empty())
@@ -612,7 +809,7 @@ impl ProviderRouter {
                 }
             })
             .unwrap_or_else(|| self.model.clone());
-        (canonical_provider_name(&provider), model)
+        (provider, model)
     }
 
     /// Build the provider and model for an auxiliary task.
@@ -1232,6 +1429,49 @@ mod tests {
         }
     }
 
+    /// Streams one metered usage trailer and then succeeds or fails.
+    struct MeteredStreamProvider {
+        name: String,
+        usage: TokenUsage,
+        failure: Option<HermesError>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for MeteredStreamProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        async fn complete(
+            &self,
+            _req: &ChatRequest,
+            stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            if let Some(tx) = stream_tx {
+                let _ = tx.send(StreamChunk::Usage(self.usage)).await;
+            }
+            match &self.failure {
+                Some(error) => Err(clone_hermes_error(error)),
+                None => Ok(ChatResponse {
+                    message: Message::assistant("metered reply", None, Vec::new()),
+                    usage: self.usage,
+                    finish_reason: "stop".to_owned(),
+                    model: "metered-model".to_owned(),
+                }),
+            }
+        }
+    }
+
+    fn clone_hermes_error(error: &HermesError) -> HermesError {
+        match error {
+            HermesError::Provider(message) => HermesError::Provider(message.clone()),
+            HermesError::Protocol(message) => HermesError::Protocol(message.clone()),
+            HermesError::Cancelled(message) => HermesError::Cancelled(message.clone()),
+            HermesError::Timeout(message) => HermesError::Timeout(message.clone()),
+            other => HermesError::Provider(other.to_string()),
+        }
+    }
+
     fn response(text: &str) -> ChatResponse {
         ChatResponse {
             message: Message::assistant(text, None, Vec::new()),
@@ -1541,6 +1781,160 @@ mod tests {
         assert_eq!(provider.name(), "openrouter");
         assert_eq!(model, "small-model");
         assert!(!Arc::ptr_eq(&provider, &router.primary()));
+    }
+
+    #[test]
+    fn provider_enablement_cache_rechecks_before_serving_hits_or_misses() {
+        let cache = ProviderEnablementCache::new();
+        let only_openai = ProviderEnablement::only([" OpenAI "]);
+        assert!(cache.is_enabled("openai", &only_openai));
+        // Cached miss for a disabled provider.
+        assert!(!cache.is_enabled("anthropic", &only_openai));
+        assert_eq!(cache.cached_answers(), 2);
+
+        // Newly enabled: the cached miss must not be served.
+        let both = ProviderEnablement::only(["openai", "anthropic"]);
+        assert!(cache.is_enabled("anthropic", &both));
+        assert_eq!(cache.cached_answers(), 1);
+
+        // Newly disabled: the cached hit must not be served either.
+        let only_anthropic = ProviderEnablement::only(["anthropic"]);
+        assert!(!cache.is_enabled("openai", &only_anthropic));
+        assert!(cache.is_enabled("anthropic", &only_anthropic));
+
+        // An unrestricted snapshot enables everything again immediately.
+        assert!(cache.is_enabled("openai", &ProviderEnablement::unrestricted()));
+        assert!(ProviderEnablement::unrestricted().is_unrestricted());
+        assert!(!only_openai.is_unrestricted());
+        assert_eq!(
+            ProviderEnablement::only(["OpenRouter"]),
+            ProviderEnablement::only(["openrouter"])
+        );
+    }
+
+    #[test]
+    fn router_rechecks_enablement_before_serving_a_cached_route() {
+        let mut cfg = HermesConfig::default();
+        cfg.auxiliary.insert(
+            "title".to_owned(),
+            AuxiliaryRouteConfig {
+                provider: Some("openrouter".to_owned()),
+                model: Some("small-model".to_owned()),
+                ..AuxiliaryRouteConfig::default()
+            },
+        );
+        let router = ProviderRouter::from_config(&cfg, &SecretScope::in_memory(), false).unwrap();
+        let primary = router.primary_route();
+        assert_eq!(
+            router.resolve_auxiliary(AuxiliaryTask::TitleGeneration),
+            ("openrouter".to_owned(), "small-model".to_owned())
+        );
+
+        // Disabling the route's provider takes effect on the very next lookup:
+        // the cached hit must not be served.
+        router.set_provider_enablement(ProviderEnablement::only([primary.provider()]));
+        assert!(!router.provider_enabled("openrouter"));
+        assert_eq!(
+            router.resolve_auxiliary(AuxiliaryTask::TitleGeneration),
+            (primary.provider().to_owned(), cfg.model.clone())
+        );
+
+        // A cached miss is rechecked too: a newly enabled provider is usable again.
+        assert!(!router.provider_enabled("anthropic"));
+        router.set_provider_enablement(ProviderEnablement::only([
+            primary.provider(),
+            "anthropic",
+            "openrouter",
+        ]));
+        assert!(router.provider_enabled("anthropic"));
+        assert_eq!(
+            router.resolve_auxiliary(AuxiliaryTask::TitleGeneration),
+            ("openrouter".to_owned(), "small-model".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_stream_still_books_its_metered_usage_once() {
+        let usage = TokenUsage {
+            input_tokens: 13,
+            output_tokens: 7,
+            ..TokenUsage::default()
+        };
+        let chain = FallbackProvider::new(
+            Arc::new(MeteredStreamProvider {
+                name: "metered".to_owned(),
+                usage,
+                failure: Some(HermesError::Provider(
+                    "HTTP 503: upstream failed".to_owned(),
+                )),
+            }),
+            Vec::new(),
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let error = chain.complete(&request(), Some(tx)).await.unwrap_err();
+        assert!(matches!(error, HermesError::Provider(_)), "{error}");
+
+        // The consumer saw the report, and the failed attempt booked it once.
+        let mut forwarded = None;
+        while let Ok(chunk) = rx.try_recv() {
+            if let StreamChunk::Usage(reported) = chunk {
+                forwarded = Some(reported);
+            }
+        }
+        assert_eq!(forwarded, Some(usage));
+        assert_eq!(chain.booked_stream_usage(), usage);
+        assert_eq!(chain.booked_stream_usage(), usage);
+    }
+
+    #[tokio::test]
+    async fn failed_stream_usage_keeps_booking_past_the_attempt_cap() {
+        let usage = TokenUsage {
+            input_tokens: 10,
+            ..TokenUsage::default()
+        };
+        let chain = FallbackProvider::new(
+            Arc::new(MeteredStreamProvider {
+                name: "metered".to_owned(),
+                usage,
+                failure: Some(HermesError::Provider("stream cut".to_owned())),
+            }),
+            Vec::new(),
+        );
+        for attempt in 0..140 {
+            let (tx, mut rx) = mpsc::channel(8);
+            let error = chain.complete(&request(), Some(tx)).await.unwrap_err();
+            assert!(
+                matches!(error, HermesError::Provider(_)),
+                "attempt {attempt}: {error}"
+            );
+            while rx.try_recv().is_ok() {}
+        }
+        // Booking drains each attempt, so the shared ledger keeps accumulating
+        // well past the 128-receipt held capacity.
+        assert_eq!(chain.booked_stream_usage().input_tokens, 140 * 10);
+        assert_eq!(chain.booked_stream_usage().output_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn completed_stream_usage_is_left_to_the_returned_response() {
+        let usage = TokenUsage {
+            input_tokens: 2,
+            output_tokens: 3,
+            ..TokenUsage::default()
+        };
+        let chain = FallbackProvider::new(
+            Arc::new(MeteredStreamProvider {
+                name: "metered".to_owned(),
+                usage,
+                failure: None,
+            }),
+            Vec::new(),
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        let response = chain.complete(&request(), Some(tx)).await.unwrap();
+        assert_eq!(response.usage, usage);
+        // A returned response carries its usage; the chain must not double-book.
+        assert_eq!(chain.booked_stream_usage(), TokenUsage::default());
     }
 
     #[test]

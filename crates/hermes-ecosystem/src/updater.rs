@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use hermes_core::profiles::ProfileStateCompatReport;
+use hermes_core::profiles::check_profile_state_compat;
 use hermes_core::{HermesError, HermesResult, ensure_private_dir};
 use hermes_security::{PathPolicy, Redactor, SsrfPolicy};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1054,6 +1056,17 @@ pub fn current_release_target() -> String {
         "windows" => format!("{arch}-pc-windows-msvc"),
         other => format!("{arch}-{other}"),
     }
+}
+
+/// Run the fail-closed saved-state profile preflight for one Hermes root
+/// before an update is applied.
+///
+/// Dangling profile symlinks hold no saved state, so the scan skips them and
+/// exposes their warnings separately; symlink loops, unreadable entries, and
+/// non-directory targets keep the report incompatible.
+#[must_use]
+pub fn check_update_profile_state_compat(home_root: &Path) -> ProfileStateCompatReport {
+    check_profile_state_compat(home_root)
 }
 
 impl UpdateChecker {

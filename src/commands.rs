@@ -60,8 +60,9 @@ use crate::output::{
 use crate::{
     BackupCommand, ChatArguments, CheckpointsCommand, Cli, Command, ConfigCommand, CronCommand,
     GatewayCommand, ImportCommand, ImportSessionsArguments, McpAddArguments, McpCommand,
-    MemoryCommand, ModelCommand, PairingCommand, ProfileCommand, SessionExportFormat,
-    SessionsCommand, SkillsCommand, ThemeCommand, ToolsCommand, commands_extra, doctor,
+    MemoryCommand, MigrateCommand, ModelCommand, PairingCommand, ProfileCommand,
+    SessionExportFormat, SessionsCommand, SkillsCommand, ThemeCommand, ToolsCommand,
+    commands_extra, doctor,
 };
 
 /// Maximum Unicode scalar values accepted for `sessions fork --title`.
@@ -175,6 +176,7 @@ pub(crate) async fn execute(cli: &Cli, output: &mut dyn Write) -> HermesResult<(
         Some(Command::Doctor) => doctor::execute(cli, &mut printer),
         Some(Command::Status) => run_status(cli, &mut printer),
         Some(Command::Backup(command)) => run_backup(cli, command, &mut printer),
+        Some(Command::Migrate(command)) => run_migrate(cli, command, &mut printer),
         Some(Command::Setup) => run_setup(cli, &mut printer),
         Some(Command::Theme(command)) => run_theme(cli, command, &mut printer),
         Some(Command::Version) => run_version(&mut printer),
@@ -565,6 +567,111 @@ fn run_config_loaded(
         }
         ConfigCommand::Path => Ok(()),
     }
+}
+
+/// Dispatch a `hermes migrate` subcommand.
+fn run_migrate(cli: &Cli, command: &MigrateCommand, printer: &mut Printer<'_>) -> HermesResult<()> {
+    match command {
+        MigrateCommand::Xai {
+            apply,
+            dry_run,
+            no_backup,
+        } => run_migrate_xai(cli, *apply, *dry_run, *no_backup, printer)
+            .map_err(|err| redact_cli_error(err, &SecretScope::in_memory())),
+    }
+}
+
+/// `hermes migrate xai`: diagnose and (with `--apply`) rewrite references to
+/// xAI models retired on May 15, 2026.
+fn run_migrate_xai(
+    cli: &Cli,
+    apply: bool,
+    dry_run: bool,
+    no_backup: bool,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
+    use hermes_core::{
+        MIGRATION_GUIDE_URL, RETIREMENT_DATE, apply_migration, find_retired_xai_refs_in_file,
+        format_issue,
+    };
+
+    let home = resolve_home(cli)?;
+    let config_path = home.config_file();
+    let issues = find_retired_xai_refs_in_file(&config_path)?;
+    let rewriting = apply && !dry_run;
+    let result = if rewriting {
+        Some(apply_migration(&config_path, &issues, !no_backup)?)
+    } else {
+        None
+    };
+
+    if printer.json {
+        let payload = json!({
+            "migration": "xai",
+            "retirement_date": RETIREMENT_DATE,
+            "migration_guide": MIGRATION_GUIDE_URL,
+            "config_path": config_path.display().to_string(),
+            "issues": issues.iter().map(|issue| json!({
+                "path": issue.config_path,
+                "current_model": issue.current_model,
+                "replacement": issue.replacement,
+                "reasoning_effort": issue.reasoning_effort,
+            })).collect::<Vec<_>>(),
+            "rewriting": rewriting,
+            "config_changed": result.as_ref().is_some_and(|outcome| outcome.config_changed),
+            "notes": result.as_ref().map_or_else(Vec::new, |outcome| outcome.notes.clone()),
+            "backup_path": result.as_ref().and_then(|outcome| outcome.backup_path.clone()),
+            "issues_resolved": result
+                .as_ref()
+                .map_or(0, |outcome| outcome.issues_resolved.len()),
+        });
+        return printer.value(&payload);
+    }
+
+    printer.line(&format!(
+        "xAI model retirement migration ({RETIREMENT_DATE})"
+    ))?;
+    if issues.is_empty() {
+        printer.line("No retired xAI models in config — nothing to migrate.")?;
+        return Ok(());
+    }
+    printer.line(&format!(
+        "Found {} retired xAI model reference(s):",
+        issues.len()
+    ))?;
+    for issue in &issues {
+        printer.line(&format!("- {}", format_issue(issue)))?;
+    }
+    printer.line(&format!("Migration guide: {MIGRATION_GUIDE_URL}"))?;
+    if !rewriting {
+        printer.line("Dry-run mode — no changes written.")?;
+        printer.line(&format!(
+            "Re-run with `hermes migrate xai --apply` to rewrite {} in-place \
+             (backup created automatically).",
+            config_path.display()
+        ))?;
+        return Ok(());
+    }
+    let result = result.as_ref();
+    for note in result.map_or_else(Vec::new, |outcome| outcome.notes.clone()) {
+        printer.line(&format!("Left as-is: {note}"))?;
+    }
+    let Some(outcome) = result else {
+        return Ok(());
+    };
+    if !outcome.config_changed {
+        printer.line("No changes written.")?;
+        return Ok(());
+    }
+    if let Some(backup) = outcome.backup_path.as_ref() {
+        printer.line(&format!("Backup: {}", backup.display()))?;
+    }
+    printer.line(&format!(
+        "Updated {} slot(s) in {}.",
+        outcome.issues_resolved.len(),
+        outcome.file_path.display()
+    ))?;
+    printer.line("Run `hermes doctor` to confirm no retired xAI models remain.")
 }
 
 async fn run_sessions(
@@ -3901,6 +4008,12 @@ fn resolve_gateway_listen_config(
     Ok(config)
 }
 
+/// The turn registry every served gateway surface shares: fresh turns hold
+/// behind the session's in-flight compression lease in `store`.
+fn gateway_turn_controls(store: &Arc<StateStore>) -> Arc<TurnControls> {
+    Arc::new(TurnControls::with_store_compression_hold(Arc::clone(store)))
+}
+
 async fn serve_gateway_loaded(
     cli: &Cli,
     bind: Option<&str>,
@@ -3940,7 +4053,7 @@ async fn serve_gateway_loaded(
     );
     let (pairing_secret, pairing) = resolve_gateway_pairing(environment)?;
     let coordinator = Arc::new(SessionTurnCoordinator::new());
-    let controls = Arc::new(TurnControls::default());
+    let controls = gateway_turn_controls(&runtime.store);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let telegram_poller = build_gateway_telegram_poller(
         environment,
@@ -4025,6 +4138,7 @@ async fn serve_gateway_loaded(
         &config,
         web_dist_dir.as_deref(),
         &environment.secrets,
+        &effective_config.mcp_servers,
     )?;
     let hermes_home = Some(environment.home.root().to_path_buf());
     let server_task = spawn_gateway_server(state, hermes_home, shutdown_rx, a2a, native_loops);
@@ -4205,11 +4319,12 @@ async fn wait_for_platform_pump_shutdown(shutdown: &mut tokio::sync::watch::Rece
     }
 }
 
-fn print_gateway_startup_banner(
+pub(crate) fn print_gateway_startup_banner(
     printer: &mut Printer<'_>,
     config: &hermes_core::GatewayConfig,
     web_dist_dir: Option<&std::path::Path>,
     secrets: &SecretScope,
+    mcp_servers: &BTreeMap<String, hermes_core::McpServerConfig>,
 ) -> HermesResult<()> {
     if printer.json {
         return Ok(());
@@ -4221,13 +4336,24 @@ fn print_gateway_startup_banner(
             scrub_cli_text(&dir.display().to_string(), secrets, true),
             safe_bind,
             config.port
-        ))
+        ))?;
     } else {
         printer.line(&format!(
             "Starting Hermes gateway on {}:{}; press Ctrl+C to stop.",
             safe_bind, config.port
-        ))
+        ))?;
     }
+    // The gateway process connects these servers; this client never does, so
+    // the banner reports the configured connection state instead of probing a
+    // connection that cannot exist here. Every line is secret-scrubbed again
+    // on the way out, even though the summary already omits credentials.
+    for line in hermes_tools::mcp::gateway_mcp_banner_lines(
+        mcp_servers,
+        hermes_tools::mcp::MCP_BANNER_MAX_ENTRIES,
+    ) {
+        printer.line(&scrub_cli_text(&line, secrets, true))?;
+    }
+    Ok(())
 }
 
 /// Resolve the first shutdown signal: Ctrl+C, or `SIGTERM` where supported.
@@ -4597,6 +4723,7 @@ async fn run_acp_loaded(cli: &Cli, environment: &Environment) -> HermesResult<()
         reader,
         writer,
         runtime.agent,
+        runtime.store,
         Some(Arc::clone(&environment.secrets)),
     )
     .await
@@ -5453,6 +5580,15 @@ mod gateway_supervision_tests {
         })
     }
 
+    #[test]
+    fn served_gateway_turn_controls_arm_the_compression_hold() {
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let controls = gateway_turn_controls(&store);
+        assert!(controls.compression_hold_gate().is_some());
+        // The gate reads the very store the gateway serves.
+        assert_eq!(Arc::strong_count(&store), 2);
+    }
+
     #[tokio::test]
     async fn clean_shutdown_signal_with_cooperative_tasks_returns_ok() {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5881,6 +6017,156 @@ mod cli_parity_tests {
             Cli::try_parse_from(["hermes", "sessions", "export", "sess-1", "--format", "yaml"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cli_parses_migrate_xai_modes_and_rejects_conflicting_flags() {
+        let default = Cli::try_parse_from(["hermes", "migrate", "xai"]).unwrap();
+        let Some(Command::Migrate(MigrateCommand::Xai {
+            apply,
+            dry_run,
+            no_backup,
+        })) = default.command
+        else {
+            panic!("migrate xai must parse");
+        };
+        assert!(!apply && !dry_run && !no_backup);
+
+        let applied =
+            Cli::try_parse_from(["hermes", "migrate", "xai", "--apply", "--no-backup"]).unwrap();
+        let Some(Command::Migrate(MigrateCommand::Xai {
+            apply,
+            dry_run,
+            no_backup,
+        })) = applied.command
+        else {
+            panic!("migrate xai --apply must parse");
+        };
+        assert!(apply && !dry_run && no_backup);
+
+        let explicit_dry_run =
+            Cli::try_parse_from(["hermes", "migrate", "xai", "--dry-run"]).unwrap();
+        let Some(Command::Migrate(MigrateCommand::Xai { dry_run, .. })) = explicit_dry_run.command
+        else {
+            panic!("migrate xai --dry-run must parse");
+        };
+        assert!(dry_run);
+
+        // `--dry-run` and `--apply` are mutually exclusive.
+        assert!(Cli::try_parse_from(["hermes", "migrate", "xai", "--apply", "--dry-run"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn migrate_xai_dry_run_reports_and_apply_rewrites_with_backup() {
+        let (dir, home, _store) = seed_test_profile();
+        let config_path = home.config_file();
+        let original = "provider: xai\nmodel: grok-3\nauxiliary:\n  vision:\n    model: grok-4-fast-non-reasoning\n";
+        std::fs::write(&config_path, original).unwrap();
+
+        // Dry run: the plan is printed and the file is untouched.
+        let dry_cli = test_cli(&dir, &["migrate", "xai"]);
+        let mut buf = Vec::new();
+        execute(&dry_cli, &mut buf).await.unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("Dry-run mode"), "{text}");
+        assert!(text.contains("model: 'grok-3'"), "{text}");
+        assert!(
+            text.contains("auxiliary.vision.model: 'grok-4-fast-non-reasoning'"),
+            "{text}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+
+        // Explicit --dry-run behaves the same.
+        let explicit_cli = test_cli(&dir, &["migrate", "xai", "--dry-run"]);
+        let mut buf = Vec::new();
+        execute(&explicit_cli, &mut buf).await.unwrap();
+        assert!(String::from_utf8(buf).unwrap().contains("Dry-run mode"));
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+
+        // Apply: both slots are rewritten, the non-reasoning variant gains
+        // reasoning_effort, and a backup holds the original bytes.
+        let apply_cli = test_cli(&dir, &["migrate", "xai", "--apply"]);
+        let mut buf = Vec::new();
+        execute(&apply_cli, &mut buf).await.unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("Updated 2 slot(s)"), "{text}");
+        assert!(text.contains("Backup: "), "{text}");
+        let rewritten = std::fs::read_to_string(&config_path).unwrap();
+        assert!(rewritten.contains("model: grok-4.3"), "{rewritten}");
+        assert!(rewritten.contains("reasoning_effort: none"), "{rewritten}");
+        let backup_dir = home.root().join("backups").join("config");
+        let backup = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.is_file())
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+
+        // A rerun finds nothing left to migrate.
+        let rerun_cli = test_cli(&dir, &["migrate", "xai", "--apply"]);
+        let mut buf = Vec::new();
+        execute(&rerun_cli, &mut buf).await.unwrap();
+        assert!(
+            String::from_utf8(buf)
+                .unwrap()
+                .contains("nothing to migrate"),
+            "expected nothing left to migrate"
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_xai_apply_without_backup_and_json_mode() {
+        let (dir, home, _store) = seed_test_profile();
+        let config_path = home.config_file();
+        std::fs::write(&config_path, "provider: grok\nmodel: grok-3\n").unwrap();
+
+        let apply_cli = test_cli(&dir, &["migrate", "xai", "--apply", "--no-backup"]);
+        let mut buf = Vec::new();
+        execute(&apply_cli, &mut buf).await.unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(!text.contains("Backup: "), "{text}");
+        assert!(
+            std::fs::read_to_string(&config_path)
+                .unwrap()
+                .contains("model: grok-4.3")
+        );
+        assert!(!home.root().join("backups").join("config").exists());
+
+        // JSON dry run reports the structured plan without rewriting.
+        std::fs::write(&config_path, "provider: grok\nmodel: grok-3\n").unwrap();
+        let json_cli = test_cli(&dir, &["--json", "migrate", "xai"]);
+        let mut buf = Vec::new();
+        execute(&json_cli, &mut buf).await.unwrap();
+        let report: Value = serde_json::from_str(&String::from_utf8(buf).unwrap()).unwrap();
+        assert_eq!(report["migration"], "xai");
+        assert_eq!(report["issues"][0]["path"], "model");
+        assert_eq!(report["issues"][0]["current_model"], "grok-3");
+        assert_eq!(report["issues"][0]["replacement"], "grok-4.3");
+        assert_eq!(report["rewriting"], false);
+        assert_eq!(report["config_changed"], false);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            "provider: grok\nmodel: grok-3\n"
+        );
+
+        // A config with no retired references reports that in each output mode.
+        std::fs::write(&config_path, "provider: openai\nmodel: gpt-4o\n").unwrap();
+        let cli = test_cli(&dir, &["migrate", "xai"]);
+        let mut buf = Vec::new();
+        execute(&cli, &mut buf).await.unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("nothing to migrate"), "{text}");
+
+        let json_cli = test_cli(&dir, &["--json", "migrate", "xai"]);
+        let mut buf = Vec::new();
+        execute(&json_cli, &mut buf).await.unwrap();
+        let report: Value = serde_json::from_str(&String::from_utf8(buf).unwrap()).unwrap();
+        assert_eq!(report["migration"], "xai");
+        assert!(report["issues"].as_array().is_some_and(Vec::is_empty));
+        assert_eq!(report["issues_resolved"], 0);
+        assert_eq!(report["rewriting"], false);
+        assert_eq!(report["config_changed"], false);
     }
 
     #[tokio::test]

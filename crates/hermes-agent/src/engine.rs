@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use hermes_core::types::ToolFailureStatus;
 use hermes_core::{
     AgentEvent, ApprovalAudience, ApprovalChoice, ApprovalMode, HermesConfig, HermesError,
-    HermesHome, HermesResult, Message, Role, STEER_DISPLAY_KIND, SecretScope, SessionId,
-    SessionMetadata, TerminalBackendKind, TokenUsage, ToolCall, truncate_head_tail,
+    HermesHome, HermesResult, INTERRUPTED_STREAM_DISPLAY_KIND, Message, Role, STEER_DISPLAY_KIND,
+    SecretScope, SessionId, SessionMetadata, TerminalBackendKind, TokenUsage, ToolCall,
+    truncate_head_tail,
 };
 use hermes_providers::MAX_PENDING_TOOL_CALLS;
 use hermes_providers::TurnFastRetryState;
@@ -28,7 +29,7 @@ use hermes_providers::diagnostics::{
 use hermes_providers::router::ProviderRoute;
 use hermes_providers::types::{
     ChatRequest, ChatResponse, CompletionMetadata, LlmProvider, MockProvider, ProviderCompletion,
-    StreamChunk, ToolDefinition,
+    StreamChunk, StreamUsageReceipt, ToolDefinition,
 };
 use hermes_security::approval::{PreapprovedEnableOutcome, PreapprovedRegistry, SkippedReport};
 use hermes_security::{
@@ -42,7 +43,10 @@ use hermes_skills::{
     LearningCurator, LearningNudgeConfig, SkillManager, build_user_message_injection,
     parse_slash_skill,
 };
-use hermes_storage::{StateStore, is_refused_ask_row};
+use hermes_storage::{
+    DEFAULT_COMPRESSION_LOCK_TTL_SECS, REFUSED_ASK_DISPLAY_KIND, StateStore, SteerEvidence,
+    is_refused_ask_row,
+};
 use hermes_terminal::{BackgroundProcessRegistry, ExecOutput, ExecRequest, TerminalBackend};
 use hermes_tools::deferred::TOOL_CALL_NAME;
 use hermes_tools::registry::ToolRegistry;
@@ -64,6 +68,10 @@ use crate::observer::{ActiveTurnObservation, TurnExit, TurnObserver};
 use crate::plan::{PlanMode, PlanModeInterceptor};
 use crate::prompt;
 use crate::trajectory::TrajectoryWriter;
+use crate::turn_retry_receipt::{RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog};
+use crate::usage_anchor::{
+    UsageAnchor, anchored_context_tokens, capture_usage_anchor, release_discarded_reply,
+};
 
 /// Default broadcast capacity for live [`AgentEvent`] subscribers.
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -130,6 +138,148 @@ impl SteerTicket {
     #[must_use]
     pub const fn is_held(&self) -> bool {
         self.held
+    }
+}
+
+/// Delivery fate recorded for one ticketed steering instruction a drain handed
+/// to the running turn.
+///
+/// The fate tracks the dispatch, not the drain: `Sent` is recorded when the
+/// drain's transcript row is staged, and only a dispatched model request or a
+/// returned response moves a ticket further.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerTicketFate {
+    /// Drained into the turn's transcript; no dispatched request has carried it yet.
+    Sent,
+    /// Carried by a dispatched request whose response has not returned.
+    ///
+    /// Reserved for transports that dispatch without a response boundary on the
+    /// same turn loop; it settles like [`SteerTicketFate::Sent`].
+    Unconfirmed,
+    /// A model response came back after a request carrying the instruction.
+    Answered,
+}
+
+impl SteerTicketFate {
+    /// The durable evidence this fate settles with.
+    #[must_use]
+    pub const fn evidence(self) -> SteerTicketState {
+        match self {
+            Self::Sent | Self::Unconfirmed => SteerTicketState::NeedsConfirmation,
+            Self::Answered => SteerTicketState::Consumed,
+        }
+    }
+}
+
+/// Reconciled delivery state of one ticketed steering instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerTicketState {
+    /// Still buffered, dropped unread, or staged in a row no request carried.
+    Pending,
+    /// A model response came back from a request carrying the instruction.
+    Consumed,
+    /// The instruction was sent and no response came back before the turn ended.
+    NeedsConfirmation,
+    /// The instruction was delivered with no evidence recorded.
+    Unknown,
+}
+
+/// One transcript row a steering drain became, staged until a dispatched model
+/// request carries it.
+///
+/// The row is recorded with the transcript message's durable identity so
+/// take-back still matches copies made before dispatch. Legacy steering texts
+/// the same drain carried are restorable to their original queues, and drained
+/// tickets are restorable unread, so an interrupted turn that ends before
+/// dispatch returns every correction exactly once with no duplicate row.
+#[derive(Debug, Clone)]
+struct UndispatchedSteerRow {
+    session_id: SessionId,
+    /// Durable identity of the transcript row the drain became.
+    message_uid: Option<String>,
+    /// Ticketed steers the drain carried.
+    tickets: Vec<SteerTicket>,
+    /// Legacy steering texts drained from the global fallback queue.
+    global_texts: Vec<String>,
+    /// Legacy steering texts drained from the session queue.
+    session_texts: Vec<String>,
+}
+
+/// One turn boundary's steering drain: legacy texts plus ticketed steers.
+#[derive(Debug, Clone, Default)]
+struct TurnSteerDrain {
+    /// Texts drained from the global fallback queue, in FIFO order.
+    global_texts: Vec<String>,
+    /// Texts drained from the session queue, in FIFO order.
+    session_texts: Vec<String>,
+    /// Ticketed steers drained (and marked read) for the session.
+    tickets: Vec<SteerTicket>,
+}
+
+impl TurnSteerDrain {
+    fn is_empty(&self) -> bool {
+        self.global_texts.is_empty() && self.session_texts.is_empty() && self.tickets.is_empty()
+    }
+
+    /// The joined transcript text this drain becomes, or `None` when empty.
+    fn joined(&self) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::new();
+        parts.extend(self.global_texts.iter().map(String::as_str));
+        parts.extend(self.session_texts.iter().map(String::as_str));
+        parts.extend(self.tickets.iter().map(SteerTicket::text));
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n\n"))
+        }
+    }
+}
+
+/// The line a client shows for a queued correction a turn reports interrupted
+/// with delivery evidence: it was steered into a turn that then stopped.
+///
+/// `None` without evidence and while the correction is still pending (it has
+/// not been taken by any turn yet). Nothing here invites a resend. The agent
+/// appends the notice to a failed turn's message; every line after the first is
+/// guidance, not error.
+#[must_use]
+pub fn steer_evidence_notice(evidence: Option<SteerTicketState>) -> Option<&'static str> {
+    match evidence? {
+        SteerTicketState::Consumed => Some(concat!(
+            "Queued correction steered into a turn that stopped. ",
+            "Read by the model before the stall (do not resend)."
+        )),
+        SteerTicketState::NeedsConfirmation => Some(concat!(
+            "Queued correction steered into a turn that stopped. ",
+            "Sent to the model but unanswered; do not resend. Check what changed first."
+        )),
+        SteerTicketState::Unknown => Some(concat!(
+            "Queued correction steered into a turn that stopped. ",
+            "Delivery could not be confirmed; check the result before resending."
+        )),
+        SteerTicketState::Pending => None,
+    }
+}
+
+/// The refusal detail an exact retry of a settled correction is refused with
+/// once the turn that took it ended interrupted: the reason stays
+/// `admission_started` and the detail names what its delivery reached.
+///
+/// `None` while the correction is still pending; rows with no evidence stay
+/// bare.
+#[must_use]
+pub fn interrupted_steer_refusal_detail(evidence: SteerTicketState) -> Option<&'static str> {
+    match evidence {
+        SteerTicketState::Consumed => {
+            Some("a model response came back after it before the turn ended; it will not run again")
+        }
+        SteerTicketState::NeedsConfirmation => Some(
+            "the turn ended before any model response to it; it will not run again, check what changed",
+        ),
+        SteerTicketState::Unknown => Some(
+            "the turn ended and its delivery could not be confirmed; it will not run again, check what changed",
+        ),
+        SteerTicketState::Pending => None,
     }
 }
 
@@ -256,6 +406,11 @@ pub struct TurnOutcome {
     pub compressed: bool,
     /// Snapshot captured before the first approved mutating tool, when configured.
     pub checkpoint: Option<CheckpointInfo>,
+    /// Retry episodes observed this turn, each closed exactly once.
+    ///
+    /// Receipts carry counts only and are bounded, so a hostile retry loop cannot
+    /// grow the turn result without limit.
+    pub retry_receipts: Vec<RetryReceipt>,
     /// Resolved workspace paths landed `write_file` / `patch_file` calls
     /// changed this turn (the landed-write ledger; failed edits record
     /// nothing).
@@ -284,6 +439,9 @@ struct TurnAnchor {
     storage_offset: usize,
     had_tool_activity: bool,
     resolved_notice: Option<&'static str>,
+    /// The settled steering evidence notice for a turn that ended interrupted
+    /// with a queued correction it never confirmed.
+    steer_notice: Option<&'static str>,
 }
 
 struct TurnAnchorSnapshot {
@@ -333,14 +491,20 @@ fn resolve_turn_anchor_index(messages: &[Message], snapshot: &TurnAnchorSnapshot
     })
 }
 
-/// Drop display-only refused-ask rows from a provider-bound transcript.
+/// Drop display-only rows from a provider-bound transcript.
 ///
 /// The turn transcript mirrors stored rows exactly, because compaction and
 /// tool-call repair compare against and rewrite the persisted transcript, so
-/// the exclusion is applied at the request boundary instead of at load time.
+/// exclusions are applied at the request boundary instead of at load time.
 fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
-    messages.retain(|message| !is_refused_ask_row(message));
+    messages.retain(|message| !is_refused_ask_row(message) && !is_interrupted_stream_row(message));
     messages
+}
+
+fn is_interrupted_stream_row(message: &Message) -> bool {
+    message.role == Role::Assistant
+        && message.display_kind.as_deref() == Some(INTERRUPTED_STREAM_DISPLAY_KIND)
+        && message.tool_calls.is_empty()
 }
 
 fn capture_failed_turn_notice(messages: &[Message], anchor: &mut TurnAnchor) {
@@ -366,11 +530,32 @@ fn captured_turn_failed_notice(turn_anchor: Option<&TurnAnchor>) -> Option<&'sta
     }
 }
 
-fn format_turn_failed_error(redacted: String, notice: Option<&str>) -> String {
-    match notice {
-        Some(notice) => format!("{redacted}\n{notice}"),
-        None => redacted,
+fn format_turn_failed_error(
+    redacted: String,
+    notice: Option<&str>,
+    steer_notice: Option<&str>,
+) -> String {
+    let mut message = redacted;
+    if let Some(notice) = notice {
+        message.push('\n');
+        message.push_str(notice);
     }
+    if let Some(steer_notice) = steer_notice {
+        message.push('\n');
+        message.push_str(steer_notice);
+    }
+    message
+}
+
+/// Terminal provider error text for an HTTP 200 refusal finish.
+const CONTENT_POLICY_REFUSAL_ERROR: &str =
+    "provider returned an HTTP 200 safety/content-policy refusal";
+
+/// Whether a provider error is the terminal content-policy refusal
+/// [`AIAgent::complete`] produces for a refusal finish. Such a request is
+/// final: it is never retried and its prompt never re-enters a model context.
+fn is_content_policy_refusal(error: &HermesError) -> bool {
+    matches!(error, HermesError::Provider(message) if message == CONTENT_POLICY_REFUSAL_ERROR)
 }
 
 /// Tracks active turns, session lifecycle state, and rejected approval audiences.
@@ -793,6 +978,14 @@ pub struct AgentInner {
     steer_queue: Mutex<HashMap<SessionId, Vec<String>>>,
     /// Backward-compatible global fallback steering queue.
     global_steers: Mutex<Vec<String>>,
+    /// Delivery fate per ticketed steer a drain handed to a running turn.
+    steer_ticket_fates: Mutex<HashMap<u64, (SessionId, SteerTicketFate)>>,
+    /// Settled `Consumed` delivery receipts per session, retained after a turn's
+    /// live fates are dropped so reconciliation still reports delivered tickets.
+    steer_consumed_tickets: Mutex<HashMap<SessionId, VecDeque<u64>>>,
+    /// Transcript rows a steering drain became that no dispatched request has
+    /// carried yet, in staging order.
+    steer_undispatched_rows: Mutex<Vec<UndispatchedSteerRow>>,
     /// Optional redacted trajectory writer.
     trajectory: Mutex<Option<TrajectoryWriter>>,
     /// Runtime-switchable provider model identifier.
@@ -822,6 +1015,39 @@ impl PlanModeGate {
             enabled: Arc::new(AtomicBool::new(initially_enabled)),
             interceptor: Arc::new(PlanModeInterceptor::new(enforced)),
         }
+    }
+}
+
+/// Process-wide sequence backing unique compression lease holder names, so
+/// every attempt claims the lease under an identity no other attempt — live or
+/// stalled — has ever used.
+static COMPRESSION_ATTEMPT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// RAII holder of one session's durable compression lease.
+///
+/// Dropping the guard releases the lease through the state store, on every
+/// exit path: a committed compaction, a failed one, and a cancelled one alike.
+/// A release that cannot run (a poisoned store lock) is left to the row's TTL,
+/// after which a successor reclaims it; a dropped guard must never panic or
+/// mask the outcome it unwinds.
+struct CompressionLeaseGuard {
+    store: Arc<StateStore>,
+    session_id: SessionId,
+    holder: String,
+}
+
+impl CompressionLeaseGuard {
+    /// The unique holder name this attempt claimed the lease under.
+    fn holder(&self) -> &str {
+        &self.holder
+    }
+}
+
+impl Drop for CompressionLeaseGuard {
+    fn drop(&mut self) {
+        let _released = self
+            .store
+            .release_compression_lock(&self.session_id, &self.holder);
     }
 }
 
@@ -962,6 +1188,9 @@ impl AIAgent {
                 steer_tickets: Mutex::new(HashMap::new()),
                 steer_queue: Mutex::new(HashMap::new()),
                 global_steers: Mutex::new(Vec::new()),
+                steer_ticket_fates: Mutex::new(HashMap::new()),
+                steer_consumed_tickets: Mutex::new(HashMap::new()),
+                steer_undispatched_rows: Mutex::new(Vec::new()),
                 trajectory: Mutex::new(trajectory),
                 model: RwLock::new(model),
             }),
@@ -1389,13 +1618,16 @@ impl AIAgent {
     /// Reuses the optional auxiliary compression provider (with deterministic
     /// fallback) and the configured `keep_recent_turns`. When the transcript
     /// has no older turns to compact, returns `compressed == false` without
-    /// rewriting storage or emitting [`AgentEvent::ContextCompressed`].
+    /// rewriting storage or emitting [`AgentEvent::ContextCompressed`]. The
+    /// attempt runs under the session's durable compression lease, claimed
+    /// before the summary is produced and released on every exit path.
     ///
     /// # Errors
     ///
     /// Returns [`HermesError::Conflict`] while a turn, delegated subagent,
-    /// rollback, or another compaction is active for `session_id`, or if the
-    /// transcript changes before the compare-and-swap commit;
+    /// rollback, or another compaction is active for `session_id`, when
+    /// another attempt already holds the session's compression lease, or if
+    /// the transcript changes before the compare-and-swap commit;
     /// [`HermesError::Cancelled`] when `cancel` is signalled;
     /// [`HermesError::NotFound`] when `session_id` does not exist; or storage
     /// and pruning errors.
@@ -1433,10 +1665,19 @@ impl AIAgent {
     /// retry uses the same supplied bundle and this session's secret scope.
     /// Existing callers can keep using [`AIAgent::compact_session`].
     ///
+    /// The attempt runs under the session's durable compression lease: the
+    /// lease is claimed before the summary is produced — so an armed
+    /// compression hold gate keeps fresh turns waiting behind the live
+    /// compression — and released when the attempt exits, whether it committed,
+    /// failed, or was cancelled. The commit verifies lease ownership inside its
+    /// own transaction, so an attempt whose lease expired or was reclaimed while
+    /// it summarized fails closed instead of landing stale history.
+    ///
     /// # Errors
     ///
     /// Returns the same conflicts, cancellation, missing-session, and storage
-    /// errors as [`AIAgent::compact_session`].
+    /// errors as [`AIAgent::compact_session`], plus [`HermesError::Conflict`]
+    /// when another attempt already holds the session's compression lease.
     pub async fn compact_session_with_carry(
         &self,
         session_id: &SessionId,
@@ -1456,6 +1697,7 @@ impl AIAgent {
         if self.store.get_session(session_id)?.is_none() {
             return Err(HermesError::NotFound(format!("session {session_id}")));
         }
+        let lease = self.acquire_compression_lease(session_id)?;
         let snapshot = self.store.load_messages(session_id)?;
         let mut forced = self.config.config.compression.clone();
         forced.enabled = true;
@@ -1490,11 +1732,12 @@ impl AIAgent {
             return Ok(outcome);
         }
         Self::ensure_not_cancelled(&cancel)?;
-        if !self.store.replace_messages_compressed_if_unchanged(
+        if !self.store.replace_messages_compressed_if_unchanged_leased(
             session_id,
             &snapshot,
             &outcome.messages,
             &outcome.note,
+            lease.holder(),
         )? {
             return Err(HermesError::Conflict(
                 "session transcript changed during compaction".to_owned(),
@@ -2155,6 +2398,14 @@ impl AIAgent {
                 poisoned.into_inner().remove(session_id);
             }
         }
+        match self.steer_consumed_tickets.lock() {
+            Ok(mut receipts) => {
+                receipts.remove(session_id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().remove(session_id);
+            }
+        }
         match self.session_events.lock() {
             Ok(mut map) => {
                 map.remove(session_id);
@@ -2311,6 +2562,38 @@ impl AIAgent {
             }
         }
         let _ = self.events.send(event);
+    }
+
+    /// Close one retry episode and announce its one-line status description.
+    fn resolve_retry_receipt(
+        &self,
+        session_id: &SessionId,
+        retry_log: &mut RetryReceiptLog,
+        cause: RetryCause,
+        outcome: RetryOutcome,
+    ) {
+        if let Some(receipt) = retry_log.resolve(cause, outcome) {
+            self.emit_for_session(
+                session_id,
+                AgentEvent::Status {
+                    level: "info".to_owned(),
+                    message: receipt.describe(),
+                },
+            );
+        }
+    }
+
+    /// Announce every receipt closed by the turn's final outcome.
+    fn announce_retry_receipts(&self, session_id: &SessionId, receipts: &[RetryReceipt]) {
+        for receipt in receipts {
+            self.emit_for_session(
+                session_id,
+                AgentEvent::Status {
+                    level: "info".to_owned(),
+                    message: receipt.describe(),
+                },
+            );
+        }
     }
 
     /// Run a turn with an explicit model-call limit and delegation depth.
@@ -2491,7 +2774,8 @@ impl AIAgent {
         if let Err(error) = &result {
             let redacted = Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref()));
             let notice = captured_turn_failed_notice(turn_anchor.as_ref());
-            let message = format_turn_failed_error(redacted, notice);
+            let steer_notice = turn_anchor.as_ref().and_then(|anchor| anchor.steer_notice);
+            let message = format_turn_failed_error(redacted, notice, steer_notice);
             self.emit_for_session(
                 session_id,
                 AgentEvent::TurnFailed {
@@ -2551,11 +2835,14 @@ impl AIAgent {
             .get_session(session_id)?
             .ok_or_else(|| HermesError::NotFound(format!("session {session_id}")))?;
         let mut messages = self.load_or_init_messages(session_id)?;
+        let mut retry_receipt_log = RetryReceiptLog::new();
         let result = async {
             let completed_history = messages
                 .iter()
                 .rposition(|message| {
-                    message.role == Role::Assistant && message.tool_calls.is_empty()
+                    message.role == Role::Assistant
+                        && message.tool_calls.is_empty()
+                        && !is_interrupted_stream_row(message)
                 })
                 .map(|completed_through| messages[..=completed_through].to_vec());
             turn_guard.record_completed_history(session_id, completed_history);
@@ -2581,6 +2868,7 @@ impl AIAgent {
                 storage_offset,
                 had_tool_activity: false,
                 resolved_notice: None,
+                steer_notice: None,
             });
         if let Some(trace) = &trace {
             trace.prompt_built(prompt_started);
@@ -2608,6 +2896,7 @@ impl AIAgent {
         let mut turn_checkpoint: Option<CheckpointInfo> = None;
         let mut checkpoint_attempted = false;
         let mut turn_landed_writes: Vec<PathBuf> = Vec::new();
+        let mut usage_anchor: Option<UsageAnchor> = None;
         let turn_fast_retry = (delegation_depth == 0
             && is_attended_platform(&session.platform))
         .then(|| Arc::new(TurnFastRetryState::new()));
@@ -2617,8 +2906,23 @@ impl AIAgent {
             iterations = iterations.saturating_add(1);
             let turn_anchor_snapshot =
                 capture_turn_anchor_snapshot(&messages, turn_anchor.as_ref());
-            self.maybe_compress(session_id, &mut messages, &mut compressed, &mut cancel)
-                .await?;
+            let anchored_reading = usage_anchor
+                .as_ref()
+                .and_then(|anchor| anchored_context_tokens(&messages, anchor));
+            let was_compressed = compressed;
+            self.maybe_compress_with_reading(
+                session_id,
+                &mut messages,
+                &mut compressed,
+                &mut cancel,
+                anchored_reading,
+            )
+            .await?;
+            if compressed && !was_compressed {
+                // Compaction rewrote the priced prefix; the next provider reading
+                // must anchor a fresh one.
+                usage_anchor = None;
+            }
             if let Some(anchor) = turn_anchor.as_mut() {
                 anchor.current_turn_user_idx = turn_anchor_snapshot
                     .as_ref()
@@ -2626,7 +2930,11 @@ impl AIAgent {
             }
 
             let completion_cancel = cancel.clone();
-            let completion = Self::await_with_cancel(
+            // Past here the request may reach the provider: no staged steer row
+            // it carries can be handed back.
+            self.note_model_dispatch(session_id);
+            let stream_usage = Arc::new(Mutex::new(StreamUsageReceipt::new()));
+            let completion = match Self::await_with_cancel(
                 &mut cancel,
                 self.complete(
                     session_id,
@@ -2634,11 +2942,30 @@ impl AIAgent {
                     self.tool_definitions(),
                     completion_cancel,
                     turn_fast_retry.clone(),
+                    Arc::clone(&stream_usage),
                 ),
             )
-            .await??;
+            .await
+            {
+                Ok(Ok(completion)) => completion,
+                Ok(Err(error)) | Err(error) => {
+                    // A stream that reported metered usage before failing is
+                    // billable even though no response was returned.
+                    if let Some(interrupted_usage) = take_stream_usage(&stream_usage) {
+                        usage.add_assign(interrupted_usage);
+                    }
+                    self.persist_turn_usage(session_id, session.usage, usage)?;
+                    return Err(error);
+                }
+            };
+            // A model response returned, so every steer the request carried was read.
+            self.note_model_response(session_id);
             let ProviderCompletion { response, metadata } = completion;
             usage.add_assign(response.usage);
+            let current_usage_anchor = capture_usage_anchor(&messages, response.usage);
+            if let Some(anchor) = current_usage_anchor.as_ref() {
+                usage_anchor = Some(anchor.clone());
+            }
             validate_tool_call_count(response.message.tool_calls.len())?;
             if crate::turn_policy::is_blank_stop(&response.message, &response.finish_reason, None)
                 || crate::turn_policy::is_vetoed_reasoning_stop(
@@ -2647,6 +2974,11 @@ impl AIAgent {
                     metadata,
                 )
             {
+                release_usage_anchor_for_discarded_reply(
+                    &mut usage_anchor,
+                    current_usage_anchor.as_ref(),
+                    &messages,
+                );
                 had_error_recovery = true;
                 if blank_stop_retries >= MAX_BLANK_STOP_RETRIES {
                     self.persist_turn_usage(session_id, session.usage, usage)?;
@@ -2679,37 +3011,125 @@ impl AIAgent {
                 &response.finish_reason,
                 |call| registered_read_without_effects(self.tools.as_ref(), call),
             );
+            let trace_entries = crate::turn_policy::plan_batch_trace(
+                &calls,
+                &argument_plan,
+                |call| !registered_read_without_effects(self.tools.as_ref(), call),
+            );
+            if trace_entries.iter().any(|entry| {
+                entry.reason != crate::turn_policy::BatchTraceReason::ReadSibling
+            }) {
+                let trace_line = crate::turn_policy::render_batch_trace(&trace_entries);
+                if !trace_line.is_empty() {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        trace = %trace_line,
+                        "tool batch plan"
+                    );
+                }
+            }
             if argument_plan.action == crate::turn_policy::ToolArgumentBatchAction::RetryResponse {
                 had_error_recovery = true;
+                let visible_reply = response.message.content.as_str();
                 if argument_plan.truncated {
+                    retry_receipt_log.note_attempt(
+                        RetryCause::InvalidToolArgs,
+                        Some(visible_reply),
+                        None,
+                        true,
+                        Duration::ZERO,
+                    );
                     if malformed_argument_retries < MAX_MALFORMED_ARGUMENT_RETRIES {
                         malformed_argument_retries = malformed_argument_retries.saturating_add(1);
+                        release_usage_anchor_for_discarded_reply(
+                            &mut usage_anchor,
+                            current_usage_anchor.as_ref(),
+                            &messages,
+                        );
                         continue;
                     }
+                    self.resolve_retry_receipt(
+                        session_id,
+                        &mut retry_receipt_log,
+                        RetryCause::InvalidToolArgs,
+                        RetryOutcome::Exhausted,
+                    );
                     self.persist_turn_usage(session_id, session.usage, usage)?;
                     return Err(HermesError::Protocol(
                         "truncated tool-call arguments after retry budget exhausted".to_owned(),
                     ));
                 }
                 if malformed_recovery_rounds >= MAX_MALFORMED_ARGUMENT_RECOVERY_ROUNDS {
+                    retry_receipt_log.note_attempt(
+                        RetryCause::InvalidToolArgs,
+                        Some(visible_reply),
+                        None,
+                        true,
+                        Duration::ZERO,
+                    );
+                    release_usage_anchor_for_discarded_reply(
+                        &mut usage_anchor,
+                        current_usage_anchor.as_ref(),
+                        &messages,
+                    );
+                    self.resolve_retry_receipt(
+                        session_id,
+                        &mut retry_receipt_log,
+                        RetryCause::InvalidToolArgs,
+                        RetryOutcome::Exhausted,
+                    );
                     self.persist_turn_usage(session_id, session.usage, usage)?;
-                    return Err(HermesError::Protocol(
-                        "malformed tool-call arguments recovery budget exhausted".to_owned(),
+                    return Err(crate::turn_policy::malformed_tool_call_failure(
+                        &self.current_model(),
+                        Some(self.secrets.as_ref()),
                     ));
                 }
                 if malformed_argument_retries < MAX_MALFORMED_ARGUMENT_RETRIES {
+                    retry_receipt_log.note_attempt(
+                        RetryCause::InvalidToolArgs,
+                        Some(visible_reply),
+                        None,
+                        true,
+                        Duration::ZERO,
+                    );
                     malformed_argument_retries = malformed_argument_retries.saturating_add(1);
+                    release_usage_anchor_for_discarded_reply(
+                        &mut usage_anchor,
+                        current_usage_anchor.as_ref(),
+                        &messages,
+                    );
                     continue;
                 }
+                // The response is kept: its assistant row and one error result per
+                // call reach the transcript, so this attempt was not discarded.
+                retry_receipt_log.note_attempt(
+                    RetryCause::InvalidToolArgs,
+                    Some(visible_reply),
+                    None,
+                    false,
+                    Duration::ZERO,
+                );
                 malformed_recovery_rounds = malformed_recovery_rounds.saturating_add(1);
             }
             match argument_plan.action {
                 crate::turn_policy::ToolArgumentBatchAction::Dispatch => {
                     malformed_argument_retries = 0;
+                    self.resolve_retry_receipt(
+                        session_id,
+                        &mut retry_receipt_log,
+                        RetryCause::InvalidToolArgs,
+                        RetryOutcome::Succeeded,
+                    );
                 }
                 crate::turn_policy::ToolArgumentBatchAction::DispatchReadSiblings => {
                     malformed_argument_retries = 0;
                     had_error_recovery = true;
+                    self.resolve_retry_receipt(
+                        session_id,
+                        &mut retry_receipt_log,
+                        RetryCause::InvalidToolArgs,
+                        RetryOutcome::Succeeded,
+                    );
                     for index in &argument_plan.malformed_indices {
                         if let (Some(call), Some(result)) = (
                             calls.get(*index),
@@ -2756,8 +3176,8 @@ impl AIAgent {
             messages.push(assistant.clone());
 
             if calls.is_empty() {
-                let steer = self.drain_steers(session_id, delegation_depth == 0);
-                if !steer.is_empty() {
+                let steer = self.drain_turn_steers(session_id, delegation_depth == 0);
+                if let Some(text) = steer.joined() {
                     self.emit_for_session(
                         session_id,
                         AgentEvent::ReplySegmentSealed {
@@ -2769,9 +3189,10 @@ impl AIAgent {
                     self.append_user_message(
                         session_id,
                         &mut messages,
-                        steer.join("\n\n"),
+                        text,
                         Some(STEER_DISPLAY_KIND.to_owned()),
                     )?;
+                    self.stage_turn_steer_row(session_id, steer, messages.last());
                     continue;
                 }
                 final_response = assistant.content;
@@ -2834,19 +3255,20 @@ impl AIAgent {
                 messages.push(tool_message);
             }
 
-            let steers = self.drain_steers(session_id, delegation_depth == 0);
+            let steers = self.drain_turn_steers(session_id, delegation_depth == 0);
             let nudge = self.maybe_learning_nudge(
                 total_tool_calls,
                 had_error_recovery,
                 &mut nudge_evaluated,
             );
-            if !steers.is_empty() {
+            if let Some(text) = steers.joined() {
                 self.append_user_message(
                     session_id,
                     &mut messages,
-                    steers.join("\n\n"),
+                    text,
                     Some(STEER_DISPLAY_KIND.to_owned()),
                 )?;
+                self.stage_turn_steer_row(session_id, steers, messages.last());
             }
             if let Some(nudge) = nudge {
                 self.append_user_message(session_id, &mut messages, nudge, None)?;
@@ -2857,15 +3279,28 @@ impl AIAgent {
             Self::ensure_not_cancelled(&cancel)?;
             let turn_anchor_snapshot =
                 capture_turn_anchor_snapshot(&messages, turn_anchor.as_ref());
-            self.maybe_compress(session_id, &mut messages, &mut compressed, &mut cancel)
-                .await?;
+            let anchored_reading = usage_anchor
+                .as_ref()
+                .and_then(|anchor| anchored_context_tokens(&messages, anchor));
+            self.maybe_compress_with_reading(
+                session_id,
+                &mut messages,
+                &mut compressed,
+                &mut cancel,
+                anchored_reading,
+            )
+            .await?;
             if let Some(anchor) = turn_anchor.as_mut() {
                 anchor.current_turn_user_idx = turn_anchor_snapshot
                     .as_ref()
                     .and_then(|snapshot| resolve_turn_anchor_index(&messages, snapshot));
             }
             let completion_cancel = cancel.clone();
-            let completion = Self::await_with_cancel(
+            // Past here the request may reach the provider: no staged steer row
+            // it carries can be handed back.
+            self.note_model_dispatch(session_id);
+            let stream_usage = Arc::new(Mutex::new(StreamUsageReceipt::new()));
+            let completion = match Self::await_with_cancel(
                 &mut cancel,
                 self.complete(
                     session_id,
@@ -2873,9 +3308,24 @@ impl AIAgent {
                     Vec::new(),
                     completion_cancel,
                     turn_fast_retry.clone(),
+                    Arc::clone(&stream_usage),
                 ),
             )
-            .await??;
+            .await
+            {
+                Ok(Ok(completion)) => completion,
+                Ok(Err(error)) | Err(error) => {
+                    // A stream that reported metered usage before failing is
+                    // billable even though no response was returned.
+                    if let Some(interrupted_usage) = take_stream_usage(&stream_usage) {
+                        usage.add_assign(interrupted_usage);
+                    }
+                    self.persist_turn_usage(session_id, session.usage, usage)?;
+                    return Err(error);
+                }
+            };
+            // A model response returned, so every steer the request carried was read.
+            self.note_model_response(session_id);
             let ProviderCompletion { response, metadata } = completion;
             iterations = iterations.saturating_add(1);
             usage.add_assign(response.usage);
@@ -2936,6 +3386,8 @@ impl AIAgent {
             },
         );
 
+        let closed_receipts = retry_receipt_log.close_open(RetryOutcome::Succeeded);
+        self.announce_retry_receipts(session_id, &closed_receipts);
         Ok(TurnOutcome {
             session_id: session_id.clone(),
             final_response,
@@ -2943,14 +3395,40 @@ impl AIAgent {
             usage,
             compressed,
             checkpoint: turn_checkpoint,
+            retry_receipts: retry_receipt_log.take_all(),
             landed_writes: turn_landed_writes,
         })
         }
         .await;
+        if result.is_err() {
+            let outcome = if matches!(&result, Err(HermesError::Cancelled(_))) {
+                RetryOutcome::Aborted
+            } else {
+                RetryOutcome::Exhausted
+            };
+            let closed_receipts = retry_receipt_log.close_open(outcome);
+            self.announce_retry_receipts(session_id, &closed_receipts);
+            // An interrupt (or a refusal, or any other turn-ending error) that
+            // landed after the post-tool drain ends the turn before the request
+            // that would carry a queued correction: it was never sent, so it
+            // goes back unread and leaves the transcript.
+            self.take_back_undispatched_steers(session_id, &mut messages);
+            if result.as_ref().err().is_some_and(is_content_policy_refusal)
+                && let Some(anchor) = turn_anchor.as_mut()
+            {
+                // A refused request is final; archive the refused turn's own
+                // prompt out of the model context before the notice is built.
+                self.withhold_refused_prompt(session_id, &mut messages, anchor);
+            }
+            if let Some(anchor) = turn_anchor.as_mut() {
+                capture_failed_turn_notice(&messages, anchor);
+            }
+        }
+        let steer_notice = self.settle_turn_steer_evidence(session_id);
         if result.is_err()
             && let Some(anchor) = turn_anchor.as_mut()
         {
-            capture_failed_turn_notice(&messages, anchor);
+            anchor.steer_notice = steer_notice;
         }
         result
     }
@@ -3174,7 +3652,20 @@ impl AIAgent {
     /// delegated child turn (`delegation_depth > 0`) never drains them, so a
     /// subagent cannot hijack steering queued for the interactive session.
     fn drain_steers(&self, session_id: &SessionId, allow_global: bool) -> Vec<String> {
-        let mut drained = if allow_global {
+        let (mut global, mut session) = self.drain_steers_separated(session_id, allow_global);
+        global.append(&mut session);
+        global
+    }
+
+    /// Drain legacy steering for one turn boundary, keeping the global fallback
+    /// and session queues separate so an interrupted turn can restore each text
+    /// to the queue it came from.
+    fn drain_steers_separated(
+        &self,
+        session_id: &SessionId,
+        allow_global: bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let global = if allow_global {
             match self.global_steers.lock() {
                 Ok(mut queue) => std::mem::take(&mut *queue),
                 Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
@@ -3182,19 +3673,419 @@ impl AIAgent {
         } else {
             Vec::new()
         };
-        match self.steer_queue.lock() {
-            Ok(mut queues) => {
-                if let Some(mut session_queue) = queues.remove(session_id) {
-                    drained.append(&mut session_queue);
-                }
+        let session = match self.steer_queue.lock() {
+            Ok(mut queues) => queues.remove(session_id).unwrap_or_default(),
+            Err(poisoned) => poisoned.into_inner().remove(session_id).unwrap_or_default(),
+        };
+        (global, session)
+    }
+
+    /// Drain one turn boundary's steering for `session_id`.
+    ///
+    /// Legacy global and session texts drain in FIFO order, and every unheld
+    /// ticketed steer is drained (marked read by
+    /// [`AIAgent::drain_unheld_steers`]). The caller stages the transcript row
+    /// the drain becomes with [`AIAgent::stage_turn_steer_row`], so a turn that
+    /// ends before a dispatched request carries the row can hand every
+    /// correction back unread.
+    fn drain_turn_steers(&self, session_id: &SessionId, allow_global: bool) -> TurnSteerDrain {
+        let (global_texts, session_texts) = self.drain_steers_separated(session_id, allow_global);
+        let tickets = self.drain_unheld_steers(session_id);
+        TurnSteerDrain {
+            global_texts,
+            session_texts,
+            tickets,
+        }
+    }
+
+    /// Stage the transcript row a steering drain just became.
+    ///
+    /// The row must be the message `append_user_message` just pushed (a steering
+    /// row never merges into an earlier user row). Drained tickets record their
+    /// `Sent` fate here, after the row is durably in the transcript, so a
+    /// storage failure between drain and staging cannot settle evidence for
+    /// text that never entered it.
+    fn stage_turn_steer_row(
+        &self,
+        session_id: &SessionId,
+        drain: TurnSteerDrain,
+        row: Option<&Message>,
+    ) {
+        if drain.is_empty() {
+            return;
+        }
+        let Some(row) = row else {
+            return;
+        };
+        if row.display_kind.as_deref() != Some(STEER_DISPLAY_KIND) {
+            return;
+        }
+        {
+            let mut fates = match self.steer_ticket_fates.lock() {
+                Ok(fates) => fates,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for ticket in &drain.tickets {
+                fates.insert(ticket.id(), (session_id.clone(), SteerTicketFate::Sent));
             }
-            Err(poisoned) => {
-                if let Some(mut session_queue) = poisoned.into_inner().remove(session_id) {
-                    drained.append(&mut session_queue);
+        }
+        let mut rows = match self.steer_undispatched_rows.lock() {
+            Ok(rows) => rows,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        rows.push(UndispatchedSteerRow {
+            session_id: session_id.clone(),
+            message_uid: row.uid.clone(),
+            tickets: drain.tickets,
+            global_texts: drain.global_texts,
+            session_texts: drain.session_texts,
+        });
+    }
+
+    /// The dispatch boundary: a model request carrying every staged steer row is
+    /// going out, so none of them may be handed back.
+    ///
+    /// Re-running a dispatched row would duplicate a correction the model may
+    /// have read. Fates stay recorded; the response boundary
+    /// ([`AIAgent::note_model_response`]) or turn-end settlement answers them.
+    pub fn note_model_dispatch(&self, session_id: &SessionId) {
+        let mut rows = match self.steer_undispatched_rows.lock() {
+            Ok(rows) => rows,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        rows.retain(|row| row.session_id != *session_id);
+    }
+
+    /// The response boundary: a model response returned, so every steer a
+    /// dispatched request carried for this session was read.
+    pub fn note_model_response(&self, session_id: &SessionId) {
+        let mut fates = match self.steer_ticket_fates.lock() {
+            Ok(fates) => fates,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for (owner, fate) in fates.values_mut() {
+            if *owner == *session_id && *fate == SteerTicketFate::Sent {
+                *fate = SteerTicketFate::Answered;
+            }
+        }
+    }
+
+    /// The turn ended before the request that would carry a staged steer row
+    /// (an interrupt landed after the drain): take the row out of the transcript
+    /// and put its steers back unread, so the owner's settlement runs each
+    /// transfer exactly once with no duplicate transcript row.
+    ///
+    /// A row no longer present in the live transcript (a compaction replaced it)
+    /// stays settled with its recorded fate: the correction was drained and
+    /// never confirmed. Returns the number of rows taken back.
+    pub fn take_back_undispatched_steers(
+        &self,
+        session_id: &SessionId,
+        messages: &mut Vec<Message>,
+    ) -> usize {
+        let mut restored_tickets: Vec<SteerTicket> = Vec::new();
+        let mut restored_global: Vec<String> = Vec::new();
+        let mut restored_session: Vec<String> = Vec::new();
+        let mut taken = 0_usize;
+        {
+            let mut rows = match self.steer_undispatched_rows.lock() {
+                Ok(rows) => rows,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mut retained = Vec::new();
+            for row in rows.drain(..) {
+                if row.session_id != *session_id {
+                    retained.push(row);
+                    continue;
+                }
+                let index = row.message_uid.as_ref().and_then(|uid| {
+                    messages
+                        .iter()
+                        .position(|message| message.uid.as_deref() == Some(uid.as_str()))
+                });
+                let Some(index) = index else {
+                    // The live transcript no longer holds the row; its recorded
+                    // fate settles as sent-but-unconfirmed.
+                    continue;
+                };
+                messages.remove(index);
+                if let Some(uid) = row.message_uid.as_deref()
+                    && let Err(error) = self.store.delete_message_by_uid(session_id, uid)
+                {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
+                        "failed to remove an undispatched steer row from the stored transcript"
+                    );
+                }
+                for ticket in &row.tickets {
+                    let mut unread = ticket.clone();
+                    unread.read = false;
+                    unread.held = false;
+                    restored_tickets.push(unread);
+                }
+                let mut fates = match self.steer_ticket_fates.lock() {
+                    Ok(fates) => fates,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                for ticket in &row.tickets {
+                    fates.remove(&ticket.id());
+                }
+                restored_global.extend(row.global_texts);
+                restored_session.extend(row.session_texts);
+                taken = taken.saturating_add(1);
+            }
+            *rows = retained;
+        }
+        if restored_tickets.is_empty() && restored_global.is_empty() && restored_session.is_empty()
+        {
+            return taken;
+        }
+        // Drained first, so everything goes back ahead of anything steered since.
+        {
+            let mut queues = match self.steer_tickets.lock() {
+                Ok(queues) => queues,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let queue = queues.entry(session_id.clone()).or_default();
+            restored_tickets.append(queue);
+            *queue = restored_tickets;
+        }
+        {
+            let mut queues = match self.steer_queue.lock() {
+                Ok(queues) => queues,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let queue = queues.entry(session_id.clone()).or_default();
+            restored_session.append(queue);
+            *queue = restored_session;
+        }
+        {
+            let mut queue = match self.global_steers.lock() {
+                Ok(queue) => queue,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            restored_global.extend(queue.drain(..));
+            *queue = restored_global;
+        }
+        taken
+    }
+
+    /// Reconcile the delivery state of every ticketed steer this turn still
+    /// owns for `session_id`, oldest ticket first.
+    ///
+    /// Buffered and staged-but-undispatched tickets read `pending`; a recorded
+    /// fate answers every other ticket with the evidence a dispatched request
+    /// or a returned response produced. A ticket whose turn settled `Consumed`
+    /// evidence keeps reading `Consumed` after its live fate is dropped.
+    pub fn reconcile_steer_tickets(&self, session_id: &SessionId) -> Vec<(u64, SteerTicketState)> {
+        let mut states: HashMap<u64, SteerTicketState> = HashMap::new();
+        {
+            let receipts = match self.steer_consumed_tickets.lock() {
+                Ok(receipts) => receipts,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(tickets) = receipts.get(session_id) {
+                for ticket in tickets {
+                    states.insert(*ticket, SteerTicketState::Consumed);
                 }
             }
         }
-        drained
+        {
+            let fates = match self.steer_ticket_fates.lock() {
+                Ok(fates) => fates,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for (ticket, (owner, fate)) in fates.iter() {
+                if owner == session_id {
+                    states.insert(*ticket, fate.evidence());
+                }
+            }
+        }
+        // A drained ticket whose row no dispatched request carried has not
+        // reached the model, regardless of the fate staging recorded for it.
+        for ticket in self.pending_steer_tickets(session_id) {
+            states.insert(ticket.id(), SteerTicketState::Pending);
+        }
+        {
+            let rows = match self.steer_undispatched_rows.lock() {
+                Ok(rows) => rows,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for row in rows.iter().filter(|row| row.session_id == *session_id) {
+                for ticket in &row.tickets {
+                    states.insert(ticket.id(), SteerTicketState::Pending);
+                }
+            }
+        }
+        let mut reconciled: Vec<(u64, SteerTicketState)> = states.into_iter().collect();
+        reconciled.sort_by_key(|(ticket, _)| *ticket);
+        reconciled
+    }
+
+    /// The durable delivery evidence settled for one ticketed steer.
+    ///
+    /// Reads the store, so a receipt answers across restarts like the admission
+    /// row it is keyed by. A storage read failure logs and reads as absent
+    /// rather than inventing evidence.
+    pub fn steer_evidence_for_ticket(&self, ticket_id: u64) -> Option<SteerTicketState> {
+        match self.store.steer_evidence(&ticket_id.to_string()) {
+            Ok(Some(evidence)) => Some(match evidence {
+                SteerEvidence::Consumed => SteerTicketState::Consumed,
+                SteerEvidence::NeedsConfirmation => SteerTicketState::NeedsConfirmation,
+                SteerEvidence::Unknown => SteerTicketState::Unknown,
+            }),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(
+                    error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
+                    "failed to read settled steering evidence"
+                );
+                None
+            }
+        }
+    }
+
+    /// Settle the turn's ticketed steering evidence durably and drop the turn's
+    /// fates and staged rows.
+    ///
+    /// Every ticket still carrying a fate settles once, keyed by its ticket id;
+    /// taken-back tickets have no fate left and settle nothing. A storage
+    /// failure logs and never rewrites the turn's own outcome. Tickets that
+    /// settled `Consumed` keep a bounded receipt for reconciliation after their
+    /// live fate is dropped. Returns the notice for the oldest settled ticket's
+    /// evidence, for a client showing what a stalled delivery reached.
+    fn settle_turn_steer_evidence(&self, session_id: &SessionId) -> Option<&'static str> {
+        let settled: Vec<(u64, SteerTicketFate)> = {
+            let mut fates = match self.steer_ticket_fates.lock() {
+                Ok(fates) => fates,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mut settled = Vec::new();
+            fates.retain(|ticket, (owner, fate)| {
+                if owner == session_id {
+                    settled.push((*ticket, *fate));
+                    false
+                } else {
+                    true
+                }
+            });
+            settled
+        };
+        {
+            let mut rows = match self.steer_undispatched_rows.lock() {
+                Ok(rows) => rows,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            rows.retain(|row| row.session_id != *session_id);
+        }
+        if settled.is_empty() {
+            return None;
+        }
+        let settled_at = OffsetDateTime::now_utc().unix_timestamp();
+        let mut settled_states: Vec<(u64, SteerTicketState)> = Vec::new();
+        let mut consumed_tickets: Vec<u64> = Vec::new();
+        for (ticket, fate) in settled {
+            let evidence = match fate.evidence() {
+                SteerTicketState::Consumed => SteerEvidence::Consumed,
+                SteerTicketState::NeedsConfirmation => SteerEvidence::NeedsConfirmation,
+                SteerTicketState::Unknown => SteerEvidence::Unknown,
+                SteerTicketState::Pending => continue,
+            };
+            if let Err(error) =
+                self.store
+                    .settle_steer_evidence(&ticket.to_string(), evidence, settled_at)
+            {
+                tracing::warn!(
+                    error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
+                    "failed to settle steering delivery evidence"
+                );
+            }
+            if fate.evidence() == SteerTicketState::Consumed {
+                consumed_tickets.push(ticket);
+            }
+            settled_states.push((ticket, fate.evidence()));
+        }
+        // A consumed delivery is terminal success and stays reconcilable after
+        // the live fate is dropped; unresolved evidence is surfaced once by the
+        // stalled-turn notice instead.
+        if !consumed_tickets.is_empty() {
+            let mut receipts = match self.steer_consumed_tickets.lock() {
+                Ok(receipts) => receipts,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let receipts = receipts.entry(session_id.clone()).or_default();
+            for ticket in consumed_tickets {
+                receipts.push_back(ticket);
+            }
+            while receipts.len() > MAX_STEERING_PER_SESSION {
+                receipts.pop_front();
+            }
+        }
+        settled_states.sort_by_key(|(ticket, _)| *ticket);
+        settled_states
+            .iter()
+            .find_map(|(_, state)| steer_evidence_notice(Some(*state)))
+    }
+
+    /// Archive the refused turn's own prompt out of the model context.
+    ///
+    /// A refused request is final and is never re-run: the prompt row keeps
+    /// history reads whole but is marked display-only, so no resume or retry
+    /// replays it into a model conversation. A concurrent compaction that won
+    /// the race logs and leaves the transcript untouched rather than masking
+    /// the refusal the turn already failed with.
+    fn withhold_refused_prompt(
+        &self,
+        session_id: &SessionId,
+        messages: &mut [Message],
+        anchor: &TurnAnchor,
+    ) {
+        let Some(index) = anchor.current_turn_user_idx else {
+            return;
+        };
+        let Some(message) = messages.get(index) else {
+            return;
+        };
+        if message.role != Role::User || is_refused_ask_row(message) {
+            return;
+        }
+        let mut withheld = message.clone();
+        withheld.display_kind = Some(REFUSED_ASK_DISPLAY_KIND.to_owned());
+        let replacement: Vec<Message> = messages
+            .iter()
+            .enumerate()
+            .map(|(position, row)| {
+                if position == index {
+                    withheld.clone()
+                } else {
+                    row.clone()
+                }
+            })
+            .collect();
+        match self.store.replace_messages_compressed_if_unchanged(
+            session_id,
+            messages,
+            &replacement,
+            "archived a refused prompt out of the model context",
+        ) {
+            Ok(true) => {
+                messages[index] = withheld;
+            }
+            Ok(false) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    "skipped archiving a refused prompt; the transcript changed concurrently"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
+                    "failed to archive a refused prompt out of the model context"
+                );
+            }
+        }
     }
 
     /// Return whether a tool name has a blanket approval recorded for this session.
@@ -3663,7 +4554,47 @@ impl AIAgent {
         }
     }
 
+    /// Claim the session's durable compression lease for one compression attempt.
+    ///
+    /// The holder name is unique per attempt, so a successor can never mistake
+    /// a stalled attempt's row for its own and the armed compression hold gate
+    /// can attribute the hold to exactly one live attempt. The returned guard
+    /// releases the lease on drop — success, error, or cancellation — so an
+    /// attempt never leaves the session's turns waiting behind a compression
+    /// that has stopped running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HermesError::Conflict`] when another attempt already holds
+    /// the session's live lease, and storage errors when the claim cannot be
+    /// attempted.
+    fn acquire_compression_lease(
+        &self,
+        session_id: &SessionId,
+    ) -> HermesResult<CompressionLeaseGuard> {
+        let holder = format!(
+            "engine-{}-{}",
+            std::process::id(),
+            COMPRESSION_ATTEMPT_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        );
+        if !self.store.try_acquire_compression_lock(
+            session_id,
+            &holder,
+            DEFAULT_COMPRESSION_LOCK_TTL_SECS,
+        )? {
+            return Err(HermesError::Conflict(format!(
+                "another compression attempt holds the lease for session {session_id}"
+            )));
+        }
+        Ok(CompressionLeaseGuard {
+            store: Arc::clone(&self.store),
+            session_id: session_id.clone(),
+            holder,
+        })
+    }
+
     /// Prune and compress the transcript when configured thresholds are exceeded.
+    #[cfg(test)]
     pub(crate) async fn maybe_compress(
         &self,
         session_id: &SessionId,
@@ -3671,9 +4602,35 @@ impl AIAgent {
         compressed: &mut bool,
         cancel: &mut watch::Receiver<bool>,
     ) -> HermesResult<()> {
+        self.maybe_compress_with_reading(session_id, messages, compressed, cancel, None)
+            .await
+    }
+
+    /// Prune and compress using an optional provider-anchored token reading.
+    ///
+    /// A present reading replaces the transcript estimate for the threshold
+    /// decision only; pruning and summary behavior are unchanged.
+    ///
+    /// The attempt runs under the session's durable compression lease, claimed
+    /// before the summary is produced and released when the attempt exits, so
+    /// an armed compression hold gate keeps fresh turns waiting behind the live
+    /// compression. Another attempt's live lease skips this opportunistic
+    /// compression instead of failing the turn; the next iteration retries.
+    pub(crate) async fn maybe_compress_with_reading(
+        &self,
+        session_id: &SessionId,
+        messages: &mut Vec<Message>,
+        compressed: &mut bool,
+        cancel: &mut watch::Receiver<bool>,
+        anchored_reading: Option<usize>,
+    ) -> HermesResult<()> {
         Self::ensure_not_cancelled(cancel)?;
         let compressor = ContextCompressor::new(self.config.config.compression.clone());
-        if !compressor.should_compress(messages, self.config.context_window) {
+        if !compressor.should_compress_with_reading(
+            messages,
+            self.config.context_window,
+            anchored_reading,
+        ) {
             return Ok(());
         }
         let compressor = compressor.with_automation_carry(
@@ -3698,6 +4655,17 @@ impl AIAgent {
         let candidate = prune_report.messages;
 
         Self::ensure_not_cancelled(cancel)?;
+        let lease = match self.acquire_compression_lease(session_id) {
+            Ok(lease) => lease,
+            Err(HermesError::Conflict(reason)) => {
+                tracing::info!(
+                    task = COMPRESSION_TASK_ID,
+                    "skipping turn compression; {reason}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let mut outcome =
             Self::await_with_cancel(cancel, self.compression_outcome(&compressor, &candidate))
                 .await??;
@@ -3711,7 +4679,9 @@ impl AIAgent {
             );
         }
         Self::ensure_not_cancelled(cancel)?;
-        self.persist_compression_outcome(session_id, &snapshot, outcome, messages, compressed)
+        self.persist_compression_outcome(
+            session_id, &snapshot, outcome, messages, compressed, &lease,
+        )
     }
 
     /// Summarize a threshold-crossing candidate with the optional auxiliary provider.
@@ -3745,6 +4715,11 @@ impl AIAgent {
     }
 
     /// Persist a compression or pruning outcome against its exact source snapshot.
+    ///
+    /// The commit verifies lease ownership inside its own transaction: an
+    /// attempt whose lease expired or was reclaimed while the summary ran
+    /// commits nothing and reloads whatever a successor attempt left live,
+    /// exactly like losing the compare-and-swap race.
     fn persist_compression_outcome(
         &self,
         session_id: &SessionId,
@@ -3752,19 +4727,22 @@ impl AIAgent {
         outcome: CompressionOutcome,
         messages: &mut Vec<Message>,
         compressed: &mut bool,
+        lease: &CompressionLeaseGuard,
     ) -> HermesResult<()> {
         let did_compress = outcome.compressed;
         let before_messages = outcome.before_messages;
         let after_messages = outcome.after_messages;
         let note = outcome.note;
-        if !self.store.replace_messages_compressed_if_unchanged(
+        if !self.store.replace_messages_compressed_if_unchanged_leased(
             session_id,
             snapshot,
             &outcome.messages,
             &note,
+            lease.holder(),
         )? {
             // A concurrent compactor committed from the same or a newer
-            // snapshot. Never replace its summary with this held history.
+            // snapshot, or this attempt's lease was lost while it summarized.
+            // Never replace the winner's summary with this held history.
             *messages = self.store.load_messages(session_id)?;
             return Ok(());
         }
@@ -3808,6 +4786,10 @@ impl AIAgent {
     }
 
     /// Execute one streaming completion while translating chunks into events.
+    ///
+    /// The `stream_usage` receipt is shared with the caller, which reads it when
+    /// this future fails, and with the forwarding task below.
+    #[allow(clippy::needless_pass_by_value)]
     async fn complete(
         &self,
         session_id: &SessionId,
@@ -3815,6 +4797,7 @@ impl AIAgent {
         tools: Vec<ToolDefinition>,
         cancel: watch::Receiver<bool>,
         turn_fast_retry: Option<Arc<TurnFastRetryState>>,
+        stream_usage: Arc<Mutex<StreamUsageReceipt>>,
     ) -> HermesResult<ProviderCompletion> {
         let model = self.current_model();
         let service_tier = self
@@ -3842,21 +4825,46 @@ impl AIAgent {
         let (sender, mut receiver) = mpsc::channel::<StreamChunk>(128);
         let agent = self.clone();
         let target_session = session_id.clone();
+        let saw_stream_output = Arc::new(AtomicBool::new(false));
+        let chunk_flag = Arc::clone(&saw_stream_output);
+        let stream_usage_holder = Arc::clone(&stream_usage);
         let forwarder = tokio::spawn(async move {
             while let Some(chunk) = receiver.recv().await {
                 match chunk {
                     StreamChunk::TextDelta(delta) => {
+                        if !delta.is_empty() {
+                            chunk_flag.store(true, Ordering::Relaxed);
+                        }
                         agent.emit_for_session(&target_session, AgentEvent::TextDelta { delta });
                     }
                     StreamChunk::ReasoningDelta(delta) => {
+                        if !delta.is_empty() {
+                            chunk_flag.store(true, Ordering::Relaxed);
+                        }
                         agent.emit_for_session(
                             &target_session,
                             AgentEvent::ReasoningDelta { delta },
                         );
                     }
-                    StreamChunk::ToolCallDelta { .. }
-                    | StreamChunk::Usage(_)
-                    | StreamChunk::Done { .. } => {}
+                    StreamChunk::ToolCallDelta {
+                        id,
+                        name,
+                        arguments_delta,
+                        ..
+                    } => {
+                        if id.as_deref().is_some_and(|s| !s.is_empty())
+                            || name.as_deref().is_some_and(|s| !s.is_empty())
+                            || !arguments_delta.is_empty()
+                        {
+                            chunk_flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    StreamChunk::Usage(reported) => {
+                        // Hold the latest cumulative report before the turn can
+                        // fail, so an interrupted stream stays billable.
+                        observe_stream_usage(&stream_usage_holder, reported);
+                    }
+                    StreamChunk::Done { .. } => {}
                 }
             }
         });
@@ -3876,13 +4884,22 @@ impl AIAgent {
             tracing::warn!(error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())), "stream forwarding task failed");
         }
         let result = result.and_then(|completion| {
-            validate_tool_call_count(completion.response.message.tool_calls.len())?;
+            if let Err(error) =
+                validate_tool_call_count(completion.response.message.tool_calls.len())
+            {
+                // A rejected completion was still metered by the provider.
+                observe_stream_usage(&stream_usage, completion.response.usage);
+                return Err(error);
+            }
             Ok(completion)
         });
 
         let route = ProviderRoute::new(self.provider.name(), request.model.clone());
-        if matches!(&result, Ok(completion) if is_refusal_finish(&completion.response.finish_reason))
+        if let Ok(completion) = &result
+            && is_refusal_finish(&completion.response.finish_reason)
         {
+            // A refused completion was still metered by the provider.
+            observe_stream_usage(&stream_usage, completion.response.usage);
             if let Some(tracker) = &provider_turn {
                 if tracker.failure_revision() == failure_revision
                     || tracker.latest_failure().is_none_or(|verdict| {
@@ -3895,7 +4912,7 @@ impl AIAgent {
                 tracker.set_terminal_failure(failure);
             }
             return Err(HermesError::Provider(
-                "provider returned an HTTP 200 safety/content-policy refusal".to_owned(),
+                CONTENT_POLICY_REFUSAL_ERROR.to_owned(),
             ));
         }
         if let Err(error) = &result
@@ -3912,7 +4929,17 @@ impl AIAgent {
             let failure = tracker.latest_failure();
             tracker.set_terminal_failure(failure);
         }
+        if result.is_err() && saw_stream_output.load(Ordering::Relaxed) {
+            self.persist_interrupted_stream(session_id)?;
+        }
         result
+    }
+
+    fn persist_interrupted_stream(&self, session_id: &SessionId) -> HermesResult<()> {
+        let mut marker = Message::assistant("", None, Vec::new());
+        marker.display_kind = Some(INTERRUPTED_STREAM_DISPLAY_KIND.to_owned());
+        marker.ensure_uid();
+        self.store.append_message(session_id, &marker).map(|_| ())
     }
 
     /// Normalize provider output into an assistant transcript message.
@@ -5444,14 +6471,28 @@ fn registered_read_without_effects(registry: &ToolRegistry, call: &ToolCall) -> 
     let Some(tool) = registry.get(&call.name) else {
         return false;
     };
-    if matches!(
-        tool.toolset(),
-        "context_engine" | "memory" | "memory_provider"
-    ) || matches!(tool.name(), "skills" | "kanban")
+    if crate::turn_policy::is_effectful_toolset(tool.toolset())
+        || crate::turn_policy::is_effectful_owned_name(tool.name())
     {
         return false;
     }
     crate::turn_policy::is_no_effect_read_name(tool.name(), &call.arguments)
+}
+
+/// Move the current provider anchor to prompt-only when its reply was discarded.
+///
+/// Only the anchor captured for the response just received can be released; an
+/// earlier accepted anchor is never rewritten.
+fn release_usage_anchor_for_discarded_reply(
+    usage_anchor: &mut Option<UsageAnchor>,
+    current_response_anchor: Option<&UsageAnchor>,
+    messages: &[Message],
+) {
+    if let Some(released) =
+        current_response_anchor.and_then(|anchor| release_discarded_reply(anchor, messages))
+    {
+        *usage_anchor = Some(released);
+    }
 }
 
 /// Whether executing this tool can mutate the workspace or its running processes.
@@ -6277,23 +7318,46 @@ fn validate_tool_call_count(count: usize) -> HermesResult<()> {
     Ok(())
 }
 
+/// Record the latest cumulative usage report observed on one stream attempt.
+///
+/// The receipt is shared with the stream forwarder task. Recovering a poisoned
+/// lock keeps the last observed report available, so a stream that failed while
+/// the lock was poisoned still books the tokens the provider reported.
+fn observe_stream_usage(stream_usage: &Arc<Mutex<StreamUsageReceipt>>, usage: TokenUsage) {
+    let mut receipt = match stream_usage.lock() {
+        Ok(receipt) => receipt,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    receipt.observe(usage);
+}
+
+/// Take the held stream usage report without booking it twice.
+fn take_stream_usage(stream_usage: &Arc<Mutex<StreamUsageReceipt>>) -> Option<TokenUsage> {
+    let mut receipt = match stream_usage.lock() {
+        Ok(receipt) => receipt,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    receipt.take()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::SteerTicket;
     use hermes_core::{
         ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult, Message, Role,
         STEER_DISPLAY_KIND, SecretScope, SessionId, TokenUsage,
     };
     use hermes_providers::types::{
         ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, MockProvider,
-        ProviderCompletion,
+        ProviderCompletion, StreamChunk,
     };
     use hermes_security::{ToolVerb, connector_tool_requires_once_only, extract_connector_effect};
     use hermes_skills::SkillManager;
-    use hermes_storage::{REFUSED_ASK_DISPLAY_KIND, StateStore, is_refused_ask_row};
+    use hermes_storage::{REFUSED_ASK_DISPLAY_KIND, StateStore, SteerEvidence, is_refused_ask_row};
     use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend};
     use hermes_tools::deferred::TOOL_CALL_NAME;
     use hermes_tools::registry::ToolRegistry;
@@ -6309,11 +7373,13 @@ mod tests {
         AIAgent, AgentConfig, AllowAllApprovalHandler, ApprovalDecision, ApprovalHandler,
         BoundedSessionMap, INTERRUPTED_TOOL_OUTPUT, MAX_APPROVED_TOOLS_PER_SESSION,
         MAX_STEERING_BYTES, MAX_STEERING_PER_SESSION, MAX_STEERING_SESSIONS,
-        MAX_TOOL_CALLS_PER_RESPONSE, MAX_TRACKED_APPROVAL_SESSIONS, NullTerminal, SteerOrigin,
-        ToolCall, TurnAnchor, TurnAnchorSnapshot, approval_pattern_for_call,
-        capture_failed_turn_notice, capture_turn_anchor_snapshot, connector_session_grant_key,
-        format_tool_result_for_model, format_turn_failed_error, repair_tool_call_pairing,
-        resolve_turn_anchor_index,
+        MAX_TOOL_CALLS_PER_RESPONSE, MAX_TRACKED_APPROVAL_SESSIONS, NullTerminal, RetryCause,
+        RetryOutcome, SteerOrigin, SteerTicketFate, SteerTicketState, ToolCall, TurnAnchor,
+        TurnAnchorSnapshot, UsageAnchor, approval_pattern_for_call, capture_failed_turn_notice,
+        capture_turn_anchor_snapshot, capture_usage_anchor, connector_session_grant_key,
+        format_tool_result_for_model, format_turn_failed_error, interrupted_steer_refusal_detail,
+        release_usage_anchor_for_discarded_reply, repair_tool_call_pairing,
+        resolve_turn_anchor_index, steer_evidence_notice,
     };
 
     fn user_at(created_at: OffsetDateTime, content: &str, display_kind: Option<&str>) -> Message {
@@ -6331,6 +7397,7 @@ mod tests {
                 storage_offset: 0,
                 had_tool_activity: false,
                 resolved_notice: None,
+                steer_notice: None,
             }),
         )
         .unwrap()
@@ -6374,6 +7441,7 @@ mod tests {
             storage_offset: 0,
             had_tool_activity: true,
             resolved_notice: None,
+            steer_notice: None,
         };
         capture_failed_turn_notice(&messages, &mut anchor);
         assert_eq!(
@@ -6462,6 +7530,7 @@ mod tests {
             storage_offset: messages.len().saturating_add(1),
             had_tool_activity: true,
             resolved_notice: None,
+            steer_notice: None,
         };
 
         assert_eq!(
@@ -6493,15 +7562,15 @@ mod tests {
         );
 
         assert_eq!(
-            format_turn_failed_error("redacted".to_owned(), None),
+            format_turn_failed_error("redacted".to_owned(), None, None),
             "redacted"
         );
         assert_eq!(
-            format_turn_failed_error("redacted".to_owned(), Some(retry_notice)),
+            format_turn_failed_error("redacted".to_owned(), Some(retry_notice), None),
             "redacted\nThe Hermes turn failed safely; please retry."
         );
         assert_eq!(
-            format_turn_failed_error("redacted".to_owned(), Some(verify_notice)),
+            format_turn_failed_error("redacted".to_owned(), Some(verify_notice), None),
             "redacted\nThis turn did not complete. Some actions may already have run; verify their effects before resending."
         );
     }
@@ -8182,6 +9251,482 @@ mod tests {
         );
     }
 
+    #[test]
+    fn steer_evidence_notice_copies_each_reconciled_state() {
+        assert_eq!(steer_evidence_notice(None), None);
+        assert_eq!(
+            steer_evidence_notice(Some(SteerTicketState::Pending)),
+            None,
+            "a pending correction was never taken; nothing to warn about"
+        );
+        assert_eq!(
+            steer_evidence_notice(Some(SteerTicketState::Consumed)),
+            Some(
+                "Queued correction steered into a turn that stopped. \
+                 Read by the model before the stall (do not resend)."
+            )
+        );
+        assert_eq!(
+            steer_evidence_notice(Some(SteerTicketState::NeedsConfirmation)),
+            Some(
+                "Queued correction steered into a turn that stopped. \
+                 Sent to the model but unanswered; do not resend. Check what changed first."
+            )
+        );
+        assert_eq!(
+            steer_evidence_notice(Some(SteerTicketState::Unknown)),
+            Some(
+                "Queued correction steered into a turn that stopped. \
+                 Delivery could not be confirmed; check the result before resending."
+            )
+        );
+    }
+
+    #[test]
+    fn interrupted_steer_refusal_detail_names_each_evidence_state() {
+        assert_eq!(
+            interrupted_steer_refusal_detail(SteerTicketState::Pending),
+            None
+        );
+        assert_eq!(
+            interrupted_steer_refusal_detail(SteerTicketState::Consumed),
+            Some(
+                "a model response came back after it before the turn ended; it will not run again"
+            )
+        );
+        assert_eq!(
+            interrupted_steer_refusal_detail(SteerTicketState::NeedsConfirmation),
+            Some(
+                "the turn ended before any model response to it; it will not run again, \
+                 check what changed"
+            )
+        );
+        assert_eq!(
+            interrupted_steer_refusal_detail(SteerTicketState::Unknown),
+            Some(
+                "the turn ended and its delivery could not be confirmed; it will not run again, \
+                 check what changed"
+            )
+        );
+    }
+
+    #[test]
+    fn steer_fates_settle_evidence_by_dispatch_progress() {
+        assert_eq!(
+            SteerTicketFate::Sent.evidence(),
+            SteerTicketState::NeedsConfirmation
+        );
+        assert_eq!(
+            SteerTicketFate::Unconfirmed.evidence(),
+            SteerTicketState::NeedsConfirmation
+        );
+        assert_eq!(
+            SteerTicketFate::Answered.evidence(),
+            SteerTicketState::Consumed
+        );
+    }
+
+    #[test]
+    fn reconcile_steer_tickets_reports_buffered_staged_dispatched_and_answered() {
+        let agent = scripted_agent(HermesConfig::default());
+        let buffered_session = SessionId("reconcile-buffered".to_owned());
+        let turn_session = SessionId("reconcile-turn".to_owned());
+        let buffered = agent
+            .enqueue_steer_ticket(&buffered_session, "buffered", SteerOrigin::User)
+            .unwrap();
+        let staged = agent
+            .enqueue_steer_ticket(&turn_session, "staged", SteerOrigin::User)
+            .unwrap();
+        let dispatched = agent
+            .enqueue_steer_ticket(&turn_session, "dispatched", SteerOrigin::User)
+            .unwrap();
+        let answered = agent
+            .enqueue_steer_ticket(&turn_session, "answered", SteerOrigin::User)
+            .unwrap();
+
+        let drain = agent.drain_turn_steers(&turn_session, true);
+        assert_eq!(
+            drain
+                .tickets
+                .iter()
+                .map(SteerTicket::id)
+                .collect::<Vec<_>>(),
+            vec![staged, dispatched, answered]
+        );
+        let mut steer_row = Message::user("staged and dispatched");
+        steer_row.display_kind = Some(STEER_DISPLAY_KIND.to_owned());
+        steer_row.uid = Some("steer-stage-row".to_owned());
+        agent.stage_turn_steer_row(&turn_session, drain, Some(&steer_row));
+
+        assert_eq!(
+            agent.reconcile_steer_tickets(&buffered_session),
+            vec![(buffered, SteerTicketState::Pending)]
+        );
+        assert_eq!(
+            agent.reconcile_steer_tickets(&turn_session),
+            vec![
+                (staged, SteerTicketState::Pending),
+                (dispatched, SteerTicketState::Pending),
+                (answered, SteerTicketState::Pending),
+            ],
+            "staged rows no request carried are still pending"
+        );
+
+        agent.note_model_dispatch(&turn_session);
+        assert_eq!(
+            agent.reconcile_steer_tickets(&turn_session),
+            vec![
+                (staged, SteerTicketState::NeedsConfirmation),
+                (dispatched, SteerTicketState::NeedsConfirmation),
+                (answered, SteerTicketState::NeedsConfirmation),
+            ],
+            "a dispatched request carrying the rows marks them sent"
+        );
+
+        agent.note_model_response(&turn_session);
+        assert_eq!(
+            agent.reconcile_steer_tickets(&turn_session),
+            vec![
+                (staged, SteerTicketState::Consumed),
+                (dispatched, SteerTicketState::Consumed),
+                (answered, SteerTicketState::Consumed),
+            ],
+            "a returned response marks every sent steer answered"
+        );
+    }
+
+    #[test]
+    fn take_back_restores_drained_steers_unread_ahead_of_later_queue_entries() {
+        let agent = scripted_agent(HermesConfig::default());
+        let session = SessionId("take-back-order".to_owned());
+        let first = agent
+            .enqueue_steer_ticket(&session, "first ticket", SteerOrigin::User)
+            .unwrap();
+        let second = agent
+            .enqueue_steer_ticket(&session, "second ticket", SteerOrigin::User)
+            .unwrap();
+        agent.queue_steer("global text");
+        agent
+            .try_steer_session(&session, "session text".to_owned())
+            .unwrap();
+
+        let drain = agent.drain_turn_steers(&session, true);
+        let text = drain.joined().unwrap();
+        assert_eq!(
+            text,
+            "global text\n\nsession text\n\nfirst ticket\n\nsecond ticket"
+        );
+        let mut steer_row = Message::user(text);
+        steer_row.display_kind = Some(STEER_DISPLAY_KIND.to_owned());
+        steer_row.uid = Some("take-back-row".to_owned());
+        agent.stage_turn_steer_row(&session, drain, Some(&steer_row));
+
+        // Anything steered after the drain goes behind the restored entries.
+        agent.queue_steer("later global");
+        agent
+            .try_steer_session(&session, "later session".to_owned())
+            .unwrap();
+
+        let mut messages = vec![Message::user("opening"), steer_row];
+        let taken = agent.take_back_undispatched_steers(&session, &mut messages);
+        assert_eq!(taken, 1);
+        assert_eq!(messages.len(), 1, "the staged row leaves the transcript");
+
+        let pending = agent.pending_steer_tickets(&session);
+        assert_eq!(
+            pending.iter().map(SteerTicket::id).collect::<Vec<_>>(),
+            vec![first, second],
+            "restored tickets keep their drain order"
+        );
+        assert!(
+            pending
+                .iter()
+                .all(|ticket| !ticket.is_read() && !ticket.is_held())
+        );
+        assert_eq!(
+            agent.drain_steers_for(&session),
+            vec![
+                "global text".to_owned(),
+                "later global".to_owned(),
+                "session text".to_owned(),
+                "later session".to_owned(),
+            ],
+            "restored texts go back to their own queues ahead of later steers"
+        );
+        assert_eq!(
+            agent.reconcile_steer_tickets(&session),
+            vec![
+                (first, SteerTicketState::Pending),
+                (second, SteerTicketState::Pending),
+            ],
+            "restored corrections are pending again with no settled evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn take_back_removes_the_stored_row_of_an_undispatched_steer() {
+        let agent = scripted_agent(HermesConfig::default());
+        let session = agent.new_session("take-back store", "cli").unwrap();
+        let ticket = agent
+            .enqueue_steer_ticket(&session.id, "correction text", SteerOrigin::User)
+            .unwrap();
+        agent
+            .store
+            .append_message(&session.id, &Message::user("opening"))
+            .unwrap();
+        let mut steer_row = Message::user("correction text");
+        steer_row.display_kind = Some(STEER_DISPLAY_KIND.to_owned());
+        steer_row.uid = Some("stored-steer-row".to_owned());
+        agent.store.append_message(&session.id, &steer_row).unwrap();
+
+        let drain = agent.drain_turn_steers(&session.id, false);
+        agent.stage_turn_steer_row(&session.id, drain, Some(&steer_row));
+
+        let mut messages = agent.store.load_messages(&session.id).unwrap();
+        let taken = agent.take_back_undispatched_steers(&session.id, &mut messages);
+        assert_eq!(taken, 1);
+
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored.len(), 2, "only the system prompt and opening remain");
+        assert!(
+            stored
+                .iter()
+                .all(|message| message.display_kind.as_deref() != Some(STEER_DISPLAY_KIND))
+        );
+        assert_eq!(
+            agent
+                .store
+                .search_sessions("correction text", 10)
+                .unwrap()
+                .len(),
+            0,
+            "the search index drops the taken-back row"
+        );
+        assert_eq!(agent.pending_steer_tickets(&session.id).len(), 1);
+        assert_eq!(agent.steer_evidence_for_ticket(ticket), None);
+    }
+
+    #[tokio::test]
+    async fn steered_correction_runs_once_and_settles_consumed_evidence() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedCountingTool {
+            name: "lookup",
+            calls: Arc::clone(&invocations),
+        }));
+        let tool_response = completed_tool_calls(vec![ToolCall {
+            id: "lookup-call".to_owned(),
+            name: "lookup".to_owned(),
+            arguments: serde_json::json!({}),
+        }]);
+        let final_response = ChatResponse {
+            message: Message::assistant("done", None, Vec::new()),
+            ..stop_response()
+        };
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            registry,
+            vec![tool_response, final_response],
+        );
+        let session = agent.new_session("steer once", "cli").unwrap();
+        let ticket = agent
+            .enqueue_steer_ticket(&session.id, "prefer the quiet path", SteerOrigin::User)
+            .unwrap();
+
+        agent
+            .run_turn_with_limit(&session.id, "start work", watch::channel(false).1, 4, 0)
+            .await
+            .unwrap();
+
+        // A queued correction counts as sent only once a model request carries
+        // it: the second dispatch's context holds the steered text.
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .any(|message| message.content == "prefer the quiet path"),
+            "the dispatched request must carry the correction"
+        );
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .filter(|message| message.display_kind.as_deref() == Some(STEER_DISPLAY_KIND))
+                .count(),
+            1,
+            "the correction runs exactly once"
+        );
+        assert_eq!(agent.pending_steer_tickets(&session.id), []);
+        assert_eq!(
+            agent.reconcile_steer_tickets(&session.id),
+            vec![(ticket, SteerTicketState::Consumed)],
+        );
+        assert_eq!(
+            agent.steer_evidence_for_ticket(ticket),
+            Some(SteerTicketState::Consumed)
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_ending_after_dispatch_settles_unconfirmed_evidence_and_names_it() {
+        let tool_response = completed_tool_calls(vec![ToolCall {
+            id: "unknown-call".to_owned(),
+            name: "missing_tool".to_owned(),
+            arguments: serde_json::json!({}),
+        }]);
+        let (agent, _provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![tool_response],
+        );
+        let session = agent.new_session("steer unconfirmed", "cli").unwrap();
+        let ticket = agent
+            .enqueue_steer_ticket(&session.id, "shape the reply", SteerOrigin::User)
+            .unwrap();
+        let mut events = agent.subscribe_session(session.id.clone());
+
+        let error = agent
+            .run_turn_with_limit(&session.id, "start work", watch::channel(false).1, 4, 0)
+            .await
+            .unwrap_err();
+
+        // The second dispatch carried the staged row (the mock had no response
+        // left), so the correction stays in the transcript, is not restored,
+        // and its evidence settles as sent-but-unanswered. The failure names
+        // that evidence instead of inviting a resend.
+        assert!(matches!(error, HermesError::Provider(_)), "{error}");
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .filter(|message| message.display_kind.as_deref() == Some(STEER_DISPLAY_KIND))
+                .count(),
+            1,
+            "a dispatched steer row stays in the transcript"
+        );
+        assert_eq!(agent.pending_steer_tickets(&session.id), []);
+        assert_eq!(
+            agent.steer_evidence_for_ticket(ticket),
+            Some(SteerTicketState::NeedsConfirmation)
+        );
+        assert_eq!(
+            agent.reconcile_steer_tickets(&session.id),
+            [],
+            "the turn's fates settled once and are gone"
+        );
+
+        let mut failed = None;
+        while let Ok(event) = events.try_recv() {
+            if let hermes_core::AgentEvent::TurnFailed { error: message, .. } = event {
+                failed = Some(message);
+            }
+        }
+        let failed = failed.expect("turn failure event must be emitted");
+        assert!(
+            failed.contains("Queued correction steered into a turn that stopped.")
+                && failed.contains("Sent to the model but unanswered; do not resend"),
+            "the failure must name the settled evidence: {failed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_model_request_stops_the_turn_and_archives_its_prompt() {
+        let refusal = ChatResponse {
+            message: Message::assistant("", None, Vec::new()),
+            usage: TokenUsage::default(),
+            finish_reason: "refusal".to_owned(),
+            model: "mock-model".to_owned(),
+        };
+        let final_response = ChatResponse {
+            message: Message::assistant("fresh answer", None, Vec::new()),
+            ..stop_response()
+        };
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![refusal, final_response],
+        );
+        let session = agent.new_session("refused prompt", "cli").unwrap();
+
+        let error = agent
+            .run_turn_with_limit(
+                &session.id,
+                "please rewrite this",
+                watch::channel(false).1,
+                4,
+                0,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Provider(message) if message.contains("content-policy refusal")),
+            "a refusal finish must stop the turn with the refusal error: {error}"
+        );
+
+        // The refused prompt stays visible to history reads but is archived out
+        // of the model context, so no resume or retry replays it.
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        let prompt = stored
+            .iter()
+            .find(|message| message.content == "please rewrite this")
+            .expect("prompt row must stay in history reads");
+        assert_eq!(
+            prompt.display_kind.as_deref(),
+            Some(REFUSED_ASK_DISPLAY_KIND)
+        );
+        assert!(is_refused_ask_row(prompt));
+
+        agent
+            .run_turn_with_limit(&session.id, "try again", watch::channel(false).1, 4, 0)
+            .await
+            .unwrap();
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .all(|message| message.content != "please rewrite this"),
+            "the archived prompt must never re-enter a model context: {:?}",
+            requests[1].messages
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_evidence_answers_across_reopen() {
+        let dir = tempdir().unwrap();
+        let database = dir.path().join("evidence.db");
+        let store = StateStore::open(&database).unwrap();
+        store
+            .settle_steer_evidence("5150", SteerEvidence::NeedsConfirmation, 1_000)
+            .unwrap();
+        drop(store);
+
+        let home = HermesHome::new(dir.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let agent = AIAgent::new_scripted(
+            AgentConfig {
+                config: HermesConfig::default(),
+                context_window: 32_768,
+                workspace_root: workspace,
+                home,
+            },
+            Arc::new(StateStore::open(&database).unwrap()),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            agent.steer_evidence_for_ticket(5150),
+            Some(SteerTicketState::NeedsConfirmation),
+            "a receipt for the retired admission keeps answering it"
+        );
+        assert_eq!(agent.steer_evidence_for_ticket(5151), None);
+    }
+
     #[tokio::test]
     async fn delegated_child_turns_do_not_drain_global_steers() {
         let (agent, _dir, parent) =
@@ -9598,6 +11143,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_argument_episode_exports_one_receipt_with_attempt_counts() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedCountingTool {
+            name: "read_file",
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let mut batch = completed_tool_calls(vec![ToolCall {
+            id: "call_bad".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: serde_json::json!("not-an-object"),
+        }]);
+        batch.message.content = "checking the file".to_owned();
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            config,
+            registry,
+            vec![batch.clone(), batch.clone(), batch, stop_response()],
+        );
+        let session = agent.new_session("malformed-receipt", "cli").unwrap();
+
+        let outcome = agent
+            .run_turn(&session.id, "work", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.final_response, "done");
+        assert_eq!(outcome.iterations, 4);
+        assert_eq!(outcome.retry_receipts.len(), 1);
+        let receipt = &outcome.retry_receipts[0];
+        assert_eq!(receipt.cause, RetryCause::InvalidToolArgs);
+        assert_eq!(receipt.outcome, RetryOutcome::Succeeded);
+        assert_eq!(receipt.attempts, 3);
+        assert_eq!(
+            receipt.discarded_chars,
+            u64::try_from("checking the file".chars().count() * 2).unwrap()
+        );
+        assert_eq!(receipt.delivered_chars, 0);
+        assert_eq!(receipt.waited_ms, 0);
+        assert!(
+            receipt
+                .describe()
+                .contains("Retry succeeded: invalid tool arguments")
+        );
+        assert_eq!(provider.recorded_requests().len(), 4);
+    }
+
+    #[tokio::test]
     async fn effectful_sibling_retries_whole_response_then_pairs_recovery_by_id() {
         let writes = Arc::new(AtomicUsize::new(0));
         let reads = Arc::new(AtomicUsize::new(0));
@@ -9695,11 +11288,16 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(
-            matches!(&error, HermesError::Protocol(message)
-                if message.contains("malformed tool-call arguments")),
-            "{error}"
+        let HermesError::Provider(message) = &error else {
+            panic!("expected a typed provider failure, got {error:?}");
+        };
+        assert_eq!(
+            crate::error_surface::typed_failure_reason(message),
+            Some(crate::error_surface::MALFORMED_TOOL_CALL_REASON)
         );
+        assert!(message.contains("kept sending tool calls"));
+        assert!(message.contains("not valid JSON objects"));
+        assert!(message.contains("Switch to a different model with /model"));
         assert_eq!(provider.recorded_requests().len(), 7);
         assert_eq!(writes.load(Ordering::SeqCst), 0);
         let stored = agent.store.load_messages(&session.id).unwrap();
@@ -11636,6 +13234,89 @@ mod tests {
         }
     }
 
+    /// Emits one metered usage report, then fails or returns a matching response.
+    struct StreamUsageProvider {
+        name: &'static str,
+        usage: TokenUsage,
+        interrupted: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for StreamUsageProvider {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        async fn complete(
+            &self,
+            _req: &ChatRequest,
+            stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            if let Some(tx) = stream_tx {
+                let _ = tx.send(StreamChunk::Usage(self.usage)).await;
+            }
+            if self.interrupted {
+                return Err(HermesError::Provider("stream cut".to_owned()));
+            }
+            Ok(ChatResponse {
+                message: Message::assistant("done", None, Vec::new()),
+                usage: self.usage,
+                finish_reason: "stop".to_owned(),
+                model: "stream-usage-model".to_owned(),
+            })
+        }
+    }
+
+    fn stream_usage(input_tokens: u64, output_tokens: u64) -> TokenUsage {
+        TokenUsage {
+            input_tokens,
+            output_tokens,
+            ..TokenUsage::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_stream_usage_reaches_session_accounting() {
+        let (agent, _directory) = agent_with_provider_handle(Arc::new(StreamUsageProvider {
+            name: "interrupted-stream-usage",
+            usage: stream_usage(120, 45),
+            interrupted: true,
+        }));
+        let session = agent
+            .new_session("interrupted-stream-usage", "test")
+            .unwrap();
+
+        let error = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Provider(_)), "{error}");
+
+        let stored = agent.store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(stored.usage.input_tokens, 120);
+        assert_eq!(stored.usage.output_tokens, 45);
+    }
+
+    #[tokio::test]
+    async fn returned_stream_usage_is_not_booked_twice() {
+        let (agent, _directory) = agent_with_provider_handle(Arc::new(StreamUsageProvider {
+            name: "returned-stream-usage",
+            usage: stream_usage(120, 45),
+            interrupted: false,
+        }));
+        let session = agent.new_session("returned-stream-usage", "test").unwrap();
+
+        let outcome = agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap();
+        assert_eq!(outcome.usage, stream_usage(120, 45));
+
+        let stored = agent.store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(stored.usage.input_tokens, 120);
+        assert_eq!(stored.usage.output_tokens, 45);
+    }
+
     #[tokio::test]
     async fn interrupted_single_tool_call_is_repaired_before_provider_request() {
         let call = ToolCall {
@@ -12005,6 +13686,37 @@ mod tests {
                 .all(|message| { message.role != Role::Assistant && message.role != Role::Tool })
         );
         assert_eq!(requests[0].messages, requests[1].messages);
+    }
+
+    #[test]
+    fn discarded_reply_release_only_rewrites_the_current_anchor_to_prompt_only() {
+        let messages = vec![Message::system("SYSTEM"), Message::user("hello")];
+        let anchor = capture_usage_anchor(
+            &messages,
+            TokenUsage {
+                input_tokens: 9_000,
+                output_tokens: 3,
+                ..TokenUsage::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(anchor.prompt_tokens, 9_000);
+        assert_eq!(anchor.completion_tokens, 3);
+
+        let mut usage_anchor: Option<UsageAnchor> = Some(anchor.clone());
+        release_usage_anchor_for_discarded_reply(&mut usage_anchor, Some(&anchor), &messages);
+        let released = usage_anchor.as_ref().unwrap();
+        assert!(released.prompt_only);
+        assert_eq!(released.prompt_tokens, 9_000);
+        assert_eq!(released.completion_tokens, 0);
+
+        // A response whose assistant row already reached the transcript owns that
+        // reply and must not have it released.
+        let mut appended = messages.clone();
+        appended.push(Message::assistant("kept reply", None, Vec::new()));
+        let mut usage_anchor = Some(anchor.clone());
+        release_usage_anchor_for_discarded_reply(&mut usage_anchor, Some(&anchor), &appended);
+        assert_eq!(usage_anchor, Some(anchor));
     }
 
     #[tokio::test]
@@ -12589,6 +14301,141 @@ mod tests {
                 .to_string()
                 .contains("session transcript changed during compaction")
         );
+    }
+
+    /// Records the session's compression lease holder as the summary is being
+    /// produced, so the test can observe the lease mid-flight.
+    struct LeaseProbingProvider {
+        store: Arc<StateStore>,
+        session_id: SessionId,
+        observed: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for LeaseProbingProvider {
+        fn name(&self) -> &'static str {
+            "lease-probe"
+        }
+
+        async fn complete(
+            &self,
+            _request: &hermes_providers::types::ChatRequest,
+            _stream_tx: Option<hermes_providers::types::ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            *self.observed.lock().unwrap() = Some(
+                self.store
+                    .compression_lock_holder(&self.session_id)
+                    .unwrap()
+                    .unwrap_or_else(|| "none".to_owned()),
+            );
+            Ok(ChatResponse {
+                message: Message::assistant(
+                    "Summarized the recorded turns; the compaction reduced the transcript.",
+                    None,
+                    Vec::new(),
+                ),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: "mock-model".to_owned(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_session_conflicts_while_another_attempt_holds_the_lease() {
+        let agent = scripted_agent(HermesConfig::default());
+        let session = agent.new_session("compact-lease-conflict", "cli").unwrap();
+        assert!(
+            agent
+                .store
+                .try_acquire_compression_lock(&session.id, "other-attempt", 60)
+                .unwrap()
+        );
+
+        let conflict = agent
+            .compact_session(&session.id, watch::channel(false).1)
+            .await
+            .unwrap_err();
+        assert!(matches!(conflict, HermesError::Conflict(_)));
+
+        // The foreign lease is untouched: the failed attempt released nothing
+        // it never owned.
+        assert_eq!(
+            agent
+                .store
+                .compression_lock_holder(&session.id)
+                .unwrap()
+                .as_deref(),
+            Some("other-attempt")
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_session_holds_the_lease_for_the_live_compression_and_releases_it() {
+        let mut config = HermesConfig::default();
+        config.compression.enabled = false;
+        config.compression.keep_recent_turns = 1;
+        let agent = scripted_agent(config);
+        let session = agent.new_session("compact-lease-live", "cli").unwrap();
+        for idx in 0..4 {
+            agent
+                .store
+                .append_message(
+                    &session.id,
+                    &Message::assistant(
+                        format!(
+                            "Recorded pass {idx} over the session history, confirmed the appended turns alternate roles as the store expects, and kept the payload long enough that a genuine compaction strictly reduces the estimated size of the transcript while the summary the provider renders stays far shorter than the range it replaces."
+                        ),
+                        None,
+                        Vec::new(),
+                    ),
+                )
+                .unwrap();
+            agent
+                .store
+                .append_message(
+                    &session.id,
+                    &Message::user(format!(
+                        "Requested the {idx} compaction check after reviewing the appended history and asked for the older turns to be summarized once the estimated size clearly drops, keeping the retained boundary on the most recent request verbatim."
+                    )),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            agent.store.compression_lock_holder(&session.id).unwrap(),
+            None
+        );
+
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let racing = agent.clone().with_compression_provider(
+            Arc::new(LeaseProbingProvider {
+                store: Arc::clone(&agent.store),
+                session_id: session.id.clone(),
+                observed: Arc::clone(&observed),
+            }),
+            "mock-model",
+        );
+        let outcome = racing
+            .compact_session(&session.id, watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(outcome.compressed);
+
+        // The lease was live under this attempt's unique name while the
+        // summary was being produced, so an armed compression hold gate
+        // protects the real compression.
+        let observed_holder = observed.lock().unwrap().clone().expect("lease observed");
+        assert!(
+            observed_holder.starts_with("engine-"),
+            "the attempt held the lease during compression: {observed_holder}"
+        );
+        // It is released once the attempt exits, after the commit.
+        assert_eq!(
+            agent.store.compression_lock_holder(&session.id).unwrap(),
+            None
+        );
+        // The commit went through the leased path: the audit row is recorded.
+        assert_eq!(agent.store.list_compressions(&session.id).unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -263,8 +263,10 @@ impl BrowserTool {
         ensure_fields(args, &["action", "tab", "url"])?;
         let tab = tab_name(args)?;
         let url = required_string(args, "url")?;
-        let checked = self.policy.resolve_and_validate_url(url).await?;
         let session_id = ctx.session_id.as_str();
+        // Validate the destination before binding a transport: a rejected
+        // scheme or SSRF target must never open or register a blank tab.
+        let checked = self.policy.resolve_and_validate_url(url).await?;
         let transport = self.ensure_transport(session_id, &tab).await?;
         let response = transport.navigate(checked.as_str()).await?;
         let title = response
@@ -1496,21 +1498,118 @@ fn scrub_url_credentials(message: &str) -> String {
     sanitized
 }
 
-/// Return the maximal non-whitespace substrings of `message` that begin with
-/// one of the supported URL scheme prefixes.
+/// Return the URL-shaped substrings of `message` that begin with one of the
+/// supported URL scheme prefixes.
+///
+/// Whitespace-delimited tokens are scanned for every supported scheme
+/// occurrence, ASCII case-insensitively (`HTTPS://` matches `https://`).
+/// Trailing punctuation (`'`, `"`, `>`, `,`, `;`, `.`, `:`, `?`, `!`,
+/// `` ` ``) is stripped from each candidate. A closing bracket (`]`, `)`, or
+/// `}`) is stripped only while it closes a bracket that is not balanced by an
+/// opening bracket inside the candidate, so a bare IPv6 authority
+/// (`https://user:pass@[::1]`) and balanced path parentheses survive intact.
+/// One token may carry several URLs — a scheme occurrence preceded by a
+/// separator (`,`, `;`, `)`, `]`, `}`, `>`, `"`, `'`, `(`) starts a new
+/// candidate, so `https://a:b@h1,https://c:d@h2` yields two candidates while
+/// a scheme nested inside a longer URL (`?url=` in a query) keeps the token
+/// intact for exact parsing.
 fn url_candidates(message: &str) -> Vec<String> {
-    const SUPPORTED_SCHEMES: [&str; 4] = ["http://", "https://", "ws://", "wss://"];
+    const SUPPORTED_SCHEMES: [&str; 6] = [
+        "http://",
+        "https://",
+        "ws://",
+        "wss://",
+        "ftp://",
+        "socks5://",
+    ];
+    const SPLIT_PREDECESSORS: [char; 9] = [',', ';', ')', ']', '}', '>', '"', '\'', '('];
+
     let mut candidates = Vec::new();
     for token in message.split_whitespace() {
-        let start = SUPPORTED_SCHEMES
+        // ASCII-lowercasing preserves byte offsets, so scheme positions found
+        // in the lowered copy index the original token exactly.
+        let lowered = token.to_ascii_lowercase();
+        let mut starts: Vec<usize> = Vec::new();
+        let mut cursor = 0_usize;
+        while let Some(offset) = SUPPORTED_SCHEMES
             .into_iter()
-            .filter_map(|scheme| token.find(scheme))
-            .min();
-        if let Some(start) = start {
-            candidates.push(token[start..].to_owned());
+            .filter_map(|scheme| {
+                lowered
+                    .get(cursor..)
+                    .and_then(|rest| rest.find(scheme))
+                    .map(|found| cursor + found)
+            })
+            .min()
+        {
+            let splits = starts.is_empty()
+                || token[..offset]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|previous| SPLIT_PREDECESSORS.contains(&previous));
+            if splits {
+                starts.push(offset);
+            }
+            cursor = offset + 1;
+        }
+        for (index, &start) in starts.iter().enumerate() {
+            let end = starts.get(index + 1).copied().unwrap_or(token.len());
+            let Some(candidate) = token.get(start..end) else {
+                continue;
+            };
+            let candidate = trim_url_candidate(candidate);
+            if !candidate.is_empty() {
+                candidates.push(candidate.to_owned());
+            }
         }
     }
     candidates
+}
+
+/// Trim trailing sentence punctuation from one candidate URL while preserving
+/// brackets that belong to the URL itself.
+///
+/// A trailing `]`, `)`, or `}` is stripped only while its closing count
+/// exceeds the matching opening count inside the candidate. This keeps a bare
+/// IPv6 authority such as `https://user:pass@[::1]` parseable, removes the
+/// enclosing punctuation in `[https://user:pass@[::1]]`, and leaves balanced
+/// path parentheses intact.
+fn trim_url_candidate(candidate: &str) -> &str {
+    const TRAILING_DELIMITERS: [char; 10] = ['!', '.', ',', ';', ':', '?', '"', '\'', '>', '`'];
+
+    // Net closing-bracket balance per bracket kind: square, round, curly.
+    let mut balance = [0_isize; 3];
+    for character in candidate.chars() {
+        match character {
+            '[' => balance[0] -= 1,
+            ']' => balance[0] += 1,
+            '(' => balance[1] -= 1,
+            ')' => balance[1] += 1,
+            '{' => balance[2] -= 1,
+            '}' => balance[2] += 1,
+            _ => {}
+        }
+    }
+    let mut end = candidate.len();
+    for character in candidate.chars().rev() {
+        let bracket = match character {
+            ']' => Some(0),
+            ')' => Some(1),
+            '}' => Some(2),
+            _ => None,
+        };
+        let strip = match bracket {
+            Some(index) => balance[index] > 0,
+            None => TRAILING_DELIMITERS.contains(&character),
+        };
+        if !strip {
+            break;
+        }
+        end = end.saturating_sub(character.len_utf8());
+        if let Some(index) = bracket {
+            balance[index] = balance[index].saturating_sub(1);
+        }
+    }
+    candidate.get(..end).unwrap_or(candidate)
 }
 
 /// Render the operator-configured CDP endpoint for model-visible output.
@@ -2237,5 +2336,132 @@ mod tests {
             );
             assert!(!rendered.contains("127.0.0.1"), "{endpoint}: {rendered}");
         }
+    }
+
+    #[test]
+    fn url_candidates_extract_quoted_comma_separated_and_expanded_schemes() {
+        // Enclosing quotes are stripped from a quoted URL token.
+        assert_eq!(
+            url_candidates("connect to \"https://svc:s3cr3t@10.2.3.4:8443\" failed"),
+            vec!["https://svc:s3cr3t@10.2.3.4:8443".to_owned()]
+        );
+
+        // One whitespace-delimited token can carry several comma-separated
+        // URLs, each extracted as its own candidate.
+        assert_eq!(
+            url_candidates("https://a:b@h1,https://c:d@h2"),
+            vec!["https://a:b@h1".to_owned(), "https://c:d@h2".to_owned()]
+        );
+
+        // Trailing punctuation is stripped and the expanded schemes are
+        // recognized.
+        assert_eq!(
+            url_candidates("dial socks5://user:pass@proxy:1080, then ftp://u:p@h.test/x)."),
+            vec![
+                "socks5://user:pass@proxy:1080".to_owned(),
+                "ftp://u:p@h.test/x".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn redact_browser_error_scrubs_quoted_comma_and_socks5_urls() {
+        let error = HermesError::Tool(
+            "connect to \"https://svc:s3cr3t@10.2.3.4:8443\" failed; fallback \
+             https://a:b@h1,https://c:d@h2; proxy socks5://user:pass@proxy:1080"
+                .to_owned(),
+        );
+        let rendered = redact_browser_error(
+            &VaultPreviewRedactor::new(),
+            &SecretScope::in_memory(),
+            error,
+        )
+        .to_string();
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+        assert!(!rendered.contains("svc:"), "{rendered}");
+        assert!(!rendered.contains("user:pass"), "{rendered}");
+        assert!(!rendered.contains("a:b@h1"), "{rendered}");
+        assert!(!rendered.contains("c:d@h2"), "{rendered}");
+        assert!(rendered.contains("https://10.2.3.4:8443"), "{rendered}");
+        assert!(rendered.contains("https://h1"), "{rendered}");
+        assert!(rendered.contains("https://h2"), "{rendered}");
+        assert!(rendered.contains("socks5://proxy:1080"), "{rendered}");
+    }
+
+    #[test]
+    fn url_candidates_strip_trailing_bang_and_match_uppercase_schemes() {
+        // A sentence-final `!` is stripped from the extracted candidate.
+        assert_eq!(
+            url_candidates("dial https://svc:s3cr3t@example.invalid:443! now"),
+            vec!["https://svc:s3cr3t@example.invalid:443".to_owned()]
+        );
+        // Schemes match ASCII case-insensitively, preserving the token's case.
+        assert_eq!(
+            url_candidates("dial HTTPS://svc:s3cr3t@example.invalid/ now"),
+            vec!["HTTPS://svc:s3cr3t@example.invalid/".to_owned()]
+        );
+        assert_eq!(
+            url_candidates("dial Ws://u:p@h.test:8080)."),
+            vec!["Ws://u:p@h.test:8080".to_owned()]
+        );
+    }
+
+    #[test]
+    fn url_candidates_preserve_balanced_ipv6_brackets_in_credential_urls() {
+        // A trailing `]` that balances the IPv6 authority opening bracket is
+        // part of the URL: trimming it would produce an unparseable candidate
+        // and leak the embedded credentials unredacted.
+        for input in [
+            "dial https://svc:s3cr3t@[::1] now",
+            "dial https://svc:s3cr3t@[::1]! now",
+            "[https://svc:s3cr3t@[::1]]",
+        ] {
+            assert_eq!(
+                url_candidates(input),
+                vec!["https://svc:s3cr3t@[::1]".to_owned()],
+                "{input}"
+            );
+        }
+
+        // The extracted candidates are parseable and their credentials are
+        // removed from the diagnostic.
+        for input in [
+            "dial https://svc:s3cr3t@[::1] failed",
+            "dial https://svc:s3cr3t@[::1]! failed",
+            "[https://svc:s3cr3t@[::1]]",
+        ] {
+            let rendered = redact_browser_error(
+                &VaultPreviewRedactor::new(),
+                &SecretScope::in_memory(),
+                HermesError::Tool(input.to_owned()),
+            )
+            .to_string();
+            assert!(!rendered.contains("s3cr3t"), "{rendered}");
+            assert!(!rendered.contains("svc:"), "{rendered}");
+            assert!(rendered.contains("::1"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn redact_browser_error_scrubs_bang_terminated_and_uppercase_credential_urls() {
+        let error = HermesError::Tool(
+            "dial https://svc:s3cr3t@example.invalid:443! or HTTPS://svc:s3cr3t@example.invalid/ \
+             failed"
+                .to_owned(),
+        );
+        let rendered = redact_browser_error(
+            &VaultPreviewRedactor::new(),
+            &SecretScope::in_memory(),
+            error,
+        )
+        .to_string();
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+        assert!(!rendered.contains("svc:"), "{rendered}");
+        assert!(rendered.contains("https://example.invalid!"), "{rendered}");
+        assert_eq!(
+            rendered.matches("https://example.invalid").count(),
+            2,
+            "{rendered}"
+        );
     }
 }

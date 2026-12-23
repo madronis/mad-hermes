@@ -206,6 +206,32 @@ async fn browser_navigation_checks_policy_before_every_transport_call() {
 }
 
 #[tokio::test]
+async fn rejected_navigation_never_opens_a_lazily_configured_tab() {
+    let directory = TempDir::new().unwrap();
+    let ctx = context(directory.path());
+    let server = LoopbackCdpServer::start().await;
+    let sessions = Arc::new(BrowserSessionManager::default());
+    let tool = BrowserTool::with_cdp_config(
+        Arc::clone(&sessions),
+        BrowserUrlPolicy::new_allow_private(),
+        server.config(),
+    );
+
+    // The URL is rejected before the lazy transport is bound: no browser tab
+    // is opened, registered, or contacted.
+    let error = tool
+        .execute(
+            json!({"action": "navigate", "tab": "main", "url": "file:///etc/passwd"}),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, HermesError::Security(_)), "{error}");
+    assert_eq!(sessions.session_count().await, 0);
+    assert!(server.commands().await.is_empty());
+}
+
+#[tokio::test]
 async fn browser_snapshot_evaluation_and_tabs_redact_nested_secrets() {
     let directory = TempDir::new().unwrap();
     let ctx = context(directory.path());

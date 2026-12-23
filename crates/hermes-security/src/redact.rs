@@ -7,6 +7,7 @@
 //! generic `password =`-style assignments) is applied so leaked material never
 //! reaches transcripts or logs.
 
+use std::io::Write;
 use std::sync::LazyLock;
 
 use hermes_core::SecretScope;
@@ -249,6 +250,72 @@ impl Redactor {
         };
         second_mac.update(b);
         second_mac.verify_slice(tag.as_slice()).is_ok()
+    }
+}
+
+/// Streaming SHA-256 digest writer that refuses input past a fixed byte budget.
+///
+/// Serializers write through this type, so an oversized document is abandoned
+/// while it is being produced: no full serialized copy is ever buffered, and a
+/// refused write raises `InvalidData` before more bytes are hashed.
+pub struct Sha256Writer {
+    hasher: Sha256,
+    written: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Sha256Writer {
+    /// Create a writer that accepts at most `limit` bytes.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            hasher: Sha256::new(),
+            written: 0,
+            limit,
+            exceeded: false,
+        }
+    }
+
+    /// Number of bytes accepted so far.
+    #[must_use]
+    pub fn written(&self) -> usize {
+        self.written
+    }
+
+    /// Whether a write was refused because it would exceed the limit.
+    #[must_use]
+    pub fn exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    /// Finish the digest as a lowercase 64-character hex string.
+    #[must_use]
+    pub fn finish(self) -> String {
+        hex::encode(self.hasher.finalize())
+    }
+}
+
+impl Write for Sha256Writer {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        match self.written.checked_add(buffer.len()) {
+            Some(next) if next <= self.limit => {
+                self.hasher.update(buffer);
+                self.written = next;
+                Ok(buffer.len())
+            }
+            _ => {
+                self.exceeded = true;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("digest input exceeds the {}-byte limit", self.limit),
+                ))
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -751,5 +818,33 @@ mod tests {
         ));
         assert!(Redactor::constant_time_eq(b"", b""));
         assert!(!Redactor::constant_time_eq(b"", b"\0"));
+    }
+
+    #[test]
+    fn sha256_writer_matches_the_one_shot_digest_and_stops_at_its_limit() {
+        use std::io::Write as _;
+
+        let mut writer = Sha256Writer::new(64);
+        writer.write_all(b"abc").unwrap();
+        assert_eq!(writer.written(), 3);
+        assert!(!writer.exceeded());
+        assert_eq!(writer.finish(), Redactor::sha256_hex(b"abc"));
+
+        let mut chunked = Sha256Writer::new(64);
+        for chunk in ["a".as_bytes(), "b".as_bytes(), "c".as_bytes()] {
+            chunked.write_all(chunk).unwrap();
+        }
+        assert_eq!(chunked.finish(), Redactor::sha256_hex(b"abc"));
+
+        let mut bounded = Sha256Writer::new(4);
+        assert!(bounded.write_all(b"abcde").is_err());
+        assert!(bounded.exceeded());
+        assert_eq!(bounded.written(), 0);
+
+        let mut split = Sha256Writer::new(4);
+        split.write_all(b"abcd").unwrap();
+        assert!(split.write_all(b"e").is_err());
+        assert!(split.exceeded());
+        assert_eq!(split.written(), 4);
     }
 }

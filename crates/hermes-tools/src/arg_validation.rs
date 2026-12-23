@@ -16,6 +16,14 @@
 //! byte-size bounds are refused as `invalid_arguments` instead of being
 //! authorized, and closed-schema checks fail closed on non-object arguments and
 //! on unknown keys nested inside closed sub-objects.
+//!
+//! Schema validation ([`check_tool_args`]) refuses mismatched arguments before
+//! a tool runs, with an `invalid_arguments` classification that names each
+//! field, its constraint, the declared field description, and the received
+//! value; the host-supplied `ctx` name, non-object documents, and nesting
+//! beyond [`MAX_ARGUMENT_DEPTH`] are refused fail-closed, and every schema
+//! walk is additionally capped by the `MAX_SCHEMA_VISITS` visit budget so a
+//! hostile shared-`$ref` branch DAG terminates fail-closed in bounded time.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -42,6 +50,13 @@ const OPEN_ROOT_KEYWORDS: &[&str] = &["anyOf", "oneOf", "allOf", "$ref", "patter
 /// back unresolved rather than looping.
 const MAX_SCHEMA_REF_DEPTH: usize = 16;
 
+/// Global bound on schema-node visits in one `schema_accepts_value` /
+/// `schema_accepts_kind` walk. Depth alone cannot bound a shared-`$ref` DAG
+/// where every level branches (`k` branches per level over `depth` levels is
+/// `k^depth` naive paths), so every entry consumes one visit and an exhausted
+/// budget fails closed.
+const MAX_SCHEMA_VISITS: usize = 512;
+
 /// Nesting bound for JSON-string normalization; values below it are kept as
 /// received rather than recursed into.
 const MAX_NORMALIZE_DEPTH: usize = 64;
@@ -61,6 +76,20 @@ pub const MAX_CANONICAL_BYTES: usize = 65_536;
 /// Largest decimal shift worth attempting on a non-zero `i64`: `i64::MAX` is
 /// below `10^19`, so any larger power of ten overflows or leaves a remainder.
 const MAX_EXACT_INTEGER_SHIFT: u32 = 19;
+
+/// Maximum field-level problems reported in one invalid-arguments refusal.
+pub const MAX_ARGUMENT_PROBLEMS: usize = 8;
+
+/// Maximum characters of a received value's rendering kept in a refusal.
+pub const MAX_RECEIVED_REPR_CHARS: usize = 40;
+
+/// Nesting bound for an argument document; deeper values are refused
+/// fail-closed instead of being walked.
+pub const MAX_ARGUMENT_DEPTH: usize = 64;
+
+/// Argument name the host supplies itself; a call that includes it is refused
+/// before the tool runs.
+pub const HOST_SUPPLIED_ARGUMENT: &str = "ctx";
 
 /// Declared JSON type of one schema fragment: a scalar kind or a union of kinds.
 enum Expected {
@@ -268,8 +297,20 @@ fn schema_allows_null(schema: &Value) -> bool {
 }
 
 /// Whether `schema` permits JSON type `kind` via `type` or any
-/// `anyOf`/`oneOf`/`allOf` branch, bounded against reference cycles.
-fn schema_accepts_kind(schema: &Value, kind: &str, root: &Value, depth: usize) -> bool {
+/// `anyOf`/`oneOf`/`allOf` branch, bounded against reference cycles by `depth`
+/// and against exponential branch fan-out by `remaining_visits` (exhausted
+/// budgets fail closed).
+fn schema_accepts_kind(
+    schema: &Value,
+    kind: &str,
+    root: &Value,
+    depth: usize,
+    remaining_visits: &mut usize,
+) -> bool {
+    if *remaining_visits == 0 {
+        return false;
+    }
+    *remaining_visits -= 1;
     if depth == 0 {
         return false;
     }
@@ -291,9 +332,9 @@ fn schema_accepts_kind(schema: &Value, kind: &str, root: &Value, depth: usize) -
             .get(*union_key)
             .and_then(Value::as_array)
             .is_some_and(|branches| {
-                branches
-                    .iter()
-                    .any(|branch| schema_accepts_kind(branch, kind, root, depth - 1))
+                branches.iter().any(|branch| {
+                    schema_accepts_kind(branch, kind, root, depth - 1, remaining_visits)
+                })
             })
     })
 }
@@ -301,10 +342,17 @@ fn schema_accepts_kind(schema: &Value, kind: &str, root: &Value, depth: usize) -
 /// Recursively parse JSON-encoded strings where the schema expects an array or
 /// object; strings at positions expecting `string` survive untouched.
 ///
-/// Recursion is bounded by [`MAX_NORMALIZE_DEPTH`]; deeper values are kept as
-/// received.
-fn normalize_json_strings_for_schema(value: &Value, schema: &Value, root: &Value) -> Value {
-    normalize_json_strings_for_schema_inner(value, schema, root, MAX_NORMALIZE_DEPTH)
+/// `keep_strings` (strict tools) also leaves a string alone when a union
+/// accepts both `string` and a container, so a legitimate JSON-looking string
+/// field is never parsed. Recursion is bounded by [`MAX_NORMALIZE_DEPTH`];
+/// deeper values are kept as received.
+fn normalize_json_strings_for_schema(
+    value: &Value,
+    schema: &Value,
+    root: &Value,
+    keep_strings: bool,
+) -> Value {
+    normalize_json_strings_for_schema_inner(value, schema, root, keep_strings, MAX_NORMALIZE_DEPTH)
 }
 
 /// One bounded step of [`normalize_json_strings_for_schema`]; `depth` is the
@@ -313,6 +361,7 @@ fn normalize_json_strings_for_schema_inner(
     value: &Value,
     schema: &Value,
     root: &Value,
+    keep_strings: bool,
     depth: usize,
 ) -> Value {
     if depth == 0 {
@@ -321,12 +370,17 @@ fn normalize_json_strings_for_schema_inner(
     let resolved = resolve_local_schema_ref(schema, root);
     let schema = &*resolved;
     if let Some(text) = value.as_str() {
-        if schema_accepts_kind(schema, "string", root, MAX_SCHEMA_REF_DEPTH) {
+        let mut visits = MAX_SCHEMA_VISITS;
+        if keep_strings
+            && schema_accepts_kind(schema, "string", root, MAX_SCHEMA_REF_DEPTH, &mut visits)
+        {
             return value.clone();
         }
         let trimmed = text.trim();
-        let expects_array = schema_accepts_kind(schema, "array", root, MAX_SCHEMA_REF_DEPTH);
-        let expects_object = schema_accepts_kind(schema, "object", root, MAX_SCHEMA_REF_DEPTH);
+        let expects_array =
+            schema_accepts_kind(schema, "array", root, MAX_SCHEMA_REF_DEPTH, &mut visits);
+        let expects_object =
+            schema_accepts_kind(schema, "object", root, MAX_SCHEMA_REF_DEPTH, &mut visits);
         if !((expects_array && trimmed.starts_with('['))
             || (expects_object && trimmed.starts_with('{')))
         {
@@ -336,7 +390,13 @@ fn normalize_json_strings_for_schema_inner(
             return value.clone();
         };
         if (parsed.is_array() && expects_array) || (parsed.is_object() && expects_object) {
-            return normalize_json_strings_for_schema_inner(&parsed, schema, root, depth - 1);
+            return normalize_json_strings_for_schema_inner(
+                &parsed,
+                schema,
+                root,
+                keep_strings,
+                depth - 1,
+            );
         }
         return value.clone();
     }
@@ -348,7 +408,13 @@ fn normalize_json_strings_for_schema_inner(
             items
                 .iter()
                 .map(|item| {
-                    normalize_json_strings_for_schema_inner(item, items_schema, root, depth - 1)
+                    normalize_json_strings_for_schema_inner(
+                        item,
+                        items_schema,
+                        root,
+                        keep_strings,
+                        depth - 1,
+                    )
                 })
                 .collect(),
         );
@@ -368,6 +434,7 @@ fn normalize_json_strings_for_schema_inner(
                         field,
                         property_schema,
                         root,
+                        keep_strings,
                         depth - 1,
                     ),
                 );
@@ -572,7 +639,7 @@ pub fn coerce_tool_args(args: &Value, parameters: &Value, strict: bool) -> Value
         if strict && (value.is_array() || value.is_object()) {
             repaired.insert(
                 key.clone(),
-                normalize_json_strings_for_schema(value, prop_schema, parameters),
+                normalize_json_strings_for_schema(value, prop_schema, parameters, strict),
             );
             continue;
         }
@@ -587,7 +654,12 @@ pub fn coerce_tool_args(args: &Value, parameters: &Value, strict: bool) -> Value
                 if coerced != *value {
                     repaired.insert(
                         key.clone(),
-                        normalize_json_strings_for_schema(&coerced, prop_schema, parameters),
+                        normalize_json_strings_for_schema(
+                            &coerced,
+                            prop_schema,
+                            parameters,
+                            strict,
+                        ),
                     );
                     continue;
                 }
@@ -601,7 +673,7 @@ pub fn coerce_tool_args(args: &Value, parameters: &Value, strict: bool) -> Value
             {
                 repaired.insert(
                     key.clone(),
-                    normalize_json_strings_for_schema(value, prop_schema, parameters),
+                    normalize_json_strings_for_schema(value, prop_schema, parameters, strict),
                 );
             }
             continue;
@@ -612,7 +684,7 @@ pub fn coerce_tool_args(args: &Value, parameters: &Value, strict: bool) -> Value
         let coerced = coerce_value(text, expected.as_ref(), prop_schema);
         if coerced != *value {
             let coerced = if coerced.is_array() || coerced.is_object() {
-                normalize_json_strings_for_schema(&coerced, prop_schema, parameters)
+                normalize_json_strings_for_schema(&coerced, prop_schema, parameters, strict)
             } else {
                 coerced
             };
@@ -907,6 +979,320 @@ pub fn closed_schema_refusal(
         return None;
     }
     Some(classified_tool_error(&violations.join("; "), strict_args))
+}
+
+/// Render `value` the way a refusal names what was received: the JSON type
+/// name followed by a repr-style rendering truncated to
+/// [`MAX_RECEIVED_REPR_CHARS`] characters.
+#[must_use]
+pub fn received_value_description(value: &Value) -> String {
+    let (type_name, rendered) = match value {
+        Value::Null => ("NoneType", "None".to_owned()),
+        Value::Bool(true) => ("bool", "True".to_owned()),
+        Value::Bool(false) => ("bool", "False".to_owned()),
+        Value::Number(number) => {
+            if number.is_i64() || number.is_u64() {
+                ("int", number.to_string())
+            } else {
+                ("float", number.to_string())
+            }
+        }
+        Value::String(_) => ("str", value.to_string()),
+        Value::Array(_) => ("list", value.to_string()),
+        Value::Object(_) => ("dict", value.to_string()),
+    };
+    let shown = if rendered.chars().count() <= MAX_RECEIVED_REPR_CHARS {
+        rendered
+    } else {
+        let mut truncated: String = rendered.chars().take(MAX_RECEIVED_REPR_CHARS - 3).collect();
+        truncated.push_str("...");
+        truncated
+    };
+    format!("{type_name} {shown}")
+}
+
+/// Format one field-level problem: `path: message`, the declared field
+/// description in parentheses when present, and `; got <received>` for every
+/// problem that has a received value (missing fields do not).
+#[must_use]
+pub fn format_argument_problem(
+    path: &str,
+    message: &str,
+    hint: Option<&str>,
+    received: Option<&Value>,
+) -> String {
+    let mut text = format!("{path}: {message}");
+    if let Some(hint) = hint.filter(|hint| !hint.is_empty()) {
+        text = format!("{text} ({hint})");
+    }
+    if let Some(received) = received {
+        text = format!("{text}; got {}", received_value_description(received));
+    }
+    text
+}
+
+/// The refusal message naming the tool and each problem, period-terminated:
+/// `{tool}: invalid arguments. {problem}; {problem}.`
+#[must_use]
+pub fn argument_error_message(tool_name: &str, problems: &[String]) -> String {
+    format!("{tool_name}: invalid arguments. {}.", problems.join("; "))
+}
+
+/// The bounded [`ToolResult`] refusal for arguments that do not match the
+/// declared inputs: classified [`INVALID_ARGUMENTS_ERROR_TYPE`], and states
+/// that the tool was NOT invoked.
+#[must_use]
+pub fn invalid_arguments_refusal(tool_name: &str, problems: &[String]) -> ToolResult {
+    tool_error(
+        &format!(
+            "{} The tool was NOT invoked.",
+            argument_error_message(tool_name, problems)
+        ),
+        Some(INVALID_ARGUMENTS_ERROR_TYPE),
+    )
+}
+
+/// Whether `value` satisfies the JSON type `kind` with JSON Schema semantics:
+/// `integer` accepts a finite whole number written as a float (`2.0`),
+/// `number` accepts any finite number and rejects non-finite floats, and
+/// `null` accepts only `null`.
+fn json_type_matches(kind: &str, value: &Value) -> bool {
+    match kind {
+        "string" => value.is_string(),
+        "integer" => match value.as_number() {
+            Some(number) if number.is_i64() || number.is_u64() => true,
+            Some(number) => number
+                .as_f64()
+                .is_some_and(|float| float.is_finite() && float.fract() == 0.0),
+            None => false,
+        },
+        "number" => value
+            .as_number()
+            .and_then(serde_json::Number::as_f64)
+            .is_some_and(f64::is_finite),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
+/// Whether `schema` accepts `value`, following document-local `$ref`s and
+/// `anyOf`/`oneOf` branches, bounded against reference cycles by `depth` and
+/// against exponential branch fan-out by `remaining_visits` (exhausted budgets
+/// fail closed). A `null` value is accepted only when the schema explicitly
+/// permits it.
+fn schema_accepts_value(
+    schema: &Value,
+    value: &Value,
+    root: &Value,
+    depth: usize,
+    remaining_visits: &mut usize,
+) -> bool {
+    if *remaining_visits == 0 {
+        return false;
+    }
+    *remaining_visits -= 1;
+    if depth == 0 {
+        return false;
+    }
+    if value.is_null() {
+        return schema_allows_null(schema);
+    }
+    let resolved = resolve_local_schema_ref(schema, root);
+    let Some(object) = resolved.as_object() else {
+        return false;
+    };
+    if let Some(declared) = object.get("type").filter(|declared| !declared.is_null()) {
+        return match declared {
+            Value::String(kind) => json_type_matches(kind, value),
+            Value::Array(kinds) => kinds.iter().any(|kind| {
+                kind.as_str()
+                    .is_some_and(|kind| json_type_matches(kind, value))
+            }),
+            _ => false,
+        };
+    }
+    ["anyOf", "oneOf"].iter().any(|union_key| {
+        object
+            .get(*union_key)
+            .and_then(Value::as_array)
+            .is_some_and(|branches| {
+                branches.iter().any(|branch| {
+                    schema_accepts_value(branch, value, root, depth - 1, remaining_visits)
+                })
+            })
+    })
+}
+
+/// Human-readable declared type of `schema` for a refusal message.
+fn describe_expected_type(schema: &Value, root: &Value) -> String {
+    match schema_expected_type(schema, root) {
+        Some(Expected::Single(kind)) => kind,
+        Some(Expected::Union(kinds)) if !kinds.is_empty() => kinds.join(" or "),
+        _ => "a value matching the declared schema".to_owned(),
+    }
+}
+
+/// Whether `value` nests deeper than [`MAX_ARGUMENT_DEPTH`], walked with an
+/// explicit stack so a hostile document cannot exhaust the call stack.
+fn exceeds_argument_depth(value: &Value) -> bool {
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 1)];
+    while let Some((current, depth)) = stack.pop() {
+        if depth > MAX_ARGUMENT_DEPTH {
+            return true;
+        }
+        match current {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            Value::Object(fields) => {
+                for field in fields.values() {
+                    stack.push((field, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Validate `args` against a tool's `parameters` schema and return every
+/// field-level problem, capped at [`MAX_ARGUMENT_PROBLEMS`].
+///
+/// Nesting deeper than [`MAX_ARGUMENT_DEPTH`] is refused before anything else,
+/// so a hostile deep document is never rendered into a refusal message; a
+/// non-object argument document and the host-supplied `ctx` name are refused
+/// outright. Declared properties are checked for presence (`required`), JSON
+/// type (a whole-number float counts as `integer`; non-finite floats never
+/// count as `number`), and `enum` membership; each problem names the field,
+/// its constraint, the declared field description when present, and the
+/// received value. `required` names the `properties` map does not declare are
+/// enforced the same way, and each property's schema walk is bounded by the
+/// `MAX_SCHEMA_VISITS` visit budget so hostile shared-`$ref` branchings fail
+/// closed.
+#[must_use]
+pub fn argument_problems(args: &Value, parameters: &Value) -> Vec<String> {
+    let mut problems = Vec::new();
+    if exceeds_argument_depth(args) {
+        problems.push(format_argument_problem(
+            "arguments",
+            &format!("nesting deeper than {MAX_ARGUMENT_DEPTH} levels"),
+            None,
+            None,
+        ));
+        return problems;
+    }
+    let Some(object) = args.as_object() else {
+        problems.push(format_argument_problem(
+            "arguments",
+            "expected an object",
+            None,
+            Some(args),
+        ));
+        return problems;
+    };
+    if object.contains_key(HOST_SUPPLIED_ARGUMENT) {
+        problems.push(format!("{HOST_SUPPLIED_ARGUMENT}: supplied by Hermes"));
+    }
+    let Some(params) = parameters.as_object() else {
+        problems.truncate(MAX_ARGUMENT_PROBLEMS);
+        return problems;
+    };
+    let empty_properties = Value::Object(Map::new());
+    let properties = params.get("properties").unwrap_or(&empty_properties);
+    let required: Vec<&str> = params
+        .get("required")
+        .and_then(Value::as_array)
+        .map_or_default(|required| required.iter().filter_map(Value::as_str).collect());
+    if let Some(properties) = properties.as_object() {
+        for (name, declared) in properties {
+            let hint = declared
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|description| !description.is_empty());
+            let Some(value) = object.get(name) else {
+                if required.contains(&name.as_str()) {
+                    problems.push(format_argument_problem(name, "Field required", hint, None));
+                }
+                continue;
+            };
+            let resolved = resolve_local_schema_ref(declared, parameters);
+            let mut visits = MAX_SCHEMA_VISITS;
+            if !schema_accepts_value(
+                &resolved,
+                value,
+                parameters,
+                MAX_SCHEMA_REF_DEPTH,
+                &mut visits,
+            ) {
+                let expected = describe_expected_type(&resolved, parameters);
+                problems.push(format_argument_problem(
+                    name,
+                    &format!("expected {expected}"),
+                    hint,
+                    Some(value),
+                ));
+            } else if let Some(options) = resolved.get("enum").and_then(Value::as_array)
+                && !options.contains(value)
+            {
+                problems.push(format_argument_problem(
+                    name,
+                    "expected one of the declared values",
+                    hint,
+                    Some(value),
+                ));
+            }
+        }
+    }
+    // A `required` name the properties map never declares is still required:
+    // refuse when the argument document lacks it.
+    for name in &required {
+        if object.contains_key(*name)
+            || properties
+                .as_object()
+                .is_some_and(|properties| properties.contains_key(*name))
+        {
+            continue;
+        }
+        problems.push(format_argument_problem(name, "Field required", None, None));
+    }
+    problems.truncate(MAX_ARGUMENT_PROBLEMS);
+    problems
+}
+
+/// Refuse tool arguments that do not match the declared inputs before the
+/// tool runs. Returns the arguments unchanged when every check passes, else
+/// the [`INVALID_ARGUMENTS_ERROR_TYPE`]-classified refusal naming each
+/// problem.
+pub fn check_tool_args(
+    tool_name: &str,
+    args: &Value,
+    parameters: &Value,
+) -> Result<Value, ToolResult> {
+    let problems = argument_problems(args, parameters);
+    if problems.is_empty() {
+        Ok(args.clone())
+    } else {
+        Err(invalid_arguments_refusal(tool_name, &problems))
+    }
+}
+
+/// Coerce `args` against `parameters`, then validate the repaired value:
+/// repaired integer and list inputs are checked against the schema, and any
+/// problem refuses the call fail-closed as `invalid_arguments` before the
+/// tool runs.
+pub fn parse_tool_args(
+    tool_name: &str,
+    args: &Value,
+    parameters: &Value,
+    strict: bool,
+) -> Result<Value, ToolResult> {
+    let repaired = coerce_tool_args(args, parameters, strict);
+    check_tool_args(tool_name, &repaired, parameters)
 }
 
 /// Exact refusal message returned when arguments change after authorization.
@@ -2369,5 +2755,362 @@ mod tests {
             refusal.output
         );
         dismantle_iteratively(deeper);
+    }
+
+    #[test]
+    fn invalid_arguments_refusal_names_field_constraint_hint_and_received_value() {
+        let parameters = json!({
+            "properties": {
+                "label": {"type": "string"},
+                "limit": {"type": "integer", "description": "Maximum rows to return"}
+            },
+            "required": ["limit"]
+        });
+        let refusal = check_tool_args("search", &json!({"label": 7}), &parameters).unwrap_err();
+        assert!(refusal.is_error);
+        assert_eq!(
+            refusal.metadata.get("error_type"),
+            Some(&json!(INVALID_ARGUMENTS_ERROR_TYPE))
+        );
+        assert_eq!(
+            refusal.metadata["error"].as_str().unwrap(),
+            "search: invalid arguments. label: expected string; got int 7; \
+             limit: Field required (Maximum rows to return). The tool was NOT invoked."
+        );
+        assert!(refusal.output.contains("The tool was NOT invoked"));
+        let accepted =
+            check_tool_args("search", &json!({"limit": 3, "label": "x"}), &parameters).unwrap();
+        assert_eq!(accepted, json!({"limit": 3, "label": "x"}));
+    }
+
+    #[test]
+    fn host_supplied_ctx_argument_is_refused_before_the_tool_runs() {
+        let parameters = json!({"properties": {"text": {"type": "string"}}});
+        let refusal =
+            check_tool_args("note", &json!({"ctx": {}, "text": "hi"}), &parameters).unwrap_err();
+        let message = refusal.metadata["error"].as_str().unwrap();
+        assert!(message.starts_with("note: invalid arguments."), "{message}");
+        assert!(message.contains("ctx: supplied by Hermes"), "{message}");
+        assert!(message.ends_with("The tool was NOT invoked."), "{message}");
+        assert_eq!(refusal.metadata["error_type"], json!("invalid_arguments"));
+    }
+
+    #[test]
+    fn non_object_arguments_and_deep_nesting_are_refused_fail_closed() {
+        let parameters = json!({"properties": {"text": {"type": "string"}}});
+        let refusal =
+            check_tool_args("note", &json!(["not", "an", "object"]), &parameters).unwrap_err();
+        let message = refusal.metadata["error"].as_str().unwrap();
+        assert!(
+            message.contains("arguments: expected an object; got list [\"not\",\"an\",\"object\"]"),
+            "{message}"
+        );
+        let mut deep = json!({"root": "leaf"});
+        for _ in 0..MAX_ARGUMENT_DEPTH {
+            deep = json!({"root": [deep]});
+        }
+        let refusal = check_tool_args("note", &deep, &parameters).unwrap_err();
+        assert!(
+            refusal.metadata["error"]
+                .as_str()
+                .unwrap()
+                .contains("nesting deeper than 64 levels"),
+            "{}",
+            refusal.metadata["error"]
+        );
+        let mut shallow = json!({"root": "leaf"});
+        for _ in 0..10 {
+            shallow = json!({"root": [shallow]});
+        }
+        assert!(check_tool_args("note", &shallow, &json!({"type": "object"})).is_ok());
+    }
+
+    #[test]
+    fn refusals_report_at_most_eight_problems() {
+        let mut properties = Map::new();
+        let mut args = Map::new();
+        for index in 0..12 {
+            let name = format!("field_{index:02}");
+            properties.insert(name.clone(), json!({"type": "integer"}));
+            args.insert(name, Value::String("x".to_owned()));
+        }
+        let mut params = Map::new();
+        params.insert("properties".to_owned(), Value::Object(properties));
+        let parameters = Value::Object(params);
+        let problems = argument_problems(&Value::Object(args), &parameters);
+        assert_eq!(problems.len(), MAX_ARGUMENT_PROBLEMS);
+        assert!(problems[0].starts_with("field_00: expected integer; got str \"x\""));
+    }
+
+    #[test]
+    fn received_values_are_truncated_to_forty_characters() {
+        let long = Value::String("x".repeat(200));
+        let description = received_value_description(&long);
+        assert_eq!(description.chars().count(), 4 + MAX_RECEIVED_REPR_CHARS);
+        assert!(description.ends_with("..."));
+        assert_eq!(
+            received_value_description(&json!({"a": 1})),
+            "dict {\"a\":1}"
+        );
+        assert_eq!(received_value_description(&Value::Null), "NoneType None");
+        assert_eq!(received_value_description(&json!(true)), "bool True");
+        assert_eq!(received_value_description(&json!(false)), "bool False");
+        assert_eq!(received_value_description(&json!(2.5)), "float 2.5");
+        assert_eq!(received_value_description(&json!(7)), "int 7");
+        assert_eq!(received_value_description(&json!([1])), "list [1]");
+        assert_eq!(received_value_description(&json!("hi")), "str \"hi\"");
+    }
+
+    #[test]
+    fn whole_number_floats_count_as_integers_but_fractions_do_not() {
+        let parameters = json!({
+            "properties": {
+                "count": {"type": "integer"},
+                "ratio": {"type": "number"},
+                "mode": {"type": "string", "enum": ["fast", "slow"]}
+            }
+        });
+        let accepted = check_tool_args(
+            "t",
+            &json!({"count": 2.0, "ratio": 3, "mode": "fast"}),
+            &parameters,
+        )
+        .unwrap();
+        assert_eq!(accepted, json!({"count": 2.0, "ratio": 3, "mode": "fast"}));
+        let refusal =
+            check_tool_args("t", &json!({"count": 2.5, "mode": "other"}), &parameters).unwrap_err();
+        let message = refusal.metadata["error"].as_str().unwrap();
+        assert!(
+            message.contains("count: expected integer; got float 2.5"),
+            "{message}"
+        );
+        assert!(
+            message.contains("mode: expected one of the declared values; got str \"other\""),
+            "{message}"
+        );
+        assert!(!message.contains("ratio"), "{message}");
+    }
+
+    #[test]
+    fn non_finite_float_spellings_are_never_repaired_into_numbers() {
+        let parameters = json!({
+            "properties": {
+                "i": {"type": "integer"},
+                "n": {"type": "number"}
+            }
+        });
+        for spelling in ["NaN", "nan", "Infinity", "-Infinity", "inf", "1e999"] {
+            let repaired =
+                coerce_tool_args(&json!({"i": spelling, "n": spelling}), &parameters, false);
+            assert_eq!(repaired["i"], json!(spelling), "{spelling}");
+            assert_eq!(repaired["n"], json!(spelling), "{spelling}");
+            let refusal = check_tool_args("t", &repaired, &parameters).unwrap_err();
+            assert_eq!(
+                refusal.metadata["error_type"],
+                json!("invalid_arguments"),
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn repaired_arguments_are_validated_before_the_call_is_authorized() {
+        let parameters = json!({
+            "properties": {
+                "count": {"type": "integer"},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            },
+            "additionalProperties": false
+        });
+        let parsed = parse_tool_args(
+            "tally",
+            &json!({"count": "7", "tags": "[\"a\"]"}),
+            &parameters,
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed, json!({"count": 7, "tags": ["a"]}));
+        let refusal =
+            parse_tool_args("tally", &json!({"count": "seven"}), &parameters, true).unwrap_err();
+        assert_eq!(refusal.metadata["error_type"], json!("invalid_arguments"));
+        assert!(
+            refusal.metadata["error"]
+                .as_str()
+                .unwrap()
+                .contains("count: expected integer; got str \"seven\""),
+            "{}",
+            refusal.metadata["error"]
+        );
+    }
+
+    #[test]
+    fn checked_execution_runs_schema_validation_on_the_authorized_arguments() {
+        let parameters = json!({
+            "properties": {"count": {"type": "integer"}},
+            "additionalProperties": false
+        });
+        let authorize = |args: &Value| {
+            check_tool_args("tally", args, &parameters)
+                .err()
+                .or_else(|| closed_schema_refusal("tally", args, &parameters, true))
+        };
+        let mut dispatched = false;
+        let result = run_checked_tool_execution(
+            &json!({"count": "7"}),
+            &parameters,
+            true,
+            authorize,
+            Value::clone,
+            |args| {
+                dispatched = true;
+                assert_eq!(args["count"], json!(7));
+                ToolResult::ok("ran")
+            },
+        );
+        assert!(dispatched);
+        assert!(!result.is_error);
+
+        let mut wrapped = false;
+        let refused = run_checked_tool_execution(
+            &json!({"count": "many"}),
+            &parameters,
+            true,
+            authorize,
+            |args| {
+                wrapped = true;
+                args.clone()
+            },
+            |_args| ToolResult::ok("ran"),
+        );
+        assert!(!wrapped, "refused arguments must not reach a wrapper");
+        assert!(refused.is_error);
+        assert_eq!(refused.metadata["error_type"], json!("invalid_arguments"));
+    }
+
+    #[test]
+    fn strings_at_string_positions_survive_even_when_they_look_like_json() {
+        let parameters = json!({
+            "$defs": {"note": {"type": "string"}},
+            "properties": {
+                "a": {"type": "string"},
+                "b": {"$ref": "#/$defs/note"},
+                "c": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+            }
+        });
+        let value = json!({"a": "[1,2]", "b": "{\"x\":1}", "c": "[3]"});
+        assert_eq!(coerce_tool_args(&value, &parameters, true), value);
+        assert_eq!(coerce_tool_args(&value, &parameters, false), value);
+    }
+
+    #[test]
+    fn strict_tools_keep_strings_in_unions_that_also_accept_containers() {
+        let parameters = json!({
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {"type": ["string", "array"], "items": {"type": "integer"}}
+                }
+            }
+        });
+        let strict = coerce_tool_args(&json!({"items": ["[1,2]", "plain"]}), &parameters, true);
+        assert_eq!(strict, json!({"items": ["[1,2]", "plain"]}));
+        let loose = coerce_tool_args(&json!({"items": ["[1,2]", "plain"]}), &parameters, false);
+        assert_eq!(loose, json!({"items": [[1, 2], "plain"]}));
+    }
+
+    /// A shared-`$ref` DAG with `branches` `anyOf` options per level over
+    /// `levels` `$defs` entries: every naive path reaches a `string` leaf, so
+    /// an integer value forces a full `branches^levels` walk unless the visit
+    /// budget stops it.
+    fn branchy_shared_ref_parameters(levels: usize, branches: usize) -> Value {
+        let mut defs = Map::new();
+        for level in 0..levels {
+            let mut options = Vec::new();
+            for _ in 0..branches {
+                let branch = if level + 1 < levels {
+                    json!({"$ref": format!("#/$defs/level_{}", level + 1)})
+                } else {
+                    json!({"type": "string"})
+                };
+                options.push(branch);
+            }
+            defs.insert(format!("level_{level}"), json!({"anyOf": options}));
+        }
+        json!({
+            "$defs": defs,
+            "properties": {"value": {"$ref": "#/$defs/level_0"}}
+        })
+    }
+
+    #[test]
+    fn branchy_shared_ref_dag_fails_closed_within_the_visit_budget() {
+        // 16 levels with 4 branches each: 4^16 (about 4 billion) naive paths,
+        // all of which reject an integer value.
+        let parameters = branchy_shared_ref_parameters(MAX_SCHEMA_REF_DEPTH, 4);
+        let started = std::time::Instant::now();
+        let problems = argument_problems(&json!({"value": 42}), &parameters);
+        let elapsed = started.elapsed();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("value: expected "),
+            "{}",
+            problems[0]
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "shared-$ref DAG walk took {elapsed:?}"
+        );
+
+        let resolved = resolve_local_schema_ref(&parameters["properties"]["value"], &parameters);
+        let mut visits = MAX_SCHEMA_VISITS;
+        assert!(!schema_accepts_value(
+            &resolved,
+            &json!(42),
+            &parameters,
+            MAX_SCHEMA_REF_DEPTH,
+            &mut visits,
+        ));
+        assert!(visits < MAX_SCHEMA_VISITS, "visit budget not engaged");
+    }
+
+    #[test]
+    fn deep_non_object_roots_are_refused_by_depth_before_rendering() {
+        let mut deep = json!(true);
+        for _ in 0..(2 * MAX_ARGUMENT_DEPTH) {
+            deep = json!([deep]);
+        }
+        let parameters = json!({"properties": {"text": {"type": "string"}}});
+        let problems = argument_problems(&deep, &parameters);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("nesting deeper than 64 levels"),
+            "{}",
+            problems[0]
+        );
+        assert!(
+            !problems[0].contains("expected an object"),
+            "{}",
+            problems[0]
+        );
+    }
+
+    #[test]
+    fn required_names_outside_properties_are_enforced() {
+        let parameters = json!({
+            "properties": {"a": {"type": "string"}},
+            "required": ["a", "x"]
+        });
+        let refusal = check_tool_args("t", &json!({"a": "s"}), &parameters).unwrap_err();
+        let message = refusal.metadata["error"].as_str().unwrap();
+        assert!(message.contains("x: Field required"), "{message}");
+        assert!(!message.contains("a: Field required"), "{message}");
+
+        // A provided value satisfies a required name even when undeclared.
+        assert!(check_tool_args("t", &json!({"a": "s", "x": 1}), &parameters).is_ok());
+
+        // Declared and undeclared missing names are each reported once.
+        let refusal = check_tool_args("t", &json!({}), &parameters).unwrap_err();
+        let message = refusal.metadata["error"].as_str().unwrap();
+        assert_eq!(message.matches("Field required").count(), 2, "{message}");
     }
 }

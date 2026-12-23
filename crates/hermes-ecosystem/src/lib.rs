@@ -11,6 +11,8 @@ pub mod evals;
 pub mod importer;
 pub mod kanban;
 pub mod oauth;
+pub mod plugin_hooks;
+pub mod plugin_sdk;
 pub mod plugins;
 pub mod secret_store;
 pub mod skills_hub;
@@ -31,6 +33,24 @@ pub use oauth::{
     MCP_CIMD_CLIENT_METADATA_URL, OAuthClient, OAuthConfig, OAuthTokenSet, PkceChallenge,
     clear_tokens, is_supported_mcp_cimd_url, load_tokens, persist_tokens,
 };
+pub use plugin_hooks::{
+    MAX_EVENT_PENDING, MAX_PLUGIN_DEPENDENCIES, MAX_PLUGIN_EVENT_EMIT_DEPTH,
+    MAX_PLUGIN_EVENT_NAME_BYTES, MAX_PLUGIN_VERSION_RANGE_BYTES, MAX_REPORTED_FAILURES,
+    MAX_REPORTED_FAILURES_PER_OWNER, PluginCallbackFn, PluginDependency, PluginEventFlushOutcome,
+    PluginEventOutcome, PluginHookFailure, PluginHookOutcome, PluginHookRegistry, PluginHookResult,
+    PluginLifecycleLedger, PluginLifecycleState, PluginLoadEntry, PluginLoadOrder,
+    PluginUnregisterReport, resolve_plugin_activation_order, resolve_plugin_load_order,
+    validate_plugin_dependencies, validate_plugin_event_name,
+};
+pub use plugin_sdk::{
+    ActivationState, ActivationTicket, CallbackBinding, CallbackDeclaration, CompanionFinding,
+    CompanionOutcome, CompanionProviderRegistry, CtxResolution, FacadeFence, GrantKey,
+    OAuthClientSpec, OAuthGrantState, PluginActivationHost, PluginCliAction, PluginCliArgKind,
+    PluginCliArgSpec, PluginCliExit, PluginCliScalar, PluginHomeMoved, PluginHostServices,
+    PluginOAuthGrantRegistry, PluginRoute, PluginRouteTable, ProviderFamilyKey,
+    ProviderFamilyRegistry, RouteResolution, SecretOwner, SecretOwnership, ServiceRequest,
+    ServiceResponse, ServingHomeSource,
+};
 pub use plugins::{
     DEFAULT_SWEEP_WAIT_TIMEOUT, DiscoveredPlugin, HERMES_SAFE_MODE_ENV, HostedPluginLoadPhase,
     LLM_HTTP_RESPONSE_HOOK, MAX_SWEEP_WAIT_TIMEOUT, PLUGIN_CATALOG_REMOVED_FILE,
@@ -48,9 +68,10 @@ pub use skills_hub::{
     SkillSecurityScanner, SkillsHubClient,
 };
 pub use updater::{
-    MANIFEST_SIGNING_DOMAIN, ReleaseManifest, SemVer, SignatureStatus, StageOutcome, StagedUpdate,
-    UpdateChecker, UpdateDecision, canonical_signing_payload, current_release_target,
-    parse_ed25519_public_key_hex, verify_manifest_signature,
+    MANIFEST_SIGNING_DOMAIN, ProfileStateCompatReport, ReleaseManifest, SemVer, SignatureStatus,
+    StageOutcome, StagedUpdate, UpdateChecker, UpdateDecision, canonical_signing_payload,
+    check_update_profile_state_compat, current_release_target, parse_ed25519_public_key_hex,
+    verify_manifest_signature,
 };
 pub use worktree::{
     WorktreeInfo, WorktreeManager, git_toplevel, resolve_folder_owner, resolve_main_checkout,

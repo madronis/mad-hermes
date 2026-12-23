@@ -8,12 +8,17 @@
 //! field. Initialization fails closed before any DDL or migration when a
 //! database belongs to another application (for example an upstream Python
 //! `state.db`) instead of migrating it in place.
+//!
+//! Every database also carries a random `database_id` in
+//! `store_instance_meta`, written once by the first opener and never
+//! overwritten, so a reader can prove it attached to the same database the
+//! writer opened rather than another valid Hermes database.
 
 use hermes_core::{HermesError, HermesResult};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -50,6 +55,7 @@ const RUST_USER_TABLES: &[&str] = &[
     "messages_fts_docsize",
     "messages_fts_idx",
     "session_compressions",
+    "session_compression_locks",
     "session_stops",
     "memories",
     "cron_jobs",
@@ -57,7 +63,20 @@ const RUST_USER_TABLES: &[&str] = &[
     "webhook_events",
     "responses",
     "detached_results",
+    "store_instance_meta",
 ];
+
+/// Key of the per-database random identity row in `store_instance_meta`.
+const DATABASE_ID_KEY: &str = "database_id";
+
+/// Unversioned, idempotent table for per-database identity, created on every
+/// open so fresh and upgraded databases alike carry it.
+const STORE_INSTANCE_META_SQL: &str = "
+CREATE TABLE IF NOT EXISTS store_instance_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+";
 
 /// Sessions and messages tables: the head of the v1 creation SQL.
 const MIGRATION_V1_HEAD: &str = "
@@ -389,6 +408,30 @@ UPDATE webhook_events SET delivery_status = 'failed'
 WHERE status = 'failed' AND delivery_status = 'pending';
 ";
 
+const MIGRATION_V14_STEER_EVIDENCE: &str = "
+CREATE TABLE IF NOT EXISTS steer_evidence (
+    admission_id TEXT PRIMARY KEY,
+    evidence TEXT NOT NULL CHECK (evidence IN ('consumed', 'needs_confirmation', 'unknown')),
+    settled_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_steer_evidence_settled_at
+    ON steer_evidence(settled_at);
+";
+
+/// Durable compression leases: at most one live in-flight context compression
+/// per session. `expires_at` is wall-clock Unix milliseconds and a lease is
+/// live only while it lies in the future; an expired row stays until its
+/// holder releases it or a successor reclaims it by TTL, and no refresh or
+/// commit ever revives it.
+const MIGRATION_V15: &str = "
+CREATE TABLE IF NOT EXISTS session_compression_locks (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    holder TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -396,6 +439,7 @@ WHERE status = 'failed' AND delivery_status = 'pending';
 /// concurrently cannot both stamp ownership or apply a migration. Before
 /// `journal_mode = WAL` or any DDL runs, a read-only preflight rejects
 /// databases owned by another application without mutating them.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn initialize(conn: &mut Connection) -> HermesResult<()> {
     conn.execute_batch(CONNECTION_PRAGMAS)
         .map_err(storage_error)?;
@@ -427,6 +471,51 @@ pub(crate) fn initialize(conn: &mut Connection) -> HermesResult<()> {
         )));
     }
 
+    if let Err(error) = apply_pending_migrations(&tx, current) {
+        drop(tx);
+        return Err(classify_migration_failure(conn, error));
+    }
+
+    ensure_database_id(&tx)?;
+
+    tx.commit()
+        .map_err(|error| HermesError::Storage(error.to_string()))
+}
+
+/// Re-examine a failed migration against the store's structural integrity.
+///
+/// The `current` version a migration starts from is read through whatever
+/// pages SQLite resolves, so a damaged store (for example a WAL whose page-1
+/// frame declares a foreign page size) can report a stale version over a
+/// newer schema and fail a forward migration with an ordinary schema error
+/// such as `duplicate column name`. Once the migration transaction has rolled
+/// back, a failing `integrity_check` reclassifies that error as corruption so
+/// the WAL quarantine path can recover the store; on a healthy store the
+/// original migration error is returned unchanged.
+fn classify_migration_failure(conn: &Connection, error: HermesError) -> HermesError {
+    let finding = match conn.query_row("PRAGMA integrity_check(1)", [], |row| {
+        row.get::<_, String>(0)
+    }) {
+        Ok(verdict) if verdict.eq_ignore_ascii_case("ok") => return error,
+        Ok(verdict) => format!("integrity_check reported: {verdict}"),
+        Err(check_error)
+            if matches!(
+                check_error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+            ) =>
+        {
+            format!("integrity_check failed: {check_error}")
+        }
+        Err(_) => return error,
+    };
+    HermesError::Storage(format!(
+        "database disk image is malformed: schema migration failed ({error}) and {finding}"
+    ))
+}
+
+/// Apply every forward migration above `current` inside the caller's
+/// `IMMEDIATE` transaction.
+fn apply_pending_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> HermesResult<()> {
     if current < 1 {
         tx.execute_batch(&migration_v1_sql())
             .map_err(|error| HermesError::Storage(error.to_string()))?;
@@ -521,8 +610,8 @@ pub(crate) fn initialize(conn: &mut Connection) -> HermesResult<()> {
         // A database stamped below v10 by a fixture can already carry the
         // column (or omit the table); add and backfill only when messages
         // exists and the column is not present yet.
-        if messages_table_exists(&tx)? {
-            if !messages_table_has_uid(&tx)? {
+        if messages_table_exists(tx)? {
+            if !messages_table_has_uid(tx)? {
                 tx.execute_batch(MIGRATION_V10_COLUMN)
                     .map_err(|error| HermesError::Storage(error.to_string()))?;
             }
@@ -537,19 +626,67 @@ pub(crate) fn initialize(conn: &mut Connection) -> HermesResult<()> {
     }
 
     if current < 11 {
-        migrate_v11(&tx)?;
+        migrate_v11(tx)?;
     }
 
     if current < 12 {
-        migrate_v12(&tx)?;
+        migrate_v12(tx)?;
     }
 
     if current < 13 {
-        migrate_v13(&tx)?;
+        migrate_v13(tx)?;
     }
 
-    tx.commit()
-        .map_err(|error| HermesError::Storage(error.to_string()))
+    if current < 14 {
+        tx.execute_batch(MIGRATION_V14_STEER_EVIDENCE)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        tx.execute(
+            "INSERT INTO schema_version(version) VALUES (?1)",
+            params![14],
+        )
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+
+    if current < 15 {
+        migrate_v15(tx)?;
+    }
+
+    Ok(())
+}
+
+/// Record a random `database_id` unless the database already carries one.
+///
+/// `INSERT OR IGNORE` keeps the first opener's value, so independent stores
+/// sharing one file agree on it.
+fn ensure_database_id(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    tx.execute_batch(STORE_INSTANCE_META_SQL)
+        .map_err(storage_error)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO store_instance_meta (key, value) VALUES (?1, ?2)",
+        params![DATABASE_ID_KEY, new_database_id()],
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
+/// 64 hex digits from two OS-random v4 UUIDs (244 random bits).
+fn new_database_id() -> String {
+    let mut id = uuid::Uuid::new_v4().simple().to_string();
+    id.push_str(&uuid::Uuid::new_v4().simple().to_string());
+    id
+}
+
+/// Read the database's `database_id`, or `None` when it has none.
+///
+/// Fails with SQLite's own error when `store_instance_meta` is missing, so
+/// a caller can tell an unidentified database from a transient failure.
+pub(crate) fn read_database_id(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM store_instance_meta WHERE key = ?1",
+        params![DATABASE_ID_KEY],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 fn migrate_v11(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
@@ -719,6 +856,17 @@ fn migrate_v13(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     tx.execute(
         "INSERT INTO schema_version(version) VALUES (?1)",
         params![13],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+fn migrate_v15(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    tx.execute_batch(MIGRATION_V15)
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![15],
     )
     .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())
@@ -1240,5 +1388,40 @@ mod tests {
             let connection = Connection::open(&database).unwrap();
             assert_eq!(read_application_id(&connection), 0, "{file_name}");
         }
+    }
+
+    #[test]
+    fn failed_migration_on_an_intact_store_keeps_its_error_and_rolls_back() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (1), (2);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY);
+                 CREATE TABLE cron_jobs (
+                     id TEXT PRIMARY KEY,
+                     schedule_generation INTEGER NOT NULL DEFAULT 0
+                 );",
+            )
+            .unwrap();
+
+        let error = initialize(&mut connection).unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                HermesError::Storage(message)
+                    if message.contains("duplicate column name: schedule_generation")
+                        && !message.contains("malformed")
+            ),
+            "{error:?}"
+        );
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(read_application_id(&connection), 0);
     }
 }

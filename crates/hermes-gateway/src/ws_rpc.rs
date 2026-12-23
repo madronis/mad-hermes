@@ -305,6 +305,11 @@ fn visible_session(state: &RuntimeState, conn_id: u64, session_id: &str) -> bool
     crate::server::ensure_ws_session_access(state, conn_id, session_id).is_ok()
 }
 
+/// Read one session on the exact writer connection.
+///
+/// Write paths and work a request starts but does not await use this reader;
+/// it serializes with token accounting and therefore observes every committed
+/// update.
 pub(crate) fn stored_session(
     state: &RuntimeState,
     session_id: &SessionId,
@@ -336,6 +341,21 @@ pub(crate) fn resolved_session_owner(
 
 /// Named refusal for a segment whose claimed owner id no lineage owns.
 const SEGMENT_REFUSED: &str = "Session not found";
+
+/// Read one session for a reply to a waiting client.
+///
+/// Takes SQLite's last committed snapshot without waiting for an in-flight
+/// token-accounting write, so a busy chat cannot delay the reply.
+pub(crate) fn stored_session_snapshot(
+    state: &RuntimeState,
+    session_id: &SessionId,
+) -> Result<SessionMetadata, (i64, String)> {
+    state
+        .store
+        .get_session_snapshot(session_id)
+        .map_err(|error| internal_error(&error))?
+        .ok_or_else(|| (NOT_FOUND, "Session not found".to_owned()))
+}
 
 fn active_profile(state: &RuntimeState) -> String {
     state.agent.hermes_home().map_or_else(
@@ -1005,9 +1025,11 @@ fn delegation_values(
 }
 
 fn durable_subagents(state: &RuntimeState, conn_id: u64, parent: &SessionId) -> RpcResult {
+    // A roster reply answers a waiting client: one stored row per child must
+    // not queue behind token accounting.
     let children = state
         .store
-        .list_child_sessions(parent)
+        .list_child_sessions_snapshot(parent)
         .map_err(|error| internal_error(&error))?;
     let roster: Vec<Value> = children
         .into_iter()
@@ -1075,6 +1097,7 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
+/// Load a bounded transcript page for a read RPC answering a waiting client.
 fn message_page(
     state: &RuntimeState,
     session_id: &SessionId,
@@ -1085,12 +1108,12 @@ fn message_page(
 ) -> Result<hermes_storage::MessagePage, (i64, String)> {
     state
         .store
-        .load_messages_page_bounded(session_id, after_seq, offset, limit, maximum_bytes)
+        .load_messages_page_bounded_snapshot(session_id, after_seq, offset, limit, maximum_bytes)
         .map_err(|error| internal_error(&error))
 }
 
 fn session_usage(state: &RuntimeState, session_id: &SessionId) -> RpcResult {
-    let metadata = stored_session(state, session_id)?;
+    let metadata = stored_session_snapshot(state, session_id)?;
     let total = metadata.usage.total();
     Ok(json!({
         "session_id": session_id,
@@ -1109,7 +1132,7 @@ fn session_usage(state: &RuntimeState, session_id: &SessionId) -> RpcResult {
 }
 
 fn session_context_breakdown(state: &RuntimeState, session_id: &SessionId) -> RpcResult {
-    let metadata = stored_session(state, session_id)?;
+    let metadata = stored_session_snapshot(state, session_id)?;
     let page = message_page(
         state,
         session_id,
@@ -1169,7 +1192,7 @@ fn session_events_since(
     session_id: &SessionId,
     params: &Map<String, Value>,
 ) -> RpcResult {
-    stored_session(state, session_id)?;
+    stored_session_snapshot(state, session_id)?;
     let after_seq = match params.get("after_seq").or_else(|| params.get("since")) {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -1198,7 +1221,7 @@ fn session_events_since(
 }
 
 fn session_events_stats(state: &RuntimeState, session_id: &SessionId) -> RpcResult {
-    let metadata = stored_session(state, session_id)?;
+    let metadata = stored_session_snapshot(state, session_id)?;
     let page = message_page(
         state,
         session_id,
@@ -1299,9 +1322,11 @@ fn aggregate_sessions(
 ) -> Result<(Vec<SessionMetadata>, bool), (i64, String)> {
     collect_visible_sessions(
         |limit, offset| {
+            // Usage totals answer a waiting client; take the committed
+            // snapshot instead of queueing each page behind the writer.
             state
                 .store
-                .list_sessions(limit, offset)
+                .list_sessions_snapshot(limit, offset)
                 .map_err(|error| internal_error(&error))
         },
         |session| visible_session(state, conn_id, session.id.as_str()),
@@ -1445,6 +1470,12 @@ async fn skills_manage(
     }
 }
 
+/// Reopen a chat for a waiting client without queuing behind token accounting.
+///
+/// Rust has no request-scoped answering mark to leak into detached work: only
+/// this explicit snapshot read skips the writer, while work the resume starts
+/// uses the exact [`hermes_storage::StateStore::get_session`] reader and
+/// therefore observes every committed token.
 async fn resume_session(
     state: &Arc<RuntimeState>,
     connection: &mut WsConnectionState,
@@ -1458,7 +1489,7 @@ async fn resume_session(
         let store = Arc::clone(&state.store);
         let lookup = session_id.clone();
         let owner = run_blocking_storage(&state.storage_permits, move || {
-            store.local_segment_owner(&lookup)
+            store.local_segment_owner_snapshot(&lookup)
         })
         .await;
         match owner {
@@ -1470,10 +1501,12 @@ async fn resume_session(
     };
     let store = Arc::clone(&state.store);
     let lookup = session_id.clone();
-    let metadata = run_blocking_storage(&state.storage_permits, move || store.get_session(&lookup))
-        .await
-        .map_err(|error| internal_error(&error))?
-        .ok_or_else(|| (NOT_FOUND, "Session not found".to_owned()))?;
+    let metadata = run_blocking_storage(&state.storage_permits, move || {
+        store.get_session_snapshot(&lookup)
+    })
+    .await
+    .map_err(|error| internal_error(&error))?
+    .ok_or_else(|| (NOT_FOUND, "Session not found".to_owned()))?;
     let newly_claimed = connection.claim(&session_id)?;
     Ok(json!({
         "session_id": session_id,
@@ -1773,7 +1806,7 @@ fn dispatch_ws_rpc_read_sessions(
             let requested = required_session(object)?;
             let (session_id, _) =
                 crate::server::ws_read_resolved_session(state, conn_id, &requested)?;
-            stored_session(state, &session_id)?;
+            stored_session_snapshot(state, &session_id)?;
             let (active, cancellation_requested, shutting_down) =
                 state.controls.ws_control_status(&session_id);
             Ok(json!({

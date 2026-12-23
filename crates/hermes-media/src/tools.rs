@@ -27,6 +27,10 @@ use crate::tts::{
     CommandTtsProvider, ElevenLabsTtsProvider, OpenAiTtsProvider, TtsProvider, TtsRequest,
     TtsResponse,
 };
+use crate::video_controls::{
+    GenerationModality, ReferenceInputs, VideoJobSettings, ensure_text_resolution,
+    normalize_video_family, validate_video_job, video_family,
+};
 
 /// Maximum bytes of a transcript exposed in one tool result.
 const MAX_TOOL_TRANSCRIPT_BYTES: usize = 256 * 1024;
@@ -850,6 +854,137 @@ impl Tool for ImageGenerationTool {
     }
 }
 
+/// One video job's arguments, judged before any provider call.
+struct VideoJobPlan {
+    /// Provider model path to submit.
+    model: String,
+    /// Whole-second duration to submit, when one was requested.
+    duration_seconds: Option<u32>,
+    /// Aspect ratio to submit, when one was requested.
+    aspect_ratio: Option<String>,
+}
+
+/// Settings this client recognizes but cannot put in a submission.
+///
+/// They are refused instead of dropped, so a job never bills a setting it did
+/// not run.
+const UNSUBMITTED_VIDEO_ARGUMENTS: &[&str] = &[
+    "audio",
+    "model_options",
+    "negative_prompt",
+    "reference_audio_urls",
+    "reference_image_urls",
+    "reference_video_urls",
+    "resolution",
+    "seed",
+    "task",
+    "upscale",
+];
+
+/// Whether a supplied argument asks for nothing.
+///
+/// A blank negative prompt requests no exclusion, so it passes like an omitted
+/// one; every other supplied setting has to be carried by the submission.
+fn asks_for_nothing(name: &str, value: &Value) -> bool {
+    name == "negative_prompt" && value.as_str().is_some_and(str::is_empty)
+}
+
+/// Read and bound the legacy one-to-sixty second duration argument.
+fn legacy_duration(args: &Value, key: &str) -> HermesResult<Option<u32>> {
+    optional_u64(args, key)?
+        .map(|value| {
+            if !(1..=60).contains(&value) {
+                return Err(invalid_arguments(format!(
+                    "'{key}' must be between 1 and 60"
+                )));
+            }
+            u32::try_from(value)
+                .map_err(|_| invalid_arguments(format!("'{key}' must be between 1 and 60")))
+        })
+        .transpose()
+}
+
+/// Judge one video job from raw arguments before any secret is resolved, any
+/// media is read, or any request is sent.
+///
+/// A catalogued family is judged by the single strict-settings path: the
+/// duration must be a whole number the endpoint offers, the aspect ratio and
+/// resolution must be ones it runs, and a start image keeps its framing. A
+/// selection outside the catalog keeps the legacy duration bounds, so other
+/// models are unchanged.
+fn plan_video_job(
+    args: &Value,
+    default_model: &str,
+    prompt: &str,
+    image_url: Option<&str>,
+    resolution: Option<&str>,
+) -> HermesResult<VideoJobPlan> {
+    let selection = optional_string(args, "model")?.unwrap_or_else(|| default_model.to_owned());
+    let aspect_ratio = optional_string(args, "aspect_ratio")?;
+    let modality = if image_url.is_some() {
+        GenerationModality::Image
+    } else {
+        GenerationModality::Text
+    };
+    let family = normalize_video_family(&selection).and_then(video_family);
+    // A catalogued family runs on the endpoint its modality names; any other
+    // selection is submitted as it was given.
+    let model = family
+        .and_then(|family| match modality {
+            GenerationModality::Image => family.image_endpoint,
+            _ => family.text_endpoint,
+        })
+        .map_or(selection, str::to_owned);
+    let duration_seconds = match family {
+        Some(family) => {
+            let references = ReferenceInputs::default();
+            let outcome = validate_video_job(&VideoJobSettings {
+                family_id: family.id,
+                modality,
+                prompt,
+                aspect_ratio: aspect_ratio.as_deref(),
+                resolution,
+                negative_prompt: None,
+                audio: None,
+                seed: None,
+                upscale: None,
+                duration: args.get("duration_seconds"),
+                model_options: None,
+                references: &references,
+            })
+            .map_err(invalid_arguments)?;
+            if family.strict_duration {
+                outcome
+                    .duration
+                    .map(|seconds| {
+                        u32::try_from(seconds).map_err(|_| {
+                            invalid_arguments("'duration_seconds' must be between 1 and 60")
+                        })
+                    })
+                    .transpose()?
+            } else {
+                legacy_duration(args, "duration_seconds")?
+            }
+        }
+        None => legacy_duration(args, "duration_seconds")?,
+    };
+    for name in UNSUBMITTED_VIDEO_ARGUMENTS {
+        if args
+            .get(*name)
+            .is_some_and(|value| !value.is_null() && !asks_for_nothing(name, value))
+        {
+            return Err(invalid_arguments(format!(
+                "'{name}' cannot be submitted by this video provider; omit it"
+            )));
+        }
+    }
+    Ok(VideoJobPlan {
+        model,
+        duration_seconds,
+        aspect_ratio,
+    })
+}
+
 /// `video_generation` tool: submit and poll a FAL-compatible video job.
 #[derive(Debug, Clone)]
 pub struct VideoGenerationTool {
@@ -903,34 +1038,37 @@ impl VideoGenerationTool {
     }
 
     /// Execute video generation with an explicit media context.
+    ///
+    /// Every argument is judged before a credential is resolved, before any
+    /// media is fetched, and before a job is submitted. A resolution that is
+    /// not text is refused first of all, and a catalogued family's duration,
+    /// aspect ratio, and resolution are refused rather than adjusted.
     pub async fn run(
         &self,
         args: Value,
         context: &MediaToolContext<'_>,
     ) -> HermesResult<ToolResult> {
+        // Refused before any other argument is read.
+        let resolution =
+            ensure_text_resolution(args.get("resolution")).map_err(invalid_arguments)?;
         let prompt = required_string(&args, "prompt")?;
-        let model = optional_string(&args, "model")?.unwrap_or_else(|| self.model.clone());
-        let duration_seconds = optional_u64(&args, "duration_seconds")?
-            .map(|value| {
-                if !(1..=60).contains(&value) {
-                    return Err(invalid_arguments(
-                        "'duration_seconds' must be between 1 and 60",
-                    ));
-                }
-                u32::try_from(value)
-                    .map_err(|_| invalid_arguments("'duration_seconds' must be between 1 and 60"))
-            })
-            .transpose()?;
         let image_url = optional_string(&args, "image_url")?;
+        let plan = plan_video_job(
+            &args,
+            &self.model,
+            &prompt,
+            image_url.as_deref(),
+            resolution.as_deref(),
+        )?;
         if let Some(url) = image_url.as_deref() {
             validate_media_endpoint(url, self.allow_loopback)?;
         }
         let request = VideoGenRequest {
             prompt,
-            model: Some(model),
+            model: Some(plan.model),
             image_url,
-            duration_seconds,
-            aspect_ratio: optional_string(&args, "aspect_ratio")?,
+            duration_seconds: plan.duration_seconds,
+            aspect_ratio: plan.aspect_ratio,
         };
         let api_key = resolve_secret(context, &self.api_key_env)?;
         let provider = (if self.allow_loopback {
@@ -997,7 +1135,10 @@ impl Tool for VideoGenerationTool {
                 "model": {"type": "string", "description": "Optional provider model."},
                 "image_url": {"type": "string", "description": "Optional reference image URL."},
                 "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 60},
-                "aspect_ratio": {"type": "string", "description": "Optional aspect ratio like 16:9."}
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional output aspect ratio such as 16:9. Omit beside image_url: the start image sets the framing."
+                }
             },
             "required": ["prompt"],
             "additionalProperties": false
@@ -1227,6 +1368,387 @@ mod tests {
             assert!(matches!(&error, HermesError::Tool(_)), "{error:?}");
             assert!(error.to_string().contains("1 and 60"), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn video_generation_refuses_a_non_text_resolution_before_any_network_io() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::routing::post;
+
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let counter = submissions.clone();
+        let app = Router::new().route(
+            "/bytedance/seedance-2.6/text-to-video",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "request_id": "never-submitted",
+                        "status_url": "https://status.example.invalid/status",
+                        "response_url": "https://status.example.invalid/result"
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("FAL_KEY", "tool-fal-test-key").unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = VideoGenerationTool::new().with_base_url(format!("http://{addr}"), true);
+
+        // A resolution that is not text is refused before a credential is
+        // resolved or a job is submitted, and a blank one is not omitted.
+        for resolution in [
+            json!(720),
+            json!(720.0),
+            json!(true),
+            json!([]),
+            json!({}),
+            json!(""),
+            json!("  "),
+        ] {
+            let error = tool
+                .run(
+                    json!({
+                        "prompt": "a heron",
+                        "model": "seedance-2.6",
+                        "resolution": resolution,
+                    }),
+                    &context,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Tool(_)),
+                "{resolution}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("resolution"),
+                "{resolution}: {error}"
+            );
+        }
+        // A blank resolution is not read as omitted for either generation tier.
+        for model in ["seedance-2.5", "seedance-2.6"] {
+            let error = tool
+                .run(
+                    json!({"prompt": "a heron", "model": model, "resolution": ""}),
+                    &context,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(&error, HermesError::Tool(_)), "{model}: {error:?}");
+            assert!(error.to_string().contains("resolution"), "{model}: {error}");
+        }
+        assert_eq!(submissions.load(Ordering::SeqCst), 0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn video_generation_runs_seedance_2_6_with_a_strict_duration() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use axum::Router;
+        use axum::routing::{get, post};
+
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let submit_base = base.clone();
+        let status_base = base.clone();
+        let recorder = bodies.clone();
+        let app = Router::new()
+            .route(
+                "/bytedance/seedance-2.6/text-to-video",
+                post(move |body: axum::Json<Value>| {
+                    let recorder = recorder.clone();
+                    let submit_base = submit_base.clone();
+                    async move {
+                        recorder.lock().unwrap().push(body.0);
+                        axum::Json(json!({
+                            "request_id": "video-strict-duration",
+                            "status_url": format!("{submit_base}/status"),
+                            "response_url": format!("{submit_base}/result")
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/status",
+                get(move || {
+                    let status_base = status_base.clone();
+                    async move {
+                        axum::Json(json!({
+                            "status": "COMPLETED",
+                            "video": {"url": format!("{status_base}/clip.mp4")}
+                        }))
+                    }
+                }),
+            );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("FAL_KEY", "tool-fal-test-key").unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = VideoGenerationTool::new()
+            .with_base_url(&base, true)
+            .with_poll_config(PollConfig {
+                max_attempts: 2,
+                interval: Duration::from_millis(1),
+            });
+
+        // Whole numbers reach the endpoint unchanged, including the spellings
+        // a plain integer reader would have refused.
+        for duration in [json!(8), json!("8"), json!(8.0)] {
+            let result = tool
+                .run(
+                    json!({
+                        "prompt": "a heron",
+                        "model": "seedance-2.6",
+                        "duration_seconds": duration,
+                        "aspect_ratio": "16:9",
+                    }),
+                    &context,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{duration}: {error}"));
+            assert!(!result.is_error, "{}", result.output);
+        }
+        handle.abort();
+
+        let submitted = bodies.lock().unwrap();
+        assert_eq!(submitted.len(), 3);
+        for body in submitted.iter() {
+            assert_eq!(body["duration"], json!(8));
+            assert_eq!(body["aspect_ratio"], json!("16:9"));
+            assert_eq!(body["prompt"], "a heron");
+        }
+    }
+
+    #[tokio::test]
+    async fn video_generation_refuses_an_unreadable_duration() {
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let secrets = SecretScope::in_memory();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = VideoGenerationTool::new();
+        // An unreadable or out-of-bounds duration is never rounded or clamped.
+        for duration in [json!(45), json!(4.5), json!("4.5"), json!(3)] {
+            let error = tool
+                .run(
+                    json!({
+                        "prompt": "a heron",
+                        "model": "seedance-2.6",
+                        "duration_seconds": duration,
+                    }),
+                    &context,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Tool(_)),
+                "{duration}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn video_generation_refuses_a_fixed_aspect_beside_a_start_image() {
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        // No key is configured, so any argument set that passes validation
+        // fails next at credential resolution: a refactor that skipped the
+        // gate would surface as a configuration error instead.
+        let secrets = SecretScope::in_memory();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = VideoGenerationTool::new();
+        let error = tool
+            .run(
+                json!({
+                    "prompt": "a heron",
+                    "model": "seedance-2.6",
+                    "image_url": "https://cdn.example.com/start.png",
+                    "aspect_ratio": "16:9",
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Tool(_)), "{error:?}");
+        assert!(error.to_string().contains("aspect_ratio"), "{error}");
+
+        // `auto` is still a start-image job, so it passes the gate and stops at
+        // the missing credential.
+        let error = tool
+            .run(
+                json!({
+                    "prompt": "a heron",
+                    "model": "seedance-2.6",
+                    "image_url": "https://cdn.example.com/start.png",
+                    "aspect_ratio": "auto",
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Config(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn video_generation_refuses_settings_this_client_cannot_submit() {
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let secrets = SecretScope::in_memory();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = VideoGenerationTool::new();
+        for (name, args) in [
+            (
+                "resolution",
+                json!({"prompt": "a heron", "model": "seedance-2.6", "resolution": "1080p"}),
+            ),
+            (
+                "resolution",
+                json!({"prompt": "a heron", "model": "muse-video-2", "resolution": "720p"}),
+            ),
+            (
+                "model_options",
+                json!({
+                    "prompt": "a heron",
+                    "model": "seedance-2.6",
+                    "model_options": {"task": "reference", "seed": 4}
+                }),
+            ),
+            (
+                "seed",
+                json!({"prompt": "a heron", "model": "seedance-2.6", "seed": 4}),
+            ),
+            (
+                "reference_video_urls",
+                json!({
+                    "prompt": "a heron",
+                    "model": "seedance-2.6",
+                    "reference_video_urls": ["https://cdn.example.com/source.mp4"]
+                }),
+            ),
+            (
+                "negative_prompt",
+                json!({
+                    "prompt": "a heron",
+                    "model": "seedance-2.6",
+                    "negative_prompt": "blurry"
+                }),
+            ),
+        ] {
+            let error = tool.run(args, &context).await.unwrap_err();
+            assert!(matches!(&error, HermesError::Tool(_)), "{name}: {error:?}");
+            assert!(error.to_string().contains(name), "{name}: {error}");
+        }
+
+        // A blank negative prompt asks for nothing, so it passes like an
+        // omitted one and the job stops at the missing credential instead.
+        let error = tool
+            .run(
+                json!({
+                    "prompt": "a heron",
+                    "model": "seedance-2.6",
+                    "negative_prompt": "",
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Config(_)), "{error:?}");
+
+        // Explicit nulls are omitted, never judged as supplied settings.
+        let error = tool
+            .run(
+                json!({
+                    "prompt": "a heron",
+                    "model": "seedance-2.6",
+                    "resolution": null,
+                    "seed": null,
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Config(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn video_generation_bounds_muse_video_2_before_any_provider_call() {
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let secrets = SecretScope::in_memory();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = VideoGenerationTool::new();
+        for (args, expected) in [
+            (
+                json!({"prompt": "a violin", "model": "muse-video-2", "duration_seconds": 45}),
+                "4 to 30",
+            ),
+            (
+                json!({"prompt": "a violin", "model": "muse-video-2", "duration_seconds": 4.5}),
+                "whole number",
+            ),
+            (
+                json!({
+                    "prompt": "a violin",
+                    "model": "muse-video-2",
+                    "duration_seconds": 8,
+                    "resolution": "4k"
+                }),
+                "720p",
+            ),
+        ] {
+            let error = tool.run(args, &context).await.unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Tool(_)),
+                "{expected}: {error:?}"
+            );
+            assert!(error.to_string().contains(expected), "{expected}: {error}");
+        }
+
+        // The per-modality prompt bound is enforced before the credential is
+        // resolved, and an ordinary request stops at that credential.
+        let long = "p".repeat(31_965);
+        let error = tool
+            .run(
+                json!({
+                    "prompt": long,
+                    "model": "meta/muse-video-2/image-to-video",
+                    "image_url": "https://cdn.example.com/start.png"
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Tool(_)), "{error:?}");
+        assert!(error.to_string().contains("at most 31964"), "{error}");
+        let error = tool
+            .run(
+                json!({"prompt": "a violin", "model": "muse-video-2"}),
+                &context,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Config(_)), "{error:?}");
     }
 
     #[tokio::test]

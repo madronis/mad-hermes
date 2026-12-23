@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use crate::server::{RuntimeState, ensure_ws_session_access};
 use crate::ws_rpc::{
     INVALID_PARAMS, NOT_FOUND, RpcResult, bounded_string, internal_error, invalid, redacted_text,
-    required_session, stored_session,
+    required_session, stored_session, stored_session_snapshot,
 };
 
 const MAX_COMPLETION_ITEMS: usize = 64;
@@ -49,6 +49,18 @@ fn checked_session(
     let session_id = required_session(object)?;
     ensure_ws_session_access(state, conn_id, session_id.as_str())?;
     stored_session(state, &session_id)?;
+    Ok(session_id)
+}
+
+/// Validate a session for a read RPC whose reply a client is waiting for.
+fn checked_session_snapshot(
+    state: &RuntimeState,
+    conn_id: u64,
+    object: &Map<String, Value>,
+) -> Result<SessionId, (i64, String)> {
+    let session_id = required_session(object)?;
+    ensure_ws_session_access(state, conn_id, session_id.as_str())?;
+    stored_session_snapshot(state, &session_id)?;
     Ok(session_id)
 }
 
@@ -268,7 +280,7 @@ fn owned_child(
     }
     let metadata = state
         .store
-        .get_session(&child)
+        .get_session_snapshot(&child)
         .map_err(|error| internal_error(&error))?;
     Ok(metadata.filter(|metadata| metadata.parent_session_id.as_ref() == Some(parent)))
 }
@@ -293,7 +305,7 @@ fn redacted_bounded(state: &RuntimeState, text: &str, maximum: usize) -> (String
 }
 
 fn subagent_tail(state: &RuntimeState, conn_id: u64, object: &Map<String, Value>) -> RpcResult {
-    let parent = checked_session(state, conn_id, object)?;
+    let parent = checked_session_snapshot(state, conn_id, object)?;
     let child_id = bounded_string(object, "subagent_id", 128)?
         .ok_or_else(|| invalid("subagent_id is required"))?;
     let Some(child) = owned_child(state, conn_id, &parent, child_id)? else {
@@ -307,7 +319,7 @@ fn subagent_tail(state: &RuntimeState, conn_id: u64, object: &Map<String, Value>
     let offset = child.message_count.saturating_sub(64);
     let page = state
         .store
-        .load_messages_page_bounded(&child.id, None, offset, 64, 64 * 1024)
+        .load_messages_page_bounded_snapshot(&child.id, None, offset, 64, 64 * 1024)
         .map_err(|error| internal_error(&error))?;
     let text = page
         .messages

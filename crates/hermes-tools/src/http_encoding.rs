@@ -9,12 +9,26 @@
 //! final member is refused as truncated instead of passing as a short answer.
 //! The Huffman decode itself stays with the transport layer; this module owns
 //! the admission, budget, member-framing, and truncation rules around it.
+//!
+//! Request-side invariants live here too: the 10 MiB response-body cap with
+//! its `Content-Length` precheck (skipped for HEAD and the bodyless 1xx/204/
+//! 304 statuses), RFC 9110 quoted-string-aware `Content-Type` parameter
+//! parsing that refuses smuggled, empty, duplicated, or unsafe `charset`
+//! labels fail-closed, and refusing a malformed request URL as a value instead
+//! of a late parse error.
 
 /// Maximum decoded bytes produced by one decompressor step.
 pub const INFLATE_STEP_BYTES: usize = 64 * 1024;
 
 /// Framing slack allowed around a body that does not compress.
 pub const ENCODING_SLACK_BYTES: usize = 64 * 1024;
+
+/// Maximum decoded size of one plugin HTTP response body (10 MiB).
+pub const MAX_RESPONSE_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+/// `Accept-Encoding` a bounded request sends, matching the codings
+/// [`ContentCoding::parse_header`] admits.
+pub const DEFAULT_ACCEPT_ENCODING: &str = "gzip, deflate";
 
 /// One supported response content coding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +260,218 @@ impl BoundedBodyPolicy {
     }
 }
 
+impl Default for BoundedBodyPolicy {
+    /// The production policy: gzip member framing over the
+    /// [`MAX_RESPONSE_BODY_BYTES`] decoded-body limit, so a default-constructed
+    /// policy never ships without the response-body cap.
+    fn default() -> Self {
+        Self::new(ContentCoding::Gzip, MAX_RESPONSE_BODY_BYTES)
+    }
+}
+
+/// Whether a declared `Content-Length` may be checked up front against the
+/// body limit: HEAD responses and the bodyless statuses (1xx, 204, 304)
+/// describe the body another request would get, so theirs is skipped.
+#[must_use]
+pub fn content_length_precheck_applies(status_code: u16, method: &str) -> bool {
+    if method.eq_ignore_ascii_case("head") {
+        return false;
+    }
+    !(status_code < 200 || status_code == 204 || status_code == 304)
+}
+
+/// Refuse up front when a declared `Content-Length` already exceeds `limit`
+/// on a response whose length the precheck covers; malformed or absent
+/// values are left to the streaming budget.
+pub fn check_content_length(
+    content_length: Option<&str>,
+    limit: usize,
+    status_code: u16,
+    method: &str,
+) -> Result<(), ContentCodingError> {
+    if !content_length_precheck_applies(status_code, method) {
+        return Ok(());
+    }
+    if let Some(declared) = content_length
+        && let Ok(length) = declared.trim().parse::<u64>()
+        && usize::try_from(length).is_ok_and(|length| length > limit)
+    {
+        return Err(ContentCodingError::BodyLimitExceeded { limit });
+    }
+    Ok(())
+}
+
+/// The media type of a `Content-Type` value without its parameters, so a
+/// value such as `application/json; charset=utf-8` routes as
+/// `application/json`.
+#[must_use]
+pub fn content_type_media_type(header: &str) -> &str {
+    header.split(';').next().unwrap_or("").trim()
+}
+
+/// Whether a `Content-Type` value carries parameters such as
+/// `; charset=utf-8`; structured content-type fields refuse parameters, so
+/// such a value must be sent as one raw header value.
+#[must_use]
+pub fn content_type_has_parameters(header: &str) -> bool {
+    header.contains(';')
+}
+
+/// The `charset` parameter of a `Content-Type` value, parsed with RFC 9110
+/// quoting and refused fail-closed.
+///
+/// `;` inside `"..."` does not separate parameters and `\"`/`\\` quoted-pairs
+/// are honored while scanning, so a quoted value cannot smuggle a hidden
+/// `charset`. `None` comes back for a parameter stream that cannot be trusted
+/// (an unclosed or stray quote, a malformed parameter name), an empty charset
+/// (`charset=`, `charset=""`), a duplicated `charset` parameter, and any label
+/// that is not a safe ASCII token on `SAFE_CHARSET_LABELS` (`utf-7` among
+/// them). Admitted labels keep the casing they were sent with.
+#[must_use]
+pub fn content_type_charset(header: &str) -> Option<&str> {
+    let segments = split_unquoted_semicolons(header)?;
+    let mut charset = None;
+    for segment in segments.iter().skip(1) {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let (name, value) = segment.split_once('=')?;
+        let name = name.trim();
+        if !is_rfc9110_token(name) {
+            return None;
+        }
+        if !name.eq_ignore_ascii_case("charset") {
+            continue;
+        }
+        // A second `charset` parameter is ambiguous; refuse the header instead
+        // of letting either copy win.
+        if charset.is_some() {
+            return None;
+        }
+        let label = unquote_parameter_value(value.trim())?;
+        let safe = SAFE_CHARSET_LABELS
+            .iter()
+            .any(|candidate| label.eq_ignore_ascii_case(candidate));
+        if !is_rfc9110_token(label) || !safe {
+            return None;
+        }
+        charset = Some(label);
+    }
+    charset
+}
+
+/// Charset labels [`content_type_charset`] admits, matched case-insensitively:
+/// the safe ASCII encodings a response body may actually be decoded as. Every
+/// other label — exotic, unknown, or injection-friendly (`utf-7` included) —
+/// is refused fail-closed.
+const SAFE_CHARSET_LABELS: &[&str] = &[
+    "utf-8",
+    "us-ascii",
+    "ascii",
+    "iso-8859-1",
+    "latin1",
+    "latin-1",
+    "windows-1252",
+    "cp1252",
+];
+
+/// Whether `label` is a non-empty RFC 9110 `token` — the only shape a safe
+/// charset label or parameter name can take.
+fn is_rfc9110_token(label: &str) -> bool {
+    !label.is_empty()
+        && label.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Split a `Content-Type` value on `;` separators that are not inside an
+/// RFC 9110 quoted-string, honoring `\"` and `\\` quoted-pairs while scanning.
+/// `None` when a quote is left unclosed or an escape dangles, so the parameter
+/// stream cannot be trusted.
+fn split_unquoted_semicolons(header: &str) -> Option<Vec<&str>> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, character) in header.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_quotes = false;
+            }
+        } else if character == '"' {
+            in_quotes = true;
+        } else if character == ';' {
+            segments.push(&header[start..index]);
+            start = index + 1;
+        }
+    }
+    if in_quotes || escaped {
+        return None;
+    }
+    segments.push(&header[start..]);
+    Some(segments)
+}
+
+/// The label of one parameter value: the inner text of a well-formed RFC 9110
+/// quoted-string, or the value itself when unquoted. `None` when a quoted
+/// value is not closed (`charset="utf-8`), so malformed values never pass as
+/// labels.
+fn unquote_parameter_value(value: &str) -> Option<&str> {
+    let Some(quoted) = value.strip_prefix('"') else {
+        return Some(value);
+    };
+    quoted.strip_suffix('"')
+}
+
+/// Why an outbound request URL was refused before any fetch or navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RequestUrlError {
+    /// The URL did not parse at all.
+    #[error("Malformed URL")]
+    Malformed,
+    /// The scheme is neither `http` nor `https`.
+    #[error("URL scheme must be http or https")]
+    UnsupportedScheme,
+    /// The URL parses but names no host.
+    #[error("URL has no host")]
+    MissingHost,
+}
+
+/// Parse and admit one outbound request URL: a malformed URL is refused here
+/// as a value, never raised later from the middle of a fetch or navigation.
+pub fn validate_request_url(raw: &str) -> Result<url::Url, RequestUrlError> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| RequestUrlError::Malformed)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(RequestUrlError::UnsupportedScheme);
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(RequestUrlError::MissingHost);
+    }
+    Ok(parsed)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -441,5 +667,226 @@ mod tests {
             Err(ContentCodingError::Truncated)
         );
         assert_eq!(gzip_member_header_len(&[0x1f, 0x8b, 8]), Ok(None));
+    }
+
+    #[test]
+    fn response_body_cap_and_content_length_precheck() {
+        assert_eq!(MAX_RESPONSE_BODY_BYTES, 10 * 1024 * 1024);
+        assert_eq!(DEFAULT_ACCEPT_ENCODING, "gzip, deflate");
+        assert!(content_length_precheck_applies(200, "GET"));
+        assert!(content_length_precheck_applies(404, "POST"));
+        assert!(!content_length_precheck_applies(200, "HEAD"));
+        assert!(!content_length_precheck_applies(200, "head"));
+        assert!(!content_length_precheck_applies(100, "GET"));
+        assert!(!content_length_precheck_applies(199, "GET"));
+        assert!(!content_length_precheck_applies(204, "GET"));
+        assert!(!content_length_precheck_applies(304, "GET"));
+        assert_eq!(
+            check_content_length(Some("10485761"), MAX_RESPONSE_BODY_BYTES, 200, "GET"),
+            Err(ContentCodingError::BodyLimitExceeded {
+                limit: MAX_RESPONSE_BODY_BYTES
+            })
+        );
+        assert_eq!(
+            check_content_length(Some("10485760"), MAX_RESPONSE_BODY_BYTES, 200, "GET"),
+            Ok(())
+        );
+        assert_eq!(
+            check_content_length(Some("10485761"), MAX_RESPONSE_BODY_BYTES, 204, "GET"),
+            Ok(())
+        );
+        assert_eq!(
+            check_content_length(Some("10485761"), MAX_RESPONSE_BODY_BYTES, 304, "GET"),
+            Ok(())
+        );
+        assert_eq!(
+            check_content_length(Some("10485761"), MAX_RESPONSE_BODY_BYTES, 100, "GET"),
+            Ok(())
+        );
+        assert_eq!(
+            check_content_length(Some("10485761"), MAX_RESPONSE_BODY_BYTES, 200, "HEAD"),
+            Ok(())
+        );
+        assert_eq!(
+            check_content_length(Some("not-a-number"), MAX_RESPONSE_BODY_BYTES, 200, "GET"),
+            Ok(())
+        );
+        assert_eq!(
+            check_content_length(None, MAX_RESPONSE_BODY_BYTES, 200, "GET"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn content_type_parameters_are_accepted_and_parsed() {
+        assert_eq!(
+            content_type_media_type("application/json; charset=utf-8"),
+            "application/json"
+        );
+        assert_eq!(content_type_media_type("  text/plain "), "text/plain");
+        assert_eq!(
+            content_type_media_type("application/json"),
+            "application/json"
+        );
+        assert!(content_type_has_parameters(
+            "application/json; charset=utf-8"
+        ));
+        assert!(!content_type_has_parameters("application/json"));
+        assert_eq!(
+            content_type_charset("application/json; charset=utf-8"),
+            Some("utf-8")
+        );
+        assert_eq!(
+            content_type_charset("text/html; Charset=\"ISO-8859-1\""),
+            Some("ISO-8859-1")
+        );
+        assert_eq!(content_type_charset("application/json"), None);
+        assert_eq!(content_type_charset("application/json; boundary=xyz"), None);
+    }
+
+    #[test]
+    fn charset_parsing_is_quoted_string_aware_and_fails_closed() {
+        // A quoted `;` does not separate parameters and cannot smuggle a
+        // charset out of a quoted value.
+        assert_eq!(
+            content_type_charset("text/html; boundary=\"; charset=utf-7; x=\""),
+            None
+        );
+        // Quoted-pairs keep their quoted string together across a `;`.
+        assert_eq!(
+            content_type_charset(
+                "multipart/form-data; boundary=\"a\\\"b; charset=utf-8\"; charset=utf-8"
+            ),
+            Some("utf-8")
+        );
+        // An escape inside a quoted charset label is not a token.
+        assert_eq!(
+            content_type_charset("text/plain; charset=\"ut\\f-8\""),
+            None
+        );
+        // Unclosed or stray quotes refuse the whole header.
+        assert_eq!(content_type_charset("text/plain; charset=\"utf-8"), None);
+        assert_eq!(
+            content_type_charset("text/plain; boundary=\"x; charset=utf-8"),
+            None
+        );
+        assert_eq!(content_type_charset("text/plain; boundary=x\"y; c=1"), None);
+        assert_eq!(content_type_charset("text/plain; charset=\""), None);
+        // Empty charset values are refused.
+        assert_eq!(content_type_charset("text/plain; charset="), None);
+        assert_eq!(content_type_charset("text/plain; charset=\"\""), None);
+        // Duplicate charset parameters are refused, whichever copy wins.
+        assert_eq!(
+            content_type_charset("text/plain; charset=utf-8; charset=iso-8859-1"),
+            None
+        );
+        assert_eq!(
+            content_type_charset("text/plain; charset=utf-8; CHARSET=UTF-8"),
+            None
+        );
+        // Unsafe or unknown labels are refused.
+        assert_eq!(content_type_charset("text/plain; charset=utf-7"), None);
+        assert_eq!(content_type_charset("text/plain; charset=bogus"), None);
+        assert_eq!(content_type_charset("text/plain; charset=UTF-7"), None);
+        assert_eq!(content_type_charset("text/plain; charset=ut\\f-8"), None);
+        // Malformed parameter names refuse the header.
+        assert_eq!(content_type_charset("text/plain; bogus name=1; c=2"), None);
+        assert_eq!(content_type_charset("text/plain; =utf-8"), None);
+    }
+
+    #[test]
+    fn charset_labels_admit_only_safe_ascii_encodings() {
+        for label in [
+            "utf-8",
+            "UTF-8",
+            "us-ascii",
+            "ascii",
+            "iso-8859-1",
+            "ISO-8859-1",
+            "latin1",
+            "latin-1",
+            "windows-1252",
+            "cp1252",
+        ] {
+            assert_eq!(
+                content_type_charset(&format!("text/plain; charset={label}")),
+                Some(label),
+                "{label}"
+            );
+            assert_eq!(
+                content_type_charset(&format!("text/plain; charset=\"{label}\"")),
+                Some(label),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_policy_wires_the_production_body_limit() {
+        let mut policy = BoundedBodyPolicy::default();
+        assert_eq!(
+            policy.record_input(&vec![0u8; MAX_RESPONSE_BODY_BYTES + ENCODING_SLACK_BYTES]),
+            Ok(())
+        );
+        assert_eq!(
+            policy.record_input(&[0]),
+            Err(ContentCodingError::BodyLimitExceeded {
+                limit: MAX_RESPONSE_BODY_BYTES
+            })
+        );
+        // The default coding is gzip: nonzero padding after a member is junk.
+        let mut fresh = BoundedBodyPolicy::default();
+        assert_eq!(
+            fresh.end_member(&[1]),
+            Err(ContentCodingError::Invalid {
+                detail: "junk after a member"
+            })
+        );
+    }
+
+    #[test]
+    fn default_accept_encoding_codings_are_each_admitted() {
+        for coding in DEFAULT_ACCEPT_ENCODING.split(',') {
+            assert!(
+                matches!(ContentCoding::parse_header(coding), Ok(Some(_))),
+                "{coding}"
+            );
+        }
+        assert_eq!(
+            ContentCoding::parse_header(DEFAULT_ACCEPT_ENCODING),
+            Err(ContentCodingError::StackedEncodings)
+        );
+    }
+
+    #[test]
+    fn malformed_request_urls_are_refused_as_values() {
+        let parsed = validate_request_url("https://example.com/path?q=1").unwrap();
+        assert_eq!(parsed.host_str(), Some("example.com"));
+        assert_eq!(
+            validate_request_url("  http://127.0.0.1:8080/x  ")
+                .unwrap()
+                .scheme(),
+            "http"
+        );
+        assert_eq!(
+            validate_request_url("not a url"),
+            Err(RequestUrlError::Malformed)
+        );
+        assert_eq!(
+            validate_request_url("https://"),
+            Err(RequestUrlError::Malformed)
+        );
+        assert_eq!(
+            validate_request_url("ftp://example.com/f"),
+            Err(RequestUrlError::UnsupportedScheme)
+        );
+        assert_eq!(
+            validate_request_url("file:///etc/passwd"),
+            Err(RequestUrlError::UnsupportedScheme)
+        );
+        assert_eq!(
+            validate_request_url("mailto:alice@example.com"),
+            Err(RequestUrlError::UnsupportedScheme)
+        );
     }
 }

@@ -5152,3 +5152,86 @@ mod provider_allowlist_tests {
         }
     }
 }
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod gateway_banner_tests {
+    use std::collections::BTreeMap;
+
+    use hermes_core::{GatewayConfig, McpServerConfig, SecretScope};
+
+    use crate::output::Printer;
+
+    fn banner_text(servers: &BTreeMap<String, McpServerConfig>) -> String {
+        let config = GatewayConfig::default();
+        let secrets = SecretScope::in_memory();
+        let mut output = Vec::new();
+        {
+            let mut printer = Printer::new(&mut output, false);
+            crate::commands::print_gateway_startup_banner(
+                &mut printer,
+                &config,
+                None,
+                &secrets,
+                servers,
+            )
+            .unwrap();
+        }
+        String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn gateway_banner_lists_gateway_managed_mcp_servers_without_secrets() {
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "alpha".to_owned(),
+            McpServerConfig {
+                transport: "stdio".to_owned(),
+                enabled: true,
+                command: Some("synthetic-command".to_owned()),
+                args: vec!["--token=synthetic-arg-secret".to_owned()],
+                env: BTreeMap::from([(
+                    "SYNTHETIC_ENV_KEY".to_owned(),
+                    "synthetic-env-secret".to_owned(),
+                )]),
+                ..McpServerConfig::default()
+            },
+        );
+        servers.insert(
+            "beta".to_owned(),
+            McpServerConfig {
+                transport: "https".to_owned(),
+                enabled: false,
+                url: Some("https://user:synthetic-url-secret@example.invalid/mcp".to_owned()),
+                ..McpServerConfig::default()
+            },
+        );
+
+        let text = banner_text(&servers);
+        assert!(text.contains("Starting Hermes gateway on"), "{text}");
+        assert!(
+            text.contains("MCP servers: 1 enabled, 1 disabled (gateway-managed)"),
+            "{text}"
+        );
+        assert!(text.contains("  - alpha (stdio, connecting)"), "{text}");
+        assert!(text.contains("  - beta (https, disabled)"), "{text}");
+        for secret in [
+            "synthetic-command",
+            "synthetic-arg-secret",
+            "synthetic-env-secret",
+            "SYNTHETIC_ENV_KEY",
+            "synthetic-url-secret",
+            "example.invalid",
+        ] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
+    }
+
+    #[test]
+    fn gateway_banner_reports_when_no_mcp_server_is_configured() {
+        let text = banner_text(&BTreeMap::new());
+        assert!(
+            text.contains("MCP servers: none configured (gateway-managed)"),
+            "{text}"
+        );
+    }
+}

@@ -3260,6 +3260,44 @@ mod tests {
     }
 
     #[test]
+    fn truncated_config_yaml_fault_is_always_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        for scalar in ["\"quoted-value\"", "\"\""] {
+            let valid = format!("# synthetic profile\npersonality: {scalar}\n");
+            assert!(
+                serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&valid).is_ok(),
+                "test fixture must start as valid YAML: {valid:?}"
+            );
+            std::fs::write(&path, &valid).unwrap();
+            assert!(
+                HermesConfig::load(&path).is_ok(),
+                "test fixture must load before truncation: {valid:?}"
+            );
+
+            // Cut immediately after the opening quote. The scalar is
+            // unterminated whatever it holds, including an empty string, so
+            // the faulty document can never parse as a partial mapping.
+            let opening_quote = valid.find('"').unwrap();
+            let truncated = &valid[..=opening_quote];
+            assert!(
+                serde_yaml_ng::from_str::<serde_yaml_ng::Value>(truncated).is_err(),
+                "truncated YAML unexpectedly parsed: {truncated:?}"
+            );
+            assert!(
+                parse_and_classify_config_keys(truncated).is_err(),
+                "truncated YAML unexpectedly classified as config keys: {truncated:?}"
+            );
+
+            std::fs::write(&path, truncated).unwrap();
+            assert!(
+                HermesConfig::load(&path).is_err(),
+                "truncated config.yaml was accepted instead of failing closed: {truncated:?}"
+            );
+        }
+    }
+
+    #[test]
     fn validate_fallbacks_accepts_preset_ids_and_aliases_case_insensitively() {
         for provider in [
             "deepseek",

@@ -32,6 +32,7 @@
       "kanban",
       "mcp",
       "memory",
+      "migrate",
       "model",
       "pairing",
       "plugins",
@@ -181,6 +182,9 @@
     ],
     "hermes connectors": [
       "call"
+    ],
+    "hermes migrate": [
+      "xai"
     ]
   },
   "local_command_paths": [
@@ -381,6 +385,13 @@
     [
       "memory",
       "set"
+    ],
+    [
+      "migrate"
+    ],
+    [
+      "migrate",
+      "xai"
     ],
     [
       "model"
@@ -5199,7 +5210,7 @@
       "path": [
         "migrate"
       ],
-      "classification": "omitted"
+      "classification": "diverged"
     },
     {
       "name": "upstream_migrate_claude-code",
@@ -5263,7 +5274,7 @@
         "migrate",
         "xai"
       ],
-      "classification": "omitted"
+      "classification": "present"
     },
     {
       "name": "upstream_moa",

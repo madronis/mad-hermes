@@ -74,7 +74,7 @@ pub use pairing::{
 #[cfg(unix)]
 pub use path::PinnedDirEntry;
 pub use path::{FileIdentity, PathPolicy, WriteOutcome, file_identity};
-pub use redact::Redactor;
+pub use redact::{Redactor, Sha256Writer};
 pub use ssrf::SsrfPolicy;
 pub use tls::reqwest_client_builder_with_extra_ca;
 pub use tool_policy::{

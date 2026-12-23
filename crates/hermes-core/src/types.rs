@@ -612,7 +612,7 @@ pub struct Message {
     /// Tool name for `Role::Tool` messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Optional display classification for an injected user message.
+    /// Optional display classification for a transcript message.
     ///
     /// Persisted in `messages.display_kind` and restored on load. Compression
     /// CAS comparisons intentionally ignore transient in-memory display tags so

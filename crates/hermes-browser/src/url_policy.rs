@@ -53,6 +53,19 @@ where
 /// sensitive query parameters are scrubbed at any non-empty length.
 const MIN_SCRUBBED_URL_VALUE_CHARS: usize = 3;
 
+/// Cap on the distinct scrub needles scanned for one message. Each distinct
+/// needle is scanned at most once no matter how many query parameters echo
+/// the same value, so `K` repeated values cost one bounded scan instead of
+/// `K` scans and `K^2` spans. Exceeding the cap fails the whole sanitizer
+/// closed: once one scrub target was dropped no rendered fragment of the
+/// diagnostic can be trusted.
+const MAX_URL_SCRUB_NEEDLES: usize = 1_024;
+
+/// Replacement emitted for every URL whose credentials, path, query, or
+/// fragment cannot be safely rendered, and for a diagnostic that exceeded the
+/// scrub-needle cap.
+const REDACTED_URL_PLACEHOLDER: &str = "[REDACTED_URL]";
+
 /// Whether a URL scheme is safe to retain as a diagnostic origin. Every other
 /// scheme, including `file`, `ftp`, and all non-HTTP/WS schemes, is fully
 /// redacted.
@@ -125,92 +138,392 @@ fn percent_decode_for_scrub(value: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&decoded).into_owned())
 }
 
+/// One collected scrub interval over the original diagnostic message.
+///
+/// `replacement` is `Some` only for URL-form spans, which render the
+/// surviving `scheme://host[:port]` origin (or `[REDACTED_URL]`); every
+/// other span renders [`REDACTED_PLACEHOLDER`].
+struct UrlScrubSpan<'a> {
+    start: usize,
+    end: usize,
+    replacement: Option<&'a str>,
+}
+
+/// Deduplicated scrub targets collected for one diagnostic message.
+///
+/// `capped` records that at least one distinct target was rejected because
+/// [`MAX_URL_SCRUB_NEEDLES`] was reached. The caller must fail the whole
+/// diagnostic closed when it is set, because a dropped target can survive in
+/// a query value, path segment, fragment, or userinfo echo.
+#[derive(Default)]
+struct UrlScrubNeedles {
+    seen: BTreeSet<String>,
+    capped: bool,
+}
+
+impl UrlScrubNeedles {
+    /// Admit `needle` for scanning, returning `false` when it is empty,
+    /// already scanned, or rejected by the cap. Rejection by the cap sets the
+    /// fail-closed signal; repeated targets stay silent because they are
+    /// already covered by an earlier scan.
+    fn admit(&mut self, needle: &str) -> bool {
+        if needle.is_empty() || self.seen.contains(needle) {
+            return false;
+        }
+        if self.seen.len() >= MAX_URL_SCRUB_NEEDLES {
+            self.capped = true;
+            return false;
+        }
+        self.seen.insert(needle.to_owned());
+        true
+    }
+}
+
+/// Collect every non-overlapping occurrence of `needle` in `message` as one
+/// scrub span, mirroring `str::replace` match semantics (the scan resumes
+/// after each match, so spans never overlap within one needle).
+///
+/// `needles` deduplicates the scan: a needle already collected for this
+/// message is skipped entirely, so `K` query parameters echoing the same
+/// value produce one O(message) scan and one span per separated occurrence
+/// cluster — never `K` scans and `K^2` spans. The set is capped at
+/// [`MAX_URL_SCRUB_NEEDLES`] distinct needles; a target rejected by the cap
+/// sets [`UrlScrubNeedles::capped`] so the caller discards the whole
+/// diagnostic instead of leaking the unscanned target. All URL-form needles
+/// collected by one `sanitize_url_message` call share the same replacement,
+/// so skipping a repeated needle can never drop a span with a different
+/// replacement.
+fn collect_url_scrub_spans<'a>(
+    message: &str,
+    needle: &str,
+    replacement: Option<&'a str>,
+    spans: &mut Vec<UrlScrubSpan<'a>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    if !needles.admit(needle) {
+        return;
+    }
+    // Occurrences of one needle are non-overlapping, so adjacent or touching
+    // ones coalesce into a single maximal span while scanning: the collected
+    // spans stay bounded by the number of separated occurrence clusters.
+    let mut cluster: Option<(usize, usize)> = None;
+    let mut cursor = 0_usize;
+    while let Some(found) = message.get(cursor..).and_then(|rest| rest.find(needle)) {
+        let start = cursor + found;
+        let Some(end) = start.checked_add(needle.len()) else {
+            break;
+        };
+        match cluster {
+            Some((cluster_start, cluster_end)) if start <= cluster_end => {
+                cluster = Some((cluster_start, cluster_end.max(end)));
+            }
+            _ => {
+                if let Some((cluster_start, cluster_end)) = cluster.take() {
+                    spans.push(UrlScrubSpan {
+                        start: cluster_start,
+                        end: cluster_end,
+                        replacement,
+                    });
+                }
+                cluster = Some((start, end));
+            }
+        }
+        cursor = end;
+    }
+    if let Some((cluster_start, cluster_end)) = cluster.take() {
+        spans.push(UrlScrubSpan {
+            start: cluster_start,
+            end: cluster_end,
+            replacement,
+        });
+    }
+}
+
+/// Render `message` with the collected scrub spans applied in one pass.
+///
+/// Overlapping and adjacent spans merge into maximal covered intervals, so a
+/// value that is a substring of a placeholder inserted for an earlier span
+/// (`RED`, `ACT`, `TED` inside `[REDACTED]`) can never re-expand previously
+/// emitted placeholders: the scan runs against the original message only and
+/// every merged interval emits its replacement exactly once.
+fn render_url_scrubbed_message(message: &str, spans: &[UrlScrubSpan<'_>]) -> String {
+    if spans.is_empty() {
+        return message.to_owned();
+    }
+    let mut ordered: Vec<&UrlScrubSpan<'_>> = spans.iter().collect();
+    ordered.sort_unstable_by_key(|span| (span.start, span.end));
+    let mut rendered = String::with_capacity(message.len());
+    let mut cursor = 0_usize;
+    let mut pending: Option<(usize, usize, Option<&str>)> = None;
+    for span in ordered {
+        match pending {
+            Some((start, end, replacement)) if span.start <= end => {
+                pending = Some((start, end.max(span.end), replacement.or(span.replacement)));
+            }
+            _ => {
+                if let Some((start, end, replacement)) = pending.take() {
+                    if let Some(kept) = message.get(cursor..start) {
+                        rendered.push_str(kept);
+                    }
+                    rendered.push_str(replacement.unwrap_or(REDACTED_PLACEHOLDER));
+                    cursor = end;
+                }
+                pending = Some((span.start, span.end, span.replacement));
+            }
+        }
+    }
+    if let Some((start, end, replacement)) = pending.take() {
+        if let Some(kept) = message.get(cursor..start) {
+            rendered.push_str(kept);
+        }
+        rendered.push_str(replacement.unwrap_or(REDACTED_PLACEHOLDER));
+        cursor = end;
+    }
+    if let Some(tail) = message.get(cursor..) {
+        rendered.push_str(tail);
+    }
+    rendered
+}
+
+/// Percent-decode a form-urlencoded query component for scrubbing.
+///
+/// Unlike userinfo decoding, `+` decodes to a space before percent-decoding,
+/// so `?a=b+c` scrubs its decoded `b c` form as well.
+fn percent_decode_query_for_scrub(value: &str) -> Option<String> {
+    if !value.contains('%') && !value.contains('+') {
+        return None;
+    }
+    let spaced = if value.contains('+') {
+        value.replace('+', " ")
+    } else {
+        value.to_owned()
+    };
+    Some(percent_decode_for_scrub(&spaced).unwrap_or(spaced))
+}
+
+/// Collect scrub spans for one query string: the `?query` form, the bare
+/// query, and every parameter value — splitting on both `&` and `;` —
+/// including the percent-decoded (with `+` as space) forms of the values.
+fn collect_query_scrub_spans(
+    message: &str,
+    query: &str,
+    spans: &mut Vec<UrlScrubSpan<'_>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    collect_url_scrub_spans(message, &format!("?{query}"), None, spans, needles);
+    collect_url_scrub_spans(message, query, None, spans, needles);
+    for parameter in query.split(['&', ';']) {
+        let Some((name, value)) = parameter.split_once('=') else {
+            collect_valueless_query_segment(message, parameter, spans, needles);
+            continue;
+        };
+        // Sensitive names are matched in raw and percent-decoded form so
+        // `?to%6ben=` cannot disguise a `token` parameter.
+        let sensitive = !value.is_empty()
+            && (is_sensitive_query_parameter(name)
+                || percent_decode_for_scrub(name)
+                    .is_some_and(|decoded| is_sensitive_query_parameter(&decoded)));
+        if sensitive || value.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS {
+            collect_url_scrub_spans(message, value, None, spans, needles);
+        }
+        if let Some(decoded) = percent_decode_query_for_scrub(value)
+            && !decoded.is_empty()
+            && (sensitive || decoded.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS)
+        {
+            collect_url_scrub_spans(message, &decoded, None, spans, needles);
+        }
+    }
+}
+
+/// Collect scrub spans for one valueless query segment (`?a=1;sessionid`),
+/// whose only content is the parameter name itself.
+fn collect_valueless_query_segment(
+    message: &str,
+    parameter: &str,
+    spans: &mut Vec<UrlScrubSpan<'_>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    if parameter.chars().count() < MIN_SCRUBBED_URL_VALUE_CHARS {
+        return;
+    }
+    collect_url_scrub_spans(message, parameter, None, spans, needles);
+    if let Some(decoded) = percent_decode_query_for_scrub(parameter)
+        && !decoded.is_empty()
+        && decoded.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS
+    {
+        collect_url_scrub_spans(message, &decoded, None, spans, needles);
+    }
+}
+
+/// Collect scrub spans for one non-root URL path so an echoed path segment
+/// cannot survive outside the replaced URL text — in its raw percent-encoded
+/// form and in its percent-decoded form (`/private%20documents` scrubs both
+/// `private%20documents` and `private documents`).
+fn collect_path_scrub_spans(
+    message: &str,
+    url: &Url,
+    spans: &mut Vec<UrlScrubSpan<'_>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    if url.path() == "/" || url.cannot_be_a_base() {
+        return;
+    }
+    for segment in url.path().split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if segment.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS {
+            collect_url_scrub_spans(message, segment, None, spans, needles);
+        }
+        if let Some(decoded) = percent_decode_for_scrub(segment)
+            && decoded != segment
+            && decoded.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS
+        {
+            collect_url_scrub_spans(message, &decoded, None, spans, needles);
+        }
+    }
+}
+
+/// Collect scrub spans for one URL fragment, in raw and percent-decoded form
+/// (`#private%20documents` scrubs both `private%20documents` and
+/// `private documents`).
+fn collect_fragment_scrub_spans(
+    message: &str,
+    url: &Url,
+    spans: &mut Vec<UrlScrubSpan<'_>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    if let Some(fragment) = url.fragment().filter(|value| !value.is_empty()) {
+        collect_url_scrub_spans(message, &format!("#{fragment}"), None, spans, needles);
+        collect_url_scrub_spans(message, fragment, None, spans, needles);
+        if let Some(decoded) = percent_decode_for_scrub(fragment)
+            && decoded != fragment
+            && decoded.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS
+        {
+            collect_url_scrub_spans(message, &decoded, None, spans, needles);
+        }
+    }
+}
+
+/// Collect scrub spans for embedded userinfo: the `user:password@` authority
+/// form plus the raw and percent-decoded username and password.
+fn collect_userinfo_scrub_spans(
+    message: &str,
+    url: &Url,
+    spans: &mut Vec<UrlScrubSpan<'_>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    if url.username().is_empty() && url.password().is_none() {
+        return;
+    }
+    let authority = match url.password() {
+        Some(password) => format!("{}:{password}@", url.username()),
+        None => format!("{}@", url.username()),
+    };
+    collect_url_scrub_spans(message, &authority, None, spans, needles);
+    if let Some(password) = url.password().filter(|value| !value.is_empty()) {
+        collect_url_scrub_spans(message, password, None, spans, needles);
+        if let Some(decoded) = percent_decode_for_scrub(password)
+            && !decoded.is_empty()
+        {
+            collect_url_scrub_spans(message, &decoded, None, spans, needles);
+        }
+    }
+    if url.username().chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS {
+        collect_url_scrub_spans(message, url.username(), None, spans, needles);
+    }
+    if let Some(decoded) = percent_decode_for_scrub(url.username())
+        && decoded.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS
+    {
+        collect_url_scrub_spans(message, &decoded, None, spans, needles);
+    }
+}
+
 /// Scrub a raw URL (credentials, path, query, and fragment) from a diagnostic
 /// string and pass the result through [`Redactor`].
 ///
 /// Only `http`/`https`/`ws`/`wss` origins survive; every other scheme is
-/// replaced wholesale. Embedded userinfo, query parameter values, and
-/// fragments are each scrubbed individually — including their
+/// replaced wholesale. Embedded userinfo, query parameter values, path
+/// segments, and fragments are each scrubbed individually — including their
 /// percent-decoded forms — so a credential repeated outside the exact URL
 /// string cannot survive either. Query-parameter names count as sensitive
-/// in raw and percent-decoded form, so `?to%6ben=` scrubs like `?token=`.
+/// in raw and percent-decoded form, so `?to%6ben=` scrubs like `?token=`,
+/// queries split on both `&` and `;`, and valueless query segments are
+/// scrubbed like values.
+///
+/// Every scrub target is matched against the original message once and the
+/// overlapping or adjacent spans merge into maximal intervals before a single
+/// `[REDACTED]` placeholder is emitted per interval, so adversarial query
+/// values that are substrings of the placeholder itself (`?a=RED&b=ACT`)
+/// cannot re-expand previously emitted placeholders. Distinct needles are
+/// deduplicated (capped at [`MAX_URL_SCRUB_NEEDLES`]), so `K` query parameters
+/// echoing the same value cost one bounded scan and the work stays linear in
+/// the message length. If the cap is exceeded the entire diagnostic is
+/// replaced with [`REDACTED_URL_PLACEHOLDER`]: a dropped target could survive
+/// in a later query value, path segment, fragment, or userinfo echo.
 pub(crate) fn sanitize_url_message(message: &str, raw_url: &str) -> String {
-    let mut sanitized = message.to_owned();
-    if !raw_url.is_empty() {
-        let trimmed = raw_url.trim();
-        let parsed = Url::parse(trimmed).ok();
-        let replacement = parsed.as_ref().map_or_else(
-            || "[REDACTED_URL]".to_owned(),
-            |url| {
-                if url.cannot_be_a_base() || !is_diagnostic_origin_scheme(url.scheme()) {
-                    return "[REDACTED_URL]".to_owned();
-                }
-                match url.host_str() {
-                    Some(host) => match url.port() {
-                        Some(port) => format!("{}://{host}:{port}", url.scheme()),
-                        None => format!("{}://{host}", url.scheme()),
-                    },
-                    None => "[REDACTED_URL]".to_owned(),
-                }
-            },
-        );
-        sanitized = sanitized.replace(raw_url, &replacement);
-        if trimmed != raw_url {
-            sanitized = sanitized.replace(trimmed, &replacement);
-        }
-        if let Some(url) = parsed {
-            sanitized = sanitized.replace(url.as_str(), &replacement);
-            if let Some(query) = url.query().filter(|value| !value.is_empty()) {
-                sanitized = sanitized.replace(&format!("?{query}"), "");
-                sanitized = sanitized.replace(query, "[REDACTED]");
-                for parameter in query.split('&') {
-                    let Some((name, value)) = parameter.split_once('=') else {
-                        continue;
-                    };
-                    // Sensitive names are matched in raw and percent-decoded
-                    // form so `?to%6ben=` cannot disguise a `token` parameter.
-                    let sensitive = !value.is_empty()
-                        && (is_sensitive_query_parameter(name)
-                            || percent_decode_for_scrub(name)
-                                .is_some_and(|decoded| is_sensitive_query_parameter(&decoded)));
-                    if sensitive || value.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS {
-                        sanitized = sanitized.replace(value, "[REDACTED]");
-                    }
-                    if let Some(decoded) = percent_decode_for_scrub(value)
-                        && !decoded.is_empty()
-                        && (sensitive || decoded.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS)
-                    {
-                        sanitized = sanitized.replace(&decoded, "[REDACTED]");
-                    }
-                }
-            }
-            if let Some(fragment) = url.fragment().filter(|value| !value.is_empty()) {
-                sanitized = sanitized.replace(&format!("#{fragment}"), "");
-                sanitized = sanitized.replace(fragment, "[REDACTED]");
-            }
-            if !url.username().is_empty() || url.password().is_some() {
-                let authority = match url.password() {
-                    Some(password) => format!("{}:{password}@", url.username()),
-                    None => format!("{}@", url.username()),
-                };
-                sanitized = sanitized.replace(&authority, "");
-                if let Some(password) = url.password().filter(|value| !value.is_empty()) {
-                    sanitized = sanitized.replace(password, "[REDACTED]");
-                    if let Some(decoded) = percent_decode_for_scrub(password) {
-                        sanitized = sanitized.replace(&decoded, "[REDACTED]");
-                    }
-                }
-                if url.username().chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS {
-                    sanitized = sanitized.replace(url.username(), "[REDACTED]");
-                }
-                if let Some(decoded) = percent_decode_for_scrub(url.username())
-                    && decoded.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS
-                {
-                    sanitized = sanitized.replace(&decoded, "[REDACTED]");
-                }
-            }
-        }
+    if raw_url.is_empty() {
+        return Redactor::redact_text(message, None);
     }
+    let mut spans: Vec<UrlScrubSpan<'_>> = Vec::new();
+    let mut needles = UrlScrubNeedles::default();
+    let trimmed = raw_url.trim();
+    let parsed = Url::parse(trimmed).ok();
+    let replacement = parsed.as_ref().map_or_else(
+        || REDACTED_URL_PLACEHOLDER.to_owned(),
+        |url| {
+            if url.cannot_be_a_base() || !is_diagnostic_origin_scheme(url.scheme()) {
+                return REDACTED_URL_PLACEHOLDER.to_owned();
+            }
+            match url.host_str() {
+                Some(host) => match url.port() {
+                    Some(port) => format!("{}://{host}:{port}", url.scheme()),
+                    None => format!("{}://{host}", url.scheme()),
+                },
+                None => REDACTED_URL_PLACEHOLDER.to_owned(),
+            }
+        },
+    );
+    collect_url_scrub_spans(
+        message,
+        raw_url,
+        Some(&replacement),
+        &mut spans,
+        &mut needles,
+    );
+    if trimmed != raw_url {
+        collect_url_scrub_spans(
+            message,
+            trimmed,
+            Some(&replacement),
+            &mut spans,
+            &mut needles,
+        );
+    }
+    if let Some(url) = parsed.as_ref() {
+        if url.as_str() != raw_url {
+            collect_url_scrub_spans(
+                message,
+                url.as_str(),
+                Some(&replacement),
+                &mut spans,
+                &mut needles,
+            );
+        }
+        if let Some(query) = url.query().filter(|value| !value.is_empty()) {
+            collect_query_scrub_spans(message, query, &mut spans, &mut needles);
+        }
+        collect_fragment_scrub_spans(message, url, &mut spans, &mut needles);
+        collect_path_scrub_spans(message, url, &mut spans, &mut needles);
+        collect_userinfo_scrub_spans(message, url, &mut spans, &mut needles);
+    }
+    if needles.capped {
+        // A scrub target was dropped after the cap was reached, so no part of
+        // the diagnostic — including untouched prose — can be proven free of
+        // the unscanned query, path, fragment, or userinfo value.
+        return REDACTED_URL_PLACEHOLDER.to_owned();
+    }
+    let sanitized = render_url_scrubbed_message(message, &spans);
     Redactor::redact_text(&sanitized, None)
 }
 
@@ -251,7 +564,10 @@ pub(crate) fn sanitize_url_error(error: HermesError, raw_url: &str) -> HermesErr
         HermesError::Timeout(message) => {
             HermesError::Timeout(sanitize_url_message(&message, raw_url))
         }
-        other @ HermesError::Io(_) => other,
+        HermesError::Io(error) => HermesError::Io(std::io::Error::new(
+            error.kind(),
+            sanitize_url_message(&error.to_string(), raw_url),
+        )),
     }
 }
 
@@ -536,9 +852,22 @@ impl VaultPreviewRedactor {
     }
 
     /// Redact a model-visible preview using the configured scope.
+    ///
+    /// When a scope is configured, its secret values (with their encoded
+    /// variants and, when the scope permits it, the process-environment
+    /// fallback values) are substituted through the same single-pass
+    /// overlap-safe span merger as [`Self::redact_with_scope`], so partially
+    /// overlapping secrets — one value covering the tail of another — can
+    /// never leak an uncovered remainder. The generic credential-shape
+    /// [`Redactor`] pass runs afterwards exactly as before.
     #[must_use]
     pub fn redact(&self, input: &str) -> String {
-        Redactor::redact_text(input, self.secrets.as_deref())
+        let Some(scope) = self.secrets.as_deref() else {
+            return Redactor::redact_text(input, None);
+        };
+        let values = collect_scope_secret_values(scope, |key| std::env::var(key).ok());
+        let merged_spans = redact_overlapping_secret_values(input, &values);
+        Redactor::redact_text(&merged_spans, Some(scope))
     }
 
     /// Redact a DOM snapshot.
@@ -565,12 +894,14 @@ impl VaultPreviewRedactor {
     /// the uncovered remainder, which the single-pass merger makes
     /// impossible.
     ///
-    /// The collected spans cover exactly the secret surface
-    /// [`SecretScope::redact`] substitutes for the merged scope: stored
-    /// values from both scopes, their percent-encoded and base64-encoded
-    /// variants, and — when the merged scope permits the process-environment
-    /// fallback — the current values of the well-known environment secret
-    /// keys with their variants, so overlapping fallback secrets and encoded
+    /// The collected spans cover the complete secret surface of both scopes
+    /// before they are collapsed into the merged lookup scope: every stored
+    /// value from either scope — including a persistent value shadowed by a
+    /// `<KEY>_FILE` mount, because [`SecretScope::redaction_values`] returns
+    /// both — plus their percent-encoded and base64-encoded variants. When
+    /// either scope permits the process-environment fallback, the current
+    /// values of the well-known environment secret keys and their variants
+    /// are included as well, so overlapping fallback secrets and encoded
     /// variants are also covered completely in the one merged pass.
     #[must_use]
     pub fn redact_with_scope(&self, input: &str, scope: &SecretScope) -> String {
@@ -590,7 +921,11 @@ impl VaultPreviewRedactor {
         };
         // The base is whichever scope keeps the process-environment fallback
         // active (fallback keys consult the same process environment for both
-        // scopes); the other scope's stored values are merged into it.
+        // scopes); the other scope's effective values are merged into it for
+        // the final [`Redactor`] pass. The overlap-safe value collection below
+        // deliberately reads both original scopes instead, so a persistent
+        // value shadowed by a `<KEY>_FILE` mount in either scope still
+        // participates and cannot leak an uncovered prefix.
         let (mut merged, other) = if scope.allows_process_env_fallback() {
             (scope.clone(), configured)
         } else {
@@ -601,7 +936,7 @@ impl VaultPreviewRedactor {
                 retain_merged_secret(&mut merged, &key, value.as_str());
             }
         }
-        let values = collect_scope_secret_values(&merged, &env);
+        let values = collect_secret_values_from_scopes(&[configured, scope], &env);
         let merged_spans = redact_overlapping_secret_values(input, &values);
         Redactor::redact_text(&merged_spans, Some(&merged))
     }
@@ -817,59 +1152,86 @@ fn percent_encode_secret(value: &str, uppercase: bool) -> String {
     encoded
 }
 
+/// Append one secret value and its encoded variants to the overlap-safe
+/// substitution surface, skipping values shorter than the scope redaction
+/// threshold and variants already present.
+fn push_span_secret_value(values: &mut Vec<String>, value: &str) {
+    if value.len() < MIN_SPAN_REDACTED_SECRET_BYTES {
+        return;
+    }
+    for variant in secret_redaction_variants(value) {
+        if !values.iter().any(|existing| existing == &variant) {
+            values.push(variant);
+        }
+    }
+}
+
 /// Collect every distinct secret value that [`SecretScope::redact`] would
-/// substitute for `scope`, so the overlap-safe single-pass merger covers the
-/// exact same secret surface.
+/// substitute across `scopes`, so the overlap-safe single-pass merger covers
+/// the exact same secret surface.
 ///
-/// Stored values and their percent-encoded and base64-encoded variants are
-/// always included. When the scope permits the process-environment fallback,
-/// the current values of [`PROCESS_ENV_FALLBACK_SECRET_KEYS`] (consulted
-/// through `env`) are included with their variants as well, so an
-/// invocation secret overlapping a process-env fallback secret — or
-/// overlapping encoded variants — is covered completely by one merged
-/// interval pass with zero leaked remainder.
-fn collect_scope_secret_values<F>(scope: &SecretScope, env: F) -> Vec<String>
+/// Stored values — including persistent values shadowed by a `<KEY>_FILE`
+/// mount, via [`SecretScope::redaction_values`] — and their percent-encoded
+/// and base64-encoded variants are always included. When any scope permits
+/// the process-environment fallback, the current values of
+/// [`PROCESS_ENV_FALLBACK_SECRET_KEYS`] (consulted through `env`) are
+/// included with their variants as well, so an invocation secret overlapping
+/// a process-env fallback secret — or overlapping encoded variants — is
+/// covered completely by one merged interval pass with zero leaked remainder.
+fn collect_secret_values_from_scopes<F>(scopes: &[&SecretScope], env: F) -> Vec<String>
 where
     F: Fn(&str) -> Option<String>,
 {
     let mut values: Vec<String> = Vec::new();
-    let mut push_value = |value: &str| {
-        if value.len() < MIN_SPAN_REDACTED_SECRET_BYTES {
-            return;
+    let mut fallback_process_env = false;
+    for scope in scopes {
+        for value in scope.redaction_values() {
+            push_span_secret_value(&mut values, value.as_str());
         }
-        for variant in secret_redaction_variants(value) {
-            if !values.iter().any(|existing| existing == &variant) {
-                values.push(variant);
-            }
-        }
-    };
-    for key in scope.keys() {
-        if let Some(value) = scope.get(&key) {
-            push_value(value.as_str());
-        }
+        fallback_process_env |= scope.allows_process_env_fallback();
     }
-    if scope.allows_process_env_fallback() {
+    if fallback_process_env {
         for key in PROCESS_ENV_FALLBACK_SECRET_KEYS {
             if let Some(value) = env(key) {
-                push_value(value.as_str());
+                push_span_secret_value(&mut values, value.as_str());
             }
         }
     }
     values
 }
 
+/// Collect the secret surface of one scope.
+fn collect_scope_secret_values<F>(scope: &SecretScope, env: F) -> Vec<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    collect_secret_values_from_scopes(&[scope], env)
+}
+
 /// Replace the union of all occurrences of `values` in `input` with one
 /// placeholder per maximally covered interval.
 ///
-/// Every match span of every value is collected first — including every
-/// self-overlapping occurrence of one value — then overlapping and adjacent
-/// spans are merged left to right, so secrets that partially overlap, or a
-/// secret overlapping its own repeated tail — where sequential per-value
-/// `replace` passes would replace one value first and leak the uncovered
-/// remainder of another — are covered completely with zero leaked fragments.
+/// Matches are collected per value with the value's overlapping and adjacent
+/// occurrences coalesced into maximal match clusters during the scan itself —
+/// including every self-overlapping occurrence — so a value that matches at
+/// nearly every byte offset contributes one bounded interval per cluster
+/// instead of one span per offset. The clusters of all values are then merged
+/// left to right, so secrets that partially overlap, or a secret overlapping
+/// its own repeated tail — where sequential per-value `replace` passes would
+/// replace one value first and leak the uncovered remainder of another — are
+/// covered completely with zero leaked fragments. Empty values never match
+/// anything and are skipped before scanning.
 fn redact_overlapping_secret_values(input: &str, values: &[String]) -> String {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for value in values {
+        if value.is_empty() {
+            continue;
+        }
+        // Match cluster currently being coalesced for this value: every
+        // overlapping or adjacent occurrence extends it instead of pushing a
+        // separate span, bounding the collected spans by the number of
+        // separated match clusters rather than by the number of byte offsets.
+        let mut cluster: Option<(usize, usize)> = None;
         let mut cursor = 0_usize;
         while let Some(found) = input
             .get(cursor..)
@@ -879,13 +1241,26 @@ fn redact_overlapping_secret_values(input: &str, values: &[String]) -> String {
             let Some(end) = start.checked_add(value.len()) else {
                 break;
             };
-            spans.push((start, end));
+            match cluster {
+                Some((cluster_start, cluster_end)) if start <= cluster_end => {
+                    cluster = Some((cluster_start, cluster_end.max(end)));
+                }
+                _ => {
+                    if let Some(span) = cluster.take() {
+                        spans.push(span);
+                    }
+                    cluster = Some((start, end));
+                }
+            }
             // Advance one character past the match start so a value that
             // overlaps itself contributes every overlapping span; every
             // match start is a UTF-8 boundary, and advancing by the length
             // of the character there keeps the cursor on one too.
             let advance = input[start..].chars().next().map_or(1, char::len_utf8);
             cursor = start.saturating_add(advance);
+        }
+        if let Some(span) = cluster.take() {
+            spans.push(span);
         }
     }
     if spans.is_empty() {
@@ -1543,6 +1918,236 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_url_message_query_values_cannot_expand_placeholders_exponentially() {
+        // 40 query parameters whose values are substrings of "[REDACTED]":
+        // sequential per-value `replace` passes rescanned and re-expanded every
+        // previously inserted placeholder (O(2^k) memory). The single-pass
+        // span merge matches against the original message only and emits one
+        // placeholder per merged interval, so the output stays bounded.
+        let mut raw = String::from("https://10.2.3.4:8443/?");
+        for index in 0..40 {
+            if index > 0 {
+                raw.push('&');
+            }
+            let value = match index % 3 {
+                0 => "RED",
+                1 => "ACT",
+                _ => "TED",
+            };
+            let _ = std::fmt::Write::write_fmt(&mut raw, format_args!("p{index}={value}"));
+        }
+
+        // The URL itself collapses to its origin, with nothing left over.
+        let plain = sanitize_url_message(&format!("failed at {raw}"), &raw);
+        assert_eq!(plain, "failed at https://10.2.3.4:8443");
+
+        // Echoed values outside the URL render one placeholder each, and the
+        // placeholder text is never rescanned, so the output shrinks.
+        let message = format!("failed at {raw} with RED ACT TED RED ACT TED RED ACT TED");
+        let rendered = sanitize_url_message(&message, &raw);
+        assert!(rendered.contains("https://10.2.3.4:8443"), "{rendered}");
+        assert_eq!(rendered.matches("[REDACTED]").count(), 9, "{rendered}");
+        assert!(rendered.len() < message.len(), "{rendered}");
+    }
+
+    #[test]
+    fn sanitize_url_message_repeated_query_values_stay_linear_and_exact() {
+        // 200 query parameters all echoing the same value: the value needle is
+        // deduplicated, so the scan runs once over the message and the spans
+        // stay bounded by the message length instead of growing K^2.
+        let mut raw = String::from("https://10.2.3.4:8443/?");
+        for index in 0..200 {
+            if index > 0 {
+                raw.push('&');
+            }
+            let _ = std::fmt::Write::write_fmt(&mut raw, format_args!("p{index}=RED"));
+        }
+        let message = format!("failed at {raw} then RED RED RED");
+        let rendered = sanitize_url_message(&message, &raw);
+        assert_eq!(
+            rendered, "failed at https://10.2.3.4:8443 then [REDACTED] [REDACTED] [REDACTED]",
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn sanitize_url_message_scrubs_percent_decoded_path_segments() {
+        // The percent-decoded form of a non-root path segment is scrubbed too,
+        // so an echoed decoded segment cannot survive outside the URL text.
+        let raw = "https://10.2.3.4:8443/private%20documents";
+        let message = format!("blocked {raw} because private documents are private");
+        let rendered = sanitize_url_message(&message, raw);
+        assert!(rendered.contains("https://10.2.3.4:8443"), "{rendered}");
+        assert!(!rendered.contains("private documents"), "{rendered}");
+        assert!(!rendered.contains("private%20documents"), "{rendered}");
+        assert!(rendered.contains("are private"), "{rendered}");
+    }
+
+    #[test]
+    fn sanitize_url_message_scrubs_percent_decoded_fragments() {
+        // The percent-decoded form of a fragment is scrubbed too, so an
+        // echoed decoded fragment cannot survive outside the URL text.
+        let raw = "https://10.2.3.4:8443/#private%20documents";
+        let message = format!("blocked {raw} because private documents are private");
+        let rendered = sanitize_url_message(&message, raw);
+        assert!(rendered.contains("https://10.2.3.4:8443"), "{rendered}");
+        assert!(!rendered.contains("private documents"), "{rendered}");
+        assert!(!rendered.contains("private%20documents"), "{rendered}");
+        assert!(rendered.contains("are private"), "{rendered}");
+    }
+
+    #[test]
+    fn sanitize_url_message_fails_closed_when_the_scrub_needle_cap_is_exceeded() {
+        use std::fmt::Write as _;
+
+        const SECRET: &str = "late_LEAK_987654";
+        let mut query = String::new();
+        for index in 0..(MAX_URL_SCRUB_NEEDLES + 6) {
+            if index > 0 {
+                query.push('&');
+            }
+            write!(query, "p{index}=value{index:04}").unwrap();
+        }
+        write!(query, "&late={SECRET}").unwrap();
+        let raw = format!("https://10.2.3.4:8443/private?{query}");
+        let message = format!("blocked {raw} because {SECRET} was echoed");
+
+        // The last query value is past the cap. Dropping its needle would
+        // leave the echoed copy unscrubbed, so the entire diagnostic must be
+        // replaced instead of rendering partially scrubbed text.
+        let rendered = sanitize_url_message(&message, &raw);
+        assert_eq!(rendered, REDACTED_URL_PLACEHOLDER);
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(!rendered.contains("value1029"), "{rendered}");
+    }
+
+    #[test]
+    fn sanitize_url_message_scrubs_semicolon_queries_valueless_segments_and_paths() {
+        // Queries split on `;` as well as `&`, and valueless segments are
+        // scrubbed like parameter values.
+        let raw = "https://10.2.3.4:8443/a?x=1;sessionid;tok";
+        let message = format!("refused {raw} with sessionid and tok echoed");
+        let rendered = sanitize_url_message(&message, raw);
+        assert!(rendered.contains("https://10.2.3.4:8443"), "{rendered}");
+        assert!(!rendered.contains("sessionid"), "{rendered}");
+        assert!(!rendered.contains("tok"), "{rendered}");
+
+        // Non-root path segments are scrubbed from the surrounding diagnostic
+        // text as well, so an echoed path cannot survive outside the URL.
+        let raw = "https://10.2.3.4:8443/private/documents?next=/private/documents";
+        let message = format!("blocked {raw} under /private/documents");
+        let rendered = sanitize_url_message(&message, raw);
+        assert!(rendered.contains("https://10.2.3.4:8443"), "{rendered}");
+        assert!(!rendered.contains("documents"), "{rendered}");
+        assert!(!rendered.contains("/private/"), "{rendered}");
+    }
+
+    #[test]
+    fn sanitize_url_error_sanitizes_io_error_messages() {
+        let raw = "https://user:secret@10.2.3.4:8443/?tok=xyz";
+        let error = HermesError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            format!("connect failed for {raw} with tok=xyz and secret echoed"),
+        ));
+        let rendered = match sanitize_url_error(error, raw) {
+            HermesError::Io(rendered) => rendered,
+            other => panic!("the Io variant must be preserved: {other:?}"),
+        };
+        assert_eq!(rendered.kind(), std::io::ErrorKind::ConnectionRefused);
+        let text = rendered.to_string();
+        assert!(text.contains("https://10.2.3.4:8443"), "{text}");
+        assert!(!text.contains("user:"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("tok=xyz"), "{text}");
+        assert!(!text.contains("xyz"), "{text}");
+    }
+
+    #[test]
+    fn vault_redactor_preview_paths_are_overlap_safe() {
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("FIRST", "token_ABCDEF").unwrap();
+        secrets.set("SECOND", "ABCDEF_123456").unwrap();
+        let redactor = VaultPreviewRedactor::with_secrets(Arc::new(secrets));
+
+        // One value covering the tail of the other: the merged span covers the
+        // union, so no remainder of either secret survives any preview path.
+        for rendered in [
+            redactor.redact("token_ABCDEF_123456"),
+            redactor.redact_dom_snapshot("token_ABCDEF_123456"),
+            redactor.redact_console_log("token_ABCDEF_123456"),
+        ] {
+            assert_eq!(rendered, "[REDACTED]", "{rendered}");
+        }
+    }
+
+    #[test]
+    fn vault_redactor_covers_file_shadowed_secret_overlaps() {
+        // A `<KEY>_FILE` mount shadows the persistent value for lookups, but
+        // the overlap-safe pre-pass must still see BOTH values: only the union
+        // of their spans covers `token_ABCDEF_123456` completely, so the
+        // shadowed value's `token_` prefix cannot leak.
+        let directory = tempfile::tempdir().unwrap();
+        let mounted_path = directory.path().join("mounted-secret");
+        std::fs::write(&mounted_path, "ABCDEF_123456\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::set_permissions(&mounted_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("OPENAI_API_KEY", "token_ABCDEF").unwrap();
+        secrets
+            .load_file_secrets_with(|key| {
+                (key == "OPENAI_API_KEY_FILE").then(|| mounted_path.as_os_str().to_owned())
+            })
+            .unwrap();
+        assert_eq!(
+            secrets.get("OPENAI_API_KEY").unwrap().as_str(),
+            "ABCDEF_123456"
+        );
+        let redactor = VaultPreviewRedactor::with_secrets(Arc::new(secrets.clone()));
+
+        for rendered in [
+            redactor.redact("token_ABCDEF_123456"),
+            VaultPreviewRedactor::new().redact_with_scope("token_ABCDEF_123456", &secrets),
+        ] {
+            assert_eq!(rendered, "[REDACTED]", "{rendered}");
+        }
+    }
+
+    #[test]
+    fn redact_overlapping_secret_values_skips_empty_and_coalesces_repeats() {
+        // An empty value matches nothing and must not scan or allocate.
+        assert_eq!(
+            redact_overlapping_secret_values("unchanged", &[String::new()]),
+            "unchanged"
+        );
+
+        // A value matching at every byte offset coalesces into one interval
+        // per match cluster instead of one span per offset.
+        assert_eq!(
+            redact_overlapping_secret_values("aaaaaa", &["a".to_owned()]),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            redact_overlapping_secret_values(
+                "aa-bb-aa",
+                &["a".to_owned(), "b".to_owned(), String::new()]
+            ),
+            "[REDACTED]-[REDACTED]-[REDACTED]"
+        );
+        assert_eq!(
+            redact_overlapping_secret_values(
+                "aaaaaabbbbbb",
+                &[String::new(), "aaaaaabbbbbb".to_owned()]
+            ),
+            "[REDACTED]"
+        );
+    }
+
+    #[test]
     fn vault_redactor_redact_with_scope_is_overlap_safe() {
         let input = "leak hunter2secret99 here";
         for (configured_value, invocation_value) in [
@@ -1594,6 +2199,40 @@ mod tests {
         invocation.set("SECOND", "bbbbbbcccccc").unwrap();
         let rendered =
             VaultPreviewRedactor::new().redact_with_scope("aaaaaabbbbbbcccccc", &invocation);
+        assert_eq!(rendered, "[REDACTED]", "{rendered}");
+    }
+
+    #[test]
+    fn redact_with_scope_keeps_invocation_file_shadowed_persistent_values() {
+        // An invocation scope can carry a persistent value shadowed by its own
+        // `<KEY>_FILE` mount. Merging the scopes by effective lookup value
+        // alone would collapse that invocation to the file-backed value and
+        // leak the shadowed value's uncovered prefix.
+        let directory = tempfile::tempdir().unwrap();
+        let mounted_path = directory.path().join("mounted-secret");
+        std::fs::write(&mounted_path, "ABCDEF_123456\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::set_permissions(&mounted_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let mut invocation = SecretScope::in_memory();
+        invocation.set("OPENAI_API_KEY", "token_ABCDEF").unwrap();
+        invocation
+            .load_file_secrets_with(|key| {
+                (key == "OPENAI_API_KEY_FILE").then(|| mounted_path.as_os_str().to_owned())
+            })
+            .unwrap();
+        assert_eq!(
+            invocation.get("OPENAI_API_KEY").unwrap().as_str(),
+            "ABCDEF_123456"
+        );
+
+        let configured = SecretScope::in_memory();
+        let redactor = VaultPreviewRedactor::with_secrets(Arc::new(configured));
+        let rendered = redactor.redact_with_scope("token_ABCDEF_123456", &invocation);
         assert_eq!(rendered, "[REDACTED]", "{rendered}");
     }
 

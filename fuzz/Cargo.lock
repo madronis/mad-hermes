@@ -434,6 +434,7 @@ dependencies = [
  "serde_yaml_ng",
  "thiserror",
  "time",
+ "url",
  "uuid",
  "zeroize",
 ]

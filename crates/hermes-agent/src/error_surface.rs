@@ -59,6 +59,10 @@ const STREAM_DROP_FRAGMENTS: &[&str] = &[
     "mid-stream",
 ];
 
+/// Failure reason for a turn that kept emitting tool arguments that were not
+/// JSON objects until every recovery round was spent.
+pub const MALFORMED_TOOL_CALL_REASON: &str = "malformed_tool_call";
+
 /// Failure reasons that are never retryable on their own.
 const NON_RETRYABLE_REASONS: &[&str] = &[
     "auth",
@@ -79,6 +83,7 @@ const NON_RETRYABLE_REASONS: &[&str] = &[
     "region_blocked",
     "guardrail_blocked",
     "reasoning_configuration",
+    MALFORMED_TOOL_CALL_REASON,
 ];
 
 // ----------------------------------------------------------------- metadata
@@ -477,6 +482,19 @@ fn classified_surface(
     surface
 }
 
+/// Return the typed failure reason a surfaced error text starts with.
+///
+/// Typed turn failures render as `<reason>: <user-facing copy>`. Only reasons
+/// with a dedicated non-retryable classifier are recognized.
+#[must_use]
+pub fn typed_failure_reason(error_text: &str) -> Option<&'static str> {
+    error_text
+        .trim_start()
+        .strip_prefix(MALFORMED_TOOL_CALL_REASON)
+        .is_some_and(|rest| rest.starts_with(':'))
+        .then_some(MALFORMED_TOOL_CALL_REASON)
+}
+
 /// Resolve the layer for a classified failure reason.
 fn reason_layer(reason: &str, provider: &str, error_text: &str) -> &'static str {
     match reason {
@@ -490,8 +508,12 @@ fn reason_layer(reason: &str, provider: &str, error_text: &str) -> &'static str 
         | "workspace_unavailable"
         | "launch_credentials_unavailable" => LAYER_GATEWAY,
         "local_runtime_unavailable" => LAYER_ENDPOINT,
-        "truncated" | "empty_response" | "invalid_response" | "context_overflow"
-        | "data_policy_denied" => LAYER_PROVIDER,
+        "truncated"
+        | "empty_response"
+        | "invalid_response"
+        | "context_overflow"
+        | "data_policy_denied"
+        | "malformed_tool_call" => LAYER_PROVIDER,
         "timeout" | "ssl_cert_verification" if is_custom_endpoint(provider) => LAYER_ENDPOINT,
         _ if looks_like_stream_drop(error_text) => LAYER_STREAMING,
         _ => LAYER_PROVIDER,
@@ -1665,5 +1687,40 @@ mod tests {
             .and_then(Value::as_str);
         assert_eq!(code.map(str::len), Some(MAX_SURFACE_TEXT_BYTES));
         assert!(code.is_some_and(|code| code.starts_with("free_tier_")));
+    }
+
+    #[test]
+    fn malformed_tool_call_is_a_non_retryable_provider_failure() {
+        let result = json!({
+            "failure_reason": "malformed_tool_call",
+            "error": "malformed_tool_call: stopped"
+        });
+        assert_eq!(
+            build_error_surface_from_result(&result, "nous", "m1"),
+            Some(json!({
+                "layer": "provider",
+                "code": "malformed_tool_call",
+                "retryable": false,
+                "provider": "nous",
+                "model": "m1",
+                "provider_label": "Nous Portal"
+            }))
+        );
+        assert_eq!(
+            typed_failure_reason("malformed_tool_call: copy"),
+            Some(MALFORMED_TOOL_CALL_REASON)
+        );
+        assert_eq!(
+            typed_failure_reason("  malformed_tool_call: copy"),
+            Some(MALFORMED_TOOL_CALL_REASON)
+        );
+        for text in [
+            "malformed_tool_call",
+            "malformed_tool_calling: copy",
+            "provider error: malformed_tool_call: copy",
+            "",
+        ] {
+            assert_eq!(typed_failure_reason(text), None, "{text}");
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! Asynchronous Chrome DevTools Protocol transport and page operations.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -438,7 +438,15 @@ where
 type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type CdpSocketSink = futures_util::stream::SplitSink<CdpSocket, Message>;
 type CdpSocketStream = futures_util::stream::SplitStream<CdpSocket>;
-type PendingCommands = HashMap<u64, tokio::sync::oneshot::Sender<CdpCommandResult<Value>>>;
+/// One in-flight command: the method is retained with the response sender so
+/// the reader can still reap a created target when the caller disappears
+/// after the pending entry is claimed but before the response is delivered.
+struct PendingCommand {
+    method: String,
+    sender: tokio::sync::oneshot::Sender<CdpCommandResult<Value>>,
+}
+
+type PendingCommands = HashMap<u64, PendingCommand>;
 
 const MAX_IN_FLIGHT_COMMANDS: usize = 128;
 const MAX_CHILD_SESSIONS_PER_TARGET: usize = 128;
@@ -466,6 +474,18 @@ struct CdpShared {
     config: CdpConfig,
     writer: Mutex<Option<CdpSocketSink>>,
     pending: StdMutex<PendingCommands>,
+    /// Command ids whose caller future was dropped while the command was still
+    /// in flight, mapped to the command method. Bounded by
+    /// [`MAX_IN_FLIGHT_COMMANDS`]; lets the reader reconcile a late non-create
+    /// reply. `Target.createTarget` cancellations are deliberately tracked in
+    /// [`Self::cancelled_create_targets`] instead so this table's cap can never
+    /// discard the id of a target that must still be reaped.
+    cancelled_commands: StdMutex<HashMap<u64, String>>,
+    /// Cancelled `Target.createTarget` command ids, capped separately from
+    /// [`Self::cancelled_commands`]. Dedicated tracking guarantees that 128
+    /// aborted non-create commands can never evict or suppress a cancelled
+    /// target creation before its delayed reply is reaped.
+    cancelled_create_targets: StdMutex<HashSet<u64>>,
     next_id: AtomicU64,
     closed: AtomicBool,
     browser_fetch_enabled: AtomicBool,
@@ -716,6 +736,8 @@ impl CdpClient {
             config,
             writer: Mutex::new(Some(writer)),
             pending: StdMutex::new(HashMap::new()),
+            cancelled_commands: StdMutex::new(HashMap::new()),
+            cancelled_create_targets: StdMutex::new(HashSet::new()),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             browser_fetch_enabled: AtomicBool::new(false),
@@ -1035,6 +1057,29 @@ impl CdpClient {
     }
 }
 
+/// RAII guard for one in-flight command registered in [`CdpShared::pending`].
+///
+/// Dropping the guard while the command id is still pending — exactly what
+/// happens when the command future is cancelled mid-await — removes the id
+/// from the pending map and records the method (bounded), so the
+/// [`MAX_IN_FLIGHT_COMMANDS`] limit can never be exhausted by cancelled
+/// commands and the reader can reap a late reply. When a response (or an
+/// explicit error path) already claimed the id, removal reports `false` and
+/// nothing is recorded.
+struct PendingCommandGuard<'a> {
+    shared: &'a CdpShared,
+    id: u64,
+    method: &'a str,
+}
+
+impl Drop for PendingCommandGuard<'_> {
+    fn drop(&mut self) {
+        if self.shared.remove_pending(self.id) {
+            self.shared.record_cancelled_command(self.id, self.method);
+        }
+    }
+}
+
 impl CdpShared {
     /// Send a CDP command that bypasses the public API's privileged-method
     /// denial. Reserved for transport-managed setup and policy enforcement.
@@ -1136,12 +1181,62 @@ impl CdpShared {
         }
     }
 
-    fn remove_pending(&self, id: u64) {
+    /// Remove one pending command, returning `true` when the id was still
+    /// registered (i.e. no response had claimed it yet).
+    fn remove_pending(&self, id: u64) -> bool {
         let mut pending = match self.pending.lock() {
             Ok(pending) => pending,
             Err(poisoned) => poisoned.into_inner(),
         };
-        pending.remove(&id);
+        pending.remove(&id).is_some()
+    }
+
+    /// Remember a command whose caller future was dropped mid-flight, so a
+    /// late reply can be reconciled (a `Target.createTarget` reply is reaped
+    /// by closing the orphaned target). `Target.createTarget` uses its own
+    /// bounded table so non-create cancellations can never evict or suppress a
+    /// target that must still be reaped.
+    fn record_cancelled_command(&self, id: u64, method: &str) {
+        if method == "Target.createTarget" {
+            let mut cancelled = match self.cancelled_create_targets.lock() {
+                Ok(cancelled) => cancelled,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if cancelled.len() >= MAX_IN_FLIGHT_COMMANDS {
+                tracing::warn!(
+                    "cancelled target-creation table is full; cannot track one more late reply"
+                );
+                return;
+            }
+            cancelled.insert(id);
+            return;
+        }
+        let mut cancelled = match self.cancelled_commands.lock() {
+            Ok(cancelled) => cancelled,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if cancelled.len() >= MAX_IN_FLIGHT_COMMANDS {
+            return;
+        }
+        cancelled.insert(id, method.to_owned());
+    }
+
+    /// Take the recorded method of a cancelled command, if any.
+    fn take_cancelled_command_method(&self, id: u64) -> Option<String> {
+        {
+            let mut cancelled = match self.cancelled_create_targets.lock() {
+                Ok(cancelled) => cancelled,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if cancelled.remove(&id) {
+                return Some("Target.createTarget".to_owned());
+            }
+        }
+        let mut cancelled = match self.cancelled_commands.lock() {
+            Ok(cancelled) => cancelled,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        cancelled.remove(&id)
     }
 
     fn fail_pending(&self, error: &CdpCommandError) {
@@ -1152,6 +1247,7 @@ impl CdpShared {
             };
             std::mem::take(&mut *pending)
                 .into_values()
+                .map(|command| command.sender)
                 .collect::<Vec<_>>()
         };
         for sender in senders {
@@ -1162,6 +1258,12 @@ impl CdpShared {
     fn terminate(&self, error: HermesError) {
         self.closed.store(true, Ordering::SeqCst);
         self.fail_pending(&CdpCommandError::transport(error));
+        if let Ok(mut cancelled) = self.cancelled_commands.lock() {
+            cancelled.clear();
+        }
+        if let Ok(mut cancelled) = self.cancelled_create_targets.lock() {
+            cancelled.clear();
+        }
         drop(self.take_pending_dialogs_for_target(None));
         let binding = match self.dialog_registry.lock() {
             Ok(binding) => binding,
@@ -1233,8 +1335,25 @@ impl CdpShared {
                     "too many concurrent CDP commands".to_owned(),
                 )));
             }
-            pending.insert(id, sender);
+            pending.insert(
+                id,
+                PendingCommand {
+                    method: method.to_owned(),
+                    sender,
+                },
+            );
         }
+
+        // RAII: if this future is dropped while the command is still in flight
+        // (task abort, session-lock timeout, lost connection), the pending
+        // entry is removed so repeated cancelled commands can never exhaust
+        // the in-flight limit, and the method is recorded so a late reply can
+        // be reconciled by the reader instead of leaking a browser target.
+        let _pending_guard = PendingCommandGuard {
+            shared: self,
+            id,
+            method,
+        };
 
         let Ok(mut guard) = timeout_at(deadline, self.writer.lock()).await else {
             self.remove_pending(id);
@@ -1827,6 +1946,100 @@ async fn handle_fetch_event(shared: Arc<CdpShared>, paused: FetchPausedEvent) {
     }
 }
 
+/// Reconcile a `Target.createTarget` reply whose caller was cancelled mid-await:
+/// issue a best-effort `Target.closeTarget` for the created target so the
+/// delayed reply can never leave an orphaned browser target behind.
+fn reap_cancelled_create_target(shared: &Arc<CdpShared>, result: HermesResult<Value>) {
+    let Ok(value) = result else {
+        return;
+    };
+    let Some(target_id) = value
+        .get("targetId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let reap_shared = Arc::clone(shared);
+    let reap = async move {
+        if let Err(error) = reap_shared
+            .command_internal(None, "Target.closeTarget", json!({ "targetId": target_id }))
+            .await
+        {
+            tracing::warn!(
+                %error,
+                "failed to close a target created by a cancelled command"
+            );
+        }
+    };
+    if !shared.spawn_event_task(reap) {
+        tracing::warn!(
+            "CDP event task limit reached; cannot reap the target created by a cancelled command"
+        );
+    }
+}
+
+/// RAII guard for a target created by [`create_and_attach_target`] that has not
+/// yet been handed to the target registry.
+///
+/// The guard is armed immediately after `Target.createTarget` returns and is
+/// disarmed only after attachment and setup finish. Dropping an armed guard —
+/// exactly what happens when the attach future is cancelled or an early-return
+/// error path runs — spawns a best-effort `Target.closeTarget`, so a target
+/// created with a sibling tab already active can never be orphaned.
+struct CreatedTargetGuard {
+    shared: Arc<CdpShared>,
+    target_id: Option<String>,
+}
+
+impl CreatedTargetGuard {
+    fn arm(shared: Arc<CdpShared>, target_id: String) -> Self {
+        Self {
+            shared,
+            target_id: Some(target_id),
+        }
+    }
+
+    /// Transfer ownership to the caller once attachment and setup succeeded.
+    fn disarm(mut self) {
+        self.target_id = None;
+    }
+}
+
+impl Drop for CreatedTargetGuard {
+    fn drop(&mut self) {
+        let Some(target_id) = self.target_id.take() else {
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        let close = async move {
+            if let Err(error) = shared
+                .command_internal(None, "Target.closeTarget", json!({ "targetId": target_id }))
+                .await
+            {
+                tracing::warn!(
+                    %error,
+                    "failed to close a target orphaned by a cancelled attach"
+                );
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                // Detached best-effort cleanup: dropping the join handle lets
+                // the task run on the current runtime after the caller returns.
+                let _close = handle.spawn(close);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "created-target guard dropped outside a runtime; skipping Target.closeTarget"
+                );
+            }
+        }
+    }
+}
+
 async fn read_socket(mut reader: CdpSocketStream, shared: Weak<CdpShared>) {
     loop {
         let inbound = reader.next().await;
@@ -1897,15 +2110,33 @@ async fn read_socket(mut reader: CdpSocketStream, shared: Weak<CdpShared>) {
         };
         match parse_socket_message(&text) {
             Ok(SocketMessage::Response { id, result }) => {
-                let sender = {
+                let pending_command = {
                     let mut pending = match shared.pending.lock() {
                         Ok(pending) => pending,
                         Err(poisoned) => poisoned.into_inner(),
                     };
                     pending.remove(&id)
                 };
-                if let Some(sender) = sender {
-                    let _ = sender.send(result.map_err(CdpCommandError::sent));
+                if let Some(PendingCommand { method, sender }) = pending_command {
+                    if let Err(unsent) = sender.send(result.map_err(CdpCommandError::sent))
+                        && method == "Target.createTarget"
+                    {
+                        // The caller disappeared in the race window after this
+                        // reader claimed the pending id but before the response
+                        // was delivered. The guard cannot see the removal, so
+                        // reap the created target from the unsent result here.
+                        reap_cancelled_create_target(
+                            &shared,
+                            unsent.map_err(CdpCommandError::into_error),
+                        );
+                    }
+                } else if let Some(method) = shared.take_cancelled_command_method(id) {
+                    // The caller was cancelled while awaiting this reply. A late
+                    // `Target.createTarget` result is reaped by closing the
+                    // orphaned target so no browser target is left behind.
+                    if method == "Target.createTarget" {
+                        reap_cancelled_create_target(&shared, result);
+                    }
                 } else if id >= shared.next_id.load(Ordering::SeqCst) {
                     shared.fail_pending(&CdpCommandError::sent(HermesError::Protocol(format!(
                         "CDP response id {id} does not match any outstanding request"
@@ -2506,7 +2737,11 @@ async fn create_and_attach_target(
     };
     let target_id =
         create_target_outcome(client, browser_context_id, targets_before.as_ref()).await?;
-    let attached = match client
+    // Arm the guard as soon as the target exists. Every early return from here
+    // and every cancellation while awaiting attach/setup drops the guard and
+    // spawns a best-effort close, so no caller can leave the target orphaned.
+    let target_guard = CreatedTargetGuard::arm(Arc::clone(&client.shared), target_id.clone());
+    let attached = client
         .command_internal(
             None,
             "Target.attachToTarget",
@@ -2515,52 +2750,26 @@ async fn create_and_attach_target(
                 "flatten": true,
             }),
         )
-        .await
-    {
-        Ok(value) => value,
-        Err(error) => {
-            close_target_best_effort(client, &target_id, close_deadline()).await;
-            return Err(error);
-        }
-    };
-    let session_id = match extract_non_empty_id(&attached, "sessionId", "Target.attachToTarget") {
-        Ok(id) => id,
-        Err(error) => {
-            close_target_best_effort(client, &target_id, close_deadline()).await;
-            return Err(error);
-        }
-    };
-    if let Err(error) = client
+        .await?;
+    let session_id = extract_non_empty_id(&attached, "sessionId", "Target.attachToTarget")?;
+    client
         .command_internal(Some(&session_id), "Page.enable", json!({}))
-        .await
-    {
-        close_target_best_effort(client, &target_id, close_deadline()).await;
-        return Err(error);
-    }
+        .await?;
     if enable_fetch {
-        if let Err(error) = client
+        client
             .command_internal(Some(&session_id), "Fetch.enable", fetch_enable_params())
-            .await
-        {
-            close_target_best_effort(client, &target_id, close_deadline()).await;
-            return Err(error);
-        }
-        if let Err(error) = client
+            .await?;
+        client
             .command_internal(
                 Some(&session_id),
                 "Target.setAutoAttach",
                 auto_attach_params(),
             )
-            .await
-        {
-            close_target_best_effort(client, &target_id, close_deadline()).await;
-            return Err(error);
-        }
+            .await?;
     }
-    if let Err(error) = deny_downloads(&client.shared, Some(browser_context_id)).await {
-        close_target_best_effort(client, &target_id, close_deadline()).await;
-        return Err(error);
-    }
+    deny_downloads(&client.shared, Some(browser_context_id)).await?;
+    // Attachment and setup finished: ownership transfers to the registry.
+    target_guard.disarm();
     Ok((target_id, session_id))
 }
 
@@ -2839,6 +3048,7 @@ async fn recover_lost_target(
     close_cleanup_connection(connection, deadline).await;
 }
 
+#[cfg(test)]
 async fn close_target_best_effort(client: &CdpClient, target_id: &str, deadline: Instant) {
     cleanup_owned_target(client, Some(target_id), None, deadline).await;
 }
@@ -3134,6 +3344,11 @@ impl BrowserContextRegistry {
         if let Some(dialogs) = dialogs {
             context.client.attach_dialog_registry(session_id, &dialogs);
         }
+        // The tab reservation stays bound to an RAII guard across both awaits
+        // below, so a cancelled `open_tab` future (session-lock timeout, lost
+        // connection, or task abort) releases the reservation instead of
+        // leaking the tab count and the browser context.
+        let reservation = TabReservationGuard::arm(Arc::clone(&context));
         let created = {
             let _open_guard = context.target_open_lock.lock().await;
             create_and_attach_target(&context.client, &context.browser_context_id, true, true).await
@@ -3141,6 +3356,9 @@ impl BrowserContextRegistry {
         let (target_id, cdp_session_id) = match created {
             Ok(attached) => attached,
             Err(error) => {
+                // Disarm first, then release and dispose inline so the
+                // reclaim commands are sent before this call returns.
+                reservation.disarm();
                 if context.release_tab() {
                     dispose_context_best_effort(&context.client, &context.browser_context_id, None)
                         .await;
@@ -3148,12 +3366,72 @@ impl BrowserContextRegistry {
                 return Err(error);
             }
         };
+        reservation.disarm();
         Ok(Arc::new(CdpTargetTransport {
             context,
             target_id,
             cdp_session_id,
             closed: AtomicBool::new(false),
         }))
+    }
+}
+
+/// RAII guard for one tab reservation taken by
+/// [`BrowserContextRegistry::open_tab`].
+///
+/// The guard is armed with the reserved [`CdpBrowserContext`] before
+/// `open_tab` awaits the target-open lock and target creation. While armed,
+/// dropping it — which is exactly what happens when the `open_tab` future is
+/// cancelled mid-await — releases the tab reservation and, when it was the
+/// last tab, spawns a best-effort browser-context disposal. `disarm` hands
+/// the reservation over to the created [`CdpTargetTransport`] (or to the
+/// inline error path) so ownership is transferred exactly once and the guard
+/// never double-releases.
+struct TabReservationGuard {
+    context: Option<Arc<CdpBrowserContext>>,
+}
+
+impl TabReservationGuard {
+    fn arm(context: Arc<CdpBrowserContext>) -> Self {
+        Self {
+            context: Some(context),
+        }
+    }
+
+    /// Consume the guard without releasing the reservation: the caller (the
+    /// inline error path or the created [`CdpTargetTransport`]) already holds
+    /// the context and takes over the reservation.
+    fn disarm(mut self) {
+        drop(self.context.take());
+    }
+}
+
+impl Drop for TabReservationGuard {
+    fn drop(&mut self) {
+        let Some(context) = self.context.take() else {
+            return;
+        };
+        if !context.release_tab() {
+            return;
+        }
+        let client = Arc::clone(&context.client);
+        let browser_context_id = context.browser_context_id.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                // Detached best-effort disposal: the dropped join handle lets
+                // the task run to completion on the current runtime.
+                let _disposal = handle.spawn(async move {
+                    dispose_context_best_effort(&client, &browser_context_id, None).await;
+                });
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    browser_context_id = %sanitize_cdp_error_text(&browser_context_id),
+                    "cancelled tab open dropped outside a runtime; skipping browser context disposal"
+                );
+            }
+        }
     }
 }
 
@@ -4460,6 +4738,8 @@ mod tests {
             config: CdpConfig::default(),
             writer: Mutex::new(None),
             pending: StdMutex::new(HashMap::new()),
+            cancelled_commands: StdMutex::new(HashMap::new()),
+            cancelled_create_targets: StdMutex::new(HashSet::new()),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             browser_fetch_enabled: AtomicBool::new(false),
@@ -4851,6 +5131,14 @@ mod tests {
     enum CreateTargetFailure {
         Timeout,
         Disconnect,
+        /// The first `createTarget` replies normally; later ones reply only
+        /// after a delay, so a sibling `open_tab` can be cancelled mid-await
+        /// and the late reply exercises the orphan-target reap path.
+        Delayed,
+        /// Every `createTarget` replies normally, but `attachToTarget` replies
+        /// only after a delay, so an `open_tab` can be cancelled while the
+        /// created target is waiting to attach.
+        AttachDelayed,
     }
 
     #[derive(Clone)]
@@ -4860,6 +5148,7 @@ mod tests {
         commands: Arc<Mutex<Vec<Value>>>,
         targets: Arc<Mutex<Vec<Value>>>,
         create_target_seen: Arc<tokio::sync::Notify>,
+        attach_target_count: Arc<AtomicU64>,
         create_target_count: Arc<AtomicU64>,
     }
 
@@ -4879,6 +5168,7 @@ mod tests {
                 commands: Arc::new(Mutex::new(Vec::new())),
                 targets: Arc::new(Mutex::new(Vec::new())),
                 create_target_seen: Arc::new(tokio::sync::Notify::new()),
+                attach_target_count: Arc::new(AtomicU64::new(0)),
                 create_target_count: Arc::new(AtomicU64::new(0)),
             };
             let app = axum::Router::new()
@@ -4943,6 +5233,19 @@ mod tests {
             let id = request["id"].as_u64().unwrap();
             let method = request["method"].as_str().unwrap().to_owned();
             state.commands.lock().await.push(request.clone());
+            // A method whose reply never arrives lets tests cancel an in-flight
+            // command and leave a recorded cancellation behind.
+            if method == "Hermes.never" {
+                continue;
+            }
+            let mut create_target_result: Option<Value> = None;
+            let mut delay_reply = false;
+            if method == "Target.attachToTarget" {
+                state.attach_target_count.fetch_add(1, Ordering::SeqCst);
+                if matches!(state.failure, CreateTargetFailure::AttachDelayed) {
+                    delay_reply = true;
+                }
+            }
             if method == "Target.createTarget" {
                 let sequence = state.create_target_count.fetch_add(1, Ordering::SeqCst);
                 let target_id = if sequence == 0 {
@@ -4956,6 +5259,7 @@ mod tests {
                     "type": "page",
                 }));
                 state.create_target_seen.notify_one();
+                create_target_result = Some(json!({"targetId": target_id}));
                 if sequence == 0 {
                     match state.failure {
                         CreateTargetFailure::Timeout => continue,
@@ -4963,7 +5267,12 @@ mod tests {
                             let _ = socket.send(WsMessage::Close(None)).await;
                             return;
                         }
+                        CreateTargetFailure::Delayed | CreateTargetFailure::AttachDelayed => {}
                     }
+                } else if matches!(state.failure, CreateTargetFailure::Delayed) {
+                    // Reply only after the caller had time to be cancelled
+                    // mid-await, so the late reply exercises the reap path.
+                    delay_reply = true;
                 }
             }
             let result = match method.as_str() {
@@ -4971,7 +5280,9 @@ mod tests {
                 "Target.getTargets" => {
                     json!({"targetInfos": state.targets.lock().await.clone()})
                 }
-                "Target.createTarget" => json!({"targetId": "target-1"}),
+                "Target.createTarget" => {
+                    create_target_result.unwrap_or_else(|| json!({"targetId": "target-1"}))
+                }
                 "Target.attachToTarget" => json!({"sessionId": format!("sid-{id}")}),
                 "Target.closeTarget" => {
                     let target_id = request["params"]["targetId"].as_str().unwrap();
@@ -4984,6 +5295,9 @@ mod tests {
                 }
                 _ => json!({}),
             };
+            if delay_reply {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
             let response = json!({"id": id, "result": result});
             if socket
                 .send(WsMessage::Text(response.to_string().into()))
@@ -5062,6 +5376,397 @@ mod tests {
             "the creator's uncertain target was not reclaimed: {commands:?}"
         );
         drop(second.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cancelled_open_tab_releases_the_tab_reservation() {
+        let server = RecoveryServer::start(CreateTargetFailure::Timeout).await;
+        let registry = Arc::new(BrowserContextRegistry::default());
+        let task = {
+            let registry = Arc::clone(&registry);
+            let config = server.config();
+            let policy = BrowserUrlPolicy::new();
+            tokio::spawn(async move {
+                registry
+                    .open_tab("cancel-session", &config, &policy, None)
+                    .await
+            })
+        };
+        server.state.create_target_seen.notified().await;
+        let context = {
+            let contexts = registry.contexts.lock().unwrap();
+            contexts.get("cancel-session").cloned()
+        }
+        .expect("reserved context must be registered before target creation");
+
+        // Dropping the mid-await future disarms nothing: the armed reservation
+        // guard must release the tab on drop without waiting for the reply
+        // that never arrives.
+        task.abort();
+        timeout(Duration::from_secs(2), async {
+            while context.lock_state().active_tabs != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("tab reservation must be released after cancellation");
+        assert_eq!(context.lock_state().active_tabs, 0);
+        let registered = {
+            let contexts = registry.contexts.lock().unwrap();
+            contexts.get("cancel-session").cloned()
+        };
+        assert!(
+            registered.is_none(),
+            "the disposed context must leave the registry"
+        );
+
+        // The aborted task either reports cancellation or, if the mock's
+        // configured timeout won the race, the expected command timeout.
+        match task.await {
+            Err(join_error) => assert!(join_error.is_cancelled(), "{join_error}"),
+            Ok(Err(HermesError::Timeout(_))) => {}
+            Ok(Err(error)) => panic!("unexpected open_tab error: {error}"),
+            Ok(Ok(_)) => panic!("open_tab must not succeed against a server that never replies"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_sibling_open_tab_reaps_the_late_created_target() {
+        let server = RecoveryServer::start(CreateTargetFailure::Delayed).await;
+        let registry = Arc::new(BrowserContextRegistry::default());
+        let config = server.config();
+        let policy = BrowserUrlPolicy::new();
+
+        // The first tab opens successfully and keeps the shared context active.
+        let first = registry
+            .open_tab("sibling-session", &config, &policy, None)
+            .await
+            .expect("the first tab must open against the delayed-reply mock");
+        let context = {
+            let contexts = registry.contexts.lock().unwrap();
+            contexts.get("sibling-session").cloned()
+        }
+        .expect("the context must be registered");
+        assert_eq!(context.lock_state().active_tabs, 1);
+
+        // The sibling open reserves a second tab on the same context; its
+        // createTarget reply is delayed by the mock.
+        let second = {
+            let registry = Arc::clone(&registry);
+            let config = server.config();
+            let policy = BrowserUrlPolicy::new();
+            tokio::spawn(async move {
+                registry
+                    .open_tab("sibling-session", &config, &policy, None)
+                    .await
+            })
+        };
+        timeout(Duration::from_secs(2), async {
+            while server.state.create_target_count.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the sibling createTarget must reach the server");
+        assert_eq!(context.lock_state().active_tabs, 2);
+
+        // Cancel the sibling mid-await: the reservation is released but the
+        // context stays alive for the first tab.
+        second.abort();
+        timeout(Duration::from_secs(2), async {
+            while context.lock_state().active_tabs != 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("cancellation must release the sibling tab reservation");
+        assert_eq!(context.lock_state().active_tabs, 1);
+
+        // The delayed createTarget reply arrives after cancellation and must be
+        // reaped with Target.closeTarget, leaving zero orphaned targets.
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let commands = server.commands().await;
+                if commands.iter().any(|command| {
+                    command["method"] == "Target.closeTarget"
+                        && command["params"]["targetId"] == "target-1"
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the late createTarget reply must be reaped with Target.closeTarget");
+        let targets = server.state.targets.lock().await.clone();
+        assert!(
+            !targets.iter().any(|info| info["targetId"] == "target-1"),
+            "no orphan target may remain: {targets:?}"
+        );
+        assert!(
+            targets.iter().any(|info| info["targetId"] == "orphan-1"),
+            "the surviving first tab's target must stay: {targets:?}"
+        );
+        drop(first);
+    }
+
+    #[tokio::test]
+    async fn cancelled_attach_reaps_created_target_with_sibling_active() {
+        let server = RecoveryServer::start(CreateTargetFailure::AttachDelayed).await;
+        let registry = Arc::new(BrowserContextRegistry::default());
+        let config = server.config();
+        let policy = BrowserUrlPolicy::new();
+
+        // The first tab opens successfully and keeps the shared context active.
+        let first = registry
+            .open_tab("attach-session", &config, &policy, None)
+            .await
+            .expect("the first tab must open against the delayed-attach mock");
+        let context = {
+            let contexts = registry.contexts.lock().unwrap();
+            contexts.get("attach-session").cloned()
+        }
+        .expect("the context must be registered");
+        assert_eq!(context.lock_state().active_tabs, 1);
+
+        // The sibling target is created successfully, but its attach reply is
+        // delayed so the open future can be cancelled mid-attach.
+        let second = {
+            let registry = Arc::clone(&registry);
+            let config = server.config();
+            let policy = BrowserUrlPolicy::new();
+            tokio::spawn(async move {
+                registry
+                    .open_tab("attach-session", &config, &policy, None)
+                    .await
+            })
+        };
+        timeout(Duration::from_secs(2), async {
+            while server.state.attach_target_count.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the sibling attach must reach the server");
+        assert_eq!(context.lock_state().active_tabs, 2);
+
+        second.abort();
+        timeout(Duration::from_secs(2), async {
+            while context.lock_state().active_tabs != 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("cancellation must release the sibling tab reservation");
+        assert_eq!(context.lock_state().active_tabs, 1);
+
+        // The armed created-target guard must close the target as soon as the
+        // attach future is dropped, without waiting for the delayed reply.
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let commands = server.commands().await;
+                if commands.iter().any(|command| {
+                    command["method"] == "Target.closeTarget"
+                        && command["params"]["targetId"] == "target-1"
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a cancelled attach must reap the created target");
+        let targets = server.state.targets.lock().await.clone();
+        assert!(
+            !targets.iter().any(|info| info["targetId"] == "target-1"),
+            "no orphan target may remain: {targets:?}"
+        );
+        assert!(
+            targets.iter().any(|info| info["targetId"] == "orphan-1"),
+            "the surviving first tab's target must stay: {targets:?}"
+        );
+        drop(first);
+    }
+
+    #[tokio::test]
+    async fn cancelled_create_target_is_reaped_after_non_create_cancellation_table_is_full() {
+        let server = RecoveryServer::start(CreateTargetFailure::Delayed).await;
+        let policy = BrowserUrlPolicy::new();
+        let client = Arc::new(
+            CdpClient::connect_browser_with_policy(server.config(), Some(policy))
+                .await
+                .unwrap(),
+        );
+
+        // Saturate the general cancellation table with non-create commands.
+        for _ in 0..MAX_IN_FLIGHT_COMMANDS {
+            let task = {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move { client.command("Hermes.never", json!({})).await })
+            };
+            timeout(Duration::from_secs(2), async {
+                while client.shared.pending.lock().unwrap().len() != 1 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the non-create command must register as pending");
+            task.abort();
+            timeout(Duration::from_secs(2), async {
+                while !client.shared.pending.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("cancelling must release the pending slot");
+            let _ = task.await;
+        }
+        assert_eq!(
+            client.shared.cancelled_commands.lock().unwrap().len(),
+            MAX_IN_FLIGHT_COMMANDS
+        );
+
+        // The first target opens normally. The second createTarget reply is
+        // delayed, so this future is cancelled while it is still in flight.
+        let (first_target, _) = create_and_attach_target(&client, "ctx-1", true, true)
+            .await
+            .unwrap();
+        assert_eq!(first_target, "orphan-1");
+        let second = {
+            let client = Arc::clone(&client);
+            tokio::spawn(
+                async move { create_and_attach_target(&client, "ctx-1", true, true).await },
+            )
+        };
+        timeout(Duration::from_secs(2), async {
+            while server.state.create_target_count.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the sibling createTarget must reach the server");
+        second.abort();
+
+        // The dedicated target table survives the saturated general table and
+        // the late reply still closes the orphaned target.
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let commands = server.commands().await;
+                if commands.iter().any(|command| {
+                    command["method"] == "Target.closeTarget"
+                        && command["params"]["targetId"] == "target-1"
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the late createTarget reply must still be reaped");
+        let targets = server.state.targets.lock().await.clone();
+        assert!(
+            !targets.iter().any(|info| info["targetId"] == "target-1"),
+            "no orphan target may remain: {targets:?}"
+        );
+        assert_eq!(
+            client.shared.cancelled_commands.lock().unwrap().len(),
+            MAX_IN_FLIGHT_COMMANDS
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_command_future_releases_its_pending_slot() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use tokio::sync::Notify;
+
+        #[derive(Clone, Default)]
+        struct ServerState {
+            never_seen: Arc<Notify>,
+        }
+
+        async fn upgrade(
+            State(state): State<ServerState>,
+            ws: WebSocketUpgrade,
+        ) -> impl IntoResponse {
+            ws.on_upgrade(move |socket| serve(socket, state))
+        }
+
+        async fn serve(mut socket: WebSocket, state: ServerState) {
+            while let Some(Ok(WsMessage::Text(text))) = socket.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let id = request["id"].as_u64().unwrap();
+                let method = request["method"].as_str().unwrap().to_owned();
+                if method == "Hermes.never" {
+                    state.never_seen.notify_one();
+                    continue;
+                }
+                let reply = json!({"id": id, "result": {"ok": true}});
+                if socket
+                    .send(WsMessage::Text(reply.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+
+        let state = ServerState::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/ws", get(upgrade))
+            .with_state(state.clone());
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = CdpConfig::new(format!("http://{address}"));
+        config.timeout = Duration::from_secs(30);
+        let client = Arc::new(
+            CdpClient::connect_websocket(config, &format!("ws://{address}/ws"))
+                .await
+                .unwrap(),
+        );
+
+        // Cancel far more commands than the in-flight limit: every dropped
+        // future must release its pending slot immediately.
+        for _ in 0..(MAX_IN_FLIGHT_COMMANDS + 22) {
+            let task = {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move { client.command("Hermes.never", json!({})).await })
+            };
+            state.never_seen.notified().await;
+            timeout(Duration::from_secs(2), async {
+                while client.shared.pending.lock().unwrap().len() != 1 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the command must register as pending");
+            task.abort();
+            timeout(Duration::from_secs(2), async {
+                while !client.shared.pending.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("dropping the cancelled future must remove the pending entry");
+            let _ = task.await;
+        }
+        assert!(
+            client.shared.cancelled_commands.lock().unwrap().len() <= MAX_IN_FLIGHT_COMMANDS,
+            "the cancelled-command table must stay bounded"
+        );
+
+        // The pending limit is not exhausted: a live command still succeeds.
+        let result = client.command("Hermes.ok", json!({})).await;
+        assert!(result.is_ok(), "{result:?}");
+        server_task.abort();
     }
 
     #[tokio::test]

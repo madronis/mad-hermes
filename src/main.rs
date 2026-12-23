@@ -202,6 +202,9 @@ pub(crate) enum Command {
     /// Import instructions, memory, skills, and MCP configuration from another
     /// agent home, or chat sessions from a Python Hermes `state.db`.
     Import(ImportArguments),
+    /// Rewrite profile configuration left on retired xAI models.
+    #[command(subcommand)]
+    Migrate(MigrateCommand),
     /// Check the health of the active profile without exposing secrets.
     Doctor,
     /// Show a concise, secret-free summary of the active profile.
@@ -284,6 +287,27 @@ pub(crate) enum ImportCommand {
     /// Import chat sessions and ordered transcripts from an upstream Python
     /// Hermes `state.db` without writing to it.
     Sessions(ImportSessionsArguments),
+}
+
+/// Subcommands of `hermes migrate`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum MigrateCommand {
+    /// Diagnose and (with `--apply`) rewrite references to xAI models
+    /// retired on May 15, 2026.
+    Xai {
+        /// Rewrite the config in place; without this flag the command only
+        /// prints the plan.
+        #[arg(long)]
+        apply: bool,
+
+        /// Explicitly print the plan without rewriting, even without `--apply`.
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+
+        /// Skip the automatic pre-migration backup copy.
+        #[arg(long)]
+        no_backup: bool,
+    },
 }
 
 /// Arguments for `hermes import sessions`.

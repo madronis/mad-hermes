@@ -1,8 +1,8 @@
 //! Provider-neutral request, response, streaming, and mock types.
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hermes_core::{HermesError, Message, TokenUsage};
@@ -381,6 +381,195 @@ pub fn promoted_reasoning_answer<'a>(
         .filter(|reasoning| !reasoning.trim().is_empty())
 }
 
+/// Whether a provider usage report carries metered token counts.
+///
+/// An empty usage object (`{}`) or an all-zero snapshot carries no counts and
+/// must never replace a previously observed report. Explicit zeros inside a
+/// report that names other buckets still count as metered.
+#[must_use]
+pub fn has_stream_usage_counts(usage: &TokenUsage) -> bool {
+    usage.input_tokens != 0
+        || usage.output_tokens != 0
+        || usage.cache_read_tokens != 0
+        || usage.cache_write_tokens != 0
+        || usage.reasoning_tokens != 0
+}
+
+/// The latest cumulative usage report observed on one streaming attempt.
+///
+/// Stream usage trailers are cumulative snapshots, not deltas: a repeated or
+/// later report REPLACES the held value and is never added to it. Holding the
+/// report as soon as it is parsed is what keeps an interrupted, stalled, or
+/// partially-read stream billable instead of dropping tokens the provider
+/// already reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamUsageReceipt {
+    held: Option<TokenUsage>,
+}
+
+impl StreamUsageReceipt {
+    /// Construct an empty receipt.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a cumulative usage report.
+    ///
+    /// Returns `true` when a metered report is now held. An unmetered report
+    /// is ignored so it can never erase a real one.
+    pub fn observe(&mut self, usage: TokenUsage) -> bool {
+        if !has_stream_usage_counts(&usage) {
+            return self.held.is_some();
+        }
+        self.held = Some(usage);
+        true
+    }
+
+    /// Return the held report without consuming it.
+    #[must_use]
+    pub fn held(&self) -> Option<TokenUsage> {
+        self.held
+    }
+
+    /// Take the held report, leaving the receipt empty.
+    pub fn take(&mut self) -> Option<TokenUsage> {
+        self.held.take()
+    }
+
+    /// Return whether a metered report is held.
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Forget the held report without booking it.
+    pub fn clear(&mut self) {
+        self.held = None;
+    }
+}
+
+/// Maximum number of attempts whose receipts one request keeps at a time.
+pub const MAX_STREAM_USAGE_ATTEMPTS: usize = 128;
+
+/// Maximum number of booked attempt identifiers remembered for de-duplication.
+///
+/// Booking an attempt removes its receipt from the bounded held set, so this
+/// history is the only long-lived growth. Capping it at eight times the held
+/// capacity keeps memory bounded without ever saturating the held set.
+const MAX_BOOKED_STREAM_USAGE_HISTORY: usize = MAX_STREAM_USAGE_ATTEMPTS * 8;
+
+/// Bounded, thread-safe ledger of stream usage receipts booked exactly once.
+///
+/// A worker holds the latest cumulative report of an attempt as soon as it is
+/// parsed; the owner thread books every held attempt once at request end. A
+/// receipt recorded after the ledger closed is dropped rather than mutating a
+/// later request's totals.
+#[derive(Debug)]
+pub struct StreamUsageLedger {
+    inner: Mutex<StreamUsageLedgerInner>,
+}
+
+#[derive(Debug, Default)]
+struct StreamUsageLedgerInner {
+    held: BTreeMap<u64, TokenUsage>,
+    booked: BTreeSet<u64>,
+    booked_order: VecDeque<u64>,
+    booked_total: TokenUsage,
+    closed: bool,
+}
+
+impl Default for StreamUsageLedger {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(StreamUsageLedgerInner::default()),
+        }
+    }
+}
+
+impl StreamUsageLedger {
+    /// Construct an open, empty ledger.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Hold (or replace) the latest cumulative report for `attempt`.
+    ///
+    /// Returns `false` when the report is unmetered, the attempt was already
+    /// booked, the ledger is closed, or the bounded attempt set is full. An
+    /// already-booked attempt is rejected, so its usage can never be booked
+    /// twice.
+    pub fn hold(&self, attempt: u64, usage: TokenUsage) -> bool {
+        if !has_stream_usage_counts(&usage) {
+            return false;
+        }
+        let mut inner = self.lock();
+        if inner.closed {
+            return false;
+        }
+        if inner.booked.contains(&attempt) {
+            return false;
+        }
+        if !inner.held.contains_key(&attempt) && inner.held.len() >= MAX_STREAM_USAGE_ATTEMPTS {
+            return false;
+        }
+        inner.held.insert(attempt, usage);
+        true
+    }
+
+    /// Book every held, not-yet-booked receipt exactly once.
+    ///
+    /// Returns the amount booked by this call. Repeated calls are idempotent:
+    /// an attempt is never booked twice. Booking drains the held set, so the
+    /// bounded attempt capacity is free again for the next attempts.
+    pub fn book(&self) -> TokenUsage {
+        let mut inner = self.lock();
+        let held = std::mem::take(&mut inner.held);
+        let mut delta = TokenUsage::default();
+        for (attempt, usage) in held {
+            if inner.booked.insert(attempt) {
+                inner.booked_order.push_back(attempt);
+                delta.add_assign(usage);
+            }
+            while inner.booked_order.len() > MAX_BOOKED_STREAM_USAGE_HISTORY {
+                let Some(oldest) = inner.booked_order.pop_front() else {
+                    break;
+                };
+                inner.booked.remove(&oldest);
+            }
+        }
+        inner.booked_total.add_assign(delta);
+        delta
+    }
+
+    /// Forget one held receipt because its response books the usage itself.
+    pub fn release(&self, attempt: u64) -> Option<TokenUsage> {
+        self.lock().held.remove(&attempt)
+    }
+
+    /// Stop accepting receipts; a late abandoned worker can no longer add one.
+    pub fn close(&self) {
+        self.lock().closed = true;
+    }
+
+    /// Return whether any held attempt has not been booked yet.
+    #[must_use]
+    pub fn has_held(&self) -> bool {
+        !self.lock().held.is_empty()
+    }
+
+    /// Return the cumulative usage booked by this ledger.
+    #[must_use]
+    pub fn booked_total(&self) -> TokenUsage {
+        self.lock().booked_total
+    }
+
+    fn lock(&self) -> MutexGuard<'_, StreamUsageLedgerInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// An incremental event emitted while a completion is streaming.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamChunk {
@@ -554,7 +743,11 @@ impl LlmProvider for MockProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::normalized_reasoning_effort;
+    use super::{
+        MAX_BOOKED_STREAM_USAGE_HISTORY, MAX_STREAM_USAGE_ATTEMPTS, StreamUsageLedger,
+        StreamUsageReceipt, has_stream_usage_counts, normalized_reasoning_effort,
+    };
+    use hermes_core::TokenUsage;
 
     #[test]
     fn normalized_reasoning_effort_enforces_allowlist() {
@@ -575,5 +768,124 @@ mod tests {
             assert_eq!(normalized_reasoning_effort(Some(invalid)), None);
         }
         assert_eq!(normalized_reasoning_effort(None), None);
+    }
+
+    fn usage(input_tokens: u64, output_tokens: u64) -> TokenUsage {
+        TokenUsage {
+            input_tokens,
+            output_tokens,
+            ..TokenUsage::default()
+        }
+    }
+
+    #[test]
+    fn usage_counts_require_a_metered_bucket() {
+        assert!(!has_stream_usage_counts(&TokenUsage::default()));
+        assert!(has_stream_usage_counts(&usage(1, 0)));
+        assert!(has_stream_usage_counts(&usage(0, 1)));
+        assert!(has_stream_usage_counts(&TokenUsage {
+            cache_read_tokens: 4,
+            ..TokenUsage::default()
+        }));
+    }
+
+    #[test]
+    fn stream_usage_receipt_replaces_cumulative_reports() {
+        let mut receipt = StreamUsageReceipt::new();
+        assert!(!receipt.is_held());
+        assert!(receipt.observe(usage(11, 0)));
+        assert_eq!(receipt.held(), Some(usage(11, 0)));
+        // A later cumulative report replaces, never adds.
+        assert!(receipt.observe(usage(11, 7)));
+        assert_eq!(receipt.held(), Some(usage(11, 7)));
+        // An unmetered report never erases a real one.
+        assert!(receipt.observe(TokenUsage::default()));
+        assert_eq!(receipt.held(), Some(usage(11, 7)));
+        assert_eq!(receipt.take(), Some(usage(11, 7)));
+        assert!(!receipt.is_held());
+        assert!(!receipt.observe(TokenUsage::default()));
+        assert!(!receipt.is_held());
+        assert!(receipt.observe(usage(1, 1)));
+        receipt.clear();
+        assert!(!receipt.is_held());
+    }
+
+    #[test]
+    fn stream_usage_ledger_books_each_attempt_once() {
+        let ledger = StreamUsageLedger::new();
+        assert!(!ledger.hold(1, TokenUsage::default()));
+        assert!(!ledger.has_held());
+        assert!(ledger.hold(1, usage(3, 4)));
+        assert!(ledger.hold(2, usage(5, 6)));
+        assert!(ledger.has_held());
+
+        let first = ledger.book();
+        assert_eq!(first, usage(8, 10));
+        assert_eq!(ledger.booked_total(), usage(8, 10));
+        // An already-booked attempt cannot be re-held, and booking again is a
+        // no-op.
+        assert!(!ledger.hold(1, usage(99, 99)));
+        assert_eq!(ledger.book(), TokenUsage::default());
+        // An unbooked attempt can replace its own receipt before booking.
+        assert!(ledger.hold(3, usage(10, 10)));
+        assert!(ledger.hold(3, usage(30, 40)));
+        assert_eq!(ledger.book(), usage(30, 40));
+        assert_eq!(ledger.booked_total(), usage(38, 50));
+        assert!(!ledger.has_held());
+    }
+
+    #[test]
+    fn stream_usage_ledger_releases_and_closes() {
+        let ledger = StreamUsageLedger::new();
+        assert!(ledger.hold(7, usage(1, 2)));
+        // A returned response books its usage itself, so the receipt is released.
+        assert_eq!(ledger.release(7), Some(usage(1, 2)));
+        assert!(ledger.hold(8, usage(3, 4)));
+        ledger.close();
+        // A late abandoned worker can no longer add a receipt.
+        assert!(!ledger.hold(9, usage(5, 6)));
+        assert_eq!(ledger.book(), usage(3, 4));
+        assert_eq!(ledger.booked_total(), usage(3, 4));
+    }
+
+    #[test]
+    fn stream_usage_ledger_is_bounded() {
+        let ledger = StreamUsageLedger::new();
+        for attempt in 0..MAX_STREAM_USAGE_ATTEMPTS as u64 {
+            assert!(ledger.hold(attempt, usage(1, 0)), "{attempt}");
+        }
+        assert!(!ledger.hold(u64::MAX, usage(1, 0)));
+        const {
+            assert!(MAX_STREAM_USAGE_ATTEMPTS <= 1024);
+        }
+    }
+
+    #[test]
+    fn stream_usage_ledger_does_not_saturate_past_cap_after_booking() {
+        let ledger = StreamUsageLedger::new();
+        let attempts = MAX_STREAM_USAGE_ATTEMPTS + 72;
+        assert_eq!(attempts, 200);
+        for attempt in 0..attempts as u64 {
+            // Booking each attempt frees its slot, so every later hold succeeds.
+            assert!(ledger.hold(attempt, usage(1, 2)), "hold {attempt}");
+            assert_eq!(ledger.book(), usage(1, 2), "book {attempt}");
+            assert!(!ledger.has_held(), "attempt {attempt} stayed held");
+        }
+        assert_eq!(ledger.booked_total(), usage(200, 400));
+    }
+
+    #[test]
+    fn stream_usage_ledger_bounds_booked_history() {
+        let ledger = StreamUsageLedger::new();
+        let attempts = MAX_BOOKED_STREAM_USAGE_HISTORY + 10;
+        for attempt in 0..attempts as u64 {
+            assert!(ledger.hold(attempt, usage(1, 0)), "hold {attempt}");
+            assert_eq!(ledger.book(), usage(1, 0), "book {attempt}");
+        }
+        assert_eq!(ledger.booked_total(), usage(attempts as u64, 0));
+        let inner = ledger.lock();
+        assert_eq!(inner.booked_order.len(), MAX_BOOKED_STREAM_USAGE_HISTORY);
+        assert!(!inner.booked.contains(&0));
+        assert!(inner.booked.contains(&((attempts - 1) as u64)));
     }
 }

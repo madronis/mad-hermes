@@ -1,11 +1,17 @@
 //! Thread-safe SQLite-backed persistence for sessions, memories, and cron state.
 //!
-//! [`StateStore`] serializes access to a single `rusqlite::Connection` behind a
-//! mutex. All compound mutations run in SQLite transactions and all reads use
-//! parameterized statements.
+//! [`StateStore`] serializes writes through a single `rusqlite::Connection`
+//! behind a mutex. All compound mutations run in SQLite transactions and all
+//! reads use parameterized statements.
+//!
+//! Reads that answer a waiting client use the `*_snapshot` methods: they take
+//! SQLite's last committed snapshot through a short-lived query-only
+//! connection, so an in-flight token-accounting write cannot stall the reply.
+//! Exact readers and write barriers stay on the writer connection, so work a
+//! request starts but does not await still observes every committed token.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -27,7 +33,7 @@ use uuid::Uuid;
 
 use crate::models::{
     CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessagePage,
-    SearchHit, SenderScope, SessionOrigin, SessionStop, StoredResponse,
+    SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse,
 };
 use crate::schema;
 
@@ -93,6 +99,12 @@ const MAX_LIKE_SNIPPET_CHARS: usize = 240;
 
 /// Default lease duration (seconds) held while a claimed cron job is in flight.
 pub const DEFAULT_CRON_LEASE_SECS: u64 = 900;
+/// Default time-to-live (seconds) for a durable session compression lease
+/// claimed through [`StateStore::try_acquire_compression_lock`].
+pub const DEFAULT_COMPRESSION_LOCK_TTL_SECS: u64 = 300;
+/// Maximum length in UTF-8 bytes of a compression lock holder name accepted by
+/// [`StateStore::try_acquire_compression_lock`].
+pub const MAX_COMPRESSION_LOCK_HOLDER_BYTES: usize = 128;
 /// Default global maximum number of persisted cron jobs enforced by [`StateStore::upsert_cron_job_bounded`].
 pub const DEFAULT_MAX_CRON_JOBS: usize = 1_024;
 /// Default per-session (`target`) maximum number of persisted cron jobs.
@@ -188,6 +200,22 @@ pub enum DetachedStoreOutcome {
     DigestConflict,
 }
 
+/// Row disposition of a watermark-fenced in-place compaction
+/// ([`StateStore::replace_messages_in_place_compressed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InPlaceCompactionOutcome {
+    /// Covered rows below or at the watermark that no retained message claimed,
+    /// archived out of the live transcript as summarized history.
+    pub archived_rows: usize,
+    /// Covered rows below or at the watermark a retained message claimed; each
+    /// stays live, rewritten in place to stand for its carried copy.
+    pub claimed_rows: usize,
+    /// Rows appended after the watermark, kept untouched as live concurrent tail.
+    pub concurrent_tail_rows: usize,
+    /// Summary and unclaimed retained messages inserted as fresh rows.
+    pub inserted_rows: usize,
+}
+
 /// Internal conversion error attached to `rusqlite` column failures.
 #[derive(Debug, thiserror::Error)]
 enum StorageErr {
@@ -243,10 +271,138 @@ impl<T> StorageResultExt<T> for rusqlite::Result<T> {
 }
 
 /// A thread-safe SQLite state store shared by the agent runtime and scheduler.
+///
+/// Writes and exact readers serialize on one writer connection; the
+/// `*_snapshot` readers use a short-lived committed-snapshot connection so a
+/// file-backed client reply never waits for an in-flight token-accounting
+/// write.
 pub struct StateStore {
     connection: Mutex<Connection>,
+    /// Hardened database file that short-lived committed-snapshot readers
+    /// may attach to.
+    ///
+    /// In-memory stores have no second connection and fall back to the writer.
+    snapshot_target: Option<SnapshotTarget>,
     memory_enabled: AtomicBool,
     memory_max_entries: AtomicUsize,
+}
+
+/// Identity of the database file the writer opened and hardened.
+///
+/// On Unix this is the `(dev, ino)` pair read from the hardened descriptor,
+/// so a snapshot reader can prove its path still names that exact file.
+/// Other platforms expose no stable file identity through `std` and rely on
+/// the symlink and regular-file checks alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DatabaseFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl DatabaseFileIdentity {
+    #[cfg(unix)]
+    fn of(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn of(metadata: &fs::Metadata) -> Self {
+        let _ = metadata;
+        Self {}
+    }
+}
+
+/// Database file a committed-snapshot reader may open, pinned to the
+/// identity the writer verified when the store was opened.
+struct SnapshotTarget {
+    /// Canonical path resolved when the writer opened the store.
+    path: PathBuf,
+    /// Identity of the file behind the writer connection.
+    identity: DatabaseFileIdentity,
+    /// Random `database_id` the writer read from its own database.
+    database_id: String,
+}
+
+impl SnapshotTarget {
+    /// Re-run the store's database hardening against `path` without
+    /// modifying anything, and require it to still name the writer's file.
+    fn verify(&self) -> HermesResult<()> {
+        verify_snapshot_database_file(&self.path, self.identity)
+    }
+
+    /// Harden a freshly opened read-only `connection` and prove it reads the
+    /// writer's own database.
+    ///
+    /// SQLite opens by pathname, so the path checks around the open cannot
+    /// rule out a database swapped in and back out between them. The opened
+    /// handle must therefore carry the Hermes `application_id` and the
+    /// writer's `database_id`; any other database fails closed with
+    /// [`HermesError::Security`].
+    fn bind_snapshot_connection(&self, connection: Connection) -> HermesResult<Option<Connection>> {
+        connection
+            .execute_batch("PRAGMA query_only = ON;")
+            .storage()?;
+        self.verify()?;
+        connection
+            .busy_timeout(std::time::Duration::ZERO)
+            .storage()?;
+        let application_id: i32 =
+            match connection.query_row("PRAGMA application_id", [], |row| row.get(0)) {
+                Ok(application_id) => application_id,
+                Err(error) => return self.read_only_attach_failure(&error),
+            };
+        if application_id != schema::HERMES_RUST_APPLICATION_ID {
+            return Err(HermesError::Security(
+                "snapshot reader refused a database owned by another application".to_owned(),
+            ));
+        }
+        let database_id = match schema::read_database_id(&connection) {
+            Ok(database_id) => database_id,
+            // `SQLITE_ERROR` here means the database has no identity table.
+            Err(error)
+                if error.sqlite_extended_error_code() == Some(rusqlite::ffi::SQLITE_ERROR) =>
+            {
+                None
+            }
+            Err(error) => return self.read_only_attach_failure(&error),
+        };
+        if database_id.as_deref() != Some(self.database_id.as_str()) {
+            return Err(HermesError::Security(format!(
+                "snapshot reader refused a database that is not the writer's own: {}",
+                self.path.display()
+            )));
+        }
+        Ok(Some(connection))
+    }
+
+    /// Resolve a strictly read-only open or first read that SQLite refused.
+    ///
+    /// The path is re-verified first, so a replaced or symlinked database
+    /// still fails closed with [`HermesError::Security`]. Only when the file
+    /// is the writer's own and SQLite could not attach the WAL index
+    /// read-only does the caller fall back to the hardened writer.
+    fn read_only_attach_failure(
+        &self,
+        error: &rusqlite::Error,
+    ) -> HermesResult<Option<Connection>> {
+        self.verify()?;
+        if is_read_only_wal_index_error(error) {
+            debug!(
+                path = %self.path.display(),
+                error = %error,
+                "snapshot reader cannot attach the WAL index read-only; using the writer"
+            );
+            return Ok(None);
+        }
+        Err(HermesError::Storage(error.to_string()))
+    }
 }
 
 impl std::fmt::Debug for StateStore {
@@ -272,6 +428,15 @@ impl StateStore {
     /// them before returning its own error, so a failed open never leaves a
     /// world-readable `-wal`/`-shm` behind.
     ///
+    /// On Unix the `(dev, ino)` identity read from the hardened database
+    /// descriptor is pinned: the path must name the same file before and after
+    /// SQLite opens it, and the `*_snapshot` readers refuse with
+    /// [`HermesError::Security`] any other file later found at the path. The
+    /// database's random `database_id` is pinned too, so a snapshot reader
+    /// also refuses any other Hermes database it ends up attached to. A
+    /// database path that cannot be canonicalized after the open fails with
+    /// [`HermesError::Security`] rather than opening without those pins.
+    ///
     /// Transient SQLite races raised while concurrent openers initialize the
     /// same database (lock contention, schema changes committed mid-statement,
     /// and FTS5 virtual-table constructor races) are retried bounded inside
@@ -293,7 +458,7 @@ impl StateStore {
         harden_sqlite_sidecars(path)?;
         let database_result = prepare_private_database_file(path);
         let sidecar_result = harden_sqlite_sidecars(path);
-        database_result?;
+        let prepared_identity = database_result?;
         sidecar_result?;
         if database_is_new {
             prepare_private_wal_sidecars(path)?;
@@ -306,13 +471,19 @@ impl StateStore {
         // world-readable file, and a hardening failure must not mask the
         // original open error.
         let harden_result = harden_sqlite_sidecars(path);
-        let connection = match open_result {
+        let (connection, identity) = match open_result {
             Ok(connection) => {
                 harden_result?;
                 // SQLite touched the main file itself during initialization;
                 // revalidate its ownership, link count, and mode.
-                prepare_private_database_file(path)?;
-                connection
+                let identity = prepare_private_database_file(path)?;
+                if identity != prepared_identity {
+                    return Err(HermesError::Security(format!(
+                        "state database was replaced while it was opened: {}",
+                        path.display()
+                    )));
+                }
+                (connection, identity)
             }
             Err(open_error) => {
                 if let Err(harden_error) = harden_result {
@@ -326,8 +497,31 @@ impl StateStore {
             }
         };
         debug!(path = %path.display(), "opened Hermes state store");
+        // Resolve once so a short-lived snapshot reader keeps observing the
+        // same database even if the process changes its working directory.
+        let canonical = fs::canonicalize(path).map_err(|error| {
+            HermesError::Security(format!(
+                "cannot resolve the opened state database path {}: {error}",
+                path.display()
+            ))
+        })?;
+        let database_id = schema::read_database_id(&connection)
+            .storage()?
+            .ok_or_else(|| {
+                HermesError::Storage(format!(
+                    "state database has no database_id after initialization: {}",
+                    path.display()
+                ))
+            })?;
+        let snapshot_target = SnapshotTarget {
+            path: canonical,
+            identity,
+            database_id,
+        };
+        snapshot_target.verify()?;
         Ok(Self {
             connection: Mutex::new(connection),
+            snapshot_target: Some(snapshot_target),
             memory_enabled: AtomicBool::new(true),
             memory_max_entries: AtomicUsize::new(MemoryConfig::default().max_entries),
         })
@@ -349,11 +543,18 @@ impl StateStore {
     /// contention (`SQLITE_BUSY`/`SQLITE_LOCKED`) is returned unchanged and
     /// never quarantines anything: another connection holding a lock is not
     /// evidence of damage. Symlink, permission, and generic I/O errors are
-    /// returned unchanged without quarantining anything. Returns
+    /// returned unchanged without quarantining anything. A regular WAL
+    /// sidecar whose header declares a page size different from the database
+    /// header is treated as SQLite WAL corruption before SQLite opens the
+    /// store, because SQLite can otherwise read a stale schema version through
+    /// such a WAL while reporting the database structurally healthy. Returns
     /// `(store, Some(quarantined_path))` when the WAL was quarantined, or
     /// `(store, None)` when the opened store was already healthy or its search
     /// index was just rebuilt.
     pub fn open_with_wal_quarantine(path: &Path) -> HermesResult<(Self, Option<PathBuf>)> {
+        if wal_sidecar_has_foreign_page_size(path) {
+            return Self::quarantine_and_reopen(path);
+        }
         match Self::open(path) {
             Ok(store) => Self::verify_open_store(store, path),
             Err(err) => {
@@ -421,6 +622,7 @@ impl StateStore {
         debug!("opened in-memory Hermes state store");
         Ok(Self {
             connection: Mutex::new(connection),
+            snapshot_target: None,
             memory_enabled: AtomicBool::new(true),
             memory_max_entries: AtomicUsize::new(MemoryConfig::default().max_entries),
         })
@@ -993,6 +1195,26 @@ impl StateStore {
             .storage()
     }
 
+    /// Run `operation` while this store's writer connection is locked.
+    ///
+    /// Tests use this to model a slow token-accounting write: client-facing
+    /// snapshot readers must answer without the lock while exact readers wait
+    /// for it. Use a file-backed store: an in-memory store has no second
+    /// connection, so its snapshot readers would block on this same writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database connection lock is poisoned.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn with_writer_locked_for_test<T>(
+        &self,
+        operation: impl FnOnce(&Connection) -> T,
+    ) -> HermesResult<T> {
+        let connection = self.lock()?;
+        Ok(operation(&connection))
+    }
+
     /// Deliberately poison the connection lock to test readiness failure responses.
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
@@ -1002,6 +1224,19 @@ impl StateStore {
             Err(poisoned) => poisoned.into_inner(),
         };
         panic!("poisoning StateStore lock for readiness testing");
+    }
+
+    /// Run `body` while holding the store's connection lock, for tests that
+    /// must observe another task preempt cleanly while the synchronous SQLite
+    /// path is contended.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn with_connection_lock_for_test<T>(&self, body: impl FnOnce() -> T) -> T {
+        let _guard = self
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        body()
     }
 
     /// Inspect a webhook replay-ledger row's status without mutating it.
@@ -1249,14 +1484,24 @@ impl StateStore {
         Ok(stored)
     }
 
-    /// Look up a session by ID.
+    /// Look up a session by ID on the exact writer connection.
+    ///
+    /// Work a request starts but does not await uses this reader: it serializes
+    /// with the writer, so it observes every committed token-accounting update.
     pub fn get_session(&self, id: &SessionId) -> HermesResult<Option<SessionMetadata>> {
         let connection = self.lock()?;
-        let query = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1");
-        connection
-            .query_row(&query, params![id.as_str()], session_from_row)
-            .optional()
-            .storage()
+        get_session_on(&connection, id)
+    }
+
+    /// Look up a session for a reply to a waiting client.
+    ///
+    /// Takes SQLite's last committed snapshot without waiting for the writer,
+    /// so an in-flight token-accounting update cannot stall the reply.
+    pub fn get_session_snapshot(&self, id: &SessionId) -> HermesResult<Option<SessionMetadata>> {
+        let Some(connection) = self.snapshot_connection()? else {
+            return self.get_session(id);
+        };
+        get_session_on(&connection, id)
     }
 
     /// Build the root-session recency query.
@@ -1277,16 +1522,31 @@ impl StateStore {
     /// Delegated workers retain their own durable lineage and remain available through
     /// [`StateStore::get_session`] and [`StateStore::list_child_sessions`], but their
     /// activity never occupies a picker row or displaces a root conversation.
+    ///
+    /// This is the exact writer-connection reader used by write barriers and
+    /// request-started work; client replies use [`StateStore::list_sessions_snapshot`].
     pub fn list_sessions(&self, limit: usize, offset: usize) -> HermesResult<Vec<SessionMetadata>> {
         let limit = bounded_list_limit(limit);
         let offset = usize_to_i64(offset)?;
         let connection = self.lock()?;
-        let query = Self::list_sessions_query();
-        let mut statement = connection.prepare(&query).storage()?;
-        let rows = statement
-            .query_map(params![limit, offset], session_from_row)
-            .storage()?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().storage()
+        list_sessions_on(&connection, limit, offset)
+    }
+
+    /// List root sessions for a reply to a waiting client.
+    ///
+    /// Reads the last committed snapshot on a query-only connection, so a
+    /// writer that is still accounting tokens cannot stall the listed rows.
+    pub fn list_sessions_snapshot(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> HermesResult<Vec<SessionMetadata>> {
+        let Some(connection) = self.snapshot_connection()? else {
+            return self.list_sessions(limit, offset);
+        };
+        let limit = bounded_list_limit(limit);
+        let offset = usize_to_i64(offset)?;
+        list_sessions_on(&connection, limit, offset)
     }
 
     /// List root sessions in most-recently-updated order, keeping only sessions
@@ -1392,20 +1652,7 @@ impl StateStore {
     /// session row, or `None` when the session does not exist.
     pub fn get_session_origin(&self, id: &SessionId) -> HermesResult<Option<SessionOrigin>> {
         let connection = self.lock()?;
-        connection
-            .query_row(
-                "SELECT user_id, chat_id, chat_type FROM sessions WHERE id = ?1",
-                params![id.as_str()],
-                |row| {
-                    Ok(SessionOrigin {
-                        user_id: row.get(0)?,
-                        chat_id: row.get(1)?,
-                        chat_type: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .storage()
+        get_session_origin_on(&connection, id)
     }
 
     /// Count every persisted session, including delegated child sessions.
@@ -1418,17 +1665,26 @@ impl StateStore {
     }
 
     /// List up to 10,000 direct child sessions for a parent session.
+    ///
+    /// Exact writer-connection reader for internal work; client roster replies
+    /// use [`StateStore::list_child_sessions_snapshot`].
     pub fn list_child_sessions(&self, parent: &SessionId) -> HermesResult<Vec<SessionMetadata>> {
         let connection = self.lock()?;
-        let query = format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions \
-             WHERE parent_session_id = ?1 ORDER BY created_at ASC, id ASC LIMIT {MAX_LIST_ROWS}"
-        );
-        let mut statement = connection.prepare(&query).storage()?;
-        let rows = statement
-            .query_map(params![parent.as_str()], session_from_row)
-            .storage()?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().storage()
+        list_child_sessions_on(&connection, parent)
+    }
+
+    /// List direct child sessions for a subagent roster answering a client.
+    ///
+    /// Reads the last committed snapshot without waiting for in-flight token
+    /// accounting, so one roster reply cannot queue behind the writer.
+    pub fn list_child_sessions_snapshot(
+        &self,
+        parent: &SessionId,
+    ) -> HermesResult<Vec<SessionMetadata>> {
+        let Some(connection) = self.snapshot_connection()? else {
+            return self.list_child_sessions(parent);
+        };
+        list_child_sessions_on(&connection, parent)
     }
 
     /// The logical owner of a local session segment, or the requested id
@@ -1443,58 +1699,21 @@ impl StateStore {
     /// A row outside the owner's lineage that copied its `chat_id` is refused
     /// by name (a [`HermesError::NotFound`] refusal, never a storage fault).
     pub fn local_segment_owner(&self, session_id: &SessionId) -> HermesResult<SessionId> {
-        let Some(row) = self.get_session(session_id)? else {
-            return Ok(session_id.clone());
-        };
-        let origin = self.get_session_origin(session_id)?;
-        let owner = origin
-            .and_then(|origin| origin.chat_id)
-            .map_or_else(String::new, |chat_id| chat_id.trim().to_owned());
-        // A hosted-room member (bot_room) or a cron job runs on a local session
-        // whose row carries that label instead of `local`, so the row's local
-        // owner chat_id decides, as session authorization already does.
-        let local_row = owner.starts_with(LOCAL_OWNER_PREFIX)
-            || LOCAL_SESSION_SOURCES.contains(&row.platform.trim());
-        if !local_row {
-            return Ok(session_id.clone());
-        }
-        if !owner.is_empty() && session_id.as_str() == owner {
-            // The caller already names the owner: a compression tip outside
-            // its receipt's lineage is still the read's own business, as
-            // before this mapping. Without this early return a pre-adoption
-            // tip would be refused instead of read.
-            return Ok(session_id.clone());
-        }
-        if !owner.starts_with(LOCAL_OWNER_PREFIX) {
-            return Ok(session_id.clone()); // an unbound legacy row: read paths never adopt it
-        }
-        // A copied chat_id is not evidence that this row belongs to the owner's
-        // lineage: the parent walk must reach the owner the id names.
-        if !self.segment_lineage_reaches(session_id, &owner)? {
-            return Err(HermesError::NotFound(LOCAL_SEGMENT_REFUSED.to_owned()));
-        }
-        Ok(SessionId(owner))
+        let connection = self.lock()?;
+        local_segment_owner_on(&connection, session_id)
     }
 
-    /// Whether walking `session_id`'s `parent_session_id` chain reaches `owner`.
+    /// Resolve a local session segment's logical owner from a committed
+    /// snapshot.
     ///
-    /// The chain is bounded by [`MAX_SEGMENT_LINEAGE_HOPS`]; a longer or cyclic
-    /// chain is not lineage evidence, and a missing row ends the walk.
-    fn segment_lineage_reaches(&self, session_id: &SessionId, owner: &str) -> HermesResult<bool> {
-        let mut current = session_id.clone();
-        for _ in 0..MAX_SEGMENT_LINEAGE_HOPS {
-            if current.as_str() == owner {
-                return Ok(true);
-            }
-            match self.get_session(&current)? {
-                Some(row) => match row.parent_session_id {
-                    Some(parent) => current = parent,
-                    None => return Ok(false),
-                },
-                None => return Ok(false),
-            }
-        }
-        Ok(false)
+    /// A client-facing resume can use this read without waiting for in-flight
+    /// token accounting on the writer connection. In-memory stores fall back to
+    /// [`StateStore::local_segment_owner`].
+    pub fn local_segment_owner_snapshot(&self, session_id: &SessionId) -> HermesResult<SessionId> {
+        let Some(connection) = self.snapshot_connection()? else {
+            return self.local_segment_owner(session_id);
+        };
+        local_segment_owner_on(&connection, session_id)
     }
 
     /// Commit a first-write-wins stop marker for one existing parent session.
@@ -1715,6 +1934,63 @@ impl StateStore {
         }
         transaction.commit().storage()?;
         Ok(deleted)
+    }
+
+    /// Delete the single transcript row carrying `message_uid`, returning
+    /// whether a row was removed.
+    ///
+    /// The session's FTS rows, `message_count`, and `updated_at` are
+    /// synchronized in the same immediate transaction, so the stored transcript
+    /// stays identical to the live one when an interrupted turn takes back the
+    /// row a not-yet-dispatched steering drain became. The row is expected to be
+    /// a display-only user row; removing an assistant row that issued tool calls
+    /// leaves their results to the next turn's pairing repair.
+    pub fn delete_message_by_uid(
+        &self,
+        session_id: &SessionId,
+        message_uid: &str,
+    ) -> HermesResult<bool> {
+        if message_uid.is_empty() {
+            return Err(HermesError::Validation(
+                "message_uid must not be empty".to_owned(),
+            ));
+        }
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let deleted = transaction
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1 AND message_uid = ?2",
+                params![session_id.as_str(), message_uid],
+            )
+            .storage()?;
+        if deleted == 0 {
+            return Ok(false);
+        }
+        // `messages_fts_after_delete` removes the deleted row from `messages_fts` atomically.
+        let remaining: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        let changed = transaction
+            .execute(
+                "UPDATE sessions SET message_count = ?2, updated_at = ?3 WHERE id = ?1",
+                params![
+                    session_id.as_str(),
+                    remaining,
+                    encode_time(OffsetDateTime::now_utc()),
+                ],
+            )
+            .storage()?;
+        if changed == 0 {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        transaction.commit().storage()?;
+        Ok(true)
     }
 
     /// Persist a response payload.
@@ -1944,6 +2220,88 @@ impl StateStore {
         Ok(deleted)
     }
 
+    /// Settle the delivery evidence one queued-correction transfer carries.
+    ///
+    /// The evidence is keyed by the transfer's admission identifier and is
+    /// first-write-wins: once settled it never changes, so a receipt for the
+    /// admission keeps answering with the same delivery verdict. Deleting the
+    /// session that received the correction keeps the evidence until the retry
+    /// horizon reclaims it, and [`StateStore::prune_steer_evidence_before`] is
+    /// the single statement that removes it.
+    ///
+    /// Returns `true` when a new evidence row was written and `false` when the
+    /// admission already carried settled evidence.
+    pub fn settle_steer_evidence(
+        &self,
+        admission_id: &str,
+        evidence: SteerEvidence,
+        settled_at_unix_ts: i64,
+    ) -> HermesResult<bool> {
+        validate_admission_id(admission_id)?;
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let written = transaction
+            .execute(
+                "INSERT INTO steer_evidence (admission_id, evidence, settled_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(admission_id) DO NOTHING",
+                params![admission_id, evidence.as_str(), settled_at_unix_ts],
+            )
+            .storage()?;
+        transaction.commit().storage()?;
+        Ok(written == 1)
+    }
+
+    /// Read the delivery evidence settled for one admission identifier.
+    ///
+    /// Returns `None` for admissions that never settled a transfer. A stored
+    /// row with an unrecognized evidence spelling fails closed with
+    /// [`HermesError::Storage`] instead of reading as unknown.
+    pub fn steer_evidence(&self, admission_id: &str) -> HermesResult<Option<SteerEvidence>> {
+        validate_admission_id(admission_id)?;
+        let connection = self.lock()?;
+        let stored: Option<String> = connection
+            .query_row(
+                "SELECT evidence FROM steer_evidence WHERE admission_id = ?1",
+                params![admission_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()?;
+        stored
+            .map(|raw| {
+                SteerEvidence::parse(&raw).ok_or_else(|| {
+                    HermesError::Storage(
+                        "steer evidence row for an admission carries an unrecognized state"
+                            .to_owned(),
+                    )
+                })
+            })
+            .transpose()
+    }
+
+    /// Reclaim settled correction evidence recorded strictly before
+    /// `cutoff_unix_ts`.
+    ///
+    /// Evidence leaves the database only through this single-statement reclaim
+    /// (the tombstone prune's retry horizon) or through the admission identity
+    /// it is keyed by; a user session deletion deliberately keeps the evidence
+    /// so a receipt for the retired admission keeps answering it.
+    ///
+    /// Returns the number of removed rows.
+    pub fn prune_steer_evidence_before(&self, cutoff_unix_ts: i64) -> HermesResult<usize> {
+        let connection = self.lock()?;
+        let deleted = connection
+            .execute(
+                "DELETE FROM steer_evidence WHERE settled_at < ?1",
+                params![cutoff_unix_ts],
+            )
+            .storage()?;
+        Ok(deleted)
+    }
+
     /// Append a message to a session and return its SQLite row ID. Video attachments
     /// and messages over the 32 MiB approximate byte budget are rejected.
     pub fn append_message(&self, session_id: &SessionId, msg: &Message) -> HermesResult<i64> {
@@ -2070,6 +2428,33 @@ impl StateStore {
         self.load_messages_page_inner(session_id, after_seq, offset, limit, Some(max_bytes))
     }
 
+    /// Load a bounded transcript page for a reply to a waiting client.
+    ///
+    /// Takes SQLite's last committed snapshot without waiting for in-flight
+    /// token accounting; request-started work keeps using the exact
+    /// [`StateStore::load_messages_page_bounded`] reader.
+    pub fn load_messages_page_bounded_snapshot(
+        &self,
+        session_id: &SessionId,
+        after_seq: Option<i64>,
+        offset: usize,
+        limit: usize,
+        max_bytes: usize,
+    ) -> HermesResult<MessagePage> {
+        let Some(connection) = self.snapshot_connection()? else {
+            return self
+                .load_messages_page_bounded(session_id, after_seq, offset, limit, max_bytes);
+        };
+        load_messages_page_on(
+            &connection,
+            session_id,
+            after_seq,
+            offset,
+            limit,
+            Some(max_bytes),
+        )
+    }
+
     fn load_messages_page_inner(
         &self,
         session_id: &SessionId,
@@ -2078,53 +2463,8 @@ impl StateStore {
         limit: usize,
         max_bytes: Option<usize>,
     ) -> HermesResult<MessagePage> {
-        let cursor = after_seq.unwrap_or(i64::MIN);
-        let offset = usize_to_i64(offset)?;
-        let fetch_limit = usize_to_i64(limit.saturating_add(1))?;
         let connection = self.lock()?;
-        let mut statement = connection
-            .prepare(
-                "SELECT role, content, reasoning, tool_calls_json, tool_call_id,
-                        tool_name, message_uid, display_kind, created_at, seq
-                 FROM messages
-                 WHERE session_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC, id ASC
-                 LIMIT ?3 OFFSET ?4",
-            )
-            .storage()?;
-        let rows = statement
-            .query_map(
-                params![session_id.as_str(), cursor, fetch_limit, offset],
-                |row| Ok((message_from_row(row)?, row.get::<_, i64>(9)?)),
-            )
-            .storage()?;
-        let mut messages = Vec::new();
-        let mut has_more = false;
-        let mut next_after_seq = None;
-        let mut used_bytes = 0_usize;
-        for row in rows {
-            let (message, seq) = row.storage()?;
-            if messages.len() >= limit {
-                has_more = true;
-                break;
-            }
-            let message_bytes = approx_message_bytes(&message);
-            if let Some(budget) = max_bytes
-                && !messages.is_empty()
-                && used_bytes.saturating_add(message_bytes) > budget
-            {
-                has_more = true;
-                break;
-            }
-            used_bytes = used_bytes.saturating_add(message_bytes);
-            next_after_seq = Some(seq);
-            messages.push(message);
-        }
-        Ok(MessagePage {
-            messages,
-            has_more,
-            next_after_seq,
-        })
+        load_messages_page_on(&connection, session_id, after_seq, offset, limit, max_bytes)
     }
 
     /// Atomically replace a transcript with a compressed set of messages.
@@ -2140,7 +2480,7 @@ impl StateStore {
         messages: &[Message],
         summary_note: &str,
     ) -> HermesResult<()> {
-        self.replace_messages_compressed_inner(session_id, messages, summary_note, None)
+        self.replace_messages_compressed_inner(session_id, messages, summary_note, None, None)
             .map(|_| ())
     }
 
@@ -2164,6 +2504,37 @@ impl StateStore {
             messages,
             summary_note,
             Some(expected_messages),
+            None,
+        )
+    }
+
+    /// Replace a transcript under a durable compression lease, only while it
+    /// still equals `expected_messages`.
+    ///
+    /// This is the leased form of
+    /// [`StateStore::replace_messages_compressed_if_unchanged`]: the lease
+    /// ownership and liveness are verified inside the same immediate
+    /// transaction that compares and replaces the transcript, so an attempt
+    /// whose lease expired or was reclaimed while it summarized fails closed
+    /// and commits nothing. `false` reports both ways the replacement did not
+    /// land — a transcript that changed first, or a lost lease — and the
+    /// caller should reload the live transcript either way: readers already
+    /// see a lost lease as clear, and a turn admitted after the expiry must
+    /// never find its history replaced underneath it.
+    pub fn replace_messages_compressed_if_unchanged_leased(
+        &self,
+        session_id: &SessionId,
+        expected_messages: &[Message],
+        messages: &[Message],
+        summary_note: &str,
+        lease_holder: &str,
+    ) -> HermesResult<bool> {
+        self.replace_messages_compressed_inner(
+            session_id,
+            messages,
+            summary_note,
+            Some(expected_messages),
+            Some(lease_holder),
         )
     }
 
@@ -2173,6 +2544,7 @@ impl StateStore {
         messages: &[Message],
         summary_note: &str,
         expected_messages: Option<&[Message]>,
+        lease_holder: Option<&str>,
     ) -> HermesResult<bool> {
         validate_messages_for_storage(messages)?;
         let mut connection = self.lock()?;
@@ -2277,8 +2649,142 @@ impl StateStore {
         if changed == 0 {
             return Err(HermesError::NotFound(format!("session {session_id}")));
         }
+        // The leased form verifies the lease inside this same transaction,
+        // with a fresh clock, immediately before the commit: an attempt whose
+        // lease expired or was reclaimed while it summarized must roll back
+        // instead of landing stale history beside turns admitted after the
+        // lease was lost. The rollback reports as `false`, the same
+        // "replacement did not land" verdict as a lost compare-and-swap race.
+        if let Some(lease_holder) = lease_holder {
+            let lease_live = match verify_compression_lease(&transaction, session_id, lease_holder)
+            {
+                Ok(()) => true,
+                Err(HermesError::Validation(_)) => false,
+                Err(error) => return Err(error),
+            };
+            if !lease_live {
+                return Ok(false);
+            }
+        }
         transaction.commit().storage()?;
         Ok(true)
+    }
+
+    /// Watermark-fenced in-place transcript compaction, committed under the
+    /// session's durable compression lease.
+    ///
+    /// A compressor that summarizes in place captures the transcript's
+    /// high-water row id (`watermark`) before it starts, then runs behind the
+    /// compression lock this commit verifies `lock_holder` still owns. Rows
+    /// appended after the watermark while the summary ran are concurrent
+    /// appends the commit never saw: they stay live as the tail of the final
+    /// transcript, and no retained message may claim them — not even one whose
+    /// role and content are identical, because equal text is not the same
+    /// occurrence. Inside the watermark, a retained message claims the covered
+    /// row carrying its `message_uid`, or, when it carries none (an
+    /// unpersisted turn prompt), the single covered row without a durable uid
+    /// whose stored role and content it replays — a claimed row's durable uid
+    /// is never erased; a claim stands the stored row in for its carried
+    /// copy, rewritten in place and repositioned, while an unclaimed message is
+    /// inserted fresh, so a carried copy never swallows a concurrent append.
+    /// Covered rows no retained message claims are archived as summarized
+    /// history. The final transcript order is the compacted set (summary, then
+    /// retained) followed by the concurrent tail, and the whole commit —
+    /// lease check, deletes, rewrites, inserts, and the compression audit row —
+    /// shares one `IMMEDIATE` transaction.
+    pub fn replace_messages_in_place_compressed(
+        &self,
+        session_id: &SessionId,
+        summary: &[Message],
+        retained: &[Message],
+        watermark: i64,
+        lock_holder: &str,
+        summary_note: &str,
+    ) -> HermesResult<InPlaceCompactionOutcome> {
+        validate_messages_for_storage(summary)?;
+        validate_messages_for_storage(retained)?;
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !exists {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        verify_compression_lease(&transaction, session_id, lock_holder)?;
+
+        let transcript = load_compaction_rows(&transaction, session_id)?;
+        let before_count = transcript.len();
+        // The concurrent tail is never claimable coverage, whatever it holds.
+        let tail: Vec<i64> = transcript
+            .iter()
+            .filter(|row| row.id > watermark)
+            .map(|row| row.id)
+            .collect();
+        let covered: Vec<CompactionRow> = transcript
+            .into_iter()
+            .filter(|row| row.id <= watermark)
+            .collect();
+        let claims = resolve_retained_claims(&covered, retained);
+        let claimed: Vec<i64> = claims.iter().copied().flatten().collect();
+
+        let mut archived_rows = 0_usize;
+        for row in covered.iter().filter(|row| !claimed.contains(&row.id)) {
+            transaction
+                .execute("DELETE FROM messages WHERE id = ?1", params![row.id])
+                .storage()?;
+            archived_rows += 1;
+        }
+        let inserted_rows = write_compacted_transcript(
+            &transaction,
+            session_id,
+            summary,
+            retained,
+            &claims,
+            &tail,
+        )?;
+
+        let after_count = summary.len() + retained.len() + tail.len();
+        let now = encode_time(OffsetDateTime::now_utc());
+        transaction
+            .execute(
+                "INSERT INTO session_compressions (
+                    session_id, before_count, after_count, summary_note, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    session_id.as_str(),
+                    usize_to_i64(before_count)?,
+                    usize_to_i64(after_count)?,
+                    summary_note,
+                    now,
+                ],
+            )
+            .storage()?;
+        transaction
+            .execute(
+                "UPDATE sessions SET message_count = ?2, updated_at = ?3 WHERE id = ?1",
+                params![session_id.as_str(), usize_to_i64(after_count)?, now],
+            )
+            .storage()?;
+        // The lease is re-verified on a fresh clock immediately before the
+        // commit: a slow transaction that outlived its TTL must roll back
+        // instead of landing stale history beside turns admitted after the
+        // lease was lost. Readers treat an expired row as clear, so a commit
+        // past expiry would race them with no fence at all.
+        verify_compression_lease(&transaction, session_id, lock_holder)?;
+        transaction.commit().storage()?;
+        Ok(InPlaceCompactionOutcome {
+            archived_rows,
+            claimed_rows: claimed.len(),
+            concurrent_tail_rows: tail.len(),
+            inserted_rows,
+        })
     }
 
     /// List up to 10,000 compression audit records for a session, newest first.
@@ -2296,6 +2802,187 @@ impl StateStore {
             .query_map(params![session_id.as_str()], compression_from_row)
             .storage()?;
         rows.collect::<rusqlite::Result<Vec<_>>>().storage()
+    }
+
+    /// Claim this session's durable compression lease for one attempt.
+    ///
+    /// The claim and the liveness check share one `IMMEDIATE` transaction, so
+    /// two attempts cannot both acquire. The wall clock is read only after the
+    /// connection lock is held, so a stalled acquire can neither widen nor
+    /// shorten the claimed TTL, and a zero TTL acquires nothing instead of
+    /// inserting an already-expired row that reports success. A row whose
+    /// `expires_at` has passed is a stale lease a failed refresher never
+    /// released: it is reclaimed by the new attempt instead of blocking
+    /// compression forever. An empty session id or holder name acquires
+    /// nothing.
+    pub fn try_acquire_compression_lock(
+        &self,
+        session_id: &SessionId,
+        holder: &str,
+        ttl_seconds: u64,
+    ) -> HermesResult<bool> {
+        if session_id.as_str().is_empty() || holder.is_empty() {
+            return Ok(false);
+        }
+        if holder.len() > MAX_COMPRESSION_LOCK_HOLDER_BYTES {
+            return Err(HermesError::Validation(format!(
+                "compression lock holder must not exceed {MAX_COMPRESSION_LOCK_HOLDER_BYTES} bytes"
+            )));
+        }
+        if ttl_seconds == 0 {
+            return Ok(false);
+        }
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let now = OffsetDateTime::now_utc();
+        let now_ms = wall_unix_millis(now)?;
+        let expires_at = now_ms
+            .checked_add(
+                i64::try_from(ttl_seconds.saturating_mul(1000)).map_err(|_| {
+                    HermesError::Validation("compression lock ttl overflow".to_owned())
+                })?,
+            )
+            .ok_or_else(|| HermesError::Validation("compression lock ttl overflow".to_owned()))?;
+        transaction
+            .execute(
+                "DELETE FROM session_compression_locks \
+                 WHERE session_id = ?1 AND expires_at <= ?2",
+                params![session_id.as_str(), now_ms],
+            )
+            .storage()?;
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO session_compression_locks \
+                 (session_id, holder, acquired_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+                params![session_id.as_str(), holder, encode_time(now), expires_at],
+            )
+            .storage()?;
+        let owner: Option<String> = transaction
+            .query_row(
+                "SELECT holder FROM session_compression_locks WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()?;
+        transaction.commit().storage()?;
+        Ok(owner.as_deref() == Some(holder))
+    }
+
+    /// Extend this session's compression lease while `holder` still owns it
+    /// live.
+    ///
+    /// Only a row naming `holder` whose `expires_at` is still in the future is
+    /// extended, and the wall clock is read only after the connection lock is
+    /// held so a stalled refresh never extends against a stale reading. A zero
+    /// TTL is refused outright: it would rewrite the row as already expired.
+    /// Once a lease expires, readers already treat the session as clear, so a
+    /// refresher that stalled past its TTL has lost the lease for good:
+    /// reviving the row would let a stale attempt commit over history another
+    /// turn already loaded. A missing, foreign, or expired lease fails with
+    /// [`HermesError::Conflict`] and the row is left untouched.
+    pub fn refresh_compression_lock(
+        &self,
+        session_id: &SessionId,
+        holder: &str,
+        ttl_seconds: u64,
+    ) -> HermesResult<()> {
+        if session_id.as_str().is_empty() || holder.is_empty() {
+            return Err(HermesError::Validation(
+                "compression lock refresh requires a session id and holder".to_owned(),
+            ));
+        }
+        if ttl_seconds == 0 {
+            return Err(HermesError::Validation(
+                "compression lock refresh requires a positive ttl".to_owned(),
+            ));
+        }
+        let connection = self.lock()?;
+        let now_ms = wall_unix_millis(OffsetDateTime::now_utc())?;
+        let expires_at = now_ms
+            .checked_add(
+                i64::try_from(ttl_seconds.saturating_mul(1000)).map_err(|_| {
+                    HermesError::Validation("compression lock ttl overflow".to_owned())
+                })?,
+            )
+            .ok_or_else(|| HermesError::Validation("compression lock ttl overflow".to_owned()))?;
+        let changed = connection
+            .execute(
+                "UPDATE session_compression_locks SET expires_at = ?3 \
+                 WHERE session_id = ?1 AND holder = ?2 AND expires_at > ?4",
+                params![session_id.as_str(), holder, expires_at, now_ms],
+            )
+            .storage()?;
+        if changed != 1 {
+            return Err(HermesError::Conflict(format!(
+                "compression lease for session {session_id} is lost or expired"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Release this session's compression lease, but only when `holder` still
+    /// owns it. Returns whether a row was removed.
+    pub fn release_compression_lock(
+        &self,
+        session_id: &SessionId,
+        holder: &str,
+    ) -> HermesResult<bool> {
+        if session_id.as_str().is_empty() || holder.is_empty() {
+            return Ok(false);
+        }
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "DELETE FROM session_compression_locks \
+                 WHERE session_id = ?1 AND holder = ?2",
+                params![session_id.as_str(), holder],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// The live compression lease holder for this session, if any.
+    ///
+    /// A row whose `expires_at` has passed reads as clear even before it is
+    /// reclaimed: the lock it describes is already lost to its holder.
+    pub fn compression_lock_holder(&self, session_id: &SessionId) -> HermesResult<Option<String>> {
+        if session_id.as_str().is_empty() {
+            return Ok(None);
+        }
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT holder FROM session_compression_locks \
+                 WHERE session_id = ?1 AND expires_at > ?2",
+                params![
+                    session_id.as_str(),
+                    wall_unix_millis(OffsetDateTime::now_utc())?
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()
+    }
+
+    /// The session transcript's high-water row id: the newest live row's id,
+    /// or zero when the session has no rows.
+    ///
+    /// A compressor that summarizes in place reads this before it starts, then
+    /// passes it back as the watermark of its
+    /// [`Self::replace_messages_in_place_compressed`] commit, fencing every
+    /// row appended after the capture outside its coverage.
+    pub fn active_transcript_watermark(&self, session_id: &SessionId) -> HermesResult<i64> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()
     }
 
     /// Search root-session message content using FTS5 with a LIKE fallback.
@@ -3129,12 +3816,242 @@ impl StateStore {
         quarantine_wal_sidecar_at(db_path, OffsetDateTime::now_utc().unix_timestamp())
     }
 
+    /// Open a short-lived query-only connection for a read that answers a
+    /// waiting client.
+    ///
+    /// The writer connection serializes every in-process mutation, including
+    /// token accounting, and may wait on SQLite's busy budget. A snapshot
+    /// reader instead observes the last committed WAL snapshot with a zero
+    /// busy budget, so it never queues behind that writer. In-memory stores
+    /// have no second connection and fall back to the writer.
+    ///
+    /// The reader never attaches to anything but the writer's own file: the
+    /// path is checked before and after the open — no symbolic link, a
+    /// regular owner-only file with a single link, the same `(dev, ino)` the
+    /// writer hardened on Unix, and clean sidecars — and the opened handle
+    /// must carry Hermes' `application_id` and the writer's `database_id`, so
+    /// a database swapped in only while SQLite opened the path is still
+    /// refused. Any mismatch fails closed with
+    /// [`HermesError::Security`]. The open is strictly `SQLITE_OPEN_READ_ONLY`
+    /// with `SQLITE_OPEN_NOFOLLOW` and never retried read-write; when a
+    /// platform cannot attach the WAL index read-only to the verified file,
+    /// the hardened writer answers instead.
+    ///
+    /// The path checks use `lstat` rather than a second descriptor: closing
+    /// any descriptor on the live database or its `-shm` would release the
+    /// POSIX advisory locks SQLite holds on them for this process.
+    fn snapshot_connection(&self) -> HermesResult<Option<Connection>> {
+        if self.connection.is_poisoned() {
+            return Err(HermesError::Storage(
+                "state database connection mutex is poisoned".to_owned(),
+            ));
+        }
+        let Some(target) = self.snapshot_target.as_ref() else {
+            return Ok(None);
+        };
+        target.verify()?;
+        let connection = match Connection::open_with_flags(
+            &target.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) {
+            Ok(connection) => connection,
+            Err(error) => return target.read_only_attach_failure(&error),
+        };
+        target.bind_snapshot_connection(connection)
+    }
+
     /// Lock the database connection, converting mutex poisoning into an error.
     fn lock(&self) -> HermesResult<MutexGuard<'_, Connection>> {
         self.connection.lock().map_err(|_| {
             HermesError::Storage("state database connection mutex is poisoned".to_owned())
         })
     }
+}
+
+/// Read one session row through either the writer or a snapshot connection.
+fn get_session_on(
+    connection: &Connection,
+    id: &SessionId,
+) -> HermesResult<Option<SessionMetadata>> {
+    let query = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1");
+    connection
+        .query_row(&query, params![id.as_str()], session_from_row)
+        .optional()
+        .storage()
+}
+
+/// Read one session's platform origin through either connection kind.
+fn get_session_origin_on(
+    connection: &Connection,
+    id: &SessionId,
+) -> HermesResult<Option<SessionOrigin>> {
+    connection
+        .query_row(
+            "SELECT user_id, chat_id, chat_type FROM sessions WHERE id = ?1",
+            params![id.as_str()],
+            |row| {
+                Ok(SessionOrigin {
+                    user_id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    chat_type: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .storage()
+}
+
+/// Whether walking `session_id`'s parent chain reaches `owner` on one
+/// connection.
+///
+/// The chain is bounded by `MAX_SEGMENT_LINEAGE_HOPS`; a longer or cyclic
+/// chain is not lineage evidence, and a missing row ends the walk.
+fn segment_lineage_reaches_on(
+    connection: &Connection,
+    session_id: &SessionId,
+    owner: &str,
+) -> HermesResult<bool> {
+    let mut current = session_id.clone();
+    for _ in 0..MAX_SEGMENT_LINEAGE_HOPS {
+        if current.as_str() == owner {
+            return Ok(true);
+        }
+        match get_session_on(connection, &current)? {
+            Some(row) => match row.parent_session_id {
+                Some(parent) => current = parent,
+                None => return Ok(false),
+            },
+            None => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// Resolve a local session segment's logical owner through one connection.
+fn local_segment_owner_on(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<SessionId> {
+    let Some(row) = get_session_on(connection, session_id)? else {
+        return Ok(session_id.clone());
+    };
+    let origin = get_session_origin_on(connection, session_id)?;
+    let owner = origin
+        .and_then(|origin| origin.chat_id)
+        .map_or_else(String::new, |chat_id| chat_id.trim().to_owned());
+    // A hosted-room member (bot_room) or a cron job runs on a local session
+    // whose row carries that label instead of `local`, so the row's local
+    // owner chat_id decides, as session authorization already does.
+    let local_row = owner.starts_with(LOCAL_OWNER_PREFIX)
+        || LOCAL_SESSION_SOURCES.contains(&row.platform.trim());
+    if !local_row {
+        return Ok(session_id.clone());
+    }
+    if !owner.is_empty() && session_id.as_str() == owner {
+        // The caller already names the owner: a compression tip outside its
+        // receipt's lineage is still the read's own business, as before this
+        // mapping. Without this early return a pre-adoption tip would be
+        // refused instead of read.
+        return Ok(session_id.clone());
+    }
+    if !owner.starts_with(LOCAL_OWNER_PREFIX) {
+        return Ok(session_id.clone()); // an unbound legacy row: read paths never adopt it
+    }
+    // A copied chat_id is not evidence that this row belongs to the owner's
+    // lineage: the parent walk must reach the owner the id names.
+    if !segment_lineage_reaches_on(connection, session_id, &owner)? {
+        return Err(HermesError::NotFound(LOCAL_SEGMENT_REFUSED.to_owned()));
+    }
+    Ok(SessionId(owner))
+}
+
+/// Read one page of root sessions through either connection kind.
+fn list_sessions_on(
+    connection: &Connection,
+    limit: i64,
+    offset: i64,
+) -> HermesResult<Vec<SessionMetadata>> {
+    let query = StateStore::list_sessions_query();
+    let mut statement = connection.prepare(&query).storage()?;
+    let rows = statement
+        .query_map(params![limit, offset], session_from_row)
+        .storage()?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().storage()
+}
+
+/// Read direct child sessions through either connection kind.
+fn list_child_sessions_on(
+    connection: &Connection,
+    parent: &SessionId,
+) -> HermesResult<Vec<SessionMetadata>> {
+    let query = format!(
+        "SELECT {SESSION_COLUMNS} FROM sessions \
+         WHERE parent_session_id = ?1 ORDER BY created_at ASC, id ASC LIMIT {MAX_LIST_ROWS}"
+    );
+    let mut statement = connection.prepare(&query).storage()?;
+    let rows = statement
+        .query_map(params![parent.as_str()], session_from_row)
+        .storage()?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().storage()
+}
+
+/// Read one bounded transcript page through either connection kind.
+fn load_messages_page_on(
+    connection: &Connection,
+    session_id: &SessionId,
+    after_seq: Option<i64>,
+    offset: usize,
+    limit: usize,
+    max_bytes: Option<usize>,
+) -> HermesResult<MessagePage> {
+    let cursor = after_seq.unwrap_or(i64::MIN);
+    let offset = usize_to_i64(offset)?;
+    let fetch_limit = usize_to_i64(limit.saturating_add(1))?;
+    let mut statement = connection
+        .prepare(
+            "SELECT role, content, reasoning, tool_calls_json, tool_call_id,
+                    tool_name, message_uid, display_kind, created_at, seq
+             FROM messages
+             WHERE session_id = ?1 AND seq > ?2
+             ORDER BY seq ASC, id ASC
+             LIMIT ?3 OFFSET ?4",
+        )
+        .storage()?;
+    let rows = statement
+        .query_map(
+            params![session_id.as_str(), cursor, fetch_limit, offset],
+            |row| Ok((message_from_row(row)?, row.get::<_, i64>(9)?)),
+        )
+        .storage()?;
+    let mut messages = Vec::new();
+    let mut has_more = false;
+    let mut next_after_seq = None;
+    let mut used_bytes = 0_usize;
+    for row in rows {
+        let (message, seq) = row.storage()?;
+        if messages.len() >= limit {
+            has_more = true;
+            break;
+        }
+        let message_bytes = approx_message_bytes(&message);
+        if let Some(budget) = max_bytes
+            && !messages.is_empty()
+            && used_bytes.saturating_add(message_bytes) > budget
+        {
+            has_more = true;
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(message_bytes);
+        next_after_seq = Some(seq);
+        messages.push(message);
+    }
+    Ok(MessagePage {
+        messages,
+        has_more,
+        next_after_seq,
+    })
 }
 
 /// Load a session's full transcript through `connection`, bounded by
@@ -3242,6 +4159,12 @@ fn validate_detached_result_field(field: &str, value: &str) -> HermesResult<()> 
         )));
     }
     Ok(())
+}
+
+/// Validate the admission identifier one settled correction transfer is keyed
+/// by, with the same shape rules as every other durable identity.
+fn validate_admission_id(admission_id: &str) -> HermesResult<()> {
+    validate_detached_result_field("admission_id", admission_id)
 }
 
 fn validate_detached_payload_sha256(payload_sha256: &str) -> HermesResult<()> {
@@ -3890,6 +4813,12 @@ fn u64_to_i64(value: u64) -> HermesResult<i64> {
     i64::try_from(value).map_err(|_| HermesError::Storage(StorageErr::IntegerOverflow.to_string()))
 }
 
+/// Wall-clock Unix milliseconds for durable lease expiry columns.
+fn wall_unix_millis(value: OffsetDateTime) -> HermesResult<i64> {
+    let millis = value.unix_timestamp_nanos() / 1_000_000;
+    i64::try_from(millis).map_err(|_| HermesError::Storage(StorageErr::IntegerOverflow.to_string()))
+}
+
 fn usize_to_i64(value: usize) -> HermesResult<i64> {
     let value = u64::try_from(value)
         .map_err(|_| HermesError::Storage(StorageErr::IntegerOverflow.to_string()))?;
@@ -4063,6 +4992,27 @@ fn insert_message_in_tx(
             |row| row.get(0),
         )
         .storage()?;
+    insert_message_at_seq(transaction, session_id, msg, next_seq)?;
+    let row_id = transaction.last_insert_rowid();
+    let updated_at = encode_time(OffsetDateTime::now_utc());
+    transaction
+        .execute(
+            "UPDATE sessions SET message_count = message_count + 1, updated_at = ?2 \
+             WHERE id = ?1",
+            params![session_id.as_str(), updated_at],
+        )
+        .storage()?;
+    Ok(row_id)
+}
+
+/// Insert one message row at an exact transcript position. The caller owns the
+/// seq assignment and the `message_count` bookkeeping.
+fn insert_message_at_seq(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    msg: &Message,
+    seq: i64,
+) -> HermesResult<()> {
     let tool_calls_json = if msg.tool_calls.is_empty() {
         None
     } else {
@@ -4077,7 +5027,7 @@ fn insert_message_in_tx(
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 session_id.as_str(),
-                next_seq,
+                seq,
                 role_to_str(msg.role),
                 msg.content,
                 msg.reasoning,
@@ -4090,16 +5040,216 @@ fn insert_message_in_tx(
             ],
         )
         .storage()?;
-    let row_id = transaction.last_insert_rowid();
-    let updated_at = encode_time(OffsetDateTime::now_utc());
-    transaction
-        .execute(
-            "UPDATE sessions SET message_count = message_count + 1, updated_at = ?2 \
-             WHERE id = ?1",
-            params![session_id.as_str(), updated_at],
+    Ok(())
+}
+
+/// One live transcript row as an in-place compaction sees it.
+#[derive(Debug, Clone)]
+struct CompactionRow {
+    /// SQLite row id; the watermark is compared against it.
+    id: i64,
+    /// Stored role discriminator.
+    role: String,
+    /// Stored text payload.
+    content: String,
+    /// Durable per-occurrence identity, when the row carries one.
+    message_uid: Option<String>,
+}
+
+impl CompactionRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            role: row.get(1)?,
+            content: row.get(2)?,
+            message_uid: row.get(3)?,
+        })
+    }
+
+    /// Whether the row carries a durable identity; an empty uid is none.
+    fn has_durable_uid(&self) -> bool {
+        self.message_uid
+            .as_deref()
+            .is_some_and(|uid| !uid.is_empty())
+    }
+}
+
+/// Verify `lock_holder` still owns a live compression lease on this session,
+/// refusing the in-place commit otherwise: an expired lease is lost, never
+/// renewed, and a row a successor reclaimed by TTL names a different holder.
+fn verify_compression_lease(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    lock_holder: &str,
+) -> HermesResult<()> {
+    let now_ms = wall_unix_millis(OffsetDateTime::now_utc())?;
+    let lease: Option<(String, i64)> = transaction
+        .query_row(
+            "SELECT holder, expires_at FROM session_compression_locks WHERE session_id = ?1",
+            params![session_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .storage()?;
+    if !lease.is_some_and(|(holder, expires_at)| holder == lock_holder && expires_at > now_ms) {
+        return Err(HermesError::Validation(format!(
+            "in-place compaction requires a live compression lease for session {session_id}"
+        )));
+    }
+    Ok(())
+}
+
+/// Load the session's live rows in transcript order as an in-place compaction
+/// sees them.
+fn load_compaction_rows(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+) -> HermesResult<Vec<CompactionRow>> {
+    let mut statement = transaction
+        .prepare(
+            "SELECT id, role, content, message_uid FROM messages \
+             WHERE session_id = ?1 ORDER BY seq, id",
         )
         .storage()?;
-    Ok(row_id)
+    let rows = statement
+        .query_map(params![session_id.as_str()], CompactionRow::from_row)
+        .storage()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .storage()?;
+    Ok(rows)
+}
+
+/// Resolve which covered row each retained message claims.
+///
+/// A retained message carrying a `message_uid` claims the covered row that
+/// still carries the same identity. A message without one — an unpersisted
+/// turn prompt — claims the single covered row without a durable uid whose
+/// stored role and content it replays; ambiguity claims nothing so the copy is
+/// inserted instead of guessing an occurrence. A uid-bearing row is only ever
+/// claimed by its own identity, so an anonymous carry with equal text can
+/// neither take it from its uid-bearing copy nor erase its identity. Rows
+/// appended after the watermark are never candidates: they are concurrent
+/// appends outside the compressor's coverage, and equal text is not the same
+/// occurrence.
+fn resolve_retained_claims(covered: &[CompactionRow], retained: &[Message]) -> Vec<Option<i64>> {
+    let mut claimed: Vec<i64> = Vec::new();
+    let mut claims = Vec::with_capacity(retained.len());
+    for message in retained {
+        let claim = if let Some(uid) = message.uid.as_deref() {
+            covered
+                .iter()
+                .find(|row| row.message_uid.as_deref() == Some(uid) && !claimed.contains(&row.id))
+                .map(|row| row.id)
+        } else {
+            let mut matches = covered.iter().filter(|row| {
+                !row.has_durable_uid()
+                    && row.role == role_to_str(message.role)
+                    && row.content == message.content
+                    && !claimed.contains(&row.id)
+            });
+            match (matches.next(), matches.next()) {
+                (Some(row), None) => Some(row.id),
+                _ => None,
+            }
+        };
+        if let Some(id) = claim {
+            claimed.push(id);
+        }
+        claims.push(claim);
+    }
+    claims
+}
+
+/// Advance the compaction's transcript position, refusing to wrap.
+fn bump_compaction_seq(next_seq: &mut i64) -> HermesResult<i64> {
+    let value = next_seq
+        .checked_add(1)
+        .ok_or_else(|| HermesError::Validation("message sequence overflow".to_owned()))?;
+    *next_seq = value;
+    Ok(value)
+}
+
+/// Write the compacted transcript: summary and retained messages first — a
+/// claimed row rewritten in place, an unclaimed message inserted fresh — then
+/// the concurrent tail repositioned after them. Returns how many rows were
+/// inserted.
+fn write_compacted_transcript(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    summary: &[Message],
+    retained: &[Message],
+    claims: &[Option<i64>],
+    tail: &[i64],
+) -> HermesResult<usize> {
+    let mut next_seq = 0_i64;
+    let mut inserted = 0_usize;
+    for message in summary {
+        let seq = bump_compaction_seq(&mut next_seq)?;
+        insert_message_at_seq(transaction, session_id, message, seq)?;
+        inserted += 1;
+    }
+    for (index, message) in retained.iter().enumerate() {
+        let seq = bump_compaction_seq(&mut next_seq)?;
+        if let Some(row_id) = claims[index] {
+            // A claimed row is rewritten in place to stand for its carried
+            // copy, repositioned to the retained order.
+            rewrite_message_row(transaction, row_id, message, seq)?;
+        } else {
+            insert_message_at_seq(transaction, session_id, message, seq)?;
+            inserted += 1;
+        }
+    }
+    for row_id in tail {
+        let seq = bump_compaction_seq(&mut next_seq)?;
+        transaction
+            .execute(
+                "UPDATE messages SET seq = ?2 WHERE id = ?1",
+                params![row_id, seq],
+            )
+            .storage()?;
+    }
+    Ok(inserted)
+}
+
+/// Rewrite one message row in place so a retained compression carry stands in
+/// for the occurrence it claimed, keeping the row id and durable `message_uid`
+/// while the compressor's rewrite of the copy becomes the stored body. A
+/// stored non-empty uid always survives the rewrite; the carry's uid only
+/// fills a row that had none.
+fn rewrite_message_row(
+    transaction: &Transaction<'_>,
+    row_id: i64,
+    msg: &Message,
+    seq: i64,
+) -> HermesResult<()> {
+    let tool_calls_json = if msg.tool_calls.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&msg.tool_calls)?)
+    };
+    let created_at = encode_time(msg.created_at);
+    transaction
+        .execute(
+            "UPDATE messages SET seq = ?2, role = ?3, content = ?4, reasoning = ?5, \
+             tool_calls_json = ?6, tool_call_id = ?7, tool_name = ?8, created_at = ?9, \
+             message_uid = COALESCE(NULLIF(message_uid, ''), ?10), display_kind = ?11 \
+             WHERE id = ?1",
+            params![
+                row_id,
+                seq,
+                role_to_str(msg.role),
+                msg.content,
+                msg.reasoning,
+                tool_calls_json,
+                msg.tool_call_id,
+                msg.name,
+                created_at,
+                msg.uid,
+                msg.display_kind,
+            ],
+        )
+        .storage()?;
+    Ok(())
 }
 
 fn execute_upsert_cron_job(connection: &Connection, job: &CronJobRecord) -> HermesResult<()> {
@@ -4432,6 +5582,23 @@ fn fts_search_rows(
 /// part and must not be rebuilt past.
 fn is_fts_scoped_corruption_error(error: &rusqlite::Error) -> bool {
     error.sqlite_extended_error_code() == Some(rusqlite::ffi::SQLITE_CORRUPT_VTAB)
+}
+
+/// Whether SQLite refused a read-only connection only because it could not
+/// attach or initialize the WAL index (`-shm`) without write access.
+///
+/// These are the extended `SQLITE_READONLY_*` codes SQLite raises when a
+/// read-only handle cannot open, lock, or recover the shared-memory index;
+/// every other failure is a real error, never a reason to fall back.
+fn is_read_only_wal_index_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_extended_error_code(),
+        Some(
+            rusqlite::ffi::SQLITE_READONLY_CANTINIT
+                | rusqlite::ffi::SQLITE_READONLY_CANTLOCK
+                | rusqlite::ffi::SQLITE_READONLY_RECOVERY
+        )
+    )
 }
 
 /// Whether a raw SQLite error is transient lock contention.
@@ -5007,6 +6174,277 @@ fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Return whether an existing regular WAL sidecar would resolve a foreign
+/// page size into this database.
+///
+/// SQLite's WAL header stores the page size as a big-endian `u32` at offset 8,
+/// and every frame from that WAL is interpreted with it. A WAL whose page size
+/// differs from the main database header can leave SQLite resolving stale
+/// schema pages while `quick_check` still reports the database healthy, so the
+/// mismatch is treated as WAL corruption rather than left to chance. Both
+/// headers are read through descriptors opened without following symbolic
+/// links; missing, non-regular, short, or non-WAL-magic files are not evidence
+/// of this specific corruption and return `false`.
+///
+/// The inspection mirrors SQLite WAL recovery exactly, because only frames
+/// recovery would resolve can corrupt anything. Recovery first verifies the
+/// 32-byte header checksum and rejects the whole WAL when it fails; it then
+/// walks frames sequentially, stopping at the first frame whose salts do not
+/// match the header's or whose cumulative checksum does not chain — trailing
+/// frames left by a recycled or truncated WAL are invisible to every reader.
+/// Finally only frames inside a committed transaction count: recovery stops at
+/// the last commit frame (`db_size` > 0 in the frame header), so a page-1
+/// frame with a foreign page size that no commit frame closes is never
+/// resolved and must not quarantine a healthy WAL.
+#[allow(clippy::too_many_lines)]
+fn wal_sidecar_has_foreign_page_size(db_path: &Path) -> bool {
+    use std::io::{Seek, SeekFrom};
+
+    const DATABASE_HEADER_BYTES: usize = 18;
+    const WAL_HEADER_BYTES: usize = 32;
+    const WAL_FRAME_HEADER_BYTES: usize = 24;
+    const WAL_MAGIC_LITTLE_ENDIAN: u32 = 0x377f_0682;
+    const WAL_MAGIC_BIG_ENDIAN: u32 = 0x377f_0683;
+    const MAX_PAGE_SIZE: u32 = 65_536;
+    const MAX_WAL_FRAMES_TO_INSPECT: usize = 4_096;
+
+    let Some(database_header) = read_regular_file_prefix(db_path, DATABASE_HEADER_BYTES) else {
+        return false;
+    };
+    if database_header.len() < DATABASE_HEADER_BYTES {
+        return false;
+    }
+    if !database_header.starts_with(b"SQLite format 3\0") {
+        return false;
+    }
+    let database_page_size = match u16::from_be_bytes([database_header[16], database_header[17]]) {
+        1 => MAX_PAGE_SIZE,
+        page_size => u32::from(page_size),
+    };
+    if !(512..=MAX_PAGE_SIZE).contains(&database_page_size) || !database_page_size.is_power_of_two()
+    {
+        return false;
+    }
+
+    let Some(mut wal_file) = open_regular_file_nofollow(&sidecar_path(db_path, "-wal")) else {
+        return false;
+    };
+    let Some(wal_header) = read_exact_prefix(&mut wal_file, WAL_HEADER_BYTES) else {
+        return false;
+    };
+    if wal_header.len() < WAL_HEADER_BYTES {
+        return false;
+    }
+    let magic = u32::from_be_bytes([wal_header[0], wal_header[1], wal_header[2], wal_header[3]]);
+    let big_endian = match magic {
+        WAL_MAGIC_LITTLE_ENDIAN => false,
+        WAL_MAGIC_BIG_ENDIAN => true,
+        _ => return false,
+    };
+    // Recovery verifies the header checksum before trusting anything else; a
+    // WAL that fails it resolves no frames at all.
+    let (header_checksum_one, header_checksum_two) =
+        sqlite_wal_checksum(&wal_header[..24], 0, 0, big_endian);
+    if header_checksum_one
+        != u32::from_be_bytes([
+            wal_header[24],
+            wal_header[25],
+            wal_header[26],
+            wal_header[27],
+        ])
+        || header_checksum_two
+            != u32::from_be_bytes([
+                wal_header[28],
+                wal_header[29],
+                wal_header[30],
+                wal_header[31],
+            ])
+    {
+        return false;
+    }
+    let wal_page_size =
+        u32::from_be_bytes([wal_header[8], wal_header[9], wal_header[10], wal_header[11]]);
+    if !(512..=MAX_PAGE_SIZE).contains(&wal_page_size) || !wal_page_size.is_power_of_two() {
+        return false;
+    }
+    // A live WAL written for a different page size corrupts this database as
+    // soon as any of its frames is recovered, whether or not a page-1 frame
+    // appears before the first commit.
+    let header_page_size_is_foreign = wal_page_size != database_page_size;
+    let header_salt_one = u32::from_be_bytes([
+        wal_header[16],
+        wal_header[17],
+        wal_header[18],
+        wal_header[19],
+    ]);
+    let header_salt_two = u32::from_be_bytes([
+        wal_header[20],
+        wal_header[21],
+        wal_header[22],
+        wal_header[23],
+    ]);
+
+    let frame_stride = u64::from(wal_page_size).saturating_add(WAL_FRAME_HEADER_BYTES as u64);
+    let wal_page_size_usize = usize::try_from(wal_page_size).unwrap_or(usize::MAX);
+    let mut checksum_one = header_checksum_one;
+    let mut checksum_two = header_checksum_two;
+    // A page-1 frame with a foreign page size inside the transaction that is
+    // still uncommitted is invisible to readers; only a commit frame closes
+    // the transaction and makes its pages resolvable.
+    let mut transaction_has_foreign_page_one = false;
+    for frame_index in 0..MAX_WAL_FRAMES_TO_INSPECT {
+        let Some(frame_offset) = (WAL_HEADER_BYTES as u64).checked_add(
+            u64::try_from(frame_index)
+                .ok()
+                .and_then(|index| index.checked_mul(frame_stride))
+                .unwrap_or(u64::MAX),
+        ) else {
+            break;
+        };
+        if wal_file.seek(SeekFrom::Start(frame_offset)).is_err() {
+            break;
+        }
+        let Some(frame_header) = read_exact_prefix(&mut wal_file, WAL_FRAME_HEADER_BYTES) else {
+            break;
+        };
+        if frame_header.len() < WAL_FRAME_HEADER_BYTES {
+            break;
+        }
+        // Trailing frames from an older WAL generation carry stale salts or a
+        // broken cumulative checksum; recovery stops at the first one, so
+        // nothing from here on is ever resolved and none of it is evidence.
+        if u32::from_be_bytes([
+            frame_header[8],
+            frame_header[9],
+            frame_header[10],
+            frame_header[11],
+        ]) != header_salt_one
+            || u32::from_be_bytes([
+                frame_header[12],
+                frame_header[13],
+                frame_header[14],
+                frame_header[15],
+            ]) != header_salt_two
+        {
+            break;
+        }
+        let Some(page) = read_exact_prefix(&mut wal_file, wal_page_size_usize) else {
+            break;
+        };
+        if page.len() < wal_page_size_usize {
+            break;
+        }
+        let (next_one, next_two) =
+            sqlite_wal_checksum(&frame_header[..8], checksum_one, checksum_two, big_endian);
+        let (next_one, next_two) = sqlite_wal_checksum(&page, next_one, next_two, big_endian);
+        if next_one
+            != u32::from_be_bytes([
+                frame_header[16],
+                frame_header[17],
+                frame_header[18],
+                frame_header[19],
+            ])
+            || next_two
+                != u32::from_be_bytes([
+                    frame_header[20],
+                    frame_header[21],
+                    frame_header[22],
+                    frame_header[23],
+                ])
+        {
+            break;
+        }
+        checksum_one = next_one;
+        checksum_two = next_two;
+        let page_number = u32::from_be_bytes([
+            frame_header[0],
+            frame_header[1],
+            frame_header[2],
+            frame_header[3],
+        ]);
+        if page_number == 1 && page.starts_with(b"SQLite format 3\0") {
+            let frame_page_size = match u16::from_be_bytes([page[16], page[17]]) {
+                1 => MAX_PAGE_SIZE,
+                page_size => u32::from(page_size),
+            };
+            if frame_page_size != database_page_size {
+                transaction_has_foreign_page_one = true;
+            }
+        }
+        // A commit frame closes the transaction: every page it covered is now
+        // resolvable by readers, so a foreign page size inside it quarantines.
+        let database_size_pages = u32::from_be_bytes([
+            frame_header[4],
+            frame_header[5],
+            frame_header[6],
+            frame_header[7],
+        ]);
+        if database_size_pages > 0 {
+            if transaction_has_foreign_page_one || header_page_size_is_foreign {
+                return true;
+            }
+            transaction_has_foreign_page_one = false;
+        }
+    }
+    false
+}
+
+/// Open an existing regular file without following symbolic links.
+fn open_regular_file_nofollow(path: &Path) -> Option<fs::File> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    let file = open_read_nofollow(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(file)
+}
+
+/// Read up to `length` bytes from an open file descriptor, retrying `EINTR`.
+fn read_exact_prefix(file: &mut fs::File, length: usize) -> Option<Vec<u8>> {
+    let mut prefix = vec![0_u8; length];
+    let mut filled = 0;
+    while filled < prefix.len() {
+        match file.read(&mut prefix[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    prefix.truncate(filled);
+    Some(prefix)
+}
+
+/// Read at most `length` leading bytes from a regular file without following
+/// symbolic links.
+///
+/// Returns `None` for a missing or non-regular path, a symbolic link (checked
+/// before opening and enforced by `O_NOFOLLOW` on Unix), a short read failure,
+/// or any other inspection error. Callers use this only for best-effort header
+/// inspection before opening the store normally.
+fn read_regular_file_prefix(path: &Path, length: usize) -> Option<Vec<u8>> {
+    let mut file = open_regular_file_nofollow(path)?;
+    read_exact_prefix(&mut file, length)
+}
+
+#[cfg(unix)]
+fn open_read_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_nofollow_nonblock_flags())
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_read_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new().read(true).open(path)
+}
+
 fn quarantine_wal_sidecar_at(db_path: &Path, unix_ts: i64) -> HermesResult<Option<PathBuf>> {
     let wal_path = sidecar_path(db_path, "-wal");
     let shm_path = sidecar_path(db_path, "-shm");
@@ -5392,8 +6830,10 @@ fn create_private_staging_dir(path: &Path) -> HermesResult<()> {
     Ok(())
 }
 
+/// Create or harden an owner-only database file and return the identity read
+/// from the hardened descriptor.
 #[cfg(unix)]
-fn prepare_private_database_file(path: &Path) -> HermesResult<()> {
+fn prepare_private_database_file(path: &Path) -> HermesResult<DatabaseFileIdentity> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     let flags = unix_nofollow_nonblock_flags();
@@ -5413,17 +6853,20 @@ fn prepare_private_database_file(path: &Path) -> HermesResult<()> {
                 )));
             }
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            Ok(())
+            Ok(DatabaseFileIdentity::of(&metadata))
         }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            tighten_existing_file_mode(path, true)
+            let file = open_nofollow_for_read(path)
+                .map_err(|open_error| map_nofollow_open_error(path, open_error))?;
+            tighten_open_private_file(&file, path)
         }
         Err(error) => Err(map_nofollow_open_error(path, error)),
     }
 }
 
+/// Create or check a database file and return its identity.
 #[cfg(not(unix))]
-fn prepare_private_database_file(path: &Path) -> HermesResult<()> {
+fn prepare_private_database_file(path: &Path) -> HermesResult<DatabaseFileIdentity> {
     if let Ok(metadata) = fs::symlink_metadata(path)
         && metadata.file_type().is_symlink()
     {
@@ -5437,12 +6880,88 @@ fn prepare_private_database_file(path: &Path) -> HermesResult<()> {
         .write(true)
         .open(path)
     {
-        Ok(_) => Ok(()),
+        Ok(file) => Ok(DatabaseFileIdentity::of(&file.metadata()?)),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            tighten_existing_file_mode(path, true)
+            tighten_existing_file_mode(path, true)?;
+            Ok(DatabaseFileIdentity::of(&fs::symlink_metadata(path)?))
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Error for a database path that no longer names the writer's file.
+fn replaced_state_database_error(path: &Path) -> HermesError {
+    HermesError::Security(format!(
+        "refusing state database path that no longer names the writer's file: {}",
+        path.display()
+    ))
+}
+
+/// Verify, without opening a descriptor, that `path` still names the
+/// writer's hardened database file and that its sidecars stay hardened.
+///
+/// Applies the checks of [`tighten_existing_file_mode`] read-only to `lstat`
+/// metadata — no symbolic link, a regular file owned by the current user
+/// with a single link — and requires mode `0600` instead of repairing it.
+/// The database must also carry the writer's `(dev, ino)`, so a renamed,
+/// replaced, or removed path fails closed with [`HermesError::Security`].
+#[cfg(unix)]
+fn verify_snapshot_database_file(path: &Path, expected: DatabaseFileIdentity) -> HermesResult<()> {
+    let Some(metadata) = verified_snapshot_file_metadata(path)? else {
+        return Err(replaced_state_database_error(path));
+    };
+    if DatabaseFileIdentity::of(&metadata) != expected {
+        return Err(replaced_state_database_error(path));
+    }
+    for suffix in SQLITE_SIDECARS {
+        verified_snapshot_file_metadata(&sidecar_path(path, suffix))?;
+    }
+    Ok(())
+}
+
+/// Check one database file or sidecar for [`verify_snapshot_database_file`],
+/// returning `None` when nothing exists at `path`.
+#[cfg(unix)]
+fn verified_snapshot_file_metadata(path: &Path) -> HermesResult<Option<fs::Metadata>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(HermesError::Security(format!(
+            "refusing symlink state database: {}",
+            path.display()
+        )));
+    }
+    verify_private_file_metadata(&metadata, path)?;
+    if metadata.permissions().mode() & 0o777 != 0o600 {
+        return Err(HermesError::Security(format!(
+            "refusing state database that is not owner-only: {}",
+            path.display()
+        )));
+    }
+    Ok(Some(metadata))
+}
+
+/// Verify that `path` still names the writer's database file and that the
+/// database and its sidecars pass the store's symlink and regular-file checks.
+#[cfg(not(unix))]
+fn verify_snapshot_database_file(path: &Path, expected: DatabaseFileIdentity) -> HermesResult<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(replaced_state_database_error(path));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if DatabaseFileIdentity::of(&metadata) != expected {
+        return Err(replaced_state_database_error(path));
+    }
+    tighten_existing_file_mode(path, true)?;
+    harden_sqlite_sidecars(path)
 }
 
 /// Refuse a state database file owned by anyone other than the current
@@ -5484,34 +7003,56 @@ fn verify_current_file_owner(_metadata: &fs::Metadata, _path: &Path) -> HermesRe
 }
 
 #[cfg(unix)]
-fn tighten_existing_file_mode(path: &Path, must_exist: bool) -> HermesResult<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+fn open_nofollow_for_read(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let file = match fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .read(true)
         .custom_flags(unix_nofollow_nonblock_flags())
         .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if !must_exist && error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(map_nofollow_open_error(path, error)),
-    };
+}
+
+#[cfg(unix)]
+fn tighten_existing_file_mode(path: &Path, must_exist: bool) -> HermesResult<()> {
+    match open_nofollow_for_read(path) {
+        Ok(file) => tighten_open_private_file(&file, path).map(|_| ()),
+        Err(error) if !must_exist && error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(map_nofollow_open_error(path, error)),
+    }
+}
+
+/// Verify a descriptor opened without following symlinks, tighten it to
+/// `0600`, and return the identity of the file it refers to.
+#[cfg(unix)]
+fn tighten_open_private_file(file: &fs::File, path: &Path) -> HermesResult<DatabaseFileIdentity> {
+    use std::os::unix::fs::PermissionsExt;
+
     let metadata = file.metadata()?;
+    verify_private_file_metadata(&metadata, path)?;
+    if metadata.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(DatabaseFileIdentity::of(&metadata))
+}
+
+/// Refuse a state database file that is not a regular file owned by the
+/// current user with exactly one link.
+#[cfg(unix)]
+fn verify_private_file_metadata(metadata: &fs::Metadata, path: &Path) -> HermesResult<()> {
+    use std::os::unix::fs::MetadataExt;
+
     if !metadata.is_file() {
         return Err(HermesError::Security(format!(
             "refusing non-regular state database: {}",
             path.display()
         )));
     }
-    verify_current_file_owner(&metadata, path)?;
+    verify_current_file_owner(metadata, path)?;
     if metadata.nlink() > 1 {
         return Err(HermesError::Security(format!(
             "refusing hard-linked state database: {}",
             path.display()
         )));
-    }
-    if metadata.permissions().mode() & 0o777 != 0o600 {
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
@@ -5542,6 +7083,7 @@ fn tighten_existing_file_mode(path: &Path, must_exist: bool) -> HermesResult<()>
 mod tests {
     use hermes_core::STEER_DISPLAY_KIND;
 
+    use super::isolation_bounds_tests::session;
     use super::*;
 
     #[test]
@@ -5616,6 +7158,643 @@ mod tests {
             &replacement,
             "summary",
         )?);
+        Ok(())
+    }
+
+    /// Backdate this session's compression lock row past its expiry, the state
+    /// a refresher that died without releasing leaves behind.
+    #[allow(clippy::expect_used)]
+    fn expire_compression_lock(store: &StateStore, session_id: &SessionId) {
+        let connection = store.lock().expect("test store lock");
+        connection
+            .execute(
+                "UPDATE session_compression_locks SET expires_at = 0 WHERE session_id = ?1",
+                params![session_id.as_str()],
+            )
+            .expect("backdate compression lock");
+    }
+
+    /// Live transcript bodies as `(role, content)` pairs in transcript order.
+    #[allow(clippy::expect_used)]
+    fn live_bodies(store: &StateStore, session_id: &SessionId) -> Vec<(String, String)> {
+        let connection = store.lock().expect("test store lock");
+        let mut statement = connection
+            .prepare("SELECT role, content FROM messages WHERE session_id = ?1 ORDER BY seq, id")
+            .expect("prepare live transcript query");
+        let rows = statement
+            .query_map(params![session_id.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .expect("query live transcript");
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .expect("live transcript rows")
+    }
+
+    #[test]
+    fn compression_lock_acquire_read_refresh_release_lifecycle() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("compression-lock-lifecycle".to_owned());
+        store.create_session(&session("compression-lock-lifecycle", None))?;
+        assert_eq!(store.compression_lock_holder(&session_id)?, None);
+        assert!(store.try_acquire_compression_lock(
+            &session_id,
+            "attempt-a",
+            DEFAULT_COMPRESSION_LOCK_TTL_SECS,
+        )?);
+        assert_eq!(
+            store.compression_lock_holder(&session_id)?.as_deref(),
+            Some("attempt-a")
+        );
+        // A second attempt cannot take a live lease, and the read keeps
+        // naming the owner.
+        assert!(!store.try_acquire_compression_lock(&session_id, "attempt-b", 60)?);
+        assert_eq!(
+            store.compression_lock_holder(&session_id)?.as_deref(),
+            Some("attempt-a")
+        );
+        store.refresh_compression_lock(&session_id, "attempt-a", 60)?;
+        // A stranger cannot extend the owner's live lease.
+        assert!(matches!(
+            store.refresh_compression_lock(&session_id, "attempt-b", 60),
+            Err(HermesError::Conflict(_))
+        ));
+        // Only the owner releases; a stranger's release changes nothing.
+        assert!(!store.release_compression_lock(&session_id, "attempt-b")?);
+        assert_eq!(
+            store.compression_lock_holder(&session_id)?.as_deref(),
+            Some("attempt-a")
+        );
+        assert!(store.release_compression_lock(&session_id, "attempt-a")?);
+        assert_eq!(store.compression_lock_holder(&session_id)?, None);
+        assert!(matches!(
+            store.refresh_compression_lock(&session_id, "attempt-a", 60),
+            Err(HermesError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.refresh_compression_lock(&session_id, "", 60),
+            Err(HermesError::Validation(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn expired_compression_lock_reads_clear_and_is_reclaimed_by_ttl() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("compression-lock-expiry".to_owned());
+        store.create_session(&session("compression-lock-expiry", None))?;
+        assert!(store.try_acquire_compression_lock(&session_id, "attempt-a", 60)?);
+        // A refresher that died without releasing leaves the row expired.
+        expire_compression_lock(&store, &session_id);
+        assert_eq!(store.compression_lock_holder(&session_id)?, None);
+        // The expired row is a stale lease a successor reclaims by TTL.
+        assert!(store.try_acquire_compression_lock(&session_id, "attempt-b", 60)?);
+        assert_eq!(
+            store.compression_lock_holder(&session_id)?.as_deref(),
+            Some("attempt-b")
+        );
+        // The displaced holder can neither refresh its lost row back nor
+        // release the successor's.
+        assert!(matches!(
+            store.refresh_compression_lock(&session_id, "attempt-a", 60),
+            Err(HermesError::Conflict(_))
+        ));
+        assert!(!store.release_compression_lock(&session_id, "attempt-a")?);
+        assert_eq!(
+            store.compression_lock_holder(&session_id)?.as_deref(),
+            Some("attempt-b")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expired_compression_lease_is_never_revived_by_refresh_or_commit() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("compression-lock-no-revival".to_owned());
+        store.create_session(&session("compression-lock-no-revival", None))?;
+        store.append_message(&session_id, &Message::user("m0"))?;
+        let watermark = store.active_transcript_watermark(&session_id)?;
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+        let holder = "stalled-attempt";
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+
+        // The refresher stalls past its TTL before any successor reclaims the
+        // row, and readers already observe the session as clear.
+        expire_compression_lock(&store, &session_id);
+        assert_eq!(store.compression_lock_holder(&session_id)?, None);
+
+        // The stalled holder's refresh is refused and leaves the row expired.
+        assert!(matches!(
+            store.refresh_compression_lock(&session_id, holder, 60),
+            Err(HermesError::Conflict(_))
+        ));
+        let expires_at: i64 = {
+            let connection = store.lock()?;
+            connection
+                .query_row(
+                    "SELECT expires_at FROM session_compression_locks WHERE session_id = ?1",
+                    params![session_id.as_str()],
+                    |row| row.get(0),
+                )
+                .storage()?
+        };
+        assert_eq!(expires_at, 0);
+        assert_eq!(store.compression_lock_holder(&session_id)?, None);
+
+        // Its commit is refused too, so the transcript readers loaded stands.
+        assert!(matches!(
+            store.replace_messages_in_place_compressed(
+                &session_id,
+                &summary,
+                &[],
+                watermark,
+                holder,
+                "refused"
+            ),
+            Err(HermesError::Validation(_))
+        ));
+        assert_eq!(
+            live_bodies(&store, &session_id),
+            vec![("user".to_owned(), "m0".to_owned())]
+        );
+        assert_eq!(store.list_compressions(&session_id)?.len(), 0);
+
+        // A fresh attempt reclaims the expired row; only it may now commit.
+        assert!(store.try_acquire_compression_lock(&session_id, "successor", 60)?);
+        store.refresh_compression_lock(&session_id, "successor", 60)?;
+        let outcome = store.replace_messages_in_place_compressed(
+            &session_id,
+            &summary,
+            &[],
+            watermark,
+            "successor",
+            "committed",
+        )?;
+        assert_eq!(outcome.archived_rows, 1);
+        assert_eq!(store.list_compressions(&session_id)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn compression_lock_rejects_empty_and_oversized_holders() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("compression-lock-validation".to_owned());
+        store.create_session(&session("compression-lock-validation", None))?;
+        assert!(!store.try_acquire_compression_lock(&session_id, "", 60)?);
+        assert!(matches!(
+            store.try_acquire_compression_lock(
+                &session_id,
+                &"h".repeat(MAX_COMPRESSION_LOCK_HOLDER_BYTES + 1),
+                60
+            ),
+            Err(HermesError::Validation(_))
+        ));
+        assert_eq!(store.compression_lock_holder(&session_id)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn compression_lock_rejects_zero_ttl_without_inserting_an_expired_row() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("compression-lock-zero-ttl".to_owned());
+        store.create_session(&session("compression-lock-zero-ttl", None))?;
+        // A zero TTL acquires nothing: an already-expired row that reports
+        // success would hold no fence and mislead the holder.
+        assert!(!store.try_acquire_compression_lock(&session_id, "attempt-a", 0)?);
+        assert_eq!(store.compression_lock_holder(&session_id)?, None);
+        // A live lease is refused a zero-TTL refresh without being touched.
+        assert!(store.try_acquire_compression_lock(&session_id, "attempt-a", 60)?);
+        assert!(matches!(
+            store.refresh_compression_lock(&session_id, "attempt-a", 0),
+            Err(HermesError::Validation(_))
+        ));
+        assert_eq!(
+            store.compression_lock_holder(&session_id)?.as_deref(),
+            Some("attempt-a")
+        );
+        // The untouched lease still refreshes and commits normally.
+        store.refresh_compression_lock(&session_id, "attempt-a", 60)?;
+        Ok(())
+    }
+
+    #[test]
+    fn compression_lease_verification_requires_a_live_expiry() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("compression-lease-liveness".to_owned());
+        store.create_session(&session("compression-lease-liveness", None))?;
+        assert!(store.try_acquire_compression_lock(&session_id, "attempt-a", 60)?);
+        let mut connection = store.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        // A live lease owned by the verifying holder passes.
+        assert!(verify_compression_lease(&transaction, &session_id, "attempt-a").is_ok());
+        // A foreign holder is refused even while the lease is live.
+        assert!(verify_compression_lease(&transaction, &session_id, "attempt-b").is_err());
+        // An expired row is refused even for its own holder: the pre-commit
+        // re-verification fails closed for a transaction that outlived its
+        // lease.
+        transaction
+            .execute(
+                "UPDATE session_compression_locks SET expires_at = 0 WHERE session_id = ?1",
+                params![session_id.as_str()],
+            )
+            .storage()?;
+        assert!(verify_compression_lease(&transaction, &session_id, "attempt-a").is_err());
+        transaction.commit().storage()?;
+        Ok(())
+    }
+
+    #[test]
+    fn leased_replace_fails_closed_when_the_lease_is_lost() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("leased-cas-fail-closed".to_owned());
+        store.create_session(&session("leased-cas-fail-closed", None))?;
+        store.append_message(&session_id, &Message::user("m0"))?;
+        let snapshot = store.load_messages(&session_id)?;
+        let replacement = vec![Message::assistant("summary", None, Vec::new())];
+
+        // No lease at all: the leased commit refuses and changes nothing.
+        assert!(!store.replace_messages_compressed_if_unchanged_leased(
+            &session_id,
+            &snapshot,
+            &replacement,
+            "summary",
+            "attempt-a",
+        )?);
+        assert_eq!(store.load_messages(&session_id)?, snapshot);
+        assert_eq!(store.list_compressions(&session_id)?.len(), 0);
+
+        // A live lease owned by the committing attempt commits.
+        assert!(store.try_acquire_compression_lock(&session_id, "attempt-a", 60)?);
+        assert!(store.replace_messages_compressed_if_unchanged_leased(
+            &session_id,
+            &snapshot,
+            &replacement,
+            "summary",
+            "attempt-a",
+        )?);
+        assert_eq!(store.load_messages(&session_id)?, replacement);
+        assert_eq!(store.list_compressions(&session_id)?.len(), 1);
+
+        // An expired lease is refused even when the transcript still matches:
+        // the transaction rolls back instead of committing stale history.
+        store.append_message(&session_id, &Message::user("m1"))?;
+        let snapshot = store.load_messages(&session_id)?;
+        let replacement = vec![Message::assistant("summary-2", None, Vec::new())];
+        expire_compression_lock(&store, &session_id);
+        assert!(!store.replace_messages_compressed_if_unchanged_leased(
+            &session_id,
+            &snapshot,
+            &replacement,
+            "summary-2",
+            "attempt-a",
+        )?);
+        assert_eq!(store.load_messages(&session_id)?, snapshot);
+        assert_eq!(store.list_compressions(&session_id)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_compaction_keeps_matching_concurrent_appends_outside_coverage() -> HermesResult<()>
+    {
+        for retained_carries_prompt in [true, false] {
+            let store = StateStore::open_in_memory()?;
+            let session_id = SessionId("in-place-concurrent-append".to_owned());
+            store.create_session(&session("in-place-concurrent-append", None))?;
+            for index in 0..20 {
+                let message = if index % 2 == 0 {
+                    Message::user(format!("m{index}"))
+                } else {
+                    Message::assistant(format!("m{index}"), None, Vec::new())
+                };
+                store.append_message(&session_id, &message)?;
+            }
+            let watermark = store.active_transcript_watermark(&session_id)?;
+            // The compressor loads the transcript and this turn's own prompt
+            // joins it unpersisted; another surface appends the same text
+            // while the summary runs, after the watermark was captured.
+            let prompt = "please continue";
+            store.append_message(&session_id, &Message::user(prompt))?;
+            let appended_row_id = store.active_transcript_watermark(&session_id)?;
+
+            // The compressor's carried tail may or may not hold this turn's
+            // own prompt; the concurrent append must survive either way.
+            let retained: Vec<Message> = if retained_carries_prompt {
+                vec![Message::user(prompt)]
+            } else {
+                Vec::new()
+            };
+            let summary = vec![Message::assistant("summary", None, Vec::new())];
+
+            let holder = "in-place-attempt";
+            assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+            let outcome = store.replace_messages_in_place_compressed(
+                &session_id,
+                &summary,
+                &retained,
+                watermark,
+                holder,
+                "in-place summary",
+            )?;
+
+            let live = live_bodies(&store, &session_id);
+            // The concurrent append stays live as the transcript's tail no
+            // matter what the retained carry holds: equal text is not the
+            // same occurrence, so the carry never claims it.
+            let prompt_rows = live
+                .iter()
+                .filter(|(role, content)| *role == "user" && content == prompt)
+                .count();
+            assert_eq!(prompt_rows, if retained_carries_prompt { 2 } else { 1 });
+            assert_eq!(outcome.concurrent_tail_rows, 1);
+            assert_eq!(
+                live.first().map(|(role, _)| role.as_str()),
+                Some("assistant")
+            );
+            // The appended row is untouched, not cloned or replaced.
+            let connection = store.lock()?;
+            let appended: (i64, String) = connection
+                .query_row(
+                    "SELECT id, content FROM messages WHERE id = ?1",
+                    params![appended_row_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .storage()?;
+            drop(connection);
+            assert_eq!(appended, (appended_row_id, prompt.to_owned()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_compaction_claims_covered_rows_and_archives_the_rest() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("in-place-claims".to_owned());
+        store.create_session(&session("in-place-claims", None))?;
+        let mut persisted_tail = Vec::new();
+        for index in 0..6 {
+            let mut message = if index % 2 == 0 {
+                Message::user(format!("m{index}"))
+            } else {
+                Message::assistant(format!("m{index}"), None, Vec::new())
+            };
+            // The first row was persisted without a durable identity.
+            message.uid = (index > 0).then(|| format!("uid-{index}"));
+            store.append_message(&session_id, &message)?;
+            persisted_tail.push(message);
+        }
+        let watermark = store.active_transcript_watermark(&session_id)?;
+
+        let holder = "in-place-attempt";
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+        // The last two persisted occurrences are kept as the retained tail;
+        // the compressor rewrote the final one, and an unpersisted prompt
+        // repeats the text of the uid-less first row exactly once.
+        let mut rewritten = persisted_tail[5].clone();
+        rewritten.content = "m5 rewritten".to_owned();
+        let mut unpersisted = Message::user("m0");
+        unpersisted.uid = None;
+        let retained = vec![persisted_tail[4].clone(), rewritten, unpersisted];
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+        let outcome = store.replace_messages_in_place_compressed(
+            &session_id,
+            &summary,
+            &retained,
+            watermark,
+            holder,
+            "in-place summary",
+        )?;
+        assert_eq!(outcome.claimed_rows, 3);
+        assert_eq!(outcome.archived_rows, 3);
+        assert_eq!(outcome.inserted_rows, 1);
+        assert_eq!(outcome.concurrent_tail_rows, 0);
+        assert_eq!(
+            live_bodies(&store, &session_id),
+            vec![
+                ("assistant".to_owned(), "summary".to_owned()),
+                ("user".to_owned(), "m4".to_owned()),
+                ("assistant".to_owned(), "m5 rewritten".to_owned()),
+                ("user".to_owned(), "m0".to_owned()),
+            ]
+        );
+        // The claimed rows keep their durable identities.
+        let stored = store.load_messages(&session_id)?;
+        assert_eq!(stored[1].uid.as_deref(), Some("uid-4"));
+        assert_eq!(stored[2].uid.as_deref(), Some("uid-5"));
+        assert_eq!(
+            store.list_compressions(&session_id)?.len(),
+            1,
+            "the in-place commit records one audit row"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_unpersisted_carry_claims_nothing() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("in-place-ambiguous".to_owned());
+        store.create_session(&session("in-place-ambiguous", None))?;
+        store.append_message(&session_id, &Message::user("same text"))?;
+        store.append_message(&session_id, &Message::assistant("reply", None, Vec::new()))?;
+        store.append_message(&session_id, &Message::user("same text"))?;
+        let watermark = store.active_transcript_watermark(&session_id)?;
+        let mut carry = Message::user("same text");
+        carry.uid = None;
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+        let holder = "in-place-attempt";
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+        let outcome = store.replace_messages_in_place_compressed(
+            &session_id,
+            &summary,
+            &[carry],
+            watermark,
+            holder,
+            "in-place summary",
+        )?;
+        // Two covered rows replay the carry's text, so none is claimed and
+        // the copy is inserted instead of guessing an occurrence.
+        assert_eq!(outcome.claimed_rows, 0);
+        assert_eq!(outcome.inserted_rows, 2);
+        assert_eq!(outcome.archived_rows, 3);
+        assert_eq!(live_bodies(&store, &session_id).len(), 2);
+        assert_eq!(
+            store
+                .load_messages(&session_id)?
+                .iter()
+                .filter(|message| message.content == "same text")
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn uid_less_carry_never_claims_or_erases_a_durable_uid() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("in-place-durable-uid".to_owned());
+        store.create_session(&session("in-place-durable-uid", None))?;
+        let mut durable_only = Message::user("same");
+        durable_only.uid = Some("uid-same".to_owned());
+        store.append_message(&session_id, &durable_only)?;
+        let mut durable_reply = Message::assistant("reply", None, Vec::new());
+        durable_reply.uid = Some("uid-reply".to_owned());
+        store.append_message(&session_id, &durable_reply)?;
+        store.append_message(&session_id, &Message::user("prompt"))?;
+        let watermark = store.active_transcript_watermark(&session_id)?;
+        let row_ids: Vec<i64> = {
+            let connection = store.lock()?;
+            let mut statement = connection
+                .prepare("SELECT id FROM messages WHERE session_id = ?1 ORDER BY seq, id")
+                .storage()?;
+            statement
+                .query_map(params![session_id.as_str()], |row| row.get::<_, i64>(0))
+                .storage()?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .storage()?
+        };
+        assert_eq!(row_ids.len(), 3);
+
+        // Anonymous carries replay the text of both uid-bearing rows, one of
+        // them ahead of its own uid-bearing copy; only the uid-less prompt row
+        // may be claimed by text.
+        let retained = vec![
+            Message::user("same"),
+            Message::assistant("reply", None, Vec::new()),
+            durable_reply,
+            Message::user("prompt"),
+        ];
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+        let holder = "in-place-attempt";
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+        let outcome = store.replace_messages_in_place_compressed(
+            &session_id,
+            &summary,
+            &retained,
+            watermark,
+            holder,
+            "in-place summary",
+        )?;
+        assert_eq!(outcome.claimed_rows, 2);
+        assert_eq!(outcome.archived_rows, 1);
+        assert_eq!(outcome.inserted_rows, 3);
+
+        let live: Vec<(i64, String, Option<String>)> = {
+            let connection = store.lock()?;
+            let mut statement = connection
+                .prepare(
+                    "SELECT id, content, message_uid FROM messages \
+                     WHERE session_id = ?1 ORDER BY seq, id",
+                )
+                .storage()?;
+            statement
+                .query_map(params![session_id.as_str()], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .storage()?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .storage()?
+        };
+        let bodies: Vec<&str> = live
+            .iter()
+            .map(|(_, content, _)| content.as_str())
+            .collect();
+        assert_eq!(bodies, vec!["summary", "same", "reply", "reply", "prompt"]);
+        // The uid-bearing reply row is still the same row under its own
+        // durable identity, claimed only by its uid-bearing copy.
+        assert_eq!(
+            live[3],
+            (row_ids[1], "reply".to_owned(), Some("uid-reply".to_owned()))
+        );
+        // The uid-less prompt row is claimed in place by its carry.
+        assert_eq!(live[4], (row_ids[2], "prompt".to_owned(), None));
+        // The anonymous carries are fresh rows: neither took a uid-bearing
+        // row, and the unclaimed uid-bearing row was archived, never
+        // rewritten without its identity.
+        assert_eq!(live[1].2, None);
+        assert_eq!(live[2].2, None);
+        assert_eq!(
+            live.iter().filter(|(id, _, _)| *id == row_ids[0]).count(),
+            0
+        );
+        assert_eq!(
+            live.iter()
+                .filter(|(_, _, uid)| uid.as_deref() == Some("uid-reply"))
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_compaction_requires_the_live_lease_holder() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("in-place-lease".to_owned());
+        store.create_session(&session("in-place-lease", None))?;
+        store.append_message(&session_id, &Message::user("m0"))?;
+        let watermark = store.active_transcript_watermark(&session_id)?;
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+        let holder = "in-place-attempt";
+        let other = "other-attempt";
+
+        // No lease at all, another attempt's lease, and a released lease each
+        // refuse the commit without touching the transcript.
+        assert!(matches!(
+            store.replace_messages_in_place_compressed(
+                &session_id,
+                &summary,
+                &[],
+                watermark,
+                holder,
+                "refused"
+            ),
+            Err(HermesError::Validation(_))
+        ));
+        assert!(store.try_acquire_compression_lock(&session_id, other, 60)?);
+        assert!(matches!(
+            store.replace_messages_in_place_compressed(
+                &session_id,
+                &summary,
+                &[],
+                watermark,
+                holder,
+                "refused"
+            ),
+            Err(HermesError::Validation(_))
+        ));
+        assert!(store.release_compression_lock(&session_id, other)?);
+        assert!(matches!(
+            store.replace_messages_in_place_compressed(
+                &session_id,
+                &summary,
+                &[],
+                watermark,
+                holder,
+                "refused"
+            ),
+            Err(HermesError::Validation(_))
+        ));
+        assert_eq!(live_bodies(&store, &session_id).len(), 1);
+        assert_eq!(store.list_compressions(&session_id)?.len(), 0);
+
+        // An expired lease the holder never released is lost, never renewed.
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+        expire_compression_lock(&store, &session_id);
+        assert!(matches!(
+            store.replace_messages_in_place_compressed(
+                &session_id,
+                &summary,
+                &[],
+                watermark,
+                holder,
+                "refused"
+            ),
+            Err(HermesError::Validation(_))
+        ));
+        assert_eq!(live_bodies(&store, &session_id).len(), 1);
         Ok(())
     }
 
@@ -7021,6 +9200,489 @@ mod tests {
         }
         Ok(())
     }
+
+    fn snapshot_test_error(message: &str) -> HermesError {
+        HermesError::Storage(message.to_owned())
+    }
+
+    fn seed_snapshot_session(
+        store: &StateStore,
+        id: &str,
+        parent: Option<&str>,
+        usage: TokenUsage,
+    ) -> HermesResult<()> {
+        let id = SessionId(id.to_owned());
+        store.create_session(&SessionMetadata {
+            id: id.clone(),
+            title: format!("Snapshot fixture {id}"),
+            platform: "fixture".to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: parent.map(|parent| SessionId(parent.to_owned())),
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        })?;
+        if usage != TokenUsage::default() {
+            store.update_session_usage(&id, usage, 0)?;
+        }
+        Ok(())
+    }
+
+    type SnapshotRows = (
+        Option<SessionMetadata>,
+        Vec<SessionMetadata>,
+        Vec<SessionMetadata>,
+    );
+
+    fn read_client_snapshot(store: &StateStore) -> HermesResult<SnapshotRows> {
+        let root = store.get_session_snapshot(&SessionId("root".to_owned()))?;
+        let listed = store.list_sessions_snapshot(50, 0)?;
+        let children = store.list_child_sessions_snapshot(&SessionId("root".to_owned()))?;
+        Ok((root, listed, children))
+    }
+
+    #[test]
+    fn client_facing_reads_use_the_committed_snapshot_without_waiting_for_the_writer()
+    -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let store = std::sync::Arc::new(StateStore::open(&directory.path().join("snapshot.db"))?);
+        seed_snapshot_session(
+            &store,
+            "root",
+            None,
+            TokenUsage {
+                input_tokens: 7,
+                output_tokens: 2,
+                ..TokenUsage::default()
+            },
+        )?;
+        seed_snapshot_session(
+            &store,
+            "child",
+            Some("root"),
+            TokenUsage {
+                input_tokens: 11,
+                output_tokens: 3,
+                ..TokenUsage::default()
+            },
+        )?;
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_store = std::sync::Arc::clone(&store);
+        let holder = thread::spawn(move || -> HermesResult<()> {
+            holder_store.with_writer_locked_for_test(|_connection| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            })
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| snapshot_test_error("writer lock was not acquired"))?;
+
+        let reader_store = std::sync::Arc::clone(&store);
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let _ = read_tx.send(read_client_snapshot(&reader_store));
+        });
+        let (root, listed, children) =
+            read_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|_| snapshot_test_error("client read waited for the writer"))??;
+        let root = root.ok_or_else(|| snapshot_test_error("root row missing"))?;
+        assert_eq!(root.usage.input_tokens, 7);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id.as_str(), "root");
+        assert_eq!(listed[0].usage.input_tokens, 7);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].id.as_str(), "child");
+        assert_eq!(children[0].usage.input_tokens, 11);
+
+        release_tx
+            .send(())
+            .map_err(|_| snapshot_test_error("writer release failed"))?;
+        holder
+            .join()
+            .map_err(|_| snapshot_test_error("writer holder panicked"))??;
+        reader
+            .join()
+            .map_err(|_| snapshot_test_error("client reader panicked"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn exact_reader_waits_for_token_accounting_and_reads_committed_totals() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let store = std::sync::Arc::new(StateStore::open(&directory.path().join("exact.db"))?);
+        seed_snapshot_session(&store, "root", None, TokenUsage::default())?;
+
+        let (accounted_tx, accounted_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_store = std::sync::Arc::clone(&store);
+        let holder = thread::spawn(move || -> HermesResult<()> {
+            holder_store.with_writer_locked_for_test(|connection| -> HermesResult<()> {
+                // Model an in-flight token-accounting batch: the writer holds
+                // an uncommitted token delta while the client is answered.
+                connection
+                    .execute_batch(
+                        "BEGIN IMMEDIATE;
+                         UPDATE sessions SET input_tokens = 29, output_tokens = 7
+                         WHERE id = 'root';",
+                    )
+                    .storage()?;
+                let _ = accounted_tx.send(());
+                let _ = release_rx.recv();
+                connection.execute_batch("COMMIT;").storage()
+            })?
+        });
+        accounted_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| snapshot_test_error("token accounting did not run"))?;
+
+        // The committed snapshot cannot include the uncommitted delta.
+        let snapshot = store
+            .get_session_snapshot(&SessionId("root".to_owned()))?
+            .ok_or_else(|| snapshot_test_error("root row missing"))?;
+        assert_eq!(snapshot.usage.input_tokens, 0);
+        assert_eq!(snapshot.usage.output_tokens, 0);
+
+        let exact_store = std::sync::Arc::clone(&store);
+        let (exact_tx, exact_rx) = std::sync::mpsc::channel();
+        let exact_thread = thread::spawn(move || {
+            let _ = exact_tx.send(exact_store.get_session(&SessionId("root".to_owned())));
+        });
+        assert!(
+            exact_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "the exact reader must wait for the held writer"
+        );
+
+        release_tx
+            .send(())
+            .map_err(|_| snapshot_test_error("writer release failed"))?;
+        let exact = exact_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| snapshot_test_error("exact read did not finish"))??
+            .ok_or_else(|| snapshot_test_error("root row missing"))?;
+        assert_eq!(exact.usage.input_tokens, 29);
+        assert_eq!(exact.usage.output_tokens, 7);
+
+        holder
+            .join()
+            .map_err(|_| snapshot_test_error("writer holder panicked"))??;
+        exact_thread
+            .join()
+            .map_err(|_| snapshot_test_error("exact reader panicked"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_reader_attaches_read_only_to_the_writers_file_during_a_write() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let store = std::sync::Arc::new(StateStore::open(&directory.path().join("wal.db"))?);
+        seed_snapshot_session(
+            &store,
+            "root",
+            None,
+            TokenUsage {
+                input_tokens: 5,
+                ..TokenUsage::default()
+            },
+        )?;
+
+        let (writing_tx, writing_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_store = std::sync::Arc::clone(&store);
+        let holder = thread::spawn(move || -> HermesResult<()> {
+            holder_store.with_writer_locked_for_test(|connection| -> HermesResult<()> {
+                connection
+                    .execute_batch(
+                        "BEGIN IMMEDIATE;
+                         UPDATE sessions SET input_tokens = 41 WHERE id = 'root';",
+                    )
+                    .storage()?;
+                let _ = writing_tx.send(());
+                let _ = release_rx.recv();
+                connection.execute_batch("COMMIT;").storage()
+            })?
+        });
+        writing_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| snapshot_test_error("writer transaction did not start"))?;
+
+        let connection = store
+            .snapshot_connection()?
+            .ok_or_else(|| snapshot_test_error("snapshot reader fell back to the writer"))?;
+        let input_tokens: i64 = connection
+            .query_row(
+                "SELECT input_tokens FROM sessions WHERE id = 'root'",
+                [],
+                |row| row.get(0),
+            )
+            .storage()?;
+        assert_eq!(input_tokens, 5);
+        let query_only: i64 = connection
+            .query_row("PRAGMA query_only", [], |row| row.get(0))
+            .storage()?;
+        assert_eq!(query_only, 1);
+        assert!(connection.execute("DELETE FROM sessions", []).is_err());
+        drop(connection);
+        for _ in 0..3 {
+            let listed = store.list_sessions_snapshot(10, 0)?;
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].usage.input_tokens, 5);
+        }
+
+        release_tx
+            .send(())
+            .map_err(|_| snapshot_test_error("writer release failed"))?;
+        holder
+            .join()
+            .map_err(|_| snapshot_test_error("writer holder panicked"))??;
+        let committed = store
+            .get_session_snapshot(&SessionId("root".to_owned()))?
+            .ok_or_else(|| snapshot_test_error("root row missing"))?;
+        assert_eq!(committed.usage.input_tokens, 41);
+        Ok(())
+    }
+
+    /// Open a separate, valid Hermes database carrying the Hermes
+    /// `application_id`, so only file identity or `database_id` can tell it
+    /// apart from the store under test.
+    fn open_foreign_hermes_store(path: &Path) -> HermesResult<StateStore> {
+        let foreign = StateStore::open(path)?;
+        seed_snapshot_session(&foreign, "intruder", None, TokenUsage::default())?;
+        let application_id: i32 = foreign.with_writer_locked_for_test(|connection| {
+            connection
+                .query_row("PRAGMA application_id", [], |row| row.get(0))
+                .storage()
+        })??;
+        assert_eq!(application_id, schema::HERMES_RUST_APPLICATION_ID);
+        Ok(foreign)
+    }
+
+    #[cfg(unix)]
+    fn create_foreign_hermes_database(path: &Path) -> HermesResult<()> {
+        drop(open_foreign_hermes_store(path)?);
+        Ok(())
+    }
+
+    fn is_security_error<T>(result: &HermesResult<T>) -> bool {
+        matches!(result, Err(HermesError::Security(_)))
+    }
+
+    #[cfg(unix)]
+    fn assert_snapshot_reads_fail_closed(store: &StateStore) {
+        let root = SessionId("root".to_owned());
+        assert!(
+            is_security_error(&store.snapshot_connection()),
+            "snapshot connection must fail closed"
+        );
+        assert!(
+            is_security_error(&store.get_session_snapshot(&SessionId("intruder".to_owned()))),
+            "session snapshot must fail closed"
+        );
+        assert!(
+            is_security_error(&store.list_sessions_snapshot(10, 0)),
+            "session list snapshot must fail closed"
+        );
+        assert!(
+            is_security_error(&store.list_child_sessions_snapshot(&root)),
+            "child roster snapshot must fail closed"
+        );
+        assert!(
+            is_security_error(&store.load_messages_page_bounded_snapshot(&root, None, 0, 10, 4096)),
+            "transcript page snapshot must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_reader_fails_closed_when_the_database_file_is_replaced() -> HermesResult<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir()?;
+        let live = directory.path().join("live.db");
+        let store = StateStore::open(&live)?;
+        seed_snapshot_session(&store, "root", None, TokenUsage::default())?;
+        assert_eq!(store.list_sessions_snapshot(10, 0)?.len(), 1);
+
+        let replacement = directory.path().join("replacement.db");
+        create_foreign_hermes_database(&replacement)?;
+        let live_metadata = fs::metadata(&live)?;
+        let replacement_metadata = fs::metadata(&replacement)?;
+        assert_eq!(replacement_metadata.dev(), live_metadata.dev());
+        assert_ne!(replacement_metadata.ino(), live_metadata.ino());
+        fs::rename(&replacement, &live)?;
+
+        assert_snapshot_reads_fail_closed(&store);
+        let exact = store.list_sessions(10, 0)?;
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].id.as_str(), "root");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_reader_fails_closed_when_the_database_path_becomes_a_symlink() -> HermesResult<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let live = directory.path().join("live.db");
+        let store = StateStore::open(&live)?;
+        seed_snapshot_session(&store, "root", None, TokenUsage::default())?;
+        assert_eq!(store.list_sessions_snapshot(10, 0)?.len(), 1);
+
+        let foreign = directory.path().join("foreign.db");
+        create_foreign_hermes_database(&foreign)?;
+        let moved = directory.path().join("moved.db");
+        fs::rename(&live, &moved)?;
+        symlink(&foreign, &live)?;
+        assert_snapshot_reads_fail_closed(&store);
+
+        // A link back to the writer's own file is refused as well: the path
+        // itself must never be a symbolic link.
+        fs::remove_file(&live)?;
+        symlink(&moved, &live)?;
+        assert_snapshot_reads_fail_closed(&store);
+        Ok(())
+    }
+
+    fn pinned_database_id(store: &StateStore) -> HermesResult<String> {
+        store
+            .snapshot_target
+            .as_ref()
+            .map(|target| target.database_id.clone())
+            .ok_or_else(|| snapshot_test_error("file-backed store has no snapshot target"))
+    }
+
+    fn open_snapshot_handle(path: &Path) -> HermesResult<Connection> {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .storage()
+    }
+
+    #[test]
+    fn independent_stores_pin_one_random_database_id_per_database() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let shared = directory.path().join("shared-id.db");
+        let first = StateStore::open(&shared)?;
+        let second = StateStore::open(&shared)?;
+        let first_id = pinned_database_id(&first)?;
+        assert_eq!(first_id.len(), 64);
+        assert!(first_id.chars().all(|digit| digit.is_ascii_hexdigit()));
+        assert_eq!(pinned_database_id(&second)?, first_id);
+        let stored_id = first.with_writer_locked_for_test(|connection| {
+            schema::read_database_id(connection).storage()
+        })??;
+        assert_eq!(stored_id.as_deref(), Some(first_id.as_str()));
+
+        // The second store's snapshot reader binds to the shared database.
+        seed_snapshot_session(&first, "root", None, TokenUsage::default())?;
+        let listed = second.list_sessions_snapshot(10, 0)?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id.as_str(), "root");
+
+        drop(first);
+        drop(second);
+        assert_eq!(pinned_database_id(&StateStore::open(&shared)?)?, first_id);
+        let other = StateStore::open(&directory.path().join("other-id.db"))?;
+        assert_ne!(pinned_database_id(&other)?, first_id);
+        assert!(StateStore::open_in_memory()?.snapshot_target.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_binding_refuses_a_foreign_hermes_database_swapped_in_during_the_open()
+    -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let live = directory.path().join("live.db");
+        let store = StateStore::open(&live)?;
+        seed_snapshot_session(&store, "root", None, TokenUsage::default())?;
+        let target = store
+            .snapshot_target
+            .as_ref()
+            .ok_or_else(|| snapshot_test_error("file-backed store has no snapshot target"))?;
+        assert!(
+            target
+                .bind_snapshot_connection(open_snapshot_handle(&live)?)?
+                .is_some(),
+            "the writer's own database must bind"
+        );
+
+        // Model the rename-swap window: every path check on the live path
+        // passes, but the handle SQLite opened belongs to another valid
+        // Hermes database.
+        let foreign_path = directory.path().join("foreign.db");
+        let foreign = open_foreign_hermes_store(&foreign_path)?;
+        let handle = open_snapshot_handle(&foreign_path)?;
+        let application_id: i32 = handle
+            .query_row("PRAGMA application_id", [], |row| row.get(0))
+            .storage()?;
+        assert_eq!(application_id, schema::HERMES_RUST_APPLICATION_ID);
+        let foreign_id = schema::read_database_id(&handle)
+            .storage()?
+            .ok_or_else(|| snapshot_test_error("foreign database has no database_id"))?;
+        assert_ne!(foreign_id, target.database_id);
+        target.verify()?;
+        assert!(
+            is_security_error(&target.bind_snapshot_connection(handle)),
+            "a foreign Hermes database must fail closed"
+        );
+
+        let listed = store.list_sessions_snapshot(10, 0)?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id.as_str(), "root");
+        drop(foreign);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_binding_refuses_a_hermes_database_without_a_database_id() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let live = directory.path().join("live.db");
+        let store = StateStore::open(&live)?;
+        let target = store
+            .snapshot_target
+            .as_ref()
+            .ok_or_else(|| snapshot_test_error("file-backed store has no snapshot target"))?;
+
+        let foreign_path = directory.path().join("unidentified.db");
+        let foreign = open_foreign_hermes_store(&foreign_path)?;
+        foreign.with_writer_locked_for_test(|connection| {
+            connection
+                .execute_batch("DELETE FROM store_instance_meta;")
+                .storage()
+        })??;
+        assert!(
+            is_security_error(
+                &target.bind_snapshot_connection(open_snapshot_handle(&foreign_path)?)
+            ),
+            "a Hermes database without a database_id row must fail closed"
+        );
+
+        foreign.with_writer_locked_for_test(|connection| {
+            connection
+                .execute_batch("DROP TABLE store_instance_meta;")
+                .storage()
+        })??;
+        assert!(
+            is_security_error(
+                &target.bind_snapshot_connection(open_snapshot_handle(&foreign_path)?)
+            ),
+            "a Hermes database without an identity table must fail closed"
+        );
+        drop(foreign);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -8088,40 +10750,48 @@ mod hs18_19_tests {
     }
 }
 
+/// The SQLite WAL checksum over `bytes`, chained onto `(checksum_one,
+/// checksum_two)`, reading 8-byte words in the byte order the WAL header's
+/// magic selects.
+///
+/// This is the exact algorithm SQLite's `walChecksumBytes` applies to the
+/// 24-byte WAL header and to every frame's first 8 header bytes plus its page
+/// payload; recovery chains one running pair through the whole file and stops
+/// at the first frame whose stored pair does not match.
+fn sqlite_wal_checksum(
+    bytes: &[u8],
+    mut checksum_one: u32,
+    mut checksum_two: u32,
+    big_endian: bool,
+) -> (u32, u32) {
+    for chunk in bytes.as_chunks::<8>().0 {
+        let word = |offset: usize| {
+            [
+                chunk[offset],
+                chunk[offset + 1],
+                chunk[offset + 2],
+                chunk[offset + 3],
+            ]
+        };
+        let (value_one, value_two) = if big_endian {
+            (u32::from_be_bytes(word(0)), u32::from_be_bytes(word(4)))
+        } else {
+            (u32::from_le_bytes(word(0)), u32::from_le_bytes(word(4)))
+        };
+        checksum_one = checksum_one
+            .wrapping_add(value_one)
+            .wrapping_add(checksum_two);
+        checksum_two = checksum_two
+            .wrapping_add(value_two)
+            .wrapping_add(checksum_one);
+    }
+    (checksum_one, checksum_two)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod wal_check_tests {
     use super::*;
-
-    fn sqlite_wal_checksum(
-        bytes: &[u8],
-        mut checksum_one: u32,
-        mut checksum_two: u32,
-        big_endian: bool,
-    ) -> (u32, u32) {
-        for chunk in bytes.as_chunks::<8>().0 {
-            let word = |offset: usize| {
-                [
-                    chunk[offset],
-                    chunk[offset + 1],
-                    chunk[offset + 2],
-                    chunk[offset + 3],
-                ]
-            };
-            let (value_one, value_two) = if big_endian {
-                (u32::from_be_bytes(word(0)), u32::from_be_bytes(word(4)))
-            } else {
-                (u32::from_le_bytes(word(0)), u32::from_le_bytes(word(4)))
-            };
-            checksum_one = checksum_one
-                .wrapping_add(value_one)
-                .wrapping_add(checksum_two);
-            checksum_two = checksum_two
-                .wrapping_add(value_two)
-                .wrapping_add(checksum_one);
-        }
-        (checksum_one, checksum_two)
-    }
 
     fn corrupt_wal_page_size(wal: &mut [u8], corrupt_page_size: u16) {
         assert!(wal.len() >= 32, "WAL header is present");
@@ -8178,6 +10848,250 @@ mod wal_check_tests {
             offset += 24 + page_size;
         }
         assert!(mutated_page_one, "WAL contains a page-1 frame");
+    }
+
+    /// One frame specification for [`build_wal_bytes`].
+    struct WalFrameSpec {
+        page: u32,
+        db_size: u32,
+        payload: Vec<u8>,
+        /// Frame salts overriding the header's: a recycled trailing frame from
+        /// an older WAL generation carries the previous generation's salts.
+        salts: Option<[u32; 2]>,
+        /// Stored checksum overriding the computed chain value: a damaged
+        /// frame stores a value the running chain never produces.
+        checksum: Option<[u32; 2]>,
+    }
+
+    /// Build a WAL byte buffer the way SQLite writes one: a 32-byte header
+    /// checksummed over its first 24 bytes, then frames whose cumulative
+    /// checksums chain from the header's.
+    fn build_wal_bytes(
+        page_size: u32,
+        salts: [u32; 2],
+        big_endian: bool,
+        valid_header_checksum: bool,
+        frames: &[WalFrameSpec],
+    ) -> Vec<u8> {
+        let magic = if big_endian {
+            0x377f_0683_u32
+        } else {
+            0x377f_0682_u32
+        };
+        let mut wal = Vec::new();
+        wal.extend_from_slice(&magic.to_be_bytes());
+        wal.extend_from_slice(&3_070_000_u32.to_be_bytes());
+        wal.extend_from_slice(&page_size.to_be_bytes());
+        wal.extend_from_slice(&0_u32.to_be_bytes());
+        wal.extend_from_slice(&salts[0].to_be_bytes());
+        wal.extend_from_slice(&salts[1].to_be_bytes());
+        let (header_one, header_two) = if valid_header_checksum {
+            sqlite_wal_checksum(&wal[..24], 0, 0, big_endian)
+        } else {
+            (0xdead_beef, 0x7ead_beed)
+        };
+        wal.extend_from_slice(&header_one.to_be_bytes());
+        wal.extend_from_slice(&header_two.to_be_bytes());
+        let mut chain_one = header_one;
+        let mut chain_two = header_two;
+        for frame in frames {
+            let frame_salts = frame.salts.unwrap_or(salts);
+            let mut header = [0_u8; 24];
+            header[0..4].copy_from_slice(&frame.page.to_be_bytes());
+            header[4..8].copy_from_slice(&frame.db_size.to_be_bytes());
+            header[8..12].copy_from_slice(&frame_salts[0].to_be_bytes());
+            header[12..16].copy_from_slice(&frame_salts[1].to_be_bytes());
+            let (one, two) = sqlite_wal_checksum(&header[0..8], chain_one, chain_two, big_endian);
+            let (one, two) = sqlite_wal_checksum(&frame.payload, one, two, big_endian);
+            let [stored_one, stored_two] = frame.checksum.unwrap_or([one, two]);
+            header[16..20].copy_from_slice(&stored_one.to_be_bytes());
+            header[20..24].copy_from_slice(&stored_two.to_be_bytes());
+            wal.extend_from_slice(&header);
+            wal.extend_from_slice(&frame.payload);
+            chain_one = one;
+            chain_two = two;
+        }
+        wal
+    }
+
+    /// The page size recorded in a database file's header.
+    fn database_page_size(database: &[u8]) -> u32 {
+        match u16::from_be_bytes([database[16], database[17]]) {
+            1 => 65_536,
+            page_size => u32::from(page_size),
+        }
+    }
+
+    /// A recycled WAL whose trailing frames are stale must never quarantine:
+    /// the committed transaction the live frames carried survives the reopen.
+    #[test]
+    fn recycled_wal_with_stale_trailing_frames_is_not_quarantined() {
+        for damage in ["stale-salt", "bad-checksum"] {
+            let dir = tempfile::tempdir().unwrap();
+            let base_path = dir.path().join("base.db");
+            drop(StateStore::open(&base_path).unwrap());
+            let database = fs::read(&base_path).unwrap();
+            let page_size = database_page_size(&database);
+            let foreign_page_size: u16 = if page_size == 8192 { 4096 } else { 8192 };
+
+            // The committed transaction lives only in the donor's WAL: the
+            // copied database file never sees it, so quarantining the WAL
+            // would lose the row.
+            let donor_path = dir.path().join("donor.db");
+            fs::copy(&base_path, &donor_path).unwrap();
+            let donor = Connection::open(&donor_path).unwrap();
+            donor
+                .execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     PRAGMA wal_autocheckpoint = 0;
+                     BEGIN;
+                     CREATE TABLE recycled_probe (payload TEXT);
+                     INSERT INTO recycled_probe VALUES ('committed');
+                     COMMIT;",
+                )
+                .unwrap();
+            let committed_wal = fs::read(sidecar_path(&donor_path, "-wal")).unwrap();
+            drop(donor);
+
+            let frame_stride = 24 + page_size as usize;
+            assert!(
+                committed_wal.len() > 32 + frame_stride,
+                "donor WAL holds committed frames"
+            );
+            assert_eq!((committed_wal.len() - 32) % frame_stride, 0);
+            assert_eq!(
+                u32::from_be_bytes([
+                    committed_wal[8],
+                    committed_wal[9],
+                    committed_wal[10],
+                    committed_wal[11]
+                ]),
+                page_size,
+                "donor frames use the database page size"
+            );
+
+            // A trailing page-1 frame from an older WAL generation: it names a
+            // foreign page size and claims a commit, but its salts or its
+            // checksum belong to a chain SQLite recovery stopped reading.
+            let mut foreign_page = vec![0_u8; page_size as usize];
+            foreign_page[..16].copy_from_slice(b"SQLite format 3\0");
+            foreign_page[16..18].copy_from_slice(&foreign_page_size.to_be_bytes());
+            let mut trailing = Vec::with_capacity(24 + page_size as usize);
+            trailing.extend_from_slice(&1_u32.to_be_bytes());
+            trailing.extend_from_slice(&2_u32.to_be_bytes());
+            match damage {
+                "stale-salt" => {
+                    trailing.extend_from_slice(&0x5a5a_5a5a_u32.to_be_bytes());
+                    trailing.extend_from_slice(&0xa5a5_a5a5_u32.to_be_bytes());
+                }
+                "bad-checksum" => {
+                    trailing.extend_from_slice(&committed_wal[16..20]);
+                    trailing.extend_from_slice(&committed_wal[20..24]);
+                }
+                other => panic!("unknown damage kind: {other}"),
+            }
+            trailing.extend_from_slice(&0_u32.to_be_bytes());
+            trailing.extend_from_slice(&0_u32.to_be_bytes());
+            trailing.extend_from_slice(&foreign_page);
+
+            let db_path = dir.path().join("recycled.db");
+            fs::copy(&base_path, &db_path).unwrap();
+            let mut wal = committed_wal;
+            wal.extend_from_slice(&trailing);
+            fs::write(sidecar_path(&db_path, "-wal"), &wal).unwrap();
+
+            assert!(
+                !wal_sidecar_has_foreign_page_size(&db_path),
+                "a stale trailing frame is not evidence of corruption ({damage})"
+            );
+            let (store, quarantined) = StateStore::open_with_wal_quarantine(&db_path).unwrap();
+            assert!(
+                quarantined.is_none(),
+                "a recycled WAL must not be quarantined ({damage})"
+            );
+            assert!(store.quick_check().unwrap());
+            let recovered: String = {
+                let connection = store.lock().unwrap();
+                connection
+                    .query_row("SELECT payload FROM recycled_probe LIMIT 1", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap()
+            };
+            assert_eq!(recovered, "committed", "committed data survives ({damage})");
+        }
+    }
+
+    /// A checksum-valid committed page-1 frame with a foreign page size is
+    /// exactly the corruption the scanner hunts: it quarantines and reopens.
+    #[test]
+    fn committed_foreign_page_size_frame_is_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("foreign.db");
+        drop(StateStore::open(&db_path).unwrap());
+        let database = fs::read(&db_path).unwrap();
+        let page_size = database_page_size(&database);
+        let foreign_page_size: u16 = if page_size == 8192 { 4096 } else { 8192 };
+
+        let mut foreign_page_one = database[..page_size as usize].to_vec();
+        foreign_page_one[16..18].copy_from_slice(&foreign_page_size.to_be_bytes());
+        let wal = build_wal_bytes(
+            page_size,
+            [0x1111_1111, 0x2222_2222],
+            false,
+            true,
+            &[WalFrameSpec {
+                page: 1,
+                db_size: 1,
+                payload: foreign_page_one,
+                salts: None,
+                checksum: None,
+            }],
+        );
+        fs::write(sidecar_path(&db_path, "-wal"), &wal).unwrap();
+
+        assert!(wal_sidecar_has_foreign_page_size(&db_path));
+        let (store, quarantined) = StateStore::open_with_wal_quarantine(&db_path).unwrap();
+        assert!(
+            quarantined.is_some(),
+            "a committed foreign page-1 frame is quarantined"
+        );
+        assert!(store.quick_check().unwrap());
+    }
+
+    /// A WAL whose header checksum fails resolves no frames at all, so even a
+    /// foreign page-1 frame inside it is not evidence and is not quarantined.
+    #[test]
+    fn wal_with_invalid_header_checksum_is_not_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("header.db");
+        drop(StateStore::open(&db_path).unwrap());
+        let database = fs::read(&db_path).unwrap();
+        let page_size = database_page_size(&database);
+        let foreign_page_size: u16 = if page_size == 8192 { 4096 } else { 8192 };
+
+        let mut foreign_page_one = vec![0_u8; page_size as usize];
+        foreign_page_one[..16].copy_from_slice(b"SQLite format 3\0");
+        foreign_page_one[16..18].copy_from_slice(&foreign_page_size.to_be_bytes());
+        let wal = build_wal_bytes(
+            page_size,
+            [0x3333_3333, 0x4444_4444],
+            false,
+            false,
+            &[WalFrameSpec {
+                page: 1,
+                db_size: 1,
+                payload: foreign_page_one,
+                salts: None,
+                checksum: None,
+            }],
+        );
+        fs::write(sidecar_path(&db_path, "-wal"), &wal).unwrap();
+
+        assert!(!wal_sidecar_has_foreign_page_size(&db_path));
+        let (store, quarantined) = StateStore::open_with_wal_quarantine(&db_path).unwrap();
+        assert!(quarantined.is_none());
+        assert!(store.quick_check().unwrap());
     }
 
     #[test]
@@ -8502,7 +11416,7 @@ mod isolation_bounds_tests {
 
     const VALID_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    fn session(id: &str, parent: Option<&SessionId>) -> SessionMetadata {
+    pub(super) fn session(id: &str, parent: Option<&SessionId>) -> SessionMetadata {
         let now = OffsetDateTime::now_utc();
         SessionMetadata {
             id: SessionId(id.to_owned()),
@@ -9299,6 +12213,161 @@ mod detached_result_tests {
         assert!(store.has_detached_result("equal").unwrap());
         assert!(store.has_detached_result("newer").unwrap());
         assert_eq!(store.prune_detached_results_before(200).unwrap(), 0);
+    }
+
+    #[test]
+    fn steer_evidence_settles_once_reads_back_and_rejects_bad_ids() {
+        let store = StateStore::open_in_memory().unwrap();
+
+        assert_eq!(store.steer_evidence("7").unwrap(), None);
+        assert!(
+            store
+                .settle_steer_evidence("7", SteerEvidence::Consumed, 1_000)
+                .unwrap()
+        );
+        assert_eq!(
+            store.steer_evidence("7").unwrap(),
+            Some(SteerEvidence::Consumed)
+        );
+        // Evidence never changes once settled: a later settlement is ignored.
+        assert!(
+            !store
+                .settle_steer_evidence("7", SteerEvidence::Unknown, 1_001)
+                .unwrap()
+        );
+        assert_eq!(
+            store.steer_evidence("7").unwrap(),
+            Some(SteerEvidence::Consumed)
+        );
+        assert!(
+            store
+                .settle_steer_evidence("8", SteerEvidence::NeedsConfirmation, 1_002)
+                .unwrap()
+        );
+        assert_eq!(
+            store.steer_evidence("8").unwrap(),
+            Some(SteerEvidence::NeedsConfirmation)
+        );
+
+        let oversized = "x".repeat(257);
+        for bad in ["", "\u{0}admission", "line\nbreak", oversized.as_str()] {
+            assert!(
+                store
+                    .settle_steer_evidence(bad, SteerEvidence::Unknown, 1_003)
+                    .is_err(),
+                "admission id {bad:?} must be rejected"
+            );
+            assert!(store.steer_evidence(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn steer_evidence_survives_session_deletion_until_the_retry_horizon() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("steer-evidence.db");
+        {
+            let store = StateStore::open(&db).unwrap();
+            create_test_session(&store, "steered-session");
+            assert!(
+                store
+                    .settle_steer_evidence("41", SteerEvidence::NeedsConfirmation, 500)
+                    .unwrap()
+            );
+        }
+        {
+            let store = StateStore::open(&db).unwrap();
+            // A user delete keeps the settled evidence: a receipt for the retired
+            // admission keeps answering it.
+            assert!(
+                store
+                    .delete_session(&SessionId("steered-session".to_owned()))
+                    .unwrap()
+            );
+            assert_eq!(
+                store.steer_evidence("41").unwrap(),
+                Some(SteerEvidence::NeedsConfirmation)
+            );
+            // The retry horizon reclaim is the single statement that removes it.
+            assert_eq!(store.prune_steer_evidence_before(500).unwrap(), 0);
+            assert_eq!(store.prune_steer_evidence_before(501).unwrap(), 1);
+            assert_eq!(store.steer_evidence("41").unwrap(), None);
+            assert_eq!(store.prune_steer_evidence_before(501).unwrap(), 0);
+        }
+        // The reclaim is durable across a reopen.
+        let store = StateStore::open(&db).unwrap();
+        assert_eq!(store.steer_evidence("41").unwrap(), None);
+    }
+
+    #[test]
+    fn steer_evidence_read_fails_closed_on_unrecognized_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("steer-evidence-corrupt.db");
+        {
+            let store = StateStore::open(&db).unwrap();
+            assert!(
+                store
+                    .settle_steer_evidence("9", SteerEvidence::Unknown, 10)
+                    .unwrap()
+            );
+        }
+        let connection = Connection::open(&db).unwrap();
+        // Verify the live CHECK constraint blocks bogus states directly, then
+        // simulate a legacy/corrupted table without CHECK to verify reads fail closed.
+        assert!(
+            connection
+                .execute("UPDATE steer_evidence SET evidence = 'delivered'", [])
+                .is_err()
+        );
+        connection
+            .execute_batch(
+                "DROP TABLE steer_evidence;
+                 CREATE TABLE steer_evidence (
+                     admission_id TEXT PRIMARY KEY,
+                     evidence TEXT NOT NULL,
+                     settled_at INTEGER NOT NULL
+                 );
+                 INSERT INTO steer_evidence (admission_id, evidence, settled_at)
+                 VALUES ('9', 'delivered', 10);",
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = StateStore::open(&db).unwrap();
+        assert!(store.steer_evidence("9").is_err());
+    }
+
+    #[test]
+    fn delete_message_by_uid_removes_one_row_and_keeps_counts_honest() {
+        let store = StateStore::open_in_memory().unwrap();
+        let session_id = SessionId("uid-delete".to_owned());
+        create_test_session(&store, "uid-delete");
+        let mut steered = Message::user("correction");
+        steered.display_kind = Some("steer".to_owned());
+        steered.uid = Some("steer-row-uid".to_owned());
+        store
+            .append_message(&session_id, &Message::user("opening"))
+            .unwrap();
+        store.append_message(&session_id, &steered).unwrap();
+        assert_eq!(store.load_messages(&session_id).unwrap().len(), 2);
+
+        assert!(
+            store
+                .delete_message_by_uid(&session_id, "steer-row-uid")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_message_by_uid(&session_id, "steer-row-uid")
+                .unwrap()
+        );
+        let remaining = store.load_messages(&session_id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].content, "opening");
+        assert_eq!(store.search_sessions("correction", 10).unwrap().len(), 0);
+        assert_eq!(store.search_sessions("opening", 10).unwrap().len(), 1);
+        let stored = store.get_session(&session_id).unwrap().unwrap();
+        assert_eq!(stored.message_count, 1);
+        assert!(store.delete_message_by_uid(&session_id, "").is_err());
     }
 
     fn create_test_session(store: &StateStore, id: &str) {

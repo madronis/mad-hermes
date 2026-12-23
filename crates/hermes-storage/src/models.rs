@@ -235,3 +235,45 @@ pub struct CompressionRecord {
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
+
+/// The delivery evidence a settled queued-correction transfer carries.
+///
+/// A transfer that reached a running turn and then ended interrupted settles
+/// with the finest evidence known: `consumed` when a response came back from a
+/// request carrying it, `needs_confirmation` when it was sent and none came
+/// back, and `unknown` when the delivery could not be confirmed at all. The
+/// evidence never changes an outcome; it only answers what a receipt may tell
+/// the caller that queued the correction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerEvidence {
+    /// A response came back from a request carrying the correction.
+    Consumed,
+    /// The correction was sent and no response came back before the turn ended.
+    NeedsConfirmation,
+    /// The delivery could not be confirmed.
+    Unknown,
+}
+
+impl SteerEvidence {
+    /// The canonical stored spelling of this evidence.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Consumed => "consumed",
+            Self::NeedsConfirmation => "needs_confirmation",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse the canonical stored spelling, rejecting every other value.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "consumed" => Some(Self::Consumed),
+            "needs_confirmation" => Some(Self::NeedsConfirmation),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}

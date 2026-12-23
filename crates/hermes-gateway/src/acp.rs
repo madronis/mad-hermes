@@ -14,6 +14,7 @@ use std::time::Duration;
 use hermes_agent::AIAgent;
 use hermes_core::{AgentEvent, HermesError, HermesResult, SecretScope, SessionId};
 use hermes_security::Redactor;
+use hermes_storage::StateStore;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -67,6 +68,9 @@ const ACP_SESSION_CLEANUP_SLOT_WAIT: Duration = Duration::from_millis(250);
 /// `session/update` notifications carrying `agent_message_chunk` updates. Invalid JSON receives
 /// a JSON-RPC parse-error response, and EOF closes the transport cleanly.
 ///
+/// Every prompt turn holds behind the session's in-flight compression lease in
+/// `store`, which must be the state store `agent` persists its sessions to.
+///
 /// # Errors
 ///
 /// Returns an error when the underlying reader or writer fails.
@@ -74,12 +78,16 @@ pub async fn serve_acp_io<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     reader: R,
     writer: W,
     agent: Arc<AIAgent>,
+    store: Arc<StateStore>,
 ) -> HermesResult<()> {
-    serve_acp_io_with_secrets(reader, writer, agent, None).await
+    serve_acp_io_with_secrets(reader, writer, agent, store, None).await
 }
 
 /// Serve Agent Client Protocol JSON-RPC over arbitrary asynchronous I/O with an
 /// explicit [`SecretScope`] used to scrub configured secrets from error frames.
+///
+/// Every prompt turn holds behind the session's in-flight compression lease in
+/// `store`, which must be the state store `agent` persists its sessions to.
 ///
 /// # Errors
 ///
@@ -88,9 +96,16 @@ pub async fn serve_acp_io_with_secrets<R: AsyncBufRead + Unpin, W: AsyncWrite + 
     reader: R,
     writer: W,
     agent: Arc<AIAgent>,
+    store: Arc<StateStore>,
     secrets: Option<Arc<SecretScope>>,
 ) -> HermesResult<()> {
-    serve_acp_io_inner(reader, writer, agent, secrets).await
+    serve_acp_io_inner(reader, writer, agent, acp_turn_controls(store), secrets).await
+}
+
+/// The turn registry a production ACP connection admits prompt turns through:
+/// fresh turns hold behind the session's in-flight compression lease in `store`.
+fn acp_turn_controls(store: Arc<StateStore>) -> Arc<TurnControls> {
+    Arc::new(TurnControls::with_store_compression_hold(store))
 }
 
 /// Internal transport entry point which allows a deterministic test agent.
@@ -100,13 +115,21 @@ pub(crate) async fn serve_acp_io_with_agent<R: AsyncBufRead + Unpin, W: AsyncWri
     writer: W,
     agent: Arc<dyn GatewayAgent>,
 ) -> HermesResult<()> {
-    serve_acp_io_inner(reader, writer, agent, None).await
+    serve_acp_io_inner(
+        reader,
+        writer,
+        agent,
+        Arc::new(TurnControls::default()),
+        None,
+    )
+    .await
 }
 
 async fn serve_acp_io_inner<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     mut reader: R,
     writer: W,
     agent: Arc<dyn GatewayAgent>,
+    controls: Arc<TurnControls>,
     secrets: Option<Arc<SecretScope>>,
 ) -> HermesResult<()> {
     let mut line_buf = Vec::new();
@@ -115,7 +138,6 @@ async fn serve_acp_io_inner<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     let sessions = Arc::new(Mutex::new(HashSet::<SessionId>::new()));
     let pending_sessions: PendingSessions = Arc::new(Mutex::new(HashSet::new()));
     let active_sessions: ActiveSessions = Arc::new(Mutex::new(HashMap::new()));
-    let controls = Arc::new(TurnControls::default());
     let control_slots: ControlSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
     let cancel_slots: CancelSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
     let mut tasks = JoinSet::new();
@@ -2534,6 +2556,15 @@ mod tests {
     use super::*;
     use crate::server::{EventSender, TurnOutput};
 
+    #[test]
+    fn production_acp_turn_controls_arm_the_compression_hold() {
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let controls = acp_turn_controls(Arc::clone(&store));
+        assert!(controls.compression_hold_gate().is_some());
+        // The gate reads the very store the ACP agent persists to.
+        assert_eq!(Arc::strong_count(&store), 2);
+    }
+
     #[derive(Clone, Copy)]
     enum ModelFailure {
         Validation,
@@ -3759,6 +3790,7 @@ mod tests {
             BufReader::new(s_read),
             s_write,
             agent,
+            Arc::new(TurnControls::default()),
             None,
         ));
 
@@ -4356,6 +4388,7 @@ mod tests {
             BufReader::new(s_read),
             s_write,
             agent,
+            Arc::new(TurnControls::default()),
             None,
         ));
 
@@ -4405,6 +4438,7 @@ mod tests {
             BufReader::new(s_read),
             s_write,
             agent,
+            Arc::new(TurnControls::default()),
             None,
         ));
 
@@ -4501,6 +4535,7 @@ mod tests {
             BufReader::new(s_read),
             s_write,
             Arc::new(agent),
+            Arc::new(TurnControls::default()),
             Some(Arc::new(scope)),
         ));
 

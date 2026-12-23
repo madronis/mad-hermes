@@ -753,10 +753,20 @@ impl AppState {
                 self.is_busy = false;
                 self.reset_streaming();
                 self.set_status("error", error.clone());
+                let (error_line, guidance) = split_turn_failed_guidance(&error);
                 self.push_transcript(TranscriptEntry::SystemNotice {
                     level: "error".to_owned(),
-                    message: error,
+                    message: error_line,
                 });
+                // Guidance the agent appended to the failure (retry advice,
+                // verify-effects advice, or a steered correction's delivery
+                // evidence) reads as its own warning line, never as more error.
+                for line in guidance {
+                    self.push_transcript(TranscriptEntry::SystemNotice {
+                        level: "warn".to_owned(),
+                        message: line,
+                    });
+                }
             }
         }
     }
@@ -1552,6 +1562,24 @@ fn push_bounded<T>(items: &mut Vec<T>, item: T, max: usize) {
     items.push(item);
 }
 
+/// Split a failed turn's message into its error line and appended guidance.
+///
+/// The agent formats a failed turn as the redacted error followed by zero or
+/// more guidance lines (retry advice, verify-effects advice, or a steered
+/// correction's delivery evidence); every line after the first is guidance,
+/// not error, so the transcript reads it as its own warning entry.
+fn split_turn_failed_guidance(message: &str) -> (String, Vec<String>) {
+    let mut lines = message.split('\n');
+    let Some(first) = lines.next() else {
+        return (String::new(), Vec::new());
+    };
+    let guidance = lines
+        .map(str::to_owned)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    (first.to_owned(), guidance)
+}
+
 fn append_bounded_str(buffer: &mut String, delta: &str, max_bytes: usize) {
     let remaining = max_bytes.saturating_sub(buffer.len());
     if remaining == 0 {
@@ -1694,6 +1722,70 @@ mod tests {
         state.apply_agent_event(AgentEvent::TextDelta {
             delta: delta.to_owned(),
         });
+    }
+
+    #[test]
+    fn turn_failed_renders_appended_guidance_as_warning_entries() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        state.apply_agent_event(AgentEvent::TurnFailed {
+            session_id: state.session_id.clone(),
+            error: "provider timeout\nQueued correction steered into a turn that stopped. \
+                    Sent to the model but unanswered; do not resend. Check what changed first."
+                .to_owned(),
+        });
+
+        assert!(!state.is_busy);
+        let notices: Vec<(String, String)> = state
+            .transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::SystemNotice { level, message } => {
+                    Some((level.clone(), message.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            vec![
+                ("error".to_owned(), "provider timeout".to_owned(),),
+                (
+                    "warn".to_owned(),
+                    "Queued correction steered into a turn that stopped. Sent to the model \
+                     but unanswered; do not resend. Check what changed first."
+                        .to_owned(),
+                ),
+            ],
+            "the error and the steered correction's evidence read as separate entries"
+        );
+    }
+
+    #[test]
+    fn turn_failed_single_line_message_stays_one_error_entry() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+
+        state.apply_agent_event(AgentEvent::TurnFailed {
+            session_id: state.session_id.clone(),
+            error: "provider timeout".to_owned(),
+        });
+
+        let notices: Vec<(String, String)> = state
+            .transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::SystemNotice { level, message } => {
+                    Some((level.clone(), message.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            vec![("error".to_owned(), "provider timeout".to_owned())]
+        );
     }
 
     #[test]

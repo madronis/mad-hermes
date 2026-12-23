@@ -410,7 +410,7 @@ impl Drop for IndexFileGuard {
 
 /// Return the exact `O_NOFOLLOW` value for the target Unix ABI.
 #[cfg(unix)]
-const fn unix_o_nofollow() -> i32 {
+pub(crate) const fn unix_o_nofollow() -> i32 {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",

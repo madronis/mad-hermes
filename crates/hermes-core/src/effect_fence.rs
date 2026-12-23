@@ -989,9 +989,12 @@ impl EffectFence {
     /// The session's live fence is then recomputed from every cached record on
     /// that session, so the caller's in-memory view also carries the operations
     /// another instance merged into the durable record, and an operation this
-    /// run resolved never drops a fence another record still holds.  When the
-    /// record previously lived on another session, that prior session's live
-    /// fence is rebuilt too, so it never keeps an operation whose record moved.
+    /// run resolved never drops a fence another record still holds.  The
+    /// returned operations are taken from the post-merge durable record, so a
+    /// caller's verdict also carries the operations another instance merged
+    /// during this call.  When the record previously lived on another session,
+    /// that prior session's live fence is rebuilt too, so it never keeps an
+    /// operation whose record moved.
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub fn reconcile<F>(
         &mut self,
@@ -1099,23 +1102,52 @@ impl EffectFence {
             );
         }
         if operations.is_empty() {
-            return Ok(Vec::new());
+            // A purely in-memory store has nothing durable to consult.
+            if self.home.is_none() {
+                return Ok(Vec::new());
+            }
+            // No local operation was found, but a sibling instance may have
+            // persisted one after this record was read.  Re-read the durable
+            // record under its lock before concluding that nothing is fenced;
+            // the locked read never creates a record that does not exist.
+            let Some(mut stored) = self.refresh_durable_record(subagent_id)? else {
+                return Ok(Vec::new());
+            };
+            if !stored.owner.is_empty() && stored.owner != owner {
+                return Err(HermesError::Conflict(
+                    "saved effect fence belongs to a different parent".to_owned(),
+                ));
+            }
+            // An older record can omit its session.  Bind the cached copy to
+            // the session being rebuilt so the live fence and the returned
+            // operations cannot disagree about where the fence applies.
+            if stored.session_id.is_empty() {
+                session_id.clone_into(&mut stored.session_id);
+            }
+            let target_session = stored.session_id.clone();
+            if !self.records.contains_key(subagent_id)
+                && self.records.len() >= MAX_TRACKED_SUBAGENTS
+            {
+                return Err(HermesError::Security(format!(
+                    "effect fence tracks more than {MAX_TRACKED_SUBAGENTS} subagents"
+                )));
+            }
+            // Cache the sibling's record before rebuilding: the live session
+            // fence is recomputed from every cached record on that session.
+            self.records.insert(subagent_id.to_owned(), stored.clone());
+            self.rebuild_session_fence(&target_session)?;
+            return Ok(fenced_operations(&stored.ops));
         }
         let prior_session = record.session_id.clone();
         owner.clone_into(&mut record.owner);
         subagent_id.clone_into(&mut record.subagent_id);
         session_id.clone_into(&mut record.session_id);
         record.ops = operations.into_values().collect();
+        // `store_record` returns the post-merge durable record: another
+        // instance may have added an operation after this record was loaded.
+        // The verdict is derived from that merged set, never from the local
+        // map alone, so a sibling's unresolved operation always fences.
         let stored = self.store_record(record)?;
-        // The stored record is the post-merge view read back under the record
-        // lock, so the returned fence reflects verdicts another instance
-        // merged, proved, or approved in the meantime.
-        let fenced: Vec<FencedOperation> = stored
-            .ops
-            .iter()
-            .filter(|operation| operation.status.blocks_replay())
-            .cloned()
-            .collect();
         let target_session = if stored.session_id.is_empty() {
             session_id
         } else {
@@ -1127,7 +1159,7 @@ impl EffectFence {
             // live fence so it never keeps an operation whose record moved.
             self.rebuild_session_fence(&prior_session)?;
         }
-        Ok(fenced)
+        Ok(fenced_operations(&stored.ops))
     }
 
     /// Release only this unresolved attempt on the current session segment.
@@ -1417,6 +1449,40 @@ impl EffectFence {
         Ok(stored)
     }
 
+    /// Re-read one durable record under its exclusive lock without writing.
+    ///
+    /// Returns the record only when an operation is already on disk.  No
+    /// record directory, lock file, or record file is created for a subagent
+    /// that has no durable state, so a refresh can prove absence without
+    /// materializing it.  The read takes the same per-record lock a writer
+    /// holds, so a concurrent merge is either fully visible here or not
+    /// visible at all, never half-written.
+    fn refresh_durable_record(
+        &mut self,
+        subagent_id: &str,
+    ) -> HermesResult<Option<EffectFenceRecord>> {
+        let Some(home) = self.home.clone() else {
+            return Ok(None);
+        };
+        let path = record_path(&home, subagent_id);
+        // Check before locking: creating the lock and its parent directory for
+        // a record that does not exist would itself write durable state.  A
+        // record written after this check is concurrent with this reconciliation
+        // and is picked up by the next one.
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        let lock = acquire_record_lock(&path)?;
+        let stored = load_record(&home, subagent_id)?;
+        drop(lock);
+        if stored.ops.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(stored))
+    }
+
     /// Recompute one session's live fence from every cached record on it.
     ///
     /// Records are per subagent while the live fence is per session, and two
@@ -1493,6 +1559,22 @@ fn digest_matches(operation: &FencedOperation, digest: &str) -> bool {
     }
 }
 
+/// Blocking operations from one stored record, normalized and sorted by
+/// identity so a resume verdict never depends on merge order.
+fn fenced_operations(operations: &[FencedOperation]) -> Vec<FencedOperation> {
+    let mut fenced: Vec<FencedOperation> = operations
+        .iter()
+        .map(|operation| {
+            let mut operation = operation.clone();
+            operation.normalize_legacy_wildcard();
+            operation
+        })
+        .filter(|operation| operation.status.blocks_replay())
+        .collect();
+    fenced.sort_by_key(|operation| operation.operation.clone());
+    fenced
+}
+
 fn normalize_readback(status: FenceStatus) -> FenceStatus {
     match status {
         FenceStatus::Absent | FenceStatus::Present => status,
@@ -1531,6 +1613,8 @@ fn load_record(home: &Path, subagent_id: &str) -> HermesResult<EffectFenceRecord
 /// downgraded by this instance's stale in-memory copy: a persisted
 /// [`FenceStatus::Approved`] release is terminal, and a persisted
 /// [`FenceStatus::Present`] proof is only released by an explicit approval.
+/// The returned record is the post-merge value that was written, so a caller's
+/// verdict can include operations added by another instance during this call.
 /// Ownership conflicts fail closed.
 fn store_record_locked(home: &Path, record: &EffectFenceRecord) -> HermesResult<EffectFenceRecord> {
     let path = record_path(home, &record.subagent_id);
@@ -2648,6 +2732,89 @@ mod tests {
                     |_, _| { FenceStatus::Unresolved }
                 )
                 .is_err()
+        );
+    }
+
+    /// Cache the empty view of a record this store read before a sibling
+    /// persisted an operation for the same subagent.
+    fn cache_empty_record(
+        fence: &mut EffectFence,
+        subagent_id: &str,
+        owner: &str,
+        session_id: &str,
+    ) {
+        fence.records.insert(
+            subagent_id.to_owned(),
+            EffectFenceRecord {
+                owner: owner.to_owned(),
+                subagent_id: subagent_id.to_owned(),
+                session_id: session_id.to_owned(),
+                ops: Vec::new(),
+            },
+        );
+    }
+
+    #[test]
+    fn an_empty_reconcile_reads_a_sibling_record_and_refuses_resume() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = EffectFence::with_home(home.path());
+
+        // With no operation on either side, the refresh must not materialize
+        // the record directory, a lock file, or an empty record file.
+        cache_empty_record(&mut store, "sa-quiet", "parent", "child");
+        let quiet = store
+            .reconcile("sa-quiet", "parent", "child", &[], |_, _| {
+                FenceStatus::Unresolved
+            })
+            .unwrap();
+        assert_eq!(quiet, Vec::new());
+        let quiet_path = record_path(home.path(), "sa-quiet");
+        assert!(!quiet_path.exists());
+        assert!(!quiet_path.with_extension("json.lock").exists());
+        assert!(!home.path().join("subagents").exists());
+
+        // A sibling sharing the profile home persists an unresolved operation.
+        let mut sibling_store = EffectFence::with_home(home.path());
+        let sibling = sibling_store
+            .reconcile(
+                "sa-shared",
+                "parent",
+                "child",
+                &remote_history("T-SIBLING"),
+                |_, _| FenceStatus::Unresolved,
+            )
+            .unwrap();
+        assert_eq!(sibling.len(), 1);
+        assert_eq!(sibling[0].status, FenceStatus::Unresolved);
+
+        // This store still holds the empty view it read before that write
+        // landed; only a fresh locked read can see the durable operation.
+        cache_empty_record(&mut store, "sa-shared", "parent", "child");
+        let fenced = store
+            .reconcile("sa-shared", "parent", "child", &[], |_, _| {
+                FenceStatus::Unresolved
+            })
+            .unwrap();
+        assert_eq!(fenced, sibling);
+
+        // A resume policy that refuses whenever reconciliation reports a fence
+        // resumes only when this list is empty.
+        let resume = fenced.is_empty();
+        assert!(
+            !resume,
+            "the sibling's unresolved operation must refuse the resume"
+        );
+        assert!(fenced.iter().any(|operation| {
+            operation.operation == sibling[0].operation
+                && operation.tool == "remote_submit"
+                && operation.status == FenceStatus::Unresolved
+        }));
+        assert!(store.has_fence("child"));
+        assert!(
+            store
+                .refusal(Some("child"), "remote_submit", &ticket("T-SIBLING"))
+                .unwrap()
+                .is_some()
         );
     }
 

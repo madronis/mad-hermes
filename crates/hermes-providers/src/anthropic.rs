@@ -28,7 +28,7 @@ use crate::prompt_caching::{
 use crate::reasoning::is_signed_thinking_block;
 use crate::types::{
     ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, ProviderCompletion,
-    ProviderError, StreamChunk, ToolChoice,
+    ProviderError, StreamChunk, ToolChoice, has_stream_usage_counts,
 };
 use crate::{
     MAX_PENDING_TOOL_CALLS, MAX_SSE_ACCUMULATED_BYTES, MAX_SSE_BUFFER_BYTES,
@@ -1537,6 +1537,8 @@ struct AnthropicStreamState {
     blocks: BTreeMap<u64, BlockState>,
     metadata: CompletionMetadata,
     usage: TokenUsage,
+    /// Last cumulative usage report already handed to the stream consumer.
+    last_emitted_usage: TokenUsage,
     finish_reason: Option<String>,
     model: Option<String>,
     stopped: bool,
@@ -1613,69 +1615,105 @@ async fn parse_stream_with_limits_metadata(
         timing,
         budget: StreamBudget::new(MAX_SSE_ACCUMULATED_BYTES, MAX_PENDING_TOOL_CALLS),
     };
-    while let Some(item) =
-        next_sse_chunk_with_limits(&mut bytes, PROVIDER_STREAM_IDLE_TIMEOUT, stream_deadline)
-            .await?
-    {
-        let incoming = item.map_err(|error| {
-            transport_error(
-                &format!("Anthropic stream failed: {}", error.without_url()),
-                credential,
-            )
-        })?;
-        if !incoming.is_empty() {
-            timing.first_chunk();
-        }
-        if buffer
-            .len()
-            .saturating_sub(cursor)
-            .saturating_add(incoming.len())
-            > MAX_SSE_BUFFER_BYTES
+    // The parse loop runs inside one block so an interrupted read can still
+    // hand the last cumulative usage report to the stream consumer before the
+    // error propagates. A stream that reported metered usage is billable even
+    // when it never reaches a clean terminal event.
+    let outcome: Result<(), ProviderError> = async {
+        while let Some(item) =
+            next_sse_chunk_with_limits(&mut bytes, PROVIDER_STREAM_IDLE_TIMEOUT, stream_deadline)
+                .await?
         {
-            return Err(sse_buffer_limit_error());
-        }
-        buffer.extend_from_slice(&incoming);
-        while let Some(relative) = buffer[cursor..].iter().position(|byte| *byte == b'\n') {
-            let line_end = cursor + relative;
-            let mut slice = &buffer[cursor..line_end];
-            cursor = line_end + 1;
-            charge_sse_line(&mut line_count, max_lines)?;
-            if slice.last() == Some(&b'\r') {
-                slice = &slice[..slice.len() - 1];
-            }
-            let line = std::str::from_utf8(slice).map_err(|error| {
-                protocol_error(
-                    format!("Anthropic stream was not UTF-8: {error}"),
+            let incoming = item.map_err(|error| {
+                transport_error(
+                    &format!("Anthropic stream failed: {}", error.without_url()),
                     credential,
                 )
             })?;
-            handle_stream_line(line, &mut state, &mut context).await?;
+            if !incoming.is_empty() {
+                timing.first_chunk();
+            }
+            if buffer
+                .len()
+                .saturating_sub(cursor)
+                .saturating_add(incoming.len())
+                > MAX_SSE_BUFFER_BYTES
+            {
+                return Err(sse_buffer_limit_error());
+            }
+            buffer.extend_from_slice(&incoming);
+            while let Some(relative) = buffer[cursor..].iter().position(|byte| *byte == b'\n') {
+                let line_end = cursor + relative;
+                let mut slice = &buffer[cursor..line_end];
+                cursor = line_end + 1;
+                charge_sse_line(&mut line_count, max_lines)?;
+                if slice.last() == Some(&b'\r') {
+                    slice = &slice[..slice.len() - 1];
+                }
+                let line = std::str::from_utf8(slice).map_err(|error| {
+                    protocol_error(
+                        format!("Anthropic stream was not UTF-8: {error}"),
+                        credential,
+                    )
+                })?;
+                handle_stream_line(line, &mut state, &mut context).await?;
+                if state.stopped {
+                    break;
+                }
+            }
+            if cursor > 0 {
+                if cursor == buffer.len() {
+                    buffer.clear();
+                } else {
+                    buffer.drain(..cursor);
+                }
+                cursor = 0;
+            }
             if state.stopped {
                 break;
             }
         }
-        if cursor > 0 {
-            if cursor == buffer.len() {
-                buffer.clear();
-            } else {
-                buffer.drain(..cursor);
-            }
-            cursor = 0;
+        if !state.stopped && !buffer[cursor..].is_empty() {
+            charge_sse_line(&mut line_count, max_lines)?;
+            handle_trailing_line(&buffer[cursor..], &context)?;
         }
-        if state.stopped {
-            break;
+        if !state.saw_terminal_event {
+            return Err(ProviderError::Protocol(
+                "provider SSE stream ended unexpectedly before terminal event".to_owned(),
+            ));
         }
+        Ok(())
     }
-    if !state.stopped && !buffer[cursor..].is_empty() {
-        charge_sse_line(&mut line_count, max_lines)?;
-        handle_trailing_line(&buffer[cursor..], &context)?;
-    }
-    if !state.saw_terminal_event {
-        return Err(ProviderError::Protocol(
-            "provider SSE stream ended unexpectedly before terminal event".to_owned(),
-        ));
+    .await;
+    if let Err(error) = outcome {
+        emit_interrupted_usage(stream_tx.as_ref(), &state).await;
+        return Err(error);
     }
     finish_stream(default_model, state, stream_tx.as_ref(), timing).await
+}
+
+/// Hand a stream's last cumulative usage report to its consumer.
+///
+/// Used when the stream ends without a clean terminal event (read failure,
+/// stall, cancellation, or a truncated frame): the report already parsed must
+/// not vanish with the error.
+async fn emit_interrupted_usage(sender: Option<&ChunkSender>, state: &AnthropicStreamState) {
+    if has_stream_usage_counts(&state.usage) && state.usage != state.last_emitted_usage {
+        let _ = send_stream_chunk(sender, StreamChunk::Usage(state.usage)).await;
+    }
+}
+
+/// Forward a newly observed cumulative usage report exactly once.
+async fn emit_stream_usage(
+    sender: Option<&ChunkSender>,
+    usage: TokenUsage,
+    last_emitted: &mut TokenUsage,
+) -> Result<(), ProviderError> {
+    if has_stream_usage_counts(&usage) && usage != *last_emitted {
+        send_stream_chunk(sender, StreamChunk::Usage(usage)).await?;
+        *last_emitted = usage;
+    }
+    Ok(())
 }
 
 async fn handle_stream_line(
@@ -1719,6 +1757,10 @@ async fn handle_stream_event(
             }
             if let Some(initial) = event.pointer("/message/usage") {
                 state.usage = merge_usage(state.usage, parse_anthropic_usage(Some(initial)));
+                // Hold the report on the stream at once: a later read failure
+                // must not drop tokens the provider already billed.
+                let usage = state.usage;
+                emit_stream_usage(context.sender, usage, &mut state.last_emitted_usage).await?;
             }
             if let Some(reason) = event
                 .pointer("/message/stop_reason")
@@ -1736,6 +1778,8 @@ async fn handle_stream_event(
         Some("message_delta") => {
             if let Some(update) = event.get("usage") {
                 state.usage = merge_usage(state.usage, parse_anthropic_usage(Some(update)));
+                let usage = state.usage;
+                emit_stream_usage(context.sender, usage, &mut state.last_emitted_usage).await?;
             }
             if let Some(reason) = event.pointer("/delta/stop_reason").and_then(Value::as_str) {
                 state.saw_terminal_event = true;
@@ -3209,6 +3253,64 @@ mod tests {
                 }
             }
             assert_eq!(done.as_deref(), Some(stop_reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_reports_cumulative_usage_before_any_later_read() {
+        let events = [
+            json!({"type": "message_start", "message": {"model": "claude-usage", "usage": {"input_tokens": 9}}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}),
+            json!({"type": "message_stop"}),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let response = parse_sse_events(&events, Some(tx)).await.unwrap();
+        assert_eq!(response.usage.input_tokens, 9);
+        assert_eq!(response.usage.output_tokens, 5);
+        let mut seen = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            if let StreamChunk::Usage(usage) = chunk {
+                seen.push((usage.input_tokens, usage.output_tokens));
+            }
+        }
+        // The report is handed over as soon as it is parsed, cumulatively.
+        assert_eq!(seen, vec![(9, 0), (9, 5)]);
+    }
+
+    #[tokio::test]
+    async fn interrupted_stream_still_reports_its_metered_usage() {
+        // The stream is cut before any terminal event; the metered report that
+        // did arrive must still reach the caller instead of vanishing.
+        let events = [json!({
+            "type": "message_start",
+            "message": {"model": "claude-cut", "usage": {"input_tokens": 21, "output_tokens": 2}}
+        })];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let error = parse_sse_events(&events, Some(tx)).await.unwrap_err();
+        assert!(matches!(&error, ProviderError::Protocol(_)), "{error}");
+        let mut reported = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            if let StreamChunk::Usage(usage) = chunk {
+                reported.push((usage.input_tokens, usage.output_tokens));
+            }
+        }
+        assert_eq!(reported, vec![(21, 2)]);
+    }
+
+    #[tokio::test]
+    async fn unmetered_stream_failure_reports_no_usage() {
+        let events = [json!({
+            "type": "message_start",
+            "message": {"model": "claude-empty", "usage": {}}
+        })];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let error = parse_sse_events(&events, Some(tx)).await.unwrap_err();
+        assert!(matches!(&error, ProviderError::Protocol(_)), "{error}");
+        while let Ok(chunk) = rx.try_recv() {
+            assert!(
+                !matches!(chunk, StreamChunk::Usage(_)),
+                "an unmetered stream must not report usage"
+            );
         }
     }
 

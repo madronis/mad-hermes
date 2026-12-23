@@ -1,6 +1,6 @@
 //! OpenAI-compatible HTTP, JSON-RPC WebSocket, and signed webhook servers.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::io::{Read as _, Write as _};
@@ -23,6 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt, stream};
+use hermes_agent::turn_policy::{SteerEvidence, SteerEvidenceLedger};
 use hermes_agent::{
     AIAgent, ApprovalHandler, ApprovalRequest, CheckpointDiff, CheckpointInfo, TurnTraceGuard,
     current_turn_trace, scope_turn_trace,
@@ -1764,15 +1765,99 @@ const MAX_COMPLETED_SESSION_TURNS: usize = 256;
 /// Maximum bytes of one completed turn answer retained for reconnect replay.
 const MAX_SESSION_TURN_RESULT_BYTES: usize = 256 * 1024;
 
+/// Why a session-owned turn stopped, kept apart from message content.
+///
+/// Stop metadata explains an outcome; it is never conversation input and must
+/// never be replayed as the next user message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TurnStopReason {
+    /// The turn returned a normal answer.
+    Completed,
+    /// The turn was cancelled before it returned an answer.
+    Interrupted,
+    /// The turn failed; the text is a sanitized diagnostic, not user input.
+    Failed {
+        /// Sanitized failure text shown as status, never used as a prompt.
+        message: String,
+    },
+}
+
+impl TurnStopReason {
+    /// Return the wire status for this outcome.
+    pub(crate) fn status(&self) -> &'static str {
+        match self {
+            Self::Completed => "complete",
+            Self::Interrupted => "interrupted",
+            Self::Failed { .. } => "error",
+        }
+    }
+
+    /// Return the subscription status for this outcome.
+    ///
+    /// This preserves the existing completed/error vocabulary while naming an
+    /// interruption explicitly instead of reporting it as a failure.
+    pub(crate) fn subscribe_status(&self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::Failed { .. } => "error",
+        }
+    }
+
+    /// Return whether the turn was cancelled.
+    #[cfg(test)]
+    pub(crate) const fn is_interrupted(&self) -> bool {
+        matches!(self, Self::Interrupted)
+    }
+
+    /// Return the sanitized failure text, if the turn failed.
+    pub(crate) fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Failed { message } => Some(message),
+            Self::Completed | Self::Interrupted => None,
+        }
+    }
+
+    /// Stop metadata is never user input.
+    pub(crate) const fn is_user_input() -> bool {
+        false
+    }
+
+    /// Return the answer text a client may replay as its next prompt.
+    ///
+    /// Only a completed turn's non-empty answer qualifies; an interrupted turn
+    /// has no answer and a failed turn's diagnostic must not become a prompt.
+    pub(crate) fn replay_prompt<'a>(&self, content: &'a str) -> Option<&'a str> {
+        (matches!(self, Self::Completed) && !content.trim().is_empty()).then_some(content)
+    }
+}
+
 /// Final outcome retained for one session-owned turn.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SessionTurnCompleted {
     pub(crate) turn_id: String,
     pub(crate) content: String,
     pub(crate) usage: TokenUsage,
-    pub(crate) error: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) interrupted: bool,
+    /// Typed reason this turn stopped; never injected or replayed as a prompt.
+    pub(crate) stop: TurnStopReason,
+    /// Per-admission delivery evidence of queued corrections the turn held.
+    /// Absent when the turn held none, so existing clients are unchanged.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) steer_evidence: BTreeMap<u64, SteerEvidence>,
+}
+
+impl SessionTurnCompleted {
+    /// Return the only text this turn may offer as the next user prompt.
+    ///
+    /// The gateway records why it stopped, not what the user typed; only the
+    /// local input queue holds follow-up text.
+    pub(crate) fn next_user_prompt(&self) -> Option<&str> {
+        if TurnStopReason::is_user_input() {
+            return None;
+        }
+        self.stop.replay_prompt(&self.content)
+    }
 }
 
 /// One event observed by every live subscriber of a session-owned turn.
@@ -2174,6 +2259,8 @@ pub(crate) struct RuntimeState {
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) config: GatewayConfig,
     pub(crate) controls: Arc<TurnControls>,
+    /// Admitted `/v1/runs` submissions and their busy-policy delivery.
+    pub(crate) runs: Arc<crate::api_server::RunRegistry>,
     pub(crate) turn_permits: Arc<tokio::sync::Semaphore>,
     read_permits: Arc<tokio::sync::Semaphore>,
     pub(crate) storage_permits: Arc<tokio::sync::Semaphore>,
@@ -3464,8 +3551,131 @@ pub struct TurnControls {
     active: Mutex<HashMap<SessionId, ActiveTurnSlot>>,
     shutting_down: AtomicBool,
     next_generation: AtomicU64,
-    steering: Mutex<HashMap<SessionId, Vec<String>>>,
+    steering: Mutex<SteeringBook>,
     cancel_tombstones: Mutex<CancelTombstones>,
+    /// Optional compression hold gate: when present, every admitted fresh
+    /// turn waits behind the session's in-flight context compression before
+    /// it loads its transcript. Unset by default so turn admission is
+    /// unchanged for callers that do not arm it.
+    compression_hold: Option<Arc<crate::compression_lock::CompressionHoldGate>>,
+}
+
+/// One admitted steering instruction waiting for a turn to take it.
+#[derive(Debug, Clone)]
+struct QueuedSteer {
+    ticket: u64,
+    text: String,
+    /// Generation of the turn that may drain this instruction, when the
+    /// admission was bound to the turn its caller observed. A turn of any
+    /// other generation discards the instruction instead of draining it, so
+    /// a replacement turn can never inject a steer decided against the turn
+    /// it rotated away from. `None` admits the instruction to whatever turn
+    /// drains the session's queue next.
+    expected_generation: Option<u64>,
+}
+
+/// Per-session steering queues plus the admission evidence of every ticket.
+#[derive(Default)]
+struct SteeringBook {
+    queues: HashMap<SessionId, VecDeque<QueuedSteer>>,
+    ledgers: HashMap<SessionId, SteerEvidenceLedger>,
+    /// Reconciled state of the most recently finished turn, kept for the
+    /// interrupted-turn settlement so a lost acknowledgement can be matched.
+    last_evidence: HashMap<SessionId, BTreeMap<u64, SteerEvidence>>,
+    next_ticket: u64,
+}
+
+impl SteeringBook {
+    fn next_ticket(&mut self) -> HermesResult<u64> {
+        self.next_ticket = self.next_ticket.checked_add(1).ok_or_else(|| {
+            HermesError::Storage("steering admission counter exhausted".to_owned())
+        })?;
+        Ok(self.next_ticket)
+    }
+
+    fn ledger(&mut self, session_id: &SessionId) -> &mut SteerEvidenceLedger {
+        self.ledgers.entry(session_id.clone()).or_default()
+    }
+
+    /// Validate one steering instruction and append it to the session's
+    /// queue, bound to the generation that may drain it.
+    ///
+    /// Validation and the per-session/registry caps are enforced before a
+    /// ticket exists, so a refused instruction can never be settled later.
+    /// `expected_generation` binds the instruction to one turn: a drain by
+    /// any other generation discards it instead of running it.
+    fn admit_instruction(
+        &mut self,
+        session_id: &SessionId,
+        text: &str,
+        expected_generation: Option<u64>,
+    ) -> HermesResult<u64> {
+        if text.trim().is_empty() {
+            return Err(HermesError::Validation(
+                "steering instruction must not be empty".to_owned(),
+            ));
+        }
+        if text.len() > MAX_STEERING_BYTES {
+            return Err(HermesError::Validation(format!(
+                "steering instruction exceeds maximum length of {MAX_STEERING_BYTES} bytes"
+            )));
+        }
+        self.prune();
+        if !self.queues.contains_key(session_id) && self.queues.len() >= MAX_STEERING_SESSIONS {
+            return Err(HermesError::Validation(
+                "too many sessions with queued steering instructions".to_owned(),
+            ));
+        }
+        let ticket = self.next_ticket()?;
+        if !self.ledger(session_id).admit(ticket) {
+            return Err(HermesError::Validation(
+                "turn has too many tracked steering instructions".to_owned(),
+            ));
+        }
+        let queued = self.queues.get(session_id).map_or(0, VecDeque::len);
+        if queued >= MAX_STEERING_PER_SESSION {
+            let _ = self.ledger(session_id).withdraw(ticket);
+            return Err(HermesError::Validation(format!(
+                "session already has {MAX_STEERING_PER_SESSION} queued steering instructions"
+            )));
+        }
+        self.queues
+            .entry(session_id.clone())
+            .or_default()
+            .push_back(QueuedSteer {
+                ticket,
+                text: text.to_owned(),
+                expected_generation,
+            });
+        Ok(ticket)
+    }
+
+    /// Remove one still-buffered admission, returning whether it was present.
+    ///
+    /// A `false` result means a turn already drained the admission, so a live
+    /// handoff must not send the same text a second time.
+    fn take_buffered(&mut self, session_id: &SessionId, ticket: u64) -> bool {
+        let Some(queue) = self.queues.get_mut(session_id) else {
+            return false;
+        };
+        let Some(index) = queue.iter().position(|entry| entry.ticket == ticket) else {
+            return false;
+        };
+        queue.remove(index);
+        true
+    }
+
+    fn prune(&mut self) {
+        self.queues.retain(|_, queue| !queue.is_empty());
+        self.ledgers.retain(|_, ledger| !ledger.is_empty());
+    }
+}
+
+/// One steering instruction drained into a turn, with its admission identity.
+pub(crate) struct TakenSteer {
+    #[cfg(test)]
+    pub(crate) ticket: u64,
+    pub(crate) text: String,
 }
 
 struct ActiveTurnSlot {
@@ -3482,12 +3692,41 @@ enum ActiveTurnPhase {
     Returned,
 }
 
+/// What the active-turn slot decided about one steering handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SteerHandoff {
+    /// The running turn consumed the text.
+    Delivered,
+    /// No turn is running for the session.
+    NotRunning,
+    /// A turn is running, but it is not the generation the caller observed.
+    Rotated,
+}
+
 impl TurnControls {
     pub(crate) fn begin(
         self: &Arc<Self>,
         session_id: SessionId,
     ) -> HermesResult<(watch::Receiver<bool>, ActiveTurn)> {
         self.begin_slot(session_id, None)
+    }
+
+    /// Reserve the session's turn slot, reporting an already-running turn as
+    /// `Ok(None)` instead of an error.
+    ///
+    /// A queued run legitimately contends with every other surface for the
+    /// same session and must wait for it, not fail. Only the refusal that means
+    /// "this session is busy" becomes `None`; shutdown and registry limits are
+    /// still propagated as errors.
+    pub(crate) fn try_begin_turn(
+        self: &Arc<Self>,
+        session_id: SessionId,
+    ) -> HermesResult<Option<(watch::Receiver<bool>, ActiveTurn)>> {
+        match self.begin(session_id) {
+            Ok(pair) => Ok(Some(pair)),
+            Err(HermesError::Validation(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn begin_slot(
@@ -3659,6 +3898,35 @@ impl TurnControls {
             .map_or(true, |active| active.contains_key(session_id))
     }
 
+    /// The compression hold gate armed on this registry, when one is.
+    pub fn compression_hold_gate(
+        &self,
+    ) -> Option<Arc<crate::compression_lock::CompressionHoldGate>> {
+        self.compression_hold.clone()
+    }
+
+    /// Arm the compression hold gate every admitted fresh turn waits through.
+    pub fn with_compression_hold(
+        mut self,
+        gate: Arc<crate::compression_lock::CompressionHoldGate>,
+    ) -> Self {
+        self.compression_hold = Some(gate);
+        self
+    }
+
+    /// A production registry armed with the compression hold: every admitted
+    /// fresh turn waits behind the session's durable compression lease in
+    /// `store`, within [`crate::compression_lock::DEFAULT_TURN_HOLD_BUDGET`],
+    /// on the process-wide hold coordinator.
+    pub fn with_store_compression_hold(store: Arc<StateStore>) -> Self {
+        Self::default().with_compression_hold(Arc::new(
+            crate::compression_lock::CompressionHoldGate::new(
+                store,
+                crate::compression_lock::DEFAULT_TURN_HOLD_BUDGET,
+            ),
+        ))
+    }
+
     pub(crate) fn ws_control_status(&self, session_id: &SessionId) -> (bool, bool, bool) {
         let shutting_down = self.shutting_down.load(Ordering::Acquire);
         match self.active.lock() {
@@ -3727,66 +3995,321 @@ impl TurnControls {
         }))
     }
 
-    fn steer(&self, session_id: SessionId, text: String) -> HermesResult<()> {
-        if text.trim().is_empty() {
-            return Err(HermesError::Validation(
-                "steering instruction must not be empty".to_owned(),
-            ));
-        }
-        if text.len() > MAX_STEERING_BYTES {
-            return Err(HermesError::Validation(format!(
-                "steering instruction exceeds maximum length of {MAX_STEERING_BYTES} bytes"
-            )));
-        }
+    /// Admit one steering instruction and return its admission ticket.
+    ///
+    /// Validation and the per-session/registry caps are enforced before a
+    /// ticket exists, so a refused instruction can never be settled later.
+    /// The instruction is not bound to a generation: whatever turn drains
+    /// the session's queue next takes it.
+    pub(crate) fn admit_steer(&self, session_id: &SessionId, text: &str) -> HermesResult<u64> {
         let mut steering = self
             .steering
             .lock()
             .map_err(|_| HermesError::Storage("turn steering registry is poisoned".to_owned()))?;
-        steering.retain(|_, queue| !queue.is_empty());
-        if !steering.contains_key(&session_id) && steering.len() >= MAX_STEERING_SESSIONS {
-            return Err(HermesError::Validation(
-                "too many sessions with queued steering instructions".to_owned(),
-            ));
-        }
-        let queue = steering.entry(session_id).or_default();
-        if queue.len() >= MAX_STEERING_PER_SESSION {
-            return Err(HermesError::Validation(format!(
-                "session already has {MAX_STEERING_PER_SESSION} queued steering instructions"
-            )));
-        }
-        queue.push(text);
-        Ok(())
+        steering.admit_instruction(session_id, text, None)
     }
 
-    /// Run one steering delivery only while the exact turn is still executing.
+    /// Admit one steering instruction bound to the generation that may
+    /// drain it, and return its admission ticket.
     ///
-    /// The active-turn mutex is also the interrupt mutex. Holding it across `deliver` makes the
-    /// decision atomic with [`ActiveTurn::mark_returned`] and [`ActiveTurn::drop`]: a turn that
-    /// stored its return value, failed, or was cancelled can never accept a queued steer.
-    fn steer_running(
+    /// The stamp lets [`Self::take_steering`] discard the instruction for
+    /// any turn of a different generation, so a replacement turn can never
+    /// drain a steer that was decided against the turn it rotated away
+    /// from.
+    fn admit_steer_for_generation(
         &self,
         session_id: &SessionId,
+        text: &str,
+        expected_generation: u64,
+    ) -> HermesResult<u64> {
+        let mut steering = self
+            .steering
+            .lock()
+            .map_err(|_| HermesError::Storage("turn steering registry is poisoned".to_owned()))?;
+        steering.admit_instruction(session_id, text, Some(expected_generation))
+    }
+
+    /// Settle one ticketed steer by admission identity.
+    ///
+    /// Returns `Ok(true)` when the instruction was still buffered and is now
+    /// withdrawn (it never runs), and `Ok(false)` when a turn already took it
+    /// (it never re-runs). An unknown ticket is an error.
+    pub(crate) fn withdraw_steer(&self, session_id: &SessionId, ticket: u64) -> HermesResult<bool> {
+        let mut steering = self
+            .steering
+            .lock()
+            .map_err(|_| HermesError::Storage("turn steering registry is poisoned".to_owned()))?;
+        let mut buffered = false;
+        if let Some(queue) = steering.queues.get_mut(session_id)
+            && let Some(index) = queue.iter().position(|entry| entry.ticket == ticket)
+        {
+            queue.remove(index);
+            buffered = true;
+        }
+        let evidence = steering.ledger(session_id).withdraw(ticket);
+        let Some(evidence) = evidence else {
+            steering.prune();
+            return Err(HermesError::NotFound(
+                "steering admission not found".to_owned(),
+            ));
+        };
+        steering.prune();
+        Ok(buffered && evidence.is_resendable())
+    }
+
+    /// Return the delivery evidence of one ticketed steer, if still tracked.
+    #[cfg(test)]
+    pub(crate) fn steer_evidence(
+        &self,
+        session_id: &SessionId,
+        ticket: u64,
+    ) -> Option<SteerEvidence> {
+        self.steering
+            .lock()
+            .ok()
+            .and_then(|steering| steering.ledgers.get(session_id)?.evidence(ticket))
+    }
+
+    /// Close the steering ledger of a finished turn and return its
+    /// reconciliation, which is retained for the turn's settlement.
+    ///
+    /// A normal answer records the response boundary first; a stopped or
+    /// failed turn leaves every delivered ticket `needs_confirmation`. Only
+    /// still-buffered tickets are ever left pending, and only they are ever
+    /// offered for a resend.
+    fn complete_steering(
+        &self,
+        session_id: &SessionId,
+        answered: bool,
+    ) -> BTreeMap<u64, SteerEvidence> {
+        let Ok(mut steering) = self.steering.lock() else {
+            return BTreeMap::new();
+        };
+        if answered {
+            steering.ledger(session_id).note_model_response();
+        }
+        let buffered: BTreeSet<u64> = steering
+            .queues
+            .get(session_id)
+            .map_or_default(|queue| queue.iter().map(|entry| entry.ticket).collect());
+        let states = steering.ledger(session_id).reconcile(&buffered);
+        steering
+            .last_evidence
+            .insert(session_id.clone(), states.clone());
+        while steering.last_evidence.len() > MAX_STEERING_SESSIONS {
+            let Some(oldest) = steering.last_evidence.keys().next().cloned() else {
+                break;
+            };
+            steering.last_evidence.remove(&oldest);
+        }
+        // Settled tickets are no longer tracked by a running turn; keep only
+        // what is still buffered (bounded by the per-session cap).
+        steering.ledger(session_id).retain(&buffered);
+        steering.prune();
+        states
+    }
+
+    /// Return the steering reconciliation of the session's most recently
+    /// finished turn, keyed by admission id.
+    pub(crate) fn last_steer_evidence(
+        &self,
+        session_id: &SessionId,
+    ) -> BTreeMap<u64, SteerEvidence> {
+        self.steering
+            .lock()
+            .ok()
+            .and_then(|steering| steering.last_evidence.get(session_id).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Run one steering delivery only to the turn the caller observed by
+    /// generation.
+    ///
+    /// Binding the handoff to `expected_generation` closes the gap between
+    /// observing a running turn and steering it: a replacement turn that began
+    /// in between may belong to another caller, so the handoff reports
+    /// [`SteerHandoff::Rotated`] without delivering anything instead of
+    /// injecting the text into it.
+    ///
+    /// Unlike [`Self::steer_running`], the admission happens here, under the
+    /// same active-turn lock the delivery runs under, and only once the
+    /// observed generation is confirmed to still hold the session: the
+    /// instruction is admitted stamped with that generation, so it can never
+    /// sit in the next-turn buffer for a turn it was not admitted for — a
+    /// replacement turn that begins later discards it in
+    /// [`Self::take_steering`] instead of draining it. When the observed turn
+    /// rotated or is gone, nothing is admitted at all.
+    fn steer_running_for_generation(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+        expected_generation: u64,
+        live: bool,
         deliver: impl FnOnce() -> HermesResult<()>,
-    ) -> HermesResult<bool> {
+    ) -> HermesResult<SteerHandoff> {
         let active = self.active.lock().map_err(|_| {
             HermesError::Storage("turn cancellation registry is poisoned".to_owned())
         })?;
         let Some(slot) = active.get(session_id) else {
-            return Ok(false);
+            return Ok(SteerHandoff::NotRunning);
         };
         if slot.phase != ActiveTurnPhase::Running {
-            return Ok(false);
+            return Ok(SteerHandoff::NotRunning);
         }
-        deliver()?;
-        Ok(true)
+        if slot.generation != expected_generation {
+            return Ok(SteerHandoff::Rotated);
+        }
+        // The observed turn still holds the session and cannot rotate away
+        // while the lock is held: the admission is stamped with its
+        // generation, so only that turn may ever drain the instruction.
+        let ticket = self.admit_steer_for_generation(session_id, text, expected_generation)?;
+        let outcome = if live {
+            self.deliver_live_steer(session_id, ticket, deliver)
+        } else {
+            // A backend that cannot consume live input leaves the admission
+            // buffered for the turn it was bound to.
+            deliver()?;
+            Ok(SteerHandoff::Delivered)
+        };
+        match outcome {
+            Ok(handoff) => Ok(handoff),
+            Err(error) => {
+                // The handoff failed: take the admission back so it cannot
+                // run a second time when the session's next turn starts.
+                let _ = self.withdraw_steer(session_id, ticket);
+                Err(error)
+            }
+        }
     }
 
-    fn take_steering(&self, session_id: &SessionId) -> Vec<String> {
-        self.steering
+    /// Run one steering delivery while any turn is still executing, returning
+    /// whether a turn took the text.
+    fn steer_running(
+        &self,
+        session_id: &SessionId,
+        retire: Option<u64>,
+        deliver: impl FnOnce() -> HermesResult<()>,
+    ) -> HermesResult<bool> {
+        Ok(matches!(
+            self.steer_running_checked(session_id, retire, deliver)?,
+            SteerHandoff::Delivered
+        ))
+    }
+
+    /// Run one steering delivery while any turn is still executing.
+    ///
+    /// The active-turn mutex is also the interrupt mutex. Holding it across `deliver` makes the
+    /// decision atomic with [`ActiveTurn::mark_returned`] and [`ActiveTurn::drop`]: a turn that
+    /// stored its return value, failed, or was cancelled can never accept a queued steer.
+    ///
+    /// `retire` names the admission whose text this handoff consumes. A consumed
+    /// admission leaves the next-turn buffer before the callback runs and is
+    /// recorded as delivered once the callback succeeds, so the following turn
+    /// can never inject the same instruction again. When the running turn
+    /// already drained the admission, the callback is skipped for the same
+    /// reason. `None` keeps the admission buffered for the next turn because
+    /// the backend cannot consume live input.
+    fn steer_running_checked(
+        &self,
+        session_id: &SessionId,
+        retire: Option<u64>,
+        deliver: impl FnOnce() -> HermesResult<()>,
+    ) -> HermesResult<SteerHandoff> {
+        let active = self.active.lock().map_err(|_| {
+            HermesError::Storage("turn cancellation registry is poisoned".to_owned())
+        })?;
+        let Some(slot) = active.get(session_id) else {
+            return Ok(SteerHandoff::NotRunning);
+        };
+        if slot.phase != ActiveTurnPhase::Running {
+            return Ok(SteerHandoff::NotRunning);
+        }
+        let Some(ticket) = retire else {
+            deliver()?;
+            return Ok(SteerHandoff::Delivered);
+        };
+        self.deliver_live_steer(session_id, ticket, deliver)
+    }
+
+    /// Retire one buffered admission around a live delivery, while the
+    /// active-turn lock is still held.
+    ///
+    /// A consumed admission leaves the next-turn buffer before the callback
+    /// runs and is recorded as delivered once the callback succeeds, so the
+    /// following turn can never inject the same instruction again. When the
+    /// running turn already drained the admission, the callback is skipped
+    /// for the same reason.
+    fn deliver_live_steer(
+        &self,
+        session_id: &SessionId,
+        ticket: u64,
+        deliver: impl FnOnce() -> HermesResult<()>,
+    ) -> HermesResult<SteerHandoff> {
+        let mut steering = self
+            .steering
             .lock()
-            .ok()
-            .and_then(|mut steering| steering.remove(session_id))
-            .unwrap_or_default()
+            .map_err(|_| HermesError::Storage("turn steering registry is poisoned".to_owned()))?;
+        if !steering.take_buffered(session_id, ticket) {
+            // The running turn already drained this admission: it runs exactly
+            // once, so the live handoff must not repeat the same text.
+            return Ok(SteerHandoff::Delivered);
+        }
+        drop(steering);
+        deliver()?;
+        let mut steering = self
+            .steering
+            .lock()
+            .map_err(|_| HermesError::Storage("turn steering registry is poisoned".to_owned()))?;
+        steering.ledger(session_id).deliver(ticket);
+        steering.prune();
+        Ok(SteerHandoff::Delivered)
+    }
+
+    /// Drain the steering instructions a turn starting now may take, marking
+    /// each one as delivered so a later response boundary can settle it.
+    ///
+    /// An instruction bound to `turn_generation`'s exact generation is taken
+    /// like an unbound one. An instruction bound to any other generation can
+    /// never run in this turn, so it is discarded — removed from the buffer
+    /// and settled out of the ledger — instead of being drained: a
+    /// replacement turn must never inject a steer decided against the turn it
+    /// rotated away from.
+    fn take_steering(&self, session_id: &SessionId, turn_generation: u64) -> Vec<TakenSteer> {
+        let Ok(mut steering) = self.steering.lock() else {
+            return Vec::new();
+        };
+        let Some(queue) = steering.queues.remove(session_id) else {
+            return Vec::new();
+        };
+        let mut taken = Vec::with_capacity(queue.len());
+        for entry in queue {
+            if entry
+                .expected_generation
+                .is_some_and(|expected| expected != turn_generation)
+            {
+                let _ = steering.ledger(session_id).withdraw(entry.ticket);
+                continue;
+            }
+            steering.ledger(session_id).deliver(entry.ticket);
+            taken.push(TakenSteer {
+                #[cfg(test)]
+                ticket: entry.ticket,
+                text: entry.text,
+            });
+        }
+        steering.prune();
+        taken
+    }
+
+    /// Return the running-turn generation for `session_id`, when a turn still
+    /// accepts control input.
+    pub(crate) fn running_generation(&self, session_id: &SessionId) -> Option<u64> {
+        self.active.lock().ok().and_then(|active| {
+            active
+                .get(session_id)
+                .filter(|slot| slot.phase == ActiveTurnPhase::Running)
+                .map(|slot| slot.generation)
+        })
     }
 }
 
@@ -4073,6 +4596,18 @@ pub(crate) async fn run_controlled_turn_prebooked_with_broker_and_context(
     .await
 }
 
+/// Displacement verdict for a compression hold: the turn's own cancellation
+/// watch, flipped by `/stop` or gateway shutdown while the hold waits.
+struct CancelWatchDisplacement {
+    cancel: watch::Receiver<bool>,
+}
+
+impl crate::compression_lock::HoldDisplacement for CancelWatchDisplacement {
+    fn is_current(&self) -> bool {
+        !*self.cancel.borrow()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_controlled_turn_inner(
     agent: Arc<dyn GatewayAgent>,
@@ -4242,15 +4777,6 @@ async fn run_controlled_turn_traced(
         return Ok(output);
     }
 
-    let queued = controls.take_steering(&session_id);
-    let prompt = if queued.is_empty() {
-        prompt
-    } else {
-        format!(
-            "{prompt}\n\nAdditional user steering:\n{}",
-            queued.join("\n")
-        )
-    };
     let (mut cancel, active) = match prebooked {
         Some(pair) => pair,
         None => controls.begin(session_id.clone())?,
@@ -4260,6 +4786,37 @@ async fn run_controlled_turn_traced(
             "turn cancelled before execution".to_owned(),
         ));
     }
+    // A fresh turn whose session still has an in-flight compression waits
+    // behind it before loading the transcript, so the turn reads the history
+    // the compression commits instead of the one it is about to replace.
+    // `/stop` or a shutdown during the wait displaces the turn quietly.
+    if let Some(gate) = controls.compression_hold_gate() {
+        let displacement = CancelWatchDisplacement {
+            cancel: cancel.clone(),
+        };
+        if !gate.hold(session_id.as_str(), &displacement).await.admits() || *cancel.borrow() {
+            return Err(HermesError::Cancelled(
+                "turn stopped during compression hold".to_owned(),
+            ));
+        }
+    }
+    // Only a turn that owns the session may drain its steering queue: a refused
+    // begin must leave every queued instruction untouched, and a drain must
+    // never be stamped as delivered when nothing ran. Instructions bound to
+    // another generation are the turn's to discard, never to inject.
+    let queued = controls.take_steering(&session_id, active.generation());
+    let prompt = if queued.is_empty() {
+        prompt
+    } else {
+        format!(
+            "{prompt}\n\nAdditional user steering:\n{}",
+            queued
+                .iter()
+                .map(|steer| steer.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
     // Park every approval raised by this turn under the authenticated caller and
     // opaque turn capability. The guard clears the binding when the turn ends.
     let _approval_binding = bind_turn_approvals(
@@ -4293,6 +4850,10 @@ async fn run_controlled_turn_traced(
     // final events are emitted, but atomically close it to Stop and steer before doing any of that
     // work. This is the Rust equivalent of storing a claim's return result before settlement.
     let _ = active.mark_returned();
+    // Settle every ticketed steer from this turn. Only a returned answer is a
+    // model-response boundary; a cancelled or failed turn leaves each delivered
+    // correction `needs_confirmation` instead of inviting a duplicate resend.
+    drop(controls.complete_steering(&session_id, output.is_ok()));
     let output = output?;
 
     if !agent.streams_events() {
@@ -4587,6 +5148,7 @@ fn runtime_from_gateway(
         workspace_root: None,
         config: state.config.clone(),
         controls: Arc::clone(&state.controls),
+        runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
         read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS_GLOBAL)),
         storage_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -4695,6 +5257,7 @@ fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
         .route("/readyz", get(readyz))
         .merge(v1_routes)
         .merge(crate::responses_api::routes(Arc::clone(&state)))
+        .merge(crate::api_server::routes(Arc::clone(&state)))
         .merge(crate::dashboard_api::routes(Arc::clone(&state)))
         .route("/ws", get(websocket_upgrade))
         .route("/api/ws", get(websocket_upgrade))
@@ -6199,7 +6762,9 @@ fn handle_ws_read_request(value: &Value, state: &Arc<RuntimeState>, conn_id: u64
                 .and_then(Value::as_u64)
                 .map_or(50, |limit| limit.min(100) as usize);
             match parse_ws_offset(&params) {
-                Ok(offset) => match state.store.list_sessions(limit, offset) {
+                // The picker reply answers a waiting client: read the last
+                // committed rows instead of queueing behind token accounting.
+                Ok(offset) => match state.store.list_sessions_snapshot(limit, offset) {
                     Ok(sessions) => {
                         let owners = match state.active_ws_session_owners.lock() {
                             Ok(guard) => guard,
@@ -6243,7 +6808,7 @@ fn handle_ws_read_request(value: &Value, state: &Arc<RuntimeState>, conn_id: u64
                                 || params.get("limit").is_some()
                                 || params.get("after_seq").is_some()
                                 || params.get("offset").is_some();
-                            match state.store.load_messages_page_bounded(
+                            match state.store.load_messages_page_bounded_snapshot(
                                 &session_id,
                                 after_seq,
                                 offset,
@@ -6288,7 +6853,7 @@ fn handle_ws_session_read_request(
                 match ws_read_resolved_session(state, conn_id, &requested) {
                     Err(error) => Err(error),
                     Ok((session_id, owned_by_connection)) => {
-                        match state.store.get_session(&session_id) {
+                        match state.store.get_session_snapshot(&session_id) {
                             Ok(metadata) => {
                                 let active = state.controls.has_active_turn(&session_id);
                                 let active_turn_id =
@@ -6311,7 +6876,7 @@ fn handle_ws_session_read_request(
             }
             Err(error) => Err(error),
         },
-        "session.most_recent" => match state.store.list_sessions(256, 0) {
+        "session.most_recent" => match state.store.list_sessions_snapshot(256, 0) {
             Ok(sessions) => {
                 let owners = match state.active_ws_session_owners.lock() {
                     Ok(guard) => guard,
@@ -6547,18 +7112,65 @@ fn handle_prompt_cancel(
     Ok(cancelled_input_receipt(&session_id, &input_id, &outcome))
 }
 
-fn queue_ws_steering(
+pub(crate) fn queue_ws_steering(
     state: &RuntimeState,
     session_id: &SessionId,
     text: &str,
 ) -> HermesResult<bool> {
-    state.controls.steer_running(session_id, || {
+    // Every accepted instruction gets an admission id before any live handoff,
+    // so its delivery can be reconciled if the receiving turn stalls later.
+    let ticket = state.controls.admit_steer(session_id, text)?;
+    // A streaming backend consumes the text now, so the admission must leave
+    // the next-turn buffer as part of the same handoff. A non-streaming backend
+    // cannot consume live input, so the text stays queued for the next turn.
+    let retire = state.agent.streams_events().then_some(ticket);
+    let accepted = match state.controls.steer_running(session_id, retire, || {
         state.agent.steer(session_id, text)?;
-        if !state.agent.streams_events() {
-            state.controls.steer(session_id.clone(), text.to_owned())?;
-        }
         Ok(())
-    })
+    }) {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            // The handoff failed: take the admission back so it cannot run a
+            // second time when the session's next turn starts.
+            let _ = state.controls.withdraw_steer(session_id, ticket);
+            return Err(error);
+        }
+    };
+    if accepted {
+        return Ok(true);
+    }
+    // No running turn took it: withdraw the admission instead of letting a
+    // later turn deliver it a second time.
+    let _ = state.controls.withdraw_steer(session_id, ticket);
+    Ok(false)
+}
+
+/// Hand one steering instruction to the exact turn the caller observed.
+///
+/// Unlike [`queue_ws_steering`], the handoff is bound to `expected_generation`:
+/// when the session's running turn rotated between the caller observing it and
+/// this handoff, the text is never delivered to the replacement turn — which
+/// may belong to another caller — and nothing is admitted at all. The
+/// admission is stamped with the observed generation, so even an instruction
+/// left buffered can only ever be drained by that exact turn: a replacement
+/// turn discards it instead.
+pub(crate) fn queue_ws_steering_for_generation(
+    state: &RuntimeState,
+    session_id: &SessionId,
+    text: &str,
+    expected_generation: u64,
+) -> HermesResult<SteerHandoff> {
+    // A streaming backend consumes the text now, so the admission leaves the
+    // next-turn buffer as part of the same handoff. A non-streaming backend
+    // cannot consume live input, so the admission stays buffered for the turn
+    // it is bound to.
+    let live = state.agent.streams_events();
+    state
+        .controls
+        .steer_running_for_generation(session_id, text, expected_generation, live, || {
+            state.agent.steer(session_id, text)?;
+            Ok(())
+        })
 }
 
 async fn ws_session_is_stored(state: &RuntimeState, session_id: &SessionId) -> HermesResult<bool> {
@@ -6763,11 +7375,12 @@ async fn handle_ws_request(
                                 json!({
                                     "session_id": session_id,
                                     "turn_id": turn_id,
-                                    "status": if completed.error.is_some() { "error" } else { "completed" },
+                                    "status": completed.stop.subscribe_status(),
                                     "subscribed": false,
                                     "response": completed.content,
                                     "usage": completed.usage,
-                                    "error": completed.error,
+                                    "error": completed.stop.error_message(),
+                                    "steer_evidence": completed.steer_evidence,
                                 }),
                             )
                         } else {
@@ -7689,41 +8302,45 @@ impl SessionTurnUpstreamFormatter {
 }
 
 fn upstream_completed_payload(completed: &SessionTurnCompleted) -> Value {
-    if completed.interrupted {
-        return json!({
-            "text": "",
-            "status": "interrupted",
-        });
-    }
-    if let Some(error) = completed.error.as_ref() {
-        return json!({
+    match &completed.stop {
+        TurnStopReason::Interrupted => {
+            let mut payload = json!({
+                "text": "",
+                "status": "interrupted",
+            });
+            if !completed.steer_evidence.is_empty()
+                && let Some(object) = payload.as_object_mut()
+            {
+                // A queued correction the aborted turn took never re-runs, so
+                // its delivery evidence tells a client not to resend it.
+                object.insert("steer_evidence".to_owned(), json!(completed.steer_evidence));
+            }
+            payload
+        }
+        TurnStopReason::Failed { message } => json!({
             "text": "",
             "status": "error",
-            "error": error,
-        });
+            "error": message,
+        }),
+        TurnStopReason::Completed => json!({
+            // Only a completed turn's answer text may be replayed as a
+            // prompt; the stop reason itself never is.
+            "text": completed.next_user_prompt().unwrap_or_default(),
+            "usage": upstream_usage(completed.usage),
+            "status": "complete",
+        }),
     }
-    json!({
-        "text": completed.content,
-        "usage": upstream_usage(completed.usage),
-        "status": "complete",
-    })
 }
 
 fn completed_turn_payload(completed: &SessionTurnCompleted) -> Value {
-    let status = if completed.interrupted {
-        "interrupted"
-    } else if completed.error.is_some() {
-        "error"
-    } else {
-        "complete"
-    };
     json!({
         "type": "turn_completed",
         "turn_id": completed.turn_id,
         "response": completed.content,
         "usage": completed.usage,
-        "status": status,
-        "error": completed.error,
+        "status": completed.stop.status(),
+        "error": completed.stop.error_message(),
+        "steer_evidence": completed.steer_evidence,
     })
 }
 
@@ -8020,25 +8637,30 @@ fn spawn_detached_session_turn(
                     state.secrets(),
                 )),
                 usage: output.usage,
-                error: None,
-                interrupted: false,
+                stop: TurnStopReason::Completed,
+                steer_evidence: BTreeMap::new(),
             },
             Err(HermesError::Cancelled(_)) => SessionTurnCompleted {
                 turn_id: turn_id.clone(),
                 content: String::new(),
                 usage: TokenUsage::default(),
-                error: Some("interrupted".to_owned()),
-                interrupted: true,
+                stop: TurnStopReason::Interrupted,
+                // Each queued correction this turn took is settled by
+                // admission id, so a lost acknowledgement can be reconciled
+                // instead of resending a correction the model already read.
+                steer_evidence: state.controls.last_steer_evidence(&session_id),
             },
             Err(error) => SessionTurnCompleted {
                 turn_id: turn_id.clone(),
                 content: String::new(),
                 usage: TokenUsage::default(),
-                error: Some(Redactor::redact_text(
-                    &sanitize_hermes_error_message(error),
-                    state.secrets(),
-                )),
-                interrupted: false,
+                stop: TurnStopReason::Failed {
+                    message: Redactor::redact_text(
+                        &sanitize_hermes_error_message(error),
+                        state.secrets(),
+                    ),
+                },
+                steer_evidence: state.controls.last_steer_evidence(&session_id),
             },
         };
         if mode == WsTurnMode::Native
@@ -12237,7 +12859,7 @@ pub(crate) fn build_router_for_test_with_options(
 }
 
 #[cfg(test)]
-fn build_runtime_for_test_with_options(
+pub(crate) fn build_runtime_for_test_with_options(
     agent: Arc<dyn GatewayAgent>,
     pairing: Arc<Mutex<PairingGate>>,
     options: TestRouterOptions,
@@ -12337,6 +12959,7 @@ fn build_runtime_for_test_with_options(
         workspace_root: options.workspace_root,
         config: options.config,
         controls: controls.clone(),
+        runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(
             options.max_concurrent_turns_global,
         )),
@@ -12425,6 +13048,7 @@ pub(crate) async fn serve_for_test(
         workspace_root: None,
         config: GatewayConfig::default(),
         controls: Arc::new(TurnControls::default()),
+        runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
         read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS_GLOBAL)),
         storage_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -12820,7 +13444,7 @@ mod turn_control_tests {
         assert!(active.mark_returned());
         assert!(
             !controls
-                .steer_running(&session_id, || {
+                .steer_running(&session_id, None, || {
                     delivered_steer.store(true, Ordering::SeqCst);
                     Ok(())
                 })
@@ -12887,7 +13511,7 @@ mod turn_control_tests {
         let delivered = AtomicBool::new(false);
         assert!(
             !controls
-                .steer_running(&session_id, || {
+                .steer_running(&session_id, None, || {
                     delivered.store(true, Ordering::SeqCst);
                     Ok(())
                 })
@@ -12957,7 +13581,7 @@ mod turn_control_tests {
         assert!(!controls.cancel(&session_id));
         assert!(
             !controls
-                .steer_running(&session_id, || {
+                .steer_running(&session_id, None, || {
                     panic!("cancelled turn accepted steering");
                 })
                 .unwrap()
@@ -13026,7 +13650,7 @@ mod turn_control_tests {
         assert!(!controls.cancel(&session_id));
         assert!(
             !controls
-                .steer_running(&session_id, || {
+                .steer_running(&session_id, None, || {
                     panic!("returned turn accepted steering");
                 })
                 .unwrap()
@@ -13438,25 +14062,25 @@ mod turn_control_tests {
     fn steering_and_approval_maps_enforce_cardinality_caps() {
         let controls = TurnControls::default();
         let s0 = SessionId("steer-0".to_owned());
-        assert!(controls.steer(s0.clone(), "   ".to_owned()).is_err());
+        assert!(controls.admit_steer(&s0, "   ").is_err());
         assert!(
             controls
-                .steer(s0.clone(), "x".repeat(MAX_STEERING_BYTES + 1))
+                .admit_steer(&s0, &"x".repeat(MAX_STEERING_BYTES + 1))
                 .is_err()
         );
         for i in 0..MAX_STEERING_PER_SESSION {
-            controls.steer(s0.clone(), format!("msg-{i}")).unwrap();
+            controls.admit_steer(&s0, &format!("msg-{i}")).unwrap();
         }
-        assert!(controls.steer(s0, "overflow".to_owned()).is_err());
+        assert!(controls.admit_steer(&s0, "overflow").is_err());
 
         for i in 1..MAX_STEERING_SESSIONS {
             controls
-                .steer(SessionId(format!("steer-{i}")), "msg".to_owned())
+                .admit_steer(&SessionId(format!("steer-{i}")), "msg")
                 .unwrap();
         }
         assert!(
             controls
-                .steer(SessionId("steer-overflow".to_owned()), "msg".to_owned())
+                .admit_steer(&SessionId("steer-overflow".to_owned()), "msg")
                 .is_err()
         );
 
@@ -13477,6 +14101,328 @@ mod turn_control_tests {
             admitted.blocking_recv().unwrap(),
             ApprovalChoice::ApproveOnce
         );
+    }
+
+    fn completed_with(stop: TurnStopReason, content: &str) -> SessionTurnCompleted {
+        SessionTurnCompleted {
+            turn_id: "turn-1".to_owned(),
+            content: content.to_owned(),
+            usage: TokenUsage::default(),
+            stop,
+            steer_evidence: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn turn_stop_reason_is_never_offered_as_a_user_prompt() {
+        let answered = completed_with(TurnStopReason::Completed, "the answer");
+        assert_eq!(answered.next_user_prompt(), Some("the answer"));
+        assert_eq!(answered.stop.status(), "complete");
+        assert_eq!(answered.stop.subscribe_status(), "completed");
+        assert!(!TurnStopReason::is_user_input());
+
+        let empty = completed_with(TurnStopReason::Completed, "   ");
+        assert_eq!(empty.next_user_prompt(), None);
+
+        // Even text that happens to spell the stop status never becomes a prompt
+        // for a stopped turn.
+        let interrupted = completed_with(TurnStopReason::Interrupted, "interrupted");
+        assert_eq!(interrupted.next_user_prompt(), None);
+        assert_eq!(interrupted.stop.status(), "interrupted");
+        assert_eq!(interrupted.stop.subscribe_status(), "interrupted");
+        assert!(interrupted.stop.is_interrupted());
+        assert_eq!(interrupted.stop.error_message(), None);
+
+        let failed = completed_with(
+            TurnStopReason::Failed {
+                message: "upstream read failed".to_owned(),
+            },
+            "upstream read failed",
+        );
+        assert_eq!(failed.next_user_prompt(), None);
+        assert_eq!(failed.stop.status(), "error");
+        assert_eq!(failed.stop.subscribe_status(), "error");
+        assert_eq!(failed.stop.error_message(), Some("upstream read failed"));
+        assert!(!TurnStopReason::is_user_input());
+    }
+
+    #[test]
+    fn completed_turn_payloads_keep_stop_metadata_out_of_message_text() {
+        let mut interrupted = completed_with(TurnStopReason::Interrupted, "");
+        interrupted
+            .steer_evidence
+            .insert(7, SteerEvidence::NeedsConfirmation);
+        let upstream = upstream_completed_payload(&interrupted);
+        assert_eq!(upstream["text"], "");
+        assert_eq!(upstream["status"], "interrupted");
+        assert_eq!(upstream["steer_evidence"]["7"], "needs_confirmation");
+        assert!(upstream.get("error").is_none());
+
+        let failed = completed_with(
+            TurnStopReason::Failed {
+                message: "provider refused".to_owned(),
+            },
+            "",
+        );
+        let payload = completed_turn_payload(&failed);
+        assert_eq!(payload["status"], "error");
+        assert_eq!(payload["response"], "");
+        assert_eq!(payload["error"], "provider refused");
+        assert_eq!(payload["steer_evidence"], json!({}));
+
+        let done = completed_with(TurnStopReason::Completed, "answer");
+        let payload = completed_turn_payload(&done);
+        assert_eq!(payload["status"], "complete");
+        assert_eq!(payload["response"], "answer");
+        assert!(payload["error"].is_null());
+    }
+
+    #[test]
+    fn steer_admissions_settle_with_delivery_evidence() {
+        let controls = TurnControls::default();
+        let session = SessionId("steer-evidence".to_owned());
+
+        // Both are drained but the turn is stopped without an answer.
+        let unanswered = controls.admit_steer(&session, "unanswered").unwrap();
+        let drained = controls.admit_steer(&session, "drained").unwrap();
+        let taken = controls.take_steering(&session, 1);
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken[0].ticket, unanswered);
+        assert_eq!(
+            controls.steer_evidence(&session, unanswered),
+            Some(SteerEvidence::NeedsConfirmation)
+        );
+
+        let states = controls.complete_steering(&session, false);
+        assert_eq!(
+            states.get(&unanswered),
+            Some(&SteerEvidence::NeedsConfirmation)
+        );
+        assert_eq!(
+            states.get(&drained),
+            Some(&SteerEvidence::NeedsConfirmation)
+        );
+        assert_eq!(controls.last_steer_evidence(&session), states);
+        assert!(!states.values().any(|state| state.is_resendable()));
+
+        // A correction still buffered when the turn ended stays pending: its
+        // settlement returns it to the queue where it runs exactly once.
+        let pending_session = SessionId("steer-pending".to_owned());
+        let pending = controls
+            .admit_steer(&pending_session, "pending correction")
+            .unwrap();
+        let states = controls.complete_steering(&pending_session, false);
+        assert_eq!(states.get(&pending), Some(&SteerEvidence::Pending));
+        assert!(
+            states
+                .get(&pending)
+                .is_some_and(|state| state.is_resendable())
+        );
+
+        // A second turn on the first session sees only what it admits itself,
+        // and a drained admission is consumed once a response returned.
+        let answered = controls.admit_steer(&session, "answered").unwrap();
+        let taken = controls.take_steering(&session, 2);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].ticket, answered);
+        let states = controls.complete_steering(&session, true);
+        assert_eq!(states.get(&answered), Some(&SteerEvidence::Consumed));
+        assert!(!states.contains_key(&unanswered));
+    }
+
+    #[test]
+    fn withdrawing_a_buffered_steer_settles_it_by_admission_id() {
+        let controls = TurnControls::default();
+        let session = SessionId("steer-withdraw".to_owned());
+        let ticket = controls.admit_steer(&session, "first").unwrap();
+
+        assert!(controls.withdraw_steer(&session, ticket).unwrap());
+        assert_eq!(controls.steer_evidence(&session, ticket), None);
+        assert!(controls.take_steering(&session, 1).is_empty());
+        assert!(matches!(
+            controls.withdraw_steer(&session, ticket),
+            Err(HermesError::NotFound(_))
+        ));
+
+        let delivered = controls.admit_steer(&session, "second").unwrap();
+        let _ = controls.take_steering(&session, 1);
+        assert_eq!(
+            controls.steer_evidence(&session, delivered),
+            Some(SteerEvidence::NeedsConfirmation)
+        );
+        // A turn already took it: it never runs again.
+        assert!(!controls.withdraw_steer(&session, delivered).unwrap());
+        assert!(matches!(
+            controls.withdraw_steer(&session, delivered),
+            Err(HermesError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn live_delivery_retires_the_admission_before_the_next_turn() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("steer-live-retire".to_owned());
+        let ticket = controls.admit_steer(&session, "live correction").unwrap();
+        let (_cancel, active) = controls.begin(session.clone()).unwrap();
+
+        let mut deliveries = 0;
+        assert!(
+            controls
+                .steer_running(&session, Some(ticket), || {
+                    deliveries += 1;
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert_eq!(deliveries, 1);
+        assert_eq!(
+            controls.steer_evidence(&session, ticket),
+            Some(SteerEvidence::NeedsConfirmation)
+        );
+        // The active turn consumed the text, so the following turn has nothing
+        // left to inject.
+        assert!(
+            controls
+                .take_steering(&session, active.generation())
+                .is_empty()
+        );
+        let states = controls.complete_steering(&session, true);
+        assert_eq!(states.get(&ticket), Some(&SteerEvidence::Consumed));
+        assert_eq!(controls.last_steer_evidence(&session), states);
+        assert!(
+            controls
+                .take_steering(&session, active.generation())
+                .is_empty()
+        );
+        drop(active);
+    }
+
+    #[test]
+    fn live_delivery_skips_text_the_running_turn_already_drained() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("steer-live-drained".to_owned());
+        let ticket = controls
+            .admit_steer(&session, "drained correction")
+            .unwrap();
+        let (_cancel, active) = controls.begin(session.clone()).unwrap();
+        let taken = controls.take_steering(&session, active.generation());
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].ticket, ticket);
+
+        let mut live_deliveries = 0;
+        assert!(
+            controls
+                .steer_running(&session, Some(ticket), || {
+                    live_deliveries += 1;
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert_eq!(live_deliveries, 0);
+        assert!(
+            controls
+                .take_steering(&session, active.generation())
+                .is_empty()
+        );
+        assert_eq!(
+            controls.steer_evidence(&session, ticket),
+            Some(SteerEvidence::NeedsConfirmation)
+        );
+        drop(active);
+    }
+
+    struct UnreachableAgent;
+
+    #[async_trait::async_trait]
+    impl GatewayAgent for UnreachableAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Err(HermesError::Storage(
+                "a refused turn must never execute".to_owned(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_begin_keeps_queued_steering_untaken_and_unstamped() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("steer-refused-begin".to_owned());
+        let (_busy_cancel, busy) = controls.begin(session.clone()).unwrap();
+        let ticket = controls.admit_steer(&session, "still queued").unwrap();
+
+        let result = run_controlled_turn(
+            Arc::new(UnreachableAgent),
+            Arc::clone(&controls),
+            session.clone(),
+            "second turn".to_owned(),
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(HermesError::Validation(_))));
+        // Nothing was sent, so the admission is untouched: it is still pending
+        // and still buffered for the turn that will actually run.
+        assert_eq!(
+            controls.steer_evidence(&session, ticket),
+            Some(SteerEvidence::Pending)
+        );
+        let taken = controls.take_steering(&session, busy.generation() + 1);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].ticket, ticket);
+        assert_eq!(taken[0].text, "still queued");
+        drop(busy);
+    }
+
+    #[test]
+    fn a_replacement_turn_never_drains_a_stale_generation_bound_steer() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("steer-stale-generation".to_owned());
+
+        // Turn one holds the session; a steer is admitted bound to it.
+        let (_cancel, first) = controls.begin(session.clone()).unwrap();
+        let stale = controls
+            .admit_steer_for_generation(&session, "bound to turn one", first.generation())
+            .unwrap();
+        let unbound = controls
+            .admit_steer(&session, "unbound instruction")
+            .unwrap();
+
+        // The observed turn rotates away; a replacement turn begins and
+        // drains the queue.
+        drop(first);
+        let (_cancel, second) = controls.begin(session.clone()).unwrap();
+        let taken = controls.take_steering(&session, second.generation());
+
+        // The replacement turn takes the unbound instruction only: the stale
+        // generation-bound steer is never drained, no matter how long it sits
+        // in the queue.
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].ticket, unbound);
+        assert_eq!(taken[0].text, "unbound instruction");
+        assert!(!taken.iter().any(|steer| steer.ticket == stale));
+
+        // The discarded admission is settled out of the ledger and gone from
+        // the buffer: no later turn can deliver it either.
+        assert_eq!(controls.steer_evidence(&session, stale), None);
+        assert!(
+            controls
+                .take_steering(&session, second.generation())
+                .is_empty()
+        );
+
+        // An instruction bound to the replacement's own generation is taken
+        // by it like an unbound one.
+        let matching = controls
+            .admit_steer_for_generation(&session, "bound to turn two", second.generation())
+            .unwrap();
+        let taken = controls.take_steering(&session, second.generation());
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].ticket, matching);
+        drop(second);
     }
 }
 
@@ -19269,5 +20215,352 @@ mod tests {
             ApprovalChoice::ApproveAlways
         ));
         assert_eq!(forged.await.unwrap(), ApprovalChoice::ApproveSession);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+mod answering_read_tests {
+    use super::*;
+
+    struct ListingAgent;
+
+    #[async_trait]
+    impl GatewayAgent for ListingAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: format!("echo:{prompt}"),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    fn answering_error(message: &str) -> HermesError {
+        HermesError::Storage(message.to_owned())
+    }
+
+    fn seed_gateway_session(
+        store: &StateStore,
+        id: &str,
+        parent: Option<&str>,
+        usage: TokenUsage,
+    ) -> HermesResult<()> {
+        let id = SessionId(id.to_owned());
+        store.create_session(&SessionMetadata {
+            id: id.clone(),
+            title: format!("Gateway fixture {id}"),
+            platform: "fixture".to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: parent.map(|parent| SessionId(parent.to_owned())),
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        })?;
+        if usage != TokenUsage::default() {
+            store.update_session_usage(&id, usage, 0)?;
+        }
+        Ok(())
+    }
+
+    fn build_answering_runtime(store: Arc<StateStore>) -> HermesResult<Arc<RuntimeState>> {
+        build_runtime_for_test_with_options(
+            Arc::new(ListingAgent),
+            Arc::new(Mutex::new(PairingGate::new(
+                b"answering-read-test-pairing",
+            )?)),
+            TestRouterOptions {
+                store: Some(store),
+                ..TestRouterOptions::default()
+            },
+        )
+    }
+
+    fn direct_read(
+        runtime: &Arc<RuntimeState>,
+        conn_id: u64,
+        id: i64,
+        method: &str,
+        params: &Value,
+    ) -> Value {
+        handle_ws_read_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }),
+            runtime,
+            conn_id,
+        )
+        .unwrap()
+    }
+
+    async fn direct_write(
+        runtime: &Arc<RuntimeState>,
+        connection: &mut WsConnectionState,
+        id: i64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let (outgoing, _receiver) = mpsc::channel(4);
+        let turn_permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let control_permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut tasks = JoinSet::new();
+        handle_ws_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }),
+            runtime,
+            &outgoing,
+            &turn_permits,
+            &control_permits,
+            &mut tasks,
+            connection,
+        )
+        .await
+        .unwrap()
+    }
+
+    struct WriterHold {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WriterHold {
+        fn start(store: Arc<StateStore>) -> HermesResult<Self> {
+            let (locked, locked_rx) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                let _ = store.with_writer_locked_for_test(|_connection| {
+                    let _ = locked.send(());
+                    let _ = release_rx.recv();
+                });
+            });
+            locked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| answering_error("writer lock was not acquired"))?;
+            Ok(Self {
+                release: Some(release),
+                handle: Some(handle),
+            })
+        }
+    }
+
+    impl Drop for WriterHold {
+        fn drop(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn client_reads_answer_while_token_accounting_holds_the_writer() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(StateStore::open(
+            &directory.path().join("gateway-reads.db"),
+        )?);
+        seed_gateway_session(
+            &store,
+            "root",
+            None,
+            TokenUsage {
+                input_tokens: 7,
+                output_tokens: 2,
+                ..TokenUsage::default()
+            },
+        )?;
+        seed_gateway_session(
+            &store,
+            "child",
+            Some("root"),
+            TokenUsage {
+                input_tokens: 11,
+                output_tokens: 3,
+                ..TokenUsage::default()
+            },
+        )?;
+        let runtime = build_answering_runtime(Arc::clone(&store))?;
+        let hold = WriterHold::start(Arc::clone(&store))?;
+
+        let list_runtime = Arc::clone(&runtime);
+        let list = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                direct_read(&list_runtime, 1, 1, "session.list", &json!({}))
+            }),
+        )
+        .await
+        .map_err(|_| answering_error("session.list waited for the writer"))?
+        .map_err(|_| answering_error("session.list task failed"))?;
+        let rows = list["result"]
+            .as_array()
+            .ok_or_else(|| answering_error("session.list result was not an array"))?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "root");
+        assert_eq!(rows[0]["usage"]["input_tokens"], json!(7));
+
+        let roster_runtime = Arc::clone(&runtime);
+        let roster = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                direct_read(
+                    &roster_runtime,
+                    1,
+                    2,
+                    "subagent.roster",
+                    &json!({"session_id": "root"}),
+                )
+            }),
+        )
+        .await
+        .map_err(|_| answering_error("subagent.roster waited for the writer"))?
+        .map_err(|_| answering_error("subagent.roster task failed"))?;
+        let subagents = roster["result"]["subagents"]
+            .as_array()
+            .ok_or_else(|| answering_error("subagent.roster was not an array"))?;
+        assert_eq!(subagents.len(), 1);
+        assert_eq!(subagents[0]["child_session_id"], "child");
+        assert_eq!(subagents[0]["metadata"]["usage"]["input_tokens"], json!(11));
+
+        let mut connection = WsConnectionState::new(&runtime);
+        let resumed = tokio::time::timeout(
+            Duration::from_secs(2),
+            direct_write(
+                &runtime,
+                &mut connection,
+                3,
+                "session.resume",
+                json!({"session_id": "root"}),
+            ),
+        )
+        .await
+        .map_err(|_| answering_error("session.resume waited for the writer"))?;
+        assert_eq!(resumed["result"]["resumed"], true);
+        assert_eq!(
+            resumed["result"]["metadata"]["usage"]["input_tokens"],
+            json!(7)
+        );
+        drop(hold);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_session_list_returns_the_real_listed_rows() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(StateStore::open(&directory.path().join("gateway-list.db"))?);
+        seed_gateway_session(
+            &store,
+            "root-a",
+            None,
+            TokenUsage {
+                input_tokens: 3,
+                output_tokens: 1,
+                ..TokenUsage::default()
+            },
+        )?;
+        seed_gateway_session(
+            &store,
+            "root-b",
+            None,
+            TokenUsage {
+                input_tokens: 5,
+                output_tokens: 4,
+                ..TokenUsage::default()
+            },
+        )?;
+        seed_gateway_session(
+            &store,
+            "child",
+            Some("root-a"),
+            TokenUsage {
+                input_tokens: 8,
+                output_tokens: 6,
+                ..TokenUsage::default()
+            },
+        )?;
+        let runtime = build_answering_runtime(store)?;
+        let list = direct_read(&runtime, 7, 1, "session.list", &json!({"limit": 100}));
+        let rows = list["result"]
+            .as_array()
+            .ok_or_else(|| answering_error("session.list result was not an array"))?;
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| row.get("id").and_then(Value::as_str) != Some("child"))
+        );
+        let first = rows
+            .iter()
+            .find(|row| row.get("id").and_then(Value::as_str) == Some("root-a"))
+            .ok_or_else(|| answering_error("root-a row missing"))?;
+        assert_eq!(first["usage"]["input_tokens"], json!(3));
+        assert_eq!(first["usage"]["output_tokens"], json!(1));
+        let second = rows
+            .iter()
+            .find(|row| row.get("id").and_then(Value::as_str) == Some("root-b"))
+            .ok_or_else(|| answering_error("root-b row missing"))?;
+        assert_eq!(second["usage"]["input_tokens"], json!(5));
+        assert_eq!(second["usage"]["output_tokens"], json!(4));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_started_work_reads_exact_token_totals() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(StateStore::open(
+            &directory.path().join("gateway-exact.db"),
+        )?);
+        seed_gateway_session(&store, "root", None, TokenUsage::default())?;
+        let runtime = build_answering_runtime(Arc::clone(&store))?;
+        let mut connection = WsConnectionState::new(&runtime);
+        let resumed = direct_write(
+            &runtime,
+            &mut connection,
+            1,
+            "session.resume",
+            json!({"session_id": "root"}),
+        )
+        .await;
+        assert_eq!(
+            resumed["result"]["metadata"]["usage"]["input_tokens"],
+            json!(0)
+        );
+
+        // Token accounting commits after the client-facing reply. Detached
+        // work the resume starts uses the exact reader, never a request mark.
+        store.update_session_usage(
+            &SessionId("root".to_owned()),
+            TokenUsage {
+                input_tokens: 23,
+                output_tokens: 5,
+                ..TokenUsage::default()
+            },
+            0,
+        )?;
+        let exact_store = Arc::clone(&store);
+        let exact = tokio::task::spawn_blocking(move || {
+            exact_store.get_session(&SessionId("root".to_owned()))
+        })
+        .await
+        .map_err(|_| answering_error("exact read task failed"))??
+        .ok_or_else(|| answering_error("root row missing"))?;
+        assert_eq!(exact.usage.input_tokens, 23);
+        assert_eq!(exact.usage.output_tokens, 5);
+        Ok(())
     }
 }

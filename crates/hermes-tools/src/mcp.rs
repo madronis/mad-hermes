@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hermes_core::{HermesError, HermesResult, SecretScope};
+use hermes_core::{HermesError, HermesResult, McpServerConfig, SecretScope};
 use hermes_security::{Redactor, SsrfPolicy, is_dangerous_env_key, validate_env_entry};
 use reqwest::{Client, Response, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -203,6 +203,70 @@ impl JsonRpcResponse {
         self.result.ok_or_else(|| {
             HermesError::Protocol("MCP response contains neither result nor error".to_owned())
         })
+    }
+}
+
+/// Maximum number of MCP servers the startup banner lists before summarizing.
+pub const MCP_BANNER_MAX_ENTRIES: usize = 8;
+/// Maximum characters retained for one banner label.
+pub const MCP_BANNER_MAX_LABEL_CHARS: usize = 48;
+
+/// Build bounded, secret-free banner lines for gateway-managed MCP servers.
+///
+/// A gateway session resolves its servers in the gateway process; the client
+/// drawing the banner never connects them, so it reports the configured
+/// connection state instead of probing a connection that cannot exist
+/// locally. Names are redacted, stripped of control and bidi characters, and
+/// truncated. Commands, arguments, environment values, headers, bearer token
+/// references, endpoint URLs, and paths are never included.
+#[must_use]
+pub fn gateway_mcp_banner_lines(
+    servers: &BTreeMap<String, McpServerConfig>,
+    max_entries: usize,
+) -> Vec<String> {
+    let total = servers.len();
+    let enabled = servers.values().filter(|server| server.enabled).count();
+    let disabled = total.saturating_sub(enabled);
+    let summary = match (total, disabled) {
+        (0, _) => "MCP servers: none configured (gateway-managed)".to_owned(),
+        (_, 0) => format!("MCP servers: {enabled} enabled (gateway-managed)"),
+        _ => format!("MCP servers: {enabled} enabled, {disabled} disabled (gateway-managed)"),
+    };
+    let mut lines = vec![summary];
+    let limit = max_entries.min(MCP_BANNER_MAX_ENTRIES);
+    for (name, server) in servers.iter().take(limit) {
+        let state = if server.enabled {
+            "connecting"
+        } else {
+            "disabled"
+        };
+        lines.push(format!(
+            "  - {} ({}, {state})",
+            bounded_mcp_banner_label(name),
+            banner_mcp_transport(server)
+        ));
+    }
+    if total > limit {
+        lines.push(format!("  ... and {} more", total - limit));
+    }
+    lines
+}
+
+fn bounded_mcp_banner_label(name: &str) -> String {
+    Redactor::redact_text(name, None)
+        .chars()
+        .filter(|character| !character.is_control() && !is_dangerous_invisible(*character))
+        .take(MCP_BANNER_MAX_LABEL_CHARS)
+        .collect()
+}
+
+fn banner_mcp_transport(server: &McpServerConfig) -> &'static str {
+    match server.transport.trim().to_ascii_lowercase().as_str() {
+        "stdio" => "stdio",
+        "http" => "http",
+        "https" => "https",
+        "sse" => "sse",
+        _ => "unknown",
     }
 }
 
@@ -4930,5 +4994,104 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
 
         assert!(matches!(&error, HermesError::Protocol(_)), "{error}");
         assert!(error.to_string().contains("notification limit"));
+    }
+
+    fn banner_server(transport: &str, enabled: bool) -> McpServerConfig {
+        McpServerConfig {
+            transport: transport.to_owned(),
+            enabled,
+            command: Some("synthetic-command".to_owned()),
+            args: vec!["--token=synthetic-arg-secret".to_owned()],
+            url: Some("https://user:synthetic-url-secret@example.invalid/mcp?key=x".to_owned()),
+            bearer_token_env: Some("SYNTHETIC_TOKEN_ENV".to_owned()),
+            env: BTreeMap::from([(
+                "SYNTHETIC_ENV_KEY".to_owned(),
+                "synthetic-env-secret".to_owned(),
+            )]),
+            headers: BTreeMap::from([(
+                "Authorization".to_owned(),
+                "Bearer synthetic-header-secret".to_owned(),
+            )]),
+            ..McpServerConfig::default()
+        }
+    }
+
+    #[test]
+    fn gateway_mcp_banner_summarizes_configured_servers() {
+        let empty = gateway_mcp_banner_lines(&BTreeMap::new(), MCP_BANNER_MAX_ENTRIES);
+        assert_eq!(
+            empty,
+            vec!["MCP servers: none configured (gateway-managed)".to_owned()]
+        );
+
+        let servers = BTreeMap::from([
+            ("alpha".to_owned(), banner_server("stdio", true)),
+            ("beta".to_owned(), banner_server("https", false)),
+        ]);
+        let lines = gateway_mcp_banner_lines(&servers, MCP_BANNER_MAX_ENTRIES);
+        assert_eq!(
+            lines[0],
+            "MCP servers: 1 enabled, 1 disabled (gateway-managed)"
+        );
+        assert_eq!(lines[1], "  - alpha (stdio, connecting)");
+        assert_eq!(lines[2], "  - beta (https, disabled)");
+        assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn gateway_mcp_banner_never_prints_credentials_and_stays_bounded() {
+        let mut servers = BTreeMap::new();
+        for index in 0..(MCP_BANNER_MAX_ENTRIES + 3) {
+            servers.insert(
+                format!("server-{index}"),
+                banner_server("http", index % 2 == 0),
+            );
+        }
+        servers.insert(
+            "evil\u{202e}\u{0007}-server".to_owned(),
+            banner_server("weird", true),
+        );
+        let lines = gateway_mcp_banner_lines(&servers, usize::MAX);
+        let rendered = lines.join("\n");
+        for secret in [
+            "synthetic-command",
+            "synthetic-arg-secret",
+            "synthetic-url-secret",
+            "synthetic-env-secret",
+            "synthetic-header-secret",
+            "SYNTHETIC_TOKEN_ENV",
+            "SYNTHETIC_ENV_KEY",
+            "Authorization",
+        ] {
+            assert!(!rendered.contains(secret), "{secret}: {rendered}");
+        }
+        // Bounded entries and labelled remainder.
+        assert_eq!(
+            lines.len(),
+            1 + MCP_BANNER_MAX_ENTRIES + 1,
+            "one summary, capped entries, one remainder"
+        );
+        assert!(
+            lines.last().is_some_and(|line| line.contains("more")),
+            "{rendered}"
+        );
+        // Control and bidi characters never reach the banner.
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(!rendered.contains('\u{0007}'));
+        for line in &lines {
+            assert!(
+                !line.chars().any(char::is_control),
+                "control character in {line}"
+            );
+        }
+        // A name longer than the label cap is truncated.
+        let long_name = "n".repeat(MCP_BANNER_MAX_LABEL_CHARS + 20);
+        let long = gateway_mcp_banner_lines(
+            &BTreeMap::from([(long_name, banner_server("sse", true))]),
+            MCP_BANNER_MAX_ENTRIES,
+        );
+        assert!(long[1].chars().count() <= MCP_BANNER_MAX_LABEL_CHARS + 32);
+        let too_long = "n".repeat(MCP_BANNER_MAX_LABEL_CHARS + 1);
+        assert!(!long[1].contains(too_long.as_str()));
     }
 }

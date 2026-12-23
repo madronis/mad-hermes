@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{
-    CompressionConfig, HermesError, HermesResult, Message, Role, SecretScope, ToolCall,
-    truncate_head_tail,
+    CompressionConfig, HermesError, HermesResult, INTERRUPTED_STREAM_DISPLAY_KIND, Message, Role,
+    SecretScope, ToolCall, truncate_head_tail,
 };
 use hermes_providers::types::{ChatRequest, LlmProvider};
 use hermes_security::Redactor;
@@ -1291,11 +1291,25 @@ impl ContextCompressor {
 
     /// Return whether the transcript crosses the configured token threshold.
     pub fn should_compress(&self, messages: &[Message], context_window: usize) -> bool {
+        self.should_compress_with_reading(messages, context_window, None)
+    }
+
+    /// Return whether the configured threshold is crossed.
+    ///
+    /// `reading` is an optional provider-anchored token count. When it is present
+    /// it replaces the transcript estimate for this decision; a stale or missing
+    /// anchor passes `None` so the estimate-based behavior is unchanged.
+    pub fn should_compress_with_reading(
+        &self,
+        messages: &[Message],
+        context_window: usize,
+        reading: Option<usize>,
+    ) -> bool {
         if !self.config.enabled || messages.len() <= 2 || context_window == 0 {
             return false;
         }
         let threshold = context_window.saturating_mul(usize::from(self.config.threshold_pct)) / 100;
-        self.estimated_tokens(messages) >= threshold
+        reading.unwrap_or_else(|| self.estimated_tokens(messages)) >= threshold
     }
 
     /// Compress only when thresholds are exceeded; otherwise return an
@@ -1825,7 +1839,7 @@ fn message_tokens(message: &Message) -> usize {
 }
 
 /// Estimate prompt tokens for a transcript slice.
-fn transcript_tokens(messages: &[Message]) -> usize {
+pub(crate) fn transcript_tokens(messages: &[Message]) -> usize {
     messages
         .iter()
         .map(message_tokens)
@@ -2024,11 +2038,11 @@ fn previous_compaction_summary(messages: &[Message], start: usize) -> Option<(us
 ///
 /// Returns borrowed messages so full transcript rows are never cloned into an
 /// intermediate collection. Every non-system message in the range is retained
-/// except display-only refused asks, which must never reach a summarizer or a
-/// summary excerpt; a canonical prior summary contributes only its
-/// non-envelope remainder, so a retained original request is not duplicated
-/// wholesale. Earlier non-summary messages are never discarded even if future
-/// summary placement changes.
+/// except display-only refused asks and interrupted-stream markers, which must
+/// never reach a summarizer or a summary excerpt; a canonical prior summary
+/// contributes only its non-envelope remainder, so a retained original request
+/// is not duplicated wholesale. Earlier non-summary messages are never
+/// discarded even if future summary placement changes.
 fn summarization_messages(
     messages: &[Message],
     start: usize,
@@ -2038,7 +2052,10 @@ fn summarization_messages(
     let prior_in_range = previous_index.filter(|prior| *prior < limit);
     let mut selected = Vec::with_capacity(limit);
     for (index, message) in messages[..limit].iter().enumerate() {
-        if message.role == Role::System || is_refused_ask_row(message) {
+        if message.role == Role::System
+            || is_refused_ask_row(message)
+            || message.display_kind.as_deref() == Some(INTERRUPTED_STREAM_DISPLAY_KIND)
+        {
             continue;
         }
         if prior_in_range == Some(index) {
@@ -4163,6 +4180,40 @@ mod tests {
             keep_recent_turns: 1,
             model: None,
         })
+    }
+
+    #[test]
+    fn anchored_reading_replaces_the_estimate_only_when_present() {
+        let compressor = test_compressor();
+        let messages = vec![
+            Message::system("SYSTEM"),
+            Message::user("question"),
+            Message::assistant("answer", None, Vec::new()),
+        ];
+        assert!(compressor.estimated_tokens(&messages) < 100);
+        assert!(!compressor.should_compress(&messages, 10_000));
+        assert!(!compressor.should_compress_with_reading(&messages, 10_000, Some(99)));
+        assert!(compressor.should_compress_with_reading(&messages, 10_000, Some(100)));
+        assert_eq!(
+            compressor.should_compress_with_reading(&messages, 10_000, None),
+            compressor.should_compress(&messages, 10_000)
+        );
+        assert!(!compressor.should_compress_with_reading(&[], 10_000, Some(usize::MAX)));
+    }
+
+    #[test]
+    fn summarization_excludes_interrupted_stream_markers() {
+        let mut interrupted = Message::assistant("", None, Vec::new());
+        interrupted.display_kind = Some(INTERRUPTED_STREAM_DISPLAY_KIND.to_owned());
+        let messages = vec![
+            Message::system("system"),
+            Message::user("keep this request"),
+            interrupted,
+            Message::assistant("keep this reply", None, Vec::new()),
+        ];
+
+        let selected = summarization_messages(&messages, messages.len(), None);
+        assert_eq!(selected, vec![&messages[1], &messages[3]]);
     }
 
     #[test]

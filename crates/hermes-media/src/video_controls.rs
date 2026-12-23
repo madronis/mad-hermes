@@ -868,6 +868,36 @@ const OPERATION_CONTROLS: &[OperationControlEntry] = &[
         key: "seed",
         schema: ControlSchema::UnboundedInteger,
     },
+    OperationControlEntry {
+        family: "seedance-2.6",
+        key: "codec",
+        schema: CODEC,
+    },
+    OperationControlEntry {
+        family: "seedance-2.6",
+        key: "return_last_frame",
+        schema: ControlSchema::Boolean,
+    },
+    OperationControlEntry {
+        family: "seedance-2.6",
+        key: "bitrate_mode",
+        schema: BITRATE_MODE,
+    },
+    OperationControlEntry {
+        family: "seedance-2.6",
+        key: "task",
+        schema: TASK,
+    },
+    OperationControlEntry {
+        family: "seedance-2.6",
+        key: "output_format",
+        schema: OUTPUT_FORMAT,
+    },
+    OperationControlEntry {
+        family: "seedance-2.6",
+        key: "seed",
+        schema: ControlSchema::UnboundedInteger,
+    },
 ];
 
 /// Allowed keys for one family and modality, in table (sorted) order.
@@ -1474,6 +1504,750 @@ pub fn apply_operation_settings(
     if options.get("draft") == Some(&Value::Bool(true)) {
         payload.insert("resolution".to_owned(), Value::String("480p".to_owned()));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Catalogued families and the single strict-settings path
+// ---------------------------------------------------------------------------
+
+/// Standard aspect ratios offered by the catalogued video families.
+pub const SIX_ASPECT_RATIOS: &[&str] = &["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"];
+
+/// Aspect ratios that additionally accept `auto`.
+const ASPECT_RATIOS_WITH_AUTO: &[&str] = &["auto", "16:9", "4:3", "1:1", "3:4", "9:16", "21:9"];
+
+/// Endpoint segments that name a text or image generation leaf.
+const MODALITY_LEAVES: &[&str] = &["text-to-video", "image-to-video"];
+
+/// No `model_options` keys hidden beside an input.
+const NO_DROP_KEYS: &[&str] = &[];
+
+/// A start image already decides the framing.
+const DROP_ASPECT_RATIO: &[&str] = &["aspect_ratio"];
+
+/// No fixed duration set.
+const NO_DURATION_ENUM: &[i64] = &[];
+
+/// No prompt limit beyond the shared generation cap.
+const NO_PROMPT_LIMITS: &[(&str, usize)] = &[];
+
+/// Seedance 2.5 keeps the 480p draft tier; Seedance 2.6 has no 480p tier.
+const SEEDANCE_25_RESOLUTIONS: &[&str] = &["480p", "720p", "1080p", "4k"];
+const SEEDANCE_26_RESOLUTIONS: &[&str] = &["720p", "1080p", "4k"];
+
+/// Muse Video 2 renders at 720p only.
+const MUSE_2_RESOLUTIONS: &[&str] = &["720p"];
+
+/// Accepted resolution spellings mapped to their tier.
+const RESOLUTION_ALIASES_2160P: &[(&str, &str)] = &[("2160p", "4k")];
+
+/// Muse Video 2 prompt bounds per modality.
+const MUSE_2_PROMPT_LIMITS: &[(&str, usize)] =
+    &[("image", 31_964), ("reference", 32_000), ("text", 32_000)];
+
+/// Reference inputs one endpoint accepts, with that endpoint's limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReferenceSpec {
+    /// Endpoint that image, video, and audio references run on.
+    pub endpoint: &'static str,
+    /// Endpoint that takes over when the job carries a reference video.
+    pub video_endpoint: Option<&'static str>,
+    /// Maximum reference images.
+    pub max_images: usize,
+    /// Maximum reference videos.
+    pub max_videos: usize,
+    /// Maximum reference audio clips.
+    pub max_audios: usize,
+    /// Cap on images, videos, and audio together.
+    pub max_total: Option<usize>,
+    /// Whether the reference endpoint takes a `seed`.
+    pub takes_seed: bool,
+    /// Resolution tiers the reference endpoint offers, when they differ.
+    pub resolutions: Option<&'static [&'static str]>,
+}
+
+/// One catalogued family's endpoints and settings contract.
+///
+/// The catalog is data only: every decision derived from it is made by the
+/// functions below, so a family is described once and judged the same way
+/// wherever a job is assembled.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug)]
+pub struct VideoFamily {
+    /// Stable identifier callers select the family by.
+    pub id: &'static str,
+    /// Text-to-video endpoint.
+    pub text_endpoint: Option<&'static str>,
+    /// Image-to-video endpoint.
+    pub image_endpoint: Option<&'static str>,
+    /// Aspect ratios the family accepts; may include `auto`.
+    pub aspect_ratios: &'static [&'static str],
+    /// Keys an accompanying input already decides.
+    pub image_drop_keys: &'static [&'static str],
+    /// Resolution tiers the family accepts.
+    pub resolutions: &'static [&'static str],
+    /// Accepted resolution spellings mapped to their tier.
+    pub resolution_aliases: &'static [(&'static str, &'static str)],
+    /// Shortest accepted duration in whole seconds.
+    pub duration_min: i64,
+    /// Longest accepted duration in whole seconds.
+    pub duration_max: i64,
+    /// Durations the endpoint offers when it takes only a fixed set.
+    pub duration_enum: &'static [i64],
+    /// Whether the endpoint takes an `audio` flag.
+    pub audio: bool,
+    /// Whether the endpoint always generates audio.
+    pub audio_native: bool,
+    /// Whether the endpoint takes `negative_prompt`.
+    pub negative: bool,
+    /// Whether the endpoint takes `seed`.
+    pub seed: bool,
+    /// Whether the endpoint takes an `upscale` flag.
+    pub upscale: bool,
+    /// Whether the image endpoint takes an end frame.
+    pub end_image: bool,
+    /// Whether an omitted aspect ratio is left to the input instead of 16:9.
+    pub aspect_follows_input: bool,
+    /// Whether a duration is judged instead of rounded or clamped.
+    pub strict_duration: bool,
+    /// Whether every other control is judged instead of dropped.
+    pub strict_controls: bool,
+    /// Prompt character limits keyed by modality name.
+    pub prompt_limits: &'static [(&'static str, usize)],
+    /// Reference endpoint contract, when the family takes references.
+    pub reference: Option<ReferenceSpec>,
+}
+
+impl VideoFamily {
+    /// Every declared endpoint, generation leaves first.
+    fn endpoints(&self) -> Vec<&'static str> {
+        let mut endpoints: Vec<&'static str> = [self.text_endpoint, self.image_endpoint]
+            .into_iter()
+            .flatten()
+            .collect();
+        if let Some(spec) = self.reference {
+            endpoints.push(spec.endpoint);
+            if let Some(video) = spec.video_endpoint {
+                endpoints.push(video);
+            }
+        }
+        endpoints
+    }
+
+    /// Whether the family offers `seconds` as a duration.
+    fn offers_duration(&self, seconds: i64) -> bool {
+        if self.duration_enum.is_empty() {
+            (self.duration_min..=self.duration_max).contains(&seconds)
+        } else {
+            self.duration_enum.contains(&seconds)
+        }
+    }
+
+    /// The tier an accepted resolution spelling names.
+    fn resolution_tier(&self, resolution: Option<&str>) -> Option<String> {
+        let resolution = resolution?;
+        let lowered = resolution.to_lowercase();
+        Some(
+            self.resolution_aliases
+                .iter()
+                .find(|(alias, _)| *alias == lowered.as_str())
+                .map_or_else(|| resolution.to_owned(), |(_, tier)| (*tier).to_owned()),
+        )
+    }
+
+    /// Prompt character limit for one modality, when the family has one.
+    fn prompt_limit(&self, modality: GenerationModality) -> Option<usize> {
+        self.prompt_limits
+            .iter()
+            .find(|(name, _)| *name == modality.as_str())
+            .map(|(_, limit)| *limit)
+    }
+}
+
+/// Catalogued families, sorted by identifier so every derived view is stable.
+const VIDEO_FAMILIES: &[VideoFamily] = &[
+    VideoFamily {
+        id: "muse-video-2",
+        text_endpoint: Some("meta/muse-video-2/text-to-video"),
+        image_endpoint: Some("meta/muse-video-2/image-to-video"),
+        aspect_ratios: SIX_ASPECT_RATIOS,
+        image_drop_keys: NO_DROP_KEYS,
+        resolutions: MUSE_2_RESOLUTIONS,
+        resolution_aliases: &[],
+        duration_min: 4,
+        duration_max: 30,
+        duration_enum: NO_DURATION_ENUM,
+        audio: false,
+        audio_native: true,
+        negative: false,
+        seed: false,
+        upscale: true,
+        end_image: false,
+        aspect_follows_input: true,
+        strict_duration: true,
+        strict_controls: true,
+        prompt_limits: MUSE_2_PROMPT_LIMITS,
+        reference: Some(ReferenceSpec {
+            endpoint: "meta/muse-video-2/reference-to-video",
+            video_endpoint: Some("meta/muse-video-2/video-to-video"),
+            max_images: 20,
+            max_videos: 5,
+            max_audios: 5,
+            max_total: None,
+            takes_seed: false,
+            resolutions: None,
+        }),
+    },
+    VideoFamily {
+        id: "seedance-2.5",
+        text_endpoint: Some("bytedance/seedance-2.5/text-to-video"),
+        image_endpoint: Some("bytedance/seedance-2.5/image-to-video"),
+        aspect_ratios: SIX_ASPECT_RATIOS,
+        image_drop_keys: DROP_ASPECT_RATIO,
+        resolutions: SEEDANCE_25_RESOLUTIONS,
+        resolution_aliases: &[],
+        duration_min: 4,
+        duration_max: 30,
+        duration_enum: NO_DURATION_ENUM,
+        audio: true,
+        audio_native: false,
+        negative: false,
+        seed: false,
+        upscale: true,
+        end_image: true,
+        aspect_follows_input: false,
+        strict_duration: false,
+        strict_controls: false,
+        prompt_limits: NO_PROMPT_LIMITS,
+        reference: Some(ReferenceSpec {
+            endpoint: "bytedance/seedance-2.5/reference-to-video",
+            video_endpoint: None,
+            max_images: 30,
+            max_videos: 10,
+            max_audios: 10,
+            max_total: Some(50),
+            takes_seed: true,
+            resolutions: Some(SEEDANCE_25_RESOLUTIONS),
+        }),
+    },
+    VideoFamily {
+        id: "seedance-2.6",
+        text_endpoint: Some("bytedance/seedance-2.6/text-to-video"),
+        image_endpoint: Some("bytedance/seedance-2.6/image-to-video"),
+        aspect_ratios: ASPECT_RATIOS_WITH_AUTO,
+        image_drop_keys: DROP_ASPECT_RATIO,
+        resolutions: SEEDANCE_26_RESOLUTIONS,
+        resolution_aliases: RESOLUTION_ALIASES_2160P,
+        duration_min: 4,
+        duration_max: 30,
+        duration_enum: NO_DURATION_ENUM,
+        audio: true,
+        audio_native: false,
+        negative: false,
+        seed: false,
+        upscale: true,
+        end_image: true,
+        aspect_follows_input: true,
+        strict_duration: true,
+        strict_controls: true,
+        prompt_limits: NO_PROMPT_LIMITS,
+        reference: Some(ReferenceSpec {
+            endpoint: "bytedance/seedance-2.6/reference-to-video",
+            video_endpoint: None,
+            max_images: 30,
+            max_videos: 10,
+            max_audios: 10,
+            max_total: Some(50),
+            takes_seed: true,
+            resolutions: Some(SEEDANCE_26_RESOLUTIONS),
+        }),
+    },
+];
+
+/// Every catalogued family, sorted by identifier.
+pub const fn video_families() -> &'static [VideoFamily] {
+    VIDEO_FAMILIES
+}
+
+/// The catalogued family with this identifier.
+pub fn video_family(family_id: &str) -> Option<&'static VideoFamily> {
+    VIDEO_FAMILIES.iter().find(|family| family.id == family_id)
+}
+
+/// Resolve a model selection to a catalogued family identifier.
+///
+/// Accepted forms, tried in order: a family identifier (`seedance-2.6`), a
+/// declared endpoint including a reference one
+/// (`bytedance/seedance-2.6/text-to-video`), `<vendor>/<family identifier>`
+/// (`bytedance/seedance-2.6`), then an endpoint stem whose next segment is a
+/// modality leaf when exactly one family owns it. Surrounding whitespace and
+/// trailing slashes are ignored; no other segment scanning happens, so a
+/// mistyped leaf can never select a family.
+pub fn normalize_video_family(selection: &str) -> Option<&'static str> {
+    let selection = selection.trim().trim_end_matches('/');
+    if selection.is_empty() {
+        return None;
+    }
+    if let Some(family) = video_family(selection) {
+        return Some(family.id);
+    }
+    if let Some(family) = VIDEO_FAMILIES
+        .iter()
+        .find(|family| family.endpoints().contains(&selection))
+    {
+        return Some(family.id);
+    }
+    let (vendor, bare) = selection.split_once('/').unwrap_or(("", selection));
+    if !vendor.is_empty()
+        && let Some(family) = video_family(bare)
+        && owned_by_vendor(family, vendor)
+    {
+        return Some(family.id);
+    }
+    let mut hits = VIDEO_FAMILIES
+        .iter()
+        .filter(|family| {
+            family
+                .endpoints()
+                .iter()
+                .any(|endpoint| modality_leaf_after(endpoint, selection).is_some())
+        })
+        .map(|family| family.id);
+    let first = hits.next()?;
+    if hits.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+/// Whether any endpoint the family declares lives under this vendor segment.
+fn owned_by_vendor(family: &VideoFamily, vendor: &str) -> bool {
+    family.endpoints().iter().any(|endpoint| {
+        endpoint
+            .split_once('/')
+            .is_some_and(|(prefix, _)| prefix == vendor)
+    })
+}
+
+/// The modality leaf an endpoint places directly after `stem`, if any.
+fn modality_leaf_after<'a>(endpoint: &'a str, stem: &str) -> Option<&'a str> {
+    endpoint
+        .strip_prefix(stem)?
+        .strip_prefix('/')?
+        .split('/')
+        .next()
+        .filter(|leaf| MODALITY_LEAVES.contains(leaf))
+}
+
+/// Catalogued families whose reference jobs run on `endpoint`.
+pub fn families_at(endpoint: &str) -> Vec<&'static str> {
+    VIDEO_FAMILIES
+        .iter()
+        .filter(|family| {
+            family.reference.is_some_and(|spec| {
+                spec.endpoint == endpoint
+                    || spec.video_endpoint.is_some_and(|video| video == endpoint)
+            })
+        })
+        .map(|family| family.id)
+        .collect()
+}
+
+/// The endpoint a reference job runs on.
+///
+/// A family whose reference clips have their own endpoint runs there; every
+/// other family keeps its single reference endpoint.
+pub fn reference_endpoint(family_id: &str, has_video_references: bool) -> Option<&'static str> {
+    let spec = video_family(family_id)?.reference?;
+    if has_video_references {
+        Some(spec.video_endpoint.unwrap_or(spec.endpoint))
+    } else {
+        Some(spec.endpoint)
+    }
+}
+
+/// The family's contract as seen on its reference endpoint.
+///
+/// Reference endpoint overrides are applied and i2v-only keys dropped, so a
+/// reference job is judged by the endpoint it actually runs on.
+pub fn reference_family(family_id: &str) -> Option<VideoFamily> {
+    let family = video_family(family_id)?;
+    let spec = family.reference?;
+    Some(VideoFamily {
+        resolutions: spec.resolutions.unwrap_or(family.resolutions),
+        seed: spec.takes_seed,
+        image_drop_keys: NO_DROP_KEYS,
+        ..*family
+    })
+}
+
+/// Read an integral setting without loss.
+///
+/// A missing or JSON-null value is omitted. An integer, an integral float, or
+/// a string of at most 18 digits with an optional sign is its value; anything
+/// else (`4.5`, `"4.5"`, a blank string, a boolean, or text) is refused.
+pub fn whole_number(name: &str, value: Option<&Value>) -> HermesResult<Option<i64>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let parsed = match value {
+        Value::Number(_) => number_as_integer(value),
+        Value::String(text) => whole_number_text(text),
+        _ => None,
+    };
+    parsed.map(Some).ok_or_else(|| {
+        HermesError::Validation(format!(
+            "{name} must be a whole number, not {value}. Omit it for the endpoint default."
+        ))
+    })
+}
+
+/// Parse a signed whole-number string of at most 18 digits.
+fn whole_number_text(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    let digits = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    if digits.is_empty() || digits.len() > 18 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<i64>().ok()
+}
+
+/// The duration a job runs, judged for a `strict_duration` family.
+///
+/// A whole number the endpoint offers is returned, an omitted value stays
+/// omitted, and anything else is refused instead of rounded or clamped. A
+/// family without `strict_duration` is not judged here and returns `None`,
+/// which leaves its existing duration handling in place.
+pub fn checked_duration(
+    family: &VideoFamily,
+    duration: Option<&Value>,
+) -> HermesResult<Option<i64>> {
+    if !family.strict_duration {
+        return Ok(None);
+    }
+    let seconds = whole_number("duration", duration)?;
+    if let Some(seconds) = seconds
+        && !family.offers_duration(seconds)
+    {
+        let offered = if family.duration_enum.is_empty() {
+            format!("{} to {}", family.duration_min, family.duration_max)
+        } else {
+            let values = family
+                .duration_enum
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("one of {values}")
+        };
+        return Err(HermesError::Validation(format!(
+            "{} takes a duration of {offered} seconds, not {seconds}.",
+            family.id
+        )));
+    }
+    Ok(seconds)
+}
+
+/// Raw settings one job was asked to run with.
+///
+/// Every setting is optional; only an absent or JSON-null value is omitted, so
+/// a blank string is judged rather than read as a default.
+pub struct StrictSettings<'a> {
+    /// Family contract of the endpoint the job runs on.
+    pub family: &'a VideoFamily,
+    /// Generation modality the job runs in.
+    pub modality: GenerationModality,
+    /// Prompt text.
+    pub prompt: &'a str,
+    /// Requested aspect ratio.
+    pub aspect_ratio: Option<&'a str>,
+    /// Requested resolution.
+    pub resolution: Option<&'a str>,
+    /// Requested negative prompt.
+    pub negative_prompt: Option<&'a str>,
+    /// Requested `audio` flag as supplied.
+    pub audio: Option<&'a Value>,
+    /// Requested seed as supplied.
+    pub seed: Option<&'a Value>,
+    /// Requested `upscale` flag as supplied.
+    pub upscale: Option<&'a Value>,
+    /// Caller-supplied `model_options` object.
+    pub model_options: &'a Map<String, Value>,
+}
+
+/// Why a family that opted in cannot run these settings exactly as given.
+///
+/// `None` means it can, or that the family did not opt into strict controls.
+/// The checks run in a fixed order so the first unsupported setting is always
+/// the one reported.
+pub fn strict_error(settings: &StrictSettings<'_>) -> Option<String> {
+    let family = settings.family;
+    let aspects = family.aspect_ratios;
+    if family.aspect_follows_input
+        && let Some(requested) = settings.aspect_ratio
+    {
+        let image_sets_it = settings.modality == GenerationModality::Image
+            && family.image_drop_keys.contains(&"aspect_ratio");
+        if image_sets_it && !(requested == "auto" && aspects.contains(&"auto")) {
+            return Some(format!(
+                "{} follows the start image's framing. Leave aspect_ratio out when passing image_url.",
+                family.id
+            ));
+        }
+        if requested.trim().is_empty() {
+            return Some(format!(
+                "{}: aspect_ratio is blank. Leave it out for the default.",
+                family.id
+            ));
+        }
+    }
+    if !family.strict_controls {
+        return None;
+    }
+    let tier = family.resolution_tier(settings.resolution);
+    for (name, value, choices) in [
+        ("resolution", tier.as_deref(), family.resolutions),
+        ("aspect_ratio", settings.aspect_ratio, aspects),
+    ] {
+        if let Some(value) = value
+            && !choices.contains(&value)
+        {
+            return Some(format!(
+                "{} takes {name} {}, not '{value}'.",
+                family.id,
+                choices.join(", ")
+            ));
+        }
+    }
+    if settings
+        .negative_prompt
+        .is_some_and(|text| !text.is_empty())
+        && !family.negative
+    {
+        return Some(format!(
+            "{} does not take negative_prompt. Leave it out.",
+            family.id
+        ));
+    }
+    if let Some(seed) = settings.seed
+        && let Some(issue) = seed_error(family, seed, settings.model_options)
+    {
+        return Some(issue);
+    }
+    if let Some(audio) = settings.audio
+        && audio != &Value::Bool(true)
+        && family.audio_native
+        && !family.audio
+    {
+        return Some(format!(
+            "{} always generates audio and cannot turn it off. Leave audio out.",
+            family.id
+        ));
+    }
+    for (name, value) in [("audio", settings.audio), ("upscale", settings.upscale)] {
+        if let Some(value) = value
+            && !value.is_boolean()
+        {
+            return Some(format!(
+                "{}: {name} must be true or false, not {value}.",
+                family.id
+            ));
+        }
+    }
+    if let Some(limit) = family.prompt_limit(settings.modality) {
+        let characters = settings.prompt.chars().count();
+        if characters > limit {
+            return Some(format!(
+                "{} takes a prompt of at most {limit} characters here; this one has {characters}.",
+                family.id
+            ));
+        }
+    }
+    None
+}
+
+/// Refuse an unsupported seed, naming where it would have to live.
+fn seed_error(
+    family: &VideoFamily,
+    seed: &Value,
+    model_options: &Map<String, Value>,
+) -> Option<String> {
+    if !family.seed {
+        let takes = if operation_keys(family.id).contains(&"seed") {
+            "takes seed only with reference inputs"
+        } else {
+            "does not take seed"
+        };
+        return Some(format!("{} {takes}. Leave it out.", family.id));
+    }
+    let number = match whole_number("seed", Some(seed)) {
+        Ok(Some(number)) => number,
+        Ok(None) => return None,
+        Err(error) => return Some(format!("{}: {error}", family.id)),
+    };
+    if let Some(supplied) = model_options.get("seed") {
+        // Both spellings are read as whole numbers first, so `42`, `42.0`,
+        // and `"42"` agree and only a different number is a conflict.
+        let configured = whole_number("seed", Some(supplied)).ok().flatten();
+        if configured != Some(number) {
+            return Some(format!(
+                "{}: seed {seed} and model_options.seed {supplied} differ. Pass one.",
+                family.id
+            ));
+        }
+    }
+    None
+}
+
+/// Refuse a resolution that is not text before any default, alias lookup, or
+/// job submission.
+///
+/// This is the first check on every video job: a numeric, boolean, list, or
+/// object resolution can never be turned into a tier, so it is refused before
+/// any media is read or any request is built.
+pub fn ensure_text_resolution(resolution: Option<&Value>) -> HermesResult<Option<String>> {
+    match resolution {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.trim().to_owned())),
+        Some(Value::String(_)) => Err(HermesError::Validation(
+            "resolution must be text such as '720p', not a blank string.".to_owned(),
+        )),
+        Some(value) => Err(HermesError::Validation(format!(
+            "resolution must be text such as '720p', not {value}."
+        ))),
+    }
+}
+
+/// Raw settings one job was asked to run with, judged as a whole.
+pub struct VideoJobSettings<'a> {
+    /// Catalogued family the selected model resolves to.
+    pub family_id: &'a str,
+    /// Generation modality the job runs in.
+    pub modality: GenerationModality,
+    /// Prompt text.
+    pub prompt: &'a str,
+    /// Requested aspect ratio.
+    pub aspect_ratio: Option<&'a str>,
+    /// Requested resolution text.
+    pub resolution: Option<&'a str>,
+    /// Requested negative prompt.
+    pub negative_prompt: Option<&'a str>,
+    /// Requested `audio` flag as supplied.
+    pub audio: Option<&'a Value>,
+    /// Requested seed as supplied.
+    pub seed: Option<&'a Value>,
+    /// Requested `upscale` flag as supplied.
+    pub upscale: Option<&'a Value>,
+    /// Requested duration as supplied.
+    pub duration: Option<&'a Value>,
+    /// Caller-supplied `model_options` object.
+    pub model_options: Option<&'a Value>,
+    /// Reference inputs bound to the job.
+    pub references: &'a ReferenceInputs,
+}
+
+/// What the strict-settings path resolved one job to.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VideoJobOutcome {
+    /// Whole-second duration to run, when one was requested and offered.
+    pub duration: Option<i64>,
+    /// Validated operation options to merge into the endpoint payload.
+    pub model_options: BTreeMap<String, Value>,
+}
+
+/// The single strict-settings path for a catalogued family.
+///
+/// Reference jobs are judged by the endpoint they run on, the duration is
+/// resolved before anything else that depends on it, every control is judged
+/// against the family's contract, and the operation options are validated
+/// against the reference inputs in one pass. A selection outside the catalog
+/// is left to its existing handling, so uncatalogued families are unchanged.
+pub fn validate_video_job(settings: &VideoJobSettings<'_>) -> HermesResult<VideoJobOutcome> {
+    let Some(family) = video_family(settings.family_id) else {
+        return Ok(VideoJobOutcome::default());
+    };
+    let endpoint_family = if settings.modality == GenerationModality::Reference {
+        reference_family(family.id).unwrap_or(*family)
+    } else {
+        *family
+    };
+    ensure_reference_limits(&endpoint_family, settings.references)?;
+    let duration = checked_duration(&endpoint_family, settings.duration)?;
+    let empty = Map::new();
+    let supplied_options = settings
+        .model_options
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    if let Some(issue) = strict_error(&StrictSettings {
+        family: &endpoint_family,
+        modality: settings.modality,
+        prompt: settings.prompt,
+        aspect_ratio: settings.aspect_ratio,
+        resolution: settings.resolution,
+        negative_prompt: settings.negative_prompt,
+        audio: settings.audio,
+        seed: settings.seed,
+        upscale: settings.upscale,
+        model_options: supplied_options,
+    }) {
+        return Err(HermesError::Validation(issue));
+    }
+    let model_options = validate_operation_settings(
+        family.id,
+        settings.model_options.unwrap_or(&Value::Null),
+        settings.references,
+        duration,
+        settings.resolution,
+        settings.aspect_ratio,
+    )?;
+    Ok(VideoJobOutcome {
+        duration,
+        model_options,
+    })
+}
+
+/// Refuse reference inputs the endpoint's published limits cannot carry.
+fn ensure_reference_limits(family: &VideoFamily, references: &ReferenceInputs) -> HermesResult<()> {
+    let Some(spec) = family.reference else {
+        if references.is_empty() {
+            return Ok(());
+        }
+        return Err(HermesError::Validation(format!(
+            "{} takes no reference inputs.",
+            family.id
+        )));
+    };
+    for (kind, count, maximum) in [
+        ("image", references.image_urls().len(), spec.max_images),
+        ("video", references.video_urls().len(), spec.max_videos),
+        ("audio", references.audio_urls().len(), spec.max_audios),
+    ] {
+        if count > maximum {
+            return Err(HermesError::Validation(format!(
+                "{} takes at most {maximum} reference {kind} inputs.",
+                family.id
+            )));
+        }
+    }
+    let total = references.image_urls().len()
+        + references.video_urls().len()
+        + references.audio_urls().len();
+    if let Some(maximum) = spec.max_total
+        && total > maximum
+    {
+        return Err(HermesError::Validation(format!(
+            "{} takes at most {maximum} reference inputs in total.",
+            family.id
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2369,5 +3143,633 @@ mod tests {
                 .contains("one position per reference image"),
             "{error}"
         );
+    }
+
+    fn job_settings<'a>(
+        family_id: &'a str,
+        modality: GenerationModality,
+        prompt: &'a str,
+        references: &'a ReferenceInputs,
+    ) -> VideoJobSettings<'a> {
+        VideoJobSettings {
+            family_id,
+            modality,
+            prompt,
+            aspect_ratio: None,
+            resolution: None,
+            negative_prompt: None,
+            audio: None,
+            seed: None,
+            upscale: None,
+            duration: None,
+            model_options: None,
+            references,
+        }
+    }
+
+    fn urls(value: &str, count: usize) -> Vec<String> {
+        vec![value.to_owned(); count]
+    }
+
+    #[test]
+    fn seedance_2_6_selects_every_declared_endpoint() {
+        for selection in [
+            "seedance-2.6",
+            "seedance-2.6/",
+            "bytedance/seedance-2.6",
+            "bytedance/seedance-2.6/text-to-video",
+            "bytedance/seedance-2.6/image-to-video",
+            "bytedance/seedance-2.6/reference-to-video",
+            "  bytedance/seedance-2.6/text-to-video/  ",
+        ] {
+            assert_eq!(
+                normalize_video_family(selection),
+                Some("seedance-2.6"),
+                "{selection}"
+            );
+        }
+        for selection in [
+            "",
+            "bytedance/seedance-2.6/text-to-video/extra",
+            "bytedance/seedance-2.6/mni",
+            "bytedance/seedance-2.0/text-to-video",
+        ] {
+            assert_eq!(normalize_video_family(selection), None, "{selection}");
+        }
+        assert_eq!(
+            normalize_video_family("bytedance/seedance-2.5"),
+            Some("seedance-2.5")
+        );
+        assert_eq!(
+            normalize_video_family("meta/muse-video-2/video-to-video"),
+            Some("muse-video-2")
+        );
+    }
+
+    #[test]
+    fn seedance_2_6_generates_edits_and_extends() {
+        let empty = ReferenceInputs::default();
+        let edit_references = references(&["object.png"], &["source.mp4"]);
+
+        for (duration, expected) in [
+            (json!(4), 4),
+            (json!(30), 30),
+            (json!("8"), 8),
+            (json!(" +8 "), 8),
+            (json!(8.0), 8),
+        ] {
+            let mut settings = job_settings(
+                "seedance-2.6",
+                GenerationModality::Text,
+                "a koi pond",
+                &empty,
+            );
+            settings.duration = Some(&duration);
+            let outcome =
+                validate_video_job(&settings).unwrap_or_else(|error| panic!("{duration}: {error}"));
+            assert_eq!(outcome.duration, Some(expected), "{duration}");
+            assert!(outcome.model_options.is_empty());
+        }
+        for duration in [
+            json!(3),
+            json!(31),
+            json!(45),
+            json!(4.5),
+            json!("4.5"),
+            json!(""),
+            json!(true),
+        ] {
+            let mut settings = job_settings(
+                "seedance-2.6",
+                GenerationModality::Text,
+                "a koi pond",
+                &empty,
+            );
+            settings.duration = Some(&duration);
+            let error = validate_video_job(&settings).unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Validation(_)),
+                "{duration}: {error:?}"
+            );
+        }
+
+        let options = validate_operation_settings(
+            "seedance-2.6",
+            &json!({"task": "editing", "codec": "H265", "output_format": "mov"}),
+            &edit_references,
+            None,
+            Some("1080p"),
+            Some("auto"),
+        )
+        .unwrap();
+        assert_eq!(
+            validated_map(&options),
+            json!({"task": "editing", "codec": "H265", "output_format": "mov"})
+        );
+        let mut payload = Map::new();
+        payload.insert("aspect_ratio".to_owned(), json!("16:9"));
+        apply_operation_settings(&mut payload, &options);
+        assert_eq!(
+            Value::Object(payload),
+            json!({
+                "task": "editing",
+                "codec": "H265",
+                "output_format": "mov",
+                "aspect_ratio": "auto",
+                "duration": "auto",
+            })
+        );
+
+        let extension = validate_operation_settings(
+            "seedance-2.6",
+            &json!({"task": "extension"}),
+            &edit_references,
+            Some(8),
+            Some("4k"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(validated_map(&extension), json!({"task": "extension"}));
+
+        let reference = validate_operation_settings(
+            "seedance-2.6",
+            &json!({"task": "reference", "seed": 42}),
+            &references(&["object.png"], &[]),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            validated_map(&reference),
+            json!({"task": "reference", "seed": 42})
+        );
+
+        // 2.6 has no 480p tier, so it declares no draft.
+        let error = validate_operation_settings(
+            "seedance-2.6",
+            &json!({"draft": true}),
+            &references(&["object.png"], &[]),
+            None,
+            Some("480p"),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("seedance-2.6"), "{error}");
+    }
+
+    #[test]
+    fn seedance_2_6_refuses_settings_it_cannot_run_as_given() {
+        let empty = ReferenceInputs::default();
+        let reference_inputs = references(&["object.png"], &[]);
+
+        for (resolution, accepted) in [
+            ("720p", true),
+            ("1080p", true),
+            ("4k", true),
+            ("2160p", true),
+            ("480p", false),
+            ("2K", false),
+            ("", false),
+        ] {
+            let mut settings =
+                job_settings("seedance-2.6", GenerationModality::Text, "a heron", &empty);
+            settings.resolution = Some(resolution);
+            assert_eq!(
+                validate_video_job(&settings).is_ok(),
+                accepted,
+                "{resolution}"
+            );
+        }
+
+        for (aspect, modality, accepted) in [
+            (Some("16:9"), GenerationModality::Text, true),
+            (Some("auto"), GenerationModality::Text, true),
+            (Some("16:9"), GenerationModality::Image, false),
+            (Some("auto"), GenerationModality::Image, true),
+            (None, GenerationModality::Image, true),
+            (Some(""), GenerationModality::Text, false),
+            (Some("1:2"), GenerationModality::Text, false),
+        ] {
+            let mut settings = job_settings("seedance-2.6", modality, "a heron", &empty);
+            settings.aspect_ratio = aspect;
+            assert_eq!(
+                validate_video_job(&settings).is_ok(),
+                accepted,
+                "{aspect:?} {modality:?}"
+            );
+        }
+
+        let mut settings =
+            job_settings("seedance-2.6", GenerationModality::Text, "a heron", &empty);
+        settings.negative_prompt = Some("blurry");
+        let error = validate_video_job(&settings).unwrap_err();
+        assert!(error.to_string().contains("negative_prompt"), "{error}");
+        // A blank negative prompt asks for nothing and passes.
+        settings.negative_prompt = Some("");
+        assert!(validate_video_job(&settings).is_ok());
+
+        for value in [json!(""), json!("yes"), json!(1)] {
+            let mut settings =
+                job_settings("seedance-2.6", GenerationModality::Text, "a heron", &empty);
+            settings.audio = Some(&value);
+            let error = validate_video_job(&settings).unwrap_err();
+            assert!(
+                error.to_string().contains("true or false"),
+                "{value}: {error}"
+            );
+
+            let mut settings =
+                job_settings("seedance-2.6", GenerationModality::Text, "a heron", &empty);
+            settings.upscale = Some(&value);
+            let error = validate_video_job(&settings).unwrap_err();
+            assert!(
+                error.to_string().contains("true or false"),
+                "{value}: {error}"
+            );
+        }
+
+        let seed = json!(42);
+        let mut settings =
+            job_settings("seedance-2.6", GenerationModality::Text, "a heron", &empty);
+        settings.seed = Some(&seed);
+        let error = validate_video_job(&settings).unwrap_err();
+        assert!(
+            error.to_string().contains("only with reference inputs"),
+            "{error}"
+        );
+
+        // The reference endpoint takes the same seed, and a conflicting
+        // operation seed is refused rather than silently preferred.
+        let mut settings = job_settings(
+            "seedance-2.6",
+            GenerationModality::Reference,
+            "a heron",
+            &reference_inputs,
+        );
+        settings.seed = Some(&seed);
+        assert!(validate_video_job(&settings).is_ok());
+        let conflicting = json!({"seed": 43});
+        let mut settings = job_settings(
+            "seedance-2.6",
+            GenerationModality::Reference,
+            "a heron",
+            &reference_inputs,
+        );
+        settings.seed = Some(&seed);
+        settings.model_options = Some(&conflicting);
+        let error = validate_video_job(&settings).unwrap_err();
+        assert!(error.to_string().contains("differ"), "{error}");
+
+        let blank = json!("");
+        let mut settings = job_settings(
+            "seedance-2.6",
+            GenerationModality::Reference,
+            "a heron",
+            &reference_inputs,
+        );
+        settings.seed = Some(&blank);
+        let error = validate_video_job(&settings).unwrap_err();
+        assert!(error.to_string().contains("whole number"), "{error}");
+    }
+
+    #[test]
+    fn whole_number_reads_only_exact_integers() {
+        assert_eq!(whole_number("duration", None).unwrap(), None);
+        assert_eq!(whole_number("duration", Some(&Value::Null)).unwrap(), None);
+        for (value, expected) in [
+            (json!(8), 8),
+            (json!(8.0), 8),
+            (json!("8"), 8),
+            (json!(" +8 "), 8),
+            (json!("-3"), -3),
+        ] {
+            assert_eq!(
+                whole_number("duration", Some(&value)).unwrap(),
+                Some(expected),
+                "{value}"
+            );
+        }
+        for value in [
+            json!(8.5),
+            json!("8.5"),
+            json!(""),
+            json!("eight"),
+            json!(true),
+            json!([8]),
+            json!({"duration": 8}),
+            json!("1234567890123456789"),
+        ] {
+            let error = whole_number("duration", Some(&value)).unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Validation(_)),
+                "{value}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("whole number"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn muse_video_2_switches_to_its_video_endpoint() {
+        assert_eq!(
+            reference_endpoint("muse-video-2", false),
+            Some("meta/muse-video-2/reference-to-video")
+        );
+        assert_eq!(
+            reference_endpoint("muse-video-2", true),
+            Some("meta/muse-video-2/video-to-video")
+        );
+        assert_eq!(
+            reference_endpoint("seedance-2.6", true),
+            Some("bytedance/seedance-2.6/reference-to-video")
+        );
+        assert_eq!(reference_endpoint("unknown", true), None);
+        assert_eq!(
+            families_at("meta/muse-video-2/video-to-video"),
+            vec!["muse-video-2"]
+        );
+        assert_eq!(
+            families_at("meta/muse-video-2/reference-to-video"),
+            vec!["muse-video-2"]
+        );
+        assert_eq!(
+            families_at("meta/muse-video-2/text-to-video"),
+            Vec::<&str>::new()
+        );
+
+        let reference = reference_family("muse-video-2").unwrap();
+        assert_eq!(reference.resolutions, MUSE_2_RESOLUTIONS);
+        assert!(!reference.seed);
+        assert_eq!(reference.image_drop_keys, &[] as &[&str]);
+        let reference = reference_family("seedance-2.6").unwrap();
+        assert_eq!(reference.resolutions, SEEDANCE_26_RESOLUTIONS);
+        assert!(reference.seed);
+        assert_eq!(reference.image_drop_keys, &[] as &[&str]);
+        assert!(reference_family("unknown").is_none());
+    }
+
+    #[test]
+    fn muse_video_2_refuses_settings_it_cannot_run_as_given() {
+        let empty = ReferenceInputs::default();
+        for (resolution, accepted) in [
+            ("720p", true),
+            ("1080p", false),
+            ("4k", false),
+            ("2160p", false),
+        ] {
+            let mut settings =
+                job_settings("muse-video-2", GenerationModality::Text, "a violin", &empty);
+            settings.resolution = Some(resolution);
+            assert_eq!(
+                validate_video_job(&settings).is_ok(),
+                accepted,
+                "{resolution}"
+            );
+        }
+        for (aspect, modality, accepted) in [
+            (Some("16:9"), GenerationModality::Image, true),
+            (Some("16:9"), GenerationModality::Text, true),
+            (Some("1:1"), GenerationModality::Reference, true),
+            (Some(""), GenerationModality::Text, false),
+        ] {
+            let mut settings = job_settings("muse-video-2", modality, "a violin", &empty);
+            settings.aspect_ratio = aspect;
+            assert_eq!(
+                validate_video_job(&settings).is_ok(),
+                accepted,
+                "{aspect:?} {modality:?}"
+            );
+        }
+
+        let audio = json!(false);
+        let mut settings =
+            job_settings("muse-video-2", GenerationModality::Text, "a violin", &empty);
+        settings.audio = Some(&audio);
+        let error = validate_video_job(&settings).unwrap_err();
+        assert!(error.to_string().contains("cannot turn it off"), "{error}");
+        let audio = json!(true);
+        let mut settings =
+            job_settings("muse-video-2", GenerationModality::Text, "a violin", &empty);
+        settings.audio = Some(&audio);
+        assert!(validate_video_job(&settings).is_ok());
+
+        let seed = json!(1);
+        let mut settings =
+            job_settings("muse-video-2", GenerationModality::Text, "a violin", &empty);
+        settings.seed = Some(&seed);
+        let error = validate_video_job(&settings).unwrap_err();
+        assert!(error.to_string().contains("does not take seed"), "{error}");
+
+        let mut settings =
+            job_settings("muse-video-2", GenerationModality::Text, "a violin", &empty);
+        settings.negative_prompt = Some("blurry");
+        let error = validate_video_job(&settings).unwrap_err();
+        assert!(error.to_string().contains("negative_prompt"), "{error}");
+    }
+
+    #[test]
+    fn muse_video_2_bounds_prompts_per_modality() {
+        let empty = ReferenceInputs::default();
+        for (modality, limit) in [
+            (GenerationModality::Text, 32_000),
+            (GenerationModality::Image, 31_964),
+            (GenerationModality::Reference, 32_000),
+        ] {
+            let accepted = "p".repeat(limit);
+            let settings = job_settings("muse-video-2", modality, &accepted, &empty);
+            assert!(validate_video_job(&settings).is_ok(), "{modality:?}");
+            let refused = "p".repeat(limit + 1);
+            let settings = job_settings("muse-video-2", modality, &refused, &empty);
+            let error = validate_video_job(&settings).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("at most {limit}")),
+                "{modality:?}: {error}"
+            );
+        }
+        let accepted = "p".repeat(32_000);
+        let settings = job_settings("seedance-2.6", GenerationModality::Text, &accepted, &empty);
+        assert!(validate_video_job(&settings).is_ok());
+    }
+
+    #[test]
+    fn reference_input_limits_follow_the_endpoint() {
+        let too_many = ReferenceInputs::from_owned(
+            urls("https://cdn.example.invalid/a.png", 31),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let settings = job_settings(
+            "seedance-2.6",
+            GenerationModality::Reference,
+            "a heron",
+            &too_many,
+        );
+        let error = validate_video_job(&settings).unwrap_err();
+        assert!(
+            error.to_string().contains("at most 30 reference image"),
+            "{error}"
+        );
+
+        let within_limits = ReferenceInputs::from_owned(
+            urls("https://cdn.example.invalid/a.png", 30),
+            urls("https://cdn.example.invalid/b.mp4", 10),
+            Vec::new(),
+        )
+        .unwrap();
+        let settings = job_settings(
+            "seedance-2.6",
+            GenerationModality::Reference,
+            "a heron",
+            &within_limits,
+        );
+        assert!(validate_video_job(&settings).is_ok());
+
+        let too_much_audio = ReferenceInputs::from_owned(
+            Vec::new(),
+            Vec::new(),
+            urls("https://cdn.example.invalid/c.wav", 6),
+        )
+        .unwrap();
+        let settings = job_settings(
+            "muse-video-2",
+            GenerationModality::Reference,
+            "a heron",
+            &too_much_audio,
+        );
+        let error = validate_video_job(&settings).unwrap_err();
+        assert!(
+            error.to_string().contains("at most 5 reference audio"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn strict_path_carries_seedance_editing_and_muse_references() {
+        let edit_references = references(&["object.png"], &["source.mp4"]);
+        let options = json!({"task": "editing", "codec": "H265"});
+        let settings = VideoJobSettings {
+            family_id: "seedance-2.6",
+            modality: GenerationModality::Reference,
+            prompt: "swap the mug",
+            aspect_ratio: Some("auto"),
+            resolution: Some("1080p"),
+            negative_prompt: None,
+            audio: None,
+            seed: None,
+            upscale: None,
+            duration: None,
+            model_options: Some(&options),
+            references: &edit_references,
+        };
+        let outcome = validate_video_job(&settings).unwrap();
+        assert_eq!(outcome.model_options.get("task"), Some(&json!("editing")));
+        assert_eq!(
+            reference_endpoint("seedance-2.6", true),
+            Some("bytedance/seedance-2.6/reference-to-video")
+        );
+
+        let clip_references = references(
+            &["https://cdn.example.invalid/a.png"],
+            &["https://cdn.example.invalid/b.mp4"],
+        );
+        let duration = json!(8);
+        let settings = VideoJobSettings {
+            family_id: "muse-video-2",
+            modality: GenerationModality::Reference,
+            prompt: "restyle the room",
+            aspect_ratio: None,
+            resolution: Some("720p"),
+            negative_prompt: None,
+            audio: None,
+            seed: None,
+            upscale: None,
+            duration: Some(&duration),
+            model_options: None,
+            references: &clip_references,
+        };
+        let outcome = validate_video_job(&settings).unwrap();
+        assert_eq!(outcome.duration, Some(8));
+        assert!(outcome.model_options.is_empty());
+        assert_eq!(
+            reference_endpoint("muse-video-2", true),
+            Some("meta/muse-video-2/video-to-video")
+        );
+    }
+
+    #[test]
+    fn family_catalog_is_sorted_and_consistent() {
+        let ids = video_families()
+            .iter()
+            .map(|family| family.id)
+            .collect::<Vec<_>>();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted);
+        for family in video_families() {
+            assert!(family.duration_min <= family.duration_max, "{}", family.id);
+            assert!(!family.resolutions.is_empty(), "{}", family.id);
+            assert!(!family.aspect_ratios.is_empty(), "{}", family.id);
+            for (alias, tier) in family.resolution_aliases {
+                assert!(family.resolutions.contains(tier), "{} {alias}", family.id);
+            }
+            for (name, limit) in family.prompt_limits {
+                assert!(
+                    GenerationModality::from_name(name).is_some(),
+                    "{} {name}",
+                    family.id
+                );
+                assert!(*limit > 0, "{}", family.id);
+            }
+            if let Some(spec) = family.reference {
+                assert!(spec.max_images > 0, "{}", family.id);
+                assert!(spec.max_videos > 0, "{}", family.id);
+                assert!(spec.max_audios > 0, "{}", family.id);
+                assert!(families_at(spec.endpoint).contains(&family.id));
+            }
+            assert_eq!(
+                normalize_video_family(family.id),
+                Some(family.id),
+                "{}",
+                family.id
+            );
+        }
+        assert_eq!(
+            video_family("muse-video-2").map(|family| family.id),
+            Some("muse-video-2")
+        );
+        assert!(video_family("unknown").is_none());
+        assert!(operation_keys("seedance-2.6").contains(&"output_format"));
+        assert!(operation_keys("seedance-2.6").contains(&"seed"));
+        assert!(!operation_keys("seedance-2.6").contains(&"draft"));
+    }
+
+    #[test]
+    fn non_text_resolution_is_refused_before_any_lookup() {
+        assert_eq!(ensure_text_resolution(None).unwrap(), None);
+        assert_eq!(ensure_text_resolution(Some(&Value::Null)).unwrap(), None);
+        assert_eq!(
+            ensure_text_resolution(Some(&json!(" 1080p "))).unwrap(),
+            Some("1080p".to_owned())
+        );
+        for value in [
+            json!(720),
+            json!(720.0),
+            json!(true),
+            json!([]),
+            json!({}),
+            json!(""),
+            json!("  "),
+        ] {
+            let error = ensure_text_resolution(Some(&value)).unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Validation(_)),
+                "{value}: {error:?}"
+            );
+            assert!(error.to_string().contains("resolution"), "{value}: {error}");
+        }
     }
 }

@@ -17,7 +17,9 @@
 //!   `video_generation` tools;
 //! - [`video_controls`] — fail-closed `model_options` validation for FAL video
 //!   families: per-modality creative control schemas, Seedance and FLUX
-//!   operation settings, keyframe pairing, and payload normalization.
+//!   operation settings, keyframe pairing, payload normalization, and the
+//!   family catalog with the single strict-settings path every video job is
+//!   judged by before it is assembled.
 //!
 //! All outbound URLs pass through [`hermes_security::SsrfPolicy`] on the blocking
 //! pool, are pinned to their validated DNS answers on a per-request client, and are
@@ -70,9 +72,12 @@ pub use tts::{
 pub use video_controls::{
     FLUX_KEYFRAME_FPS, FLUX_KEYFRAME_MAX_SECONDS, FLUX_KEYFRAME_MIN_SECONDS, GenerationModality,
     MAX_FRAME_INDICES, MAX_MODEL_OPTION_ENTRIES, MAX_OPTION_KEY_CHARS,
-    MAX_REFERENCE_INPUTS_PER_KIND, MAX_REFERENCE_URL_CHARS, ReferenceInputs,
-    apply_operation_settings, operation_keyframes, resolve_creative_controls,
-    resolve_visual_options, validate_operation_settings, validate_video_model_options,
+    MAX_REFERENCE_INPUTS_PER_KIND, MAX_REFERENCE_URL_CHARS, ReferenceInputs, ReferenceSpec,
+    SIX_ASPECT_RATIOS, StrictSettings, VideoFamily, VideoJobOutcome, VideoJobSettings,
+    apply_operation_settings, checked_duration, ensure_text_resolution, families_at,
+    normalize_video_family, operation_keyframes, reference_endpoint, reference_family,
+    resolve_creative_controls, resolve_visual_options, strict_error, validate_operation_settings,
+    validate_video_job, validate_video_model_options, video_families, video_family, whole_number,
 };
 pub use voice::{
     DEFAULT_TTS_CHUNK_CHARS, MAX_TRANSCRIPT_EXPORT_BYTES, MAX_VOICE_TURN_CHARS, VoiceMode,

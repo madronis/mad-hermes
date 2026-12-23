@@ -9,6 +9,7 @@
 pub mod checkpoints;
 pub mod compressor;
 pub mod delegate;
+pub mod dispatch_receipts;
 pub mod engine;
 pub mod error_surface;
 pub mod hooks;
@@ -20,6 +21,8 @@ pub mod receipts;
 pub mod stream_fence;
 pub mod trajectory;
 pub mod turn_policy;
+pub mod turn_retry_receipt;
+pub mod usage_anchor;
 
 pub use checkpoints::{
     CheckpointDiff, CheckpointInfo, CheckpointManager, DEFAULT_MAX_CHECKPOINTS, undo_hint,
@@ -32,12 +35,21 @@ pub use compressor::{
     prune_tool_results_to_budget,
 };
 pub use delegate::{
-    DelegateCancelToken, DelegationStop, IntoSessionId, MAX_OUTPUT_SCHEMA_DEPTH,
-    MAX_OUTPUT_SCHEMA_NODES, MAX_OUTPUT_SCHEMA_PROPERTIES, MAX_PARALLEL_SUBAGENTS, SubagentOutcome,
-    SubagentSpec, run_subagent, run_subagents_parallel, run_subagents_parallel_with_secrets,
-    validate_subagent_output_schema,
+    DelegateCancelToken, DelegationCohortChild, DelegationCohortKey, DelegationRoute,
+    DelegationStop, IntoSessionId, LeaderProgress, LeaderSignal, MAX_OUTPUT_SCHEMA_DEPTH,
+    MAX_OUTPUT_SCHEMA_NODES, MAX_OUTPUT_SCHEMA_PROPERTIES, MAX_PARALLEL_SUBAGENTS, PromptCacheGate,
+    StableCredentialIdentity, SubagentOutcome, SubagentSpec, run_subagent,
+    run_subagent_with_receipt, run_subagent_with_receipt_and_secrets, run_subagents_parallel,
+    run_subagents_parallel_with_secrets, validate_subagent_output_schema,
 };
-pub use engine::{AIAgent, AgentConfig, SteerOrigin, SteerTicket, TurnOutcome};
+pub use dispatch_receipts::{
+    Admission, AutoResumePolicy, AutoResumeReceipt, AutoResumeVerdict, ClaimOutcome,
+    DispatchReceipt, DispatchReceipts, FencedSummary, ReceiptOwner, prepare_auto_resume,
+};
+pub use engine::{
+    AIAgent, AgentConfig, SteerOrigin, SteerTicket, SteerTicketFate, SteerTicketState, TurnOutcome,
+    interrupted_steer_refusal_detail, steer_evidence_notice,
+};
 pub use hermes_providers::diagnostics::{
     FirstOutputKind, TurnTrace, TurnTraceGuard, current_turn_trace, scope_turn_trace,
     scope_without_turn_trace,
@@ -67,7 +79,20 @@ pub use trajectory::{
     MAX_TRAJECTORY_LINE_BYTES, TrajectoryReader, TrajectoryTurn, TrajectoryWriter, export_atif,
     export_sharegpt,
 };
-pub use turn_policy::{failed_turn_notice, failed_turn_slice};
+pub use turn_policy::{
+    BatchTraceEntry, BatchTraceReason, MAX_BATCH_TRACE_ENTRIES, MAX_BATCH_TRACE_LINE_CHARS,
+    TurnFailureReason, failed_turn_notice, failed_turn_slice, failure_reason_from_error,
+    is_effectful_owned_name, is_effectful_toolset, malformed_tool_call_copy,
+    malformed_tool_call_failure, plan_batch_trace, render_batch_trace,
+};
+pub use turn_retry_receipt::{
+    MAX_RETRY_ATTEMPTS, MAX_RETRY_CHARS, MAX_RETRY_RECEIPTS, MAX_RETRY_WAIT_MS, RetryCause,
+    RetryOutcome, RetryReceipt, RetryReceiptLog,
+};
+pub use usage_anchor::{
+    UsageAnchor, anchor_matches, anchored_context_tokens, capture_usage_anchor, persisted_value,
+    release_discarded_reply, restore_persisted, unpriced_delta,
+};
 
 /// Crate version string.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

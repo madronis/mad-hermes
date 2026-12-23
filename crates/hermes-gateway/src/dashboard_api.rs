@@ -727,6 +727,8 @@ async fn capabilities() -> Response {
                 "/v1/chat/completions",
                 "/v1/responses",
                 "/v1/responses/{id}",
+                "/v1/runs",
+                "/v1/runs/{run_id}/cancel",
                 "/api/status",
                 "/api/sessions",
                 "/api/sessions/{id}",
@@ -762,6 +764,9 @@ async fn capabilities() -> Response {
                 "toolsets_api": true,
                 "responses_api": true,
                 "responses_store": true,
+                "run_submission": true,
+                "run_if_busy": true,
+                "run_cancel": true,
                 "memory_api": true,
                 "memory_search": true,
                 "pairing_status": true,
@@ -1686,7 +1691,9 @@ async fn list_sessions(
     };
     let store = Arc::clone(&state.store);
     let sessions = crate::server::run_blocking_storage(&state.storage_permits, move || {
-        store.list_sessions(limit, 0)
+        // The dashboard list answers a waiting client: take the committed
+        // rows instead of queueing behind token accounting.
+        store.list_sessions_snapshot(limit, 0)
     })
     .await;
     match sessions {
@@ -1711,7 +1718,8 @@ async fn get_session(
     };
     let store = Arc::clone(&state.store);
     let session = crate::server::run_blocking_storage(&state.storage_permits, move || {
-        store.get_session(&session_id)
+        // One session view also answers a waiting client.
+        store.get_session_snapshot(&session_id)
     })
     .await;
     match session {

@@ -1,9 +1,12 @@
-//! Persisted user-row display kinds that mark producer bookkeeping rather than human input.
+//! Persisted transcript-row display kinds for producer bookkeeping and ledger markers.
 
 #![forbid(unsafe_code)]
 
 /// Display kind for a self-injected internal notification turn.
 pub const INTERNAL_NOTIFICATION_DISPLAY_KIND: &str = "internal_notification";
+
+/// Display kind for the zero-token ledger row left by output interrupted mid-stream.
+pub const INTERRUPTED_STREAM_DISPLAY_KIND: &str = "interrupted_stream";
 
 /// Display kinds for asynchronous producer completion notices.
 pub const PRODUCER_NOTICE_DISPLAY_KINDS: [&str; 2] =

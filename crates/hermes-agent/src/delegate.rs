@@ -7,10 +7,11 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 
 use hermes_core::{
-    AgentEvent, HermesError, HermesResult, Message, Role, SecretScope, SessionId, TokenUsage,
-    truncate_head_tail, validate_subagent_schema_definition,
+    AgentEvent, HermesConfig, HermesError, HermesResult, Message, Role, SecretScope, SessionId,
+    TokenUsage, truncate_head_tail, validate_subagent_schema_definition,
 };
 pub use hermes_core::{
     MAX_OUTPUT_SCHEMA_DEPTH, MAX_OUTPUT_SCHEMA_NODES, MAX_OUTPUT_SCHEMA_PROPERTIES,
@@ -22,6 +23,9 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::compressor::format_child_brief;
+use crate::dispatch_receipts::{
+    Admission, ClaimOutcome, DispatchReceipt, DispatchReceipts, ReceiptOwner,
+};
 use crate::engine::AIAgent;
 use crate::receipts::{self, SharedWorkspaceEntry, SubagentChecksSummary};
 
@@ -48,6 +52,12 @@ const MAX_CONCURRENT_SUBAGENTS_GLOBAL: usize = 32;
 
 /// Maximum number of direct subagent delegations running concurrently per parent session.
 const MAX_CONCURRENT_SUBAGENTS_PER_PARENT: usize = 8;
+
+/// Maximum persisted ancestor hops inspected for a durable session stop.
+///
+/// A longer lineage fails closed instead of issuing an unbounded synchronous
+/// storage walk while the parent's delivery gate is held.
+const MAX_ANCESTOR_HOPS: usize = 64;
 
 /// Cooperative, first-write-wins cancellation shared by one delegated run.
 ///
@@ -154,9 +164,10 @@ pub struct SubagentOutcome {
     pub ok: bool,
     /// Parsed JSON output when `SubagentSpec::output_schema` was supplied and validated.
     ///
-    /// The value is stored unredacted so callers can redact it with their own
-    /// secret scope; the `Debug` implementation renders only `"<redacted>"` so
-    /// logging an outcome cannot leak the raw structured payload.
+    /// Every string leaf and object key is redacted with the delegating caller's
+    /// secret scope before the value is stored. The `Debug` implementation
+    /// renders only `"<redacted>"` so logging an outcome cannot leak the
+    /// structured payload.
     pub structured_output: Option<Value>,
     /// Checks the child actually ran, read from its own tool results rather than
     /// its summary, together with the files it changed.
@@ -306,6 +317,47 @@ pub fn validate_subagent_output_schema(
     let mut remaining_steps: usize = MAX_OUTPUT_SCHEMA_STEPS;
     validate_instance_against_schema(&output_value, schema, &mut remaining_steps)?;
     Ok(output_value)
+}
+
+/// Redact every string leaf and object key in a validated structured-output tree.
+///
+/// The walk uses an explicit worklist rather than recursion, so an untrusted
+/// payload cannot exhaust the stack. Nodes deeper than `max_depth` are replaced
+/// with `"[REDACTED]"` and never descended, which fails closed if a caller ever
+/// passes a tree the schema validator did not bound to
+/// [`MAX_OUTPUT_SCHEMA_DEPTH`].
+fn redact_json_value(value: &mut Value, secrets: Option<&SecretScope>, max_depth: usize) {
+    let mut stack = vec![(value, 0_usize)];
+    while let Some((current, depth)) = stack.pop() {
+        if depth > max_depth {
+            *current = Value::String("[REDACTED]".to_owned());
+            continue;
+        }
+        match current {
+            Value::String(text) => {
+                *text = Redactor::redact_text(text, secrets);
+            }
+            Value::Array(items) => {
+                let child_depth = depth.saturating_add(1);
+                for item in items.iter_mut() {
+                    stack.push((item, child_depth));
+                }
+            }
+            Value::Object(map) => {
+                let mut redacted = serde_json::Map::with_capacity(map.len());
+                for (key, child) in std::mem::take(map) {
+                    let key = Redactor::redact_text(&key, secrets);
+                    let _ = redacted.insert(key, child);
+                }
+                *map = redacted;
+                let child_depth = depth.saturating_add(1);
+                for child in map.values_mut() {
+                    stack.push((child, child_depth));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Maximum bracket nesting of a raw JSON payload, ignoring bracket characters
@@ -927,9 +979,15 @@ impl Drop for SubagentRunGuard {
             return;
         }
         let summary = "Delegated turn interrupted before producing a terminal outcome.";
-        if let Err(error) =
-            record_failure_transcript(&self.agent, &self.child_session_id, &self.prompt, summary)
-        {
+        // `self.prompt` was already redacted when the guard was constructed, so
+        // no second secret scope is needed for this fallback transcript.
+        if let Err(error) = record_failure_transcript(
+            &self.agent,
+            &self.child_session_id,
+            &self.prompt,
+            summary,
+            None,
+        ) {
             tracing::warn!(
                 child_session_id = %self.child_session_id,
                 %error,
@@ -1011,6 +1069,9 @@ pub async fn run_subagents_parallel(
 /// Every task delegates to [`run_subagent_with_secrets`], preserving registry
 /// capacity checks, lineage, cancellation propagation, and child evidence. The
 /// semaphore bounds scheduling, while results are restored to input order.
+/// Children that share a prompt-cache cohort (`delegation.prefix_stagger_seconds`)
+/// wait — bounded by that knob — for their cohort's leader to write the shared
+/// cache before starting; a child stopped while it waited never starts.
 ///
 /// Each outcome carries the checks its child actually ran. Because the children
 /// of one batch share the parent's workspace, no check of a batch of two or more
@@ -1061,6 +1122,11 @@ pub async fn run_subagents_parallel_with_secrets(
         return Err(cancelled_before_start());
     }
 
+    // Prompt-cache cohort warm-up (`delegation.prefix_stagger_seconds`): off
+    // by default, so a batch without the knob keeps today's behavior.
+    let stagger = prefix_stagger_duration(agent.config());
+    let gate = PromptCacheGate::for_children(&batch_cohort_children(&agent, specs.len()), stagger);
+
     let result_count = specs.len();
     let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_SUBAGENTS));
     let mut tasks = JoinSet::new();
@@ -1071,6 +1137,7 @@ pub async fn run_subagents_parallel_with_secrets(
         let cancel = cancel.clone();
         let secrets = secrets.clone();
         let semaphore = Arc::clone(&semaphore);
+        let gate = gate.clone();
         let abort_handle = tasks.spawn(async move {
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return (
@@ -1080,7 +1147,14 @@ pub async fn run_subagents_parallel_with_secrets(
                     )),
                 );
             };
-            let result = run_subagent_with_secrets(
+            if let Some(gate) = gate.as_ref()
+                && !gate.wait_for_cohort(index, &cancel).await
+            {
+                return (index, Err(cancelled_before_start()));
+            }
+            let leader_signal = gate.as_ref().and_then(|gate| gate.leader_signal(index));
+            let _leader_release = leader_signal.clone().map(LeaderTerminalGuard);
+            let result = run_subagent_gated_with_secrets(
                 agent,
                 parent_session_id,
                 spec,
@@ -1088,6 +1162,8 @@ pub async fn run_subagents_parallel_with_secrets(
                 max_depth,
                 cancel,
                 secrets.as_deref(),
+                leader_signal,
+                None,
             )
             .await;
             (index, result)
@@ -1172,6 +1248,554 @@ async fn collect_subagent_tasks(
         .collect()
 }
 
+/// Non-reversible `sha256:<16 hex>` fingerprint of one credential value.
+///
+/// The digest is the only form a raw key value ever takes inside a cohort
+/// identity, so identities, logs, and debug renderings can never echo the
+/// secret itself.
+fn fingerprint_secret_value(value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let digest = Redactor::sha256_hex(value.as_bytes());
+    format!("sha256:{}", &digest[..16])
+}
+
+/// Stable identity of the credential a delegated child's requests carry.
+///
+/// Identities compare without the raw token ever being stored, logged, or
+/// hashed into anything reversible, and without minting a token from a source:
+/// a static key is compared by a non-reversible fingerprint, a token source
+/// by a fingerprint of its stable account identity (the command that mints
+/// its tokens, or the profile login it serves), and a source with no stable
+/// identity only by the one shared handle every cohort member must hold.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StableCredentialIdentity {
+    /// No credential identity is visible at the layer that grouped the batch.
+    ///
+    /// Every child of one parallel batch reaches its provider through the
+    /// same parent session, so such children still share one cohort; the
+    /// route and profile-home components of the key carry the account scope.
+    Keyless,
+    /// A static key, identified by a non-reversible `sha256:<16 hex>` fingerprint.
+    KeyFingerprint(String),
+    /// A token source with a stable account identity, identified by a
+    /// fingerprint of that identity; the token itself is never minted for it.
+    TokenSourceFingerprint(String),
+    /// A token source with no stable identity: only children holding this
+    /// same shared handle join one cohort.
+    SharedHandle(usize),
+}
+
+impl StableCredentialIdentity {
+    /// Identity of a static key value; an empty value is keyless.
+    #[must_use]
+    pub fn key(value: &str) -> Self {
+        if value.is_empty() {
+            return Self::Keyless;
+        }
+        Self::KeyFingerprint(fingerprint_secret_value(value))
+    }
+
+    /// Identity of a token source's stable account identity, for example the
+    /// command that mints its tokens or the profile login it serves; an empty
+    /// identity is keyless. The token itself is never minted for this.
+    #[must_use]
+    pub fn token_source(identity: &str) -> Self {
+        if identity.is_empty() {
+            return Self::Keyless;
+        }
+        Self::TokenSourceFingerprint(fingerprint_secret_value(identity))
+    }
+
+    /// Identity of a shared token-source handle: only children constructed
+    /// with this same handle join one cohort.
+    #[must_use]
+    pub const fn shared_handle(handle: usize) -> Self {
+        Self::SharedHandle(handle)
+    }
+}
+
+/// Provider, endpoint, model, and wire dialect of one delegated child's route.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct DelegationRoute {
+    /// Provider identifier as routed (`anthropic`, `openai`, ...).
+    pub provider: String,
+    /// Optional endpoint override the route pins.
+    pub base_url: Option<String>,
+    /// Model identifier the child's requests carry.
+    pub model: String,
+    /// API wire dialect (`chat_completions`, `responses`, `anthropic_messages`).
+    pub api_mode: Option<String>,
+}
+
+impl fmt::Debug for DelegationRoute {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DelegationRoute")
+            .field("provider", &self.provider)
+            .field(
+                "base_url",
+                &self.base_url.as_deref().map(redact_url_userinfo),
+            )
+            .field("model", &self.model)
+            .field("api_mode", &self.api_mode)
+            .finish()
+    }
+}
+
+/// Replace the credential in a URL's authority with `[REDACTED]`
+/// (`https://user:pass@host/` → `https://[REDACTED]@host/`).
+///
+/// The surgery is textual so values a URL parser rejects (bare hosts, bad
+/// ports) still redact: everything before the last `@` of the authority —
+/// the text between the scheme's `://` and the first `/`, `?`, or `#` — is
+/// replaced, keeping the `@` separator. A value with no `@` in its authority
+/// is returned unchanged.
+#[must_use]
+fn redact_url_userinfo(raw: &str) -> String {
+    let authority_start = raw.find("://").map_or(0, |index| index + 3);
+    let authority = &raw[authority_start..];
+    let authority_end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
+    let Some(at) = authority[..authority_end].rfind('@') else {
+        return raw.to_owned();
+    };
+    let host_start = authority_start + at;
+    let mut redacted = String::with_capacity(raw.len());
+    redacted.push_str(&raw[..authority_start]);
+    redacted.push_str("[REDACTED]");
+    redacted.push_str(&raw[host_start..]);
+    redacted
+}
+
+/// Cohort identity of one delegated child: children with equal keys are
+/// expected to share one provider cache entry.
+///
+/// A scheduling heuristic, not proof of identical request bytes: a false
+/// match costs at most one bounded wait, and request bytes are never read.
+/// The credential is compared by its stable identity (see
+/// [`StableCredentialIdentity`]), never by a raw token value and never by
+/// minting a token from a source.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DelegationCohortKey {
+    /// Route the child's requests take.
+    route: DelegationRoute,
+    /// Profile home directory the child delegates under.
+    profile_home: Option<String>,
+    /// Stable identity of the child's credential.
+    credential: StableCredentialIdentity,
+    /// SHA-256 digest of the child's frozen system prompt, when one is pinned.
+    system_prompt_digest: Option<String>,
+    /// Sorted names of the tools the child's requests expose.
+    tool_names: Vec<String>,
+}
+
+/// Route and cache-relevance facts of one child in a parallel delegation
+/// batch, as seen before the child starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationCohortChild {
+    /// Route the child's requests take.
+    pub route: DelegationRoute,
+    /// Profile home directory the child delegates under.
+    pub profile_home: Option<String>,
+    /// Stable identity of the child's credential.
+    pub credential: StableCredentialIdentity,
+    /// SHA-256 digest of the child's frozen system prompt, when one is pinned.
+    pub system_prompt_digest: Option<String>,
+    /// Names of the tools the child's requests expose.
+    pub tool_names: Vec<String>,
+    /// Whether the route benefits from provider prompt caching; for the rest
+    /// the warm-up wait would be pure latency.
+    pub use_prompt_caching: bool,
+    /// Number of entries in the credential pool the child leases from, when
+    /// any. A pool with several entries binds the credential only once the
+    /// child runs, after the gate.
+    pub credential_pool_entries: Option<usize>,
+}
+
+impl DelegationCohortChild {
+    /// Whether this child joins a prompt-cache cohort.
+    ///
+    /// Only routes that benefit from provider prompt caching wait, and a child
+    /// leasing from a pool with several entries binds its credential only
+    /// once it runs — after the gate — so it neither leads nor follows.
+    #[must_use]
+    pub fn joins_cohort(&self) -> bool {
+        self.use_prompt_caching
+            && self
+                .credential_pool_entries
+                .is_none_or(|entries| entries <= 1)
+    }
+
+    /// The child's cohort key: same route, account scope (profile home and
+    /// credential), and frozen prefix (system prompt and tool names).
+    #[must_use]
+    pub fn cohort_key(&self) -> DelegationCohortKey {
+        let mut tool_names = self.tool_names.clone();
+        tool_names.sort_unstable();
+        tool_names.dedup();
+        DelegationCohortKey {
+            route: self.route.clone(),
+            profile_home: self.profile_home.clone(),
+            credential: self.credential.clone(),
+            system_prompt_digest: self.system_prompt_digest.clone(),
+            tool_names,
+        }
+    }
+}
+
+/// How far a cohort leader has progressed toward opening its cohort's gate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LeaderProgress {
+    /// The leader has started but not yet produced response evidence.
+    Pending,
+    /// The leader's first response began or landed; its request has written
+    /// the cache entry its cohort shares.
+    FirstResponse,
+    /// The leader's run ended (success, failure, or cancellation); nothing
+    /// more can open the gate.
+    Terminal,
+}
+
+impl LeaderProgress {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Pending => 0,
+            Self::FirstResponse => 1,
+            Self::Terminal => 2,
+        }
+    }
+}
+
+/// A cohort leader's shared release signal.
+#[derive(Clone)]
+pub struct LeaderSignal {
+    progress: Arc<watch::Sender<LeaderProgress>>,
+}
+
+impl LeaderSignal {
+    fn pending() -> Self {
+        let (progress, _) = watch::channel(LeaderProgress::Pending);
+        Self {
+            progress: Arc::new(progress),
+        }
+    }
+
+    /// Advance the signal to `next`; it never moves backwards.
+    pub fn advance(&self, next: LeaderProgress) {
+        self.progress.send_modify(|current| {
+            if current.rank() < next.rank() {
+                *current = next;
+            }
+        });
+    }
+
+    /// Subscribe to the leader's progress.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<LeaderProgress> {
+        self.progress.subscribe()
+    }
+
+    /// Whether the leader's gate is already open for its cohort.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        *self.progress.borrow() != LeaderProgress::Pending
+    }
+}
+
+/// Marks a leader [`LeaderProgress::Terminal`] when its run ends, however it ends.
+///
+/// Held across the leader's delegated run — success, failure, or the task
+/// future itself being dropped — so a slow or aborted leader can never
+/// deadlock its cohort's followers on the wait alone.
+struct LeaderTerminalGuard(LeaderSignal);
+
+impl Drop for LeaderTerminalGuard {
+    fn drop(&mut self) {
+        self.0.advance(LeaderProgress::Terminal);
+    }
+}
+
+/// Bounded prompt-cache warm-up staggering for one parallel delegation batch.
+///
+/// Children in one batch send the same tool definitions and system-prompt
+/// scaffold; only the first user turn (each task's context and goal) differs.
+/// Started together, every child's first request misses the provider cache
+/// and pays the full prefix. The gate splits the batch into cohorts (children
+/// expected to share one cache entry, see
+/// [`DelegationCohortChild::cohort_key`]) and lets each cohort's first child
+/// — its leader — run at once. It holds the rest of that cohort until the
+/// leader's first response has started, it has finished, or the cap elapses,
+/// whichever comes first. The wait is gone the moment the cache can be read,
+/// so the cost of opting in is close to one time-to-first-token, not a fixed
+/// per-child sleep. An uncached or differently routed first task leaves later
+/// cache-sharing siblings gated on their own cohort's leader, and one
+/// cohort's leader never holds another cohort's members. A child whose
+/// credential is only picked when it starts (a pool with several entries)
+/// joins no cohort: its pre-lease key says nothing about the account its
+/// request will use.
+#[derive(Clone)]
+pub struct PromptCacheGate {
+    /// Longest a cohort follower waits for its leader before starting anyway.
+    max_wait: Duration,
+    /// Leader index each cohort follower waits on; `None` for leaders and
+    /// children that join no cohort.
+    follower_leader: Vec<Option<usize>>,
+    /// Per-leader release signals; `None` for followers and non-joining children.
+    signals: Vec<Option<Arc<LeaderSignal>>>,
+}
+
+impl PromptCacheGate {
+    /// Build the gate for `children`, or `None` when no cohort has a follower.
+    ///
+    /// The leader of each cohort is its first child in batch order. Returns
+    /// `None` when `max_wait` is zero, the batch holds fewer than two
+    /// children, or every cohort holds exactly one child: there is nothing
+    /// to share, so no child waits.
+    #[must_use]
+    pub fn for_children(children: &[DelegationCohortChild], max_wait: Duration) -> Option<Self> {
+        if max_wait.is_zero() || children.len() < 2 {
+            return None;
+        }
+        let mut leaders: HashMap<DelegationCohortKey, usize> = HashMap::new();
+        let mut follower_leader: Vec<Option<usize>> = vec![None; children.len()];
+        let mut signals: Vec<Option<Arc<LeaderSignal>>> = vec![None; children.len()];
+        let mut has_follower = false;
+        for (index, child) in children.iter().enumerate() {
+            if !child.joins_cohort() {
+                continue;
+            }
+            let key = child.cohort_key();
+            if let Some(&leader) = leaders.get(&key) {
+                follower_leader[index] = Some(leader);
+                has_follower = true;
+            } else {
+                leaders.insert(key, index);
+                signals[index] = Some(Arc::new(LeaderSignal::pending()));
+            }
+        }
+        if !has_follower {
+            return None;
+        }
+        Some(Self {
+            max_wait,
+            follower_leader,
+            signals,
+        })
+    }
+
+    /// The leader this child waits on: `None` when it leads its own cohort,
+    /// joins no cohort, or the index is out of range.
+    #[must_use]
+    pub fn leader_of(&self, index: usize) -> Option<usize> {
+        self.follower_leader.get(index).copied().flatten()
+    }
+
+    /// Whether `index` leads a cohort of this batch.
+    #[must_use]
+    pub fn is_leader(&self, index: usize) -> bool {
+        self.signals.get(index).is_some_and(Option::is_some)
+    }
+
+    /// The release signal for the cohort `index` leads, when it leads one.
+    #[must_use]
+    pub fn leader_signal(&self, index: usize) -> Option<LeaderSignal> {
+        self.signals
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|signal| (**signal).clone())
+    }
+
+    /// Wait until `index`'s cohort gate opens.
+    ///
+    /// Returns immediately for leaders and children that join no cohort.
+    /// Returns `true` when the child may start — its cohort's leader produced
+    /// its first response, finished, or the cap elapsed, whichever came first
+    /// — and `false` when the delegation was stopped while the child waited,
+    /// in which case the caller must not start the child.
+    pub async fn wait_for_cohort(&self, index: usize, cancel: &watch::Receiver<bool>) -> bool {
+        let Some(leader) = self.leader_of(index) else {
+            return true;
+        };
+        let Some(signal) = self.signals.get(leader).and_then(Option::as_ref) else {
+            return true;
+        };
+        if signal.is_open() {
+            return true;
+        }
+        let mut progress = signal.subscribe();
+        let mut cancel = cancel.clone();
+        // `checked_add` refuses to overflow the clock: a cap of `Duration::MAX`
+        // (or any duration past the end of monotonic time) leaves no deadline,
+        // so the wait stays cancellable and leader-driven instead of panicking.
+        let deadline = tokio::time::Instant::now().checked_add(self.max_wait);
+        loop {
+            if *cancel.borrow() {
+                return false;
+            }
+            if *progress.borrow() != LeaderProgress::Pending {
+                return true;
+            }
+            tokio::select! {
+                changed = progress.changed() => {
+                    if changed.is_err() || *progress.borrow() != LeaderProgress::Pending {
+                        return true;
+                    }
+                }
+                changed = cancel.changed() => {
+                    if changed.is_err() || *cancel.borrow() {
+                        return false;
+                    }
+                }
+                () = sleep_until_deadline(deadline) => return true,
+            }
+        }
+    }
+}
+
+/// Sleep until `deadline`, or forever when the cap overflowed the clock: the
+/// wait stays cancellable and leader-driven, and the cap simply never fires.
+async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Upper bound for `delegation.prefix_stagger_seconds` (upstream clamps to 60).
+const MAX_PREFIX_STAGGER_SECONDS: f64 = 60.0;
+
+/// `delegation.prefix_stagger_seconds` from the round-tripped upstream
+/// section, clamped to `0..=60` seconds.
+///
+/// Zero — missing, negative, or non-numeric — keeps the warm-up wait off; a
+/// non-numeric value logs and opts out, matching the upstream knob.
+fn prefix_stagger_duration(config: &HermesConfig) -> Duration {
+    let Some(raw) = config
+        .upstream
+        .get("delegation")
+        .and_then(|section| section.get("prefix_stagger_seconds"))
+    else {
+        return Duration::ZERO;
+    };
+    let Some(seconds) = raw.as_f64().filter(|value| value.is_finite()) else {
+        tracing::warn!(
+            "delegation.prefix_stagger_seconds is not a number; the prompt-cache warm-up wait is off"
+        );
+        return Duration::ZERO;
+    };
+    if seconds <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs_f64(seconds.min(MAX_PREFIX_STAGGER_SECONDS))
+}
+
+/// Whether a route's provider applies prompt-cache markers to its requests.
+///
+/// This port marks Anthropic Messages routes (the adapter writes
+/// `cache_control` breakpoints); on other routes the warm-up wait would be
+/// pure latency, so their children start ungated.
+fn route_uses_prompt_caching(config: &HermesConfig) -> bool {
+    config.provider.trim().eq_ignore_ascii_case("anthropic")
+        || config
+            .api_mode
+            .trim()
+            .eq_ignore_ascii_case("anthropic_messages")
+}
+
+/// Cohort descriptors for one parallel batch's children.
+///
+/// Every child of one batch runs through the parent agent's provider session,
+/// so they share one route, profile home, credential identity, frozen prompt
+/// scaffold, and tool catalog: one cohort, whose leader is the batch's first
+/// task. The credential itself is not visible at this layer — it is held by
+/// the shared provider session — so the identity is keyless and the route and
+/// profile-home components carry the account scope.
+fn batch_cohort_children(agent: &AIAgent, count: usize) -> Vec<DelegationCohortChild> {
+    let config = agent.config();
+    let mut tool_names: Vec<String> = agent
+        .tool_definition_summaries()
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+    tool_names.sort_unstable();
+    tool_names.dedup();
+    let child = DelegationCohortChild {
+        route: DelegationRoute {
+            provider: config.provider.clone(),
+            base_url: config.base_url.clone(),
+            model: agent.current_model(),
+            api_mode: Some(config.api_mode.clone()),
+        },
+        profile_home: Some(
+            agent
+                .agent_config()
+                .home
+                .root()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        credential: StableCredentialIdentity::Keyless,
+        system_prompt_digest: Some(Redactor::sha256_hex(config.personality.as_bytes())),
+        tool_names,
+        use_prompt_caching: route_uses_prompt_caching(config),
+        credential_pool_entries: None,
+    };
+    vec![child; count]
+}
+
+/// Whether one child-session event proves the child's first model response
+/// began or landed (a streamed chunk, a tool call, a completed or failed
+/// turn).
+///
+/// `TurnStarted` fires before the first request, and status banners and
+/// session switches carry no response evidence, so none of them open the gate.
+fn first_response_evidence(event: &AgentEvent) -> bool {
+    !matches!(
+        event,
+        AgentEvent::TurnStarted { .. }
+            | AgentEvent::Status { .. }
+            | AgentEvent::SessionSwitched { .. }
+    )
+}
+
+/// Watch a leader child's session events and open its cohort's gate on the
+/// first evidence that its first model response began or landed.
+///
+/// The watcher exits once the signal opens, the leader's run ends, or the
+/// child-session channel closes, so it never outlives the delegation. A
+/// failed subscription only means followers fall back to the leader's
+/// completion and the cap: the wait stays bounded.
+fn spawn_first_response_watcher(
+    agent: &AIAgent,
+    child_session_id: &SessionId,
+    signal: &LeaderSignal,
+) {
+    let Ok(mut events) = agent.try_subscribe_session(child_session_id.clone()) else {
+        return;
+    };
+    let signal = signal.clone();
+    tokio::spawn(async move {
+        let mut terminal = signal.subscribe();
+        loop {
+            tokio::select! {
+                event = events.recv() => {
+                    let Some(event) = event else { break };
+                    if first_response_evidence(&event) {
+                        signal.advance(LeaderProgress::FirstResponse);
+                        break;
+                    }
+                }
+                changed = terminal.changed() => {
+                    if changed.is_err() || *terminal.borrow() == LeaderProgress::Terminal {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Run a delegated subagent inside a new child session linked to its parent.
 ///
 /// The function enforces `depth < max_depth`, persists the child session and
@@ -1209,8 +1833,13 @@ where
 }
 
 /// Run a delegated subagent inside a new child session, scrubbing both built-in
-/// secret shapes and any explicit [`SecretScope`] entries from child summaries
-/// and error messages before truncation.
+/// secret shapes and any explicit [`SecretScope`] entries from the child title,
+/// status labels, structured-output strings, child summaries, and error messages
+/// before truncation.
+///
+/// # Errors
+///
+/// Returns an error when the child cannot be admitted or its turn fails.
 #[allow(clippy::too_many_lines)]
 pub async fn run_subagent_with_secrets<A, P>(
     agent: A,
@@ -1220,6 +1849,45 @@ pub async fn run_subagent_with_secrets<A, P>(
     max_depth: usize,
     cancel: watch::Receiver<bool>,
     secrets: Option<&SecretScope>,
+) -> HermesResult<SubagentOutcome>
+where
+    A: AsRef<AIAgent>,
+    P: IntoSessionId,
+{
+    run_subagent_gated_with_secrets(
+        agent,
+        parent_session_id,
+        spec,
+        depth,
+        max_depth,
+        cancel,
+        secrets,
+        None,
+        None,
+    )
+    .await
+}
+
+/// [`run_subagent_with_secrets`] with a prompt-cache cohort release signal and
+/// an optional held dispatch claim.
+///
+/// When `first_response` is set for a batch's cohort leader, its child session
+/// is watched for the first evidence that the leader's first model response
+/// began or landed, opening the cohort's gate long before the leader finishes.
+/// When `admission` is set, the new child session id is recorded on the held
+/// dispatch claim before the child's first turn runs, so a durable claim can
+/// never look abandoned while its child exists.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn run_subagent_gated_with_secrets<A, P>(
+    agent: A,
+    parent_session_id: P,
+    spec: SubagentSpec,
+    depth: usize,
+    max_depth: usize,
+    cancel: watch::Receiver<bool>,
+    secrets: Option<&SecretScope>,
+    first_response: Option<LeaderSignal>,
+    admission: Option<&mut Admission<'_>>,
 ) -> HermesResult<SubagentOutcome>
 where
     A: AsRef<AIAgent>,
@@ -1240,64 +1908,24 @@ where
         return Err(cancelled_before_start());
     }
 
-    let sanitized_role = sanitize_brief_role(&spec.role);
-
     // Admission, lineage registration, and the running notice are serialized
     // with session stop. A child that starts first is therefore visible to the
     // stop; a stop that commits first refuses the child instead.
     let delivery_gate = agent.delegations().delivery_gate(&parent_session_id);
-    let (token, child_session_id, mut run_guard) = {
-        let _delivery = delivery_gate.lock();
-        if ancestor_session_stopped(agent.store_handle(), &parent_session_id)? {
-            return Err(cancelled_before_start());
-        }
-        agent.delegations().check_capacity(&parent_session_id)?;
-        let parent = agent
-            .store_handle()
-            .get_session(&parent_session_id)?
-            .ok_or_else(|| HermesError::NotFound(format!("parent session {parent_session_id}")))?;
-        let title = bounded_title(&spec.role);
-        let platform = if parent.platform.trim().is_empty() {
-            "subagent"
-        } else {
-            parent.platform.as_str()
-        };
-        let child = agent.create_child_session(&title, platform, &parent_session_id)?;
-        let (token, registration) = match agent
-            .delegations()
-            .register(parent_session_id.clone(), child.id.clone())
-        {
-            Ok(pair) => pair,
-            Err(error) => {
-                let _ = agent.store_handle().delete_session(&child.id);
-                return Err(error);
-            }
-        };
-        let run_guard = SubagentRunGuard::new(
-            agent,
-            child.id.clone(),
-            &spec.role,
-            &spec.prompt,
-            secrets,
-            registration,
-        );
-        if *cancel.borrow()
-            || token.is_cancelled()
-            || ancestor_session_stopped(agent.store_handle(), &parent_session_id)?
-        {
-            token.cancel("parent session stopped before child start");
-            return Err(cancelled_before_start());
-        }
-        agent.emit_for_session(
-            &parent_session_id,
-            AgentEvent::SubagentUpdated {
-                child_id: child.id.clone(),
-                label: sanitized_role.clone(),
-                state: "running".to_owned(),
-            },
-        );
-        (token, child.id, run_guard)
-    };
+    let (token, child_session_id, mut run_guard, sanitized_role) = admit_child_session(
+        agent,
+        &delivery_gate,
+        &parent_session_id,
+        &spec.role,
+        &spec.prompt,
+        secrets,
+        &cancel,
+        admission,
+    )?;
+
+    if let Some(signal) = first_response.as_ref() {
+        spawn_first_response_watcher(agent, &child_session_id, signal);
+    }
 
     let child_prompt = build_child_prompt(&spec.role, &spec.prompt);
     let result = await_child_turn(
@@ -1318,7 +1946,12 @@ where
         Ok(outcome) => match spec.output_schema.as_ref() {
             Some(schema) => {
                 match validate_subagent_output_schema(&outcome.final_response, schema) {
-                    Ok(parsed) => Ok((outcome, Some(parsed))),
+                    Ok(mut parsed) => {
+                        // Validate raw JSON first, then redact the parsed string
+                        // leaves and keys without changing the payload structure.
+                        redact_json_value(&mut parsed, secrets, MAX_OUTPUT_SCHEMA_DEPTH);
+                        Ok((outcome, Some(parsed)))
+                    }
                     Err(error) => Err((error, outcome.usage)),
                 }
             }
@@ -1376,9 +2009,13 @@ where
         }
         Err((error, usage)) => {
             let summary = format_subagent_summary(&error.to_string(), secrets);
-            if let Err(record_error) =
-                record_failure_transcript(agent, &child_session_id, &run_guard.prompt, &summary)
-            {
+            if let Err(record_error) = record_failure_transcript(
+                agent,
+                &child_session_id,
+                &run_guard.prompt,
+                &summary,
+                secrets,
+            ) {
                 tracing::warn!(
                     child_session_id = %child_session_id,
                     %record_error,
@@ -1415,6 +2052,292 @@ where
             })
         }
     }
+}
+
+/// Admit a delegated child under the parent's delivery gate: create the child
+/// session, register the lineage, and emit the running notice.
+///
+/// Admission, lineage registration, and the running notice are serialized with
+/// session stop: a child that starts first is visible to the stop, and a stop
+/// that commits first refuses the child. The untrusted role is redacted before
+/// it reaches the child title, the status label, or the retained child prompt.
+/// The drop guard is armed only after the post-registration pre-start gate
+/// passes, so a child refused before its first turn never records an
+/// interrupted transcript, and the refusal path releases the registration
+/// immediately when the error is returned. When a held dispatch claim is
+/// supplied, the new child session id is recorded on it before the child's
+/// first turn runs, so a durable claim can never look abandoned while its
+/// child exists.
+fn admit_child_session(
+    agent: &AIAgent,
+    gate: &DeliveryGate,
+    parent_session_id: &SessionId,
+    role: &str,
+    prompt: &str,
+    secrets: Option<&SecretScope>,
+    cancel: &watch::Receiver<bool>,
+    mut admission: Option<&mut Admission<'_>>,
+) -> HermesResult<(DelegateCancelToken, SessionId, SubagentRunGuard, String)> {
+    let _delivery = gate.lock();
+    if ancestor_session_stopped(agent.store_handle(), parent_session_id)? {
+        return Err(cancelled_before_start());
+    }
+    agent.delegations().check_capacity(parent_session_id)?;
+    let parent = agent
+        .store_handle()
+        .get_session(parent_session_id)?
+        .ok_or_else(|| HermesError::NotFound(format!("parent session {parent_session_id}")))?;
+    let redacted_role = Redactor::redact_text(role, secrets);
+    let sanitized_role = sanitize_brief_role(&redacted_role);
+    let title = bounded_title(&redacted_role);
+    let platform = if parent.platform.trim().is_empty() {
+        "subagent"
+    } else {
+        parent.platform.as_str()
+    };
+    let child = agent.create_child_session(&title, platform, parent_session_id)?;
+    let (token, registration) = match agent
+        .delegations()
+        .register(parent_session_id.clone(), child.id.clone())
+    {
+        Ok(pair) => pair,
+        Err(error) => {
+            let _ = agent.store_handle().delete_session(&child.id);
+            return Err(error);
+        }
+    };
+    if *cancel.borrow()
+        || token.is_cancelled()
+        || ancestor_session_stopped(agent.store_handle(), parent_session_id)?
+    {
+        token.cancel("parent session stopped before child start");
+        return Err(cancelled_before_start());
+    }
+    if let Some(admission) = admission.as_mut()
+        && let Err(error) = admission.note_delegation(child.id.as_str())
+    {
+        let _ = agent.store_handle().delete_session(&child.id);
+        return Err(error);
+    }
+    let run_guard = SubagentRunGuard::new(
+        agent,
+        child.id.clone(),
+        &redacted_role,
+        prompt,
+        secrets,
+        registration,
+    );
+    agent.emit_for_session(
+        parent_session_id,
+        AgentEvent::SubagentUpdated {
+            child_id: child.id.clone(),
+            label: sanitized_role.clone(),
+            state: "running".to_owned(),
+        },
+    );
+    Ok((token, child.id, run_guard, sanitized_role))
+}
+
+/// Shared child-run implementation with an optional held dispatch claim.
+///
+/// When a claim is supplied, the new child session id is recorded on it before
+/// the child's first turn runs, so a durable claim can never look abandoned
+/// while its child exists. No cohort release signal is set: a receipt-driven
+/// dispatch never leads a prompt-cache cohort.
+#[allow(clippy::too_many_arguments)]
+async fn run_subagent_with_secrets_and_admission<A, P>(
+    agent: A,
+    parent_session_id: P,
+    spec: SubagentSpec,
+    depth: usize,
+    max_depth: usize,
+    cancel: watch::Receiver<bool>,
+    secrets: Option<&SecretScope>,
+    admission: Option<&mut Admission<'_>>,
+) -> HermesResult<SubagentOutcome>
+where
+    A: AsRef<AIAgent>,
+    P: IntoSessionId,
+{
+    run_subagent_gated_with_secrets(
+        agent,
+        parent_session_id,
+        spec,
+        depth,
+        max_depth,
+        cancel,
+        secrets,
+        None,
+        admission,
+    )
+    .await
+}
+
+/// Stable, bounded identity of one delegation request for dispatch receipts.
+///
+/// Only the role, prompt, iteration limit and optional output schema identify a
+/// spawn; no execution handle, secret or mutable state is included, so an exact
+/// resend produces the same payload digest while any changed argument does not.
+#[must_use]
+pub fn delegation_receipt_payload(spec: &SubagentSpec) -> Value {
+    serde_json::json!({
+        "role": spec.role.as_str(),
+        "prompt": spec.prompt.as_str(),
+        "max_iterations": spec.max_iterations,
+        "output_schema": spec.output_schema.as_ref(),
+    })
+}
+
+/// Run one delegated child under a dispatch receipt keyed by `request_id`.
+///
+/// The request identity is an id the caller already holds for the call. An
+/// exact resend returns the original receipt instead of starting a second
+/// child; other arguments, or an earlier admission of the same request that
+/// never settled, are refused. Another owner is a distinct key space, so a
+/// fork or another conversation never replays this run. Without a request id,
+/// every call runs unchanged.
+///
+/// A depth, schema, lineage, or capacity refusal releases the claim so a
+/// corrected retry runs. Every other error leaves the claim unconfirmed, so a
+/// resend is refused while that child may still be running.
+///
+/// This entry point scrubs the built-in credential shapes only. Use
+/// [`run_subagent_with_receipt_and_secrets`] when the caller holds a
+/// [`SecretScope`] whose entries must also be removed from the receipt.
+///
+/// # Errors
+///
+/// Returns an error when the receipt store cannot be read or written, or when
+/// the delegated run itself fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_subagent_with_receipt<A, P>(
+    agent: A,
+    parent_session_id: P,
+    spec: SubagentSpec,
+    depth: usize,
+    max_depth: usize,
+    cancel: watch::Receiver<bool>,
+    receipts: &DispatchReceipts,
+    owner: &ReceiptOwner,
+    request_id: Option<&str>,
+) -> HermesResult<SubagentOutcome>
+where
+    A: AsRef<AIAgent>,
+    P: IntoSessionId,
+{
+    run_subagent_with_receipt_and_secrets(
+        agent,
+        parent_session_id,
+        spec,
+        depth,
+        max_depth,
+        cancel,
+        receipts,
+        owner,
+        request_id,
+        None,
+    )
+    .await
+}
+
+/// Run one delegated child under a dispatch receipt while redacting an explicit
+/// [`SecretScope`] from the child summary and the stored receipt.
+///
+/// `secrets` is passed to [`run_subagent_with_secrets`], and the receipt summary
+/// is redacted again through [`DispatchReceipt::redacted`] before it is written
+/// to durable storage, so a scoped value can never be replayed from disk.
+///
+/// # Errors
+///
+/// Returns an error when the receipt store cannot be read or written, or when
+/// the delegated run itself fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_subagent_with_receipt_and_secrets<A, P>(
+    agent: A,
+    parent_session_id: P,
+    spec: SubagentSpec,
+    depth: usize,
+    max_depth: usize,
+    cancel: watch::Receiver<bool>,
+    receipts: &DispatchReceipts,
+    owner: &ReceiptOwner,
+    request_id: Option<&str>,
+    secrets: Option<&SecretScope>,
+) -> HermesResult<SubagentOutcome>
+where
+    A: AsRef<AIAgent>,
+    P: IntoSessionId,
+{
+    let payload = delegation_receipt_payload(&spec);
+    let mut admission = match receipts.claim(owner, request_id, &payload)? {
+        ClaimOutcome::Unclaimed => None,
+        ClaimOutcome::Replayed(receipt) => return Ok(receipted_outcome(receipt)),
+        ClaimOutcome::Refused(reason) => return Err(HermesError::Conflict(reason)),
+        ClaimOutcome::Held(admission) => Some(admission),
+    };
+    let result = run_subagent_with_secrets_and_admission(
+        agent,
+        parent_session_id,
+        spec,
+        depth,
+        max_depth,
+        cancel,
+        secrets,
+        admission.as_mut(),
+    )
+    .await;
+    if let Some(admission) = admission {
+        match &result {
+            Ok(outcome) => {
+                let receipt = DispatchReceipt::redacted(
+                    outcome.child_session_id.as_str(),
+                    outcome.ok,
+                    &outcome.summary,
+                    secrets,
+                );
+                if let Err(error) = admission.settle(receipt) {
+                    tracing::warn!(%error, "could not settle the dispatch receipt");
+                }
+            }
+            Err(error) => {
+                if failed_before_admission(error)
+                    && let Err(release_error) = admission.release()
+                {
+                    tracing::warn!(%release_error, "could not release the dispatch receipt");
+                }
+                // Otherwise the record stays unconfirmed: a resent call is
+                // refused instead of starting a child that may already run.
+            }
+        }
+    }
+    result
+}
+
+/// Build the outcome a replayed receipt carries.
+///
+/// Usage, structured output and check receipts are not repeated: only the
+/// original child session, success flag and bounded summary are stored.
+fn receipted_outcome(receipt: DispatchReceipt) -> SubagentOutcome {
+    SubagentOutcome {
+        child_session_id: SessionId(receipt.child_session_id),
+        summary: receipt.summary,
+        usage: TokenUsage::default(),
+        ok: receipt.ok,
+        structured_output: None,
+        checks: None,
+    }
+}
+
+/// Whether an error is raised before any child can have been admitted.
+///
+/// Only these variants are produced by the depth, schema, lineage and capacity
+/// checks that run before child creation. Every other error leaves the claim
+/// unconfirmed, so a resend is refused rather than starting a second child.
+fn failed_before_admission(error: &HermesError) -> bool {
+    matches!(
+        error,
+        HermesError::Validation(_) | HermesError::Config(_) | HermesError::NotFound(_)
+    )
 }
 
 /// Drive a child to a retained terminal outcome while linking its token to the
@@ -1473,16 +2396,25 @@ fn parent_delivery_revoked(
 }
 
 /// Check whether `session_id` or any persisted ancestor has a durable stop.
+///
+/// The walk is bounded by [`MAX_ANCESTOR_HOPS`] because it issues synchronous
+/// storage queries while the parent's delivery gate is held. A lineage longer
+/// than the bound fails closed: an unexamined ancestor could hide a stop.
 fn ancestor_session_stopped(
     store: &hermes_storage::StateStore,
     session_id: &SessionId,
 ) -> HermesResult<bool> {
     let mut current = Some(session_id.clone());
     let mut visited = HashSet::new();
+    let mut hops = 0_usize;
     while let Some(id) = current {
+        if hops >= MAX_ANCESTOR_HOPS {
+            return Ok(true);
+        }
         if !visited.insert(id.clone()) {
             break;
         }
+        hops = hops.saturating_add(1);
         if store.session_stop(&id)?.is_some() {
             return Ok(true);
         }
@@ -1494,11 +2426,16 @@ fn ancestor_session_stopped(
 }
 
 /// Append a failure record while preserving assistant/tool-call pairing.
+///
+/// When the transcript has no prior user message, the fallback user message
+/// carries `prompt`; it is redacted with `secrets` first so a failure record can
+/// never reintroduce a secret the child prompt originally contained.
 fn record_failure_transcript(
     agent: &AIAgent,
     session_id: &SessionId,
     prompt: &str,
     summary: &str,
+    secrets: Option<&SecretScope>,
 ) -> HermesResult<()> {
     let store = agent.store_handle();
     let mut messages = store.load_messages(session_id)?;
@@ -1532,7 +2469,8 @@ fn record_failure_transcript(
     if pending_calls.is_empty() {
         match messages.last().map(|message| message.role) {
             None | Some(Role::System) => {
-                let mut user = Message::user(prompt);
+                let redacted_prompt = Redactor::redact_text(prompt, secrets);
+                let mut user = Message::user(&redacted_prompt);
                 user.ensure_uid();
                 store.append_message(session_id, &user)?;
                 messages.push(user);
@@ -2108,6 +3046,43 @@ mod tests {
         }
     }
 
+    struct ReceiptWatchingProvider {
+        directory: std::path::PathBuf,
+        during_run: Arc<Mutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ReceiptWatchingProvider {
+        fn name(&self) -> &'static str {
+            "receipt-watching"
+        }
+
+        async fn complete(
+            &self,
+            request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            let mut observed = String::new();
+            if let Ok(entries) = std::fs::read_dir(&self.directory) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|extension| extension.to_str()) == Some("json")
+                        && let Ok(contents) = std::fs::read_to_string(&path)
+                    {
+                        observed.push_str(&contents);
+                    }
+                }
+            }
+            *lock_unpoisoned(&self.during_run) = Some(observed);
+            Ok(ChatResponse {
+                message: Message::assistant("child finished", None, Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: request.model.clone(),
+            })
+        }
+    }
+
     struct ParallelHarness {
         _dir: tempfile::TempDir,
         agent: Arc<AIAgent>,
@@ -2261,6 +3236,139 @@ mod tests {
         }
     }
 
+    const SCOPED_ROLE_SECRET: &str = "only-the-profile-knows-271828";
+    const ROLE_TOKEN_SECRET: &str = "sk-roletoken1234567890";
+    const ROLE_PATTERN_SECRET: &str = "ghp_rolpattern1234567890ab";
+
+    /// Every `SubagentUpdated` label emitted for `child_session_id`, paired
+    /// with its state in emission order.
+    fn collect_role_updates(
+        events: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+        child_session_id: &SessionId,
+    ) -> Vec<(String, String)> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::SubagentUpdated {
+                    child_id,
+                    label,
+                    state,
+                } if child_id == *child_session_id => Some((state, label)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn role_secrets_never_reach_child_title_or_status_labels() {
+        let harness = parallel_harness();
+        let mut scope = SecretScope::in_memory();
+        scope
+            .set("DELEGATE_ROLE_SECRET", SCOPED_ROLE_SECRET)
+            .unwrap();
+        let parent = harness
+            .agent
+            .new_session("Role secret parent", "cli")
+            .unwrap();
+        let role =
+            format!("reviewer {SCOPED_ROLE_SECRET} {ROLE_TOKEN_SECRET} {ROLE_PATTERN_SECRET}");
+        let mut events = harness.agent.subscribe();
+
+        let outcome = run_subagent_with_secrets(
+            Arc::clone(&harness.agent),
+            parent.id,
+            SubagentSpec {
+                role,
+                prompt: "check role redaction".to_owned(),
+                max_iterations: 2,
+                output_schema: None,
+            },
+            0,
+            2,
+            watch::channel(false).1,
+            Some(&scope),
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.ok, "{}", outcome.summary);
+        let child_session_id = outcome.child_session_id.clone();
+        let child = harness
+            .store
+            .get_session(&child_session_id)
+            .unwrap()
+            .unwrap();
+        for secret in [SCOPED_ROLE_SECRET, ROLE_TOKEN_SECRET, ROLE_PATTERN_SECRET] {
+            assert!(!child.title.contains(secret), "{}", child.title);
+        }
+        assert!(child.title.contains("[REDACTED]"), "{}", child.title);
+
+        let updates = collect_role_updates(&mut events, &child_session_id);
+        assert_eq!(
+            updates
+                .iter()
+                .map(|(state, _)| state.as_str())
+                .collect::<Vec<_>>(),
+            ["running", "completed"]
+        );
+        for (_, label) in &updates {
+            for secret in [SCOPED_ROLE_SECRET, ROLE_TOKEN_SECRET, ROLE_PATTERN_SECRET] {
+                assert!(!label.contains(secret), "{label}");
+            }
+            assert!(label.contains("[REDACTED]"), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unscoped_role_credentials_still_never_reach_title_or_labels() {
+        let harness = parallel_harness();
+        let parent = harness.agent.new_session("Pattern parent", "cli").unwrap();
+        let role = format!("runner {ROLE_TOKEN_SECRET} {ROLE_PATTERN_SECRET}");
+        let mut events = harness.agent.subscribe();
+
+        let outcome = run_subagent(
+            Arc::clone(&harness.agent),
+            parent.id,
+            SubagentSpec {
+                role,
+                prompt: "check pattern redaction".to_owned(),
+                max_iterations: 2,
+                output_schema: None,
+            },
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.ok, "{}", outcome.summary);
+        let child_session_id = outcome.child_session_id.clone();
+        let child = harness
+            .store
+            .get_session(&child_session_id)
+            .unwrap()
+            .unwrap();
+        for secret in [ROLE_TOKEN_SECRET, ROLE_PATTERN_SECRET] {
+            assert!(!child.title.contains(secret), "{}", child.title);
+        }
+        assert!(child.title.contains("[REDACTED]"), "{}", child.title);
+
+        let updates = collect_role_updates(&mut events, &child_session_id);
+        assert_eq!(
+            updates
+                .iter()
+                .map(|(state, _)| state.as_str())
+                .collect::<Vec<_>>(),
+            ["running", "completed"]
+        );
+        for (_, label) in &updates {
+            for secret in [ROLE_TOKEN_SECRET, ROLE_PATTERN_SECRET] {
+                assert!(!label.contains(secret), "{label}");
+            }
+            assert!(label.contains("[REDACTED]"), "{label}");
+        }
+    }
+
     const SCOPED_PROMPT_SECRET: &str = "only-the-profile-knows-584731";
 
     fn scoped_prompt_guard(harness: &ParallelHarness) -> SubagentRunGuard {
@@ -2330,11 +3438,46 @@ mod tests {
             &child_session_id,
             &guard.prompt,
             "early failure",
+            None,
         )
         .unwrap();
         guard.disarm();
 
         assert_scoped_prompt_redacted(&harness, &child_session_id);
+    }
+
+    #[test]
+    fn failure_transcript_fallback_redacts_scoped_prompt_secret() {
+        let harness = parallel_harness();
+        let session = harness
+            .agent
+            .new_session("Fallback prompt parent", "cli")
+            .unwrap();
+        let mut scope = SecretScope::in_memory();
+        let secret = "only-the-profile-knows-90210";
+        scope.set("DELEGATE_FALLBACK_SECRET", secret).unwrap();
+        let prompt = format!("Inspect this value: {secret}");
+
+        record_failure_transcript(
+            &harness.agent,
+            &session.id,
+            &prompt,
+            "early failure",
+            Some(&scope),
+        )
+        .unwrap();
+
+        let messages = harness.store.load_messages(&session.id).unwrap();
+        let fallback = messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .expect("the fallback user message is persisted");
+        assert!(!fallback.content.contains(secret), "{}", fallback.content);
+        assert!(
+            fallback.content.contains("[REDACTED]"),
+            "{}",
+            fallback.content
+        );
     }
 
     #[test]
@@ -2367,7 +3510,8 @@ mod tests {
             .append_message(&session.id, &completed)
             .unwrap();
 
-        record_failure_transcript(&harness.agent, &session.id, "prompt", "interrupted").unwrap();
+        record_failure_transcript(&harness.agent, &session.id, "prompt", "interrupted", None)
+            .unwrap();
 
         let messages = harness.store.load_messages(&session.id).unwrap();
         let tool_messages: Vec<&Message> = messages
@@ -2407,6 +3551,77 @@ mod tests {
         drop(guard);
 
         assert_scoped_prompt_redacted(&harness, &child_session_id);
+    }
+
+    #[tokio::test]
+    async fn pre_start_cancellation_records_no_interrupted_transcript() {
+        let harness = parallel_harness();
+        let parent = harness
+            .agent
+            .new_session("Pre-start parent", "cli")
+            .unwrap();
+        let (cancel_sender, cancel_receiver) = watch::channel(false);
+        cancel_sender.send(true).unwrap();
+        let spec = parallel_spec(0);
+        let gate = harness.agent.delegations().delivery_gate(&parent.id);
+        let mut events = harness.agent.subscribe();
+
+        let error = admit_child_session(
+            &harness.agent,
+            &gate,
+            &parent.id,
+            &spec.role,
+            &spec.prompt,
+            None,
+            &cancel_receiver,
+            None,
+        )
+        .err()
+        .expect("cancelled child start must be refused");
+
+        assert!(
+            matches!(error, HermesError::Cancelled(_)),
+            "admission must refuse a cancelled start: {error}"
+        );
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .next()
+                .is_none(),
+            "a refused child must not emit a running notice"
+        );
+
+        let children = harness.store.list_child_sessions(&parent.id).unwrap();
+        assert_eq!(children.len(), 1, "the admitted child session is recorded");
+        let messages = harness.store.load_messages(&children[0].id).unwrap();
+        assert!(
+            messages.iter().all(|message| message.role == Role::System),
+            "a child refused before its first turn must not record an interrupted transcript"
+        );
+        assert!(lock_unpoisoned(&harness.agent.delegations().running).is_empty());
+        assert!(lock_unpoisoned(&harness.agent.delegations().parent_of).is_empty());
+    }
+
+    #[test]
+    fn ancestor_chain_past_the_hop_bound_fails_closed() {
+        let harness = parallel_harness();
+        let root = harness.agent.new_session("Lineage root", "cli").unwrap();
+        let mut deepest = root.id.clone();
+        for index in 0..=MAX_ANCESTOR_HOPS {
+            deepest = harness
+                .agent
+                .create_child_session(&format!("Lineage {index}"), "cli", &deepest)
+                .unwrap()
+                .id;
+        }
+
+        assert!(
+            ancestor_session_stopped(harness.agent.store_handle(), &deepest).unwrap(),
+            "a lineage longer than the hop bound must fail closed"
+        );
+        assert!(
+            !ancestor_session_stopped(harness.agent.store_handle(), &root.id).unwrap(),
+            "a single active root has no durable stop"
+        );
     }
 
     #[tokio::test]
@@ -2495,6 +3710,52 @@ mod tests {
             "Subagent completed with validated structured output."
         );
         assert_eq!(outcome.structured_output, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn validated_structured_output_redacts_scoped_secret_string_leaves() {
+        let secret = "only-the-profile-knows-13579";
+        let raw = format!(r#"{{"status":"ok","note":"carry {secret} onward"}}"#);
+        let (harness, _provider) = schema_harness(&raw);
+        let mut scope = SecretScope::in_memory();
+        scope
+            .set("DELEGATE_STRUCTURED_OUTPUT_SECRET", secret)
+            .unwrap();
+        let parent = harness
+            .agent
+            .new_session("Structured output parent", "cli")
+            .unwrap();
+        let mut spec = parallel_spec(0);
+        spec.output_schema = Some(json!({
+            "type": "object",
+            "required": ["status", "note"],
+            "properties": {
+                "status": {"type": "string", "enum": ["ok"]},
+                "note": {"type": "string"}
+            },
+            "additionalProperties": false
+        }));
+
+        let outcome = run_subagent_with_secrets(
+            Arc::clone(&harness.agent),
+            parent.id,
+            spec,
+            0,
+            2,
+            watch::channel(false).1,
+            Some(&scope),
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.ok, "{}", outcome.summary);
+        let structured = outcome
+            .structured_output
+            .expect("validated output is retained");
+        assert_eq!(structured["status"], "ok");
+        let note = structured["note"].as_str().expect("note is a string");
+        assert_eq!(note, "carry [REDACTED] onward");
+        assert!(!note.contains(secret), "{note}");
     }
 
     #[tokio::test]
@@ -3097,5 +4358,823 @@ mod tests {
         drop(retry_registration);
         assert_eq!(lock_unpoisoned(&registry.running).len(), 0);
         assert_eq!(lock_unpoisoned(&registry.parent_of).len(), 0);
+    }
+
+    // ------------------------------------------- prompt-cache cohort gate
+
+    fn cohort_child() -> DelegationCohortChild {
+        DelegationCohortChild {
+            route: DelegationRoute {
+                provider: "anthropic".to_owned(),
+                base_url: Some("https://api.anthropic.com".to_owned()),
+                model: "claude".to_owned(),
+                api_mode: Some("anthropic_messages".to_owned()),
+            },
+            profile_home: Some("/profiles/default".to_owned()),
+            credential: StableCredentialIdentity::key("sk-main"),
+            system_prompt_digest: Some(Redactor::sha256_hex(b"You are a worker.")),
+            tool_names: vec!["read_file".to_owned(), "terminal".to_owned()],
+            use_prompt_caching: true,
+            credential_pool_entries: None,
+        }
+    }
+
+    async fn next_started(rx: &mut tokio::sync::mpsc::Receiver<usize>) -> usize {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("follower start signal within 5 s")
+            .expect("follower start channel open")
+    }
+
+    async fn assert_no_follower_starts(rx: &mut tokio::sync::mpsc::Receiver<usize>) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn cohort_keys_group_by_route_scope_credential_and_frozen_prefix() {
+        let base = cohort_child();
+        assert_eq!(base.cohort_key(), base.clone().cohort_key());
+
+        let differing = [
+            DelegationCohortChild {
+                route: DelegationRoute {
+                    model: "other".to_owned(),
+                    ..base.route.clone()
+                },
+                ..base.clone()
+            },
+            DelegationCohortChild {
+                route: DelegationRoute {
+                    provider: "openai".to_owned(),
+                    ..base.route.clone()
+                },
+                ..base.clone()
+            },
+            DelegationCohortChild {
+                route: DelegationRoute {
+                    base_url: Some("https://proxy.example/v1".to_owned()),
+                    ..base.route.clone()
+                },
+                ..base.clone()
+            },
+            DelegationCohortChild {
+                route: DelegationRoute {
+                    api_mode: Some("chat_completions".to_owned()),
+                    ..base.route.clone()
+                },
+                ..base.clone()
+            },
+            DelegationCohortChild {
+                profile_home: Some("/profiles/work".to_owned()),
+                ..base.clone()
+            },
+            DelegationCohortChild {
+                credential: StableCredentialIdentity::key("sk-other-account"),
+                ..base.clone()
+            },
+            DelegationCohortChild {
+                system_prompt_digest: Some(Redactor::sha256_hex(b"You are a reviewer.")),
+                ..base.clone()
+            },
+            DelegationCohortChild {
+                tool_names: vec!["read_file".to_owned()],
+                ..base.clone()
+            },
+        ];
+        for variant in differing {
+            assert_ne!(base.cohort_key(), variant.cohort_key());
+        }
+
+        // Tool names are a set: their declaration order does not split a cohort.
+        let reordered = DelegationCohortChild {
+            tool_names: vec!["terminal".to_owned(), "read_file".to_owned()],
+            ..base.clone()
+        };
+        assert_eq!(base.cohort_key(), reordered.cohort_key());
+    }
+
+    #[test]
+    fn stable_credential_identity_fingerprints_without_leaking_raw_values() {
+        const SECRET: &str = "sk-live-cohort-secret-9917";
+
+        assert_eq!(
+            StableCredentialIdentity::key(SECRET),
+            StableCredentialIdentity::key(SECRET)
+        );
+        assert_ne!(
+            StableCredentialIdentity::key(SECRET),
+            StableCredentialIdentity::key("sk-live-other-account")
+        );
+        // A key and a token source never share an identity, even when their
+        // fingerprint inputs match: they name different credential shapes.
+        assert_ne!(
+            StableCredentialIdentity::key(SECRET),
+            StableCredentialIdentity::token_source(SECRET)
+        );
+        assert_eq!(
+            StableCredentialIdentity::key(""),
+            StableCredentialIdentity::Keyless
+        );
+        assert_eq!(
+            StableCredentialIdentity::token_source(""),
+            StableCredentialIdentity::Keyless
+        );
+
+        // Token sources group by their stable identity (the minting command or
+        // the profile login), never by minting a token.
+        assert_eq!(
+            StableCredentialIdentity::token_source("printf sk-kc"),
+            StableCredentialIdentity::token_source("printf sk-kc")
+        );
+        assert_ne!(
+            StableCredentialIdentity::token_source("printf a"),
+            StableCredentialIdentity::token_source("printf b")
+        );
+        // A source with no stable identity groups only by its shared handle.
+        assert_eq!(
+            StableCredentialIdentity::shared_handle(7),
+            StableCredentialIdentity::shared_handle(7)
+        );
+        assert_ne!(
+            StableCredentialIdentity::shared_handle(7),
+            StableCredentialIdentity::shared_handle(8)
+        );
+
+        let StableCredentialIdentity::KeyFingerprint(fingerprint) =
+            StableCredentialIdentity::key(SECRET)
+        else {
+            panic!("a static key must fingerprint");
+        };
+        assert_eq!(fingerprint.len(), "sha256:".len() + 16);
+        assert!(fingerprint.starts_with("sha256:"));
+        assert!(!fingerprint.contains(SECRET));
+
+        for identity in [
+            StableCredentialIdentity::key(SECRET),
+            StableCredentialIdentity::token_source(SECRET),
+            StableCredentialIdentity::shared_handle(7),
+            StableCredentialIdentity::Keyless,
+        ] {
+            let rendered = format!("{identity:?}");
+            assert!(!rendered.contains(SECRET), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn cohort_gate_forms_only_when_a_cohort_has_a_follower() {
+        let wait = Duration::from_secs(30);
+        let child = cohort_child();
+        assert!(PromptCacheGate::for_children(&[], wait).is_none());
+        assert!(PromptCacheGate::for_children(std::slice::from_ref(&child), wait).is_none());
+        assert!(
+            PromptCacheGate::for_children(&[child.clone(), child.clone()], Duration::ZERO)
+                .is_none()
+        );
+        let uncached = DelegationCohortChild {
+            use_prompt_caching: false,
+            ..child.clone()
+        };
+        assert!(
+            PromptCacheGate::for_children(&[uncached.clone(), uncached.clone()], wait).is_none()
+        );
+        // Identical children with no leader that answers still form a cohort.
+        assert!(PromptCacheGate::for_children(&[child.clone(), child.clone()], wait).is_some());
+
+        let gate = PromptCacheGate::for_children(&[child.clone(), child.clone()], wait).unwrap();
+        assert!(gate.is_leader(0));
+        assert!(!gate.is_leader(1));
+        assert_eq!(gate.leader_of(0), None);
+        assert_eq!(gate.leader_of(1), Some(0));
+        assert_eq!(gate.leader_of(7), None);
+        assert!(!gate.is_leader(7));
+        assert!(gate.leader_signal(0).is_some());
+        assert!(gate.leader_signal(1).is_none());
+    }
+
+    #[test]
+    fn an_uncached_or_differently_routed_first_task_still_gates_its_own_cohort() {
+        let child = cohort_child();
+        let uncached = DelegationCohortChild {
+            use_prompt_caching: false,
+            ..child.clone()
+        };
+        let other_route = DelegationCohortChild {
+            route: DelegationRoute {
+                model: "other".to_owned(),
+                ..child.route.clone()
+            },
+            ..child.clone()
+        };
+        let children = vec![
+            uncached,
+            child.clone(),
+            child.clone(),
+            other_route.clone(),
+            other_route.clone(),
+        ];
+        let gate = PromptCacheGate::for_children(&children, Duration::from_secs(30)).unwrap();
+        // Task 0 joins nothing, so tasks 1-2 share a cohort led by task 1 —
+        // not left ungated by an uncached first task.
+        assert_eq!(gate.leader_of(0), None);
+        assert_eq!(gate.leader_of(2), Some(1));
+        assert!(gate.is_leader(1));
+        assert!(!gate.is_leader(2));
+        // Tasks 3-4 share their own cohort with their own leader.
+        assert_eq!(gate.leader_of(4), Some(3));
+        assert!(gate.is_leader(3));
+
+        // A child differing in one cache-identity field leads its own cohort.
+        let work = |child: &DelegationCohortChild| DelegationCohortChild {
+            profile_home: Some("/profiles/work".to_owned()),
+            ..child.clone()
+        };
+        let gate = PromptCacheGate::for_children(
+            &[child.clone(), child.clone(), work(&child), work(&child)],
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(gate.leader_of(1), Some(0));
+        assert_eq!(gate.leader_of(3), Some(2));
+        assert_eq!(gate.leader_of(2), None);
+    }
+
+    #[test]
+    fn a_child_leasing_from_a_multi_entry_pool_neither_leads_nor_waits() {
+        let child = cohort_child();
+        let pooled = |entries: usize| DelegationCohortChild {
+            credential_pool_entries: Some(entries),
+            ..child.clone()
+        };
+
+        // A pool with several entries binds its credential only at run time,
+        // so its children join no cohort even when they would otherwise share one.
+        assert!(
+            PromptCacheGate::for_children(
+                &[pooled(2), pooled(2), pooled(2)],
+                Duration::from_secs(30)
+            )
+            .is_none()
+        );
+        let gate = PromptCacheGate::for_children(
+            &[pooled(2), child.clone(), pooled(2), child.clone()],
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(gate.leader_of(3), Some(1));
+        assert_eq!(gate.leader_of(0), None);
+        assert_eq!(gate.leader_of(2), None);
+
+        // A single-entry pool can only ever bind that entry, so its children
+        // cohort normally.
+        let gate = PromptCacheGate::for_children(&[pooled(1), pooled(1)], Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(gate.leader_of(1), Some(0));
+    }
+
+    #[tokio::test]
+    async fn followers_start_once_their_leaders_first_response_lands() {
+        let child = cohort_child();
+        let gate =
+            PromptCacheGate::for_children(&[child.clone(), child.clone()], Duration::from_secs(30))
+                .unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::channel::<usize>(8);
+
+        let follower = tokio::spawn({
+            let gate = gate.clone();
+            let started = started_tx;
+            async move {
+                assert!(gate.wait_for_cohort(1, &cancel_rx).await);
+                started.send(1).await.unwrap();
+            }
+        });
+
+        // The leader has not answered: the follower stays held.
+        assert_no_follower_starts(&mut started_rx).await;
+
+        gate.leader_signal(0)
+            .unwrap()
+            .advance(LeaderProgress::FirstResponse);
+        assert_eq!(next_started(&mut started_rx).await, 1);
+        follower.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_leader_that_fails_or_ends_releases_its_cohort_before_the_cap() {
+        let child = cohort_child();
+        let gate =
+            PromptCacheGate::for_children(&[child.clone(), child.clone()], Duration::from_secs(30))
+                .unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        // A leader whose run fails, finishes, or is dropped opens the gate
+        // through its terminal guard, long before the 30 s cap.
+        let leader_signal = gate.leader_signal(0).unwrap();
+        drop(LeaderTerminalGuard(leader_signal.clone()));
+        assert!(leader_signal.is_open());
+        let started = std::time::Instant::now();
+        assert!(gate.wait_for_cohort(1, &cancel_rx).await);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn the_cap_releases_a_follower_whose_leader_never_answers() {
+        let child = cohort_child();
+        let gate = PromptCacheGate::for_children(
+            &[child.clone(), child.clone()],
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let started = std::time::Instant::now();
+        assert!(gate.wait_for_cohort(1, &cancel_rx).await);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(50), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        // Nothing the leader did opened the gate: only the cap released.
+        assert!(!gate.leader_signal(0).unwrap().is_open());
+    }
+
+    #[tokio::test]
+    async fn a_follower_stopped_while_waiting_never_starts() {
+        let child = cohort_child();
+        let gate =
+            PromptCacheGate::for_children(&[child.clone(), child.clone()], Duration::from_secs(30))
+                .unwrap();
+
+        // A stop already signalled refuses the child before the wait.
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        cancel_tx.send_replace(true);
+        assert!(!gate.wait_for_cohort(1, &cancel_rx).await);
+
+        // A stop landing mid-wait also refuses it, without running.
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let waiter = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.wait_for_cohort(1, &cancel_rx).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_tx.send_replace(true);
+        assert!(!waiter.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_overflowing_cap_never_panics_and_stays_leader_driven() {
+        let child = cohort_child();
+        // `Duration::MAX` overflows the monotonic clock when added to now:
+        // the gate must fail closed to a deadline-less wait, not panic.
+        let gate =
+            PromptCacheGate::for_children(&[child.clone(), child.clone()], Duration::MAX).unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::channel::<usize>(8);
+
+        let waiter = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                assert!(gate.wait_for_cohort(1, &cancel_rx).await);
+                started_tx.send(1).await.unwrap();
+            }
+        });
+
+        // The cap never fires; the follower stays held until the leader
+        // answers, exactly as an unbounded cap implies.
+        assert_no_follower_starts(&mut started_rx).await;
+        gate.leader_signal(0)
+            .unwrap()
+            .advance(LeaderProgress::FirstResponse);
+        assert_eq!(next_started(&mut started_rx).await, 1);
+        waiter.await.unwrap();
+    }
+
+    #[test]
+    fn delegation_route_debug_redacts_url_userinfo() {
+        const SECRET: &str = "super-secret-cohort-credential";
+        let route = DelegationRoute {
+            provider: "compatible".to_owned(),
+            base_url: Some(format!("https://child-user:{SECRET}@relay.example/v1")),
+            model: "worker".to_owned(),
+            api_mode: Some("chat_completions".to_owned()),
+        };
+        let rendered = format!("{route:?}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(!rendered.contains("child-user"), "{rendered}");
+        assert!(rendered.contains("relay.example"), "{rendered}");
+
+        // A route without userinfo renders its endpoint unchanged, and a
+        // credential after the authority (in the path) is not a userinfo
+        // redaction target.
+        let plain = DelegationRoute {
+            provider: "anthropic".to_owned(),
+            base_url: Some("https://api.anthropic.com".to_owned()),
+            model: "worker".to_owned(),
+            api_mode: None,
+        };
+        let rendered = format!("{plain:?}");
+        assert!(rendered.contains("https://api.anthropic.com"), "{rendered}");
+        assert!(!rendered.contains("[REDACTED]"), "{rendered}");
+
+        // Values a URL parser would reject still redact textually.
+        assert_eq!(
+            redact_url_userinfo("https://user:pass@bad-host:not-a-port/v1"),
+            "https://[REDACTED]@bad-host:not-a-port/v1".to_owned()
+        );
+        assert_eq!(
+            redact_url_userinfo("bare-host@relay.example"),
+            "[REDACTED]@relay.example".to_owned()
+        );
+        assert_eq!(
+            redact_url_userinfo("https://relay.example/v1"),
+            "https://relay.example/v1".to_owned()
+        );
+        assert_eq!(
+            redact_url_userinfo("https://a@b@c.example/v1"),
+            "https://[REDACTED]@c.example/v1".to_owned()
+        );
+    }
+
+    #[tokio::test]
+    async fn each_cohort_waits_only_for_its_own_leader() {
+        let child = cohort_child();
+        let uncached = DelegationCohortChild {
+            use_prompt_caching: false,
+            ..child.clone()
+        };
+        let route_b = DelegationCohortChild {
+            route: DelegationRoute {
+                model: "b".to_owned(),
+                ..child.route.clone()
+            },
+            ..child.clone()
+        };
+        let profile = DelegationCohortChild {
+            profile_home: Some("/profiles/work".to_owned()),
+            ..child.clone()
+        };
+        let children = vec![
+            uncached,
+            child.clone(),
+            child.clone(),
+            route_b.clone(),
+            route_b.clone(),
+            profile.clone(),
+            profile.clone(),
+        ];
+        let gate = PromptCacheGate::for_children(&children, Duration::from_secs(30)).unwrap();
+        assert_eq!(gate.leader_of(2), Some(1));
+        assert_eq!(gate.leader_of(4), Some(3));
+        assert_eq!(gate.leader_of(6), Some(5));
+
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::channel::<usize>(8);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut followers = Vec::new();
+        for index in [0_usize, 2, 4, 6] {
+            let gate = gate.clone();
+            let cancel = cancel_rx.clone();
+            let started = started_tx.clone();
+            followers.push(tokio::spawn(async move {
+                assert!(gate.wait_for_cohort(index, &cancel).await);
+                started.send(index).await.unwrap();
+            }));
+        }
+        drop(started_tx);
+
+        // The uncached task never waited; the leaders run at once.
+        assert_eq!(next_started(&mut started_rx).await, 0);
+
+        // Only cohort B's leader starts streaming: B's follower starts, while
+        // A's and the other profile's stay held on their own leaders.
+        gate.leader_signal(3)
+            .unwrap()
+            .advance(LeaderProgress::FirstResponse);
+        assert_eq!(next_started(&mut started_rx).await, 4);
+        assert_no_follower_starts(&mut started_rx).await;
+
+        // The other profile's leader ends without any chunk: only its own
+        // follower opens.
+        drop(LeaderTerminalGuard(gate.leader_signal(5).unwrap()));
+        assert_eq!(next_started(&mut started_rx).await, 6);
+        assert_no_follower_starts(&mut started_rx).await;
+
+        // Cohort A's leader finally answers: only A's follower starts.
+        gate.leader_signal(1)
+            .unwrap()
+            .advance(LeaderProgress::FirstResponse);
+        assert_eq!(next_started(&mut started_rx).await, 2);
+        assert_no_follower_starts(&mut started_rx).await;
+
+        for follower in followers {
+            follower.await.unwrap();
+        }
+    }
+
+    fn staggered_parallel_harness(seconds: f64, provider: &str) -> ParallelHarness {
+        let provider_arc: Arc<dyn LlmProvider> = Arc::new(EchoProvider);
+        let dir = tempfile::tempdir().unwrap();
+        let home = hermes_core::HermesHome::new(dir.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = Arc::new(hermes_storage::StateStore::open_in_memory().unwrap());
+        let skills = Arc::new(SkillManager::new(&home, Vec::new()));
+        let terminal: Arc<dyn TerminalBackend> = Arc::new(TestTerminal);
+        let background = Arc::new(BackgroundProcessRegistry::new(&workspace));
+        let mut config = hermes_core::HermesConfig {
+            provider: provider.to_owned(),
+            ..hermes_core::HermesConfig::default()
+        };
+        if provider.eq_ignore_ascii_case("anthropic") {
+            config.api_mode = "anthropic_messages".to_owned();
+        }
+        config.upstream.insert(
+            "delegation".to_owned(),
+            serde_json::json!({ "prefix_stagger_seconds": seconds }),
+        );
+        let agent = Arc::new(
+            AIAgent::new(
+                AgentConfig {
+                    config,
+                    context_window: 128_000,
+                    workspace_root: workspace,
+                    home: home.clone(),
+                },
+                provider_arc,
+                Arc::new(ToolRegistry::new()),
+                Arc::clone(&store),
+                skills,
+                Arc::new(SecretScope::in_memory()),
+                Arc::new(AllowAllApprovalHandler),
+                terminal,
+                background,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        ParallelHarness {
+            _dir: dir,
+            agent,
+            store,
+        }
+    }
+
+    #[test]
+    fn prefix_stagger_duration_reads_clamps_and_fails_closed() {
+        let mut config = hermes_core::HermesConfig::default();
+        assert_eq!(prefix_stagger_duration(&config), Duration::ZERO);
+        config.upstream.insert(
+            "delegation".to_owned(),
+            serde_json::json!({ "prefix_stagger_seconds": 0 }),
+        );
+        assert_eq!(prefix_stagger_duration(&config), Duration::ZERO);
+        config.upstream.insert(
+            "delegation".to_owned(),
+            serde_json::json!({ "prefix_stagger_seconds": 12.5 }),
+        );
+        assert_eq!(
+            prefix_stagger_duration(&config),
+            Duration::from_millis(12_500)
+        );
+        // Above the upstream clamp the wait is capped at sixty seconds.
+        config.upstream.insert(
+            "delegation".to_owned(),
+            serde_json::json!({ "prefix_stagger_seconds": 600 }),
+        );
+        assert_eq!(prefix_stagger_duration(&config), Duration::from_secs(60));
+        // A negative or non-numeric knob opts out.
+        for invalid in [
+            serde_json::json!({ "prefix_stagger_seconds": -3 }),
+            serde_json::json!({ "prefix_stagger_seconds": "30" }),
+        ] {
+            config.upstream.insert("delegation".to_owned(), invalid);
+            assert_eq!(prefix_stagger_duration(&config), Duration::ZERO);
+        }
+        config
+            .upstream
+            .insert("delegation".to_owned(), serde_json::json!({}));
+        assert_eq!(prefix_stagger_duration(&config), Duration::ZERO);
+    }
+
+    #[test]
+    fn batch_cohort_children_share_one_cohort_per_batch() {
+        let harness = parallel_harness();
+        let children = batch_cohort_children(&harness.agent, 3);
+        assert_eq!(children.len(), 3);
+        // Every child of one batch shares the parent agent's route, profile
+        // home, credential identity, prompt scaffold, and tool catalog.
+        assert_eq!(children[0].cohort_key(), children[1].cohort_key());
+        assert_eq!(children[0].cohort_key(), children[2].cohort_key());
+        assert_eq!(children[0].tool_names.len(), 0);
+        assert!(children[0].credential_pool_entries.is_none());
+        assert!(children[0].system_prompt_digest.is_some());
+        // The default route (openai chat completions) is not one this port
+        // marks for prompt caching, so its children start ungated.
+        assert_eq!(children[0].route.provider, "openai");
+        assert!(!children[0].use_prompt_caching);
+        assert!(!children[0].joins_cohort());
+
+        // An Anthropic Messages route is marked cache-sharing, so the same
+        // batch cohorts under the stagger knob.
+        let harness = staggered_parallel_harness(30.0, "anthropic");
+        let children = batch_cohort_children(&harness.agent, 2);
+        assert_eq!(children[0].route.provider, "anthropic");
+        assert_eq!(
+            children[0].route.api_mode.as_deref(),
+            Some("anthropic_messages")
+        );
+        assert!(children[0].use_prompt_caching);
+        assert!(children[0].joins_cohort());
+        assert_eq!(children[0].cohort_key(), children[1].cohort_key());
+
+        // The route predicate itself, including case and whitespace tolerance.
+        let mut config = hermes_core::HermesConfig {
+            provider: " Anthropic ".to_owned(),
+            api_mode: "chat_completions".to_owned(),
+            ..hermes_core::HermesConfig::default()
+        };
+        assert!(route_uses_prompt_caching(&config));
+        config.provider = "openai".to_owned();
+        config.api_mode = "Anthropic_Messages".to_owned();
+        assert!(route_uses_prompt_caching(&config));
+        config.api_mode = "chat_completions".to_owned();
+        assert!(!route_uses_prompt_caching(&config));
+    }
+
+    #[tokio::test]
+    async fn parallel_delegation_with_prefix_stagger_completes_in_order() {
+        let harness = staggered_parallel_harness(5.0, "anthropic");
+        let parent = harness
+            .agent
+            .new_session("Staggered parent", "cli")
+            .unwrap();
+        let results = run_subagents_parallel(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            (0..3).map(parallel_spec).collect(),
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results.len(), 3);
+        for (index, result) in results.into_iter().enumerate() {
+            let outcome = result.unwrap();
+            assert!(outcome.ok, "child {index}");
+            assert!(
+                outcome.summary.starts_with("<child_brief>"),
+                "child {index}"
+            );
+            assert!(
+                outcome
+                    .summary
+                    .ends_with(&format!("\n\nparallel-task-{index}")),
+                "child {index}"
+            );
+        }
+    }
+
+    // ------------------------------------------- dispatch receipts
+
+    #[tokio::test]
+    async fn a_scoped_secret_never_reaches_a_durable_dispatch_receipt() {
+        let harness = parallel_harness();
+        let parent = harness.agent.new_session("Receipt parent", "cli").unwrap();
+        let mut scope = SecretScope::in_memory();
+        let fixture_value = ["durable-receipt-", "scoped-24680"].join("");
+        scope.set("RECEIPT_SECRET", &fixture_value).unwrap();
+
+        let receipts_home = tempfile::tempdir().unwrap();
+        let receipts = DispatchReceipts::with_home(receipts_home.path());
+        let owner = ReceiptOwner::new(&parent.id.0);
+        let spec = SubagentSpec {
+            role: "auditor".to_owned(),
+            prompt: format!("reconcile the ledger using {fixture_value}"),
+            max_iterations: 2,
+            output_schema: None,
+        };
+        let outcome = run_subagent_with_receipt_and_secrets(
+            harness.agent.clone(),
+            parent.id.clone(),
+            spec.clone(),
+            0,
+            2,
+            watch::channel(false).1,
+            &receipts,
+            &owner,
+            Some("call-secret"),
+            Some(&scope),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.ok);
+        assert!(
+            !outcome.summary.contains(&fixture_value),
+            "{}",
+            outcome.summary
+        );
+
+        let directory = receipts_home
+            .path()
+            .join("delegation")
+            .join("dispatch_receipts");
+        let mut stored = 0_usize;
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            let contents = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !contents.contains(&fixture_value),
+                "durable receipt leaked the scoped secret"
+            );
+            stored = stored.saturating_add(1);
+        }
+        assert_eq!(stored, 1);
+
+        match receipts
+            .claim(
+                &owner,
+                Some("call-secret"),
+                &delegation_receipt_payload(&spec),
+            )
+            .unwrap()
+        {
+            ClaimOutcome::Replayed(replayed) => {
+                assert!(
+                    !replayed.summary.contains(&fixture_value),
+                    "{}",
+                    replayed.summary
+                );
+            }
+            other => panic!("expected a replay, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_started_child_is_marked_with_its_delegation_before_it_runs() {
+        let receipts_home = tempfile::tempdir().unwrap();
+        let directory = receipts_home
+            .path()
+            .join("delegation")
+            .join("dispatch_receipts");
+        let during_run: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let provider: Arc<dyn LlmProvider> = Arc::new(ReceiptWatchingProvider {
+            directory,
+            during_run: Arc::clone(&during_run),
+        });
+        let harness = parallel_harness_with_provider(provider);
+        let parent = harness.agent.new_session("Receipt parent", "cli").unwrap();
+        let receipts = DispatchReceipts::with_home(receipts_home.path());
+        let owner = ReceiptOwner::new(&parent.id.0);
+        let spec = SubagentSpec {
+            role: "auditor".to_owned(),
+            prompt: "check the ledger".to_owned(),
+            max_iterations: 2,
+            output_schema: None,
+        };
+        let outcome = run_subagent_with_receipt_and_secrets(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            spec.clone(),
+            0,
+            2,
+            watch::channel(false).1,
+            &receipts,
+            &owner,
+            Some("call-observed"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.ok);
+
+        let observed = lock_unpoisoned(&during_run).clone().unwrap_or_default();
+        let during: serde_json::Value = serde_json::from_str(&observed).unwrap();
+        assert_eq!(during["state"], "admitting");
+        assert_eq!(during["delegation_id"], outcome.child_session_id.as_str());
+
+        // The observed record still names the child, never an abandoned claim.
+        assert!(
+            !receipts
+                .reclaim_stale_claim(&owner, "call-observed")
+                .unwrap()
+        );
+        match receipts
+            .claim(
+                &owner,
+                Some("call-observed"),
+                &delegation_receipt_payload(&spec),
+            )
+            .unwrap()
+        {
+            ClaimOutcome::Replayed(replayed) => {
+                assert_eq!(replayed.child_session_id, outcome.child_session_id.as_str());
+            }
+            other => panic!("expected a replay, got {other:?}"),
+        }
     }
 }
