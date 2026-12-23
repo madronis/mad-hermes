@@ -1598,15 +1598,12 @@ fn run_skills_configuration(
                 labels
                     .get(index)
                     .and_then(|label| categories.get(label))
-                    .map_or_else(
-                        || BTreeSet::new(),
-                        |entries| {
-                            entries
-                                .iter()
-                                .map(|entry| entry.load_name.clone())
-                                .collect()
-                        },
-                    )
+                    .map_or_else(BTreeSet::new, |entries| {
+                        entries
+                            .iter()
+                            .map(|entry| entry.load_name.clone())
+                            .collect()
+                    })
             } else {
                 labels
                     .get(index)

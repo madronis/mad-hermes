@@ -1468,7 +1468,7 @@ mod tests {
         )
         .expect("deferral");
         fixture.main.push(Err(HermesError::Provider(
-            "transient network failure".to_owned(),
+            "HTTP 503: transient network failure".to_owned(),
         )));
         scope_prepared_deferral(Some(marker), async {
             let error = run_turn(&fixture.agent, &session_id, "retry guard")

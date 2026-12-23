@@ -18,6 +18,12 @@ export const MAX_TOTAL_CACHE_BYTES = 2 * 1024 * 1024;
 /** Deepest tool argument nesting copied; deeper values become a placeholder. */
 const MAX_CACHED_ARGUMENT_DEPTH = 8;
 
+/** Most attachment refs retained on one cached message, matching the peer prompt bound. */
+const MAX_CACHED_ATTACHMENT_REFS = 32;
+
+/** Longest attachment ref retained on one cached message, matching the peer prompt bound. */
+const MAX_CACHED_ATTACHMENT_REF_CHARS = 4_096;
+
 /** Marker replacing an argument value nested deeper than the cache copies. */
 const TRUNCATED_ARGUMENT_DEPTH = "[truncated]";
 
@@ -119,6 +125,59 @@ function boundToolArguments(value: unknown): unknown {
   }
 }
 
+/**
+ * Deep-copy `Message.display_metadata` so the cache never aliases a painted
+ * message's object. Values are bounded like tool arguments; metadata that
+ * cannot be serialized within one field budget is dropped rather than taking
+ * the whole message with it.
+ */
+function copyDisplayMetadata(
+  value: Record<string, unknown> | null,
+): Record<string, unknown> | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  let bounded: unknown;
+  try {
+    bounded = boundArgumentValue(value, 0);
+  } catch {
+    return undefined;
+  }
+  if (bounded === null || typeof bounded !== "object" || Array.isArray(bounded)) {
+    return undefined;
+  }
+  const bytes = serializedBytes(bounded);
+  if (!Number.isFinite(bytes) || bytes > MAX_CACHED_MESSAGE_FIELD_CHARS) {
+    return undefined;
+  }
+  return bounded as Record<string, unknown>;
+}
+
+/**
+ * Copy `Message.attachment_refs` so the cached array is independent of the
+ * painted message's array. Refs are bounded like the peer prompt contract
+ * bounds them, and non-string entries from an untyped frame are dropped.
+ */
+function copyAttachmentRefs(refs: readonly unknown[]): string[] {
+  const copied: string[] = [];
+  for (const ref of refs) {
+    if (copied.length >= MAX_CACHED_ATTACHMENT_REFS) {
+      break;
+    }
+    if (typeof ref !== "string") {
+      continue;
+    }
+    const bounded =
+      ref.length > MAX_CACHED_ATTACHMENT_REF_CHARS
+        ? ref.slice(0, MAX_CACHED_ATTACHMENT_REF_CHARS)
+        : ref;
+    if (bounded) {
+      copied.push(bounded);
+    }
+  }
+  return copied;
+}
+
 function copyMessage(message: Message): Message | null {
   const copy: Message = {
     role: message.role,
@@ -160,6 +219,21 @@ function copyMessage(message: Message): Message | null {
   }
   if (message.live_background === true) {
     copy.live_background = true;
+  }
+  if (message.display_metadata !== undefined) {
+    const metadata = copyDisplayMetadata(message.display_metadata);
+    if (metadata !== undefined) {
+      copy.display_metadata = metadata;
+    }
+  }
+  if (message.submission_id !== undefined) {
+    copy.submission_id =
+      typeof message.submission_id === "string"
+        ? truncateField(message.submission_id)
+        : message.submission_id;
+  }
+  if (Array.isArray(message.attachment_refs)) {
+    copy.attachment_refs = copyAttachmentRefs(message.attachment_refs);
   }
   const bytes = serializedBytes(copy);
   if (!Number.isFinite(bytes) || bytes > MAX_CACHED_MESSAGE_BYTES) {

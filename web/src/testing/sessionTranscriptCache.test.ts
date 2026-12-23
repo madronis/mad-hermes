@@ -175,4 +175,57 @@ describe("SessionTranscriptCache", () => {
     expect(serialized).toContain("[truncated]");
     expect(serialized.length).toBeLessThanOrEqual(MAX_CACHED_MESSAGE_FIELD_CHARS);
   });
+
+  it("preserves display metadata, submission id, and attachment refs without aliasing", () => {
+    const cache = new SessionTranscriptCache();
+    const metadata = { submission_id: "sub-1", labels: ["queued"], detail: { source: "peer" } };
+    const attachmentRefs = ["@image:/tmp/err 1.png", "@file:/tmp/trace.log"];
+    const painted: Message = {
+      role: "user",
+      content: "see attached",
+      created_at: "2026-01-01T00:00:00Z",
+      display_metadata: metadata,
+      submission_id: "sub-1",
+      attachment_refs: attachmentRefs,
+    };
+
+    cache.set("sess-a", [painted]);
+
+    // Mutating the painted message after the write must not reach the cache.
+    metadata.labels.push("late");
+    metadata.submission_id = "sub-late";
+    metadata.detail.source = "late";
+    attachmentRefs.push("@file:/tmp/late.log");
+    painted.submission_id = "sub-late";
+
+    const cached = cache.get("sess-a")?.[0];
+    expect(cached?.display_metadata).toEqual({
+      submission_id: "sub-1",
+      labels: ["queued"],
+      detail: { source: "peer" },
+    });
+    expect(cached?.submission_id).toBe("sub-1");
+    expect(cached?.attachment_refs).toEqual(["@image:/tmp/err 1.png", "@file:/tmp/trace.log"]);
+    expect(cached?.display_metadata).not.toBe(metadata);
+    expect(cached?.attachment_refs).not.toBe(attachmentRefs);
+
+    // Mutating the cached copy must not reach the painted message either.
+    const cachedMetadata = cached?.display_metadata;
+    expect(cachedMetadata).toBeDefined();
+    if (cachedMetadata) {
+      cachedMetadata.submission_id = "sub-cache";
+      (cachedMetadata.labels as string[]).push("cached");
+      (cachedMetadata.detail as { source: string }).source = "cached";
+    }
+    cached?.attachment_refs?.push("@file:/tmp/cached.log");
+
+    expect(metadata.submission_id).toBe("sub-late");
+    expect(metadata.labels).toEqual(["queued", "late"]);
+    expect(metadata.detail.source).toBe("late");
+    expect(attachmentRefs).toEqual([
+      "@image:/tmp/err 1.png",
+      "@file:/tmp/trace.log",
+      "@file:/tmp/late.log",
+    ]);
+  });
 });

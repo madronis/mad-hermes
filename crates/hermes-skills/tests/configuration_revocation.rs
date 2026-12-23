@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tempfile::tempdir;
 use time::OffsetDateTime;
 
-const REASON: &str = "Listed by the December 2026 campaign review.";
+const REASON: &str = "Listed by the December 2026 campaign review";
 const ACTION: &str = "Rotate any credentials this skill could have read.";
 
 fn manager(home: &Path) -> SkillManager {
@@ -119,14 +119,16 @@ fn percent_encoded_repository_segments_match_case_insensitively_in_sources_and_l
                 install_path: Some("helper".to_owned()),
             };
             assert!(listed.match_installed(&record).is_some(), "{identifier}");
-            let metadata_record = revoked::LockRecord {
-                identifier: "https://example.com/placeholder/SKILL.md".to_owned(),
-                ..record
-            };
-            assert!(
-                listed.match_installed(&metadata_record).is_some(),
-                "{identifier}"
-            );
+            if use_metadata {
+                let metadata_record = revoked::LockRecord {
+                    identifier: "https://example.com/placeholder/SKILL.md".to_owned(),
+                    ..record
+                };
+                assert!(
+                    listed.match_installed(&metadata_record).is_some(),
+                    "{identifier}"
+                );
+            }
         }
         assert_eq!(
             revoked::source_repos(

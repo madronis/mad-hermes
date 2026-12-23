@@ -17,8 +17,8 @@ use hermes_core::{HermesError, HermesHome};
 use hermes_skills::revoked::{
     LockRecord, MAX_REVOKED_FEED_BYTES, Revocation, RevocationCandidate, RevocationFeedError,
     RevocationList, UTF8_BOM, bundle_content_hash, bundled_revocations, content_hash,
-    installed_notices, parse_feed_bytes, read_feed_file, resolve_install_dir, resolve_install_path,
-    save_feed_bytes, saved_feed_path, source_repos, strip_utf8_bom,
+    installed_notice, installed_notices, parse_feed_bytes, read_feed_file, resolve_install_dir,
+    resolve_install_path, save_feed_bytes, saved_feed_path, source_repos, strip_utf8_bom,
 };
 use hermes_skills::{
     InstalledRevocations, PendingAction, PendingSkillOp, SHIPPED_REVOKED_SKILLS_JSON,
@@ -27,7 +27,7 @@ use hermes_skills::{
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
-const REASON: &str = "Listed by the December 2026 campaign review.";
+const REASON: &str = "Listed by the December 2026 campaign review";
 const ACTION: &str = "If this skill ever ran, replace your API keys from a clean device.";
 
 fn entry(repo: &str) -> Revocation {
@@ -457,7 +457,7 @@ fn a_shared_root_lock_covers_a_skill_exactly_eight_folders_deep() {
     let reader = root.path().join("profiles/reader");
     let owner = root.path().join("shared");
     let shared = owner.join("skills");
-    let relative = "one/two/three/four/five/six/seven/helper";
+    let relative = "one/two/three/four/five/six/seven/deep-helper";
     let skill_md = write_skill(&shared, relative, "deep-helper", "Steps.");
     assert_eq!(
         skill_md
@@ -938,8 +938,15 @@ fn a_bundled_entry_ignores_a_name_alone_and_keeps_the_warning() {
         },
         entry("evil/pack"),
     ]);
+    let matched = list
+        .match_source("evil/pack/helper", "github", None, "")
+        .expect("matching entry with warning must win");
+    assert_eq!(matched.action, ACTION);
+    assert!(installed_notice("helper", matched).contains(ACTION));
+
     let refusal = list
         .refuse_install("evil/pack/helper", "github", None, "")
         .unwrap_err();
-    assert!(refusal.message().contains(ACTION));
+    assert!(refusal.message().contains(REASON));
+    assert!(!refusal.message().contains(ACTION));
 }

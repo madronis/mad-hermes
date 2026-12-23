@@ -506,6 +506,7 @@ struct SkillContentUpdate {
     name: String,
     content: String,
     path: Option<String>,
+    #[allow(dead_code)]
     profile: Option<String>,
 }
 
@@ -515,6 +516,7 @@ struct SkillToggleRequest {
     name: String,
     enabled: bool,
     path: Option<String>,
+    #[allow(dead_code)]
     profile: Option<String>,
 }
 
@@ -524,6 +526,7 @@ struct SkillLockRequest {
     name: String,
     locked: bool,
     path: Option<String>,
+    #[allow(dead_code)]
     profile: Option<String>,
 }
 
@@ -1640,14 +1643,8 @@ async fn update_skill_content(State(state): State<Arc<RuntimeState>>, body: Byte
     if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
-    let request = match serde_json::from_slice::<SkillContentUpdate>(&body) {
-        Ok(request) => request,
-        Err(_) => {
-            return crate::server::error_response(
-                StatusCode::BAD_REQUEST,
-                "Invalid JSON request body",
-            );
-        }
+    let Ok(request) = serde_json::from_slice::<SkillContentUpdate>(&body) else {
+        return crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid JSON request body");
     };
     if let Err(response) = validate_skill_name(&request.name) {
         return response;
@@ -1659,10 +1656,12 @@ async fn update_skill_content(State(state): State<Arc<RuntimeState>>, body: Byte
     let gateway_secrets = state.secrets();
     let profile_secrets = state.agent.profile_secrets();
     let profile_secrets = profile_secrets.as_deref();
-    let name = request.name.clone();
-    let path = request.path.clone();
-    let content = request.content.clone();
-    let _profile = request.profile;
+    let SkillContentUpdate {
+        name,
+        content,
+        path,
+        profile: _,
+    } = request;
     let result = crate::server::run_blocking_storage(&state.storage_permits, move || {
         let catalog = skill_configuration(&manager)?;
         let directory = resolve_skill_path(&manager, &catalog, &name, path.as_deref())?;
@@ -1688,14 +1687,8 @@ async fn lock_skill(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Resp
     if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
-    let request = match serde_json::from_slice::<SkillLockRequest>(&body) {
-        Ok(request) => request,
-        Err(_) => {
-            return crate::server::error_response(
-                StatusCode::BAD_REQUEST,
-                "Invalid JSON request body",
-            );
-        }
+    let Ok(request) = serde_json::from_slice::<SkillLockRequest>(&body) else {
+        return crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid JSON request body");
     };
     if let Err(response) = validate_skill_name(&request.name) {
         return response;
@@ -1707,10 +1700,12 @@ async fn lock_skill(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Resp
     let gateway_secrets = state.secrets();
     let profile_secrets = state.agent.profile_secrets();
     let profile_secrets = profile_secrets.as_deref();
-    let name = request.name.clone();
-    let path = request.path.clone();
-    let locked = request.locked;
-    let _profile = request.profile;
+    let SkillLockRequest {
+        name,
+        locked,
+        path,
+        profile: _,
+    } = request;
     let result = crate::server::run_blocking_storage(&state.storage_permits, move || {
         let catalog = skill_configuration(&manager)?;
         let directory = resolve_skill_path(&manager, &catalog, &name, path.as_deref())?;
@@ -1732,14 +1727,8 @@ async fn toggle_skill(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Re
     if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
-    let request = match serde_json::from_slice::<SkillToggleRequest>(&body) {
-        Ok(request) => request,
-        Err(_) => {
-            return crate::server::error_response(
-                StatusCode::BAD_REQUEST,
-                "Invalid JSON request body",
-            );
-        }
+    let Ok(request) = serde_json::from_slice::<SkillToggleRequest>(&body) else {
+        return crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid JSON request body");
     };
     if let Err(response) = validate_skill_name(&request.name) {
         return response;
@@ -1751,10 +1740,12 @@ async fn toggle_skill(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Re
     let gateway_secrets = state.secrets();
     let profile_secrets = state.agent.profile_secrets();
     let profile_secrets = profile_secrets.as_deref();
-    let name = request.name.clone();
-    let path = request.path.clone();
-    let enabled = request.enabled;
-    let _profile = request.profile;
+    let SkillToggleRequest {
+        name,
+        enabled,
+        path,
+        profile: _,
+    } = request;
     let result = crate::server::run_blocking_storage(&state.storage_permits, move || {
         let catalog = skill_configuration(&manager)?;
         let mut target_name = name.clone();
@@ -1762,7 +1753,7 @@ async fn toggle_skill(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Re
             let entry = catalog
                 .find_by_path(Path::new(path))
                 .ok_or_else(|| HermesError::NotFound(format!("Skill '{name}' not found.")))?;
-            let managed = entry
+            let resolved = entry
                 .managed_record
                 .as_ref()
                 .ok_or_else(|| HermesError::NotFound(format!("Skill '{name}' not found.")))?;
@@ -1772,22 +1763,24 @@ async fn toggle_skill(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Re
                 }
                 return Ok((name, false, false));
             }
-            target_name.clone_from(&managed.name);
+            target_name.clone_from(&resolved.name);
         } else {
             let named: Vec<_> = catalog
                 .entries()
                 .iter()
                 .filter(|entry| entry.load_name == name)
                 .collect();
-            if enabled && !named.is_empty() && named.iter().all(|entry| entry.revoked.is_some()) {
-                if let Some(notice) = named.iter().find_map(|entry| entry.revoked.as_deref()) {
-                    return Err(HermesError::Conflict(notice.to_owned()));
-                }
+            if enabled
+                && !named.is_empty()
+                && named.iter().all(|entry| entry.revoked.is_some())
+                && let Some(notice) = named.iter().find_map(|entry| entry.revoked.as_deref())
+            {
+                return Err(HermesError::Conflict(notice.to_owned()));
             }
-            if let Some(managed) =
+            if let Some(resolved) =
                 catalog.unambiguous_managed_record(&name, Some(manager.skills_root()))
             {
-                target_name = managed.name;
+                target_name = resolved.name;
             }
         }
         let mut disabled = load_disabled_skill_names(&manager)?;

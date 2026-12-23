@@ -980,8 +980,7 @@ async fn prompt_submit_start_frame_carries_peer_user_prompt_fields() {
     assert!(payload.get("user_prompt_batch").is_none());
     let mut keys: Vec<&str> = payload
         .as_object()
-        .map(|object| object.keys().map(String::as_str).collect())
-        .unwrap_or_default();
+        .map_or_default(|object| object.keys().map(String::as_str).collect());
     keys.sort_unstable();
     assert_eq!(keys, ["turn_id", "user_submission_id", "user_text"]);
 

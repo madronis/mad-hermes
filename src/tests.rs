@@ -7,7 +7,7 @@ mod cli_tests {
     use clap::Parser;
     use hermes_core::{HermesConfig, Message, SecretScope, SessionId, SessionMetadata, TokenUsage};
     use hermes_storage::StateStore;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use tempfile::{TempDir, tempdir};
     use time::OffsetDateTime;
 

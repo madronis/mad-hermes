@@ -3992,7 +3992,7 @@ mod cron_tool_tests {
             .unwrap();
         assert_eq!(viewed.metadata["revoked"], json!(true));
         let error = viewed.metadata["error"].as_str().unwrap();
-        assert!(error.contains("December 2026 campaign review."), "{error}");
+        assert!(error.contains("December 2026 campaign review"), "{error}");
         assert!(error.contains("hermes skills uninstall helper"), "{error}");
 
         let listed = SkillsTool::new()
@@ -4009,7 +4009,7 @@ mod cron_tool_tests {
             got.metadata["error"]
                 .as_str()
                 .unwrap()
-                .contains("December 2026 campaign review.")
+                .contains("December 2026 campaign review")
         );
     }
 }

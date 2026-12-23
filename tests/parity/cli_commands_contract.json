@@ -139,6 +139,7 @@
       "show"
     ],
     "hermes skills": [
+      "configure",
       "create",
       "hub",
       "list",
@@ -505,6 +506,10 @@
     ],
     [
       "skills"
+    ],
+    [
+      "skills",
+      "configure"
     ],
     [
       "skills",
@@ -6834,6 +6839,14 @@
         "config"
       ],
       "classification": "omitted"
+    },
+    {
+      "name": "local_skills_configure",
+      "path": [
+        "skills",
+        "configure"
+      ],
+      "classification": "local_only"
     },
     {
       "name": "local_skills_create",

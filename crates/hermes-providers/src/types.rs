@@ -715,11 +715,15 @@ impl LlmProvider for MockProvider {
         let response = {
             let mut state = self.state();
             state.recorded_requests.push(req.clone());
-            state.responses.pop_front().ok_or_else(|| {
-                ProviderError::InvalidResponse(
+            if let Some(response) = state.responses.pop_front() {
+                response
+            } else {
+                let error = ProviderError::InvalidResponse(
                     "mock provider has no queued response remaining".to_owned(),
-                )
-            })?
+                );
+                timing.failure(&error);
+                return Err(error.into());
+            }
         };
         timing.headers();
         timing.first_chunk();

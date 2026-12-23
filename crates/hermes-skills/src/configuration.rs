@@ -167,11 +167,29 @@ impl SkillConfigCatalog {
     }
 
     /// Find the exact catalog row returned for a directory path.
+    ///
+    /// A symlink alias whose leaf name and real folder matched an existing row
+    /// during configuration discovery (`discovery_key` deduplication) resolves
+    /// to that same verified catalog row.
     #[must_use]
     pub fn find_by_path(&self, path: &Path) -> Option<&SkillConfigEntry> {
-        self.entries
+        if let Some(exact) = self
+            .entries
             .iter()
             .find(|entry| entry.folder() == Some(path))
+        {
+            return Some(exact);
+        }
+        let is_symlink =
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if !is_symlink {
+            return None;
+        }
+        let leaf = path.file_name()?.to_string_lossy();
+        let key = configuration_folder_key(path);
+        self.entries.iter().find(|entry| {
+            entry.load_name == leaf.as_ref() && entry.folder_key().as_deref() == Some(key.as_str())
+        })
     }
 
     /// Reject a name-only operation when multiple real folders match any
