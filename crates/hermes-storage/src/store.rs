@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use crate::models::{
     CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessagePage,
-    SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse,
+    SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse, ToolPin,
 };
 use crate::schema;
 
@@ -1502,6 +1502,31 @@ impl StateStore {
             .storage()?;
         transaction.commit().storage()?;
         Ok(stored)
+    }
+
+    /// Replace or clear one session's validated tool pin.
+    ///
+    /// Returns `false` when the session does not exist. `None` clears the pin.
+    pub fn set_session_tool_pin(
+        &self,
+        session_id: &SessionId,
+        pin: Option<&ToolPin>,
+    ) -> HermesResult<bool> {
+        let encoded = pin.map(ToolPin::to_json).transpose()?;
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "UPDATE sessions SET tools = ?2 WHERE id = ?1",
+                params![session_id.as_str(), encoded],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// Load and validate one session's tool pin on the exact writer connection.
+    pub fn get_session_tool_pin(&self, session_id: &SessionId) -> HermesResult<Option<ToolPin>> {
+        let connection = self.lock()?;
+        get_session_tool_pin_on(&connection, session_id)
     }
 
     /// Look up a session by ID on the exact writer connection.
@@ -4063,6 +4088,23 @@ fn get_session_on(
         .query_row(&query, params![id.as_str()], session_from_row)
         .optional()
         .storage()
+}
+
+/// Read one session tool pin through either connection kind.
+fn get_session_tool_pin_on(
+    connection: &Connection,
+    id: &SessionId,
+) -> HermesResult<Option<ToolPin>> {
+    let encoded = connection
+        .query_row(
+            "SELECT tools FROM sessions WHERE id = ?1",
+            params![id.as_str()],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .storage()?
+        .flatten();
+    encoded.as_deref().map(ToolPin::from_json).transpose()
 }
 
 /// Read one session's platform origin through either connection kind.

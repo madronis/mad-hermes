@@ -815,6 +815,43 @@ impl ToolRegistry {
             .cloned()
     }
 
+    /// Return the provider identity of an exactly registered memory-owned tool.
+    #[must_use]
+    pub fn memory_provider_owner(&self, name: &str) -> Option<&str> {
+        self.tools
+            .get(name)
+            .and_then(|tool| tool.memory_provider_id())
+    }
+
+    /// Whether an ordinary registry entry reserves `name` against provider claiming.
+    ///
+    /// Selected entries reserve their names even when an outer tool surface
+    /// defers their schemas. Explicitly disabled entries also reserve them,
+    /// while an entry in an unrelated unselected toolset does not. An entry
+    /// registered by `provider_id` belongs to that provider instead.
+    #[must_use]
+    pub fn memory_tool_name_reserved(
+        &self,
+        name: &str,
+        cfg: &ToolsetsConfig,
+        provider_id: &str,
+    ) -> bool {
+        let Some(tool) = self.tools.get(name) else {
+            return is_tool_alias(name);
+        };
+        if tool.memory_provider_id() == Some(provider_id) {
+            return false;
+        }
+        let all_disabled = cfg.disabled.iter().any(|configured| {
+            matches!(configured.trim().to_ascii_lowercase().as_str(), "all" | "*")
+        });
+        let explicitly_disabled = cfg
+            .disabled
+            .iter()
+            .any(|configured| toolset_disables(configured, tool.name(), tool.toolset()));
+        all_disabled || explicitly_disabled || toolset_is_enabled(cfg, tool.name(), tool.toolset())
+    }
+
     /// List registered tool names in deterministic sorted order.
     pub fn names(&self) -> Vec<String> {
         self.tools.keys().cloned().collect()

@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -437,6 +437,11 @@ const MIGRATION_V16_COLUMN: &str = "
 ALTER TABLE messages ADD COLUMN display_metadata TEXT NULL;
 ";
 
+/// Session tool definitions and execution-owner metadata frozen for resume.
+const MIGRATION_V17_COLUMN: &str = "
+ALTER TABLE sessions ADD COLUMN tools TEXT NULL;
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -662,6 +667,10 @@ fn apply_pending_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Her
 
     if current < 16 {
         migrate_v16(tx)?;
+    }
+
+    if current < 17 {
+        migrate_v17(tx)?;
     }
 
     Ok(())
@@ -911,6 +920,22 @@ fn migrate_v16(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     tx.execute(
         "INSERT INTO schema_version(version) VALUES (?1)",
         params![16],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+fn migrate_v17(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    // A database stamped below v17 can omit the sessions table entirely, or
+    // already carry the column through an interrupted fixture; add it only
+    // when it is genuinely missing.
+    if sessions_table_exists(tx)? && !table_has_column(tx, "sessions", "tools")? {
+        tx.execute_batch(MIGRATION_V17_COLUMN)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![17],
     )
     .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())
@@ -1463,6 +1488,79 @@ mod tests {
             let connection = Connection::open(&database).unwrap();
             assert_eq!(read_application_id(&connection), 0, "{file_name}");
         }
+    }
+
+    #[test]
+    fn v15_sessions_gain_a_null_tool_pin_without_losing_rows() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (15);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY);
+                 INSERT INTO sessions(id) VALUES ('kept');",
+            )
+            .unwrap();
+
+        initialize(&mut connection).unwrap();
+
+        assert!(table_has_column(&connection, "sessions", "tools").unwrap());
+        let stored: Option<String> = connection
+            .query_row("SELECT tools FROM sessions WHERE id = 'kept'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, None);
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn v16_keeps_display_metadata_and_gains_the_session_tool_pin() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (16);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY);
+                 INSERT INTO sessions(id) VALUES ('kept');
+                 CREATE TABLE messages (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     display_metadata TEXT NULL
+                 );
+                 INSERT INTO messages(display_metadata)
+                 VALUES ('{\"submission_id\":\"send-kept\"}');",
+            )
+            .unwrap();
+
+        initialize(&mut connection).unwrap();
+
+        assert!(table_has_column(&connection, "sessions", "tools").unwrap());
+        let stored: Option<String> = connection
+            .query_row("SELECT tools FROM sessions WHERE id = 'kept'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, None);
+        let metadata: Option<String> = connection
+            .query_row("SELECT display_metadata FROM messages", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            metadata.as_deref(),
+            Some("{\"submission_id\":\"send-kept\"}")
+        );
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]

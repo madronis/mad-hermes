@@ -228,6 +228,15 @@ pub trait Tool: Send + Sync {
     /// Logical toolset used by [`crate::registry::ToolRegistry::filtered`].
     fn toolset(&self) -> &str;
 
+    /// Provider identity when this registry entry belongs to a memory provider.
+    ///
+    /// Ordinary tools return `None`. A self-registered provider tool returns
+    /// the same identity as its active provider so collision reconciliation
+    /// does not mistake it for an unrelated registry owner.
+    fn memory_provider_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Classification used to choose the redaction strategy for returned output.
     fn output_class(&self) -> ToolOutputClass {
         ToolOutputClass::GeneralOutput

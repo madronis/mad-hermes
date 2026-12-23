@@ -4,7 +4,7 @@
 //! serializable so it can be surfaced by the CLI, gateway, or TUI without
 //! tying callers to `rusqlite` row types.
 
-use hermes_core::{Message, SessionId};
+use hermes_core::{HermesError, HermesResult, Message, SessionId};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -102,6 +102,139 @@ pub struct SessionOrigin {
     pub chat_id: Option<String>,
     /// Platform chat kind (`dm`, `group`, `channel`); `None` when unknown.
     pub chat_type: Option<String>,
+}
+
+/// Maximum compact JSON size accepted for one session tool pin.
+pub const MAX_TOOL_PIN_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum Unicode character length of a pinned tool name.
+pub const MAX_TOOL_NAME_CHARS: usize = 256;
+/// Maximum Unicode character length of the delegation-backend pin.
+pub const MAX_DELEGATION_BACKEND_CHARS: usize = 64;
+
+/// A versioned `session.tools` freeze pin or its legacy list of tool names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolPin {
+    /// Full tool definitions plus their execution-owner metadata.
+    Snapshot(ToolSnapshotPin),
+    /// Historical tool-name list, retained for backwards compatibility.
+    Legacy(Vec<String>),
+}
+
+/// Full `session.tools` freeze pin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolSnapshotPin {
+    /// Identity of the code that produced the tool definitions.
+    pub version: String,
+    /// Pinned provider-facing tool definitions in request order.
+    pub tools: Vec<serde_json::Value>,
+    /// Backend from which the pinned delegation tool was built.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_backend"
+    )]
+    pub delegation_backend: Option<String>,
+    /// Advertised names whose execution belongs to the memory provider.
+    ///
+    /// `None` is a legacy pin with no owner metadata. `Some(vec![])` explicitly
+    /// records that every pinned tool belongs to the ordinary registry.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_memory_names"
+    )]
+    pub memory_provider_tool_names: Option<Vec<String>>,
+}
+
+impl ToolPin {
+    /// Validate the worker `session.tools` contract before persistence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HermesError::Validation`] when a legacy or memory-owned name
+    /// is empty or oversized, or the delegation backend exceeds its bound.
+    pub fn validate(&self) -> HermesResult<()> {
+        match self {
+            Self::Legacy(names) => validate_tool_names(names, "legacy tool"),
+            Self::Snapshot(snapshot) => {
+                if snapshot
+                    .delegation_backend
+                    .as_deref()
+                    .is_some_and(|backend| backend.chars().count() > MAX_DELEGATION_BACKEND_CHARS)
+                {
+                    return Err(HermesError::Validation(format!(
+                        "delegation_backend exceeds {MAX_DELEGATION_BACKEND_CHARS} characters"
+                    )));
+                }
+                if let Some(names) = snapshot.memory_provider_tool_names.as_deref() {
+                    validate_tool_names(names, "memory-provider tool")?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Encode one validated pin, bounded to [`MAX_TOOL_PIN_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for an invalid pin or an oversized encoding,
+    /// and a serialization error if JSON encoding fails.
+    pub fn to_json(&self) -> HermesResult<String> {
+        self.validate()?;
+        let encoded = serde_json::to_string(self)?;
+        if encoded.len() > MAX_TOOL_PIN_BYTES {
+            return Err(HermesError::Validation(format!(
+                "session tool pin exceeds {MAX_TOOL_PIN_BYTES} bytes"
+            )));
+        }
+        Ok(encoded)
+    }
+
+    /// Decode and validate one persisted pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for an oversized or invalid pin and a
+    /// serialization error for malformed JSON or an unknown snapshot shape.
+    pub fn from_json(encoded: &str) -> HermesResult<Self> {
+        if encoded.len() > MAX_TOOL_PIN_BYTES {
+            return Err(HermesError::Validation(format!(
+                "session tool pin exceeds {MAX_TOOL_PIN_BYTES} bytes"
+            )));
+        }
+        let pin: Self = serde_json::from_str(encoded)?;
+        pin.validate()?;
+        Ok(pin)
+    }
+}
+
+fn validate_tool_names(names: &[String], kind: &str) -> HermesResult<()> {
+    if names
+        .iter()
+        .any(|name| name.is_empty() || name.chars().count() > MAX_TOOL_NAME_CHARS)
+    {
+        return Err(HermesError::Validation(format!(
+            "{kind} names must contain 1..={MAX_TOOL_NAME_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
+fn deserialize_backend<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_memory_names<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer).map(Some)
 }
 
 /// Visibility scope for a persisted memory entry.
@@ -275,5 +408,96 @@ impl SteerEvidence {
             "unknown" => Some(Self::Unknown),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tool_pin_tests {
+    use super::*;
+
+    #[test]
+    fn missing_memory_owner_metadata_stays_backward_compatible() {
+        let pin = ToolPin::from_json(r#"{"version":"v1","tools":[{"name":"registry"}]}"#).unwrap();
+        let ToolPin::Snapshot(snapshot) = &pin else {
+            unreachable!("versioned JSON object must decode as a snapshot");
+        };
+        assert_eq!(snapshot.memory_provider_tool_names, None);
+        assert!(
+            !pin.to_json()
+                .unwrap()
+                .contains("memory_provider_tool_names")
+        );
+
+        let legacy = ToolPin::from_json(r#"["read_file"]"#).unwrap();
+        assert_eq!(legacy, ToolPin::Legacy(vec!["read_file".to_owned()]));
+    }
+
+    #[test]
+    fn explicit_empty_memory_owner_list_survives_round_trip() {
+        let pin =
+            ToolPin::from_json(r#"{"version":"v1","tools":[],"memory_provider_tool_names":[]}"#)
+                .unwrap();
+        let encoded = pin.to_json().unwrap();
+        assert!(encoded.contains(r#""memory_provider_tool_names":[]"#));
+        assert_eq!(ToolPin::from_json(&encoded).unwrap(), pin);
+    }
+
+    #[test]
+    fn pin_validation_counts_characters_not_utf8_bytes() {
+        let valid = ToolSnapshotPin {
+            version: "v".to_owned(),
+            tools: Vec::new(),
+            delegation_backend: Some("b\u{00e9}".repeat(32)),
+            memory_provider_tool_names: Some(vec!["m\u{00e9}".repeat(128)]),
+        };
+        assert!(ToolPin::Snapshot(valid.clone()).to_json().is_ok());
+
+        for invalid in [
+            ToolSnapshotPin {
+                memory_provider_tool_names: Some(vec!["m\u{00e9}".repeat(129)]),
+                ..valid.clone()
+            },
+            ToolSnapshotPin {
+                delegation_backend: Some("b\u{00e9}".repeat(33)),
+                ..valid
+            },
+        ] {
+            assert!(ToolPin::Snapshot(invalid).to_json().is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_memory_owner_and_backend_fields_are_rejected() {
+        let malformed = vec![
+            r#"{"version":"v","tools":[],"memory_provider_tool_names":"bad"}"#.to_owned(),
+            r#"{"version":"v","tools":[],"memory_provider_tool_names":null}"#.to_owned(),
+            r#"{"version":"v","tools":[],"delegation_backend":null}"#.to_owned(),
+            r#"{"version":"v","tools":[],"memory_provider_tool_names":[""]}"#.to_owned(),
+            format!(
+                r#"{{"version":"v","tools":[],"memory_provider_tool_names":["{}"]}}"#,
+                "m".repeat(257)
+            ),
+            format!(
+                r#"{{"version":"v","tools":[],"delegation_backend":"{}"}}"#,
+                "b".repeat(65)
+            ),
+            r#"{"version":"v","tools":[],"extra":true}"#.to_owned(),
+            r#"[""]"#.to_owned(),
+        ];
+        for encoded in malformed {
+            assert!(ToolPin::from_json(&encoded).is_err(), "accepted {encoded}");
+        }
+    }
+
+    #[test]
+    fn oversized_pin_is_rejected_after_serialization() {
+        let pin = ToolPin::Snapshot(ToolSnapshotPin {
+            version: "v".to_owned(),
+            tools: vec![serde_json::Value::String("x".repeat(MAX_TOOL_PIN_BYTES))],
+            delegation_backend: None,
+            memory_provider_tool_names: Some(vec!["mem_recall".to_owned()]),
+        });
+        assert!(pin.to_json().is_err());
     }
 }

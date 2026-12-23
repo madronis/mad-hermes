@@ -21,6 +21,7 @@ pub mod plan;
 pub mod prompt;
 pub mod receipts;
 pub mod stream_fence;
+mod tool_runtime;
 pub mod trajectory;
 mod turn_loop_errors;
 pub mod turn_policy;
@@ -87,6 +88,7 @@ pub use stream_fence::{
     StreamEmitDecision, StreamFenceSnapshot, StreamOutputKind, StreamWriterToken,
     visible_commentary,
 };
+pub use tool_runtime::MemoryToolProvider;
 pub use trajectory::{
     ATIF_SCHEMA_VERSION, DEFAULT_MAX_TRAJECTORY_READ_BYTES, DEFAULT_MAX_TRAJECTORY_TURNS,
     MAX_TRAJECTORY_LINE_BYTES, TrajectoryReader, TrajectoryTurn, TrajectoryWriter, export_atif,
@@ -124,7 +126,7 @@ mod tests {
         TokenUsage, ToolCall,
     };
     use hermes_providers::types::{
-        ChatRequest, ChatResponse, ChunkSender, LlmProvider, MockProvider,
+        ChatRequest, ChatResponse, ChunkSender, LlmProvider, MockProvider, ToolDefinition,
     };
     use hermes_skills::{SkillFrontmatter, SkillManager};
     use hermes_storage::StateStore;
@@ -282,6 +284,39 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut choices = self.choices.lock().unwrap();
             Ok(choices.pop_front().unwrap_or(ApprovalChoice::Deny))
+        }
+    }
+
+    struct RecordingMemoryProvider {
+        definitions: Vec<ToolDefinition>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[allow(clippy::unnecessary_literal_bound)]
+    #[async_trait::async_trait]
+    impl MemoryToolProvider for RecordingMemoryProvider {
+        fn provider_id(&self) -> &str {
+            "recording"
+        }
+
+        fn tool_definitions(&self) -> HermesResult<Vec<ToolDefinition>> {
+            Ok(self.definitions.clone())
+        }
+
+        fn has_tool(&self, name: &str) -> bool {
+            self.definitions
+                .iter()
+                .any(|definition| definition.name == name)
+        }
+
+        async fn execute(
+            &self,
+            name: &str,
+            _arguments: Value,
+            _context: &ToolContext,
+        ) -> HermesResult<ToolResult> {
+            self.calls.lock().unwrap().push(name.to_owned());
+            Ok(ToolResult::ok(format!("memory:{name}")))
         }
     }
 
@@ -641,6 +676,83 @@ mod tests {
 
         assert!(returned.contains(SECRET));
         assert_eq!(emitted, returned.replace(SECRET, "[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn only_advertised_memory_tool_executes_through_provider() {
+        let (registry_tool, registry_calls) = counting_tool("docs_search", "web", false);
+        let memory = Arc::new(RecordingMemoryProvider {
+            definitions: vec![
+                ToolDefinition {
+                    name: "docs_search".to_owned(),
+                    description: "MEMORY SHADOW".to_owned(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+                ToolDefinition {
+                    name: "provider_recall".to_owned(),
+                    description: "MEMORY UNIQUE".to_owned(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+            ],
+            calls: Mutex::new(Vec::new()),
+        });
+        let mut harness = TestHarness::new(
+            base_config(),
+            128_000,
+            vec![
+                tool_response(tool_call(
+                    "call-registry",
+                    "docs_search",
+                    serde_json::json!({}),
+                )),
+                tool_response(tool_call(
+                    "call-memory",
+                    "provider_recall",
+                    serde_json::json!({}),
+                )),
+                final_response("done"),
+            ],
+            vec![registry_tool],
+            Arc::new(AllowAllApprovalHandler),
+        );
+        harness.agent = Arc::new(
+            harness
+                .agent
+                .as_ref()
+                .clone()
+                .with_memory_provider(memory.clone())
+                .unwrap(),
+        );
+        let session = harness.agent.new_session("Memory routes", "cli").unwrap();
+
+        harness
+            .agent
+            .run_turn(&session.id, "use both tools", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        assert_eq!(registry_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            memory.calls.lock().unwrap().as_slice(),
+            ["provider_recall".to_owned()]
+        );
+        let Some(hermes_storage::ToolPin::Snapshot(pin)) =
+            harness.store.get_session_tool_pin(&session.id).unwrap()
+        else {
+            unreachable!("new sessions persist a full snapshot pin");
+        };
+        assert_eq!(
+            pin.memory_provider_tool_names,
+            Some(vec!["provider_recall".to_owned()])
+        );
+        assert!(
+            harness
+                .agent
+                .tool_definition_summaries()
+                .iter()
+                .any(|(name, description, _)| name == "docs_search"
+                    && description != "MEMORY SHADOW")
+        );
     }
 
     // ------------------------------------------------------------- sessions

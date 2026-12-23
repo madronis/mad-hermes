@@ -13,7 +13,8 @@ pub mod store;
 
 pub use models::{
     CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessagePage,
-    SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse,
+    SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse, ToolPin,
+    ToolSnapshotPin,
 };
 pub use schema::{HERMES_RUST_APPLICATION_ID, SCHEMA_VERSION};
 pub use store::{
@@ -189,6 +190,46 @@ mod tests {
         assert!(
             !store
                 .rename_session(&SessionId("missing".to_owned()), "No")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn session_tool_pin_round_trip_preserves_memory_provider_ownership() {
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let store = StateStore::open(&database).unwrap();
+        let session_id = SessionId("tool-pin".to_owned());
+        store
+            .create_session(&test_session(session_id.as_str()))
+            .unwrap();
+        let pin = ToolPin::Snapshot(ToolSnapshotPin {
+            version: "build-a".to_owned(),
+            tools: vec![serde_json::json!({
+                "name": "mem_recall",
+                "description": "Recall memory",
+                "parameters": {"type": "object"}
+            })],
+            delegation_backend: Some("local".to_owned()),
+            memory_provider_tool_names: Some(vec!["mem_recall".to_owned()]),
+        });
+        assert!(store.set_session_tool_pin(&session_id, Some(&pin)).unwrap());
+        assert_eq!(
+            store.get_session_tool_pin(&session_id).unwrap(),
+            Some(pin.clone())
+        );
+        drop(store);
+
+        let reopened = StateStore::open(&database).unwrap();
+        assert_eq!(
+            reopened.get_session_tool_pin(&session_id).unwrap(),
+            Some(pin)
+        );
+        assert!(reopened.set_session_tool_pin(&session_id, None).unwrap());
+        assert_eq!(reopened.get_session_tool_pin(&session_id).unwrap(), None);
+        assert!(
+            !reopened
+                .set_session_tool_pin(&SessionId("missing".to_owned()), None)
                 .unwrap()
         );
     }
@@ -1323,7 +1364,7 @@ mod tests {
 
     #[test]
     fn schema_v11_adds_display_kind_and_round_trips_message_classification() {
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
         let directory = tempdir().unwrap();
         let database = directory.path().join("v10-to-v11.db");
         let connection = Connection::open(&database).unwrap();
@@ -2229,7 +2270,7 @@ mod tests {
 
     #[test]
     fn schema_v8_through_v11_upgrade_v7_databases() {
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
         let directory = tempdir().unwrap();
         let database = directory.path().join("state.db");
         {

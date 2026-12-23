@@ -74,6 +74,7 @@ use crate::interceptor::{
 use crate::observer::{ActiveTurnObservation, TurnExit, TurnObserver};
 use crate::plan::{PlanMode, PlanModeInterceptor};
 use crate::prompt;
+use crate::tool_runtime::{MemoryToolProvider, ToolRuntime};
 use crate::trajectory::TrajectoryWriter;
 use crate::turn_loop_errors::{OuterLoopError, handle_outer_loop_error, provider_handled_failure};
 use crate::turn_retry_receipt::{RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog};
@@ -1047,8 +1048,6 @@ pub struct AgentInner {
     config: AgentConfig,
     /// Language-model backend.
     provider: Arc<dyn LlmProvider>,
-    /// Tool catalog exposed to the model.
-    tools: Arc<ToolRegistry>,
     /// Persistent session, transcript, and usage storage.
     store: Arc<StateStore>,
     /// Skill registry used for slash invocations and catalog injection.
@@ -1193,6 +1192,10 @@ impl Drop for CompressionLeaseGuard {
 pub struct AIAgent {
     /// Shared runtime state.
     inner: Arc<AgentInner>,
+    /// Fresh tool surface used before a session restores its pin.
+    tool_runtime: Arc<RwLock<Arc<ToolRuntime>>>,
+    /// Session-specific restored tool surfaces, isolated from sibling sessions.
+    session_tool_runtimes: Arc<Mutex<BoundedSessionMap<Arc<ToolRuntime>>>>,
     /// Optional auxiliary provider and model used only for transcript summaries.
     compression_provider: Option<(Arc<dyn LlmProvider>, String)>,
     /// Optional shadow-git checkpoint manager for mutating turns.
@@ -1280,11 +1283,12 @@ impl AIAgent {
             config.config.memory.max_entries,
         );
 
+        let tool_runtime = Arc::new(ToolRuntime::fresh(tools, &config.config.toolsets, None)?);
+
         Ok(Self {
             inner: Arc::new(AgentInner {
                 config,
                 provider,
-                tools,
                 store,
                 skills,
                 secrets,
@@ -1330,6 +1334,10 @@ impl AIAgent {
                 ),
                 model: RwLock::new(model),
             }),
+            tool_runtime: Arc::new(RwLock::new(tool_runtime)),
+            session_tool_runtimes: Arc::new(Mutex::new(BoundedSessionMap::new(
+                MAX_TRACKED_APPROVAL_SESSIONS,
+            ))),
             compression_provider: None,
             checkpoints: None,
             plan_mode: None,
@@ -1402,6 +1410,178 @@ impl AIAgent {
     /// Borrow the full agent environment configuration.
     pub fn agent_config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    fn default_tool_runtime(&self) -> Arc<ToolRuntime> {
+        match self.tool_runtime.read() {
+            Ok(runtime) => Arc::clone(&runtime),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
+    fn replace_default_tool_runtime(&self, runtime: ToolRuntime) {
+        let runtime = Arc::new(runtime);
+        match self.tool_runtime.write() {
+            Ok(mut current) => *current = runtime,
+            Err(poisoned) => *poisoned.into_inner() = runtime,
+        }
+    }
+
+    fn tool_registry(&self) -> Arc<ToolRegistry> {
+        self.default_tool_runtime().registry()
+    }
+
+    fn tool_runtime_for_session(&self, session_id: &SessionId) -> Arc<ToolRuntime> {
+        let mut runtimes = match self.session_tool_runtimes.lock() {
+            Ok(runtimes) => runtimes,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        runtimes.get_mut(session_id).map_or_else(
+            || self.default_tool_runtime(),
+            |runtime| Arc::clone(runtime),
+        )
+    }
+
+    fn install_session_tool_runtime(&self, session_id: &SessionId, runtime: ToolRuntime) {
+        let mut runtimes = match self.session_tool_runtimes.lock() {
+            Ok(runtimes) => runtimes,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        runtimes.insert(session_id.clone(), Arc::new(runtime));
+    }
+
+    fn tool_registry_for_session(&self, session_id: &SessionId) -> Arc<ToolRegistry> {
+        self.tool_runtime_for_session(session_id).registry()
+    }
+
+    /// Attach a memory provider and reconcile its advertised tool ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider cannot supply its initial schemas.
+    pub fn with_memory_provider(
+        mut self,
+        provider: Arc<dyn MemoryToolProvider>,
+    ) -> HermesResult<Self> {
+        let runtime = ToolRuntime::fresh(
+            self.tool_registry(),
+            &self.config.config.toolsets,
+            Some(provider),
+        )?;
+        self.tool_runtime = Arc::new(RwLock::new(Arc::new(runtime)));
+        self.session_tool_runtimes = Arc::new(Mutex::new(BoundedSessionMap::new(
+            MAX_TRACKED_APPROVAL_SESSIONS,
+        )));
+        Ok(self)
+    }
+
+    /// Return sorted memory-owned names on the fresh default tool surface.
+    #[must_use]
+    pub fn memory_provider_tool_names(&self) -> Vec<String> {
+        self.default_tool_runtime()
+            .memory_provider_tool_names()
+            .into_iter()
+            .collect()
+    }
+
+    /// Whether `name` on `session_id` must execute through its memory provider.
+    #[must_use]
+    pub fn is_memory_provider_tool(&self, session_id: &SessionId, name: &str) -> bool {
+        self.tool_runtime_for_session(session_id)
+            .memory_executor(name)
+            .is_some()
+    }
+
+    /// Rediscover the registry and reconcile memory ownership for every live surface.
+    ///
+    /// With `preserve_prefix`, existing schemas and owners keep their slots;
+    /// only newly advertised names take fresh ownership. Without it, fresh
+    /// registry and provider owners replace the current surface, including when
+    /// schema bytes are identical. Returns whether any pin-facing surface moved.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider schema failures and any error from rewriting a pin.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn reload_tools(
+        &self,
+        registry: Arc<ToolRegistry>,
+        preserve_prefix: bool,
+    ) -> HermesResult<bool> {
+        let current = self.default_tool_runtime();
+        let provider = current.memory_provider();
+        let fresh = ToolRuntime::fresh(
+            Arc::clone(&registry),
+            &self.config.config.toolsets,
+            provider,
+        )?;
+        let (runtime, mut changed) = current.reloaded(fresh, preserve_prefix);
+        self.replace_default_tool_runtime(runtime);
+
+        let session_ids = {
+            let runtimes = match self.session_tool_runtimes.lock() {
+                Ok(runtimes) => runtimes,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            runtimes.entries.keys().cloned().collect::<Vec<_>>()
+        };
+        for session_id in session_ids {
+            let current = self.tool_runtime_for_session(&session_id);
+            let fresh = ToolRuntime::fresh(
+                Arc::clone(&registry),
+                &self.config.config.toolsets,
+                current.memory_provider(),
+            )?;
+            let (runtime, repin) = current.reloaded(fresh, preserve_prefix);
+            self.install_session_tool_runtime(&session_id, runtime);
+            if repin {
+                self.persist_session_tool_pin(&session_id)?;
+            }
+            changed |= repin;
+        }
+        Ok(changed)
+    }
+
+    /// Persist one session's complete tool definitions and memory-owner set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid snapshot, a missing session, or a storage failure.
+    pub fn persist_session_tool_pin(&self, session_id: &SessionId) -> HermesResult<()> {
+        let pin = self
+            .tool_runtime_for_session(session_id)
+            .pin(crate::CRATE_VERSION)?;
+        if self.store.set_session_tool_pin(session_id, Some(&pin))? {
+            Ok(())
+        } else {
+            Err(HermesError::NotFound(format!("session {session_id}")))
+        }
+    }
+
+    /// Restore and reconcile one session's persisted tool pin, if present.
+    ///
+    /// Returns whether the fresh definitions or memory-owner set changed. A
+    /// changed snapshot or owner set is persisted again immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, provider, or storage failures without publishing a partial snapshot.
+    pub fn restore_session_tool_pin(&self, session_id: &SessionId) -> HermesResult<bool> {
+        let saved = self.store.get_session_tool_pin(session_id)?;
+        let Some(pin) = saved else {
+            self.install_session_tool_runtime(session_id, (*self.default_tool_runtime()).clone());
+            self.persist_session_tool_pin(session_id)?;
+            return Ok(false);
+        };
+        let outcome = self
+            .default_tool_runtime()
+            .restore(&pin, crate::CRATE_VERSION)?;
+        let changed = outcome.changed;
+        self.install_session_tool_runtime(session_id, outcome.runtime);
+        if outcome.repin {
+            self.persist_session_tool_pin(session_id)?;
+        }
+        Ok(changed)
     }
 
     /// Clone the profile-scoped secret store used for redaction.
@@ -1572,7 +1752,7 @@ impl AIAgent {
     /// currently enabled by the agent's `ToolsetsConfig`.
     #[must_use]
     pub fn toolset_catalog(&self) -> Vec<(String, Vec<String>)> {
-        self.tools
+        self.tool_registry()
             .filtered(&self.config.config.toolsets)
             .toolset_catalog()
     }
@@ -1608,9 +1788,24 @@ impl AIAgent {
     /// Return enabled tool `(name, description, parameters)` definitions.
     #[must_use]
     pub fn tool_definition_summaries(&self) -> Vec<(String, String, serde_json::Value)> {
-        self.tools
-            .filtered(&self.config.config.toolsets)
+        let runtime = self.default_tool_runtime();
+        if runtime.memory_provider().is_none() {
+            return runtime
+                .registry()
+                .filtered(&self.config.config.toolsets)
+                .definitions();
+        }
+        runtime
             .definitions()
+            .iter()
+            .map(|definition| {
+                (
+                    definition.name.clone(),
+                    definition.description.clone(),
+                    definition.parameters.clone(),
+                )
+            })
+            .collect()
     }
 
     /// Invalidate the shared skill cache and return the rediscovered catalog size.
@@ -2173,9 +2368,12 @@ impl AIAgent {
             .store
             .ensure_session_atomic(&metadata, Some(&system_message))?;
         if created {
+            self.install_session_tool_runtime(session_id, (*self.default_tool_runtime()).clone());
+            self.persist_session_tool_pin(session_id)?;
             return Ok(metadata);
         }
         self.ensure_system_prompt(session_id)?;
+        self.restore_session_tool_pin(session_id)?;
         self.store
             .get_session(session_id)?
             .ok_or_else(|| HermesError::NotFound(format!("session {session_id}")))
@@ -2561,6 +2759,10 @@ impl AIAgent {
     /// turn's pinned approval audience. Idle-session cleanup also releases that
     /// audience and every approval ledger entry owned by the session.
     pub fn evict_session_state(&self, session_id: &SessionId) {
+        self.session_tool_runtimes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
         self.preapproved.clear(session_id.as_str());
         self.connector_approvals.clear_session(session_id.as_str());
         match self.session_approvals.lock() {
@@ -3316,7 +3518,7 @@ impl AIAgent {
                         turn_anchor.as_ref(),
                         model_user_input.as_deref(),
                     ),
-                    self.tool_definitions(),
+                    self.tool_definitions(session_id),
                     completion_cancel,
                     turn_fast_retry.clone(),
                     Arc::clone(&stream_usage),
@@ -3431,15 +3633,16 @@ impl AIAgent {
                 .map(reject_oversized_delegate_schema)
                 .collect::<Vec<_>>();
             let calls = assistant.tool_calls.clone();
+            let batch_registry = self.tool_registry_for_session(session_id);
             let argument_plan = crate::turn_policy::plan_tool_argument_batch(
                 &calls,
                 &response.finish_reason,
-                |call| registered_read_without_effects(self.tools.as_ref(), call),
+                |call| registered_read_without_effects(batch_registry.as_ref(), call),
             );
             let trace_entries = crate::turn_policy::plan_batch_trace(
                 &calls,
                 &argument_plan,
-                |call| !registered_read_without_effects(self.tools.as_ref(), call),
+                |call| !registered_read_without_effects(batch_registry.as_ref(), call),
             );
             if trace_entries.iter().any(|entry| {
                 entry.reason != crate::turn_policy::BatchTraceReason::ReadSibling
@@ -3913,6 +4116,12 @@ impl AIAgent {
             self.evict_session_state(&metadata.id);
             return Err(error);
         }
+        let runtime = metadata.parent_session_id.as_ref().map_or_else(
+            || self.default_tool_runtime(),
+            |parent| self.tool_runtime_for_session(parent),
+        );
+        self.install_session_tool_runtime(&metadata.id, (*runtime).clone());
+        self.persist_session_tool_pin(&metadata.id)?;
         let metadata = self
             .store
             .get_session(&metadata.id)?
@@ -4577,7 +4786,8 @@ impl AIAgent {
     /// `patch` and calling `patch_file` share one entry unless `patch` is
     /// directly registered.
     fn tool_is_session_approved(&self, session_id: &SessionId, tool_name: &str) -> bool {
-        let policy = self.tools.policy_name(tool_name);
+        let registry = self.tool_registry_for_session(session_id);
+        let policy = registry.policy_name(tool_name);
         let mut sessions = match self.session_approved_tools.lock() {
             Ok(sessions) => sessions,
             Err(poisoned) => poisoned.into_inner(),
@@ -4594,7 +4804,8 @@ impl AIAgent {
     /// under [`ToolRegistry::policy_name`] so aliases cannot duplicate entries
     /// without conflating a directly registered tool with a builtin.
     fn approve_tool_for_session(&self, session_id: &SessionId, tool_name: &str) {
-        let policy = self.tools.policy_name(tool_name);
+        let registry = self.tool_registry_for_session(session_id);
+        let policy = registry.policy_name(tool_name);
         let mut sessions = match self.session_approved_tools.lock() {
             Ok(sessions) => sessions,
             Err(poisoned) => poisoned.into_inner(),
@@ -4615,8 +4826,8 @@ impl AIAgent {
         sessions.insert(session_id.clone(), names);
     }
 
-    fn is_mcp_tool_name(&self, name: &str) -> bool {
-        self.tools
+    fn is_mcp_tool_name(&self, session_id: &SessionId, name: &str) -> bool {
+        self.tool_registry_for_session(session_id)
             .get(name)
             .is_some_and(|tool| tool.toolset().eq_ignore_ascii_case("mcp"))
             || name.starts_with("mcp__")
@@ -4697,7 +4908,8 @@ impl AIAgent {
                 .unwrap_or_else(|| self.base_approval.clone())
         }
         .with_tools_policy(tools);
-        let policy_name = self.tools.policy_name(&call.name);
+        let registry = self.tool_registry_for_session(session_id);
+        let policy_name = registry.policy_name(&call.name);
         if unavailable {
             return (
                 ApprovalDecision::Deny {
@@ -4739,7 +4951,7 @@ impl AIAgent {
             );
         }
 
-        let evaluation_name = if self.is_mcp_tool_name(&call.name) {
+        let evaluation_name = if self.is_mcp_tool_name(session_id, &call.name) {
             format!("mcp::{}", call.name)
         } else {
             policy_name.to_owned()
@@ -5248,17 +5460,11 @@ impl AIAgent {
         Ok(())
     }
 
-    /// Convert the registry catalog into deterministic provider definitions.
-    fn tool_definitions(&self) -> Vec<ToolDefinition> {
-        self.tools
+    /// Clone one session's immutable definitions for a provider request.
+    fn tool_definitions(&self, session_id: &SessionId) -> Vec<ToolDefinition> {
+        self.tool_runtime_for_session(session_id)
             .definitions()
-            .into_iter()
-            .map(|(name, description, parameters)| ToolDefinition {
-                name,
-                description,
-                parameters,
-            })
-            .collect()
+            .to_vec()
     }
 
     fn effective_max_tokens(&self, model: &str) -> Option<u32> {
@@ -5570,6 +5776,7 @@ impl AIAgent {
     /// results without the pending metadata fields are ignored, and a tool
     /// without a screenshot ledger confirms nothing.
     fn confirm_delivered_screenshots(&self, session_id: &SessionId, messages: &[Message]) {
+        let registry = self.tool_registry_for_session(session_id);
         for message in messages {
             let Some(tool_name) = message.name.as_deref() else {
                 continue;
@@ -5582,7 +5789,7 @@ impl AIAgent {
             let Some(ticket) = pending_screenshot_ticket(&message.content) else {
                 continue;
             };
-            if let Some(tool) = self.tools.get(tool_name) {
+            if let Some(tool) = registry.get(tool_name) {
                 tool.confirm_delivered_screenshot(session_id.as_str(), &ticket);
             }
         }
@@ -5692,7 +5899,8 @@ impl AIAgent {
         // (for example read-only plan mode) evaluate upstream aliases such as
         // `execute_code` under their canonical target while avoiding a clone
         // when no interceptors are installed or the name is unchanged.
-        let policy = self.tools.policy_name(&call.name);
+        let registry = self.tool_registry_for_session(session_id);
+        let policy = registry.policy_name(&call.name);
         let plan_gate = self
             .plan_mode
             .as_ref()
@@ -5771,7 +5979,7 @@ impl AIAgent {
         // never exempt from redaction: parse it, redact sensitive keys and
         // secret values, and re-serialize. Non-JSON payloads (and payloads
         // that cannot be re-serialized) fall back to plain text redaction.
-        let delegate_json = (self.tools.policy_name(&call.name) == "delegate_task")
+        let delegate_json = (policy == "delegate_task")
             .then(|| serde_json::from_str::<serde_json::Value>(&result.output).ok())
             .flatten()
             .filter(|output| *output == result.metadata);
@@ -5851,8 +6059,9 @@ impl AIAgent {
         checkpoint_state: &mut TurnCheckpointState<'_>,
     ) -> HermesResult<ToolResult> {
         Self::ensure_not_cancelled(cancel)?;
-        let policy = self.tools.policy_name(&call.name);
-        let is_mcp_tool = self.is_mcp_tool_name(&call.name);
+        let registry = self.tool_registry_for_session(session_id);
+        let policy = registry.policy_name(&call.name);
+        let is_mcp_tool = self.is_mcp_tool_name(session_id, &call.name);
         let (native_decision, tool_verb) =
             self.evaluate_tool_with_policy_for_session(session_id, call);
         if let ApprovalDecision::Deny { reason, risk } = &native_decision {
@@ -5861,7 +6070,7 @@ impl AIAgent {
                 call.name
             )));
         }
-        let prepared = if let Some(tool) = self.tools.get(&call.name) {
+        let prepared = if let Some(tool) = registry.get(&call.name) {
             let context = self.build_tool_context(
                 session_id,
                 call,
@@ -6506,9 +6715,19 @@ impl AIAgent {
             }
         }
         let mut cancel = cancel.clone();
-        let execution = self
-            .tools
-            .execute(&call.name, call.arguments.clone(), &context);
+        let runtime = self.tool_runtime_for_session(session_id);
+        let registry = runtime.registry();
+        let execution = async {
+            if let Some(provider) = runtime.memory_executor(&call.name) {
+                provider
+                    .execute(&call.name, call.arguments.clone(), &context)
+                    .await
+            } else {
+                registry
+                    .execute(&call.name, call.arguments.clone(), &context)
+                    .await
+            }
+        };
         tokio::pin!(execution);
         loop {
             if *cancel.borrow() {
@@ -6661,11 +6880,12 @@ impl AIAgent {
         if *state.attempted || !is_mutating_tool(&call.name) {
             return;
         }
-        if self.tools.get(&call.name).is_none() {
+        let registry = self.tool_registry_for_session(session_id);
+        if registry.get(&call.name).is_none() {
             return;
         }
         // Screen under the registry's policy name (matching `ToolRegistry::execute`).
-        let policy = self.tools.policy_name(&call.name);
+        let policy = registry.policy_name(&call.name);
         let (tools_policy, _) = self.tool_policy_snapshot();
         if matches!(
             self.yolo_approval
@@ -11661,7 +11881,13 @@ mod tests {
         direct_registry.register(Arc::new(NamedStubTool("patch_file")));
         let (direct_agent, _dir_direct) = agent_with_tools(config.clone(), direct_registry, vec![]);
         let session = SessionId("direct-alias".to_owned());
-        assert_eq!(direct_agent.tools.policy_name("todo_list"), "todo_list");
+        assert_eq!(
+            direct_agent
+                .default_tool_runtime()
+                .registry()
+                .policy_name("todo_list"),
+            "todo_list"
+        );
         let todo_call = ToolCall {
             id: "c1".to_owned(),
             name: "todo_list".to_owned(),
@@ -11711,7 +11937,13 @@ mod tests {
             ],
         );
         let alias_session = SessionId("canonical-alias".to_owned());
-        assert_eq!(alias_agent.tools.policy_name("patch"), "patch_file");
+        assert_eq!(
+            alias_agent
+                .default_tool_runtime()
+                .registry()
+                .policy_name("patch"),
+            "patch_file"
+        );
         alias_agent.approve_tool_for_session(&alias_session, "patch");
         assert!(alias_agent.tool_is_session_approved(&alias_session, "patch_file"));
 
