@@ -5,11 +5,11 @@
 //! reached through a symlink, so the ownership scan walks the same cycle-safe
 //! skill index as lookup instead of a plain `rglob`. Rollback also needs to
 //! notice when a provider replaced the directory or its marker mid-batch; the
-//! [`CatalogClaim`] captured before the first edit carries the marker bytes and
-//! directory identity used for that comparison.
+//! [`CatalogClaim`] captured before the first edit carries the marker
+//! verification state and directory identity used for that comparison.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -109,10 +109,25 @@ struct CatalogMarkerWire {
     local_edits: Option<String>,
 }
 
-/// Marker bytes plus directory identity captured before a batch edits a skill.
+/// Verification state of a catalog marker.
+///
+/// `Absent` and `Unverifiable` are intentionally distinct: a marker that exists
+/// but cannot be read is a fail-closed state, not permission to treat the skill
+/// as unmanaged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClaimMarker {
+    /// No marker entry exists at the skill root.
+    Absent,
+    /// The marker was opened as a bounded regular file and read successfully.
+    Verified(Vec<u8>),
+    /// A marker entry exists but cannot be verified as a bounded regular file.
+    Unverifiable,
+}
+
+/// Marker state plus directory identity captured before a batch edits a skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogClaim {
-    marker: Option<Vec<u8>>,
+    marker: ClaimMarker,
     identity: Option<DirectoryIdentity>,
 }
 
@@ -138,35 +153,47 @@ pub fn claim(directory: &Path) -> CatalogClaim {
     CatalogClaim { marker, identity }
 }
 
-fn read_claim_marker(path: &Path) -> Option<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
-        return None;
-    }
-    let file = File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
-        return None;
+fn read_claim_marker(path: &Path) -> ClaimMarker {
+    let Ok(Some((file, metadata))) =
+        hermes_core::open_regular_nofollow(path, "catalog marker", false)
+    else {
+        return match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ClaimMarker::Absent,
+            _ => ClaimMarker::Unverifiable,
+        };
+    };
+    if metadata.len() > MAX_MARKER_BYTES {
+        return ClaimMarker::Unverifiable;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_MARKER_BYTES.saturating_add(1))
+    if file
+        .take(MAX_MARKER_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
-        .ok()?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_MARKER_BYTES {
-        return None;
+        .is_err()
+        || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_MARKER_BYTES
+    {
+        return ClaimMarker::Unverifiable;
     }
-    Some(bytes)
+    ClaimMarker::Verified(bytes)
+}
+
+fn markers_match(before: &ClaimMarker, current: &ClaimMarker) -> bool {
+    match (before, current) {
+        (ClaimMarker::Absent, ClaimMarker::Absent) => true,
+        (ClaimMarker::Verified(before), ClaimMarker::Verified(current)) => before == current,
+        _ => false,
+    }
 }
 
 /// Whether a provider changed the directory since `before` was captured.
 ///
-/// A changed marker always counts as a provider change. A changed directory
-/// identity only counts when the original claim had one; a target the batch
-/// itself is about to create has no identity to compare.
+/// A changed or unverifiable marker always counts as a provider change. A
+/// changed directory identity only counts when the original claim had one; a
+/// target the batch itself is about to create has no identity to compare.
 #[must_use]
 pub fn changed(before: &CatalogClaim, directory: &Path) -> bool {
     let current = claim(directory);
-    if current.marker != before.marker {
+    if !markers_match(&before.marker, &current.marker) {
         return true;
     }
     before.identity.is_some() && current.identity != before.identity
@@ -193,11 +220,15 @@ pub fn changed_after_move(skills_root: &Path, moved_dir: &Path, claim: &CatalogC
     }
 }
 
-/// Compare only the marker bytes inside a moved directory against the claim,
-/// ignoring the directory path that a non-Unix rename necessarily changes.
+/// Compare only the marker verification state inside a moved directory against
+/// the claim, ignoring the directory path that a non-Unix rename necessarily
+/// changes. An unverifiable marker always counts as changed.
 #[cfg(any(test, not(unix)))]
 fn marker_changed_after_move(claim: &CatalogClaim, moved_dir: &Path) -> bool {
-    read_claim_marker(&moved_dir.join(MARKER_FILE)) != claim.marker
+    !markers_match(
+        &read_claim_marker(&moved_dir.join(MARKER_FILE)),
+        &claim.marker,
+    )
 }
 
 fn directory_identity(directory: &Path) -> Option<DirectoryIdentity> {
@@ -388,17 +419,12 @@ pub fn managed(skills_root: &Path, directory: &Path) -> Option<CatalogMarkerStat
 }
 
 fn read_marker(path: &Path) -> Result<CatalogMarker, String> {
-    let metadata = fs::metadata(path)
-        .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
-    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
+    let Ok(Some((file, metadata))) =
+        hermes_core::open_regular_nofollow(path, "catalog marker", false)
+    else {
         return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
-    }
-    let file = File::open(path)
-        .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| "Unreadable catalog marker. Repair this skill before editing.".to_owned())?;
-    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
+    };
+    if metadata.len() > MAX_MARKER_BYTES {
         return Err("Unreadable catalog marker. Repair this skill before editing.".to_owned());
     }
     let mut raw = Vec::new();
@@ -795,17 +821,18 @@ mod tests {
         fs::write(&marker_path, marker("allow")).unwrap();
         assert_eq!(
             read_claim_marker(&marker_path),
-            Some(marker("allow").into_bytes())
+            ClaimMarker::Verified(marker("allow").into_bytes())
         );
 
         let max_bytes = usize::try_from(MAX_MARKER_BYTES).unwrap();
         fs::write(&marker_path, vec![b'x'; max_bytes + 1]).unwrap();
-        assert_eq!(read_claim_marker(&marker_path), None);
-        assert_eq!(claim(directory.path()).marker, None);
+        assert_eq!(read_claim_marker(&marker_path), ClaimMarker::Unverifiable);
+        assert_eq!(claim(directory.path()).marker, ClaimMarker::Unverifiable);
 
         fs::remove_file(&marker_path).unwrap();
+        assert_eq!(read_claim_marker(&marker_path), ClaimMarker::Absent);
         fs::create_dir(&marker_path).unwrap();
-        assert_eq!(read_claim_marker(&marker_path), None);
+        assert_eq!(read_claim_marker(&marker_path), ClaimMarker::Unverifiable);
     }
 
     #[cfg(unix)]
@@ -820,7 +847,39 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(read_claim_marker(&directory.path().join(MARKER_FILE)), None);
+        assert_eq!(
+            read_claim_marker(&directory.path().join(MARKER_FILE)),
+            ClaimMarker::Unverifiable
+        );
+    }
+
+    #[test]
+    fn unverifiable_claim_markers_fail_closed_instead_of_matching_absent() {
+        let directory = tempdir().unwrap();
+        let absent_dir = directory.path().join("absent");
+        write_skill(&absent_dir, "absent", "Original");
+        let absent = claim(&absent_dir);
+        assert_eq!(absent.marker, ClaimMarker::Absent);
+        assert!(!changed(&absent, &absent_dir));
+
+        let skill = directory.path().join("managed");
+        write_skill(&skill, "managed", "Original");
+        fs::write(skill.join(MARKER_FILE), marker("allow")).unwrap();
+        let verified = claim(&skill);
+        assert!(!changed(&verified, &skill));
+
+        fs::remove_file(skill.join(MARKER_FILE)).unwrap();
+        fs::create_dir(skill.join(MARKER_FILE)).unwrap();
+        let unverifiable = claim(&skill);
+        assert_eq!(unverifiable.marker, ClaimMarker::Unverifiable);
+        assert!(
+            changed(&unverifiable, &skill),
+            "an unverifiable marker must never be treated as absent"
+        );
+        assert!(
+            changed(&absent, &skill),
+            "an absent claim must not match a marker that became unverifiable"
+        );
     }
 
     #[cfg(not(unix))]

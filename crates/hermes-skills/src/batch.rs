@@ -11,29 +11,61 @@
 //! ownership, and only then swaps directories. A provider that replaced the
 //! marker or directory identity during the batch keeps its replacement.
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::ffi::OsStr;
-use std::fs;
+#[cfg(unix)]
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::Ordering;
 
+#[cfg(unix)]
 use hermes_core::{HermesError, HermesResult};
+#[cfg(unix)]
 use hermes_security::PathPolicy;
 
-use crate::catalog::{self, CatalogClaim, DIST_SWAP_DIR, MARKER_FILE};
+#[cfg(unix)]
+use crate::catalog::{self, CatalogClaim, MARKER_FILE};
+#[cfg(unix)]
 use crate::error::SkillError;
+#[cfg(unix)]
 use crate::frontmatter::{self, SkillFrontmatter};
+use crate::registry::SkillManager;
+#[cfg(unix)]
 use crate::registry::{
     DEFAULT_CATEGORY_DIR, FILE_CACHE_MAX_DOCUMENT_BYTES, MAX_INSTALL_DEPTH, MAX_INSTALL_FILE_BYTES,
     MAX_INSTALL_FILES, MAX_INSTALL_TOTAL_BYTES, SKILL_FILE, STAGING_COUNTER, STAGING_DIR_PREFIX,
-    SkillManager, SkillRecord, SkillSource, category_dir_name, effective_root, read_bounded_file,
+    SkillRecord, SkillSource, category_dir_name, effective_root, read_bounded_file,
 };
 
 /// Maximum number of operations accepted in one batch.
+#[cfg(unix)]
 const MAX_BATCH_OPS: usize = 20;
 
 /// Maximum number of files and directories retained in one rollback snapshot.
+#[cfg(unix)]
 const MAX_SNAPSHOT_ENTRIES: usize = MAX_INSTALL_FILES * 4;
+
+/// Maximum bytes accepted for one batch text or file payload.
+#[cfg(unix)]
+const MAX_BATCH_PAYLOAD_BYTES: usize = frontmatter::MAX_SKILL_FILE_BYTES;
+
+/// Maximum bytes accepted across every payload in one batch.
+#[cfg(unix)]
+const MAX_BATCH_TOTAL_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bound on pinned directory entries inspected while resolving batch targets.
+#[cfg(unix)]
+const MAX_PINNED_SCAN_ENTRIES: usize = 4_096;
+
+/// Maximum bytes accepted for one batch skill name or category.
+#[cfg(unix)]
+const MAX_BATCH_NAME_BYTES: usize = 256;
+
+/// Maximum bytes accepted for one batch supporting-file path.
+#[cfg(unix)]
+const MAX_BATCH_PATH_BYTES: usize = 4_096;
 
 /// One operation in an atomic skill batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +237,7 @@ impl SkillBatchOutcome {
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 struct OpPlan {
     directory: PathBuf,
@@ -213,6 +246,7 @@ struct OpPlan {
     create_data: Option<(SkillFrontmatter, String)>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 struct LinkedFileSnapshot {
     path: PathBuf,
@@ -220,6 +254,7 @@ struct LinkedFileSnapshot {
     expected: Vec<u8>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 struct TargetSnapshot {
     directory: PathBuf,
@@ -229,17 +264,20 @@ struct TargetSnapshot {
     existed: bool,
 }
 
+#[cfg(unix)]
 type CapturedSnapshots = (
     BTreeMap<PathBuf, TargetSnapshot>,
     BTreeMap<PathBuf, CatalogClaim>,
 );
 
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 struct AppliedOp {
     target: PathBuf,
     result: SkillBatchApplied,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 struct RollbackReport {
     note: String,
@@ -253,8 +291,29 @@ impl SkillManager {
     /// All targets are resolved and snapshotted before the first edit. On any
     /// failure the completed operations are rolled back against their original
     /// resolved directories; aliases that share one directory restore once.
+    ///
+    /// Platforms without descriptor-relative directory confinement refuse the
+    /// batch instead of falling back to path-based mutations.
     #[must_use]
     pub fn apply_batch(&self, operations: &[SkillBatchOp]) -> SkillBatchOutcome {
+        #[cfg(unix)]
+        {
+            self.apply_batch_inner(operations)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = operations;
+            SkillBatchOutcome::before_apply(
+                None,
+                "atomic skill batches require descriptor-relative directory confinement, which this platform does not provide".to_owned(),
+            )
+        }
+    }
+}
+
+#[cfg(unix)]
+impl SkillManager {
+    fn apply_batch_inner(&self, operations: &[SkillBatchOp]) -> SkillBatchOutcome {
         let _write_guard = self.write_lock();
         if let Err((index, message)) = validate_operations(operations) {
             return SkillBatchOutcome::before_apply(index, message);
@@ -404,7 +463,7 @@ impl SkillManager {
                 TargetSnapshot {
                     directory: plan.directory.clone(),
                     snapshot,
-                    pre_existed: plan.directory.is_dir(),
+                    pre_existed: plan.existing,
                     external,
                     existed: plan.existing,
                 },
@@ -447,7 +506,9 @@ impl SkillManager {
                     fm.name
                 ))));
             }
-            let existing = directory.exists();
+            hermes_core::ensure_private_dir(self.skills_root())?;
+            let policy = PathPolicy::new(effective_root(self.skills_root()))?;
+            let existing = confined_entry_exists(&policy, self.skills_root(), &directory)?;
             if existing {
                 return Err(HermesError::from(SkillError::Conflict(format!(
                     "skill '{}' already exists at {}",
@@ -634,13 +695,38 @@ impl SkillManager {
                 let resolved = resolve_operation_target(&policy, plan, action, file_path, &target)?;
                 refuse_targets(skills_root, plan, &resolved, None)?;
                 let _ = policy.check_write(&target)?;
-                fs::remove_file(&target)?;
+                if !unlink_regular_at(&policy, skills_root, &target)? {
+                    return Err(HermesError::from(SkillError::NotFound(format!(
+                        "skill file to remove is missing: {}",
+                        target.display()
+                    ))));
+                }
                 Ok((normalized, None))
             }
         }
     }
 }
 
+#[cfg(unix)]
+fn unlink_regular_at(policy: &PathPolicy, skills_root: &Path, target: &Path) -> HermesResult<bool> {
+    let Some(parent) = target.parent() else {
+        return Err(HermesError::from(SkillError::Security(format!(
+            "skill file has no parent: {}",
+            target.display()
+        ))));
+    };
+    let name = path_file_name_str(target, "skill file")?;
+    let (parent_fd, _) = match policy.open_dir(policy_path(skills_root, parent)) {
+        Ok(opened) => opened,
+        Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(PathPolicy::unlink_regular_in_dir(&parent_fd, name)?)
+}
+
+#[cfg(unix)]
 fn pending_create<'a>(pending: &'a BTreeMap<String, OpPlan>, name: &str) -> Option<&'a OpPlan> {
     let (category, leaf) = split_qualified(name);
     if category.is_some() {
@@ -650,6 +736,7 @@ fn pending_create<'a>(pending: &'a BTreeMap<String, OpPlan>, name: &str) -> Opti
     }
 }
 
+#[cfg(unix)]
 fn register_pending_create(
     pending: &mut BTreeMap<String, OpPlan>,
     operation: &SkillBatchOp,
@@ -670,6 +757,7 @@ fn register_pending_create(
     }
 }
 
+#[cfg(unix)]
 fn validate_operations(operations: &[SkillBatchOp]) -> Result<(), (Option<usize>, String)> {
     if operations.is_empty() {
         return Err((None, "operations must be a non-empty array".to_owned()));
@@ -680,6 +768,7 @@ fn validate_operations(operations: &[SkillBatchOp]) -> Result<(), (Option<usize>
             format!("operations is capped at {MAX_BATCH_OPS} ops per call"),
         ));
     }
+    let mut total_payload_bytes = 0_usize;
     for (index, operation) in operations.iter().enumerate() {
         let fail = |message: &str| {
             Err((
@@ -693,6 +782,63 @@ fn validate_operations(operations: &[SkillBatchOp]) -> Result<(), (Option<usize>
         };
         if operation.name.trim().is_empty() {
             return fail("needs a 'name' (the skill it targets)");
+        }
+        if operation.name.len() > MAX_BATCH_NAME_BYTES
+            || operation
+                .category
+                .as_deref()
+                .is_some_and(|category| category.len() > MAX_BATCH_NAME_BYTES)
+        {
+            return Err((
+                Some(index),
+                format!(
+                    "operations[{index}] ({} on '{}'): skill name or category exceeds the {MAX_BATCH_NAME_BYTES}-byte limit",
+                    operation.action.as_str(),
+                    operation.name
+                ),
+            ));
+        }
+        if operation
+            .file_path
+            .as_deref()
+            .is_some_and(|path| path.len() > MAX_BATCH_PATH_BYTES)
+        {
+            return Err((
+                Some(index),
+                format!(
+                    "operations[{index}] ({} on '{}'): file path exceeds the {MAX_BATCH_PATH_BYTES}-byte limit",
+                    operation.action.as_str(),
+                    operation.name
+                ),
+            ));
+        }
+        let payload_bytes = operation
+            .content
+            .as_deref()
+            .map_or(0, str::len)
+            .saturating_add(operation.old_text.as_deref().map_or(0, str::len))
+            .saturating_add(operation.new_text.as_deref().map_or(0, str::len))
+            .saturating_add(operation.file_content.as_deref().map_or(0, str::len));
+        if payload_bytes > MAX_BATCH_PAYLOAD_BYTES {
+            return Err((
+                Some(index),
+                format!(
+                    "operations[{index}] ({} on '{}'): payload exceeds the {MAX_BATCH_PAYLOAD_BYTES}-byte per-operation limit",
+                    operation.action.as_str(),
+                    operation.name
+                ),
+            ));
+        }
+        total_payload_bytes = total_payload_bytes.saturating_add(payload_bytes);
+        if total_payload_bytes > MAX_BATCH_TOTAL_PAYLOAD_BYTES {
+            return Err((
+                Some(index),
+                format!(
+                    "operations[{index}] ({} on '{}'): batch payload exceeds the {MAX_BATCH_TOTAL_PAYLOAD_BYTES}-byte total limit",
+                    operation.action.as_str(),
+                    operation.name
+                ),
+            ));
         }
         match operation.action {
             SkillBatchAction::Create => {
@@ -730,6 +876,7 @@ fn validate_operations(operations: &[SkillBatchOp]) -> Result<(), (Option<usize>
     Ok(())
 }
 
+#[cfg(unix)]
 fn split_qualified(name: &str) -> (Option<&str>, &str) {
     let mut parts = name.split('/');
     let Some(category) = parts.next() else {
@@ -744,6 +891,7 @@ fn split_qualified(name: &str) -> (Option<&str>, &str) {
     (Some(category), leaf)
 }
 
+#[cfg(unix)]
 fn operation_target(
     plan: &OpPlan,
     action: SkillBatchAction,
@@ -805,11 +953,13 @@ fn operation_target(
     Ok((plan.directory.join(relative), Some(normalized)))
 }
 
+#[cfg(unix)]
 fn file_name_matches(path: &Path, expected: &str) -> bool {
     path.file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case(OsStr::new(expected)))
 }
 
+#[cfg(unix)]
 fn resolve_operation_target(
     policy: &PathPolicy,
     plan: &OpPlan,
@@ -817,16 +967,24 @@ fn resolve_operation_target(
     file_path: Option<&str>,
     target: &Path,
 ) -> HermesResult<PathBuf> {
-    let resolved = match fs::symlink_metadata(target) {
-        Ok(_) => policy.check_read(target)?,
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && action == SkillBatchAction::WriteFile =>
-        {
-            policy.check_write(target)?
+    let resolved = if let Some(parent) = target.parent() {
+        match policy.check_read(parent) {
+            Ok(parent_resolved) => {
+                let (parent_fd, _) = policy.open_dir(&parent_resolved)?;
+                let name = path_file_name_str(target, "skill file target")?;
+                if entry_exists_at(&parent_fd, name)? {
+                    policy.check_read(target)?
+                } else if action == SkillBatchAction::WriteFile {
+                    policy.check_write(target)?
+                } else {
+                    policy.check_read(target)?
+                }
+            }
+            Err(_) if action == SkillBatchAction::WriteFile => policy.check_write(target)?,
+            Err(error) => return Err(error),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => policy.check_read(target)?,
-        Err(error) => return Err(error.into()),
+    } else {
+        policy.check_write(target)?
     };
     let canonical_skill_md = policy.check_read(&plan.directory.join(SKILL_FILE))?;
     refuse_resolved_operation_target(
@@ -840,6 +998,7 @@ fn resolve_operation_target(
     Ok(resolved)
 }
 
+#[cfg(unix)]
 fn refuse_resolved_operation_target(
     plan: &OpPlan,
     action: SkillBatchAction,
@@ -868,6 +1027,7 @@ fn refuse_resolved_operation_target(
     Ok(())
 }
 
+#[cfg(unix)]
 fn refuse_targets(
     skills_root: &Path,
     plan: &OpPlan,
@@ -895,6 +1055,7 @@ fn read_document(skills_root: &Path, path: &Path) -> HermesResult<String> {
     })
 }
 
+#[cfg(unix)]
 fn write_document<F>(
     skills_root: &Path,
     plan: &OpPlan,
@@ -927,24 +1088,19 @@ where
     Ok(())
 }
 
+#[cfg(unix)]
 fn allocate_staging_dir(parent: &Path, label: &str) -> HermesResult<PathBuf> {
-    fs::create_dir_all(parent)?;
+    hermes_core::ensure_private_dir(parent)?;
+    let policy = PathPolicy::new(parent)?;
+    let (parent_fd, _) = policy.open_dir(Path::new("."))?;
     for _ in 0..1_024 {
         let sequence = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = format!(
             "{STAGING_DIR_PREFIX}{label}-{sequence}-{}",
             std::process::id()
         );
-        let candidate = parent.join(name);
-        match fs::create_dir(&candidate) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))?;
-                }
-                return Ok(candidate);
-            }
+        match PathPolicy::mkdir_private_at(&parent_fd, &name) {
+            Ok(()) => return Ok(parent.join(name)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
@@ -955,6 +1111,7 @@ fn allocate_staging_dir(parent: &Path, label: &str) -> HermesResult<PathBuf> {
     )))
 }
 
+#[cfg(unix)]
 #[derive(Debug, Default)]
 struct CopyState {
     entries: usize,
@@ -962,17 +1119,23 @@ struct CopyState {
     total_bytes: u64,
 }
 
+#[cfg(unix)]
 fn copy_tree(skills_root: &Path, source: &Path, destination: &Path) -> HermesResult<()> {
     let policy = PathPolicy::new(effective_root(skills_root))?;
-    let resolved_source = policy.check_read(source)?;
-    if !fs::metadata(&resolved_source)?.is_dir() {
-        return Err(HermesError::from(SkillError::Security(format!(
-            "skill snapshot source is not a directory: {}",
+    let resolved_source = policy.check_read(source).map_err(|error| {
+        HermesError::from(SkillError::Security(format!(
+            "skill snapshot source is not a confined directory: {}: {error}",
             source.display()
-        ))));
-    }
+        )))
+    })?;
+    let _ = policy.open_dir(&resolved_source).map_err(|error| {
+        HermesError::from(SkillError::Security(format!(
+            "skill snapshot source is not a confined directory: {}: {error}",
+            source.display()
+        )))
+    })?;
     let destination = policy.check_write(destination)?;
-    fs::create_dir_all(&destination)?;
+    ensure_directory_at(&policy, &destination)?;
     copy_tree_inner(
         &policy,
         &resolved_source,
@@ -982,6 +1145,31 @@ fn copy_tree(skills_root: &Path, source: &Path, destination: &Path) -> HermesRes
     )
 }
 
+#[cfg(unix)]
+fn ensure_directory_at(policy: &PathPolicy, path: &Path) -> HermesResult<()> {
+    let parent = path.parent().ok_or_else(|| {
+        HermesError::from(SkillError::Security(format!(
+            "snapshot directory has no parent: {}",
+            path.display()
+        )))
+    })?;
+    let name = path.file_name().and_then(OsStr::to_str).ok_or_else(|| {
+        HermesError::from(SkillError::Security(format!(
+            "snapshot directory name is not valid UTF-8: {}",
+            path.display()
+        )))
+    })?;
+    let (parent_fd, _) = policy.open_dir(parent)?;
+    match PathPolicy::mkdir_private_at(&parent_fd, name) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let _ = policy.open_dir(path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
 fn copy_tree_inner(
     policy: &PathPolicy,
     source: &Path,
@@ -992,62 +1180,69 @@ fn copy_tree_inner(
     if depth > MAX_INSTALL_DEPTH {
         return Err(copy_limit_error(source, "maximum directory depth"));
     }
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        if depth.saturating_add(1) > MAX_INSTALL_DEPTH {
-            return Err(copy_limit_error(&entry.path(), "maximum directory depth"));
-        }
-        if state.entries >= MAX_SNAPSHOT_ENTRIES {
-            return Err(copy_limit_error(
-                &entry.path(),
-                "maximum directory entry count",
-            ));
-        }
-        state.entries = state.entries.saturating_add(1);
-        entries.push(entry);
+    let (source_fd, _) = policy.open_dir(source)?;
+    let remaining = MAX_SNAPSHOT_ENTRIES.saturating_sub(state.entries);
+    let (mut entries, truncated) =
+        PathPolicy::read_dir_entries_in_dir_bounded(&source_fd, remaining.saturating_add(1))
+            .map_err(|error| {
+                HermesError::from(SkillError::Security(format!(
+                    "could not enumerate confined snapshot source '{}': {error}",
+                    source.display()
+                )))
+            })?;
+    if truncated || entries.len() > remaining {
+        return Err(copy_limit_error(source, "maximum directory entry count"));
     }
-    entries.sort_by_key(fs::DirEntry::file_name);
+    state.entries = state.entries.saturating_add(entries.len());
+    entries.sort_by(|left, right| left.name().cmp(right.name()));
     for entry in entries {
-        let file_type = entry.file_type()?;
-        let target = policy.check_write(&destination.join(entry.file_name()))?;
-        if file_type.is_symlink() {
-            copy_symlink(policy, &entry.path(), &target)?;
-        } else if file_type.is_dir() {
-            fs::create_dir(&target)?;
-            copy_tree_inner(policy, &entry.path(), &target, depth + 1, state)?;
-        } else if file_type.is_file() {
+        let name = entry.name();
+        let source_path = source.join(name);
+        let target_path = destination.join(name);
+        let target = policy.check_write(&target_path)?;
+        if entry.is_dir() {
+            if depth.saturating_add(1) > MAX_INSTALL_DEPTH {
+                return Err(copy_limit_error(&source_path, "maximum directory depth"));
+            }
+            ensure_directory_at(policy, &target)?;
+            copy_tree_inner(
+                policy,
+                &source_path,
+                &target,
+                depth.saturating_add(1),
+                state,
+            )?;
+        } else if entry.is_regular_file() {
             if state.files >= MAX_INSTALL_FILES {
-                return Err(copy_limit_error(&entry.path(), "maximum file count"));
+                return Err(copy_limit_error(&source_path, "maximum file count"));
             }
             state.files = state.files.saturating_add(1);
-            let file = policy.open_read(&entry.path())?;
+            let file = policy.open_read(&source_path)?;
             let metadata = file.metadata()?;
             if metadata.len() > MAX_INSTALL_FILE_BYTES {
-                return Err(copy_limit_error(&entry.path(), "maximum file size"));
+                return Err(copy_limit_error(&source_path, "maximum file size"));
             }
             if state.total_bytes.saturating_add(metadata.len()) > MAX_INSTALL_TOTAL_BYTES {
-                return Err(copy_limit_error(&entry.path(), "maximum total byte count"));
+                return Err(copy_limit_error(&source_path, "maximum total byte count"));
             }
-            let bytes = read_bounded_file(&file, &entry.path(), MAX_INSTALL_FILE_BYTES)?;
+            let bytes = read_bounded_file(&file, &source_path, MAX_INSTALL_FILE_BYTES)?;
             state.total_bytes = state
                 .total_bytes
                 .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
             if state.total_bytes > MAX_INSTALL_TOTAL_BYTES {
-                return Err(copy_limit_error(&entry.path(), "maximum total byte count"));
+                return Err(copy_limit_error(&source_path, "maximum total byte count"));
             }
             policy.write_atomic(&target, &bytes, true)?;
-            fs::set_permissions(&target, metadata.permissions())?;
+            let staged = policy.open_read(&target)?;
+            staged.set_permissions(metadata.permissions())?;
         } else {
-            return Err(HermesError::from(SkillError::Security(format!(
-                "refusing to snapshot non-regular skill entry: {}",
-                entry.path().display()
-            ))));
+            copy_symlink(policy, &source_path, &target)?;
         }
     }
     Ok(())
 }
 
+#[cfg(unix)]
 fn copy_limit_error(path: &Path, limit: &str) -> HermesError {
     HermesError::from(SkillError::Validation(format!(
         "skill snapshot exceeds the {limit}: {}",
@@ -1057,47 +1252,99 @@ fn copy_limit_error(path: &Path, limit: &str) -> HermesError {
 
 #[cfg(unix)]
 fn copy_symlink(policy: &PathPolicy, source: &Path, destination: &Path) -> HermesResult<()> {
-    let link_target = fs::read_link(source)?;
+    let source_parent = source.parent().ok_or_else(|| {
+        HermesError::from(SkillError::Security(format!(
+            "skill symlink has no parent: {}",
+            source.display()
+        )))
+    })?;
+    let source_name = source.file_name().and_then(OsStr::to_str).ok_or_else(|| {
+        HermesError::from(SkillError::Security(format!(
+            "skill symlink name is not valid UTF-8: {}",
+            source.display()
+        )))
+    })?;
+    let (source_parent_fd, _) = policy.open_dir(source_parent)?;
+    let (entries, truncated) = PathPolicy::read_dir_entries_in_dir_bounded(
+        &source_parent_fd,
+        MAX_SNAPSHOT_ENTRIES.saturating_add(1),
+    )
+    .map_err(|error| {
+        HermesError::from(SkillError::Security(format!(
+            "could not inspect confined skill symlink parent '{}': {error}",
+            source_parent.display()
+        )))
+    })?;
+    if truncated {
+        return Err(copy_limit_error(
+            source_parent,
+            "maximum directory entry count",
+        ));
+    }
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.name() == OsStr::new(source_name))
+    else {
+        return Err(HermesError::from(SkillError::NotFound(format!(
+            "skill symlink disappeared: {}",
+            source.display()
+        ))));
+    };
+    if entry.is_regular_file() || entry.is_dir() {
+        return Err(HermesError::from(SkillError::Security(format!(
+            "refusing to copy non-symlink entry as a symbolic link: {}",
+            source.display()
+        ))));
+    }
+    let link_target = PathPolicy::read_link_in_dir(&source_parent_fd, source_name)?;
     let resolved_target = if link_target.is_absolute() {
         link_target.clone()
     } else {
-        source
-            .parent()
-            .ok_or_else(|| {
-                HermesError::from(SkillError::Security(format!(
-                    "skill symlink has no parent: {}",
-                    source.display()
-                )))
-            })?
-            .join(&link_target)
+        source_parent.join(&link_target)
     };
     let _ = policy.check_read(&resolved_target)?;
-    std::os::unix::fs::symlink(link_target, destination)?;
+    let destination_parent = destination.parent().ok_or_else(|| {
+        HermesError::from(SkillError::Security(format!(
+            "skill symlink destination has no parent: {}",
+            destination.display()
+        )))
+    })?;
+    let destination_name = path_file_name_str(destination, "skill symlink destination")?;
+    let (destination_parent_fd, _) = policy.open_dir(destination_parent)?;
+    PathPolicy::symlink_in_dir(&destination_parent_fd, &link_target, destination_name)?;
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn copy_symlink(policy: &PathPolicy, source: &Path, destination: &Path) -> HermesResult<()> {
-    let _ = (policy, source, destination);
-    Err(HermesError::from(SkillError::Security(
-        "refusing to copy symbolic links on this platform".to_owned(),
-    )))
-}
-
+#[cfg(unix)]
 fn external_skill_md(
     skills_root: &Path,
     directory: &Path,
 ) -> HermesResult<Option<LinkedFileSnapshot>> {
-    let link = directory.join(SKILL_FILE);
-    let metadata = match fs::symlink_metadata(&link) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let policy = PathPolicy::new(effective_root(skills_root))?;
+    let (directory_fd, _) = policy.open_dir(policy_path(skills_root, directory))?;
+    let (entries, truncated) = PathPolicy::read_dir_entries_in_dir_bounded(
+        &directory_fd,
+        MAX_SNAPSHOT_ENTRIES.saturating_add(1),
+    )
+    .map_err(|error| {
+        HermesError::from(SkillError::Security(format!(
+            "could not inspect confined skill directory '{}': {error}",
+            directory.display()
+        )))
+    })?;
+    if truncated {
+        return Err(copy_limit_error(directory, "maximum directory entry count"));
+    }
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.name() == OsStr::new(SKILL_FILE))
+    else {
+        return Ok(None);
     };
-    if !metadata.file_type().is_symlink() {
+    if entry.is_regular_file() || entry.is_dir() {
         return Ok(None);
     }
-    let policy = PathPolicy::new(effective_root(skills_root))?;
+    let link = directory.join(SKILL_FILE);
     let real = policy.check_read(&link)?;
     let real_directory = policy.check_read(directory)?;
     let file = policy.open_read(&real)?;
@@ -1119,6 +1366,7 @@ fn external_skill_md(
     }))
 }
 
+#[cfg(unix)]
 fn restore_external_bytes(skills_root: &Path, snapshot: &LinkedFileSnapshot) -> HermesResult<()> {
     let policy = PathPolicy::new(effective_root(skills_root))?;
     let _ = policy.update_file_atomic_bounded(
@@ -1142,38 +1390,114 @@ fn restore_external_bytes(skills_root: &Path, snapshot: &LinkedFileSnapshot) -> 
 /// [`PathPolicy`] walks an absolute path only from its canonical root, while a planned
 /// directory is spelled through the configured root, which may itself lead through a
 /// symlink. Below the root the walk still refuses every symlink.
+#[cfg(unix)]
 fn policy_path<'a>(skills_root: &Path, path: &'a Path) -> &'a Path {
     path.strip_prefix(skills_root).unwrap_or(path)
-}
-
-fn confined(policy: &PathPolicy, path: &Path) -> HermesResult<()> {
-    policy.check_write(path)?;
-    Ok(())
 }
 
 /// Remove `directory` only after proving it is a real directory confined to
 /// `parent_root`. Snapshot staging roots are removed with this helper so every
 /// rename and removal in a batch goes through [`PathPolicy`] confinement.
+#[cfg(unix)]
 fn remove_confined_tree(parent_root: &Path, directory: &Path) -> HermesResult<()> {
     let policy = PathPolicy::new(effective_root(parent_root))?;
-    let metadata = fs::symlink_metadata(directory)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(HermesError::from(SkillError::Security(format!(
-            "refusing to remove non-directory confined tree: {}",
+    let relative = policy_path(parent_root, directory);
+    let (_, resolved) = policy.open_dir(relative).map_err(|error| {
+        HermesError::from(SkillError::Security(format!(
+            "refusing to remove non-directory confined tree '{}': {error}",
             directory.display()
-        ))));
-    }
-    let resolved = policy.check_write(directory)?;
+        )))
+    })?;
     if resolved.as_path() == policy.root() || !resolved.starts_with(policy.root()) {
         return Err(HermesError::from(SkillError::Security(format!(
             "refusing to remove tree outside the confined root: {}",
             directory.display()
         ))));
     }
-    fs::remove_dir_all(&resolved)?;
+    policy.remove_dir_recursive(relative)?;
     Ok(())
 }
 
+#[cfg(unix)]
+fn path_file_name_str<'a>(path: &'a Path, label: &str) -> HermesResult<&'a str> {
+    path.file_name().and_then(OsStr::to_str).ok_or_else(|| {
+        HermesError::from(SkillError::Security(format!(
+            "{label} name is not valid UTF-8: {}",
+            path.display()
+        )))
+    })
+}
+
+#[cfg(unix)]
+fn confined_entry_exists(
+    policy: &PathPolicy,
+    skills_root: &Path,
+    path: &Path,
+) -> HermesResult<bool> {
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    let name = path_file_name_str(path, "skill entry")?;
+    match policy.open_dir(policy_path(skills_root, parent)) {
+        Ok((parent_fd, _)) => entry_exists_at(&parent_fd, name),
+        Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn entry_exists_at(parent_fd: &std::os::fd::OwnedFd, name: &str) -> HermesResult<bool> {
+    let (entries, truncated) = PathPolicy::read_dir_entries_in_dir_bounded(
+        parent_fd,
+        MAX_PINNED_SCAN_ENTRIES.saturating_add(1),
+    )
+    .map_err(|error| {
+        HermesError::from(SkillError::Security(format!(
+            "could not enumerate pinned parent directory: {error}"
+        )))
+    })?;
+    if truncated {
+        return Err(copy_limit_error(
+            Path::new(name),
+            "maximum directory entry count",
+        ));
+    }
+    Ok(entries.iter().any(|entry| entry.name() == OsStr::new(name)))
+}
+
+#[cfg(unix)]
+fn allocate_swap_name(
+    parent_fd: &std::os::fd::OwnedFd,
+    parent: &Path,
+    label: &str,
+) -> HermesResult<(String, PathBuf)> {
+    for _ in 0..1_024 {
+        let sequence = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "{STAGING_DIR_PREFIX}{label}-{sequence}-{}",
+            std::process::id()
+        );
+        if !entry_exists_at(parent_fd, &name)? {
+            let path = parent.join(&name);
+            return Ok((name, path));
+        }
+    }
+    Err(HermesError::from(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique skill rollback swap name",
+    )))
+}
+
+#[cfg(unix)]
+fn rename_sibling(
+    parent_fd: &std::os::fd::OwnedFd,
+    old_name: &str,
+    new_name: &str,
+) -> HermesResult<()> {
+    PathPolicy::rename_noreplace_at(parent_fd, old_name, new_name).map_err(HermesError::from)
+}
+
+#[cfg(unix)]
 fn restore_existing(
     skills_root: &Path,
     directory: &Path,
@@ -1182,79 +1506,68 @@ fn restore_existing(
     external: Option<&LinkedFileSnapshot>,
 ) -> HermesResult<bool> {
     let policy = PathPolicy::new(effective_root(skills_root))?;
-    let target = if fs::symlink_metadata(directory)
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        fs::canonicalize(directory)?
-    } else {
-        directory.to_path_buf()
-    };
+    let (_, target) = policy.open_dir(policy_path(skills_root, directory))?;
     let parent = target.parent().ok_or_else(|| {
         HermesError::from(SkillError::Security(format!(
             "skill directory has no parent: {}",
             target.display()
         )))
     })?;
-    confined(&policy, &target)?;
-    let holder = allocate_staging_dir(parent, "rollback")?;
-    let swap = holder.join(DIST_SWAP_DIR);
-    fs::create_dir(&swap)?;
-    let aside = swap.join("previous");
-    let staged = swap.join("staged");
+    let target_name = path_file_name_str(&target, "skill directory")?.to_owned();
+    let (parent_fd, _) = policy.open_dir(parent)?;
+    let (staged_name, staged) = allocate_swap_name(&parent_fd, parent, "rollback-staged")?;
+    PathPolicy::mkdir_private_at(&parent_fd, &staged_name)?;
     if let Err(error) = copy_tree(skills_root, snapshot, &staged) {
-        let _ = policy.remove_dir_recursive(policy_path(skills_root, &holder));
+        let _ = policy.remove_dir_recursive(policy_path(skills_root, &staged));
         return Err(error);
     }
-    confined(&policy, &holder)?;
-    confined(&policy, &staged)?;
+    let (aside_name, aside) = allocate_swap_name(&parent_fd, parent, "rollback-previous")?;
+    let (failed_name, failed) = allocate_swap_name(&parent_fd, parent, "rollback-failed")?;
     let mut published = false;
     let result = (|| -> HermesResult<bool> {
         if catalog::changed(claim, directory) {
             return Ok(false);
         }
-        confined(&policy, &target)?;
-        confined(&policy, &aside)?;
-        fs::rename(&target, &aside)?;
+        rename_sibling(&parent_fd, &target_name, &aside_name)?;
         if catalog::changed_after_move(skills_root, &aside, claim) {
-            return match fs::rename(&aside, &target) {
+            return match rename_sibling(&parent_fd, &aside_name, &target_name) {
                 Ok(()) => Ok(false),
                 Err(error) => Err(rollback_preserved_error(
                     format!(
                         "catalog provider changed the skill; restoring its directory failed: {error}"
                     ),
-                    &holder,
+                    &aside,
                 )),
             };
         }
-        if let Err(error) = fs::rename(&staged, &target) {
-            return match fs::rename(&aside, &target) {
-                Ok(()) => Err(error.into()),
+        if let Err(error) = rename_sibling(&parent_fd, &staged_name, &target_name) {
+            return match rename_sibling(&parent_fd, &aside_name, &target_name) {
+                Ok(()) => Err(error),
                 Err(restore_error) => Err(rollback_preserved_error(
                     format!(
                         "failed to publish rollback: {error}; restoring the previous directory failed: {restore_error}"
                     ),
-                    &holder,
+                    &aside,
                 )),
             };
         }
         if let Some(snapshot) = external
             && let Err(error) = restore_external_bytes(skills_root, snapshot)
         {
-            let failed = swap.join("failed");
-            if let Err(move_error) = fs::rename(&target, &failed) {
+            if let Err(move_error) = rename_sibling(&parent_fd, &target_name, &failed_name) {
                 return Err(rollback_preserved_error(
                     format!(
                         "linked document restoration failed: {error}; moving the incomplete rollback aside failed: {move_error}"
                     ),
-                    &holder,
+                    &aside,
                 ));
             }
-            if let Err(restore_error) = fs::rename(&aside, &target) {
+            if let Err(restore_error) = rename_sibling(&parent_fd, &aside_name, &target_name) {
                 return Err(rollback_preserved_error(
                     format!(
                         "linked document restoration failed: {error}; restoring the previous directory failed: {restore_error}"
                     ),
-                    &holder,
+                    &aside,
                 ));
             }
             return Err(error);
@@ -1262,12 +1575,16 @@ fn restore_existing(
         published = true;
         Ok(true)
     })();
-    if published || !aside.exists() {
-        let _ = policy.remove_dir_recursive(policy_path(skills_root, &holder));
+    let aside_exists = entry_exists_at(&parent_fd, &aside_name)?;
+    if published || !aside_exists {
+        let _ = policy.remove_dir_recursive(policy_path(skills_root, &aside));
+        let _ = policy.remove_dir_recursive(policy_path(skills_root, &staged));
+        let _ = policy.remove_dir_recursive(policy_path(skills_root, &failed));
     }
     result
 }
 
+#[cfg(unix)]
 fn rollback_preserved_error(context: impl std::fmt::Display, holder: &Path) -> HermesError {
     std::io::Error::other(format!(
         "{context}; recovery files remain at '{}'",
@@ -1276,6 +1593,7 @@ fn rollback_preserved_error(context: impl std::fmt::Display, holder: &Path) -> H
     .into()
 }
 
+#[cfg(unix)]
 fn remove_created(
     skills_root: &Path,
     directory: &Path,
@@ -1283,13 +1601,14 @@ fn remove_created(
     pre_existed: bool,
     written: &[PathBuf],
 ) -> HermesResult<bool> {
-    match fs::symlink_metadata(directory) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error.into()),
-    }
     let policy = PathPolicy::new(effective_root(skills_root))?;
-    confined(&policy, directory)?;
+    match policy.open_dir(policy_path(skills_root, directory)) {
+        Ok(_) => {}
+        Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    }
     if catalog::changed(claim, directory) {
         return Ok(false);
     }
@@ -1301,33 +1620,62 @@ fn remove_created(
     relatives.push(PathBuf::from(SKILL_FILE));
     relatives.extend(written.iter().cloned());
     for relative in relatives {
-        let target = directory.join(&relative);
-        match fs::symlink_metadata(&target) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(HermesError::from(SkillError::Security(format!(
+                "refusing to roll back an unsafe relative skill path: {}",
+                relative.display()
+            ))));
         }
-        confined(&policy, &target)?;
-        fs::remove_file(&target)?;
-        let mut parent = target.parent();
-        while let Some(candidate) = parent {
-            if candidate == directory || !candidate.starts_with(directory) {
+        let target = directory.join(&relative);
+        let Some(parent) = target.parent() else {
+            return Err(HermesError::from(SkillError::Security(format!(
+                "rollback file has no parent: {}",
+                target.display()
+            ))));
+        };
+        let name = path_file_name_str(&target, "rollback file")?;
+        let (parent_fd, _) = match policy.open_dir(policy_path(skills_root, parent)) {
+            Ok(opened) => opened,
+            Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let removed = PathPolicy::unlink_regular_in_dir(&parent_fd, name)?;
+        if !removed {
+            continue;
+        }
+        let mut candidate = target.parent();
+        while let Some(candidate_dir) = candidate {
+            if candidate_dir == directory || !candidate_dir.starts_with(directory) {
                 break;
             }
-            match fs::symlink_metadata(candidate) {
-                Ok(_) => {
-                    confined(&policy, candidate)?;
-                    fs::remove_dir(candidate)?;
+            let Some(parent) = candidate_dir.parent() else {
+                break;
+            };
+            let name = path_file_name_str(candidate_dir, "rollback directory")?;
+            let (parent_fd, _) = match policy.open_dir(policy_path(skills_root, parent)) {
+                Ok(opened) => opened,
+                Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    break;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            };
+            match PathPolicy::remove_empty_dir_in_dir(&parent_fd, name) {
+                Ok(true | false) => {}
                 Err(error) => return Err(error.into()),
             }
-            parent = candidate.parent();
+            candidate = candidate_dir.parent();
         }
     }
     Ok(true)
 }
 
+#[cfg(unix)]
 fn rollback_target(
     skills_root: &Path,
     snapshot: &TargetSnapshot,
@@ -1374,6 +1722,7 @@ fn rollback_target(
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 fn rollback_batch(
     manager: &SkillManager,
     snapshots: &BTreeMap<PathBuf, TargetSnapshot>,
@@ -1384,6 +1733,7 @@ fn rollback_batch(
     rollback_batch_locked(manager, snapshots, applied, claims)
 }
 
+#[cfg(unix)]
 fn rollback_batch_locked(
     manager: &SkillManager,
     snapshots: &BTreeMap<PathBuf, TargetSnapshot>,
@@ -1444,9 +1794,11 @@ fn rollback_batch_locked(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use hermes_core::HermesHome;
     use tempfile::tempdir;
@@ -2308,6 +2660,115 @@ mod tests {
 
         assert!(matches!(error, HermesError::Security(_)), "{error}");
         assert_eq!(fs::read_to_string(victim).unwrap(), "unchanged");
+    }
+
+    #[test]
+    fn batch_rejects_oversized_payloads_before_planning_or_staging() {
+        let (_directory, manager) = empty_manager();
+        let oversized = "x".repeat(MAX_BATCH_PAYLOAD_BYTES.saturating_add(1));
+        let outcome = manager.apply_batch(&[SkillBatchOp::create("oversized", oversized)]);
+        assert!(!outcome.success, "{outcome:?}");
+        assert_eq!(outcome.failed_index, Some(0), "{outcome:?}");
+        assert_eq!(outcome.operations_applied, 0, "{outcome:?}");
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("per-operation limit")),
+            "{outcome:?}"
+        );
+
+        let operation = || {
+            SkillBatchOp::write_file(
+                "bulk",
+                "references/large.txt",
+                "x".repeat(MAX_BATCH_PAYLOAD_BYTES),
+            )
+        };
+        let operations = (0..17).map(|_| operation()).collect::<Vec<_>>();
+        let outcome = manager.apply_batch(&operations);
+        assert!(!outcome.success, "{outcome:?}");
+        assert_eq!(outcome.failed_index, Some(16), "{outcome:?}");
+        assert_eq!(outcome.operations_applied, 0, "{outcome:?}");
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("total limit")),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            staging_entries(manager.skills_root()),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_creation_stays_anchored_if_parent_path_is_swapped_to_external_symlink() {
+        let root_dir = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let outside = tempdir().unwrap_or_else(|error| panic!("outside: {error}"));
+        let pinned_dir = root_dir.path().join("stage");
+        let displaced_dir = root_dir.path().join("stage-displaced");
+        fs::create_dir_all(&pinned_dir).unwrap_or_else(|error| panic!("mkdir: {error}"));
+
+        let policy =
+            PathPolicy::new(root_dir.path()).unwrap_or_else(|error| panic!("policy: {error}"));
+        let (parent_fd, _) = policy
+            .open_dir(&pinned_dir)
+            .unwrap_or_else(|error| panic!("open_dir: {error}"));
+
+        // Simulate a concurrent swap replacing the validated parent pathname
+        // with a symlink to an external directory before symlink creation.
+        fs::rename(&pinned_dir, &displaced_dir).unwrap_or_else(|error| panic!("rename: {error}"));
+        std::os::unix::fs::symlink(outside.path(), &pinned_dir)
+            .unwrap_or_else(|error| panic!("swap symlink: {error}"));
+
+        PathPolicy::symlink_in_dir(&parent_fd, Path::new("target.md"), "copied-link")
+            .unwrap_or_else(|error| panic!("symlink_in_dir: {error}"));
+
+        assert!(
+            !outside.path().join("copied-link").exists()
+                && fs::symlink_metadata(outside.path().join("copied-link")).is_err(),
+            "descriptor-anchored symlinkat must never create entries inside a swapped external target"
+        );
+        assert_eq!(
+            PathPolicy::read_link_in_dir(&parent_fd, "copied-link")
+                .unwrap_or_else(|error| panic!("read_link_in_dir: {error}")),
+            PathBuf::from("target.md")
+        );
+    }
+
+    #[test]
+    fn batch_remove_file_uses_pinned_regular_unlink_and_refuses_symlinks() {
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        let skill = skills_root.join("custom/managed");
+        write_skill(&skill, "managed", "Original");
+        fs::write(skill.join("notes.txt"), "remove me").unwrap();
+
+        let outcome = manager.apply_batch(&[SkillBatchOp::remove_file("managed", "notes.txt")]);
+        assert!(outcome.success, "{outcome:?}");
+        assert!(!skill.join("notes.txt").exists());
+
+        let target = skill.join("target.txt");
+        fs::write(&target, "target unchanged").unwrap();
+        std::os::unix::fs::symlink("target.txt", skill.join("alias.txt")).unwrap();
+        let outcome = manager.apply_batch(&[SkillBatchOp::remove_file("managed", "alias.txt")]);
+        assert!(!outcome.success, "{outcome:?}");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "target unchanged",
+            "the symlink target must never be unlinked through an alias"
+        );
+        assert!(
+            fs::symlink_metadata(skill.join("alias.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the refused symlink must remain untouched"
+        );
+        assert_eq!(staging_entries(&skills_root), Vec::<PathBuf>::new());
     }
 
     #[test]

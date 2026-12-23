@@ -29,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
@@ -38,7 +38,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType as RustixFileType, Mode, OFlags, fchmod, fstat, fsync, linkat,
-    mkdirat, openat, renameat, statat, unlinkat,
+    mkdirat, openat, readlinkat, renameat, statat, symlinkat, unlinkat,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::fs::{RenameFlags, renameat_with};
@@ -1066,6 +1066,35 @@ impl PathPolicy {
     pub fn mkdir_private_at(parent_fd: &OwnedFd, name: &str) -> std::io::Result<()> {
         validate_at_file_name(name, "directory name")?;
         mkdirat(parent_fd, name, Mode::from_bits_truncate(0o700)).map_err(std::io::Error::from)
+    }
+
+    /// Read the raw target of a symbolic link named `name` beneath `parent_fd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is not a single normal path component or if
+    /// `readlinkat` fails.
+    #[cfg(unix)]
+    pub fn read_link_in_dir(parent_fd: &OwnedFd, name: &str) -> std::io::Result<PathBuf> {
+        validate_at_file_name(name, "symlink name")?;
+        let target = readlinkat(parent_fd, name, Vec::new()).map_err(std::io::Error::from)?;
+        Ok(PathBuf::from(OsString::from_vec(target.into_bytes())))
+    }
+
+    /// Create a symbolic link named `link_name` pointing to `target` beneath `parent_fd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `link_name` is not a single normal path component or
+    /// if `symlinkat` fails.
+    #[cfg(unix)]
+    pub fn symlink_in_dir(
+        parent_fd: &OwnedFd,
+        target: &Path,
+        link_name: &str,
+    ) -> std::io::Result<()> {
+        validate_at_file_name(link_name, "symlink name")?;
+        symlinkat(target, parent_fd, link_name).map_err(std::io::Error::from)
     }
 
     /// Rename one directory entry beneath `parent_fd` without replacing `new_name`.

@@ -151,6 +151,16 @@ mod tests {
     }
 
     #[test]
+    fn slash_skill_names_end_at_unicode_whitespace() {
+        for space in ['\u{00a0}', '\u{2009}', '\u{3000}'] {
+            let input = format!("/deploy{space}ship the stack");
+            let parsed = parse_slash_skill(&input)
+                .unwrap_or_else(|| panic!("unicode whitespace {space:?} must separate name"));
+            assert_eq!(parsed, ("deploy", "ship the stack"));
+        }
+    }
+
+    #[test]
     fn build_user_message_injection_strips_c0_c1_controls_and_invisibles() {
         let record = test_record();
         let body = "safe\nline\ttab\r\n\x1b]0;title\x07\u{009b}31m\u{009d}0;title\u{202e}hidden";

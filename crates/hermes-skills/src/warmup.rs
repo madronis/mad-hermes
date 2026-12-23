@@ -22,14 +22,21 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(all(test, unix))]
 use std::fs;
+#[cfg(unix)]
 use std::io::Read as _;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
+#[cfg(unix)]
+use hermes_security::PathPolicy;
 use serde::{Deserialize, Serialize};
 
 /// Upper bound on headers prepared for one root.
@@ -42,18 +49,22 @@ pub const MAX_WARMUP_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_WARMUP_DEPTH: usize = 16;
 
 /// Child directories accepted per prepared header.
+#[cfg(unix)]
 const DIRECTORY_BUDGET_FACTOR: usize = 4;
 
 /// Directory entries enumerated per prepared header.
+#[cfg(unix)]
 const ENTRY_BUDGET_FACTOR: usize = 32;
 
 /// Maximum headers retained by one memo.
 const MAX_MEMO_ENTRIES: usize = MAX_WARMUP_HEADERS;
 
 /// Canonical skill document name.
+#[cfg(unix)]
 const SKILL_FILE_NAME: &str = "SKILL.md";
 
 /// Dependency and cache directories never scanned for skills.
+#[cfg(unix)]
 const EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -63,6 +74,7 @@ const EXCLUDED_DIRS: &[&str] = &[
 ];
 
 /// Progressive-disclosure directories pruned inside a skill package.
+#[cfg(unix)]
 const SUPPORT_DIRS: &[&str] = &["references", "templates", "assets", "scripts"];
 
 /// Why speculative preparation stopped.
@@ -350,10 +362,12 @@ impl WarmupConfig {
         }
     }
 
+    #[cfg(unix)]
     fn directory_budget(self) -> usize {
         self.max_headers.saturating_mul(DIRECTORY_BUDGET_FACTOR)
     }
 
+    #[cfg(unix)]
     fn entry_budget(self) -> usize {
         self.max_headers.saturating_mul(ENTRY_BUDGET_FACTOR)
     }
@@ -460,9 +474,11 @@ impl WarmupReport {
 
 /// Prepare skill headers under one root without blocking real work.
 ///
-/// The walk is read-only, iterative, and bounded per root. Symlinks are skipped
-/// rather than followed, so a speculative pass can never leave the root or spin
-/// on a cycle; live discovery remains the authority on linked packages.
+/// The walk is read-only, iterative, and bounded per root. On Unix every
+/// directory is opened with `O_NOFOLLOW` beneath the pinned root descriptor,
+/// entries are inspected through that descriptor, and symbolic links are never
+/// followed. Platforms without descriptor-relative directory confinement fail
+/// closed by preparing no headers.
 #[must_use]
 pub fn prepare_skill_headers(
     root: &Path,
@@ -470,99 +486,123 @@ pub fn prepare_skill_headers(
     cancellation: &WarmupCancellation,
 ) -> WarmupReport {
     let config = config.bounded();
-    let file_budget = config.max_headers;
-    let directory_budget = config.directory_budget();
-    let entry_budget = config.entry_budget();
     let mut report = WarmupReport::default();
-    let mut pending: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    let mut directories_pushed = 0_usize;
+    if let Some(reason) = cancellation.reason() {
+        report.cancelled = Some(reason);
+        return report;
+    }
 
-    'walk: while let Some((directory, depth)) = pending.pop() {
-        if let Some(reason) = cancellation.reason() {
-            report.cancelled = Some(reason);
-            break;
-        }
-        if depth > config.max_depth {
-            continue;
-        }
-        let Ok(read_dir) = fs::read_dir(&directory) else {
-            continue;
+    #[cfg(unix)]
+    {
+        let file_budget = config.max_headers;
+        let directory_budget = config.directory_budget();
+        let entry_budget = config.entry_budget();
+        let Ok(policy) = PathPolicy::new(root) else {
+            report.exhausted_budget = true;
+            return report;
         };
-        let mut entries: Vec<(std::ffi::OsString, bool, bool)> = Vec::new();
-        for entry in read_dir {
-            if let Some(reason) = cancellation.reason() {
-                report.cancelled = Some(reason);
-                break 'walk;
-            }
-            report.scanned_entries = report.scanned_entries.saturating_add(1);
-            if report.scanned_entries > entry_budget {
-                report.exhausted_budget = true;
-                break 'walk;
-            }
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
-            entries.push((entry.file_name(), file_type.is_dir(), file_type.is_file()));
-        }
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
-        let has_skill_document = entries.iter().any(|(name, is_dir, is_file)| {
-            !*is_dir && *is_file && name.as_os_str() == OsStr::new(SKILL_FILE_NAME)
-        });
+        let Ok((root_fd, _)) = policy.open_dir(Path::new(".")) else {
+            report.exhausted_budget = true;
+            return report;
+        };
+        let mut pending: Vec<(PathBuf, usize, OwnedFd)> =
+            vec![(policy.root().to_path_buf(), 0, root_fd)];
+        let mut directories_pushed = 0_usize;
 
-        for (name, is_dir, is_file) in &entries {
-            if *is_dir || !*is_file || name.as_os_str() != OsStr::new(SKILL_FILE_NAME) {
-                continue;
-            }
-            if report.headers.len() >= file_budget {
-                report.exhausted_budget = true;
-                break 'walk;
-            }
+        'walk: while let Some((directory, depth, dir_fd)) = pending.pop() {
             if let Some(reason) = cancellation.reason() {
                 report.cancelled = Some(reason);
-                break 'walk;
+                break;
             }
-            report.scanned_files = report.scanned_files.saturating_add(1);
-            let path = directory.join(name.as_os_str());
-            match read_skill_header(&path, config.max_file_bytes) {
-                Some(header) => {
-                    report.headers.insert(path, header);
+            if depth > config.max_depth {
+                continue;
+            }
+            let remaining_entries = entry_budget.saturating_sub(report.scanned_entries);
+            let Ok((mut entries, truncated)) = PathPolicy::read_dir_entries_in_dir_bounded(
+                &dir_fd,
+                remaining_entries.saturating_add(1),
+            ) else {
+                continue;
+            };
+            if truncated || entries.len() > remaining_entries {
+                report.exhausted_budget = true;
+                break;
+            }
+            for _ in &entries {
+                if let Some(reason) = cancellation.reason() {
+                    report.cancelled = Some(reason);
+                    break 'walk;
                 }
-                None => {
+            }
+            report.scanned_entries = report.scanned_entries.saturating_add(entries.len());
+            entries.sort_by(|left, right| left.name().cmp(right.name()));
+            let has_skill_document = entries.iter().any(|entry| {
+                entry.is_regular_file() && entry.name() == OsStr::new(SKILL_FILE_NAME)
+            });
+
+            for entry in &entries {
+                if !entry.is_regular_file() || entry.name() != OsStr::new(SKILL_FILE_NAME) {
+                    continue;
+                }
+                if report.headers.len() >= file_budget {
+                    report.exhausted_budget = true;
+                    break 'walk;
+                }
+                if let Some(reason) = cancellation.reason() {
+                    report.cancelled = Some(reason);
+                    break 'walk;
+                }
+                report.scanned_files = report.scanned_files.saturating_add(1);
+                let Some(name) = entry.name().to_str() else {
                     report.skipped_files = report.skipped_files.saturating_add(1);
+                    continue;
+                };
+                let path = directory.join(entry.name());
+                match read_skill_header_in_dir(&dir_fd, name, config.max_file_bytes) {
+                    Some(header) => {
+                        report.headers.insert(path, header);
+                    }
+                    None => {
+                        report.skipped_files = report.skipped_files.saturating_add(1);
+                    }
                 }
             }
-        }
 
-        let mut children = Vec::new();
-        for (name, is_dir, _) in &entries {
-            if !*is_dir {
-                continue;
+            let mut children = Vec::new();
+            for entry in &entries {
+                if !entry.is_dir() {
+                    continue;
+                }
+                let name_text = entry.name().to_string_lossy();
+                let name_slice: &str = &name_text;
+                if name_slice.starts_with('.') || EXCLUDED_DIRS.contains(&name_slice) {
+                    continue;
+                }
+                if has_skill_document && SUPPORT_DIRS.contains(&name_slice) {
+                    continue;
+                }
+                if directories_pushed >= directory_budget {
+                    report.exhausted_budget = true;
+                    break 'walk;
+                }
+                let child = directory.join(entry.name());
+                let Ok((child_fd, _)) = policy.open_dir(&child) else {
+                    continue;
+                };
+                directories_pushed = directories_pushed.saturating_add(1);
+                children.push((child, depth.saturating_add(1), child_fd));
             }
-            let name_text = name.to_string_lossy();
-            let name_slice: &str = &name_text;
-            if name_slice.starts_with('.') || EXCLUDED_DIRS.contains(&name_slice) {
-                continue;
+            for child in children.into_iter().rev() {
+                pending.push(child);
             }
-            if has_skill_document && SUPPORT_DIRS.contains(&name_slice) {
-                continue;
-            }
-            if directories_pushed >= directory_budget {
-                report.exhausted_budget = true;
-                break 'walk;
-            }
-            directories_pushed = directories_pushed.saturating_add(1);
-            children.push(directory.join(name_slice));
+            thread::yield_now();
         }
-        for child in children.into_iter().rev() {
-            pending.push((child, depth.saturating_add(1)));
-        }
-        thread::yield_now();
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        report.exhausted_budget = true;
     }
 
     if report.cancelled.is_some() {
@@ -571,12 +611,16 @@ pub fn prepare_skill_headers(
     report
 }
 
-/// Read one skill header through a descriptor that never follows a symlink and
-/// never blocks on a FIFO, with `is_file()` verified on that descriptor.
-fn read_skill_header(path: &Path, max_bytes: u64) -> Option<SkillHeader> {
-    let (file, metadata) =
-        hermes_core::open_regular_nofollow(path, "skill document", false).ok()??;
-    if metadata.len() > max_bytes {
+#[cfg(unix)]
+fn read_skill_header_in_dir(dir_fd: &OwnedFd, name: &str, max_bytes: u64) -> Option<SkillHeader> {
+    let file = PathPolicy::open_regular_read_in_dir(dir_fd, name).ok()??;
+    read_skill_header_from_file(&file, max_bytes)
+}
+
+#[cfg(unix)]
+fn read_skill_header_from_file(file: &std::fs::File, max_bytes: u64) -> Option<SkillHeader> {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
         return None;
     }
     let mut bytes = Vec::new();
@@ -593,6 +637,14 @@ fn read_skill_header(path: &Path, max_bytes: u64) -> Option<SkillHeader> {
         description: parsed.frontmatter.description,
         digest: parsed.content_sha256,
     })
+}
+
+/// Read one skill header through a descriptor that never follows a symlink and
+/// never blocks on a FIFO, with `is_file()` verified on that descriptor.
+#[cfg(all(test, unix))]
+fn read_skill_header(path: &Path, max_bytes: u64) -> Option<SkillHeader> {
+    let (file, _) = hermes_core::open_regular_nofollow(path, "skill document", false).ok()??;
+    read_skill_header_from_file(&file, max_bytes)
 }
 
 /// One cancellable worker that prepares headers on its own thread.
@@ -730,7 +782,7 @@ impl Drop for SkillWarmup {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
@@ -1154,5 +1206,29 @@ mod tests {
         );
         assert!(report.headers.is_empty());
         assert!(target.exists(), "the link target is never touched");
+    }
+
+    #[test]
+    fn a_symlinked_directory_is_never_traversed_outside_the_pinned_root() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        write_skill(outside.path(), "infra", "escaped", "Outside the root.");
+        let link = home.path().join("linked-category");
+        symlink(outside.path(), &link).unwrap();
+
+        let report = prepare_skill_headers(
+            home.path(),
+            WarmupConfig::default(),
+            &WarmupCancellation::new(),
+        );
+
+        assert!(
+            report.headers.is_empty(),
+            "pinned walk must not traverse a symlinked directory"
+        );
+        assert_eq!(report.scanned_entries, 1);
+        assert_eq!(report.scanned_files, 0);
     }
 }

@@ -49,6 +49,7 @@ pub(crate) const MAX_SKILL_DISCOVERY_DEPTH: usize = 8;
 pub(crate) const MAX_DISCOVERED_SKILLS: usize = 1_024;
 pub(crate) const MAX_INSTALL_DEPTH: usize = 8;
 pub(crate) const MAX_INSTALL_FILES: usize = 128;
+pub(crate) const MAX_INSTALL_ENTRIES: usize = 512;
 pub(crate) const MAX_INSTALL_FILE_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_INSTALL_TOTAL_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -886,6 +887,11 @@ impl SkillManager {
                 "patch old_text must not be empty".to_owned(),
             )));
         }
+        crate::catalog::refuse(
+            &self.home_skills_dir,
+            std::slice::from_ref(&record.path),
+            Some(record.name.as_str()),
+        )?;
         let policy = PathPolicy::new(effective_root(&self.home_skills_dir))?;
         let mut patched_record = None;
         policy.update_file_atomic_bounded(
@@ -974,6 +980,11 @@ impl SkillManager {
                 record.source
             ))));
         }
+        crate::catalog::refuse(
+            &self.home_skills_dir,
+            std::slice::from_ref(&record.path),
+            Some(record.name.as_str()),
+        )?;
         self.remove_skill_dir(&record)?;
         tracing::info!(skill = %name, "removed user skill");
         Ok(true)
@@ -1019,7 +1030,15 @@ impl SkillManager {
             .join(SKILL_FILE);
         let mut total_bytes = skill_md.len() as u64;
         let mut files = vec![(PathBuf::from(SKILL_FILE), skill_md)];
+        let mut inspected_entries = 0_usize;
         for entry in WalkDir::new(&src_root).follow_links(false) {
+            inspected_entries = inspected_entries.saturating_add(1);
+            if inspected_entries > MAX_INSTALL_ENTRIES {
+                return Err(SkillError::Validation(format!(
+                    "skill source exceeds the {MAX_INSTALL_ENTRIES}-entry limit"
+                ))
+                .into());
+            }
             let entry =
                 entry.map_err(|err| SkillError::Io(std::io::Error::other(err.to_string())))?;
             if entry.depth() > MAX_INSTALL_DEPTH {
@@ -1107,6 +1126,7 @@ impl SkillManager {
         skill_name: &str,
         files: &[(PathBuf, Vec<u8>)],
     ) -> HermesResult<()> {
+        validate_staged_install(files)?;
         ensure_private_dir(&self.home_skills_dir)?;
         let home_root = effective_root(&self.home_skills_dir);
         let policy = PathPolicy::new(&home_root)?;
@@ -1418,6 +1438,64 @@ pub(crate) fn category_dir_name(fm: &SkillFrontmatter) -> Result<String, SkillEr
         }
         None => Ok(DEFAULT_CATEGORY_DIR.to_owned()),
     }
+}
+
+/// Validate a staged install list before any staging directory or file is
+/// allocated. Bounds cover file count, path depth, per-file bytes, and total
+/// bytes so a direct caller cannot bypass the traversal limits.
+fn validate_staged_install(files: &[(PathBuf, Vec<u8>)]) -> Result<(), SkillError> {
+    if files.is_empty() {
+        return Err(SkillError::Validation(
+            "skill install must include at least one file".to_owned(),
+        ));
+    }
+    if files.len() > MAX_INSTALL_FILES {
+        return Err(SkillError::Validation(format!(
+            "skill install exceeds the {MAX_INSTALL_FILES}-file limit"
+        )));
+    }
+    let mut total_bytes = 0_u64;
+    for (relative, bytes) in files {
+        if relative.is_absolute() {
+            return Err(SkillError::Security(format!(
+                "rejecting absolute path in skill install: {}",
+                relative.display()
+            )));
+        }
+        let mut depth = 0_usize;
+        for component in relative.components() {
+            match component {
+                Component::Normal(_) => depth = depth.saturating_add(1),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(SkillError::Security(format!(
+                        "rejecting traversal in skill install: {}",
+                        relative.display()
+                    )));
+                }
+            }
+        }
+        if depth == 0 || depth > MAX_INSTALL_DEPTH {
+            return Err(SkillError::Validation(format!(
+                "skill install path exceeds the maximum depth of {MAX_INSTALL_DEPTH}: {}",
+                relative.display()
+            )));
+        }
+        let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if byte_len > MAX_INSTALL_FILE_BYTES {
+            return Err(SkillError::Validation(format!(
+                "skill install file exceeds the {MAX_INSTALL_FILE_BYTES}-byte limit: {}",
+                relative.display()
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(byte_len);
+        if total_bytes > MAX_INSTALL_TOTAL_BYTES {
+            return Err(SkillError::Validation(format!(
+                "skill install exceeds the {MAX_INSTALL_TOTAL_BYTES}-byte total limit"
+            )));
+        }
+    }
+    Ok(())
 }
 
 struct StagingDirGuard {
@@ -2796,6 +2874,133 @@ mod tests {
             "expected security refusal, got {error:?}"
         );
         assert!(!skills_root.join("custom/root-link").exists());
+        assert_eq!(
+            staging_entries(&skills_root.join("custom")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn live_patch_and_remove_honor_catalog_local_edit_refusal() {
+        let (_directory, manager, _skills_root) = empty_manager();
+        let skill = manager.skills_root().join("custom/memo");
+        std::fs::create_dir_all(&skill).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        let path = skill.join(SKILL_FILE);
+        write_skill(&path, "memo", "original");
+        let original = std::fs::read(&path).unwrap_or_else(|error| panic!("read: {error}"));
+        let marker = skill.join(crate::catalog::MARKER_FILE);
+        std::fs::write(
+            &marker,
+            "{\"schema_version\":1,\"plugin_id\":\"fixture\",\"identifier\":\"fixture:memo\",\"source\":\"fixture\",\"local_edits\":\"refuse\"}",
+        )
+        .unwrap_or_else(|error| panic!("marker: {error}"));
+
+        let patch_error = manager
+            .patch("memo", "body", "changed")
+            .err()
+            .unwrap_or_else(|| panic!("patch must respect catalog refusal"));
+        assert!(
+            patch_error.to_string().contains("refuses local writes"),
+            "{patch_error}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap_or_else(|error| panic!("read after patch: {error}")),
+            original
+        );
+
+        let remove_error = manager
+            .remove("memo")
+            .err()
+            .unwrap_or_else(|| panic!("remove must respect catalog refusal"));
+        assert!(
+            remove_error.to_string().contains("refuses local writes"),
+            "{remove_error}"
+        );
+        assert!(path.is_file());
+
+        std::fs::write(
+            &marker,
+            "{\"schema_version\":1,\"plugin_id\":\"fixture\",\"identifier\":\"fixture:memo\",\"source\":\"fixture\",\"local_edits\":\"allow\"}",
+        )
+        .unwrap_or_else(|error| panic!("marker: {error}"));
+        assert!(manager.patch("memo", "body", "changed").is_ok());
+        assert!(
+            manager
+                .remove("memo")
+                .unwrap_or_else(|error| panic!("remove: {error}"))
+        );
+        assert!(!skill.exists());
+    }
+
+    #[test]
+    fn install_from_dir_rejects_entry_and_depth_bombs_before_staging() {
+        let (_directory, manager, skills_root) = empty_manager();
+
+        let entries = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        write_skill(
+            &entries.path().join(SKILL_FILE),
+            "entry-bomb",
+            "too many entries",
+        );
+        for index in 0..=MAX_INSTALL_ENTRIES {
+            std::fs::create_dir(entries.path().join(format!("entry-{index:04}")))
+                .unwrap_or_else(|error| panic!("mkdir entry: {error}"));
+        }
+        let entry_error = manager
+            .install_from_dir(entries.path())
+            .err()
+            .unwrap_or_else(|| panic!("expected entry-limit refusal"));
+        assert!(
+            entry_error.to_string().contains("entry limit"),
+            "{entry_error}"
+        );
+        assert!(!skills_root.join("custom/entry-bomb").exists());
+        assert_eq!(
+            staging_entries(&skills_root.join("custom")),
+            Vec::<String>::new()
+        );
+
+        let depth = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        write_skill(&depth.path().join(SKILL_FILE), "depth-bomb", "too deep");
+        let mut nested = depth.path().to_path_buf();
+        for index in 0..=MAX_INSTALL_DEPTH {
+            nested.push(format!("level-{index}"));
+            std::fs::create_dir_all(&nested).unwrap_or_else(|error| panic!("mkdir depth: {error}"));
+        }
+        let depth_error = manager
+            .install_from_dir(depth.path())
+            .err()
+            .unwrap_or_else(|| panic!("expected depth-limit refusal"));
+        assert!(
+            depth_error.to_string().contains("maximum depth of"),
+            "{depth_error}"
+        );
+        assert!(!skills_root.join("custom/depth-bomb").exists());
+        assert_eq!(
+            staging_entries(&skills_root.join("custom")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn staged_install_caps_file_count_before_creating_staging_state() {
+        let (_directory, manager, skills_root) = empty_manager();
+        let files = (0..=MAX_INSTALL_FILES)
+            .map(|index| {
+                (
+                    PathBuf::from(format!("references/file-{index:03}.txt")),
+                    b"x".to_vec(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let error = manager
+            .install_staged_files("custom", "file-bomb", &files)
+            .err()
+            .unwrap_or_else(|| panic!("expected file-limit refusal"));
+
+        assert!(error.to_string().contains("-file limit"), "{error}");
+        assert!(!skills_root.join("custom/file-bomb").exists());
         assert_eq!(
             staging_entries(&skills_root.join("custom")),
             Vec::<String>::new()

@@ -604,7 +604,7 @@ fn acquire_skill_lock(skill_dir: &Path) -> HermesResult<fs::File> {
         let opened_meta = file.metadata()?;
         ensure_lock_meta_regular(&lock_path, &opened_meta)?;
         if matches!(
-            verify_lock_identity(&lock_path, &opened_meta)?,
+            verify_lock_identity(&lock_path, &file)?,
             LockIdentity::Displaced
         ) {
             continue;
@@ -613,7 +613,7 @@ fn acquire_skill_lock(skill_dir: &Path) -> HermesResult<fs::File> {
         let locked_meta = file.metadata()?;
         ensure_lock_meta_regular(&lock_path, &locked_meta)?;
         if matches!(
-            verify_lock_identity(&lock_path, &locked_meta)?,
+            verify_lock_identity(&lock_path, &file)?,
             LockIdentity::Matches
         ) {
             return Ok(file);
@@ -639,6 +639,13 @@ fn open_lock_file_once(lock_path: &Path) -> HermesResult<Option<fs::File>> {
 
         opts.mode(0o600)
             .custom_flags(unix_nofollow_nonblock_flags());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     match opts.open(lock_path) {
         Ok(file) => Ok(Some(file)),
@@ -667,10 +674,9 @@ fn ensure_lock_meta_regular(lock_path: &Path, meta: &fs::Metadata) -> HermesResu
     Ok(())
 }
 
-fn verify_lock_identity(
-    lock_path: &Path,
-    opened_meta: &fs::Metadata,
-) -> HermesResult<LockIdentity> {
+fn verify_lock_identity(lock_path: &Path, opened: &fs::File) -> HermesResult<LockIdentity> {
+    let opened_meta = opened.metadata()?;
+    ensure_lock_meta_regular(lock_path, &opened_meta)?;
     let link_meta = match fs::symlink_metadata(lock_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(LockIdentity::Displaced),
@@ -685,9 +691,46 @@ fn verify_lock_identity(
             return Ok(LockIdentity::Displaced);
         }
     }
-    #[cfg(not(unix))]
-    let _ = opened_meta;
-    Ok(LockIdentity::Matches)
+    #[cfg(windows)]
+    {
+        let opened_id = hermes_security::file_identity(opened).map_err(|error| {
+            HermesError::Security(format!(
+                "cannot verify skill ledger lock identity '{}': {error}",
+                lock_path.display()
+            ))
+        })?;
+        let reopened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .map_err(|error| {
+                HermesError::Security(format!(
+                    "cannot reopen skill ledger lock '{}' for identity verification: {error}",
+                    lock_path.display()
+                ))
+            })?;
+        ensure_lock_meta_regular(lock_path, &reopened.metadata()?)?;
+        let link_id = hermes_security::file_identity(&reopened).map_err(|error| {
+            HermesError::Security(format!(
+                "cannot verify skill ledger lock identity '{}': {error}",
+                lock_path.display()
+            ))
+        })?;
+        if opened_id != link_id {
+            return Ok(LockIdentity::Displaced);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(HermesError::Security(format!(
+            "platform cannot verify skill ledger lock identity: {}",
+            lock_path.display()
+        )))
+    }
+    #[cfg(any(unix, windows))]
+    {
+        Ok(LockIdentity::Matches)
+    }
 }
 
 #[cfg(unix)]
@@ -1292,6 +1335,47 @@ mod tests {
             Err(HermesError::Security(_))
         ));
         assert!(!dangling_target.exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn lock_identity_detects_a_replaced_regular_lock_file() {
+        let dir = tempdir().unwrap();
+        let ledger = SkillLedger::open(dir.path().join("ledger")).unwrap();
+        ledger.record("ops", b"payload", None).unwrap();
+        let lock_path = ledger.root().join("ops").join(LOCK_FILE_NAME);
+        let opened = open_lock_file_once(&lock_path)
+            .unwrap()
+            .unwrap_or_else(|| panic!("lock file must exist after record"));
+        assert!(matches!(
+            verify_lock_identity(&lock_path, &opened).unwrap(),
+            LockIdentity::Matches
+        ));
+
+        fs::remove_file(&lock_path).unwrap();
+        fs::write(&lock_path, b"replacement").unwrap();
+        assert!(matches!(
+            verify_lock_identity(&lock_path, &opened).unwrap(),
+            LockIdentity::Displaced
+        ));
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    #[test]
+    fn lock_identity_fails_closed_without_platform_file_identity() {
+        let dir = tempdir().unwrap();
+        let ledger = SkillLedger::open(dir.path().join("ledger")).unwrap();
+        let skill_dir = ledger.root().join("ops");
+        fs::create_dir(&skill_dir).unwrap();
+        let lock_path = skill_dir.join(LOCK_FILE_NAME);
+        fs::write(&lock_path, b"lock").unwrap();
+        let opened = open_lock_file_once(&lock_path)
+            .unwrap()
+            .unwrap_or_else(|| panic!("lock file must exist"));
+        assert!(matches!(
+            verify_lock_identity(&lock_path, &opened),
+            Err(HermesError::Security(_))
+        ));
     }
 
     #[test]
