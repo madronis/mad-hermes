@@ -1411,6 +1411,9 @@ impl EffectFence {
     /// Load the record for `subagent_id` from memory or disk without caching
     /// it: callers validate ownership and only [`Self::store_record`] inserts
     /// a validated record.
+    ///
+    /// A disk read takes the same per-record sidecar lock every writer holds,
+    /// so it never races the atomic rename that replaces the record.
     fn record_for(&self, subagent_id: &str) -> HermesResult<EffectFenceRecord> {
         if let Some(record) = self.records.get(subagent_id) {
             return Ok(record.clone());
@@ -1475,7 +1478,7 @@ impl EffectFence {
             Err(err) => return Err(err.into()),
         }
         let lock = acquire_record_lock(&path)?;
-        let stored = load_record(&home, subagent_id)?;
+        let stored = load_record_locked(&home, subagent_id)?;
         drop(lock);
         if stored.ops.is_empty() {
             return Ok(None);
@@ -1588,7 +1591,43 @@ fn record_path(home: &Path, subagent_id: &str) -> PathBuf {
         .join(format!("{}.json", sha_prefix(subagent_id, 32)))
 }
 
+/// Load one durable record under the per-record sidecar lock.
+///
+/// Writers replace the record with an atomic rename while holding this lock,
+/// which changes the inode behind the path.  An unlocked read can therefore
+/// observe the rename between `symlink_metadata` and `open` and report a
+/// spurious "changed while opening"; taking the same lock at read time makes
+/// a legitimate replacement and the read mutually exclusive.  The lock is
+/// advisory and only serializes cooperative writers: the no-follow,
+/// regular-file, and opened-descriptor inode checks inside the read still fail
+/// closed on a symlink, non-regular file, or adversarial path swap.
+///
+/// A record that does not exist is returned empty without creating the record
+/// directory or lock file.  A record created after this check is concurrent
+/// with the caller and is picked up by the next locked merge.
 fn load_record(home: &Path, subagent_id: &str) -> HermesResult<EffectFenceRecord> {
+    let path = record_path(home, subagent_id);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(EffectFenceRecord::default());
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let lock = acquire_record_lock(&path)?;
+    let record = load_record_locked(home, subagent_id)?;
+    drop(lock);
+    Ok(record)
+}
+
+/// Read one durable record while the caller already holds its sidecar lock.
+///
+/// Callers either acquired the lock themselves (`load_record` or
+/// `EffectFence::refresh_durable_record`) or are the writer that is about to
+/// merge and replace the record (`store_record_locked`).  Acquiring the lock
+/// here again would self-deadlock: the sidecar lock is not reentrant across
+/// separate descriptors.
+fn load_record_locked(home: &Path, subagent_id: &str) -> HermesResult<EffectFenceRecord> {
     let path = record_path(home, subagent_id);
     let Some(raw) =
         read_regular_string_bounded(&path, MAX_EFFECT_FENCE_RECORD_BYTES, "effect fence record")?
@@ -1625,7 +1664,7 @@ fn store_record_locked(home: &Path, record: &EffectFenceRecord) -> HermesResult<
     };
     ensure_private_dir(parent)?;
     let lock = acquire_record_lock(&path)?;
-    let mut merged = load_record(home, &record.subagent_id)?;
+    let mut merged = load_record_locked(home, &record.subagent_id)?;
     if !merged.owner.is_empty() && !record.owner.is_empty() && merged.owner != record.owner {
         return Err(HermesError::Conflict(
             "saved effect fence belongs to a different parent".to_owned(),
@@ -3775,6 +3814,137 @@ mod tests {
         }
         let record = load_record(directory.path(), "sa-concurrent").unwrap();
         assert_eq!(record.ops.len(), 32);
+    }
+
+    #[test]
+    fn a_durable_read_waits_for_the_record_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().to_owned();
+        let mut seed = EffectFence::with_home(&home);
+        seed.reconcile(
+            "sa-lock-wait",
+            "parent",
+            "child",
+            &remote_history("T-lock"),
+            |_, _| FenceStatus::Unresolved,
+        )
+        .unwrap();
+
+        let path = record_path(&home, "sa-lock-wait");
+        let lock = acquire_record_lock(&path).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_home = home.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = sender
+                .send(load_record(&reader_home, "sa-lock-wait").map(|record| record.ops.len()));
+        });
+
+        // The read must wait for the same sidecar lock the writer holds, so
+        // it cannot observe the record mid-replacement.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            receiver.try_recv().is_err(),
+            "a durable read must wait for the record lock"
+        );
+        drop(lock);
+        let ops = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the blocked read returns after the lock is released")
+            .expect("the locked read succeeds");
+        assert_eq!(ops, 1);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_locked_reads_and_atomic_replacements_never_race() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().to_owned();
+        let subagent_id = "sa-stress";
+        let writers = 4usize;
+        let readers = 4usize;
+        let writes_per_writer = 24usize;
+        let reads_per_reader = 256usize;
+
+        let mut seed = EffectFence::with_home(&home);
+        seed.reconcile(
+            subagent_id,
+            "parent",
+            "child",
+            &remote_history("T-seed"),
+            |_, _| FenceStatus::Unresolved,
+        )
+        .unwrap();
+
+        let barrier = Arc::new(Barrier::new(writers + readers));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let writer_handles: Vec<_> = (0..writers)
+            .map(|worker| {
+                let home = home.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut fence = EffectFence::with_home(home);
+                    for index in 0..writes_per_writer {
+                        let history = remote_history(&format!("T-stress-{worker}-{index}"));
+                        fence
+                            .reconcile(subagent_id, "parent", "child", &history, |_, _| {
+                                FenceStatus::Unresolved
+                            })
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        let reader_handles: Vec<_> = (0..readers)
+            .map(|_| {
+                let home = home.clone();
+                let barrier = Arc::clone(&barrier);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut reads = 0usize;
+                    while reads < reads_per_reader && (!stop.load(Ordering::Relaxed) || reads == 0)
+                    {
+                        // A legitimate atomic rename must never surface as the
+                        // "changed while opening" security error.
+                        load_record(&home, subagent_id).unwrap();
+                        reads += 1;
+                    }
+                    reads
+                })
+            })
+            .collect();
+
+        for handle in writer_handles {
+            handle.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for handle in reader_handles {
+            assert!(
+                handle.join().unwrap() > 0,
+                "each reader observes at least one record"
+            );
+        }
+
+        let record = load_record(&home, subagent_id).unwrap();
+        assert_eq!(record.ops.len(), 1 + writers * writes_per_writer);
+
+        // The locked read still fails closed when an attacker replaces the
+        // record leaf with a symlink instead of a legitimate rename.
+        #[cfg(unix)]
+        {
+            let path = record_path(&home, subagent_id);
+            let target = path.with_extension("json.stress-target");
+            std::fs::rename(&path, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let error = load_record(&home, subagent_id).unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{error}");
+        }
     }
 
     #[test]

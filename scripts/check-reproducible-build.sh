@@ -14,7 +14,12 @@
 # dependency tree as embedded audit metadata. The gate fails closed when the
 # cargo-auditable subcommand is not on PATH, and every built binary must
 # carry the .dep-v0 section name that cargo-auditable links in, so a build
-# that silently lost its audit metadata cannot pass as reproducible.
+# that silently lost its audit metadata cannot pass as reproducible. When the
+# target format's section inspector is on PATH, the .dep-v0 section must also
+# appear in the section header table: readelf for ELF, otool for Mach-O, and
+# objdump for PE. The inspector is selected from the target triple, never from
+# PATH order, so a PE image is never handed the ELF-only readelf that Git Bash
+# ships on windows-latest.
 #
 # The archive layout mirrors the release inputs that are always present:
 # hermes (mode 0755), LICENSE, NOTICE, README.md, and
@@ -33,9 +38,10 @@
 # network. It proves the hash helper, epoch validation, deterministic
 # archive creation, disjoint-directory guard, mismatch failure paths,
 # private run-directory creation, symlinked work-directory refusal, the
-# exit and signal statuses, and the --auditable dispatch and fail-closed
-# behavior, using fixture files, stub executables the test itself writes,
-# and the checked-in release documents. A canary cargo on PATH records any
+# exit and signal statuses, the --auditable dispatch and fail-closed
+# behavior, and the ELF, Mach-O, and PE section-inspector branches, using
+# fixture files, stub executables the test itself writes, and the
+# checked-in release documents. A canary cargo on PATH records any
 # accidental cargo invocation.
 #
 # Requirements for real mode: bash, cargo, git (only when SOURCE_DATE_EPOCH
@@ -141,6 +147,68 @@ audit_metadata_present() {
     [ -n "$binary" ] || return 1
     [ -f "$binary" ] && [ ! -L "$binary" ] || return 1
     grep -a -q -F -- '.dep-v0' "$binary"
+}
+
+# Print the section inspector native to a target triple, or to the host when
+# the triple is empty.  The format decides the inspector, never PATH order:
+# Git Bash on windows-latest ships an ELF-only readelf that rejects PE images.
+audit_inspector() {
+    local target="${1:-}"
+    if [ -z "$target" ]; then
+        case "$(uname -s 2>/dev/null)" in
+            Linux) printf '%s\n' readelf ;;
+            Darwin) printf '%s\n' otool ;;
+            MINGW* | MSYS* | CYGWIN*) printf '%s\n' objdump ;;
+            *) : ;;
+        esac
+        return 0
+    fi
+    case "$target" in
+        *-linux-* | *-android-*) printf '%s\n' readelf ;;
+        *-apple-darwin) printf '%s\n' otool ;;
+        *-msvc | *-windows-*) printf '%s\n' objdump ;;
+        *) : ;;
+    esac
+}
+
+# Check the target format's section header table for the .dep-v0 audit
+# section.  A missing inspector is not a failure: the byte-level
+# audit_metadata_present check still applies.  An inspector that is present
+# but cannot list the section fails closed.  Capturing the listing avoids a
+# `grep -q` pipe that `pipefail` could report as a spurious inspector error.
+audit_section_present() {
+    local binary="${1:-}"
+    local target="${2:-}"
+    local inspector output
+    [ -n "$binary" ] || return 1
+    [ -f "$binary" ] && [ ! -L "$binary" ] || return 1
+    inspector="$(audit_inspector "$target")"
+    [ -n "$inspector" ] || return 0
+    command -v "$inspector" >/dev/null 2>&1 || return 0
+    case "$inspector" in
+        readelf)
+            output="$(readelf -W -S "$binary" 2>/dev/null)" || return 1
+            case "$output" in
+                *'.dep-v0'*) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        otool)
+            output="$(otool -l "$binary" 2>/dev/null)" || return 1
+            case "$output" in
+                *'.dep-v0'* | *'__dep-v0'*) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        objdump)
+            output="$(objdump -h "$binary" 2>/dev/null)" || return 1
+            case "$output" in
+                *'.dep-v0'*) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
 }
 
 # Read the workspace package version without invoking cargo.
@@ -733,6 +801,103 @@ FAKE_CARGO
         pass_case 'audit_metadata_present rejects a symlinked binary'
     fi
 
+    # Target-aware section inspection: each stub logs its invocation, so the
+    # PE case also proves the ELF-only readelf is never called on a PE image.
+    mkdir -p "$work/inspect-bin"
+    cat >"$work/inspect-bin/readelf" <<'FAKE_READELF'
+#!/bin/sh
+printf 'readelf\n' >>"${REPRO_INSPECT_MARKER:?}"
+case "${REPRO_READELF_OUTPUT:-}" in
+    section) printf 'Section Headers:\n  [ 5] .dep-v0 PROGBITS\n' ;;
+    missing) printf 'Section Headers:\n  [ 5] .text PROGBITS\n' ;;
+esac
+exit "${REPRO_READELF_STATUS:-0}"
+FAKE_READELF
+    cat >"$work/inspect-bin/otool" <<'FAKE_OTOOL'
+#!/bin/sh
+printf 'otool\n' >>"${REPRO_INSPECT_MARKER:?}"
+case "${REPRO_OTOOL_OUTPUT:-}" in
+    literal) printf 'Section\n  sectname .dep-v0\n' ;;
+    normalized) printf 'Section\n  sectname __dep-v0\n' ;;
+    missing) printf 'Section\n  sectname __text\n' ;;
+esac
+exit "${REPRO_OTOOL_STATUS:-0}"
+FAKE_OTOOL
+    cat >"$work/inspect-bin/objdump" <<'FAKE_OBJDUMP'
+#!/bin/sh
+printf 'objdump\n' >>"${REPRO_INSPECT_MARKER:?}"
+case "${REPRO_OBJDUMP_OUTPUT:-}" in
+    section) printf 'Sections:\nIdx Name\n  0 .dep-v0\n' ;;
+    missing) printf 'Sections:\nIdx Name\n  0 .text\n' ;;
+esac
+exit "${REPRO_OBJDUMP_STATUS:-0}"
+FAKE_OBJDUMP
+    chmod 0755 "$work/inspect-bin/readelf" "$work/inspect-bin/otool" "$work/inspect-bin/objdump"
+
+    inspect_case() {
+        local label="$1"
+        local target="$2"
+        local expected_status="$3"
+        local expected_tool="$4"
+        local output_kind="$5"
+        local marker="$work/inspect-calls"
+        local status=0 called
+        : >"$marker"
+        (
+            export PATH="$work/inspect-bin"
+            export REPRO_INSPECT_MARKER="$marker"
+            case "$output_kind" in
+                otool-literal)
+                    export REPRO_OTOOL_OUTPUT=literal
+                    ;;
+                otool-normalized)
+                    export REPRO_OTOOL_OUTPUT=normalized
+                    ;;
+                missing)
+                    export REPRO_READELF_OUTPUT=missing
+                    export REPRO_OTOOL_OUTPUT=missing
+                    export REPRO_OBJDUMP_OUTPUT=missing
+                    ;;
+                inspector-error)
+                    export REPRO_READELF_OUTPUT=section
+                    export REPRO_READELF_STATUS=7
+                    ;;
+                *)
+                    export REPRO_READELF_OUTPUT=section
+                    export REPRO_OTOOL_OUTPUT=literal
+                    export REPRO_OBJDUMP_OUTPUT=section
+                    ;;
+            esac
+            audit_section_present "$work/audited-binary" "$target"
+        ) || status=$?
+        called="$(cat "$marker" 2>/dev/null)"
+        if [ "$status" -eq "$expected_status" ] && [ "$called" = "$expected_tool" ]; then
+            pass_case "$label"
+        else
+            fail_case "$label (status ${status}, inspectors: ${called:-none})"
+        fi
+    }
+
+    inspect_case 'ELF audit section is verified with readelf' \
+        'x86_64-unknown-linux-gnu' 0 readelf default
+    inspect_case 'Mach-O audit section is verified with otool' \
+        'aarch64-apple-darwin' 0 otool otool-literal
+    inspect_case 'Mach-O linker-normalized audit section is verified with otool' \
+        'aarch64-apple-darwin' 0 otool otool-normalized
+    inspect_case 'PE audit section is verified with objdump, never readelf' \
+        'x86_64-pc-windows-msvc' 0 objdump default
+    inspect_case 'a PE image without the audit section fails closed' \
+        'x86_64-pc-windows-msvc' 1 objdump missing
+    inspect_case 'a failing format inspector fails closed' \
+        'x86_64-unknown-linux-gnu' 1 readelf inspector-error
+    inspect_case 'an unknown target format skips the section inspector' \
+        'wasm32-unknown-unknown' 0 '' default
+    if audit_section_present "$work/audited-link" "x86_64-pc-windows-msvc"; then
+        fail_case 'audit_section_present rejects a symlinked binary'
+    else
+        pass_case 'audit_section_present rejects a symlinked binary'
+    fi
+
     # --auditable dispatch: a recording cargo stub is prepended to PATH only
     # inside these subshells, so the deliberate dispatches never reach the
     # canary cargo, and the stub's non-zero exit stands in for a failed
@@ -1088,6 +1253,10 @@ if [ "$auditable" -eq 1 ]; then
         || die "build A binary does not carry the cargo-auditable .dep-v0 audit metadata section"
     audit_metadata_present "$binary_b" \
         || die "build B binary does not carry the cargo-auditable .dep-v0 audit metadata section"
+    audit_section_present "$binary_a" "$target" \
+        || die "build A binary's section headers do not list the .dep-v0 audit metadata section"
+    audit_section_present "$binary_b" "$target" \
+        || die "build B binary's section headers do not list the .dep-v0 audit metadata section"
 fi
 
 stage_a="$run_dir/stage-a"

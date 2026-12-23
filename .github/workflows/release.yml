@@ -395,8 +395,28 @@ jobs:
         # present in the binary only when the metadata was embedded.
         run: |
           set -euo pipefail
+          inspector=""
+          sections=""
           if [[ "$TARGET" == *-msvc || "$TARGET" == *-windows-* ]]; then
             binary="target/${TARGET}/release/hermes.exe"
+            # Git Bash on windows-latest puts an ELF-only GNU readelf first on
+            # PATH; readelf rejects a PE image instead of inspecting it.  Pick
+            # the inspector from the target format, never from PATH order.
+            if command -v objdump >/dev/null 2>&1; then
+              inspector="objdump"
+            elif command -v llvm-objdump >/dev/null 2>&1; then
+              inspector="llvm-objdump"
+            fi
+          elif [[ "$TARGET" == *-apple-darwin ]]; then
+            binary="target/${TARGET}/release/hermes"
+            if command -v otool >/dev/null 2>&1; then
+              inspector="otool"
+            fi
+          elif [[ "$TARGET" == *-linux-* ]]; then
+            binary="target/${TARGET}/release/hermes"
+            if command -v readelf >/dev/null 2>&1; then
+              inspector="readelf"
+            fi
           else
             binary="target/${TARGET}/release/hermes"
           fi
@@ -408,13 +428,48 @@ jobs:
             echo "::error::${binary} does not carry the cargo-auditable .dep-v0 audit metadata section"
             exit 1
           fi
-          # Where binutils is available, confirm the section itself is in
-          # the section header table, not just its name in the file bytes.
-          if command -v readelf >/dev/null 2>&1; then
-            if ! readelf -W -S "$binary" | grep -q -F -- '.dep-v0'; then
-              echo "::error::${binary} lists no .dep-v0 section in its section headers"
-              exit 1
-            fi
+          # Where the target format's section inspector is available, confirm
+          # the section itself is in the section header table, not just its
+          # name in the file bytes.  The listing is captured instead of piped
+          # into `grep -q`: grep can close the pipe early and `pipefail` would
+          # then report a spurious inspector failure.
+          if [ -n "$inspector" ]; then
+            case "$inspector" in
+              readelf) sections="$(readelf -W -S "$binary" 2>/dev/null)" || {
+                  echo "::error::readelf could not read ${binary}"
+                  exit 1
+                } ;;
+              otool) sections="$(otool -l "$binary" 2>/dev/null)" || {
+                  echo "::error::otool could not read ${binary}"
+                  exit 1
+                } ;;
+              objdump | llvm-objdump) sections="$("$inspector" -h "$binary" 2>/dev/null)" || {
+                  echo "::error::${inspector} could not read ${binary}"
+                  exit 1
+                } ;;
+            esac
+            case "$inspector" in
+              otool)
+                # otool -l prints the Mach-O sectname.  Accept the literal
+                # .dep-v0 name and the linker-normalized __dep-v0 spelling.
+                case "$sections" in
+                  *'.dep-v0'* | *'__dep-v0'*) ;;
+                  *)
+                    echo "::error::${binary} lists no .dep-v0 section in its section headers"
+                    exit 1
+                    ;;
+                esac
+                ;;
+              *)
+                case "$sections" in
+                  *'.dep-v0'*) ;;
+                  *)
+                    echo "::error::${binary} lists no .dep-v0 section in its section headers"
+                    exit 1
+                    ;;
+                esac
+                ;;
+            esac
           fi
           echo "${binary} carries embedded dependency audit metadata (.dep-v0)."
 
