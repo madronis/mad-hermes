@@ -19,6 +19,7 @@ pub mod guard;
 pub mod http_compression;
 pub mod media_upload;
 pub mod native_loops;
+pub mod plugin_platform_delivery;
 pub mod plugin_platform_reconcile;
 pub mod protocol;
 pub mod public_status;
@@ -77,6 +78,7 @@ pub use native_loops::{
     NATIVE_WEBHOOK_PREFIX, NativeInboundTurn, NativeLoopConfig, NativeLoopPlatform,
     NativeLoopSupervisor, NativeSenderPolicy, NativeTurnHandler, SimplexLoopConfig,
 };
+pub use plugin_platform_delivery::*;
 pub use plugin_platform_reconcile::{
     ActivationLiveStatus, BuildPrintInput, DashboardPluginServiceBinding, DashboardServiceRequest,
     EnvApplication, MAX_BLOCKED_REASON_BYTES, MAX_DECLARED_ENV_KEYS, MAX_ENV_KEY_BYTES,

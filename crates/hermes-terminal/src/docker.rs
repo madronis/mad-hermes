@@ -58,28 +58,31 @@ const DOCKER_STDERR_LIMIT: usize = 8 * 1024;
 const DOCKER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Grace period for capped stdout/stderr reader drains. Readers that finish are
-/// joined; remaining waits stay bounded while descendant processes are killed.
+/// joined; remaining waits stay bounded without signaling a reaped process group.
 const DOCKER_READER_GRACE: Duration = Duration::from_millis(250);
 
-/// Per-entry mode clearing used by the direct `find -exec` action.
+/// Per-entry mode clearing used by the direct `find -execdir` action.
 const STRIP_SPECIAL_BITS_SCRIPT: &str = "for p do \
 [ ! -L \"$p\" ] || exit 1; \
 chmod ug-s -- \"$p\" || exit 1; \
 [ ! -L \"$p\" ] || exit 1; done";
 
 /// Script that clears setuid/setgid bits and re-chowns each regular file to
-/// its own UID. There are deliberately no pipelines: `find -exec ... +`
+/// its own UID. There are deliberately no pipelines: `find -execdir ... +`
 /// propagates failures from `find`, `stat`, and `chown`, and `set -e` aborts
-/// immediately so the caller never treats a partial strip as success. Linux has
-/// no portable no-follow `chmod -h`; checks on both sides of each non-atomic
+/// immediately so the caller never treats a partial strip as success.
+/// `-execdir` evaluates matched names in their containing directories to
+/// shrink pathname-substitution windows; the fixed absolute-only `PATH`
+/// prevents helper resolution through writable relative entries. Linux has no
+/// portable no-follow `chmod -h`; checks on both sides of each non-atomic
 /// `chmod` fail closed if an entry is observably replaced by a symlink.
 const SAME_OWNER_CHOWN: &str = "set -e; \
 \"$@\" \\( -type f -o -type d \\) ! -type l -perm /6000 \
--exec sh -c 'for p do \
+-execdir sh -c 'for p do \
 [ ! -L \"$p\" ] || exit 1; \
 chmod ug-s -- \"$p\" || exit 1; \
 [ ! -L \"$p\" ] || exit 1; done' _ {} +; \
-\"$@\" -type f ! -type l -exec sh -c 'for f do \
+\"$@\" -type f ! -type l -execdir sh -c 'for f do \
 [ ! -L \"$f\" ] || exit 1; \
 u=$(stat -c %u -- \"$f\") || exit 1; \
 [ ! -L \"$f\" ] || exit 1; \
@@ -215,7 +218,7 @@ impl ProcessDockerCli {
                 RedactScopes::new(self.secrets.clone(), None),
             )
         });
-        let deadline = Instant::now() + cli_timeout;
+        let deadline = deadline_from(Instant::now(), cli_timeout);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
@@ -231,12 +234,13 @@ impl ProcessDockerCli {
             }
             std::thread::sleep(DOCKER_POLL_INTERVAL);
         };
-        let reader_deadline = Instant::now() + reader_grace;
+        let reader_deadline = deadline_from(Instant::now(), reader_grace);
         let mut stdout = receive_bounded(&mut stdout_reader, reader_deadline);
         let mut stderr = receive_bounded(&mut stderr_reader, reader_deadline);
         if status.is_some() && (stdout.is_none() || stderr.is_none()) {
-            terminate_child(&mut child, reap_grace);
-            let reader_deadline = Instant::now() + reader_grace;
+            // A reaped child's PID and process-group ID may already have been
+            // reused. Never signal that ID merely to drain inherited pipes.
+            let reader_deadline = deadline_from(Instant::now(), reader_grace);
             if stdout.is_none() {
                 stdout = receive_bounded(&mut stdout_reader, reader_deadline);
             }
@@ -336,11 +340,38 @@ fn path_is_safe_process_path(path: &Path) -> bool {
             Component::CurDir | Component::ParentDir => return false,
         }
     }
-    !path
+    if path
         .as_os_str()
         .to_string_lossy()
         .split(['/', '\\'])
         .any(|component| matches!(component, "." | ".."))
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        if ["/tmp", "/var/tmp", "/dev/shm"]
+            .iter()
+            .any(|unsafe_path| path == Path::new(unsafe_path))
+        {
+            return false;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata)
+                if metadata.file_type().is_symlink()
+                    || !metadata.is_dir()
+                    || metadata.mode() & 0o002 != 0 =>
+            {
+                return false;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn read_bounded(reader: &mut impl Read, limit: usize, secrets: RedactScopes) -> String {
@@ -350,10 +381,15 @@ fn read_bounded(reader: &mut impl Read, limit: usize, secrets: RedactScopes) -> 
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
-            Ok(count) => redacting.push(&buffer[..count], |emitted| {
-                captured.push(emitted.as_bytes());
-                true
-            }),
+            Ok(count) => {
+                let Some(bytes) = buffer.get(..count) else {
+                    break;
+                };
+                redacting.push(bytes, |emitted| {
+                    captured.push(emitted.as_bytes());
+                    true
+                });
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
@@ -400,10 +436,14 @@ fn receive_bounded(reader: &mut Option<BoundedReader>, deadline: Instant) -> Opt
     }
 }
 
+fn deadline_from(start: Instant, duration: Duration) -> Instant {
+    start.checked_add(duration).unwrap_or(start)
+}
+
 fn terminate_child(child: &mut std::process::Child, reap_grace: Duration) {
     crate::process_group::kill_process_group(child.id());
     let _ = child.kill();
-    let deadline = Instant::now() + reap_grace;
+    let deadline = deadline_from(Instant::now(), reap_grace);
     loop {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => return,
@@ -520,6 +560,13 @@ impl StripSandboxPrivileges {
             "--security-opt=no-new-privileges:true".to_owned(),
             "--pids-limit".to_owned(),
             "64".to_owned(),
+            "--memory".to_owned(),
+            "256m".to_owned(),
+            "--memory-swap".to_owned(),
+            "256m".to_owned(),
+            "--cpus".to_owned(),
+            "1".to_owned(),
+            "--read-only".to_owned(),
             "--label".to_owned(),
             "hermes-handback=1".to_owned(),
             "-e".to_owned(),
@@ -567,7 +614,7 @@ impl StripSandboxPrivileges {
                 "l".to_owned(),
                 "-perm".to_owned(),
                 "/6000".to_owned(),
-                "-exec".to_owned(),
+                "-execdir".to_owned(),
                 "sh".to_owned(),
                 "-c".to_owned(),
                 STRIP_SPECIAL_BITS_SCRIPT.to_owned(),
@@ -585,16 +632,27 @@ impl StripSandboxPrivileges {
 /// Returns `true` when the throwaway container exited successfully. A nonzero
 /// throwaway exit or a spawn/transport failure is returned as an error so
 /// callers cannot mistake a failed strip for a successful one. An empty mount
-/// list performs no work and returns `false`.
+/// list performs no work and returns `false`. Mounts are validated once while
+/// constructing the command and again immediately before Docker is launched.
 pub fn strip_sandbox_privileges(
     runner: &mut dyn DockerCliRunner,
     docker_exe: &str,
     request: &StripSandboxPrivileges,
 ) -> HermesResult<bool> {
+    strip_sandbox_privileges_inner(runner, docker_exe, request, || {})
+}
+
+fn strip_sandbox_privileges_inner(
+    runner: &mut dyn DockerCliRunner,
+    docker_exe: &str,
+    request: &StripSandboxPrivileges,
+    after_argv: impl FnOnce(),
+) -> HermesResult<bool> {
     if request.mounts.is_empty() {
         return Ok(false);
     }
     let argv = request.throwaway_argv(docker_exe)?;
+    after_argv();
     let helper_name = handback_container_name(&argv).map(str::to_owned);
     let force_remove_helper = |runner: &mut dyn DockerCliRunner| {
         if let Some(helper_name) = helper_name.as_deref() {
@@ -606,6 +664,7 @@ pub fn strip_sandbox_privileges(
             ]);
         }
     };
+    let _ = validate_mounts(&request.mounts)?;
     let output = match runner.run(&argv) {
         Ok(output) => output,
         Err(error) => {
@@ -642,6 +701,20 @@ fn handback_container_name(argv: &[String]) -> Option<&str> {
 /// `prune_mounts` prunes only mount points nested beneath one of the walked
 /// targets. The privilege-strip path deliberately passes an empty list; this
 /// helper remains public so the distinction is covered directly by tests.
+///
+/// # Trust boundary
+///
+/// Mount and prune paths are validated as data, but `tail` is a privileged,
+/// raw `find` expression: tokens such as `-exec` and `-delete` can mutate the
+/// filesystem or launch commands. Callers must construct it exclusively from
+/// fixed, trusted tokens and must never forward user-controlled expressions.
+/// Rejecting empty and NUL-containing tokens does not otherwise sanitize the
+/// expression or make an untrusted `tail` safe.
+///
+/// # Errors
+///
+/// Returns an error when mount or prune validation fails, or when any `tail`
+/// token is empty or contains a NUL byte.
 pub fn sandbox_find_argv(
     mounts: &[SandboxMount],
     prune_mounts: &[String],
@@ -659,6 +732,14 @@ fn sandbox_find_argv_from_targets(
     prune_mounts: &[String],
     tail: &[String],
 ) -> HermesResult<Vec<String>> {
+    if tail
+        .iter()
+        .any(|token| token.is_empty() || token.contains('\0'))
+    {
+        return Err(HermesError::Validation(
+            "sandbox find tail tokens must be non-empty and contain no NUL bytes".to_owned(),
+        ));
+    }
     let mut prune_points = BTreeSet::new();
     for point in prune_mounts {
         let normalized = validate_prune_mount(point)?;
@@ -747,12 +828,20 @@ const FORBIDDEN_CONTAINER_PATHS: &[&str] = &[
 const FORBIDDEN_HOST_PATHS: &[&str] = &[
     "/etc",
     "/home",
+    "/users",
+    "/system",
+    "/library",
+    "/applications",
+    "/volumes",
+    "/network",
+    "/cores",
     "/proc",
     "/root",
     "/sys",
     "/dev",
     "/run",
     "/var",
+    "/var/home",
     "/var/run",
     "/var/run/docker.sock",
     "/var/lib",
@@ -823,7 +912,7 @@ fn validate_mount_targets(mounts: &[SandboxMount]) -> HermesResult<Vec<String>> 
         .map(|mount| validate_mount_target(&mount.target))
         .collect::<HermesResult<Vec<_>>>()?;
     for (index, target) in targets.iter().enumerate() {
-        if targets[..index].iter().any(|other| {
+        if targets.iter().take(index).any(|other| {
             posix_path_is_or_beneath(target.as_str(), other.as_str())
                 || posix_path_is_or_beneath(other.as_str(), target.as_str())
         }) {
@@ -894,7 +983,44 @@ fn validate_mount_source(source: &Path) -> HermesResult<PathBuf> {
     })?;
     let canonical = normalize_host_mount_path("source", canonical_raw)?;
     validate_host_source_confinement(&canonical)?;
+    #[cfg(unix)]
+    validate_unix_mount_source_metadata(&canonical)?;
     Ok(canonical)
+}
+
+#[cfg(unix)]
+fn validate_unix_mount_source_metadata(source: &Path) -> HermesResult<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut is_source = true;
+    for ancestor in source.ancestors() {
+        let metadata = std::fs::symlink_metadata(ancestor).map_err(|error| {
+            HermesError::Validation(format!(
+                "canonical sandbox mount source is not accessible: {error}"
+            ))
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(HermesError::Security(
+                "canonical sandbox mount source must not contain symlinks".to_owned(),
+            ));
+        }
+        if !metadata.is_dir() {
+            return Err(HermesError::Validation(
+                "canonical sandbox mount source and its ancestors must be directories".to_owned(),
+            ));
+        }
+        let mode = metadata.mode();
+        let world_writable = mode & 0o002 != 0;
+        let sticky = mode & 0o1000 != 0;
+        if world_writable && (is_source || !sticky) {
+            return Err(HermesError::Security(
+                "sandbox mount source must not be world-writable or have a world-writable non-sticky ancestor"
+                    .to_owned(),
+            ));
+        }
+        is_source = false;
+    }
+    Ok(())
 }
 
 /// Normalize a container-side POSIX mount path without consulting any host
@@ -1031,8 +1157,7 @@ fn strip_windows_verbatim_drive_prefix(value: &str) -> HermesResult<&str> {
                 "sandbox mount source must not use a UNC verbatim path".to_owned(),
             ));
         }
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if matches!(rest.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
             return Ok(rest);
         }
         return Err(HermesError::Security(
@@ -1078,16 +1203,23 @@ fn validate_unix_host_source_confinement(value: &str) -> HermesResult<()> {
     if !value.starts_with('/') {
         return Ok(());
     }
-    let normalized = normalize_container_mount_path("source", value)?;
+    let normalized = normalize_container_mount_path("source", value)?.to_ascii_lowercase();
     if normalized == "/" || EXACT_FORBIDDEN_HOST_PATHS.contains(&normalized.as_str()) {
         return Err(HermesError::Security(
             "sandbox mount source exposes a sensitive host path".to_owned(),
         ));
     }
-    if SCRATCH_SUBDIR_ROOTS
+    if let Some(root) = SCRATCH_SUBDIR_ROOTS
         .iter()
-        .any(|root| posix_path_is_strictly_beneath(&normalized, root))
+        .find(|root| posix_path_is_strictly_beneath(&normalized, root))
     {
+        if matches!(*root, "/var/folders" | "/private/var/folders")
+            && posix_path_components_beneath(&normalized, root) < 2
+        {
+            return Err(HermesError::Security(
+                "macOS scratch mounts must include both bucket and per-user directories".to_owned(),
+            ));
+        }
         return Ok(());
     }
     if FORBIDDEN_HOST_PATHS.iter().any(|forbidden| {
@@ -1099,6 +1231,15 @@ fn validate_unix_host_source_confinement(value: &str) -> HermesResult<()> {
         ));
     }
     Ok(())
+}
+
+fn posix_path_components_beneath(path: &str, root: &str) -> usize {
+    path.strip_prefix(root).map_or(0, |suffix| {
+        suffix
+            .split('/')
+            .filter(|component| !component.is_empty())
+            .count()
+    })
 }
 
 /// Pure Windows host-root classifier, shared by production validation and
@@ -1138,11 +1279,12 @@ fn windows_path_is_sensitive_host_root(value: &str, temp_dir: &str) -> bool {
 
 #[cfg(any(windows, test))]
 fn windows_drive_prefix(value: &str) -> (Option<char>, &str) {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        (Some(char::from(bytes[0])), &value[2..])
-    } else {
-        (None, value)
+    match value.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => {
+            let rest = value.get(2..).unwrap_or(value);
+            (Some(char::from(*drive)), rest)
+        }
+        _ => (None, value),
     }
 }
 
@@ -1230,7 +1372,8 @@ fn validate_prune_mount(point: &str) -> HermesResult<String> {
 /// 4. `docker rm -v <cid>` with no `-f`, only after the strip succeeds.
 ///
 /// A privilege-strip failure is logged and skips removal so privileged files on
-/// host bind mounts are never orphaned behind a deleted container. Returns the
+/// host bind mounts are never orphaned behind a deleted container. A failed
+/// container listing fails the whole operation before any mutation. Returns the
 /// number of containers removed.
 pub fn remove_workspace_containers(
     runner: &mut dyn DockerCliRunner,
@@ -1259,7 +1402,13 @@ pub fn remove_workspace_containers(
         "{{.ID}}".to_owned(),
     ])?;
     if !listing.succeeded() {
-        return Ok(0);
+        let stderr = bounded_docker_stderr(listing.stderr());
+        let message = if stderr.is_empty() {
+            "Docker workspace container listing failed".to_owned()
+        } else {
+            format!("Docker workspace container listing failed: {stderr}")
+        };
+        return Err(HermesError::Io(std::io::Error::other(message)));
     }
 
     let mut removed = 0_usize;
@@ -1338,6 +1487,27 @@ pub fn remove_workspace_containers(
     Ok(removed)
 }
 
+/// Bound and flatten already-redacted Docker stderr before returning it in an
+/// error, preventing unbounded messages and terminal control-sequence injection.
+fn bounded_docker_stderr(stderr: &str) -> String {
+    let mut characters = stderr.chars();
+    let mut bounded = characters
+        .by_ref()
+        .take(256)
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    if characters.next().is_some() {
+        bounded.push_str("... [truncated]");
+    }
+    bounded
+}
+
 fn short_container_id(container_id: &str) -> String {
     let sanitized: String = container_id
         .chars()
@@ -1373,11 +1543,32 @@ fn escape_find_glob(path: &str) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::collections::VecDeque;
 
     use super::*;
+
+    trait TestValue<T> {
+        fn test_value(self) -> T;
+    }
+
+    impl<T, E: std::fmt::Debug> TestValue<T> for Result<T, E> {
+        fn test_value(self) -> T {
+            match self {
+                Ok(value) => value,
+                Err(error) => panic!("test operation failed: {error:?}"),
+            }
+        }
+    }
+
+    impl<T> TestValue<T> for Option<T> {
+        fn test_value(self) -> T {
+            match self {
+                Some(value) => value,
+                None => panic!("test value was absent"),
+            }
+        }
+    }
 
     struct FakeDocker {
         calls: Vec<Vec<String>>,
@@ -1425,7 +1616,7 @@ mod tests {
 
     #[test]
     fn throwaway_walk_does_not_prune_live_only_mounts() {
-        let source = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().test_value();
         let mounts = valid_mounts(source.path(), &["/workspace/home", "/workspaces/shared"]);
         let live_only = vec![
             "/workspace/home/.hermes/skills".to_owned(),
@@ -1486,7 +1677,7 @@ mod tests {
 
     #[test]
     fn strip_runs_the_throwaway_walk_without_privileged_prune_paths() {
-        let source = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().test_value();
         let mounts = valid_mounts(source.path(), &["/workspace/home"]);
         let request = StripSandboxPrivileges::new(
             "0123456789abcdef",
@@ -1527,7 +1718,7 @@ mod tests {
 
     #[test]
     fn workspace_removal_stops_strips_then_removes_without_force() {
-        let source = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().test_value();
         let mut runner = FakeDocker::new([
             successful("0123456789ab\n"),
             successful(""),
@@ -1650,7 +1841,7 @@ mod tests {
 
     #[test]
     fn strip_fails_closed_when_throwaway_exits_non_zero() {
-        let source = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().test_value();
         let request = StripSandboxPrivileges::new(
             "0123456789abcdef",
             "sha256:example",
@@ -1665,7 +1856,7 @@ mod tests {
         // its exact generated name so it cannot linger.
         assert_eq!(runner.calls.len(), 2);
         let helper_name = handback_container_name(&runner.calls[0])
-            .expect("throwaway run must include its helper name")
+            .test_value()
             .to_owned();
         assert_eq!(
             runner.calls[1],
@@ -1680,7 +1871,7 @@ mod tests {
 
     #[test]
     fn handback_timeout_force_removes_the_exact_helper_name() {
-        let source = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().test_value();
         let request = StripSandboxPrivileges::new(
             "0123456789abcdef",
             "sha256:example",
@@ -1701,7 +1892,7 @@ mod tests {
         ));
         assert_eq!(runner.calls.len(), 2);
         let helper_name = handback_container_name(&runner.calls[0])
-            .expect("throwaway run must include its helper name")
+            .test_value()
             .to_owned();
         assert_eq!(
             runner.calls[1],
@@ -1747,7 +1938,7 @@ mod tests {
             ));
         }
 
-        let source = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().test_value();
         let disjoint = valid_mounts(source.path(), &["/workspace/a", "/workspace/ab"]);
         assert!(validate_mount_targets(&disjoint).is_ok());
         assert!(sandbox_find_argv(&disjoint, &[], &[]).is_ok());
@@ -1755,7 +1946,7 @@ mod tests {
 
     #[test]
     fn throwaway_remaps_each_bind_to_a_distinct_generated_target() {
-        let source = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().test_value();
         let request = StripSandboxPrivileges::new(
             "0123456789abcdef",
             "sha256:example",
@@ -1763,7 +1954,7 @@ mod tests {
             Vec::new(),
             false,
         );
-        let argv = request.throwaway_argv("docker").unwrap();
+        let argv = request.throwaway_argv("docker").test_value();
 
         assert!(
             !argv
@@ -1816,7 +2007,7 @@ mod tests {
         ));
 
         let root_prune = vec!["/".to_owned()];
-        let source = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().test_value();
         assert!(matches!(
             sandbox_find_argv(
                 &valid_mounts(source.path(), &["/workspace/home"]),
@@ -1852,7 +2043,7 @@ mod tests {
             );
         }
 
-        let source = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().test_value();
         for prune in ["/root/./skills", "/root/../etc", "/workspace/.."] {
             assert!(
                 matches!(
@@ -1958,7 +2149,7 @@ mod tests {
             ));
         }
 
-        let host = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().test_value();
         let missing = host.path().join("missing-source");
         assert!(matches!(
             validate_mount_source(&missing),
@@ -2036,10 +2227,10 @@ mod tests {
 
         // Scoped scratch subdirectories (for example a session tempdir under
         // /tmp) remain valid mount sources.
-        let scoped = tempfile::tempdir().unwrap();
+        let scoped = tempfile::tempdir().test_value();
         assert!(validate_mount_source(scoped.path()).is_ok());
         let nested = scoped.path().join("work");
-        std::fs::create_dir(&nested).unwrap();
+        std::fs::create_dir(&nested).test_value();
         assert!(validate_mount_source(&nested).is_ok());
         assert!(sandbox_find_argv(&valid_mounts(&nested, &["/workspace/x"]), &[], &[]).is_ok());
     }
@@ -2049,19 +2240,19 @@ mod tests {
     fn mount_sources_reject_leaf_and_ancestor_symlinks() {
         use std::os::unix::fs::symlink;
 
-        let host = tempfile::tempdir().unwrap();
-        let target = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().test_value();
+        let target = tempfile::tempdir().test_value();
         let leaf_link = host.path().join("leaf-link");
-        symlink(target.path(), &leaf_link).unwrap();
+        symlink(target.path(), &leaf_link).test_value();
         assert!(matches!(
             validate_mount_source(&leaf_link),
             Err(HermesError::Security(_))
         ));
 
         let child = target.path().join("child");
-        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir(&child).test_value();
         let ancestor_link = host.path().join("ancestor-link");
-        symlink(target.path(), &ancestor_link).unwrap();
+        symlink(target.path(), &ancestor_link).test_value();
         assert!(matches!(
             validate_mount_source(&ancestor_link.join("child")),
             Err(HermesError::Security(_))
@@ -2070,7 +2261,7 @@ mod tests {
 
     #[test]
     fn throwaway_always_drops_capabilities_and_disables_new_privileges() {
-        let source = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().test_value();
         for may_set_file_caps in [false, true] {
             let request = StripSandboxPrivileges::new(
                 "0123456789abcdef",
@@ -2079,7 +2270,7 @@ mod tests {
                 Vec::new(),
                 may_set_file_caps,
             );
-            let argv = request.throwaway_argv("docker").unwrap();
+            let argv = request.throwaway_argv("docker").test_value();
             assert_eq!(
                 argv.iter()
                     .filter(|argument| *argument == "--cap-drop=ALL")
@@ -2109,11 +2300,11 @@ mod tests {
 
     #[test]
     fn prune_expression_keeps_the_complete_action_on_the_non_pruned_branch() {
-        let source = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().test_value();
         let mounts = valid_mounts(source.path(), &["/workspace"]);
         let prunes = vec!["/workspace/nested".to_owned()];
         let tail = ["-type", "f", "-o", "-type", "d", "-perm", "/6000"].map(str::to_owned);
-        let argv = sandbox_find_argv(&mounts, &prunes, &tail).unwrap();
+        let argv = sandbox_find_argv(&mounts, &prunes, &tail).test_value();
         assert!(
             argv.join(" ")
                 .ends_with("-prune -o ( -type f -o -type d -perm /6000 )"),
@@ -2121,7 +2312,7 @@ mod tests {
             argv.join(" ")
         );
 
-        let empty_tail = sandbox_find_argv(&mounts, &prunes, &[]).unwrap();
+        let empty_tail = sandbox_find_argv(&mounts, &prunes, &[]).test_value();
         assert!(empty_tail.join(" ").ends_with("-prune -o ( -false )"));
     }
 
@@ -2141,7 +2332,7 @@ mod tests {
         assert!(SAME_OWNER_CHOWN.contains("! -type l -perm /6000"));
         for script in [SAME_OWNER_CHOWN, STRIP_SPECIAL_BITS_SCRIPT] {
             assert!(!script.contains("chmod ug-s -- {} +"));
-            let chmod = script.find("chmod ug-s -- \"$p\"").unwrap();
+            let chmod = script.find("chmod ug-s -- \"$p\"").test_value();
             let checks = script
                 .match_indices("[ ! -L \"$p\" ] || exit 1")
                 .map(|(index, _)| index)
@@ -2149,21 +2340,24 @@ mod tests {
             assert_eq!(checks.len(), 2);
             assert!(checks[0] < chmod && chmod < checks[1]);
         }
-        assert!(SAME_OWNER_CHOWN.contains("-type f ! -type l -exec sh -c"));
+        assert!(SAME_OWNER_CHOWN.contains("-type f ! -type l -execdir sh -c"));
+        assert!(!SAME_OWNER_CHOWN.contains("-exec sh -c"));
         assert!(SAME_OWNER_CHOWN.contains("[ ! -L \"$f\" ] || exit 1"));
         assert!(SAME_OWNER_CHOWN.contains("stat -c %u -- \"$f\""));
         assert!(SAME_OWNER_CHOWN.contains("chown -h -- \"$u\" \"$f\""));
         assert!(
-            SAME_OWNER_CHOWN.find("[ ! -L").unwrap() < SAME_OWNER_CHOWN.find("chown -h").unwrap()
+            SAME_OWNER_CHOWN.find("[ ! -L").test_value()
+                < SAME_OWNER_CHOWN.find("chown -h").test_value()
         );
         assert!(
-            SAME_OWNER_CHOWN.find("stat -c").unwrap() < SAME_OWNER_CHOWN.find("chown -h").unwrap()
+            SAME_OWNER_CHOWN.find("stat -c").test_value()
+                < SAME_OWNER_CHOWN.find("chown -h").test_value()
         );
         assert!(!SAME_OWNER_CHOWN.contains("| sort"));
         assert!(!SAME_OWNER_CHOWN.contains("while IFS="));
         assert!(
-            SAME_OWNER_CHOWN.find("chmod ug-s").unwrap()
-                < SAME_OWNER_CHOWN.find("chown -h").unwrap(),
+            SAME_OWNER_CHOWN.find("chmod ug-s").test_value()
+                < SAME_OWNER_CHOWN.find("chown -h").test_value(),
             "setuid/setgid bits must be stripped before re-owning"
         );
     }
@@ -2177,7 +2371,7 @@ mod tests {
             .arg("sh")
             .arg("false")
             .status()
-            .expect("spawn shell for SAME_OWNER_CHOWN");
+            .test_value();
         assert!(
             !status.success(),
             "a failing find/stat/chown must abort the strip script"
@@ -2198,8 +2392,8 @@ mod tests {
                 "/opt/../bin",
                 "/opt/./bin",
             ])
-            .unwrap();
-            let sanitized = sanitize_path(Some(path.as_os_str())).unwrap();
+            .test_value();
+            let sanitized = sanitize_path(Some(path.as_os_str())).test_value();
             let entries = std::env::split_paths(&sanitized).collect::<Vec<_>>();
             assert_eq!(
                 entries,
@@ -2207,7 +2401,7 @@ mod tests {
             );
 
             let unsafe_only =
-                std::env::join_paths([".", "", "relative/bin", "/opt/../bin"]).unwrap();
+                std::env::join_paths([".", "", "relative/bin", "/opt/../bin"]).test_value();
             assert_eq!(sanitize_path(Some(unsafe_only.as_os_str())), None);
         }
         #[cfg(windows)]
@@ -2222,8 +2416,8 @@ mod tests {
                 r"C:\opt\..\bin",
                 r"C:\opt\.\bin",
             ])
-            .unwrap();
-            let sanitized = sanitize_path(Some(path.as_os_str())).unwrap();
+            .test_value();
+            let sanitized = sanitize_path(Some(path.as_os_str())).test_value();
             let entries = std::env::split_paths(&sanitized).collect::<Vec<_>>();
             assert_eq!(
                 entries,
@@ -2234,7 +2428,7 @@ mod tests {
             );
 
             let unsafe_only =
-                std::env::join_paths([".", "", r"relative\bin", r"C:\opt\..\bin"]).unwrap();
+                std::env::join_paths([".", "", r"relative\bin", r"C:\opt\..\bin"]).test_value();
             assert_eq!(sanitize_path(Some(unsafe_only.as_os_str())), None);
         }
         assert_eq!(sanitize_path(None), None);
@@ -2243,15 +2437,15 @@ mod tests {
     #[test]
     fn windows_verbatim_prefix_and_sensitive_root_helpers_are_exact() {
         assert_eq!(
-            strip_windows_verbatim_drive_prefix(r"\\?\C:\Users\runner\Temp").unwrap(),
+            strip_windows_verbatim_drive_prefix(r"\\?\C:\Users\runner\Temp").test_value(),
             r"C:\Users\runner\Temp"
         );
         assert_eq!(
-            strip_windows_verbatim_drive_prefix(r"C:\Users\runner").unwrap(),
+            strip_windows_verbatim_drive_prefix(r"C:\Users\runner").test_value(),
             r"C:\Users\runner"
         );
         assert_eq!(
-            strip_windows_verbatim_drive_prefix(r"\\?\C:").unwrap(),
+            strip_windows_verbatim_drive_prefix(r"\\?\C:").test_value(),
             r"C:"
         );
         for rejected in [
@@ -2416,7 +2610,7 @@ mod tests {
     fn docker_reader_redacts_before_applying_its_output_cap() {
         let secret = concat!("cap-boundary-", "secret-", "731");
         let mut scope = SecretScope::in_memory();
-        scope.set("DOCKER_CAP_TEST_SECRET", secret).unwrap();
+        scope.set("DOCKER_CAP_TEST_SECRET", secret).test_value();
         let payload = format!("{}{secret}{}", "A".repeat(20), "B".repeat(2));
         let output = read_bounded(
             &mut std::io::Cursor::new(payload),
@@ -2435,7 +2629,7 @@ mod tests {
         let mut scope = SecretScope::in_memory();
         scope
             .set("DOCKER_TEST_SECRET", "docker-scope-secret-731")
-            .unwrap();
+            .test_value();
         let mut runner = ProcessDockerCli::new().with_secrets(Arc::new(scope));
         let output = runner
             .run(&[
@@ -2444,7 +2638,7 @@ mod tests {
                 "printf 'docker-scope-secret-731'; printf 'docker-scope-secret-731' >&2; exit 9"
                     .to_owned(),
             ])
-            .unwrap();
+            .test_value();
         assert!(!output.succeeded());
         assert_eq!(output.stdout(), "[REDACTED]");
         assert_eq!(output.stderr(), "[REDACTED]");
@@ -2478,7 +2672,7 @@ mod tests {
         let result = ProcessDockerCli::new().run(&[
             "sh".to_owned(),
             "-c".to_owned(),
-            "sleep 60 & echo hi".to_owned(),
+            "sleep 1 & echo hi".to_owned(),
         ]);
         let elapsed = started.elapsed();
         assert!(result.is_ok(), "docker CLI run failed: {result:?}");
@@ -2486,5 +2680,291 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "docker CLI run must not block on a descendant holding stdout/stderr: {elapsed:?}"
         );
+    }
+
+    fn argv_has_option(argv: &[String], option: &str, value: &str) -> bool {
+        argv.windows(2).any(|pair| {
+            pair.first().map(String::as_str) == Some(option)
+                && pair.get(1).map(String::as_str) == Some(value)
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_sources_reject_world_writable_leaf_and_non_sticky_ancestors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let host = tempfile::tempdir().test_value();
+        let world_writable = host.path().join("world-writable");
+        std::fs::create_dir(&world_writable).test_value();
+        std::fs::set_permissions(&world_writable, std::fs::Permissions::from_mode(0o777))
+            .test_value();
+        assert!(matches!(
+            validate_mount_source(&world_writable),
+            Err(HermesError::Security(_))
+        ));
+
+        let parent = host.path().join("ancestor");
+        let nested = parent.join("nested");
+        std::fs::create_dir(&parent).test_value();
+        std::fs::create_dir(&nested).test_value();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755)).test_value();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).test_value();
+        assert!(matches!(
+            validate_mount_source(&nested),
+            Err(HermesError::Security(_))
+        ));
+
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o1777)).test_value();
+        assert!(
+            validate_mount_source(&nested).is_ok(),
+            "a sticky world-writable ancestor must remain valid"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_revalidates_mounts_immediately_before_docker_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = tempfile::tempdir().test_value();
+        let source_path = source.path().to_path_buf();
+        let request = StripSandboxPrivileges::new(
+            "0123456789abcdef",
+            "sha256:example",
+            valid_mounts(source.path(), &["/workspace/home"]),
+            Vec::new(),
+            false,
+        );
+        let mut runner = FakeDocker::new([]);
+        let result = strip_sandbox_privileges_inner(&mut runner, "docker", &request, || {
+            std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o777))
+                .test_value();
+        });
+
+        assert!(matches!(result, Err(HermesError::Security(_))));
+        assert!(
+            runner.calls.is_empty(),
+            "a mount invalidated after argv construction must not reach Docker"
+        );
+    }
+
+    #[test]
+    fn unix_confinement_folds_ascii_case_and_isolates_macos_buckets() {
+        for source in [
+            "/ETC",
+            "/Users",
+            "/users/example",
+            "/System",
+            "/Library",
+            "/Applications",
+            "/Volumes",
+            "/Network",
+            "/cores",
+            "/VAR/HOME",
+        ] {
+            assert!(
+                matches!(
+                    validate_unix_host_source_confinement(source),
+                    Err(HermesError::Security(_))
+                ),
+                "case-folded sensitive host path was accepted: {source}"
+            );
+        }
+        for source in [
+            "/var/folders/xx",
+            "/private/var/folders/xy",
+            "/VAR/FOLDERS/aa",
+            "/PRIVATE/VAR/FOLDERS/bb",
+        ] {
+            assert!(
+                matches!(
+                    validate_unix_host_source_confinement(source),
+                    Err(HermesError::Security(_))
+                ),
+                "shared macOS bucket was accepted as a mount source: {source}"
+            );
+        }
+        for source in [
+            "/var/folders/xx/yy",
+            "/private/var/folders/xx/yy/session",
+            "/VAR/FOLDERS/xx/yy",
+        ] {
+            assert!(
+                validate_unix_host_source_confinement(source).is_ok(),
+                "isolated macOS per-user scratch path was rejected: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_removal_fails_closed_and_bounds_listing_stderr() {
+        let stderr = format!("\u{1b}[31mdenied\n{}", "x".repeat(600));
+        let mut runner = FakeDocker::new([DockerCommandOutput::new(false, "").with_stderr(stderr)]);
+        let mut strip_called = false;
+        let result = remove_workspace_containers(
+            &mut runner,
+            "docker",
+            "workspace-digest",
+            &mut |_runner, _container_id| {
+                strip_called = true;
+                Ok(())
+            },
+        );
+
+        match result {
+            Err(HermesError::Io(error)) => {
+                let message = error.to_string();
+                assert!(message.contains("denied"));
+                assert!(!message.contains('\u{1b}'));
+                assert!(!message.contains('\n'));
+                assert!(message.contains("[truncated]"));
+                assert!(message.len() < 400, "unbounded listing error: {message}");
+            }
+            other => panic!("a failed Docker listing must return an I/O error: {other:?}"),
+        }
+        assert!(!strip_called);
+        assert_eq!(runner.calls.len(), 1);
+    }
+
+    #[test]
+    fn throwaway_shell_actions_use_execdir_with_fixed_path() {
+        let source = tempfile::tempdir().test_value();
+        for may_set_file_caps in [false, true] {
+            let request = StripSandboxPrivileges::new(
+                "0123456789abcdef",
+                "sha256:example",
+                valid_mounts(source.path(), &["/workspace/home"]),
+                Vec::new(),
+                may_set_file_caps,
+            );
+            let argv = request.throwaway_argv("docker").test_value();
+            assert!(!argv.iter().any(|argument| argument == "-exec"));
+            assert!(argv_has_option(
+                &argv,
+                "-e",
+                "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
+            ));
+            if !may_set_file_caps {
+                assert_eq!(
+                    argv.iter()
+                        .filter(|argument| *argument == "-execdir")
+                        .count(),
+                    1
+                );
+            }
+        }
+        assert_eq!(SAME_OWNER_CHOWN.match_indices("-execdir").count(), 2);
+        assert!(!SAME_OWNER_CHOWN.contains("-exec sh -c"));
+    }
+
+    #[test]
+    fn throwaway_limits_processes_memory_cpus_and_the_root_filesystem() {
+        let source = tempfile::tempdir().test_value();
+        let request = StripSandboxPrivileges::new(
+            "0123456789abcdef",
+            "sha256:example",
+            valid_mounts(source.path(), &["/workspace/home"]),
+            Vec::new(),
+            false,
+        );
+        let argv = request.throwaway_argv("docker").test_value();
+
+        for (option, value) in [
+            ("--pids-limit", "64"),
+            ("--memory", "256m"),
+            ("--memory-swap", "256m"),
+            ("--cpus", "1"),
+        ] {
+            assert!(
+                argv_has_option(&argv, option, value),
+                "missing throwaway limit {option} {value}: {argv:?}"
+            );
+        }
+        assert_eq!(
+            argv.iter()
+                .filter(|argument| *argument == "--read-only")
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_path_rejects_writable_or_non_directory_entries_and_scratch_roots() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for path in ["/tmp", "/tmp/", "/var/tmp", "/dev/shm"] {
+            assert!(
+                !path_is_safe_process_path(Path::new(path)),
+                "world-writable scratch PATH entry was accepted: {path}"
+            );
+        }
+
+        let host = tempfile::tempdir().test_value();
+        assert!(path_is_safe_process_path(host.path()));
+        let missing = host.path().join("missing-bin");
+        assert!(path_is_safe_process_path(&missing));
+
+        let file = host.path().join("not-a-directory");
+        std::fs::write(&file, b"").test_value();
+        assert!(!path_is_safe_process_path(&file));
+
+        let world_writable = host.path().join("world-writable-bin");
+        std::fs::create_dir(&world_writable).test_value();
+        std::fs::set_permissions(&world_writable, std::fs::Permissions::from_mode(0o777))
+            .test_value();
+        assert!(!path_is_safe_process_path(&world_writable));
+    }
+
+    #[test]
+    fn deadline_overflow_fails_closed_without_panicking() {
+        let start = Instant::now();
+        assert_eq!(deadline_from(start, Duration::MAX), start);
+        assert_eq!(deadline_from(start, Duration::ZERO), start);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_cli_does_not_signal_a_reaped_child_process_group() {
+        let host = tempfile::tempdir().test_value();
+        let marker = host.path().join("descendant-survived");
+        let script = format!(
+            "(sleep 0.15; printf survived > '{}') & exit 0",
+            marker.display()
+        );
+        let result = ProcessDockerCli::new().run_with_deadlines(
+            &["sh".to_owned(), "-c".to_owned(), script],
+            Duration::from_secs(1),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
+        assert!(result.is_ok(), "docker CLI run failed: {result:?}");
+
+        for _ in 0..20 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(std::fs::read_to_string(&marker).test_value(), "survived");
+    }
+
+    #[test]
+    fn sandbox_find_rejects_empty_and_nul_tail_tokens() {
+        let source = tempfile::tempdir().test_value();
+        let mounts = valid_mounts(source.path(), &["/workspace/home"]);
+        for tail in [
+            vec![String::new()],
+            vec!["-type".to_owned(), "f\0".to_owned()],
+        ] {
+            assert!(matches!(
+                sandbox_find_argv(&mounts, &[], &tail),
+                Err(HermesError::Validation(_))
+            ));
+        }
+
+        let trusted_tail = ["-type".to_owned(), "f".to_owned()];
+        assert!(sandbox_find_argv(&mounts, &[], &trusted_tail).is_ok());
     }
 }

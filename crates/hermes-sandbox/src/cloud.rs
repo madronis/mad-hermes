@@ -274,19 +274,19 @@ impl SandboxSlot {
 
     /// Take the active sandbox for destruction, marking the slot `Destroying`.
     ///
-    /// Returns `None` (without touching the state) when no sandbox is active.
+    /// Returns `Ok(None)` (without touching the state) when no sandbox is active.
     /// Dropping the returned guard without calling [`DestroyGuard::finish`]
-    /// restores the slot to `Active`.
-    fn take_active(&self) -> Option<DestroyGuard<'_>> {
-        let mut state = self.lock().ok()?;
+    /// restores the slot to `Active`. A poisoned state lock is an error.
+    fn take_active(&self) -> HermesResult<Option<DestroyGuard<'_>>> {
+        let mut state = self.lock()?;
         match std::mem::replace(&mut *state, SandboxState::Destroying) {
-            SandboxState::Active(id) => Some(DestroyGuard {
+            SandboxState::Active(id) => Ok(Some(DestroyGuard {
                 slot: self,
                 sandbox_id: Some(id),
-            }),
+            })),
             other => {
                 *state = other;
-                None
+                Ok(None)
             }
         }
     }
@@ -370,7 +370,7 @@ impl ModalConfig {
         self
     }
 
-    /// Authenticate with a Modal key id/secret pair.
+    /// Authenticate with a Modal key id/secret pair, clearing any bearer token.
     #[must_use]
     pub fn with_modal_keys(
         mut self,
@@ -379,13 +379,16 @@ impl ModalConfig {
     ) -> Self {
         self.token_id = Some(token_id.into());
         self.token_secret = Some(token_secret.into());
+        self.bearer_token = None;
         self
     }
 
-    /// Authenticate with a bearer token instead of a key pair.
+    /// Authenticate with a bearer token instead of a key pair, clearing any key pair.
     #[must_use]
     pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
         self.bearer_token = Some(token.into());
+        self.token_id = None;
+        self.token_secret = None;
         self
     }
 
@@ -404,9 +407,12 @@ impl ModalConfig {
     }
 
     /// Build the authentication headers, refusing configurations without
-    /// credentials.
+    /// credentials. A complete manually populated key pair takes precedence
+    /// over a bearer token; builder methods keep the modes mutually exclusive.
     fn auth_headers(&self) -> HermesResult<HeaderMap> {
         if let (Some(token_id), Some(token_secret)) = (&self.token_id, &self.token_secret) {
+            let token_id = non_empty_trimmed(token_id, "modal token id")?;
+            let token_secret = non_empty_trimmed(token_secret, "modal token secret")?;
             let mut headers = HeaderMap::new();
             insert_header(&mut headers, "modal-key-id", token_id)?;
             insert_header(&mut headers, "modal-key-secret", token_secret)?;
@@ -416,7 +422,7 @@ impl ModalConfig {
                 "modal backend requires both a token id and a token secret".to_owned(),
             ))
         } else if let Some(token) = &self.bearer_token {
-            bearer_headers(token)
+            bearer_headers(non_empty_trimmed(token, "modal bearer token")?)
         } else {
             Err(HermesError::Validation(
                 "modal backend requires credentials: configure a token id/secret pair or a bearer token"
@@ -442,7 +448,7 @@ impl ModalConfig {
 impl fmt::Debug for ModalConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModalConfig")
-            .field("api_base_url", &self.api_base_url)
+            .field("api_base_url", &RedactedUrlDebug(&self.api_base_url))
             .field("workspace", &self.workspace)
             .field("app_name", &self.app_name)
             .field("image", &self.image)
@@ -685,7 +691,7 @@ impl DaytonaConfig {
                 "daytona backend requires a bearer token".to_owned(),
             ));
         };
-        bearer_headers(token)
+        bearer_headers(non_empty_trimmed(token, "daytona bearer token")?)
     }
 
     /// In-memory redaction scope covering the configured credential.
@@ -701,7 +707,7 @@ impl DaytonaConfig {
 impl fmt::Debug for DaytonaConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaytonaConfig")
-            .field("api_base_url", &self.api_base_url)
+            .field("api_base_url", &RedactedUrlDebug(&self.api_base_url))
             .field("sandbox_id", &self.sandbox_id)
             .field("timeout_secs", &self.timeout_secs)
             .field("bearer_token", &RedactedDebug(&self.bearer_token))
@@ -967,7 +973,7 @@ impl VercelSandboxConfig {
                 "vercel sandbox backend requires a bearer token".to_owned(),
             ));
         };
-        bearer_headers(token)
+        bearer_headers(non_empty_trimmed(token, "vercel sandbox bearer token")?)
     }
 
     /// In-memory redaction scope covering the configured credential.
@@ -983,7 +989,7 @@ impl VercelSandboxConfig {
 impl fmt::Debug for VercelSandboxConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("VercelSandboxConfig")
-            .field("api_base_url", &self.api_base_url)
+            .field("api_base_url", &RedactedUrlDebug(&self.api_base_url))
             .field("project_id", &self.project_id)
             .field("team_id", &self.team_id)
             .field("runtime", &self.runtime)
@@ -1282,8 +1288,8 @@ fn build_credential_scope(
 ) -> HermesResult<SecretScope> {
     let mut scope = SecretScope::in_memory();
     for &(key, value) in credentials {
-        if let Some(value) = value.filter(|value| !value.is_empty()) {
-            scope.set(key, value)?;
+        if let Some(value) = value {
+            scope.set(key, non_empty_trimmed(value, key)?)?;
         }
     }
     Ok(scope)
@@ -1342,7 +1348,7 @@ async fn destroy_sandbox_on_cloud(
     credentials: &SecretScope,
     timeout_secs: u64,
 ) -> HermesResult<bool> {
-    let Some(guard) = slot.take_active() else {
+    let Some(guard) = slot.take_active()? else {
         return Ok(false);
     };
     let sandbox_id = guard.sandbox_id();
@@ -1702,6 +1708,35 @@ fn validate_timeout(backend: &str, timeout_secs: u64) -> HermesResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Render a trimmed credential, rejecting empty and whitespace-only values.
+fn non_empty_trimmed<'a>(value: &'a str, label: &str) -> HermesResult<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Err(HermesError::Validation(format!(
+            "{label} must not be empty or whitespace-only"
+        )))
+    } else {
+        Ok(trimmed)
+    }
+}
+
+/// Render a URL without exposing userinfo, including malformed credential-like URLs.
+struct RedactedUrlDebug<'a>(&'a str);
+
+impl fmt::Debug for RedactedUrlDebug<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let should_redact = self.0.contains('@')
+            || Url::parse(self.0).is_ok_and(|url| {
+                !url.username().is_empty() || url.password().is_some() || url.cannot_be_a_base()
+            });
+        if should_redact {
+            fmt::Debug::fmt(REDACTED, f)
+        } else {
+            fmt::Debug::fmt(self.0, f)
+        }
+    }
 }
 
 /// Render an optional credential as `Some("[REDACTED]")` or `None` in Debug
@@ -2470,6 +2505,116 @@ mod tests {
     }
 
     #[test]
+    fn debug_redacts_url_userinfo_for_valid_and_malformed_urls() {
+        for raw_url in [
+            "https://url-user:url-password@example.com/base",
+            "https://:url-password@example.com/base",
+            "https://url-user:url-password@[::1",
+            "not a URL containing url-user:url-password@example.com",
+            "://url-user:url-password@example.com",
+            "user:pass@example.com",
+            "https://proxy.example.com/https://user:pass@api.modal.com",
+        ] {
+            let modal = format!("{:?}", ModalConfig::new(raw_url, "ws", "app"));
+            let daytona = format!("{:?}", DaytonaConfig::new(raw_url, "sandbox"));
+            let vercel = format!("{:?}", VercelSandboxConfig::new(raw_url, "project", "team"));
+            for rendered in [modal, daytona, vercel] {
+                assert!(!rendered.contains("user"), "{rendered}");
+                assert!(!rendered.contains("pass"), "{rendered}");
+                assert!(rendered.contains("[REDACTED]"), "{rendered}");
+            }
+        }
+
+        let plain = "https://api.modal.com";
+        assert_eq!(
+            format!("{:?}", RedactedUrlDebug(plain)),
+            format!("{plain:?}")
+        );
+    }
+
+    #[test]
+    fn blank_credentials_fail_closed_in_headers_and_scopes() {
+        for blank in ["", " \t\r\n"] {
+            let modal_configs = [
+                ModalConfig::new("https://api.modal.com", "ws", "app")
+                    .with_modal_keys(blank, "modal-secret"),
+                ModalConfig::new("https://api.modal.com", "ws", "app")
+                    .with_modal_keys("modal-id", blank),
+                ModalConfig::new("https://api.modal.com", "ws", "app").with_bearer_token(blank),
+            ];
+            for config in modal_configs {
+                assert!(matches!(
+                    config.auth_headers(),
+                    Err(HermesError::Validation(_))
+                ));
+                assert!(matches!(
+                    config.credential_scope(),
+                    Err(HermesError::Validation(_))
+                ));
+            }
+
+            let daytona = DaytonaConfig::new("https://api.daytona.example", "sandbox")
+                .with_bearer_token(blank);
+            assert!(matches!(
+                daytona.auth_headers(),
+                Err(HermesError::Validation(_))
+            ));
+            assert!(matches!(
+                daytona.credential_scope(),
+                Err(HermesError::Validation(_))
+            ));
+
+            let vercel = VercelSandboxConfig::new("https://api.vercel.example", "project", "team")
+                .with_bearer_token(blank);
+            assert!(matches!(
+                vercel.auth_headers(),
+                Err(HermesError::Validation(_))
+            ));
+            assert!(matches!(
+                vercel.credential_scope(),
+                Err(HermesError::Validation(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn modal_auth_builders_clear_competing_fields() {
+        let bearer = ModalConfig::new("https://api.modal.com", "ws", "app")
+            .with_modal_keys("modal-id", "modal-secret")
+            .with_bearer_token("modal-bearer");
+        assert_eq!(bearer.token_id, None);
+        assert_eq!(bearer.token_secret, None);
+        let headers = bearer.auth_headers().unwrap();
+        assert_eq!(
+            headers
+                .get(AUTHORIZATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer modal-bearer")
+        );
+        assert!(headers.get("modal-key-id").is_none());
+        assert!(headers.get("modal-key-secret").is_none());
+
+        let keys = ModalConfig::new("https://api.modal.com", "ws", "app")
+            .with_bearer_token("modal-bearer")
+            .with_modal_keys("modal-id", "modal-secret");
+        assert_eq!(keys.bearer_token, None);
+        let headers = keys.auth_headers().unwrap();
+        assert!(headers.get(AUTHORIZATION).is_none());
+        assert_eq!(
+            headers
+                .get("modal-key-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("modal-id")
+        );
+        assert_eq!(
+            headers
+                .get("modal-key-secret")
+                .and_then(|value| value.to_str().ok()),
+            Some("modal-secret")
+        );
+    }
+
+    #[test]
     fn ssrf_refuses_private_and_metadata_targets() {
         for base in [
             "http://127.0.0.1:9911",
@@ -2750,24 +2895,43 @@ mod tests {
         let slot = SandboxSlot::default();
         let guard = slot.reserve().unwrap();
         assert!(slot.reserve().is_err());
-        assert!(slot.take_active().is_none());
+        assert!(slot.take_active().unwrap().is_none());
         drop(guard);
 
         let guard = slot.reserve().unwrap();
         guard.commit("sb-42".to_owned());
         assert_eq!(slot.active_id(), Some("sb-42".to_owned()));
 
-        let destroy_guard = slot.take_active().unwrap();
+        let destroy_guard = slot.take_active().unwrap().unwrap();
         assert_eq!(destroy_guard.sandbox_id(), "sb-42");
         assert_eq!(slot.active_id(), None);
         assert!(slot.reserve().is_err());
         drop(destroy_guard);
 
         assert_eq!(slot.active_id(), Some("sb-42".to_owned()));
-        let destroy_guard = slot.take_active().unwrap();
+        let destroy_guard = slot.take_active().unwrap().unwrap();
         destroy_guard.finish();
         assert_eq!(slot.active_id(), None);
         assert!(slot.reserve().is_ok());
+    }
+
+    #[tokio::test]
+    async fn destroy_sandbox_propagates_poisoned_state_lock() {
+        let terminal = ModalTerminal::new(
+            ModalConfig::new("https://api.modal.com", "ws", "app").with_bearer_token("t"),
+        )
+        .unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = terminal.sandbox.state.lock().unwrap();
+            panic!("intentionally poison sandbox state lock");
+        }));
+        assert!(poisoned.is_err());
+
+        let error = terminal.destroy_sandbox().await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Tool(message) if message.contains("state lock poisoned")),
+            "{error}"
+        );
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ pub mod plugin_hooks;
 pub mod plugin_running_guard;
 pub mod plugin_sdk;
 pub mod plugin_sdk_config_services;
+pub mod plugin_sdk_core_parity;
 pub mod plugin_sdk_delivery;
 pub mod plugins;
 pub mod secret_store;

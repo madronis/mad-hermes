@@ -302,13 +302,24 @@ fn parse_marker(
     })
 }
 
-/// Read and parse one marker file, recording a fail-closed issue when it cannot be verified.
+/// Read and parse one marker file once, recording a fail-closed issue when it cannot be verified.
+///
+/// Only the parent directory of the deduplication key is resolved: the leaf name stays as
+/// written so a symlink marker has its own key and the regular-file reader still rejects it.
 fn read_marker(
     profile: &str,
     path: PathBuf,
     markers: &mut Vec<ProfileRunningMarker>,
     issues: &mut Vec<MarkerScanIssue>,
+    scanned_paths: &mut BTreeSet<PathBuf>,
 ) {
+    let key = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolve_best_effort(parent).join(name),
+        _ => path.clone(),
+    };
+    if !scanned_paths.insert(key) {
+        return;
+    }
     match read_file_bounded(&path, MAX_MARKER_BYTES, "profile marker") {
         Ok(bytes) => match parse_marker(profile, path, &bytes) {
             Ok(marker) => markers.push(marker),
@@ -344,9 +355,16 @@ pub fn scan_root_markers(root: &Path) -> MarkerScan {
         markers: Vec::new(),
         issues: listing.issues,
     };
+    let mut scanned_paths = BTreeSet::new();
     for profile in listing.names {
         let path = marker_folder(root).join(format!("{profile}{MARKER_SUFFIX}"));
-        read_marker(&profile, path, &mut scan.markers, &mut scan.issues);
+        read_marker(
+            &profile,
+            path,
+            &mut scan.markers,
+            &mut scan.issues,
+            &mut scanned_paths,
+        );
     }
     scan.markers.sort_by(|a, b| a.profile.cmp(&b.profile));
     scan
@@ -439,12 +457,15 @@ pub fn scan_profile_markers(home: &Path, whole_root: bool) -> MarkerScan {
     let target = DirectoryIdentity::of(home);
     let whole_root_asked = whole_root || readings.iter().any(|(own, _root)| own == DEFAULT_PROFILE);
     let mut roots: Vec<PathBuf> = Vec::new();
+    let mut root_identities = BTreeSet::new();
     for (_profile, reading_root) in &readings {
-        if !roots.contains(reading_root) {
+        if root_identities.insert(resolve_best_effort(reading_root)) {
             roots.push(reading_root.clone());
         }
     }
     let mut scan = MarkerScan::default();
+    let mut scanned_folders = BTreeSet::new();
+    let mut scanned_paths = BTreeSet::new();
     let mut budget_exhausted = false;
     let mut budget = if whole_root_asked {
         MAX_PROFILES_SCANNED
@@ -455,12 +476,17 @@ pub fn scan_profile_markers(home: &Path, whole_root: bool) -> MarkerScan {
         if whole_root_asked {
             budget = MAX_PROFILES_SCANNED;
         }
+        let first_folder_scan = scanned_folders.insert(resolve_best_effort(&marker_folder(root)));
+        let root_identity = resolve_best_effort(root);
         let listing = list_marker_folder(root);
-        scan.issues.extend(listing.issues);
+        if first_folder_scan {
+            scan.issues.extend(listing.issues);
+        }
         for profile in listing.names {
             let asked = whole_root_asked
                 || readings.iter().any(|(own, reading_root)| {
-                    own.eq_ignore_ascii_case(&profile) && reading_root == root
+                    own.eq_ignore_ascii_case(&profile)
+                        && resolve_best_effort(reading_root) == root_identity
                 })
                 || target.as_ref().is_some_and(|target| {
                     let other = profile_home(root, &profile);
@@ -481,7 +507,13 @@ pub fn scan_profile_markers(home: &Path, whole_root: bool) -> MarkerScan {
             }
             budget -= 1;
             let path = marker_folder(root).join(format!("{profile}{MARKER_SUFFIX}"));
-            read_marker(&profile, path, &mut scan.markers, &mut scan.issues);
+            read_marker(
+                &profile,
+                path,
+                &mut scan.markers,
+                &mut scan.issues,
+                &mut scanned_paths,
+            );
         }
     }
     scan.markers.sort_by(|a, b| a.profile.cmp(&b.profile));
@@ -939,9 +971,31 @@ pub struct RemovalTarget {
     pub path: PathBuf,
 }
 
-/// Resolve `path` when it exists, else keep it as written.
+/// Collapse `.` and `..` components without touching the filesystem.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized
+                    .file_name()
+                    .is_some_and(|name| name != std::ffi::OsStr::new(".."))
+                {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Resolve `path` when it exists, else normalize its components lexically.
 fn resolve_best_effort(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path))
 }
 
 /// Whether deleting the tree at `removal` takes the plugin found at `found` away.
@@ -1056,6 +1110,18 @@ fn resolve_directory_link(link: &Path) -> HermesResult<LinkResolution> {
     Ok(LinkResolution::LeadsToDirectory)
 }
 
+/// The platform-independent plugin key for a path relative to the plugins root.
+fn relative_plugin_key(relative: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
 /// Every plugin directory beneath `plugins_root`, by every spelling that reaches one.
 ///
 /// The walk follows directory symlinks (so a link into a category, and a category holding a
@@ -1080,9 +1146,9 @@ fn collect_plugin_places(plugins_root: &Path) -> HermesResult<BTreeMap<String, P
         let depth = relative.components().count();
         if depth >= 1
             && has_manifest_file(&dir)?
-            && let Some(key) = relative.to_str()
+            && let Some(key) = relative_plugin_key(relative)
         {
-            places.insert(key.to_owned(), dir.clone());
+            places.insert(key, dir.clone());
         }
         if let Some(identity) = DirectoryIdentity::of(&dir) {
             let count = visits.entry(identity).or_insert(0);
@@ -2113,6 +2179,82 @@ mod tests {
     }
 
     #[test]
+    fn aliased_marker_roots_scan_each_marker_only_once() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        seed_profile(root, "work");
+        seed_profile(root, "dev");
+        write_marker(root, "work", "openshell");
+        write_raw_marker(root, "dev", "{not json");
+        fs::create_dir_all(root.join("subdir")).unwrap();
+
+        for aliased_home in [root.join("."), root.join("subdir").join("..")] {
+            let scan = scan_profile_markers(&aliased_home, true);
+            assert_eq!(
+                scan.markers.len(),
+                1,
+                "{}: {scan:?}",
+                aliased_home.display()
+            );
+            assert_eq!(scan.issues.len(), 1, "{}: {scan:?}", aliased_home.display());
+            assert_eq!(
+                scan.issues.first().map(|issue| issue.kind),
+                Some(MarkerIssueKind::MarkerMalformed)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_leaf_marker_fails_closed_without_hiding_the_regular_marker() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_marker(root, "a", "openshell");
+        let linked = marker_folder(root).join(format!("z{MARKER_SUFFIX}"));
+        std::os::unix::fs::symlink(format!("a{MARKER_SUFFIX}"), &linked).unwrap();
+
+        let scan = scan_root_markers(root);
+        assert_eq!(scan.markers.len(), 1, "{scan:?}");
+        assert_eq!(scan.markers[0].profile, "a");
+        assert_eq!(scan.issues.len(), 1, "{scan:?}");
+        assert_eq!(scan.issues[0].kind, MarkerIssueKind::MarkerUnreadable);
+        assert_eq!(scan.issues[0].path, linked);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_marker_folder_still_checks_each_roots_asked_profiles() {
+        let dir = tempdir().unwrap();
+        let root_a = dir.path().join("A");
+        let root_b = dir.path().join("B");
+        let work = seed_profile(&root_b, "work");
+        let alias = root_a.join(PROFILES_DIR_NAME).join("alias");
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&work, &alias).unwrap();
+        write_marker(&root_b, "work", "openshell");
+        std::os::unix::fs::symlink(marker_folder(&root_b), marker_folder(&root_a)).unwrap();
+
+        let scan = scan_profile_markers(&alias, false);
+        assert!(scan.issues.is_empty(), "{scan:?}");
+        assert_eq!(scan.markers.len(), 1, "{scan:?}");
+        assert_eq!(scan.markers[0].profile, "work");
+
+        let mut identities = PluginIdentitySet::new();
+        identities.insert("openshell");
+        let outcome = PluginRunningGuard::new().check_disable_with_identities(
+            "openshell",
+            &alias,
+            &identities,
+            false,
+        );
+        let GuardOutcome::Refused(refusal) = outcome else {
+            panic!("expected a refusal, got {outcome:?}");
+        };
+        assert_eq!(refusal.affected_profiles, vec!["work".to_owned()]);
+        assert!(refusal.issues.is_empty(), "{refusal:?}");
+    }
+
+    #[test]
     fn a_corrupt_marker_over_the_home_fails_closed_unless_forced() {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -2764,6 +2906,21 @@ mod tests {
     }
 
     // ── Safe cleanup retention ─────────────────────────────────────────────────────
+
+    #[test]
+    fn relative_plugin_keys_use_forward_slashes_on_every_platform() {
+        let native = Path::new("cat").join("zzshared");
+        assert_eq!(
+            relative_plugin_key(&native).as_deref(),
+            Some("cat/zzshared")
+        );
+
+        #[cfg(windows)]
+        assert_eq!(
+            relative_plugin_key(Path::new(r"cat\zzshared")).as_deref(),
+            Some("cat/zzshared")
+        );
+    }
 
     #[test]
     fn cleanup_forgets_the_removed_key_and_preserves_a_surviving_shared_name() {
