@@ -182,7 +182,7 @@ for record in listing.split(b"\0"):
         continue
     try:
         metadata, path = record.split(b"\t", 1)
-        mode, object_type, object_sha, size = metadata.split(b" ")
+        mode, object_type, object_sha, size = metadata.split()
     except ValueError:
         fail("git ls-tree returned a malformed record")
     if object_type != b"blob":
