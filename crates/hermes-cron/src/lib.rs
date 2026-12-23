@@ -8,6 +8,8 @@ pub mod expr;
 pub mod external;
 pub mod natural;
 pub mod scheduler;
+pub mod session_notes;
+pub mod store;
 
 pub use delivery::{
     DEFAULT_MAX_ATTEMPTS, DeliveryFuture, DeliveryItem, DeliveryOutcome, DeliveryQueue,

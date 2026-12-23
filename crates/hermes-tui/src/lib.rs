@@ -11,6 +11,7 @@ pub mod markdown;
 pub mod reasoning;
 pub mod render;
 pub mod runner;
+pub mod schedule_card;
 pub mod state;
 pub mod theme;
 pub mod widgets;
