@@ -1,10 +1,17 @@
-//! Redacted JSON trajectory persistence.
+//! Redacted JSONL trajectory persistence.
+//!
+//! A session is stored under [`TrajectoryWriter::path_for`], a name derived from
+//! the SHA-256 digest of the complete session identifier so no secret-bearing id
+//! reaches the filesystem. An earlier release stored the sanitized identifier
+//! instead (`trajectory-<sanitized-session-id>.json`); those files are still read
+//! and are migrated onto the digest name the first time a session is written, so
+//! an upgrade loses no historical turn and leaves no secret-bearing name behind.
 
 #![forbid(unsafe_code)]
 
 use std::fs::OpenOptions;
 use std::io::{BufRead as _, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use hermes_core::{
     HermesError, HermesResult, Message, Role, SecretScope, SessionId, TokenUsage,
@@ -29,11 +36,11 @@ pub const ATIF_SCHEMA_VERSION: &str = "1.0";
 /// Maximum serialized byte size of one trajectory JSON record (4 MiB).
 const MAX_TRAJECTORY_BYTES: usize = MAX_TRAJECTORY_LINE_BYTES;
 
-/// Maximum byte length of a sanitized session-ID filename component.
+/// Maximum byte length of a HEAD-era sanitized session-ID filename component.
 ///
-/// Leaving room for `trajectory-` (11), `.json.tmp.` (10), and a UUID v4 (36)
-/// keeps every filename at most 185 bytes, safely below the 255-byte `NAME_MAX`.
-const MAX_COMPONENT_BYTES: usize = 128;
+/// The legacy naming scheme capped this at 128 bytes and appended a digest
+/// suffix when truncating, so the exact value is required to find old files.
+const LEGACY_MAX_COMPONENT_BYTES: usize = 128;
 
 /// One redacted trajectory turn ready for persistence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,11 +151,28 @@ impl TrajectoryReader {
         let mut turns = Vec::new();
         let mut total_read: usize = 0;
         let mut line_no: usize = 0;
+        // A complete line is at most the content limit plus a `\r\n` terminator.
+        // Reading that window (never more) keeps the reused buffer bounded; a
+        // full window without a newline is either overlong or budget-limited,
+        // which the checks below distinguish.
+        let max_line_window = MAX_TRAJECTORY_LINE_BYTES.saturating_add(2);
         loop {
             let remaining = max_bytes.saturating_sub(total_read);
-            // At most `MAX_TRAJECTORY_LINE_BYTES + 1` bytes per read, so the
-            // reused buffer allocation stays bounded across every line.
-            let line_cap = remaining.min(MAX_TRAJECTORY_LINE_BYTES).saturating_add(1);
+            if remaining == 0 {
+                let mut probe = [0_u8; 1];
+                match reader.read(&mut probe) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        return Err(HermesError::Validation(format!(
+                            "trajectory file exceeds maximum size of {max_bytes} bytes"
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(sanitize_io_error("read trajectory file", error.kind()));
+                    }
+                }
+            }
+            let line_cap = remaining.min(max_line_window);
             let take_limit = u64::try_from(line_cap).unwrap_or(u64::MAX);
             buf.clear();
             let read = reader
@@ -166,13 +190,34 @@ impl TrajectoryReader {
                     "trajectory file exceeds maximum size of {max_bytes} bytes"
                 )));
             }
-            if buf.len() > MAX_TRAJECTORY_LINE_BYTES {
+            let terminated = buf.last() == Some(&b'\n');
+            let content = strip_line_terminator(&buf);
+            // The terminator is framing, not payload: a maximum-size record is
+            // accepted with either `\n` or `\r\n`.
+            if content.len() > MAX_TRAJECTORY_LINE_BYTES {
                 return Err(HermesError::Validation(format!(
                     "trajectory line {line_no} exceeds maximum size of \
                      {MAX_TRAJECTORY_LINE_BYTES} bytes"
                 )));
             }
-            let Ok(line) = std::str::from_utf8(&buf) else {
+            if !terminated && read == line_cap {
+                // The window was budget-limited (an overlong line is rejected
+                // by the content check above). Probe for one byte so a file that
+                // grew past the budget is refused instead of silently truncated.
+                let mut probe = [0_u8; 1];
+                match reader.read(&mut probe) {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        return Err(HermesError::Validation(format!(
+                            "trajectory file exceeds maximum size of {max_bytes} bytes"
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(sanitize_io_error("read trajectory file", error.kind()));
+                    }
+                }
+            }
+            let Ok(line) = std::str::from_utf8(content) else {
                 return Err(HermesError::Serialization(format!(
                     "trajectory line {line_no} is not valid UTF-8"
                 )));
@@ -201,15 +246,39 @@ impl TrajectoryReader {
     /// Read every recorded turn for `session_id` beneath `base_dir`.
     ///
     /// The path is derived with [`TrajectoryWriter::path_for`], so the session
-    /// identifier is sanitized into a single path component.
+    /// identifier is hashed into a single path component and never appears in
+    /// the filesystem path. When no digest-named file exists yet, the HEAD-era
+    /// `trajectory-<sanitized-session-id>.json` file is read instead, so turns
+    /// recorded before an upgrade stay visible.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`TrajectoryReader::read_file`].
+    /// Returns the same errors as [`TrajectoryReader::read_file`]. The error
+    /// names the digest-named path when neither file exists.
     pub fn read_session(base_dir: &Path, session_id: &str) -> HermesResult<Vec<TrajectoryTurn>> {
-        let path = TrajectoryWriter::new(base_dir).path_for(&SessionId(session_id.to_owned()));
-        Self::read_file(&path)
+        let writer = TrajectoryWriter::new(base_dir);
+        let session = SessionId(session_id.to_owned());
+        let path = writer.path_for(&session);
+        match Self::read_file(&path) {
+            Ok(turns) => Ok(turns),
+            Err(HermesError::NotFound(_)) => match writer.confined_legacy_path(&session) {
+                Some(legacy) => match Self::read_file(&legacy) {
+                    Ok(turns) => Ok(turns),
+                    // A legacy file that vanished under us is reported against
+                    // the digest-named path, never against the legacy name.
+                    Err(HermesError::NotFound(_)) => Err(trajectory_not_found(&path)),
+                    Err(error) => Err(error),
+                },
+                None => Err(trajectory_not_found(&path)),
+            },
+            Err(error) => Err(error),
+        }
     }
+}
+
+/// Missing-file error for one trajectory path.
+fn trajectory_not_found(path: &Path) -> HermesError {
+    HermesError::NotFound(format!("trajectory file not found: {}", path.display()))
 }
 
 /// Map a transcript role to its standard ShareGPT conversation role.
@@ -319,7 +388,7 @@ pub fn export_atif(turns: &[TrajectoryTurn], secrets: Option<&SecretScope>) -> H
 /// Writes redacted trajectory snapshots beneath a profile directory.
 #[derive(Debug, Clone)]
 pub struct TrajectoryWriter {
-    /// Root directory receiving one JSON file per session.
+    /// Root directory receiving one append-only JSONL file per session.
     root: PathBuf,
 }
 
@@ -335,11 +404,35 @@ impl TrajectoryWriter {
     }
 
     /// Return the deterministic file path for a session.
+    ///
+    /// The session identifier never reaches the filesystem: the filename is the
+    /// SHA-256 digest of the complete identifier, so a secret-bearing session id
+    /// cannot leak through a path, directory listing, or backup name.
     pub fn path_for(&self, session_id: &SessionId) -> PathBuf {
-        self.root.join(format!(
-            "trajectory-{}.json",
-            sanitize_component(session_id.as_str())
-        ))
+        self.root.join(trajectory_file_name(session_id.as_str()))
+    }
+
+    /// Path an earlier release used for a session, when it is safe to consult.
+    ///
+    /// The legacy component can never contain a path separator, but it is
+    /// re-validated here so a future change to the legacy sanitizer cannot turn
+    /// a compatibility lookup into a path escape.
+    fn legacy_path_for(&self, session_id: &SessionId) -> Option<PathBuf> {
+        let name = legacy_trajectory_file_name(session_id.as_str());
+        let mut components = Path::new(&name).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(_)), None) => Some(self.root.join(name)),
+            _ => None,
+        }
+    }
+
+    /// A HEAD-era file for this session, when one exists and is safe to read.
+    fn confined_legacy_path(&self, session_id: &SessionId) -> Option<PathBuf> {
+        let path = self.legacy_path_for(session_id)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Some(path),
+            _ => None,
+        }
     }
 
     /// Persist one turn with every known secret redacted.
@@ -375,32 +468,425 @@ impl TrajectoryWriter {
         secrets: &SecretScope,
         max_bytes: usize,
     ) -> HermesResult<PathBuf> {
-        let messages = turn
-            .messages
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<Result<Vec<Value>, _>>()?;
-        let mut record = json!({
-            "session_id": turn.session_id.as_str(),
-            "turn": turn.turn,
-            "compressed": turn.compressed,
-            "usage": turn.usage,
-            "final_response": turn.final_response,
-            "messages": messages,
-        });
-        // The complete record is redacted after assembly so every persisted
-        // string - including the session identifier, final response, message
-        // contents, and values under sensitive keys such as nested tool-call
-        // arguments - is scrubbed in one pass.
-        crate::engine::redact_json_value(&mut record, Some(secrets));
-        let encoded = serialize_bounded(&record, max_bytes)?;
+        if max_bytes == 0 {
+            return Err(HermesError::Validation(
+                "max_bytes must be greater than zero".to_owned(),
+            ));
+        }
+        // Bound and encode before touching the filesystem: an oversized turn
+        // must not create a directory, lock, or partial file.
+        let encoded = encode_turn_bounded(turn, secrets, max_bytes)?;
+        // Check the directory itself before ensure_private_dir may create any
+        // component through a planted symlink.
+        reject_unsafe_directory(&self.root)?;
         ensure_private_dir(&self.root)?;
+        reject_unsafe_directory(&self.root)?;
         let path = self.path_for(&turn.session_id);
         reject_unsafe_target(&path)?;
+        // A HEAD-era file is only inherited while the digest-named file does not
+        // exist yet, so the lock name stays the digest one and no secret-bearing
+        // legacy name is created for a session that already migrated.
+        let legacy = self.confined_legacy_path(&turn.session_id);
+        let lock_path = trajectory_lock_path(&path)?;
+        let _lock = acquire_trajectory_lock(&lock_path)?;
+        // Re-check under the lock: the root or target may have changed while
+        // waiting for another writer.
+        reject_unsafe_directory(&self.root)?;
+        reject_unsafe_target(&path)?;
+        let (existing, retire_legacy) = prepare_existing(&path, legacy.as_deref(), max_bytes)?;
+        let separator = usize::from(!(existing.is_empty() || existing.ends_with(b"\n")));
+        let content_len = existing
+            .len()
+            .saturating_add(separator)
+            .saturating_add(encoded.len());
+        if content_len > max_bytes {
+            return Err(HermesError::Validation(format!(
+                "trajectory file would exceed the {max_bytes}-byte size limit"
+            )));
+        }
+        // A trailing newline is framing, not required for the final record: a
+        // record that exactly fills the budget is accepted, and the next append
+        // inserts the delimiter before its own bytes.
+        let trailing_newline = usize::from(content_len < max_bytes);
+        let total = content_len.saturating_add(trailing_newline);
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(&existing);
+        if separator == 1 {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(&encoded);
+        if trailing_newline == 1 {
+            bytes.push(b'\n');
+        }
         let temporary = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
-        write_atomic_private(&temporary, &path, &encoded)?;
+        write_atomic_private(&temporary, &path, &bytes)?;
+        if let Some(legacy) = retire_legacy {
+            retire_legacy_file(&legacy);
+        }
         Ok(path)
     }
+}
+
+/// Bytes already stored for a session, inheriting a HEAD-era file once.
+///
+/// Only a session with no digest-named file is migrated: a legacy file that
+/// still exists afterwards is stale proof of an interrupted writer, never a
+/// second source of turns. The returned legacy path must be retired only after
+/// the digest-named file is durable, so an interruption can neither lose a
+/// historical turn nor leave a secret-bearing filename in place.
+fn prepare_existing(
+    path: &Path,
+    legacy: Option<&Path>,
+    max_bytes: usize,
+) -> HermesResult<(Vec<u8>, Option<PathBuf>)> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Ok((read_existing_bounded(path, max_bytes)?, None)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(sanitize_io_error("inspect trajectory target", error.kind())),
+    }
+    let Some(legacy) = legacy else {
+        return Ok((Vec::new(), None));
+    };
+    match TrajectoryReader::read_file_bounded(legacy, max_bytes, DEFAULT_MAX_TRAJECTORY_TURNS) {
+        Ok(turns) => Ok((encode_turns_jsonl(&turns)?, Some(legacy.to_path_buf()))),
+        Err(HermesError::NotFound(_)) => Ok((Vec::new(), None)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Deterministic SHA-256-based trajectory filename.
+fn trajectory_file_name(session_id: &str) -> String {
+    format!(
+        "trajectory-{}.json",
+        Redactor::sha256_hex(session_id.as_bytes())
+    )
+}
+
+/// Filename an earlier release derived from the sanitized session identifier.
+fn legacy_trajectory_file_name(session_id: &str) -> String {
+    format!("trajectory-{}.json", sanitize_legacy_component(session_id))
+}
+
+/// Sanitize a session identifier exactly as the HEAD-era naming scheme did.
+///
+/// The algorithm is reproduced verbatim - including the 128-byte cap and the
+/// digest suffix for a truncated component - because a different result would
+/// orphan an existing file rather than migrate it.
+fn sanitize_legacy_component(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed, "." | "..") {
+        return "unknown".to_owned();
+    }
+    let mut output = String::with_capacity(raw.len().clamp(1, LEGACY_MAX_COMPONENT_BYTES));
+    let mut truncated = false;
+    for character in raw.chars() {
+        if output.len() >= LEGACY_MAX_COMPONENT_BYTES {
+            truncated = true;
+            break;
+        }
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            output.push(character);
+        } else {
+            output.push('_');
+        }
+    }
+    if truncated {
+        const HASH_HEX_LEN: usize = 16;
+        let prefix_len = LEGACY_MAX_COMPONENT_BYTES.saturating_sub(HASH_HEX_LEN + 1);
+        output.truncate(prefix_len);
+        output.push('-');
+        let digest = Redactor::sha256_hex(raw.as_bytes());
+        let suffix = digest.get(..HASH_HEX_LEN).unwrap_or(digest.as_str());
+        output.push_str(suffix);
+    }
+    if output.is_empty() || matches!(output.as_str(), "." | "..") {
+        "unknown".to_owned()
+    } else {
+        output
+    }
+}
+
+/// Encode inherited turns as JSONL so they can be appended verbatim.
+fn encode_turns_jsonl(turns: &[TrajectoryTurn]) -> HermesResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for turn in turns {
+        let encoded = serde_json::to_vec(turn).map_err(|error| {
+            HermesError::Serialization(format!(
+                "failed to migrate a legacy trajectory turn: {error}"
+            ))
+        })?;
+        bytes.extend_from_slice(&encoded);
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+/// Remove a HEAD-era file whose turns are now durable under the digest name.
+///
+/// Best effort by design: the digest-named file is already published, so a
+/// removal failure must not make the caller retry and append a duplicate turn.
+fn retire_legacy_file(path: &Path) {
+    let removable = std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
+    if removable {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = sync_parent_directory(path);
+}
+
+/// Build the complete bounded JSON record, redacting every persisted string.
+fn encode_turn_bounded(
+    turn: &TrajectoryTurn,
+    secrets: &SecretScope,
+    max_bytes: usize,
+) -> HermesResult<Vec<u8>> {
+    precheck_turn_size(turn, max_bytes)?;
+    let mut messages = Vec::new();
+    for message in &turn.messages {
+        messages.push(serde_json::to_value(message)?);
+    }
+    let mut record = json!({
+        "session_id": turn.session_id.as_str(),
+        "turn": turn.turn,
+        "compressed": turn.compressed,
+        "usage": turn.usage,
+        "final_response": turn.final_response,
+        "messages": messages,
+    });
+    // The complete record is redacted after assembly so every persisted
+    // string - including the session identifier, final response, message
+    // contents, and values under sensitive keys such as nested tool-call
+    // arguments - is scrubbed in one pass.
+    crate::engine::redact_json_value(&mut record, Some(secrets));
+    serialize_bounded(&record, max_bytes)
+}
+
+/// Reject a turn whose compact serialization is already over budget before the
+/// redaction tree duplicates every message.
+fn precheck_turn_size(turn: &TrajectoryTurn, max_bytes: usize) -> HermesResult<()> {
+    let mut lower_bound = turn
+        .session_id
+        .as_str()
+        .len()
+        .saturating_add(turn.final_response.len())
+        .saturating_add(64);
+    if lower_bound > max_bytes {
+        return Err(trajectory_size_error(max_bytes));
+    }
+    for message in &turn.messages {
+        lower_bound = lower_bound
+            .saturating_add(serialized_len(message)?)
+            .saturating_add(1);
+        if lower_bound > max_bytes {
+            return Err(trajectory_size_error(max_bytes));
+        }
+    }
+    Ok(())
+}
+
+fn trajectory_size_error(max_bytes: usize) -> HermesError {
+    HermesError::Validation(format!(
+        "trajectory record exceeds the {max_bytes}-byte size limit"
+    ))
+}
+
+fn serialized_len<T: Serialize>(value: &T) -> HermesResult<usize> {
+    let mut counter = ByteCounter::default();
+    serde_json::to_writer(&mut counter, value).map_err(|error| {
+        HermesError::Serialization(format!("failed to size trajectory record: {error}"))
+    })?;
+    Ok(counter.len)
+}
+
+/// Counts serialized bytes without allocating a serialized copy.
+#[derive(Debug, Default)]
+struct ByteCounter {
+    len: usize,
+}
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(data.len());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Resolve the advisory lock guarding one trajectory file.
+fn trajectory_lock_path(path: &Path) -> HermesResult<PathBuf> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| HermesError::Validation("trajectory path has no parent".to_owned()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| HermesError::Validation("trajectory path has no filename".to_owned()))?;
+    Ok(parent.join(format!(".{name}.lock")))
+}
+
+/// Exclusive advisory lock on one trajectory file.
+///
+/// On Unix the lock file exists only while a writer is active, so directory scans
+/// that expect trajectory files do not see coordination artifacts. Unlinking
+/// before the descriptor is closed is safe there because
+/// [`acquire_trajectory_lock`] retries whenever the path no longer names the
+/// inode it locked. On platforms without a file-identity check the lock file is
+/// persistent instead: unlinking it would let a waiter keep a lock on the removed
+/// object while a new writer creates and locks a fresh file at the same path, so
+/// two writers could enter one critical section.
+struct TrajectoryLock {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Drop for TrajectoryLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            if trajectory_path_names_file(&self.path, &self.file).unwrap_or(false) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // The lock file stays in place; every waiter re-locks this same file
+            // object, so there is no unlink/recreate race to retry against.
+            let _still_named = trajectory_path_names_file(&self.path, &self.file).unwrap_or(false);
+        }
+    }
+}
+
+/// Take the exclusive advisory lock for one trajectory file.
+///
+/// The lock file is opened without following symlinks and verified to be a
+/// regular file. After the lock is acquired the path is re-checked so a
+/// replaced or unlinked lock file forces a retry instead of splitting the lock.
+fn acquire_trajectory_lock(path: &Path) -> HermesResult<TrajectoryLock> {
+    for _ in 0..64_u8 {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(crate::checkpoints::unix_o_nofollow());
+        }
+        let file = options
+            .open(path)
+            .map_err(|error| sanitize_io_error("open trajectory lock", error.kind()))?;
+        if !file
+            .metadata()
+            .map_err(|error| sanitize_io_error("inspect trajectory lock", error.kind()))?
+            .is_file()
+        {
+            return Err(HermesError::Security(
+                "trajectory lock path must be a regular file".to_owned(),
+            ));
+        }
+        file.lock()
+            .map_err(|error| sanitize_io_error("lock trajectory file", error.kind()))?;
+        if trajectory_path_names_file(path, &file)? {
+            return Ok(TrajectoryLock {
+                file,
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    Err(HermesError::Conflict(
+        "trajectory lock is contended; retry later".to_owned(),
+    ))
+}
+
+/// Whether `path` still names the exact regular file opened as `file`.
+///
+/// Only Unix can compare `(device, inode)`. Elsewhere this degrades to "the path
+/// is still a regular file", which is exactly why lock files are never unlinked
+/// on those platforms (see [`TrajectoryLock`]).
+fn trajectory_path_names_file(path: &Path, file: &std::fs::File) -> HermesResult<bool> {
+    let named = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(sanitize_io_error("inspect trajectory lock", error.kind())),
+    };
+    let opened = file
+        .metadata()
+        .map_err(|error| sanitize_io_error("inspect trajectory lock", error.kind()))?;
+    if named.file_type().is_symlink() || !named.is_file() || !opened.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        if (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
+            return Ok(false);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = &opened;
+    Ok(true)
+}
+
+/// Read the existing trajectory file under the caller's lock, never more than
+/// `max_bytes`.
+fn read_existing_bounded(path: &Path, max_bytes: usize) -> HermesResult<Vec<u8>> {
+    let Some((file, metadata)) =
+        hermes_core::open_regular_nofollow(path, "trajectory file", false)?
+    else {
+        return Ok(Vec::new());
+    };
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if metadata.len() > max_bytes_u64 {
+        return Err(HermesError::Validation(format!(
+            "trajectory file exceeds the {max_bytes}-byte size limit"
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| sanitize_io_error("read trajectory file", error.kind()))?;
+    if bytes.len() > max_bytes {
+        return Err(HermesError::Validation(format!(
+            "trajectory file exceeds the {max_bytes}-byte size limit"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn reject_unsafe_directory(path: &Path) -> HermesResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(HermesError::Security(
+            "refusing symlinked trajectory directory".to_owned(),
+        )),
+        Ok(metadata) if !metadata.is_dir() => Err(HermesError::Validation(
+            "trajectory root path is not a directory".to_owned(),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(sanitize_io_error(
+            "inspect trajectory directory",
+            error.kind(),
+        )),
+    }
+}
+
+/// Strip one `\n` or `\r\n` framing terminator without touching payload bytes.
+///
+/// A bare `\r` that is not followed by `\n` is payload/whitespace, not a
+/// terminator, so it still counts against the line budget.
+fn strip_line_terminator(bytes: &[u8]) -> &[u8] {
+    if bytes.last() != Some(&b'\n') {
+        return bytes;
+    }
+    let end = bytes.len().saturating_sub(1);
+    if end > 0 && bytes.get(end - 1) == Some(&b'\r') {
+        return bytes.get(..end.saturating_sub(1)).unwrap_or(bytes);
+    }
+    bytes.get(..end).unwrap_or(bytes)
 }
 
 /// `io::Write` sink that aborts once the encoded output would exceed `limit` bytes.
@@ -527,8 +1013,25 @@ fn sync_parent_directory(path: &Path) -> HermesResult<()> {
         let Some(parent) = path.parent() else {
             return Ok(());
         };
-        let directory = std::fs::File::open(parent)
+        reject_unsafe_directory(parent)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(crate::checkpoints::unix_o_nofollow());
+        }
+        let directory = options
+            .open(parent)
             .map_err(|error| sanitize_io_error("open trajectory directory", error.kind()))?;
+        if !directory
+            .metadata()
+            .map_err(|error| sanitize_io_error("inspect trajectory directory", error.kind()))?
+            .is_dir()
+        {
+            return Err(HermesError::Security(
+                "refusing non-directory trajectory parent".to_owned(),
+            ));
+        }
         if let Err(error) = directory.sync_all() {
             let benign = matches!(
                 error.kind(),
@@ -553,6 +1056,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> HermesResult<TempFileGuard> 
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(crate::checkpoints::unix_o_nofollow())
             .open(path)
             .map_err(|error| sanitize_io_error("create trajectory temp file", error.kind()))?
     };
@@ -573,43 +1077,8 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> HermesResult<TempFileGuard> 
     Ok(guard)
 }
 
-/// Sanitize a session identifier for use as a single bounded path component.
-fn sanitize_component(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || matches!(trimmed, "." | "..") {
-        return "unknown".to_owned();
-    }
-    let mut output = String::with_capacity(raw.len().clamp(1, MAX_COMPONENT_BYTES));
-    let mut truncated = false;
-    for character in raw.chars() {
-        if output.len() >= MAX_COMPONENT_BYTES {
-            truncated = true;
-            break;
-        }
-        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
-            output.push(character);
-        } else {
-            output.push('_');
-        }
-    }
-    if truncated {
-        const HASH_HEX_LEN: usize = 16;
-        let prefix_len = MAX_COMPONENT_BYTES.saturating_sub(HASH_HEX_LEN + 1);
-        output.truncate(prefix_len);
-        output.push('-');
-        let digest = Redactor::sha256_hex(raw.as_bytes());
-        let suffix = digest.get(..HASH_HEX_LEN).unwrap_or(digest.as_str());
-        output.push_str(suffix);
-    }
-    if output.is_empty() || matches!(output.as_str(), "." | "..") {
-        "unknown".to_owned()
-    } else {
-        output
-    }
-}
-
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use hermes_core::ToolCall;
     use serde_json::json;
@@ -839,28 +1308,30 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_component_caps_length_and_rejects_special_names() {
-        assert_eq!(sanitize_component(""), "unknown");
-        assert_eq!(sanitize_component("   "), "unknown");
-        assert_eq!(sanitize_component("."), "unknown");
-        assert_eq!(sanitize_component(".."), "unknown");
-        assert_eq!(sanitize_component("a/b\\c..d"), "a_b_c__d");
-        assert_eq!(sanitize_component("éé"), "__");
-
-        let exact = "a".repeat(MAX_COMPONENT_BYTES);
-        assert_eq!(sanitize_component(&exact), exact);
-
-        let long_a = format!("{}1", "a".repeat(200));
-        let long_b = format!("{}2", "a".repeat(200));
-        let san_a = sanitize_component(&long_a);
-        let san_b = sanitize_component(&long_b);
-        assert_eq!(san_a.len(), MAX_COMPONENT_BYTES);
-        assert_eq!(san_b.len(), MAX_COMPONENT_BYTES);
-        assert_ne!(san_a, san_b);
-
-        let long_utf8 = sanitize_component(&"é".repeat(300));
-        assert_eq!(long_utf8.len(), MAX_COMPONENT_BYTES);
-        assert!(long_utf8.is_ascii());
+    fn trajectory_filename_is_a_deterministic_digest_without_the_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = TrajectoryWriter::new(dir.path());
+        let session = SessionId("secret/session\nwith:punctuation".to_owned());
+        let path = writer.path_for(&session);
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("hashed filename");
+        let digest = name
+            .strip_prefix("trajectory-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .expect("trajectory filename shape");
+        assert_eq!(digest.len(), 64);
+        assert!(
+            digest
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        );
+        assert!(!name.contains("secret"));
+        assert!(!name.contains("punctuation"));
+        assert_eq!(name, trajectory_file_name(session.as_str()));
+        assert_eq!(path, writer.path_for(&session));
+        assert_ne!(path, writer.path_for(&SessionId("another".to_owned())));
     }
 
     #[test]
@@ -882,7 +1353,7 @@ mod tests {
 
         // Force `rename` failure by pointing target at an existing directory; temp file is removed.
         std::fs::create_dir_all(&root).unwrap();
-        let target_dir = root.join("trajectory-dir.json");
+        let target_dir = writer.path_for(&SessionId("dir".to_owned()));
         std::fs::create_dir(&target_dir).unwrap();
         let temp = root.join("trajectory-dir.json.tmp.test");
         let rename_err = write_atomic_private(&temp, &target_dir, b"{}").unwrap_err();
@@ -903,7 +1374,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let outside = dir.path().join("outside.txt");
             std::fs::write(&outside, "keep").unwrap();
-            let link = root.join("trajectory-linked.json");
+            let link = writer.path_for(&SessionId("linked".to_owned()));
             std::os::unix::fs::symlink(&outside, &link).unwrap();
             let link_err = writer
                 .write(&sample_turn("linked", "ok"), &secrets)
@@ -986,5 +1457,243 @@ mod tests {
             let error = sync_parent_directory(&missing.join("trajectory-x.json")).unwrap_err();
             assert!(matches!(error, HermesError::Io(_)), "{error:?}");
         }
+    }
+
+    #[test]
+    fn writer_appends_every_turn_as_jsonl_and_reader_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("trajectories");
+        let writer = TrajectoryWriter::new(&root);
+        let secrets = SecretScope::in_memory();
+        let session = SessionId("multi-turn".to_owned());
+        for number in 1..=3 {
+            let turn = TrajectoryTurn::new(
+                session.clone(),
+                number,
+                false,
+                TokenUsage::default(),
+                format!("response {number}"),
+                vec![Message::user(format!("request {number}"))],
+            );
+            writer.write(&turn, &secrets).unwrap();
+        }
+
+        let path = writer.path_for(&session);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().count(), 3, "{raw}");
+        let loaded = TrajectoryReader::read_session(&root, "multi-turn").unwrap();
+        assert_eq!(loaded.len(), 3);
+        let numbers: Vec<usize> = loaded.iter().map(|turn| turn.turn).collect();
+        assert_eq!(numbers, vec![1, 2, 3]);
+        assert_eq!(loaded[0].final_response, "response 1");
+        assert_eq!(loaded[1].final_response, "response 2");
+        assert_eq!(loaded[2].final_response, "response 3");
+    }
+
+    #[test]
+    fn writer_appends_to_a_legacy_single_object_file_without_losing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("trajectories");
+        let writer = TrajectoryWriter::new(&root);
+        let secrets = SecretScope::in_memory();
+        let session = SessionId("legacy".to_owned());
+        let first = sample_turn("legacy", "first");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = writer.path_for(&session);
+        std::fs::write(&path, serde_json::to_vec(&first).unwrap()).unwrap();
+
+        let second = TrajectoryTurn::new(
+            session.clone(),
+            2,
+            false,
+            TokenUsage::default(),
+            "second".to_owned(),
+            vec![Message::user("second")],
+        );
+        writer.write(&second, &secrets).unwrap();
+
+        let loaded = TrajectoryReader::read_session(&root, "legacy").unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].final_response, "first");
+        assert_eq!(loaded[1].final_response, "second");
+    }
+
+    #[test]
+    fn legacy_component_sanitizer_matches_the_head_era_naming() {
+        assert_eq!(sanitize_legacy_component(""), "unknown");
+        assert_eq!(sanitize_legacy_component("   "), "unknown");
+        assert_eq!(sanitize_legacy_component("."), "unknown");
+        assert_eq!(sanitize_legacy_component(".."), "unknown");
+        assert_eq!(sanitize_legacy_component("a/b\\c..d"), "a_b_c__d");
+        assert_eq!(sanitize_legacy_component("éé"), "__");
+
+        let exact = "a".repeat(LEGACY_MAX_COMPONENT_BYTES);
+        assert_eq!(sanitize_legacy_component(&exact), exact);
+
+        let long_a = "a".repeat(LEGACY_MAX_COMPONENT_BYTES + 8);
+        let long_b = format!("{}b", "a".repeat(LEGACY_MAX_COMPONENT_BYTES + 8));
+        let short_a = sanitize_legacy_component(&long_a);
+        let short_b = sanitize_legacy_component(&long_b);
+        assert_eq!(short_a.len(), LEGACY_MAX_COMPONENT_BYTES);
+        assert_ne!(short_a, short_b);
+        let digest = Redactor::sha256_hex(long_a.as_bytes());
+        let suffix = digest.get(..16).unwrap_or(digest.as_str());
+        assert_eq!(
+            short_a,
+            "a".repeat(LEGACY_MAX_COMPONENT_BYTES - 17) + "-" + suffix
+        );
+        assert_eq!(
+            legacy_trajectory_file_name("legacy-session"),
+            "trajectory-legacy-session.json"
+        );
+    }
+
+    #[test]
+    fn writer_inherits_a_head_era_file_once_and_retires_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("trajectories");
+        let writer = TrajectoryWriter::new(&root);
+        let secrets = SecretScope::in_memory();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let session = SessionId("head-era-session".to_owned());
+        let legacy = writer
+            .legacy_path_for(&session)
+            .expect("a confined legacy path");
+        assert_eq!(legacy, root.join("trajectory-head-era-session.json"));
+        std::fs::write(
+            &legacy,
+            serde_json::to_vec(&sample_turn("head-era-session", "first")).unwrap(),
+        )
+        .unwrap();
+
+        // The reader sees the HEAD-era turns before anything is migrated.
+        let before = TrajectoryReader::read_session(&root, "head-era-session").unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].final_response, "first");
+
+        let second = TrajectoryTurn::new(
+            session.clone(),
+            2,
+            false,
+            TokenUsage::default(),
+            "second".to_owned(),
+            vec![Message::user("second")],
+        );
+        let path = writer.write(&second, &secrets).unwrap();
+
+        assert!(!legacy.exists(), "the legacy filename must not remain");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        let loaded = TrajectoryReader::read_session(&root, "head-era-session").unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].final_response, "first");
+        assert_eq!(loaded[1].final_response, "second");
+
+        // A later append reads the digest-named file only.
+        let third = TrajectoryTurn::new(
+            session,
+            3,
+            false,
+            TokenUsage::default(),
+            "third".to_owned(),
+            vec![Message::user("third")],
+        );
+        writer.write(&third, &secrets).unwrap();
+        let loaded = TrajectoryReader::read_session(&root, "head-era-session").unwrap();
+        assert_eq!(loaded.len(), 3);
+    }
+
+    #[test]
+    fn append_over_budget_is_refused_without_destroying_earlier_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("trajectories");
+        let writer = TrajectoryWriter::new(&root);
+        let secrets = SecretScope::in_memory();
+        let session = SessionId("bounded".to_owned());
+        let first = TrajectoryTurn::new(
+            session.clone(),
+            1,
+            false,
+            TokenUsage::default(),
+            "first".to_owned(),
+            vec![Message::user("first")],
+        );
+        writer.write_bounded(&first, &secrets, 1_024).unwrap();
+        let path = writer.path_for(&session);
+        let before = std::fs::read(&path).unwrap();
+
+        let second = TrajectoryTurn::new(
+            session,
+            2,
+            false,
+            TokenUsage::default(),
+            "x".repeat(2_048),
+            vec![Message::user("second")],
+        );
+        let error = writer.write_bounded(&second, &secrets, 1_024).unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(TrajectoryReader::read_file(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reader_accepts_maximum_length_lines_with_lf_and_crlf_terminators() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boundary.json");
+        let base = serde_json::to_string(&sample_turn("boundary", "ok")).unwrap();
+        assert!(base.len() < MAX_TRAJECTORY_LINE_BYTES);
+        let mut content = base;
+        content.push_str(&" ".repeat(MAX_TRAJECTORY_LINE_BYTES - content.len()));
+        assert_eq!(content.len(), MAX_TRAJECTORY_LINE_BYTES);
+
+        let mut crlf = content.clone().into_bytes();
+        crlf.extend_from_slice(b"\r\n");
+        std::fs::write(&path, &crlf).unwrap();
+        assert_eq!(
+            TrajectoryReader::read_file_bounded(&path, crlf.len(), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let mut lf = content.into_bytes();
+        lf.push(b'\n');
+        std::fs::write(&path, &lf).unwrap();
+        assert_eq!(
+            TrajectoryReader::read_file_bounded(&path, lf.len(), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_refuses_a_symlinked_root_before_creating_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let writer = TrajectoryWriter::new(&link);
+        let error = writer
+            .write(&sample_turn("linked-root", "ok"), &SecretScope::in_memory())
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error:?}");
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_parent_directory_refuses_a_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let error = sync_parent_directory(&link.join("trajectory-x.json")).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error:?}");
     }
 }
