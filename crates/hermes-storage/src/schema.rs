@@ -63,6 +63,7 @@ const RUST_USER_TABLES: &[&str] = &[
     "webhook_events",
     "responses",
     "detached_results",
+    "steer_evidence",
     "store_instance_meta",
 ];
 
@@ -437,13 +438,17 @@ CREATE TABLE IF NOT EXISTS session_compression_locks (
 /// The application-id and schema-version checks are repeated inside an
 /// immediate transaction so two processes opening the same database
 /// concurrently cannot both stamp ownership or apply a migration. Before
-/// `journal_mode = WAL` or any DDL runs, a read-only preflight rejects
-/// databases owned by another application without mutating them.
+/// `journal_mode = WAL` or any DDL runs, a deferred read-only preflight
+/// rejects databases owned by another application without mutating them.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn initialize(conn: &mut Connection) -> HermesResult<()> {
     conn.execute_batch(CONNECTION_PRAGMAS)
         .map_err(storage_error)?;
-    inspect_database_ownership(conn)?;
+    let preflight = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(storage_error)?;
+    inspect_database_ownership(&preflight)?;
+    drop(preflight);
     conn.execute_batch(JOURNAL_PRAGMAS).map_err(storage_error)?;
 
     let tx = conn
@@ -719,24 +724,28 @@ fn storage_error(error: rusqlite::Error) -> HermesError {
 
 /// Classify database ownership without writing to the database file.
 fn inspect_database_ownership(conn: &Connection) -> HermesResult<DatabaseOwnership> {
-    let app_id: i32 = conn
-        .query_row("PRAGMA application_id", [], |row| row.get(0))
-        .map_err(storage_error)?;
+    let app_id = database_application_id(conn)?;
     if app_id == HERMES_RUST_APPLICATION_ID {
         return Ok(DatabaseOwnership::Owned);
     }
     if app_id != 0 {
-        return Err(HermesError::Storage(format!(
-            "database belongs to a different application (application_id mismatch: found \
-             0x{app_id:08X}, expected Hermes Rust application_id \
-             0x{HERMES_RUST_APPLICATION_ID:08X}); it must not be migrated in place - perform a \
-             read-only import with `hermes import sessions --from <PATH>` instead"
-        )));
+        return Err(application_id_mismatch(app_id));
     }
 
     let tables = user_table_names(conn)?;
     if tables.is_empty() {
         return Ok(DatabaseOwnership::Fresh);
+    }
+
+    // The table read pins the transaction's snapshot. A concurrent first
+    // opener may have committed since the initial header read, so classify
+    // that same snapshot again before treating its tables as foreign.
+    let app_id = database_application_id(conn)?;
+    if app_id == HERMES_RUST_APPLICATION_ID {
+        return Ok(DatabaseOwnership::Owned);
+    }
+    if app_id != 0 {
+        return Err(application_id_mismatch(app_id));
     }
     if is_legacy_rust_schema(conn, &tables)? {
         return Ok(DatabaseOwnership::LegacyRust);
@@ -747,6 +756,20 @@ fn inspect_database_ownership(conn: &Connection) -> HermesResult<DatabaseOwnersh
          schema_version table and Rust Hermes core tables); it must not be migrated in place - \
          perform a read-only import with `hermes import sessions --from <PATH>` instead"
             .to_owned(),
+    ))
+}
+
+fn database_application_id(conn: &Connection) -> HermesResult<i32> {
+    conn.query_row("PRAGMA application_id", [], |row| row.get(0))
+        .map_err(storage_error)
+}
+
+fn application_id_mismatch(app_id: i32) -> HermesError {
+    HermesError::Storage(format!(
+        "database belongs to a different application (application_id mismatch: found \
+         0x{app_id:08X}, expected Hermes Rust application_id \
+         0x{HERMES_RUST_APPLICATION_ID:08X}); it must not be migrated in place - perform a \
+         read-only import with `hermes import sessions --from <PATH>` instead"
     ))
 }
 
@@ -947,6 +970,20 @@ mod tests {
             .query_map([], |row| row.get::<_, String>(0))
             .unwrap();
         rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
+
+    fn assert_database_untouched(database: &std::path::Path, before: &[u8]) {
+        assert_eq!(std::fs::read(database).unwrap(), before);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = database.as_os_str().to_owned();
+            sidecar.push(suffix);
+            let sidecar = std::path::PathBuf::from(sidecar);
+            assert!(
+                !sidecar.exists(),
+                "unexpected SQLite sidecar {}",
+                sidecar.display()
+            );
+        }
     }
 
     fn assert_v13_webhook_schema(connection: &Connection) {
@@ -1199,6 +1236,19 @@ mod tests {
     }
 
     #[test]
+    fn unstamped_current_schema_is_accepted_as_legacy_rust() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize(&mut connection).unwrap();
+        connection
+            .execute_batch("PRAGMA application_id = 0;")
+            .unwrap();
+
+        initialize(&mut connection).unwrap();
+
+        assert_eq!(read_application_id(&connection), HERMES_RUST_APPLICATION_ID);
+    }
+
+    #[test]
     fn foreign_application_id_fails_closed_without_modifying_database() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("foreign-app-id.db");
@@ -1227,7 +1277,7 @@ mod tests {
         ));
         drop(connection);
 
-        assert_eq!(std::fs::read(&database).unwrap(), before);
+        assert_database_untouched(&database, &before);
         let connection = Connection::open(&database).unwrap();
         assert_eq!(read_application_id(&connection), 0x5151_5151);
         assert_eq!(list_user_tables(&connection), vec!["sessions".to_owned()]);
@@ -1274,7 +1324,7 @@ mod tests {
         ));
         drop(connection);
 
-        assert_eq!(std::fs::read(&database).unwrap(), before);
+        assert_database_untouched(&database, &before);
         let connection = Connection::open(&database).unwrap();
         assert_eq!(read_application_id(&connection), 0);
         assert_eq!(list_user_tables(&connection), vec!["sessions".to_owned()]);

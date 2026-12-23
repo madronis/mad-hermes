@@ -8791,36 +8791,42 @@ mod tests {
         use std::sync::{Arc, Barrier};
 
         const OPENERS: usize = 8;
+        const ROUNDS: usize = 8;
         let directory = tempfile::tempdir()?;
-        let database = directory.path().join("concurrent-fresh.db");
-        let barrier = Arc::new(Barrier::new(OPENERS));
-        let handles: Vec<_> = (0..OPENERS)
-            .map(|index| {
-                let barrier = Arc::clone(&barrier);
-                let database = database.clone();
-                thread::spawn(move || -> HermesResult<()> {
-                    barrier.wait();
-                    let store = StateStore::open(&database)?;
-                    let session_id = SessionId(format!("racer-{index}"));
-                    store.create_session(&fts_repair_test_session(&format!("racer-{index}")))?;
-                    store.append_message(
-                        &session_id,
-                        &Message::user(format!("racer {index} zebra note")),
-                    )?;
-                    Ok(())
+        for round in 0..ROUNDS {
+            let database = directory
+                .path()
+                .join(format!("concurrent-fresh-{round}.db"));
+            let barrier = Arc::new(Barrier::new(OPENERS));
+            let handles: Vec<_> = (0..OPENERS)
+                .map(|index| {
+                    let barrier = Arc::clone(&barrier);
+                    let database = database.clone();
+                    thread::spawn(move || -> HermesResult<()> {
+                        barrier.wait();
+                        let store = StateStore::open(&database)?;
+                        let session_id = SessionId(format!("racer-{index}"));
+                        store
+                            .create_session(&fts_repair_test_session(&format!("racer-{index}")))?;
+                        store.append_message(
+                            &session_id,
+                            &Message::user(format!("racer {index} zebra note")),
+                        )?;
+                        Ok(())
+                    })
                 })
-            })
-            .collect();
-        for handle in handles {
-            handle
-                .join()
-                .map_err(|_| HermesError::Storage("opener thread panicked".to_owned()))??;
-        }
+                .collect();
+            for handle in handles {
+                handle.join().map_err(|_| {
+                    HermesError::Storage(format!("opener thread panicked in round {round}"))
+                })??;
+            }
 
-        let store = StateStore::open(&database)?;
-        let hits = store.search_sessions("zebra", 100)?;
-        assert_eq!(hits.len(), OPENERS);
-        assert!(store.quick_check()?);
+            let store = StateStore::open(&database)?;
+            let hits = store.search_sessions("zebra", 100)?;
+            assert_eq!(hits.len(), OPENERS, "round {round}");
+            assert!(store.quick_check()?, "round {round}");
+        }
         Ok(())
     }
 
