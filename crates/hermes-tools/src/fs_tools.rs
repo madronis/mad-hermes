@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 
-use hermes_core::{HermesError, HermesHome, HermesResult};
+use hermes_core::{HermesError, HermesHome, HermesResult, SecretScope};
 #[cfg(not(unix))]
 use hermes_security::file_identity;
 use hermes_security::{
@@ -130,6 +130,7 @@ pub(crate) fn file_safety_policy_for(
     }
 
     let mut hermes_roots = Vec::new();
+    let mut trusted_discovery_roots = Vec::new();
     push_unique_hermes_root(&mut hermes_roots, &workspace_root.join(".hermes"));
     let workspace_is_hermes_home = workspace_root
         .file_name()
@@ -143,24 +144,37 @@ pub(crate) fn file_safety_policy_for(
             .is_some_and(|root| root.as_path() == workspace_root);
     if workspace_is_hermes_home {
         push_unique_hermes_root(&mut hermes_roots, workspace_root);
+        push_unique_hermes_root(&mut trusted_discovery_roots, workspace_root);
     }
     push_unique_hermes_root(&mut hermes_roots, &hermes_root);
+    push_unique_hermes_root(&mut trusted_discovery_roots, &hermes_root);
     if let Some(base_root) = parent_hermes_base_root(&hermes_root) {
         push_unique_hermes_root(&mut hermes_roots, &base_root);
+        push_unique_hermes_root(&mut trusted_discovery_roots, &base_root);
     }
     if let Some(root) = configured_hermes_home.as_ref() {
         push_unique_hermes_root(&mut hermes_roots, root);
+        push_unique_hermes_root(&mut trusted_discovery_roots, root);
         if let Some(base_root) = parent_hermes_base_root(root) {
             push_unique_hermes_root(&mut hermes_roots, &base_root);
+            push_unique_hermes_root(&mut trusted_discovery_roots, &base_root);
         }
     }
     if let Some(root) = default_hermes_home.as_ref() {
         push_unique_hermes_root(&mut hermes_roots, root);
+        push_unique_hermes_root(&mut trusted_discovery_roots, root);
     }
 
     let discovery_roots = hermes_roots.clone();
     for root in discovery_roots {
-        for profile in discover_direct_profiles(&root)? {
+        // Only explicitly configured Hermes homes are trusted to abort every
+        // filesystem tool when their profiles tree is malformed. The implicit
+        // workspace-local `<workspace>/.hermes` root is untrusted input: a
+        // symlinked, non-directory, unreadable, or oversized profiles tree is
+        // skipped so unrelated workspace reads and writes keep working, while
+        // `<workspace>/.hermes` itself stays protected by the root rule above.
+        let fail_closed = trusted_discovery_roots.contains(&root);
+        for profile in discover_direct_profiles(&root, fail_closed)? {
             push_unique_hermes_root(&mut hermes_roots, &profile);
         }
     }
@@ -310,33 +324,51 @@ fn parent_hermes_base_root(path: &Path) -> Option<PathBuf> {
 }
 
 /// Discover the profiles directory and its direct children beneath one Hermes
-/// root, failing closed on any filesystem error or excessive entry count.
-fn discover_direct_profiles(root: &Path) -> Result<Vec<PathBuf>, OutboundPathDenial> {
+/// root.
+///
+/// The profiles directory is inspected with [`std::fs::symlink_metadata`]
+/// before it is ever opened, so a symlinked or non-directory entry is never
+/// followed. A trusted Hermes home fails closed on every malformed tree; an
+/// untrusted workspace-local tree is skipped without aborting the policy.
+fn discover_direct_profiles(
+    root: &Path,
+    fail_closed: bool,
+) -> Result<Vec<PathBuf>, OutboundPathDenial> {
     let profiles_dir = root.join("profiles");
-    let entries = match std::fs::read_dir(&profiles_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::symlink_metadata(&profiles_dir) {
-                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Vec::new());
-                }
-                Ok(_) | Err(_) => return Err(OutboundPathDenial::IoError),
-            }
-        }
-        Err(_) => return Err(OutboundPathDenial::IoError),
+    let metadata = match std::fs::symlink_metadata(&profiles_dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return untrusted_profiles_result(fail_closed),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return untrusted_profiles_result(fail_closed);
+    }
+    let Ok(entries) = std::fs::read_dir(&profiles_dir) else {
+        return untrusted_profiles_result(fail_closed);
     };
 
     let mut profiles = vec![profiles_dir];
     let mut count = 0usize;
     for entry_result in entries {
-        let entry = entry_result.map_err(|_| OutboundPathDenial::IoError)?;
-        count += 1;
+        let Ok(entry) = entry_result else {
+            return untrusted_profiles_result(fail_closed);
+        };
+        count = count.saturating_add(1);
         if count > MAX_DISCOVERED_HERMES_PROFILES {
-            return Err(OutboundPathDenial::IoError);
+            return untrusted_profiles_result(fail_closed);
         }
         profiles.push(entry.path());
     }
     Ok(profiles)
+}
+
+/// Return the fail-closed error for a trusted tree or skip an untrusted one.
+fn untrusted_profiles_result(fail_closed: bool) -> Result<Vec<PathBuf>, OutboundPathDenial> {
+    if fail_closed {
+        Err(OutboundPathDenial::IoError)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 /// Anchor a caller-supplied path against the workspace root.
@@ -369,7 +401,18 @@ fn has_multiple_hardlinks(metadata: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         metadata.nlink() > 1
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Rust 1.100.1 keeps `MetadataExt::number_of_links` behind the
+        // nightly-only `windows_by_handle` feature, and this module forbids
+        // `unsafe`, so stable code has no metadata probe for the NTFS link
+        // count. The Windows branch therefore retains the conservative
+        // single-link answer; every caller still verifies a plain non-reparse
+        // file and pins file identity before reading or searching it.
+        let _ = metadata;
+        false
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = metadata;
         false
@@ -385,6 +428,10 @@ fn is_config_like_path(path: &Path) -> bool {
     let name = name.to_ascii_lowercase();
     name == ".env"
         || name.starts_with(".env.")
+        || matches!(
+            name.as_str(),
+            ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | ".pgpass" | ".htpasswd"
+        )
         || Path::new(&name)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("env"))
@@ -395,6 +442,7 @@ fn is_config_like_path(path: &Path) -> bool {
             ".toml",
             ".ini",
             ".conf",
+            ".cfg",
             ".properties",
             ".xml",
         ]
@@ -466,6 +514,18 @@ fn is_private_key_marker(line: &[u8], begin: bool) -> bool {
 /// The armor label word that distinguishes a private key from other PEM blocks.
 const PRIVATE_KEY_LABEL_WORD: &[u8] = b"PRIVATE";
 
+/// The label word that must follow [`PRIVATE_KEY_LABEL_WORD`].
+const PRIVATE_KEY_LABEL_KEY: &[u8] = b"KEY";
+
+/// Streaming state for the adjacent `PRIVATE KEY` label word pair.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum PrivateKeyLabelState {
+    #[default]
+    Searching,
+    AwaitingKey,
+    Matched,
+}
+
 /// Bounded line state that tracks how deeply nested private-key blocks cover
 /// the current physical line.
 #[derive(Debug, Default)]
@@ -475,7 +535,9 @@ struct PrivateKeyBlock {
     line_overflow: bool,
     prev_cr: bool,
     private_match: usize,
-    line_has_private: bool,
+    key_match: usize,
+    label_state: PrivateKeyLabelState,
+    physical_line_has_begin: bool,
 }
 
 impl PrivateKeyBlock {
@@ -487,15 +549,21 @@ impl PrivateKeyBlock {
 
     /// Feed raw bytes and report whether any completed line belongs to a
     /// private-key block.
+    ///
+    /// A lone CR completes a CR-delimited segment, as it does for search's
+    /// line splitter, but only LF (or the end of the stream) completes a
+    /// physical line. An END marker that appears on the same physical LF line
+    /// as a BEGIN marker is therefore ignored: an attacker cannot use
+    /// `BEGIN ...\rEND ...\n` to reset the block depth before the key body.
     fn feed_with_redaction(&mut self, bytes: &[u8]) -> bool {
         let mut redacted = false;
         for &byte in bytes {
             if byte == b'\n' {
-                if self.prev_cr {
-                    self.prev_cr = false;
-                } else {
+                if !self.prev_cr {
                     redacted |= self.finish_line();
                 }
+                self.prev_cr = false;
+                self.finish_physical_line();
             } else if byte == b'\r' {
                 redacted |= self.finish_line();
                 self.prev_cr = true;
@@ -520,7 +588,7 @@ impl PrivateKeyBlock {
             return;
         }
         let stored = if horizontal { b' ' } else { byte };
-        self.track_private_word(stored);
+        self.track_private_key_words(stored);
         if self.line_prefix.len() < PRIVATE_KEY_LINE_SCAN_BYTES {
             self.line_prefix.push(stored);
         } else {
@@ -529,9 +597,30 @@ impl PrivateKeyBlock {
     }
 
     /// Advance the streaming private-key label match with one stored byte.
-    fn track_private_word(&mut self, byte: u8) {
-        if self.line_has_private {
+    ///
+    /// Over-long armor lines are classified from this streaming state, so it
+    /// must require the adjacent `PRIVATE` then `KEY` word pair rather than
+    /// merely observing `PRIVATE` anywhere on the line.
+    fn track_private_key_words(&mut self, byte: u8) {
+        if self.label_state == PrivateKeyLabelState::Matched {
             return;
+        }
+        if self.label_state == PrivateKeyLabelState::AwaitingKey {
+            if self.key_match == 0 && byte.is_ascii_whitespace() {
+                return;
+            }
+            let matched_key = PRIVATE_KEY_LABEL_KEY
+                .get(self.key_match)
+                .is_some_and(|expected| byte.eq_ignore_ascii_case(expected));
+            if matched_key {
+                self.key_match = self.key_match.saturating_add(1);
+                if self.key_match == PRIVATE_KEY_LABEL_KEY.len() {
+                    self.label_state = PrivateKeyLabelState::Matched;
+                }
+                return;
+            }
+            self.label_state = PrivateKeyLabelState::Searching;
+            self.key_match = 0;
         }
         let matched = PRIVATE_KEY_LABEL_WORD
             .get(self.private_match)
@@ -539,7 +628,8 @@ impl PrivateKeyBlock {
         if matched {
             self.private_match = self.private_match.saturating_add(1);
             if self.private_match == PRIVATE_KEY_LABEL_WORD.len() {
-                self.line_has_private = true;
+                self.label_state = PrivateKeyLabelState::AwaitingKey;
+                self.private_match = 0;
             }
             return;
         }
@@ -553,50 +643,74 @@ impl PrivateKeyBlock {
     /// Report whether an over-long line that survived whitespace collapsing
     /// still begins with a private-key armor opener.
     fn overlong_private_key_begin(&self) -> bool {
-        if !self.line_overflow {
-            return false;
-        }
-        strip_ascii_case_prefix(&self.line_prefix, b"-----BEGIN").is_some() && self.line_has_private
+        self.line_overflow
+            && strip_ascii_case_prefix(&self.line_prefix, b"-----BEGIN").is_some()
+            && self.label_state == PrivateKeyLabelState::Matched
     }
 
-    /// Complete the current line and report whether it belongs to a private-key
-    /// block, including the opening and closing armor lines themselves.
+    /// Report whether an over-long line that survived whitespace collapsing
+    /// still begins with a private-key armor closer.
+    fn overlong_private_key_end(&self) -> bool {
+        self.line_overflow
+            && strip_ascii_case_prefix(&self.line_prefix, b"-----END").is_some()
+            && self.label_state == PrivateKeyLabelState::Matched
+    }
+
+    /// Complete the current CR-delimited segment and report whether it belongs
+    /// to a private-key block, including the opening and closing armor lines
+    /// themselves.
     fn finish_line(&mut self) -> bool {
         let begins =
             is_private_key_marker(&self.line_prefix, true) || self.overlong_private_key_begin();
-        let ends = is_private_key_marker(&self.line_prefix, false);
+        let ends =
+            is_private_key_marker(&self.line_prefix, false) || self.overlong_private_key_end();
+        if begins {
+            self.physical_line_has_begin = true;
+        }
+        // A physical line that opened a block cannot also close it. Ignoring
+        // the same-line END keeps the block depth elevated after the LF so the
+        // following key body is redacted instead of exposed.
+        let effective_end = ends && !self.physical_line_has_begin;
         let redacted = self.depth > 0 || begins;
         if begins {
             self.depth = self.depth.saturating_add(1);
         }
-        if ends {
+        if effective_end {
             self.depth = self.depth.saturating_sub(1);
         }
         self.line_prefix.clear();
         self.line_overflow = false;
         self.private_match = 0;
-        self.line_has_private = false;
+        self.key_match = 0;
+        self.label_state = PrivateKeyLabelState::Searching;
         redacted
     }
 
-    /// Complete a final unterminated line when the stream ends.
+    /// Mark the end of one physical LF-delimited line.
+    fn finish_physical_line(&mut self) {
+        self.physical_line_has_begin = false;
+    }
+
+    /// Complete a final unterminated physical line when the stream ends.
     fn finish_unterminated_line(&mut self) {
         if !self.line_prefix.is_empty() || self.line_overflow {
             let _ = self.finish_line();
         }
+        self.finish_physical_line();
     }
 
-    /// Classify one complete physical line returned by the paging reader.
+    /// Classify one complete logical line returned by the search splitter.
     ///
-    /// A line that carries embedded lone carriage returns is classified as a
-    /// private-key line when any of its CR-delimited segments is covered.
-    fn observe_line(&mut self, line: &[u8]) -> bool {
+    /// `ends_physical_line` reports that this segment was terminated by LF (or
+    /// by the end of the file, or by a lone CR in a CR-only file). A lone CR
+    /// embedded in an LF-delimited physical line does not end the physical
+    /// line, so BEGIN and END markers separated only by that CR cannot
+    /// self-close the block.
+    fn observe_line(&mut self, line: &[u8], ends_physical_line: bool) -> bool {
         let mut redacted = self.feed_with_redaction(line);
-        let terminated = line
-            .last()
-            .is_some_and(|last| *last == b'\n' || *last == b'\r');
-        if !terminated {
-            redacted |= self.finish_line();
+        redacted |= self.finish_line();
+        if ends_physical_line {
+            self.finish_physical_line();
         }
         redacted
     }
@@ -729,9 +843,15 @@ impl Tool for ReadFileTool {
             .map_err(|error| {
                 HermesError::Tool(format!("read_file worker task failed: {error}"))
             })??;
-        if is_config_like_path(&resolved) {
-            page.output = Redactor::redact_text(&page.output, Some(ctx.secrets.as_ref()));
-        }
+        // Configuration-like files also redact generic credential
+        // assignments (`password: hunter2`). Every other file keeps
+        // source-code identifiers such as `password: String` intact while
+        // still redacting scope values, credential shapes, and PEM blocks.
+        page.output = if is_config_like_path(&resolved) {
+            Redactor::redact_text(&page.output, Some(ctx.secrets.as_ref()))
+        } else {
+            Redactor::redact_file_content(&page.output, Some(ctx.secrets.as_ref()))
+        };
 
         let metadata = json!({
             "path": resolved.display().to_string(),
@@ -1111,17 +1231,29 @@ fn count_newlines(bytes: &[u8]) -> usize {
     count
 }
 
-/// Split text on `\r\n`, `\n`, or a lone `\r`.
-///
-/// Terminators are omitted and a trailing terminator does not produce an
-/// empty final line, so LF and CRLF input keep the same lines as `str::lines`.
-struct CrLfLines<'a> {
+/// One CR- or LF-delimited search segment and whether it ended its physical
+/// LF-delimited line.
+#[derive(Debug, Clone, Copy)]
+struct SearchLineSegment<'a> {
     text: &'a str,
-    position: usize,
+    ends_physical_line: bool,
 }
 
-impl<'a> Iterator for CrLfLines<'a> {
-    type Item = &'a str;
+/// Split text on `\r\n`, `\n`, or a lone `\r` while retaining physical-line
+/// boundaries.
+///
+/// Terminators are omitted and a trailing terminator does not produce an empty
+/// final line, so LF and CRLF input keep the same lines as `str::lines`. A lone
+/// CR terminates a physical line only in a CR-only file; in a mixed file it is
+/// an embedded carriage return inside the surrounding LF line.
+struct SearchLineSegments<'a> {
+    text: &'a str,
+    position: usize,
+    lone_cr_ends_physical_line: bool,
+}
+
+impl<'a> Iterator for SearchLineSegments<'a> {
+    type Item = SearchLineSegment<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let text = self.text;
@@ -1135,29 +1267,43 @@ impl<'a> Iterator for CrLfLines<'a> {
             match *byte {
                 b'\r' => {
                     let end = start.saturating_add(offset);
-                    let next = if rest.get(offset.saturating_add(1)) == Some(&b'\n') {
+                    let followed_by_lf = rest.get(offset.saturating_add(1)) == Some(&b'\n');
+                    let next = if followed_by_lf {
                         end.saturating_add(2)
                     } else {
                         end.saturating_add(1)
                     };
                     self.position = next;
-                    return text.get(start..end);
+                    return Some(SearchLineSegment {
+                        text: text.get(start..end)?,
+                        ends_physical_line: followed_by_lf || self.lone_cr_ends_physical_line,
+                    });
                 }
                 b'\n' => {
                     let end = start.saturating_add(offset);
                     self.position = end.saturating_add(1);
-                    return text.get(start..end);
+                    return Some(SearchLineSegment {
+                        text: text.get(start..end)?,
+                        ends_physical_line: true,
+                    });
                 }
                 _ => offset = offset.saturating_add(1),
             }
         }
         self.position = text.len();
-        text.get(start..self.position)
+        Some(SearchLineSegment {
+            text: text.get(start..self.position)?,
+            ends_physical_line: true,
+        })
     }
 }
 
-fn split_lines_cr_lf(text: &str) -> impl Iterator<Item = &str> + '_ {
-    CrLfLines { text, position: 0 }
+fn split_search_lines(text: &str) -> SearchLineSegments<'_> {
+    SearchLineSegments {
+        text,
+        position: 0,
+        lone_cr_ends_physical_line: !text.as_bytes().contains(&b'\n'),
+    }
 }
 
 /// Read one line with a hard per-line byte cap and a hard scan-byte cap.
@@ -1278,7 +1424,12 @@ fn finish_unterminated_private_key_line(
     last_byte: Option<u8>,
 ) -> bool {
     let terminated = last_byte.is_some_and(|byte| byte == b'\n' || byte == b'\r');
-    !terminated && private_key_block.is_some_and(PrivateKeyBlock::finish_line)
+    let Some(block) = private_key_block else {
+        return false;
+    };
+    let redacted = !terminated && block.finish_line();
+    block.finish_physical_line();
+    redacted
 }
 
 /// Read one line without private-key scanning.
@@ -1487,11 +1638,6 @@ impl Tool for PatchFileTool {
                 safety_policy
                     .check_write_path(&anchored_path)
                     .map_err(file_safety_error)?;
-                refuse_new_redacted_placeholder(
-                    &anchored_path,
-                    old_text.as_bytes(),
-                    new_text.as_bytes(),
-                )?;
                 let resolved_target = path_policy.check_read(Path::new(&requested_path))?;
                 safety_policy
                     .check_read_path(&strip_windows_verbatim_drive(&resolved_target))
@@ -1513,6 +1659,15 @@ impl Tool for PatchFileTool {
                             safety_policy
                                 .check_write_path(&resolved)
                                 .map_err(file_safety_error)?;
+                            // Validate only the region this patch replaces.
+                            // A whole-file placeholder count can be satisfied
+                            // by placeholders elsewhere in the file and would
+                            // let a newly introduced placeholder through.
+                            refuse_new_redacted_placeholder(
+                                &resolved,
+                                old_text.as_bytes(),
+                                new_text.as_bytes(),
+                            )?;
                             let (updated, replacements, fuzzy) = patch_contents(
                                 &resolved,
                                 raw_bytes,
@@ -1520,7 +1675,6 @@ impl Tool for PatchFileTool {
                                 &new_text,
                                 replace_all,
                             )?;
-                            refuse_new_redacted_placeholder(&resolved, raw_bytes, &updated)?;
                             summary = Some((replacements, fuzzy));
                             Ok(updated)
                         },
@@ -1779,6 +1933,14 @@ fn original_match_end(
     if end == 0 {
         return 0;
     }
+    if normalized.text.as_bytes().get(end.saturating_sub(1)) == Some(&b'\n') {
+        // The matched needle already covers its line terminator: end exactly
+        // after that preserved LF/CRLF instead of consuming a following
+        // blank or whitespace-only line, or trailing EOF whitespace.
+        return normalized.offsets[end.saturating_sub(1)]
+            .saturating_add(1)
+            .min(original.len());
+    }
     if end >= normalized.text.len() {
         return original.len();
     }
@@ -1892,9 +2054,10 @@ impl Tool for SearchFilesTool {
         let report_glob = raw_file_glob;
         let path_policy = ctx.path_policy.clone();
         let hermes_home = ctx.hermes_home.clone();
+        let secrets = ctx.secrets.clone();
         let (root, hits, truncated, matched) =
             tokio::task::spawn_blocking(move || -> HermesResult<_> {
-                search_files_blocking(&path_policy, &hermes_home, &requested_path, &spec)
+                search_files_blocking(&path_policy, &hermes_home, &requested_path, &spec, &secrets)
             })
             .await
             .map_err(|error| {
@@ -2171,12 +2334,34 @@ fn visited_file_identity_matches(file: &File, resolved: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
+        let Ok(open_metadata) = file.metadata() else {
+            return false;
+        };
+        if !open_metadata.is_file() {
+            return false;
+        }
+        // Inspect the path without following a final symlink or reparse point,
+        // and refuse anything that is not a plain file before opening it. A
+        // concurrent swap to a named pipe or device therefore cannot stall
+        // this check or open a special file.
+        let Ok(path_metadata) = std::fs::symlink_metadata(resolved) else {
+            return false;
+        };
+        if !path_metadata.is_file() {
+            return false;
+        }
         let Ok(open_identity) = file_identity(file) else {
             return false;
         };
         let Ok(path_handle) = File::open(resolved) else {
             return false;
         };
+        let Ok(path_handle_metadata) = path_handle.metadata() else {
+            return false;
+        };
+        if !path_handle_metadata.is_file() {
+            return false;
+        }
         let Ok(path_identity) = file_identity(&path_handle) else {
             return false;
         };
@@ -2190,6 +2375,7 @@ fn search_files_blocking(
     hermes_home: &HermesHome,
     requested_path: &str,
     spec: &SearchSpec,
+    secrets: &SecretScope,
 ) -> HermesResult<(PathBuf, Vec<String>, bool, usize)> {
     let mut results = SearchResults::default();
     let mut files_scanned: usize = 0;
@@ -2215,7 +2401,9 @@ fn search_files_blocking(
         // workspace root tolerates both denials. A broad root with no normal
         // component (`/`, `C:\`) is a filesystem root and stays refused, as
         // does any narrower start the guard refuses.
-        let root_is_workspace = anchored_start.components().eq(workspace_root.components());
+        let root_is_workspace = std::fs::canonicalize(&anchored_start).is_ok_and(|resolved| {
+            strip_windows_verbatim_drive(&resolved) == canonical_workspace_root
+        }) || anchored_start.components().eq(workspace_root.components());
         let root_denial_tolerated = match denial {
             OutboundPathDenial::HermesCredentialStore => true,
             OutboundPathDenial::BroadRoot => anchored_start
@@ -2264,7 +2452,34 @@ fn search_files_blocking(
                 return Ok(ControlFlow::Continue(()));
             }
             match spec.target {
-                SearchTarget::Files => Ok(search_files_only(&relative, spec, &mut results)),
+                SearchTarget::Files => {
+                    let metadata = match file.metadata() {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            tracing::warn!(
+                                path = %display_path.display(),
+                                %error,
+                                "skipping search file with unreadable metadata"
+                            );
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                    };
+                    if !metadata.is_file() {
+                        tracing::warn!(
+                            path = %display_path.display(),
+                            "skipping search target that is not a regular file"
+                        );
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    if has_multiple_hardlinks(&metadata) {
+                        tracing::warn!(
+                            path = %display_path.display(),
+                            "skipping search file with multiple hard links"
+                        );
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    Ok(search_files_only(&relative, spec, &mut results))
+                }
                 SearchTarget::Content => {
                     let Some(regex) = spec.regex.as_ref() else {
                         return Err(ToolError::Execution(
@@ -2277,6 +2492,8 @@ fn search_files_blocking(
                         file,
                         spec,
                         regex,
+                        secrets,
+                        is_config_like_path(&resolved),
                         &mut bytes_scanned,
                         &mut results,
                     ))
@@ -2318,12 +2535,19 @@ fn search_files_only(
 ///
 /// Context is streamed one line at a time: at most `context_lines` unemitted
 /// preceding lines are retained, and following context is drained by a counter,
-/// so memory is independent of the file's line count.
+/// so memory is independent of the file's line count. Every line is redacted
+/// before it is matched, rendered, or buffered, so the regex can never be used
+/// as an oracle for material the output would redact: configuration-like files
+/// also redact generic credential assignments, while every other file keeps
+/// source-code identifiers such as `password: String` intact.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn search_content_file(
     display_path: &Path,
     file: File,
     spec: &SearchSpec,
     regex: &Regex,
+    secrets: &SecretScope,
+    config_like: bool,
     bytes_scanned: &mut u64,
     results: &mut SearchResults,
 ) -> ControlFlow<()> {
@@ -2379,37 +2603,55 @@ fn search_content_file(
         return ControlFlow::Continue(());
     }
     let text = String::from_utf8_lossy(&bytes);
-    let mut before_context: VecDeque<(usize, &str)> = VecDeque::with_capacity(spec.context_lines);
+    let mut before_context: VecDeque<(usize, String)> = VecDeque::with_capacity(spec.context_lines);
     let mut after_remaining = 0_usize;
     let mut emitted_through: Option<usize> = None;
     let mut hit_limit_reached = false;
     let mut private_key_block = PrivateKeyBlock::default();
-    for (index, line) in split_lines_cr_lf(text.as_ref()).enumerate() {
+    for (index, segment) in split_search_lines(text.as_ref()).enumerate() {
         if hit_limit_reached && after_remaining == 0 {
             break;
         }
-        let private_key_line = private_key_block.observe_line(line.as_bytes());
+        let line = segment.text;
+        let private_key_line =
+            private_key_block.observe_line(line.as_bytes(), segment.ends_physical_line);
         if private_key_line {
             if after_remaining > 0 {
                 after_remaining = after_remaining.saturating_sub(1);
             }
             continue;
         }
+        // Redact before matching, rendering, or truncating the snippet, so the
+        // regex can never be used as an oracle for material the output would
+        // redact, a partially truncated secret can never survive, and buffered
+        // context carries the same safe text as a direct hit.
+        let prepared: String = if config_like {
+            Redactor::redact_text(line, Some(secrets))
+        } else {
+            Redactor::redact_file_content(line, Some(secrets))
+        };
         if hit_limit_reached {
-            if emit_search_line(results, display_path, index, line, &mut emitted_through).is_break()
+            if emit_search_line(
+                results,
+                display_path,
+                index,
+                prepared.as_str(),
+                &mut emitted_through,
+            )
+            .is_break()
             {
                 return ControlFlow::Break(());
             }
             after_remaining = after_remaining.saturating_sub(1);
             continue;
         }
-        if regex.is_match(line) {
+        if regex.is_match(prepared.as_str()) {
             let hit_limit = results.record_match();
             if emit_search_match(
                 results,
                 display_path,
                 index,
-                line,
+                prepared.as_str(),
                 &before_context,
                 &mut emitted_through,
             )
@@ -2426,7 +2668,14 @@ fn search_content_file(
                 continue;
             }
         } else if after_remaining > 0 {
-            if emit_search_line(results, display_path, index, line, &mut emitted_through).is_break()
+            if emit_search_line(
+                results,
+                display_path,
+                index,
+                prepared.as_str(),
+                &mut emitted_through,
+            )
+            .is_break()
             {
                 return ControlFlow::Break(());
             }
@@ -2436,7 +2685,7 @@ fn search_content_file(
             if before_context.len() >= spec.context_lines {
                 before_context.pop_front();
             }
-            before_context.push_back((index, line));
+            before_context.push_back((index, prepared));
         }
     }
     if hit_limit_reached {
@@ -2452,7 +2701,7 @@ fn emit_search_match(
     display_path: &Path,
     line_index: usize,
     line: &str,
-    before_context: &VecDeque<(usize, &str)>,
+    before_context: &VecDeque<(usize, String)>,
     emitted_through: &mut Option<usize>,
 ) -> ControlFlow<()> {
     for (context_index, context) in before_context {
@@ -2460,7 +2709,7 @@ fn emit_search_match(
             results,
             display_path,
             *context_index,
-            context,
+            context.as_str(),
             emitted_through,
         )
         .is_break()
@@ -2595,7 +2844,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use hermes_core::{HermesHome, SessionId};
+    use hermes_core::{HermesHome, SecretScope, SessionId};
     use hermes_skills::SkillManager;
     use hermes_storage::StateStore;
     use hermes_terminal::{LocalTerminal, TerminalBackend};
@@ -2632,6 +2881,14 @@ mod tests {
             max_delegation_depth: 2,
             subagent_runner: None,
         }
+    }
+
+    fn context_with_secret(root: &Path, key: &str, value: &str) -> ToolContext {
+        let mut ctx = context(root);
+        let mut secrets = SecretScope::in_memory();
+        secrets.set(key, value).unwrap();
+        ctx.secrets = Arc::new(secrets);
+        ctx
     }
 
     #[test]
@@ -5011,28 +5268,6 @@ mod tests {
         assert_eq!(footer.output, "cr_key.txt:5:footer");
     }
 
-    #[test]
-    fn split_lines_cr_lf_matches_lf_and_crlf_line_semantics() {
-        for text in [
-            "",
-            "one",
-            "one\n",
-            "one\n\nthree",
-            "one\r\n",
-            "one\r\ntwo\r\nthree\r\n",
-        ] {
-            assert_eq!(
-                split_lines_cr_lf(text).collect::<Vec<_>>(),
-                text.lines().collect::<Vec<_>>(),
-                "{text:?}"
-            );
-        }
-        assert_eq!(
-            split_lines_cr_lf("header\rbegin\rbody\rend\rfooter\r").collect::<Vec<_>>(),
-            vec!["header", "begin", "body", "end", "footer"]
-        );
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn hardlinked_files_are_refused_by_read_search_and_patch() {
@@ -5091,6 +5326,7 @@ mod tests {
 
         let spec = SearchSpec::new(SearchTarget::Content, "needle", None, 0, false).unwrap();
         let regex = spec.regex.as_ref().unwrap();
+        let secrets = SecretScope::in_memory();
         let mut bytes_scanned = 0_u64;
         let mut results = SearchResults::default();
         let flow = search_content_file(
@@ -5098,6 +5334,8 @@ mod tests {
             File::open(&path).unwrap(),
             &spec,
             regex,
+            &secrets,
+            false,
             &mut bytes_scanned,
             &mut results,
         );
@@ -5115,6 +5353,7 @@ mod tests {
 
         let spec = SearchSpec::new(SearchTarget::Content, "needle", None, 0, false).unwrap();
         let regex = spec.regex.as_ref().unwrap();
+        let secrets = SecretScope::in_memory();
         let mut bytes_scanned = SEARCH_MAX_SCANNED_BYTES - 3;
         let mut results = SearchResults::default();
         let flow = search_content_file(
@@ -5122,6 +5361,8 @@ mod tests {
             File::open(&path).unwrap(),
             &spec,
             regex,
+            &secrets,
+            false,
             &mut bytes_scanned,
             &mut results,
         );
@@ -5155,5 +5396,616 @@ mod tests {
                 result.output
             );
         }
+
+        let cfg_password = "synthetic_cfg_password_3a7";
+        std::fs::write(
+            directory.path().join("service.cfg"),
+            format!("password = \"{cfg_password}\"\n"),
+        )
+        .unwrap();
+        let cfg_result = ReadFileTool::new()
+            .execute(json!({ "path": "service.cfg" }), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            cfg_result.output.starts_with("1\t"),
+            "{}",
+            cfg_result.output
+        );
+        assert!(
+            cfg_result.output.contains("password"),
+            "{}",
+            cfg_result.output
+        );
+        assert!(
+            cfg_result.output.contains("[REDACTED]"),
+            "{}",
+            cfg_result.output
+        );
+        assert!(
+            !cfg_result.output.contains(cfg_password),
+            "{}",
+            cfg_result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn search_files_redacts_config_lines_and_scope_values_in_hits_and_context() {
+        let directory = TempDir::new().unwrap();
+        let scope_secret = "synthetic_search_scope_secret_9f3";
+        let config_secret = "synthetic_config_assignment_7c1";
+        let cfg_password = "synthetic_cfg_password_3a7";
+        std::fs::write(
+            directory.path().join("app.yaml"),
+            format!("before needle context\napi_key = \"{config_secret}\"\nneedle after\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("notes.txt"),
+            format!("needle value {scope_secret}\nplain context\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("service.cfg"),
+            format!("cfg needle\npassword = \"{cfg_password}\"\n"),
+        )
+        .unwrap();
+        let ctx = context_with_secret(directory.path(), "SEARCH_SCOPE_TOKEN", scope_secret);
+
+        let result = SearchFilesTool::new()
+            .execute(json!({ "pattern": "needle", "context_lines": 3 }), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            result.metadata["hits"]
+                .as_u64()
+                .is_some_and(|hits| hits >= 2),
+            "{}",
+            result.metadata
+        );
+        assert!(result.output.contains("cfg needle"), "{}", result.output);
+        assert!(result.output.contains("[REDACTED]"), "{}", result.output);
+        for forbidden in [scope_secret, config_secret, cfg_password] {
+            assert!(
+                !result.output.contains(forbidden),
+                "search leaked {forbidden}: {}",
+                result.output
+            );
+        }
+
+        let broad = SearchFilesTool::new()
+            .execute(json!({ "pattern": ".*", "context_lines": 2 }), &ctx)
+            .await
+            .unwrap();
+        assert!(broad.output.contains("cfg needle"), "{}", broad.output);
+        for forbidden in [scope_secret, config_secret, cfg_password] {
+            assert!(
+                !broad.output.contains(forbidden),
+                "broad search leaked {forbidden}: {}",
+                broad.output
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_local_symlinked_hermes_profiles_is_skipped_without_bricking_tools() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let outside_profiles = outside.path().join("profiles");
+        std::fs::create_dir_all(outside_profiles.join("victim")).unwrap();
+        std::fs::write(
+            outside_profiles.join("victim/auth.json"),
+            "outside needle secret marker\n",
+        )
+        .unwrap();
+        for index in 0..=MAX_DISCOVERED_HERMES_PROFILES {
+            std::fs::write(
+                outside_profiles.join(format!("filler-{index:03}.txt")),
+                "filler\n",
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(directory.path().join(".hermes")).unwrap();
+        symlink(&outside_profiles, directory.path().join(".hermes/profiles")).unwrap();
+        std::fs::write(directory.path().join("notes.txt"), "ordinary needle\n").unwrap();
+        let ctx = context(directory.path());
+
+        assert!(
+            file_safety_policy_for(directory.path(), &ctx.hermes_home).is_ok(),
+            "untrusted workspace profiles must not brick the policy"
+        );
+
+        let read = ReadFileTool::new()
+            .execute(json!({ "path": "notes.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert!(read.output.contains("ordinary needle"));
+
+        WriteFileTool::new()
+            .execute(
+                json!({ "path": "created.txt", "content": "created needle\n" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "created.txt",
+                    "old_text": "created",
+                    "new_text": "patched"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        let search = SearchFilesTool::new()
+            .execute(json!({ "pattern": "needle" }), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            search.output.contains("patched needle"),
+            "{}",
+            search.output
+        );
+        assert!(
+            !search.output.contains("outside needle secret marker"),
+            "{}",
+            search.output
+        );
+        assert!(!search.output.contains("victim"), "{}", search.output);
+
+        let error = ReadFileTool::new()
+            .execute(json!({ "path": ".hermes/profiles/victim/auth.json" }), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[test]
+    fn workspace_local_non_directory_and_oversized_hermes_profiles_are_skipped() {
+        let non_directory = TempDir::new().unwrap();
+        std::fs::create_dir_all(non_directory.path().join(".hermes")).unwrap();
+        std::fs::write(non_directory.path().join(".hermes/profiles"), "not a dir").unwrap();
+        std::fs::write(non_directory.path().join("notes.txt"), "ordinary needle\n").unwrap();
+        let hermes = HermesHome::new(non_directory.path(), "default").unwrap();
+        assert!(
+            file_safety_policy_for(non_directory.path(), &hermes).is_ok(),
+            "a non-directory workspace profiles entry must be skipped"
+        );
+        assert_eq!(
+            discover_direct_profiles(&non_directory.path().join(".hermes"), false).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+
+        let oversized = TempDir::new().unwrap();
+        let profiles = oversized.path().join(".hermes/profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        for index in 0..=MAX_DISCOVERED_HERMES_PROFILES {
+            std::fs::write(profiles.join(format!("profile-{index:03}")), "filler").unwrap();
+        }
+        std::fs::write(oversized.path().join("notes.txt"), "ordinary needle\n").unwrap();
+        let hermes = HermesHome::new(oversized.path(), "default").unwrap();
+        assert!(
+            file_safety_policy_for(oversized.path(), &hermes).is_ok(),
+            "an oversized untrusted profiles tree must be skipped"
+        );
+        assert_eq!(
+            discover_direct_profiles(&oversized.path().join(".hermes"), false).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_hermes_home_symlinked_profiles_fails_closed() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::create_dir_all(outside.path().join("profiles/sibling")).unwrap();
+        std::fs::write(
+            outside.path().join("profiles/sibling/auth.json"),
+            "outside sibling auth\n",
+        )
+        .unwrap();
+        symlink(
+            outside.path().join("profiles"),
+            home.path().join("profiles"),
+        )
+        .unwrap();
+        let hermes = HermesHome::new(home.path(), "default").unwrap();
+
+        assert!(
+            matches!(
+                file_safety_policy_for(workspace.path(), &hermes),
+                Err(OutboundPathDenial::IoError)
+            ),
+            "a trusted Hermes home with a symlinked profiles tree must fail closed"
+        );
+        assert_eq!(
+            discover_direct_profiles(home.path(), true),
+            Err(OutboundPathDenial::IoError)
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_cr_cannot_self_close_a_private_key_block() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let contents = concat!(
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "\r",
+            "-----END RSA PRIVATE KEY-----",
+            "\n",
+            "raw_key_body_marker\n",
+            "footer\n"
+        );
+        std::fs::write(directory.path().join("embedded_cr_key.txt"), contents).unwrap();
+
+        let page = ReadFileTool::new()
+            .execute(
+                json!({ "path": "embedded_cr_key.txt", "offset": 2, "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.output, "2\t[REDACTED]");
+        assert!(!page.output.contains("raw_key_body_marker"));
+
+        let search = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "raw_key_body_marker", "path": "embedded_cr_key.txt" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(search.metadata["hits"], 0);
+        assert!(!search.output.contains("raw_key_body_marker"));
+    }
+
+    #[tokio::test]
+    async fn overlong_private_key_end_armor_is_symmetric_and_pair_specific() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let padding = "A".repeat(700);
+        let begin = concat!("-----BEGIN ", "PRIVATE KEY-----\n");
+        let end = format!("-----END {padding}PRIVATE KEY-----\n");
+        let contents = format!("{begin}overlong_end_body\n{end}visible_after_end\n");
+        std::fs::write(directory.path().join("overlong_end_key.txt"), contents).unwrap();
+
+        let body = ReadFileTool::new()
+            .execute(
+                json!({ "path": "overlong_end_key.txt", "offset": 2, "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(body.output, "2\t[REDACTED]");
+
+        let footer = ReadFileTool::new()
+            .execute(
+                json!({ "path": "overlong_end_key.txt", "offset": 4, "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(footer.output, "4\tvisible_after_end");
+
+        let body_search = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "overlong_end_body", "path": "overlong_end_key.txt" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(body_search.metadata["hits"], 0);
+
+        let certificate = format!(
+            "-----BEGIN CERTIFICATE-----{padding} private note\nvisible_after_certificate\n"
+        );
+        std::fs::write(
+            directory.path().join("overlong_certificate.txt"),
+            certificate,
+        )
+        .unwrap();
+        let certificate_page = ReadFileTool::new()
+            .execute(
+                json!({ "path": "overlong_certificate.txt", "offset": 2, "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(certificate_page.output, "2\tvisible_after_certificate");
+        let certificate_search = SearchFilesTool::new()
+            .execute(
+                json!({
+                    "pattern": "visible_after_certificate",
+                    "path": "overlong_certificate.txt"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(certificate_search.metadata["hits"], 1);
+    }
+
+    #[tokio::test]
+    async fn read_file_redacts_scope_values_in_non_config_files_and_recognizes_credentials() {
+        let directory = TempDir::new().unwrap();
+        let scope_secret = "synthetic_non_config_secret_4b8";
+        let ctx = context_with_secret(directory.path(), "NOTES_TOKEN", scope_secret);
+        std::fs::write(
+            directory.path().join("notes.txt"),
+            format!("payload {scope_secret}\n"),
+        )
+        .unwrap();
+        let result = ReadFileTool::new()
+            .execute(json!({ "path": "notes.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert!(result.output.contains("[REDACTED]"), "{}", result.output);
+        assert!(!result.output.contains(scope_secret), "{}", result.output);
+
+        std::fs::write(directory.path().join("benign.txt"), "let token = 42;\n").unwrap();
+        let empty_ctx = context(directory.path());
+        let benign = ReadFileTool::new()
+            .execute(json!({ "path": "benign.txt" }), &empty_ctx)
+            .await
+            .unwrap();
+        assert_eq!(benign.output, "1\tlet token = 42;");
+
+        for name in [
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            ".pgpass",
+            ".htpasswd",
+            "service.cfg",
+        ] {
+            assert!(
+                is_config_like_path(Path::new(name)),
+                "{name} must be treated as a configuration-like credential file"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_and_search_preserve_source_declarations_while_redacting_secrets() {
+        let directory = TempDir::new().unwrap();
+        let scope_secret = "synthetic_source_scope_secret_2e1";
+        let stripe_token = format!("sk_live_{}", "A".repeat(24));
+        let source = concat!(
+            "struct Credentials {\n",
+            "    password: String,\n",
+            "    api_key: String,\n",
+            "}\n",
+        );
+        std::fs::write(
+            directory.path().join("demo.rs"),
+            format!(
+                "{source}const SCOPE: &str = \"{scope_secret}\";\nconst STRIPE: &str = \"{stripe_token}\";\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("app.yaml"),
+            "password = \"synthetic_yaml_password_5d4\"\n",
+        )
+        .unwrap();
+
+        let ctx = context_with_secret(directory.path(), "SOURCE_TOKEN", scope_secret);
+        let page = ReadFileTool::new()
+            .execute(json!({ "path": "demo.rs" }), &ctx)
+            .await
+            .unwrap();
+        for (index, expected) in source.lines().enumerate() {
+            assert!(
+                page.output
+                    .lines()
+                    .nth(index)
+                    .is_some_and(|line| line == format!("{}\t{expected}", index + 1)),
+                "{}",
+                page.output
+            );
+        }
+        assert!(!page.output.contains(scope_secret), "{}", page.output);
+        assert!(!page.output.contains(&stripe_token), "{}", page.output);
+        assert_eq!(
+            page.output.matches("[REDACTED]").count(),
+            2,
+            "{}",
+            page.output
+        );
+
+        let struct_search = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "password: String", "path": "demo.rs" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(struct_search.metadata["hits"], 1);
+        assert!(
+            struct_search.output.contains("password: String"),
+            "{}",
+            struct_search.output
+        );
+        assert!(
+            !struct_search.output.contains("[REDACTED]"),
+            "{}",
+            struct_search.output
+        );
+
+        // Matching runs on the redacted line, so the raw regex can never be
+        // used as an oracle to confirm that a secret is present.
+        for oracle_pattern in [scope_secret, stripe_token.as_str()] {
+            let oracle = SearchFilesTool::new()
+                .execute(
+                    json!({ "pattern": oracle_pattern, "path": "demo.rs" }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(oracle.metadata["hits"], 0, "{}", oracle.output);
+            assert!(!oracle.output.contains(oracle_pattern), "{}", oracle.output);
+        }
+
+        let config_oracle = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "synthetic_yaml_password_5d4", "path": "app.yaml" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            config_oracle.metadata["hits"], 0,
+            "{}",
+            config_oracle.output
+        );
+
+        let config_search = SearchFilesTool::new()
+            .execute(json!({ "pattern": "password", "path": "app.yaml" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(config_search.metadata["hits"], 1);
+        assert!(
+            config_search.output.contains("password = [REDACTED]"),
+            "{}",
+            config_search.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_files_files_mode_skips_multi_hardlinked_candidates() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let target = directory.path().join("files-hardlink-target.txt");
+        let alias = directory.path().join("files-hardlink-alias.txt");
+        std::fs::write(&target, "needle\n").unwrap();
+        std::fs::hard_link(&target, &alias).unwrap();
+
+        let result = SearchFilesTool::new()
+            .execute(json!({ "pattern": "*", "target": "files" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["hits"], 0);
+        assert!(
+            !result.output.contains("files-hardlink"),
+            "{}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn fuzzy_patch_preserves_blank_and_eof_whitespace_after_terminated_needle() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+
+        let blank = directory.path().join("blank.txt");
+        std::fs::write(&blank, "alpha   \n   \nnext\n").unwrap();
+        PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "blank.txt",
+                    "old_text": "alpha\n",
+                    "new_text": "BETA\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&blank).unwrap(),
+            "BETA\n   \nnext\n"
+        );
+
+        let eof = directory.path().join("eof-whitespace.txt");
+        std::fs::write(&eof, "alpha   \n   ").unwrap();
+        PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "eof-whitespace.txt",
+                    "old_text": "alpha\n",
+                    "new_text": "BETA\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&eof).unwrap(), "BETA\n   ");
+    }
+
+    #[tokio::test]
+    async fn patch_placeholder_guard_uses_the_replaced_region() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let target = directory.path().join("region.txt");
+        let original = "keeper=[REDACTED]\napi_key=real-secret\n";
+        std::fs::write(&target, original).unwrap();
+
+        let error = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "region.txt",
+                    "old_text": "api_key=real-secret",
+                    "new_text": "api_key=[REDACTED]"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Validation(message) if message.contains("[REDACTED]")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+
+        PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "region.txt",
+                    "old_text": "keeper=[REDACTED]",
+                    "new_text": "keeper=[REDACTED] updated"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "keeper=[REDACTED] updated\napi_key=real-secret\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_files_accepts_canonical_workspace_root_spellings() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        std::fs::create_dir(directory.path().join("sub")).unwrap();
+        std::fs::write(
+            directory.path().join("sub/needle.txt"),
+            "needle canonical root\n",
+        )
+        .unwrap();
+
+        let result = SearchFilesTool::new()
+            .execute(json!({ "pattern": "needle", "path": "sub/.." }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["hits"], 1);
+        assert!(
+            result.output.contains("sub/needle.txt"),
+            "{}",
+            result.output
+        );
     }
 }
