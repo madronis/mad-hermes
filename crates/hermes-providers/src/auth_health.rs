@@ -843,6 +843,33 @@ impl ProviderAuthHealthStore {
         snapshot
     }
 
+    /// Publish a canonical provider authentication failure.
+    ///
+    /// This is the shared entry point for live 401s, terminal refresh
+    /// failures, and keepalive re-login notices. Duplicate observations are
+    /// deduplicated by the store while a live 401 still advances the revision
+    /// so an in-flight refresh holding the older revision cannot overwrite it.
+    pub fn report_provider_auth_failure(
+        &self,
+        home_key: &str,
+        provider: &str,
+        reason: StaleReason,
+        detail: &str,
+        profile: Option<&str>,
+        now_secs: f64,
+    ) -> AuthHealthCommit {
+        let provider = normalize_provider(provider);
+        let health = ProviderAuthHealth::new(
+            provider.clone(),
+            AuthHealthStatus::Stale,
+            Some(reason),
+            detail,
+            profile,
+            now_secs,
+        );
+        self.commit_inner(home_key, &provider, None, health, false, false)
+    }
+
     /// Record a causal live authentication rejection for one provider.
     ///
     /// Duplicate identical rejections advance the slot revision without
@@ -856,17 +883,39 @@ impl ProviderAuthHealthStore {
         profile: Option<&str>,
         now_secs: f64,
     ) -> Option<ProviderAuthHealth> {
-        let provider = normalize_provider(provider);
-        let health = ProviderAuthHealth::new(
-            provider.clone(),
-            AuthHealthStatus::Stale,
-            Some(StaleReason::ApiRejected401),
+        self.report_provider_auth_failure(
+            home_key,
+            provider,
+            StaleReason::ApiRejected401,
             detail,
             profile,
             now_secs,
-        );
-        self.commit_inner(home_key, &provider, None, health, false, false)
-            .transition
+        )
+        .transition
+    }
+
+    /// Record a terminal refresh rejection for one provider.
+    ///
+    /// Keepalive paths call this with [`StaleReason::RefreshRejected`] and the
+    /// local provider status detail; the returned transition is `None` when
+    /// the exact notice was already current.
+    pub fn record_refresh_rejected(
+        &self,
+        home_key: &str,
+        provider: &str,
+        detail: &str,
+        profile: Option<&str>,
+        now_secs: f64,
+    ) -> Option<ProviderAuthHealth> {
+        self.report_provider_auth_failure(
+            home_key,
+            provider,
+            StaleReason::RefreshRejected,
+            detail,
+            profile,
+            now_secs,
+        )
+        .transition
     }
 
     /// Commit a background observation without claiming a verified refresh.
@@ -2383,6 +2432,38 @@ mod tests {
                 .current_health("home", "openai-codex")
                 .expect("live rejection"),
             rejection.health
+        );
+    }
+
+    #[test]
+    fn store_publishes_and_dedups_refresh_rejected_notices() {
+        let store = ProviderAuthHealthStore::new();
+        let first = store.report_provider_auth_failure(
+            "home",
+            "nous",
+            StaleReason::RefreshRejected,
+            "fixture local status detail",
+            None,
+            3.0,
+        );
+        assert!(first.committed);
+        assert_eq!(first.health.reason, Some(StaleReason::RefreshRejected));
+        assert_eq!(
+            first.health.detail.as_deref(),
+            Some("fixture local status detail")
+        );
+        assert_eq!(store.revision("home", "nous"), 1);
+
+        let duplicate =
+            store.record_refresh_rejected("home", "nous", "fixture local status detail", None, 4.0);
+        assert!(duplicate.is_none());
+        assert_eq!(store.revision("home", "nous"), 1);
+        assert_eq!(
+            store
+                .current_health("home", "nous")
+                .expect("refresh rejection")
+                .checked_at,
+            3.0
         );
     }
 

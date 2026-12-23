@@ -23,9 +23,11 @@ pub mod failure;
 pub mod fast_mode;
 pub mod llm_http_response;
 pub mod model_cache_fingerprint;
+pub mod nous_keepalive;
 pub mod openai;
 pub mod pool;
 pub mod prompt_caching;
+pub mod provider_selection;
 pub mod reasoning;
 pub mod responses;
 pub mod router;
@@ -62,15 +64,27 @@ pub use model_cache_fingerprint::{
     ModelListCache, ModelListCacheFingerprint, ProviderMemoHook, SettingsKey, SettingsValue,
     canonical_settings_digest,
 };
+pub use nous_keepalive::{
+    NOUS_RELOGIN_FALLBACK_DETAIL, NousAuthRefreshError, NousCredentialPool, NousKeepaliveBackend,
+    NousPoolEntry, ProviderAuthFailureSink, StoreAuthFailureSink, nous_pool_all_dead,
+    publish_nous_relogin_required, refresh_nous_auth_keepalive_once,
+};
 pub use openai::OpenAiCompatibleProvider;
 pub use pool::{
-    CredentialAuthError, CredentialAuthType, CredentialPool, CredentialPoolSummary,
-    CredentialState, LIVE_RETRY_WAIT_CAP, PooledCredential, RetryConfig, compute_backoff,
-    is_retryable_status,
+    CredentialAuthError, CredentialAuthType, CredentialPool, CredentialPoolEntry,
+    CredentialPoolSummary, CredentialState, LIVE_RETRY_WAIT_CAP, PooledCredential, RetryConfig,
+    compute_backoff, is_retryable_status,
 };
 pub use prompt_caching::{
     CacheControlOptions, CacheTtl, PromptCachePlan, apply_anthropic_cache_control,
     build_prompt_cache_plan, is_one_shot_request,
+};
+pub use provider_selection::{
+    ApiKeyCredentialPool, ApiKeyProviderStatus, CredentialPoolView, ProviderSecret,
+    ProviderSecretSource, api_key_provider_status, credential_pool_has_non_dead_entry,
+    credential_pool_is_usable, credential_pool_is_usable_at, has_usable_secret,
+    looks_like_openrouter_key, openrouter_auto_detected, resolve_api_key_provider_secret,
+    resolve_api_key_provider_secret_from_scope,
 };
 pub use responses::OpenAiResponsesProvider;
 pub use router::{

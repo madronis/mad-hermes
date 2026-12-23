@@ -160,6 +160,54 @@ pub struct CredentialPoolSummary {
     pub any_relogin_required: bool,
 }
 
+/// Non-secret snapshot of one credential-pool row.
+///
+/// The snapshot deliberately omits the credential value. Callers use it to
+/// distinguish permanently dead rows from temporary cooldowns and expired
+/// OAuth grants without being able to serialize a pool secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialPoolEntry {
+    /// Lifecycle state at the snapshot time; dead takes precedence over cooldown.
+    pub state: CredentialState,
+    /// Authentication scheme used by the row.
+    pub auth_type: CredentialAuthType,
+    /// Whether the owner opted the row out of selection.
+    pub opted_out: bool,
+    /// Whether the row holds no non-whitespace credential value.
+    pub blank: bool,
+    /// Whether an OAuth grant has a positive expiry at or before the snapshot time.
+    pub oauth_expired: bool,
+}
+
+impl CredentialPoolEntry {
+    /// Return whether the row is permanently dead.
+    #[must_use]
+    pub fn is_dead(self) -> bool {
+        self.state == CredentialState::Dead
+    }
+
+    /// Return whether the row is temporarily cooling down, rather than dead.
+    #[must_use]
+    pub fn is_exhausted(self) -> bool {
+        self.state == CredentialState::Exhausted
+    }
+
+    /// Return whether the row uses an OAuth grant.
+    #[must_use]
+    pub fn is_oauth(self) -> bool {
+        self.auth_type == CredentialAuthType::OAuth
+    }
+
+    /// Return whether the row can serve a request at the snapshot time.
+    #[must_use]
+    pub fn is_available(self) -> bool {
+        self.state == CredentialState::Active
+            && !self.opted_out
+            && !self.blank
+            && !self.oauth_expired
+    }
+}
+
 /// One credential and the constraints under which it may serve a provider session.
 #[derive(Clone)]
 pub struct PooledCredential {
@@ -169,6 +217,7 @@ pub struct PooledCredential {
     auth_type: CredentialAuthType,
     dead: bool,
     last_auth_error: Option<CredentialAuthError>,
+    expires_at_epoch_secs: Option<i64>,
 }
 
 /// Returns `raw` with URL userinfo, query, fragment, and embedded secret patterns
@@ -220,6 +269,7 @@ impl std::fmt::Debug for PooledCredential {
             .field("auth_type", &self.auth_type)
             .field("dead", &self.dead)
             .field("last_auth_error", &self.last_auth_error)
+            .field("expires_at_epoch_secs", &self.expires_at_epoch_secs)
             .finish()
     }
 }
@@ -234,6 +284,7 @@ impl PooledCredential {
             auth_type: CredentialAuthType::ApiKey,
             dead: false,
             last_auth_error: None,
+            expires_at_epoch_secs: None,
         }
     }
 
@@ -258,6 +309,23 @@ impl PooledCredential {
     pub fn with_auth_type(mut self, auth_type: CredentialAuthType) -> Self {
         self.auth_type = auth_type;
         self
+    }
+
+    /// Record the OAuth grant expiry as Unix epoch seconds.
+    ///
+    /// Non-positive values are ignored so a sentinel zero cannot make a grant
+    /// look expired before it was ever refreshed. API-key credentials do not
+    /// use this field.
+    #[must_use]
+    pub fn with_expires_at_epoch_secs(mut self, expires_at_epoch_secs: i64) -> Self {
+        self.expires_at_epoch_secs = (expires_at_epoch_secs > 0).then_some(expires_at_epoch_secs);
+        self
+    }
+
+    /// Returns the OAuth grant expiry as Unix epoch seconds, when configured.
+    #[must_use]
+    pub fn expires_at_epoch_secs(&self) -> Option<i64> {
+        self.expires_at_epoch_secs
     }
 
     /// Returns the authentication scheme used when presenting this credential.
@@ -347,9 +415,18 @@ struct CredentialEntry {
     dead: bool,
     /// Sanitized record of the failure that marked this credential dead.
     last_auth_error: Option<CredentialAuthError>,
+    /// Optional OAuth grant expiry as Unix epoch seconds.
+    expires_at_epoch_secs: Option<i64>,
 }
 
 impl CredentialEntry {
+    /// Return whether this row is an OAuth grant whose positive expiry has passed.
+    fn oauth_expired_at(&self, now_epoch_secs: i64) -> bool {
+        self.auth_type == CredentialAuthType::OAuth
+            && self
+                .expires_at_epoch_secs
+                .is_some_and(|expires_at| expires_at > 0 && expires_at <= now_epoch_secs)
+    }
     fn serves_endpoint(&self, session_endpoint: &str) -> bool {
         let Some(base_url) = self.base_url.as_deref() else {
             return true;
@@ -432,6 +509,7 @@ impl CredentialPool {
                 auth_type: credential.auth_type,
                 dead: credential.dead,
                 last_auth_error: credential.last_auth_error,
+                expires_at_epoch_secs: credential.expires_at_epoch_secs,
             })
             .collect();
 
@@ -455,6 +533,100 @@ impl CredentialPool {
     /// Dead credentials are never returned.
     pub fn next_key_for_endpoint(&self, session_endpoint: &str) -> Option<Zeroizing<String>> {
         self.next_key_inner(Some(session_endpoint), &[])
+    }
+
+    /// Return a non-secret snapshot of every pool row at the current time.
+    #[must_use]
+    pub fn entries(&self) -> Vec<CredentialPoolEntry> {
+        self.entries_at_epoch_secs(OffsetDateTime::now_utc().unix_timestamp())
+    }
+
+    /// Return a non-secret snapshot of every pool row at `now_epoch_secs`.
+    ///
+    /// The snapshot is read-only and never advances the rotation cursor. Dead
+    /// rows remain present so callers can distinguish an all-dead pool from an
+    /// empty one; cooldown rows remain present and are classified as
+    /// [`CredentialState::Exhausted`].
+    #[must_use]
+    pub fn entries_at_epoch_secs(&self, now_epoch_secs: i64) -> Vec<CredentialPoolEntry> {
+        let state = self.lock_state();
+        let now = OffsetDateTime::from_unix_timestamp(now_epoch_secs)
+            .unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let evaluated_epoch_secs = now.unix_timestamp();
+        state
+            .entries
+            .iter()
+            .map(|entry| CredentialPoolEntry {
+                state: entry.state_at(now),
+                auth_type: entry.auth_type,
+                opted_out: entry.opted_out,
+                blank: entry.key.trim().is_empty(),
+                oauth_expired: entry.oauth_expired_at(evaluated_epoch_secs),
+            })
+            .collect()
+    }
+
+    /// Return whether any non-dead row exists, including one in cooldown.
+    #[must_use]
+    pub fn has_non_dead(&self) -> bool {
+        self.lock_state().entries.iter().any(|entry| !entry.dead)
+    }
+
+    /// Return whether any row can serve a request at the current time.
+    ///
+    /// Cooling-down rows are not available to an actual request, but remain
+    /// eligible for human-facing provider pickers through [`Self::has_non_dead`].
+    #[must_use]
+    pub fn has_available(&self) -> bool {
+        self.has_available_at_epoch_secs(OffsetDateTime::now_utc().unix_timestamp())
+    }
+
+    /// Return whether any row can serve a request at `now_epoch_secs`.
+    ///
+    /// A dead row, an opt-out, a blank value, an active cooldown, and an
+    /// expired OAuth grant are all unavailable.
+    #[must_use]
+    pub fn has_available_at_epoch_secs(&self, now_epoch_secs: i64) -> bool {
+        let state = self.lock_state();
+        let now = OffsetDateTime::from_unix_timestamp(now_epoch_secs)
+            .unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let evaluated_epoch_secs = now.unix_timestamp();
+        state.entries.iter().any(|entry| {
+            !entry.dead
+                && !entry.opted_out
+                && !entry.key.trim().is_empty()
+                && !entry.oauth_expired_at(evaluated_epoch_secs)
+                && entry
+                    .cooldown_until
+                    .as_ref()
+                    .is_none_or(|until| until <= &now)
+        })
+    }
+
+    /// Return every non-dead API-key candidate in rotation order.
+    ///
+    /// This mirrors the optimistic API-key fallback path: the cursor row is
+    /// tried first, followed by the remaining rows. Dead rows, opted-out rows,
+    /// and blank values are skipped. A cooling-down row is still returned
+    /// because API-key fallback selection does not treat a rate limit as a
+    /// signed-out credential; callers that need a request-ready key should use
+    /// [`Self::next_key`] instead.
+    #[must_use]
+    pub fn api_key_candidates(&self) -> Vec<Zeroizing<String>> {
+        let state = self.lock_state();
+        let count = state.entries.len();
+        let mut candidates = Vec::with_capacity(count);
+        for offset in 0..count {
+            let index = (state.cursor.saturating_add(offset)) % count;
+            let Some(entry) = state.entries.get(index) else {
+                continue;
+            };
+            if entry.dead || entry.opted_out || entry.key.trim().is_empty() {
+                continue;
+            }
+            candidates.push(Zeroizing::new(entry.key.as_str().to_owned()));
+        }
+        candidates
     }
 
     /// Returns the next usable credential serving `session_endpoint` while
@@ -1652,5 +1824,49 @@ mod tests {
             assert!(auth_error.relogin_required);
             assert_eq!(auth_error.reason, "still invalid");
         }
+    }
+
+    #[test]
+    fn entries_and_api_key_candidates_skip_dead_but_keep_cooldown() {
+        let pool = CredentialPool::from_credentials(vec![
+            PooledCredential::new(key("dead-key")),
+            PooledCredential::new(key("cooling-key")),
+            PooledCredential::new(key("live-key")),
+        ]);
+        assert!(pool.mark_dead(0, "revoked", true));
+        pool.mark_rate_limited("cooling-key", Duration::from_secs(600));
+
+        let entries = pool.entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].state, CredentialState::Dead);
+        assert_eq!(entries[1].state, CredentialState::Exhausted);
+        assert_eq!(entries[2].state, CredentialState::Active);
+        assert!(pool.has_non_dead());
+        assert!(pool.has_available());
+
+        let candidates = pool.api_key_candidates();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cooling-key", "live-key"]
+        );
+
+        pool.mark_rate_limited("live-key", Duration::from_secs(600));
+        assert!(!pool.has_available());
+        assert_eq!(
+            pool.api_key_candidates()
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cooling-key", "live-key"]
+        );
+
+        assert!(pool.mark_dead(1, "revoked", true));
+        assert!(pool.mark_dead(2, "revoked", true));
+        assert!(pool.all_dead());
+        assert!(!pool.has_non_dead());
+        assert_eq!(pool.api_key_candidates().len(), 0);
     }
 }
