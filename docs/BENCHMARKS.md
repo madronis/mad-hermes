@@ -60,9 +60,11 @@ claims.
   `pending local measurement`. Do not replace an unmeasured cell with `0`, a
   range, or a guess. Change a row's status to measured only after capturing
   every cell from actual command output.
-- **Measured values only.** Report the measured values as captured — no derived
-  claims, no speedup multiples, "faster than" claims, or superlatives that are
-  not direct outputs of the measurement commands.
+- **Measured values and auditable derivations only.** Report measured values as
+  captured. Speedup multiples and reduction percentages are permitted only when
+  `scripts/gen-stats.sh` derives them deterministically from adjacent recorded
+  values in `docs/generated/upstream-baseline.json` and the live tracked tree,
+  using the formulas below; never estimate, interpolate, or add superlatives.
 - **Commit and environment attribution.** Every published number names the
   commit it was taken at and the environment it was taken on. Any number in a
   results table must be reproducible by following the commands in this
@@ -458,50 +460,152 @@ of `—`.
 | Rust port (`hermes`) | `<tag or commit>` | `unmeasured` | `—` | `—` | `—` | `—` | `—` | `—` | `—` |
 | Upstream at pin | `<merge-base>` | `unmeasured` | `—` | `—` | `—` | `—` | `—` | `—` | `0` |
 
-## Single-host Linux `x86_64` baseline
+## Single-host Linux `x86_64` comparison at `54b5ea7527b`
 
-The table below is a **single-host Linux `x86_64` baseline** captured on the
-host environment recorded in the row. It is not a cross-implementation
-comparison: cross-implementation rows against the upstream Python reference
-implementation or any other Rust port remain **unmeasured**
-(`pending local measurement`) until each is run on the same host, in the same
-session, at pinned SHAs (upstream at the merge-base recorded in `SYNC_STATE`,
-each Rust port at its reported commit), with the same `--runs`, `--warmup`, and
-`benchmarks/bench_hermes.sh --compare` invocation. Third-party figures are
-never copied or estimated.
+This measured, hardware-matched comparison covers the Rust release binary at
+`54b5ea7527bed56410827fe38658eaedfe9b57bf` and
+`NousResearch/hermes-agent` at `c7b0f5bd2c06178706a360ee02aff4529cac7555`.
+Both startup targets ran on Linux `x86_64` with `24` CPUs in one invocation,
+with 25 measured runs after 3 warm-ups. The capture records no hostname,
+username, absolute path, command string, or timestamp.
 
-The Rust release binary row records a real local capture built with
-`cargo build --release --locked --bin hermes` and stripped with `strip`,
-measured on commit `3d19ced4139` using `benchmarks/bench_hermes.sh --runs 25 --warmup 3 --pin-age --output-json`.
-The Python reference row remains explicitly **unmeasured** (`pending local measurement`)
-until captured on the same host with `--compare`.
+```bash
+./benchmarks/bench_hermes.sh \
+  --binary <release-binary> \
+  --runs 25 --warmup 3 \
+  --compare upstream-python=<upstream-version-command> \
+  --output-json "${TMPDIR:-/tmp}/hermes-vs-upstream.json"
+```
 
-| Implementation | Commit / tag | Status | Environment (`os`, `arch`, `cpu_count`) | Binary size (bytes) | Cold startup median / min / max (ms) | Peak RSS (KiB) | Runs / warmup | Workspace test count / pass rate | Upstream pin age (days) |
-|---|---|---|---|---|---|---|---|---|---|
-| Rust release binary (`hermes`) | `3d19ced4139` | `measured` | `Linux`, `x86_64`, `24` | `30314384` | `3.642` / `3.446` / `4.214` | `15444` | `25` / `3` | `3637 passed; 0 failed; 1 ignored (100.00%)` | `0` (`6d7a800b0cf3`) |
-| Python reference (`NousResearch/hermes-agent`) | `pending local measurement` | `unmeasured` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` | `pending local measurement` |
+The comparison used the pinned upstream checkout's documented version
+invocation, `shlex.split`, `shell=False`, identical process handling, and
+per-child `os.wait4` RSS accounting. Binary size applies only to the Rust
+release binary; the interpreted upstream entry point has no equivalent cell.
 
-SBOM guarantees (Rust release binary at `3d19ced4139`): **PASS** — `366`
-components (`cargo:366`), zero banned telemetry SDKs (denylist-checked), and
-zero Python or Node.js runtime dependencies via
-`benchmarks/verify_sbom_guarantees.sh`.
+| Implementation | Commit | Status | Environment (`os`, `arch`, `cpu_count`) | Binary size (bytes) | Cold startup median / min / max (ms) | Peak RSS (KiB) | Runs / warmup |
+|---|---|---|---|---:|---:|---:|---:|
+| Rust release binary (`hermes --version`) | `54b5ea7527bed56410827fe38658eaedfe9b57bf` | `measured` | `Linux`, `x86_64`, `24` | `49269768` | `3.953` / `3.608` / `4.594` | `15408` | `25` / `3` |
+| Upstream reference (`NousResearch/hermes-agent`) | `c7b0f5bd2c06178706a360ee02aff4529cac7555` | `measured` | `Linux`, `x86_64`, `24` | Not applicable | `109.524` / `106.894` / `113.344` | `27800` | `25` / `3` |
+
+This is a commit-pinned capture, not a published-release-tag claim.
+Release-artifact measurements and published artifacts remain `UNVERIFIED`
+until independently captured and verified at a published tag.
+
+### Matched 100-string redaction capture
+
+The same session compared 100 identical strings, in identical order, through
+`Redactor::redact_text` and the pinned upstream
+`agent.redact.redact_sensitive_text`, with 25 measured runs after 3 warm-ups
+for each. These direct function-latency medians exclude CLI process startup.
+
+| Implementation | Function | Inputs | Median (ms) | Runs / warmup |
+|---|---|---:|---:|---:|
+| Rust port | `Redactor::redact_text` | Same 100 strings | `0.1993` | `25` / `3` |
+| Pinned upstream | `agent.redact.redact_sensitive_text` | Same 100 strings | `4.5382` | `25` / `3` |
+
+Raw anonymous measurements live in
+[`generated/upstream-baseline.json`](generated/upstream-baseline.json). Derived
+speedups are calculations from these medians, not additional measurements.
+Unmeasured upstream security-test and CI-gate counts are not inferred as zero.
+
+### Repository comparison contract
+
+`scripts/gen-stats.sh` computes tree metrics identically in live and
+`HERMES_STATS_OFFLINE=1` modes without network access or wall-clock reads. It
+validates `docs/generated/upstream-baseline.json` with `jq` and refuses a
+repository or SHA that disagrees with `SYNC_STATE.toml`.
+
+- `rust_tracked_files` and `rust_tracked_bytes` cover tracked regular-file and
+  symbolic-link blobs, excluding only `docs/generated/stats.json` and
+  `docs/assets/comparison-histogram.svg`. This prevents self-referential drift.
+  Submodule directory entries are not blobs.
+- `rust_tracked_lines` counts physical lines in non-empty content without NUL
+  bytes; binary blobs contribute files and bytes but no text lines.
+- `rust_code_lines` applies the same source-extension allowlist and physical
+  line rule as the baseline updater. Blank and comment lines are not stripped.
+- `upstream_runtime_py_files` counts every tracked upstream `.py` blob. The
+  Rust comparison is `python_runtime_core_count`: tracked `.py` files outside
+  `skills/` and `optional-skills/`.
+- `forbid_unsafe_crates` checks `crates/*/src/lib.rs` and `src/main.rs` for the
+  exact attribute; `forbid_unsafe_files` checks all files under `crates/` and
+  `src/`.
+- Live cargo mode counts security-focused names in the test listing with the
+  checked-in case-insensitive expression in `scripts/gen-stats.sh`. Offline
+  mode preserves the jq-validated recorded count like other test-list totals.
+
+All ratios are rounded once to one decimal place. Removed counts use
+`upstream - rust`; reduction percentages use
+`100 * (upstream - rust) / upstream`. Startup and redaction speedups use
+`upstream_median / rust_median`.
+
+| Derived field | Formula |
+|---|---|
+| `net_lines_removed`, `lines_reduction_pct` | `upstream_tracked_lines - rust_tracked_lines`; `100 * net_lines_removed / upstream_tracked_lines` |
+| `net_code_lines_removed`, `code_lines_reduction_pct` | `upstream_code_lines - rust_code_lines`; `100 * net_code_lines_removed / upstream_code_lines` |
+| `files_removed`, `files_reduction_pct` | `upstream_tracked_files - rust_tracked_files`; `100 * files_removed / upstream_tracked_files` |
+| `runtime_py_files_removed`, `runtime_py_reduction_pct` | `upstream_runtime_py_files - python_runtime_core_count`; `100 * runtime_py_files_removed / upstream_runtime_py_files` |
+| `startup_speedup_x` | `upstream_startup_median_ms / rust_startup_median_ms` |
+| `redact_speedup_x` | `upstream_redact_100_median_ms / rust_redact_100_median_ms` |
+| `rss_reduction_pct` | `100 * (upstream_peak_rss_kib - rust_peak_rss_kib) / upstream_peak_rss_kib` |
+| `repo_size_reduction_pct` | `100 * (upstream_tracked_bytes - rust_tracked_bytes) / upstream_tracked_bytes` |
+
+### Refreshing the upstream baseline and captures
+
+After a sync makes the new upstream commit available locally and updates
+`SYNC_STATE.toml`, run:
+
+```bash
+./scripts/update-comparison-baseline.sh
+./scripts/gen-stats.sh
+./scripts/gen-stats.sh --check
+```
+
+The updater defaults to the `SYNC_STATE.toml` commit SHA and accepts an
+explicit local ref as its first argument. It never fetches. It measures blobs
+with `git ls-tree` and `git cat-file`, refreshing upstream tree metrics while
+preserving existing benchmark fields, the security-hardening commit count, and
+the supply-chain gate count when capture options are absent.
+
+To replace the startup/RSS capture, provide anonymized `bench_hermes.sh` output
+whose comparison is labelled `upstream-python`. Pass `--warmup` if that count
+changed:
+
+```bash
+./scripts/update-comparison-baseline.sh \
+  --bench-json "${TMPDIR:-/tmp}/hermes-vs-upstream.json" \
+  --warmup 3
+```
+
+For new redaction medians, add `--redact-json PATH` with exactly this anonymous
+schema (these values are the current recorded capture):
+
+```json
+{
+  "schema_version": 1,
+  "rust_redact_100_median_ms": 0.1993,
+  "upstream_redact_100_median_ms": 4.5382
+}
+```
+
+Capture options can be combined. The updater validates the complete result
+before replacing the baseline. The generator then updates raw JSON, marker
+values, the README table, and the histogram. `--check` compares the SVG
+byte-for-byte as well as JSON and marked Markdown.
 
 ### Capture checklist
 
-1. Check out the exact commit or release tag under test and build the release
-   binary with the pinned compiler.
-2. Run `benchmarks/bench_hermes.sh` with the same `--runs` and `--warmup` for
-   the primary binary and every `--compare` target, writing `--output-json`.
-3. Fill commit/tag and environment cells from the captured commit and
-   `--output-json` (`os`, `arch`, `cpu_count`, `git_sha`). Never record a
-   hostname, username, or absolute filesystem path.
-4. Record binary size, cold startup median/min/max, peak RSS, and run counts
-   directly from the captured JSON; record the command and upstream pin age
-   from the text report.
-5. Run `benchmarks/verify_sbom_guarantees.sh` on the release SBOM and record
-   its pass result and component count.
-6. Record the workspace test count from `scripts/gen-stats.sh` (or the
-   documented fallback) and the pass rate from `--with-tests`.
-7. Change the row's status from `unmeasured` to `measured` only when every
-   replacement value comes from that host capture; leave any still-missing
-   cell as `pending local measurement`.
+1. Check out the exact Rust and upstream commits and prepare their documented
+   release-binary and version invocations.
+2. Run `benchmarks/bench_hermes.sh` with identical runs and warm-ups for the
+   primary and `upstream-python` targets, writing `--output-json`.
+3. Confirm that the anonymous environment contains only `os`, `arch`,
+   `cpu_count`, and `git_sha`. Never record a hostname, username, or absolute
+   filesystem path.
+4. Use binary size, startup median/min/max, RSS, and run counts directly from
+   the captured JSON; never substitute older or cross-host values.
+5. Capture both redaction functions with identical ordered inputs and matching
+   runs and warm-ups, then write the anonymous redaction JSON above.
+6. Refresh the baseline with the appropriate capture arguments and run
+   `scripts/gen-stats.sh` followed by `scripts/gen-stats.sh --check`.
+7. Keep unrelated unmeasured claims unmeasured; never infer zero upstream
+   security tests or CI gates from the comparison chart.

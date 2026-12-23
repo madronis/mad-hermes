@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# gen-stats.sh — regenerate docs/generated/stats.json and the
+# gen-stats.sh — regenerate docs/generated/stats.json,
+# docs/assets/comparison-histogram.svg, and the
 # <!-- stats:begin:KEY -->...<!-- stats:end:KEY --> blocks in tracked
 # Markdown files from the repository's recorded ground truth.
 #
@@ -47,6 +48,17 @@
 #       versus everywhere outside those two skill trees. The runtime core
 #       is expected to stay at 0; the gate that enforces it is
 #       scripts/check-no-python.sh, this script only reports the count.
+#   upstream_* and benchmark fields
+#       docs/generated/upstream-baseline.json, schema-validated with jq and
+#       pinned to the same upstream commit as SYNC_STATE.toml.
+#   rust_tracked_*, rust_code_lines, forbid_unsafe_*
+#       Live tracked blobs, excluding only STATS_JSON and HISTOGRAM_SVG so
+#       generated files cannot feed back into subsequent measurements. Text
+#       lines count physical lines in content without NUL bytes; source lines
+#       use the same explicit language-extension set as the baseline updater.
+#   security_tests_count
+#       Matching test names in the live cargo listing; the recorded value is
+#       preserved in HERMES_STATS_OFFLINE=1 mode, like tests_listed.
 #
 # Determinism: LC_ALL=C everywhere, fixed key order, sorted listings, no
 # wall-clock reads, no network access of its own.
@@ -66,7 +78,8 @@
 #                           without a toolchain or where cargo must not
 #                           run)
 #
-# Requires jq for fail-closed validation of the golden parity fixtures.
+# Requires jq for fail-closed JSON validation and python3 (stdlib only) for
+# fast, deterministic tree accounting and SVG serialization.
 
 set -euo pipefail
 export LC_ALL=C
@@ -74,6 +87,8 @@ export LC_ALL=C
 PROGRAM="gen-stats.sh"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATS_JSON="docs/generated/stats.json"
+BASELINE_JSON="docs/generated/upstream-baseline.json"
+HISTOGRAM_SVG="docs/assets/comparison-histogram.svg"
 
 die() {
     printf '%s: error: %s\n' "$PROGRAM" "$*" >&2
@@ -84,7 +99,7 @@ usage() {
     cat >&2 <<USAGE
 usage: scripts/${PROGRAM} [--check]
 
-  (no flag)  regenerate ${STATS_JSON} and every
+  (no flag)  regenerate ${STATS_JSON}, ${HISTOGRAM_SVG}, and every
              <!-- stats:begin:KEY -->...<!-- stats:end:KEY --> block in
              tracked Markdown files
   --check    generate into a temporary directory and exit non-zero with a
@@ -105,7 +120,9 @@ cd "$REPO_ROOT" || die "cannot enter the repository root"
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || die "not inside a git worktree"
 command -v jq >/dev/null 2>&1 \
-    || die "jq is required to validate the golden parity fixtures"
+    || die "jq is required to validate JSON inputs and fixtures"
+command -v python3 >/dev/null 2>&1 \
+    || die "python3 is required for deterministic tree accounting and SVG rendering"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/gen-stats.XXXXXX")"
 cleanup() { rm -rf "$WORK"; }
@@ -207,6 +224,104 @@ esac
 [ "${sync_base##*:}" = "$base_branch" ] \
     || die "SYNC_STATE base branch '${sync_base##*:}' disagrees with SYNC_STATE.toml base_branch '$base_branch'"
 
+# --- Verified upstream baseline ----------------------------------------------
+
+[ -f "$BASELINE_JSON" ] || die "$BASELINE_JSON is missing"
+jq -e '
+    def nonnegative_integer:
+        type == "number" and . >= 0 and floor == .;
+    def positive_number:
+        type == "number" and . > 0;
+    def forty_hex:
+        type == "string" and test("^[0-9a-f]{40}$");
+    keys_unsorted == [
+        "schema_version", "upstream_repo", "upstream_sha",
+        "upstream_tracked_lines", "upstream_code_lines",
+        "upstream_tracked_files", "upstream_tracked_bytes",
+        "upstream_runtime_py_files", "upstream_forbid_unsafe_crates",
+        "security_hardening_commits", "supply_chain_gates", "benchmark"
+    ]
+    and .schema_version == 1
+    and (.upstream_repo | type == "string" and length > 0)
+    and (.upstream_sha | forty_hex)
+    and ([
+        .upstream_tracked_lines, .upstream_code_lines,
+        .upstream_tracked_files, .upstream_tracked_bytes,
+        .upstream_runtime_py_files, .upstream_forbid_unsafe_crates,
+        .security_hardening_commits, .supply_chain_gates
+    ] | all(nonnegative_integer))
+    and (.benchmark | keys_unsorted == [
+        "measured_commit", "os", "arch", "cpu_count", "runs", "warmup",
+        "rust_binary_bytes", "rust_startup_median_ms", "rust_startup_min_ms",
+        "rust_startup_max_ms", "rust_peak_rss_kib",
+        "upstream_startup_median_ms", "upstream_startup_min_ms",
+        "upstream_startup_max_ms", "upstream_peak_rss_kib",
+        "rust_redact_100_median_ms", "upstream_redact_100_median_ms"
+    ])
+    and (.benchmark.measured_commit | forty_hex)
+    and (.benchmark.os | type == "string" and length > 0)
+    and (.benchmark.arch | type == "string" and length > 0)
+    and ([
+        .benchmark.cpu_count, .benchmark.runs, .benchmark.warmup,
+        .benchmark.rust_binary_bytes, .benchmark.rust_peak_rss_kib,
+        .benchmark.upstream_peak_rss_kib
+    ] | all(nonnegative_integer))
+    and .benchmark.cpu_count > 0 and .benchmark.runs > 0
+    and ([
+        .benchmark.rust_startup_median_ms, .benchmark.rust_startup_min_ms,
+        .benchmark.rust_startup_max_ms,
+        .benchmark.upstream_startup_median_ms,
+        .benchmark.upstream_startup_min_ms, .benchmark.upstream_startup_max_ms,
+        .benchmark.rust_redact_100_median_ms,
+        .benchmark.upstream_redact_100_median_ms
+    ] | all(positive_number))
+    and .benchmark.rust_startup_min_ms <= .benchmark.rust_startup_median_ms
+    and .benchmark.rust_startup_median_ms <= .benchmark.rust_startup_max_ms
+    and .benchmark.upstream_startup_min_ms <= .benchmark.upstream_startup_median_ms
+    and .benchmark.upstream_startup_median_ms <= .benchmark.upstream_startup_max_ms
+' "$BASELINE_JSON" >/dev/null \
+    || die "$BASELINE_JSON does not match the verified baseline schema"
+
+baseline_sha="$(jq -er '.upstream_sha' "$BASELINE_JSON")"
+baseline_repo="$(jq -er '.upstream_repo' "$BASELINE_JSON")"
+[ "$baseline_sha" = "$upstream_sha" ] \
+    || die "$BASELINE_JSON upstream_sha '$baseline_sha' disagrees with SYNC_STATE.toml '$upstream_sha'"
+[ "$baseline_repo" = "$upstream_repo" ] \
+    || die "$BASELINE_JSON upstream_repo disagrees with SYNC_STATE.toml"
+
+for field in upstream_tracked_lines upstream_code_lines upstream_tracked_files \
+    upstream_tracked_bytes upstream_runtime_py_files upstream_forbid_unsafe_crates \
+    security_hardening_commits supply_chain_gates; do
+    value="$(jq -er --arg key "$field" '.[$key] | numbers' "$BASELINE_JSON")"
+    require_digits "baseline $field" "$value"
+    printf -v "$field" '%s' "$value"
+done
+[ "$upstream_tracked_lines" -gt 0 ] && [ "$upstream_code_lines" -gt 0 ] \
+    && [ "$upstream_tracked_files" -gt 0 ] && [ "$upstream_tracked_bytes" -gt 0 ] \
+    && [ "$upstream_runtime_py_files" -gt 0 ] \
+    || die "upstream line, file, byte, and runtime-Python denominators must be positive"
+[ "$upstream_code_lines" -le "$upstream_tracked_lines" ] \
+    || die "upstream_code_lines exceeds upstream_tracked_lines"
+
+for field in measured_commit os arch cpu_count runs warmup rust_binary_bytes \
+    rust_startup_median_ms rust_startup_min_ms rust_startup_max_ms \
+    rust_peak_rss_kib upstream_startup_median_ms upstream_startup_min_ms \
+    upstream_startup_max_ms upstream_peak_rss_kib rust_redact_100_median_ms \
+    upstream_redact_100_median_ms; do
+    value="$(jq -er --arg key "$field" '.benchmark[$key]' "$BASELINE_JSON")"
+    printf -v "$field" '%s' "$value"
+done
+for field in cpu_count runs warmup rust_binary_bytes rust_peak_rss_kib upstream_peak_rss_kib; do
+    require_digits "benchmark $field" "${!field}"
+done
+require_json_string benchmark_measured_commit "$measured_commit"
+require_json_string benchmark_os "$os"
+require_json_string benchmark_arch "$arch"
+benchmark_measured_commit_short="${measured_commit:0:12}"
+[ "$rust_binary_bytes" -gt 0 ] && [ "$rust_peak_rss_kib" -gt 0 ] \
+    && [ "$upstream_peak_rss_kib" -gt 0 ] \
+    || die "benchmark binary size and RSS values must be positive"
+
 # --- Toolchain --------------------------------------------------------------
 
 rust_toolchain="$(single_sed_match "rust-toolchain.toml channel" rust-toolchain.toml \
@@ -236,6 +351,7 @@ if [ "$HAVE_CARGO" -eq 1 ]; then
     cargo test --workspace --locked --offline -- --list --ignored >"$WORK/tests-ignored.txt"
     tests_ignored="$(grep -c ': test$' "$WORK/tests-ignored.txt" || true)"
     tests_source="cargo"
+    security_tests_count="$(grep -ciE 'hermes_security|security|ssrf|redact|approv|symlink|travers|inject|confin|sandbox|auth|csrf|hmac|token|secret|forbid|poison|escape|tamper|policy|guard|pairing|rate_limit' "$WORK/tests-list.txt" || true)"
 else
     # [workspace] members entries plus the root [package], when present.
     member_count="$(awk '
@@ -264,6 +380,8 @@ else
         || die "$STATS_JSON must record tests_listed as a number"
     tests_ignored="$(jq -er '.tests_ignored | numbers' "$STATS_JSON")" \
         || die "$STATS_JSON must record tests_ignored as a number"
+    security_tests_count="$(jq -er '.security_tests_count | numbers' "$STATS_JSON")" \
+        || die "$STATS_JSON must record security_tests_count as a number"
     recorded_tests_source="$(jq -r '.tests_source // ""' "$STATS_JSON")"
     case "$recorded_tests_source" in
         '') tests_source="recorded" ;;
@@ -274,11 +392,15 @@ else
     require_digits "recorded tests_ignored" "$tests_ignored"
     [ "$tests_listed" -gt 0 ] \
         || die "the recorded tests_listed in $STATS_JSON must be positive"
+    require_digits "recorded security_tests_count" "$security_tests_count"
 fi
 require_digits tests_listed "$tests_listed"
 require_digits tests_ignored "$tests_ignored"
+require_digits security_tests_count "$security_tests_count"
 [ "$tests_ignored" -le "$tests_listed" ] \
     || die "ignored tests ($tests_ignored) exceed listed tests ($tests_listed)"
+[ "$security_tests_count" -le "$tests_listed" ] \
+    || die "security tests ($security_tests_count) exceed listed tests ($tests_listed)"
 
 # --- Parity matrix ------------------------------------------------------------
 
@@ -404,13 +526,201 @@ while IFS= read -r -d '' py_path; do
     esac
 done <"$WORK/python-files.z"
 
+# --- Live Rust tree accounting -------------------------------------------------
+
+tree_metrics="$(python3 - "$STATS_JSON" "$HISTOGRAM_SVG" <<'PY_TREE'
+import os
+import subprocess
+import sys
+
+stats_path = os.fsencode(sys.argv[1])
+histogram_path = os.fsencode(sys.argv[2])
+excluded = {stats_path, histogram_path}
+source_suffixes = {
+    "bash", "c", "cc", "cjs", "cpp", "cs", "css", "cxx", "fish", "go",
+    "h", "hpp", "html", "java", "js", "json", "jsonl", "jsx", "kt",
+    "kts", "lua", "m", "mjs", "mm", "php", "pl", "pm", "py", "r", "rb",
+    "rs", "scala", "scss", "sh", "sql", "svelte", "swift", "toml", "ts",
+    "tsx", "vue", "yaml", "yml", "zsh",
+}
+listing = subprocess.run(
+    ["git", "ls-files", "-z", "--stage"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    check=False,
+)
+if listing.returncode != 0:
+    raise SystemExit("gen-stats.sh: error: git ls-files --stage failed")
+
+files = lines = code_lines = total_bytes = forbid_crates = forbid_files = 0
+seen = set()
+for record in listing.stdout.split(b"\0"):
+    if not record:
+        continue
+    try:
+        metadata, path = record.split(b"\t", 1)
+        mode, object_sha, stage = metadata.split(b" ")
+    except ValueError:
+        raise SystemExit("gen-stats.sh: error: malformed git ls-files record")
+    if mode == b"160000":
+        continue
+    if mode not in {b"100644", b"100755", b"120000"} or stage != b"0":
+        raise SystemExit("gen-stats.sh: error: unsupported or unmerged index entry")
+    if path in excluded:
+        continue
+    if path in seen:
+        raise SystemExit("gen-stats.sh: error: duplicate tracked path")
+    seen.add(path)
+    filename = os.fsdecode(path)
+    try:
+        if mode == b"120000":
+            data = os.fsencode(os.readlink(filename))
+        else:
+            with open(filename, "rb") as handle:
+                data = handle.read()
+    except OSError as error:
+        raise SystemExit(f"gen-stats.sh: error: cannot read tracked file: {error}")
+    files += 1
+    total_bytes += len(data)
+    file_lines = 0 if b"\0" in data or not data else (
+        data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+    )
+    lines += file_lines
+    suffix = path.rsplit(b".", 1)[-1].decode("ascii", "ignore").lower() if b"." in path else ""
+    if suffix in source_suffixes:
+        code_lines += file_lines
+    is_forbid = b"#![forbid(unsafe_code)]" in data
+    if (path.startswith(b"crates/") or path.startswith(b"src/")) and is_forbid:
+        forbid_files += 1
+    crate_name = path.split(b"/")
+    if (
+        (len(crate_name) == 4 and crate_name[0] == b"crates"
+         and crate_name[2:] == [b"src", b"lib.rs"])
+        or path == b"src/main.rs"
+    ) and is_forbid:
+        forbid_crates += 1
+print(files, lines, total_bytes, code_lines, forbid_crates, forbid_files)
+PY_TREE
+)" || die "failed to compute live tracked-tree metrics"
+read -r rust_tracked_files rust_tracked_lines rust_tracked_bytes rust_code_lines \
+    forbid_unsafe_crates forbid_unsafe_files <<EOF
+$tree_metrics
+EOF
+for field in rust_tracked_files rust_tracked_lines rust_tracked_bytes \
+    rust_code_lines forbid_unsafe_crates forbid_unsafe_files; do
+    require_digits "$field" "${!field}"
+done
+[ "$rust_tracked_files" -gt 0 ] && [ "$rust_tracked_lines" -gt 0 ] \
+    && [ "$rust_tracked_bytes" -gt 0 ] \
+    || die "live Rust tree accounting produced empty totals"
+[ "$rust_code_lines" -le "$rust_tracked_lines" ] \
+    || die "rust_code_lines exceeds rust_tracked_lines"
+
+# --- Exact deterministic comparison metrics ------------------------------------
+
+comparison_metrics="$(awk \
+    -v upstream_lines="$upstream_tracked_lines" \
+    -v rust_lines="$rust_tracked_lines" \
+    -v upstream_code="$upstream_code_lines" \
+    -v rust_code="$rust_code_lines" \
+    -v upstream_files="$upstream_tracked_files" \
+    -v rust_files="$rust_tracked_files" \
+    -v upstream_startup="$upstream_startup_median_ms" \
+    -v rust_startup="$rust_startup_median_ms" \
+    -v upstream_redact="$upstream_redact_100_median_ms" \
+    -v rust_redact="$rust_redact_100_median_ms" \
+    -v upstream_rss="$upstream_peak_rss_kib" \
+    -v rust_rss="$rust_peak_rss_kib" \
+    -v upstream_bytes="$upstream_tracked_bytes" \
+    -v rust_bytes="$rust_tracked_bytes" \
+    -v upstream_py="$upstream_runtime_py_files" \
+    -v rust_py="$python_runtime_core_count" \
+    'BEGIN {
+        net_lines = upstream_lines - rust_lines
+        net_code = upstream_code - rust_code
+        net_files = upstream_files - rust_files
+        printf "%d %.1f %d %.1f %d %.1f %.1f %.1f %.1f %.1f %d %.1f\n",
+            net_lines, 100 * net_lines / upstream_lines,
+            net_code, 100 * net_code / upstream_code,
+            net_files, 100 * net_files / upstream_files,
+            upstream_startup / rust_startup,
+            upstream_redact / rust_redact,
+            100 * (upstream_rss - rust_rss) / upstream_rss,
+            100 * (upstream_bytes - rust_bytes) / upstream_bytes,
+            upstream_py - rust_py, 100 * (upstream_py - rust_py) / upstream_py
+    }')"
+read -r net_lines_removed lines_reduction_pct net_code_lines_removed \
+    code_lines_reduction_pct files_removed files_reduction_pct startup_speedup_x \
+    redact_speedup_x rss_reduction_pct repo_size_reduction_pct \
+    runtime_py_files_removed runtime_py_reduction_pct <<EOF
+$comparison_metrics
+EOF
+for field in net_lines_removed net_code_lines_removed files_removed runtime_py_files_removed; do
+    [[ "${!field}" =~ ^-?[0-9]+$ ]] || die "$field is not an integer"
+done
+for field in lines_reduction_pct code_lines_reduction_pct files_reduction_pct \
+    startup_speedup_x redact_speedup_x rss_reduction_pct repo_size_reduction_pct \
+    runtime_py_reduction_pct; do
+    [[ "${!field}" =~ ^-?[0-9]+\.[0-9]$ ]] || die "$field must have one decimal place"
+done
+
+human_int() {
+    awk -v n="$1" 'BEGIN {
+        sign = (n < 0) ? "-" : ""
+        value = sprintf("%.0f", n < 0 ? -n : n)
+        grouped = ""
+        while (length(value) > 3) {
+            grouped = "," substr(value, length(value) - 2) grouped
+            value = substr(value, 1, length(value) - 3)
+        }
+        printf "%s%s%s", sign, value, grouped
+    }'
+}
+human_compact() {
+    awk -v n="$1" 'BEGIN {
+        sign = (n < 0) ? "-" : ""
+        value = n < 0 ? -n : n
+        if (value >= 1000000) printf "%s%.2fM", sign, value / 1000000
+        else if (value >= 1000) printf "%s%.1fK", sign, value / 1000
+        else printf "%s%.0f", sign, value
+    }'
+}
+human_mib() { awk -v n="$1" 'BEGIN { printf "%.1f MiB", n / 1048576 }'; }
+human_ms() { awk -v n="$1" 'BEGIN { printf "%.2f ms", n }'; }
+
+upstream_tracked_lines_human="$(human_compact "$upstream_tracked_lines")"
+rust_tracked_lines_human="$(human_compact "$rust_tracked_lines")"
+net_lines_removed_human="$(human_compact "$net_lines_removed")"
+upstream_code_lines_human="$(human_compact "$upstream_code_lines")"
+rust_code_lines_human="$(human_compact "$rust_code_lines")"
+net_code_lines_removed_human="$(human_compact "$net_code_lines_removed")"
+upstream_tracked_files_human="$(human_int "$upstream_tracked_files")"
+rust_tracked_files_human="$(human_int "$rust_tracked_files")"
+files_removed_human="$(human_int "$files_removed")"
+upstream_runtime_py_files_human="$(human_int "$upstream_runtime_py_files")"
+upstream_tracked_bytes_human="$(human_mib "$upstream_tracked_bytes")"
+rust_tracked_bytes_human="$(human_mib "$rust_tracked_bytes")"
+rust_startup_median_ms_human="$(human_ms "$rust_startup_median_ms")"
+upstream_startup_median_ms_human="$(human_ms "$upstream_startup_median_ms")"
+rust_redact_100_median_ms_human="$(human_ms "$rust_redact_100_median_ms")"
+upstream_redact_100_median_ms_human="$(human_ms "$upstream_redact_100_median_ms")"
+rust_peak_rss_kib_human="$(human_mib "$((rust_peak_rss_kib * 1024))")"
+upstream_peak_rss_kib_human="$(human_mib "$((upstream_peak_rss_kib * 1024))")"
+crate_count_human="$(human_int "$crate_count")"
+forbid_unsafe_crates_human="$(human_int "$forbid_unsafe_crates")"
+security_hardening_commits_human="$(human_int "$security_hardening_commits")"
+security_tests_count_human="$(human_int "$security_tests_count")"
+tests_listed_human="$(human_int "$tests_listed")"
+golden_cases_human="$(human_int "$golden_cases")"
+supply_chain_gate_names="audit · deny · vet · gitleaks · CodeQL · Scorecard · zizmor · fuzz"
+
 # --- Render -------------------------------------------------------------------
 
 require_json_string upstream_repo "$upstream_repo"
 require_json_string upstream_utc_date "$upstream_utc_date"
 require_json_string tests_source "$tests_source"
 
-mkdir -p "$STAGE/docs/generated"
+mkdir -p "$STAGE/docs/generated" "$STAGE/docs/assets"
 {
     printf '{\n'
     printf '  "upstream_repo": "%s",\n' "$upstream_repo"
@@ -421,6 +731,7 @@ mkdir -p "$STAGE/docs/generated"
     printf '  "tests_listed": %s,\n' "$tests_listed"
     printf '  "tests_ignored": %s,\n' "$tests_ignored"
     printf '  "tests_source": "%s",\n' "$tests_source"
+    printf '  "security_tests_count": %s,\n' "$security_tests_count"
     printf '  "parity_verified": %s,\n' "$parity_verified"
     printf '  "parity_ported": %s,\n' "$parity_ported"
     printf '  "parity_diverged": %s,\n' "$parity_diverged"
@@ -434,11 +745,56 @@ mkdir -p "$STAGE/docs/generated"
     printf '  "rust_toolchain": "%s",\n' "$rust_toolchain"
     printf '  "rust_msrv": "%s",\n' "$rust_msrv"
     printf '  "python_skills_count": %s,\n' "$python_skills_count"
-    printf '  "python_runtime_core_count": %s\n' "$python_runtime_core_count"
+    printf '  "python_runtime_core_count": %s,\n' "$python_runtime_core_count"
+    printf '  "rust_tracked_files": %s,\n' "$rust_tracked_files"
+    printf '  "rust_tracked_lines": %s,\n' "$rust_tracked_lines"
+    printf '  "rust_tracked_bytes": %s,\n' "$rust_tracked_bytes"
+    printf '  "rust_code_lines": %s,\n' "$rust_code_lines"
+    printf '  "forbid_unsafe_crates": %s,\n' "$forbid_unsafe_crates"
+    printf '  "forbid_unsafe_files": %s,\n' "$forbid_unsafe_files"
+    printf '  "upstream_tracked_lines": %s,\n' "$upstream_tracked_lines"
+    printf '  "upstream_code_lines": %s,\n' "$upstream_code_lines"
+    printf '  "upstream_tracked_files": %s,\n' "$upstream_tracked_files"
+    printf '  "upstream_tracked_bytes": %s,\n' "$upstream_tracked_bytes"
+    printf '  "upstream_runtime_py_files": %s,\n' "$upstream_runtime_py_files"
+    printf '  "upstream_forbid_unsafe_crates": %s,\n' "$upstream_forbid_unsafe_crates"
+    printf '  "security_hardening_commits": %s,\n' "$security_hardening_commits"
+    printf '  "supply_chain_gates": %s,\n' "$supply_chain_gates"
+    printf '  "net_lines_removed": %s,\n' "$net_lines_removed"
+    printf '  "lines_reduction_pct": %s,\n' "$lines_reduction_pct"
+    printf '  "net_code_lines_removed": %s,\n' "$net_code_lines_removed"
+    printf '  "code_lines_reduction_pct": %s,\n' "$code_lines_reduction_pct"
+    printf '  "files_removed": %s,\n' "$files_removed"
+    printf '  "files_reduction_pct": %s,\n' "$files_reduction_pct"
+    printf '  "startup_speedup_x": %s,\n' "$startup_speedup_x"
+    printf '  "redact_speedup_x": %s,\n' "$redact_speedup_x"
+    printf '  "rss_reduction_pct": %s,\n' "$rss_reduction_pct"
+    printf '  "repo_size_reduction_pct": %s,\n' "$repo_size_reduction_pct"
+    printf '  "runtime_py_files_removed": %s,\n' "$runtime_py_files_removed"
+    printf '  "runtime_py_reduction_pct": %s,\n' "$runtime_py_reduction_pct"
+    printf '  "benchmark": {\n'
+    printf '    "measured_commit": "%s",\n' "$measured_commit"
+    printf '    "os": "%s",\n' "$os"
+    printf '    "arch": "%s",\n' "$arch"
+    printf '    "cpu_count": %s,\n' "$cpu_count"
+    printf '    "runs": %s,\n' "$runs"
+    printf '    "warmup": %s,\n' "$warmup"
+    printf '    "rust_binary_bytes": %s,\n' "$rust_binary_bytes"
+    printf '    "rust_startup_median_ms": %s,\n' "$rust_startup_median_ms"
+    printf '    "rust_startup_min_ms": %s,\n' "$rust_startup_min_ms"
+    printf '    "rust_startup_max_ms": %s,\n' "$rust_startup_max_ms"
+    printf '    "rust_peak_rss_kib": %s,\n' "$rust_peak_rss_kib"
+    printf '    "upstream_startup_median_ms": %s,\n' "$upstream_startup_median_ms"
+    printf '    "upstream_startup_min_ms": %s,\n' "$upstream_startup_min_ms"
+    printf '    "upstream_startup_max_ms": %s,\n' "$upstream_startup_max_ms"
+    printf '    "upstream_peak_rss_kib": %s,\n' "$upstream_peak_rss_kib"
+    printf '    "rust_redact_100_median_ms": %s,\n' "$rust_redact_100_median_ms"
+    printf '    "upstream_redact_100_median_ms": %s\n' "$upstream_redact_100_median_ms"
+    printf '  }\n'
     printf '}\n'
 } >"$STAGE/$STATS_JSON"
 
-# Marker values (tab-separated) for the Markdown injection pass.
+# Marker values (tab-separated) for the Markdown injection pass and SVG renderer.
 {
     printf 'upstream_repo\t%s\n' "$upstream_repo"
     printf 'upstream_sha\t%s\n' "$upstream_sha"
@@ -462,7 +818,221 @@ mkdir -p "$STAGE/docs/generated"
     printf 'rust_msrv\t%s\n' "$rust_msrv"
     printf 'python_skills_count\t%s\n' "$python_skills_count"
     printf 'python_runtime_core_count\t%s\n' "$python_runtime_core_count"
+    for field in rust_tracked_files rust_tracked_lines rust_tracked_bytes rust_code_lines \
+        forbid_unsafe_crates forbid_unsafe_files security_tests_count \
+        upstream_tracked_lines upstream_code_lines upstream_tracked_files \
+        upstream_tracked_bytes upstream_runtime_py_files upstream_forbid_unsafe_crates \
+        security_hardening_commits supply_chain_gates net_lines_removed \
+        lines_reduction_pct net_code_lines_removed code_lines_reduction_pct \
+        files_removed files_reduction_pct startup_speedup_x redact_speedup_x \
+        rss_reduction_pct repo_size_reduction_pct runtime_py_files_removed \
+        runtime_py_reduction_pct; do
+        printf '%s\t%s\n' "$field" "${!field}"
+    done
+    for field in measured_commit os arch cpu_count runs warmup rust_binary_bytes \
+        rust_startup_median_ms rust_startup_min_ms rust_startup_max_ms rust_peak_rss_kib \
+        upstream_startup_median_ms upstream_startup_min_ms upstream_startup_max_ms \
+        upstream_peak_rss_kib rust_redact_100_median_ms upstream_redact_100_median_ms; do
+        printf '%s\t%s\n' "$field" "${!field}"
+    done
+    printf 'benchmark_measured_commit_short\t%s\n' "$benchmark_measured_commit_short"
+    for field in upstream_tracked_lines_human rust_tracked_lines_human \
+        net_lines_removed_human upstream_code_lines_human rust_code_lines_human \
+        net_code_lines_removed_human upstream_tracked_files_human rust_tracked_files_human \
+        files_removed_human upstream_runtime_py_files_human upstream_tracked_bytes_human \
+        rust_tracked_bytes_human rust_startup_median_ms_human upstream_startup_median_ms_human \
+        rust_redact_100_median_ms_human upstream_redact_100_median_ms_human \
+        rust_peak_rss_kib_human upstream_peak_rss_kib_human crate_count_human \
+        forbid_unsafe_crates_human security_hardening_commits_human security_tests_count_human \
+        tests_listed_human golden_cases_human; do
+        printf '%s\t%s\n' "$field" "${!field}"
+    done
+    printf 'supply_chain_gate_names\t%s\n' "$supply_chain_gate_names"
 } >"$WORK/stats-values.tsv"
+
+# --- Verified upstream comparison histogram ------------------------------------
+
+python3 - "$WORK/stats-values.tsv" "$STAGE/$HISTOGRAM_SVG" <<'PY_SVG'
+import html
+import sys
+
+values = {}
+with open(sys.argv[1], encoding="utf-8") as handle:
+    for lineno, line in enumerate(handle, 1):
+        key, separator, value = line.rstrip("\n").partition("\t")
+        if not separator or not key or key in values:
+            raise SystemExit(f"gen-stats.sh: error: malformed stats values at line {lineno}")
+        values[key] = value
+
+required = {
+    "upstream_repo", "upstream_sha_short", "benchmark_measured_commit_short",
+    "os", "arch", "runs", "warmup", "upstream_tracked_lines",
+    "rust_tracked_lines", "net_lines_removed", "lines_reduction_pct",
+    "upstream_code_lines", "rust_code_lines", "net_code_lines_removed",
+    "code_lines_reduction_pct", "upstream_tracked_files", "rust_tracked_files",
+    "files_reduction_pct", "upstream_runtime_py_files", "python_runtime_core_count",
+    "upstream_startup_median_ms", "rust_startup_median_ms", "startup_speedup_x",
+    "upstream_redact_100_median_ms", "rust_redact_100_median_ms", "redact_speedup_x",
+    "upstream_peak_rss_kib", "rust_peak_rss_kib", "rss_reduction_pct",
+    "upstream_tracked_bytes", "rust_tracked_bytes", "repo_size_reduction_pct",
+    "upstream_forbid_unsafe_crates", "forbid_unsafe_crates", "crate_count",
+    "security_hardening_commits", "security_tests_count", "tests_listed",
+    "golden_cases", "supply_chain_gates", "supply_chain_gate_names",
+}
+missing = required - values.keys()
+if missing:
+    raise SystemExit(f"gen-stats.sh: error: missing histogram values: {sorted(missing)}")
+
+
+def esc(value):
+    return html.escape(str(value), quote=True)
+
+
+def integer(key):
+    return int(values[key])
+
+
+def number(key):
+    return float(values[key])
+
+
+def compact(value):
+    sign = "-" if value < 0 else ""
+    value = abs(value)
+    if value >= 1_000_000:
+        return f"{sign}{value / 1_000_000:.2f}M"
+    if value >= 1_000:
+        return f"{sign}{value / 1_000:.1f}K"
+    return f"{sign}{value:.0f}"
+
+
+def commas(value):
+    return f"{value:,}"
+
+
+def mib_from_bytes(value):
+    return f"{value / 1048576:.1f} MiB"
+
+
+def mib_from_kib(value):
+    return f"{value / 1024:.1f} MiB"
+
+
+def signed_pct(value):
+    return f"{-number(value):.1f}%"
+
+
+out = []
+add = out.append
+add('<?xml version="1.0" encoding="UTF-8"?>')
+add('<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="620" viewBox="0 0 1120 620" role="img" aria-labelledby="title desc">')
+add('  <title id="title">Mad Hermes (Rust) vs. Upstream Hermes Agent — Verified Metrics</title>')
+add('  <desc id="desc">Three grouped bar panels compare codebase size, same-host execution measurements, and security hardening. Deep purple represents Mad Hermes; cobalt blue represents the pinned upstream project. n/m means not measured.</desc>')
+add('  <rect x="0.5" y="0.5" width="1119" height="619" rx="18" fill="#0F172A" stroke="#334155"/>')
+add('  <style>text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif} .title{fill:#F8FAFC;font-size:22px;font-weight:700} .subtitle{fill:#CBD5E1;font-size:11.5px} .panel-title{fill:#F8FAFC;font-size:14px;font-weight:700} .panel-rule{fill:#94A3B8;font-size:11px;font-weight:600} .metric{fill:#F8FAFC;font-size:11.5px;font-weight:600} .value{font-size:10.5px;font-weight:600} .upstream-value{fill:#60A5FA} .rust-value{fill:#C4B5FD} .pill{fill:#F8FAFC;font-size:10.5px;font-weight:700} .footer{fill:#CBD5E1;font-size:10px}</style>')
+add('  <text class="title" x="24" y="34">Mad Hermes (Rust) vs. Upstream Hermes Agent — Verified Metrics</text>')
+subtitle = (
+    f"Pinned upstream {values['upstream_repo']}@{values['upstream_sha_short']} · "
+    f"Same-host {esc(values['os'])} {esc(values['arch'])} ({values['runs']} runs) · "
+    "Auto-generated by scripts/gen-stats.sh"
+)
+add(f'  <text class="subtitle" x="24" y="59">{subtitle}</text>')
+add('  <rect x="24" y="73" width="14" height="14" rx="3" fill="#5B21B6" stroke="#4C1D95"/>')
+add('  <text class="subtitle" x="44" y="84">Mad Hermes (Madronis Rust)</text>')
+add('  <rect x="322" y="73" width="14" height="14" rx="3" fill="#0000F2"/>')
+add('  <text class="subtitle" x="342" y="84">Upstream (NousResearch)</text>')
+add('  <rect x="600" y="72" width="496" height="18" rx="9" fill="#172554" stroke="#7C3AED"/>')
+add(f"  <text class=\"subtitle\" x=\"605\" y=\"84\">Release binary measured at {esc(values['benchmark_measured_commit_short'])} · {values['runs']} runs / {values['warmup']} warmups</text>")
+
+
+def panel(x, title, rule):
+    add(f'  <rect x="{x}" y="103" width="340" height="477" rx="12" fill="#111C31" stroke="#334155"/>')
+    add(f'  <text class="panel-title" x="{x + 16}" y="128">{esc(title)}</text>')
+    add(f'  <text class="panel-rule" x="{x + 16}" y="146">{esc(rule)}</text>')
+
+
+def metric(x, base, label, upstream_value, upstream_label, rust_value, rust_label, pill, rust_scale=None):
+    add(f'  <text class="metric" x="{x + 16}" y="{base}">{esc(label)}</text>')
+    candidates = [value for value in (upstream_value, rust_value) if value is not None]
+    maximum = max(candidates + [rust_scale or 0, 1])
+    rows = [
+        (upstream_value, upstream_label, "#0000F2", "upstream-value", None),
+        (rust_value, rust_label, "#5B21B6", "rust-value", "#4C1D95"),
+    ]
+    for index, (numeric, text, color, css_class, stroke) in enumerate(rows):
+        y = base + 9 + index * 21
+        add(f'  <rect x="{x + 16}" y="{y}" width="190" height="12" rx="3" fill="#1E293B"/>')
+        if numeric is not None:
+            width = 190 * numeric / maximum
+            stroke_attribute = f' stroke="{stroke}"' if stroke else ""
+            add(f'  <rect x="{x + 16}" y="{y}" width="{width:.3f}" height="12" rx="3" fill="{color}"{stroke_attribute}/>')
+        else:
+            text = "n/m"
+        add(f'  <text class="value {css_class}" x="{x + 322}" y="{y + 10}" text-anchor="end">{esc(text)}</text>')
+    pill_width = min(304, max(82, len(pill) * 6 + 16))
+    add(f'  <rect x="{x + 16}" y="{base + 51}" width="{pill_width}" height="20" rx="10" fill="#1E293B" stroke="#475569"/>')
+    add(f'  <text class="pill" x="{x + 24}" y="{base + 65}">{esc(pill)}</text>')
+
+
+panels = [(24, "Codebase Lightening", "Lower = Leaner"),
+          (390, "Execution Speed & Footprint", "Lower = Faster / Leaner"),
+          (756, "Security Hardening & Verification", "Higher = Stronger")]
+for x, title, rule in panels:
+    panel(x, title, rule)
+
+x = 24
+metric(x, 165, "Tracked text lines", integer("upstream_tracked_lines"),
+       compact(integer("upstream_tracked_lines")), integer("rust_tracked_lines"),
+       compact(integer("rust_tracked_lines")),
+       f"{compact(-integer('net_lines_removed'))} / {signed_pct('lines_reduction_pct')}")
+metric(x, 252, "Source code lines", integer("upstream_code_lines"),
+       compact(integer("upstream_code_lines")), integer("rust_code_lines"),
+       compact(integer("rust_code_lines")),
+       f"{compact(-integer('net_code_lines_removed'))} / {signed_pct('code_lines_reduction_pct')}")
+metric(x, 339, "Tracked files", integer("upstream_tracked_files"),
+       commas(integer("upstream_tracked_files")), integer("rust_tracked_files"),
+       commas(integer("rust_tracked_files")), signed_pct("files_reduction_pct"))
+upstream_py = integer("upstream_runtime_py_files")
+rust_py = integer("python_runtime_core_count")
+py_reduction = 100 * (upstream_py - rust_py) / upstream_py
+metric(x, 426, "Runtime .py files", upstream_py, commas(upstream_py), rust_py,
+       commas(rust_py), f"{-py_reduction:.0f}%")
+
+x = 390
+metric(x, 165, "Cold CLI startup --version", number("upstream_startup_median_ms"),
+       f"{number('upstream_startup_median_ms'):.2f} ms", number("rust_startup_median_ms"),
+       f"{number('rust_startup_median_ms'):.2f} ms", f"{number('startup_speedup_x'):.1f}× faster")
+metric(x, 252, "Secret redaction (100 strings)", number("upstream_redact_100_median_ms"),
+       f"{number('upstream_redact_100_median_ms'):.2f} ms", number("rust_redact_100_median_ms"),
+       f"{number('rust_redact_100_median_ms'):.2f} ms", f"{number('redact_speedup_x'):.1f}× faster")
+metric(x, 339, "Peak process RSS", number("upstream_peak_rss_kib"),
+       mib_from_kib(number("upstream_peak_rss_kib")), number("rust_peak_rss_kib"),
+       mib_from_kib(number("rust_peak_rss_kib")), f"{signed_pct('rss_reduction_pct')} RAM")
+metric(x, 426, "Tracked source size", integer("upstream_tracked_bytes"),
+       mib_from_bytes(integer("upstream_tracked_bytes")), integer("rust_tracked_bytes"),
+       mib_from_bytes(integer("rust_tracked_bytes")), signed_pct("repo_size_reduction_pct"))
+
+x = 756
+safe_pct = 100 * integer("forbid_unsafe_crates") / integer("crate_count")
+upstream_forbid = integer("upstream_forbid_unsafe_crates")
+metric(x, 165, "#![forbid(unsafe_code)] crates", upstream_forbid,
+       commas(upstream_forbid), integer("forbid_unsafe_crates"),
+       f"{integer('forbid_unsafe_crates')} / {integer('crate_count')}", f"{safe_pct:.0f}% safe Rust")
+metric(x, 252, "Security-hardening commits added", 0, "0 baseline",
+       integer("security_hardening_commits"), commas(integer("security_hardening_commits")),
+       f"+{integer('security_hardening_commits')} fixes")
+metric(x, 339, "Security-focused automated tests", None, "n/m",
+       integer("security_tests_count"),
+       f"{commas(integer('security_tests_count'))} / {commas(integer('tests_listed'))}",
+       f"{commas(integer('golden_cases'))} golden cases", rust_scale=integer("tests_listed"))
+metric(x, 426, "Fail-closed CI security gates", None, "n/m", integer("supply_chain_gates"),
+       str(integer("supply_chain_gates")), f"{integer('supply_chain_gates')} gates")
+
+add(f"  <text class=\"footer\" x=\"24\" y=\"604\">n/m = not measured · CI: {esc(values['supply_chain_gate_names'])} · Per-row scales; raw inputs and methodology: docs/BENCHMARKS.md.</text>")
+add('</svg>')
+with open(sys.argv[2], "w", encoding="utf-8", newline="\n") as handle:
+    handle.write("\n".join(out) + "\n")
+PY_SVG
 
 # --- Tracked Markdown files carrying stats markers ----------------------------
 
@@ -525,6 +1095,13 @@ if [ "$MODE" = "write" ]; then
     else
         printf 'up to date: %s\n' "$STATS_JSON"
     fi
+    if [ ! -f "$HISTOGRAM_SVG" ] || ! cmp -s "$HISTOGRAM_SVG" "$STAGE/$HISTOGRAM_SVG"; then
+        mkdir -p "$(dirname "$HISTOGRAM_SVG")"
+        cat "$STAGE/$HISTOGRAM_SVG" >"$HISTOGRAM_SVG"
+        printf 'updated: %s\n' "$HISTOGRAM_SVG"
+    else
+        printf 'up to date: %s\n' "$HISTOGRAM_SVG"
+    fi
     for doc_path in ${marked_docs[@]+"${marked_docs[@]}"}; do
         if ! cmp -s "$doc_path" "$STAGE/$doc_path"; then
             cat "$STAGE/$doc_path" >"$doc_path"
@@ -533,14 +1110,15 @@ if [ "$MODE" = "write" ]; then
             printf 'up to date: %s\n' "$doc_path"
         fi
     done
-    printf 'stats: crates=%s tests_listed=%s tests_ignored=%s tests_source=%s parity=%s/%s=%s%% golden=%s/%s python_skills=%s python_core=%s toolchain=%s msrv=%s\n' \
+    printf 'stats: crates=%s tests_listed=%s tests_ignored=%s tests_source=%s parity=%s/%s=%s%% golden=%s/%s python_skills=%s python_core=%s security_tests=%s tracked_files=%s rs_ms=%s py_ms=%s speedup=%sx\n' \
         "$crate_count" "$tests_listed" "$tests_ignored" "$tests_source" \
         "$parity_verified" "$parity_denominator" "$parity_pct" \
         "$golden_families" "$golden_cases" \
-        "$python_skills_count" "$python_runtime_core_count" \
-        "$rust_toolchain" "$rust_msrv"
+        "$python_skills_count" "$python_runtime_core_count" "$security_tests_count" \
+        "$rust_tracked_files" "$rust_startup_median_ms" "$upstream_startup_median_ms" \
+        "$startup_speedup_x"
 else
-    # --check: compare the committed files against the regenerated copies.
+    # --check: compare committed generated files and marked documents.
     drift=0
     if [ ! -f "$STATS_JSON" ]; then
         printf '%s: %s is missing\n' "$PROGRAM" "$STATS_JSON" >&2
@@ -552,6 +1130,16 @@ else
             "$STATS_JSON" "$STAGE/$STATS_JSON" || true
         drift=1
     fi
+    if [ ! -f "$HISTOGRAM_SVG" ]; then
+        printf '%s: %s is missing\n' "$PROGRAM" "$HISTOGRAM_SVG" >&2
+        diff -u --label "$HISTOGRAM_SVG" --label "$HISTOGRAM_SVG (regenerated)" \
+            /dev/null "$STAGE/$HISTOGRAM_SVG" || true
+        drift=1
+    elif ! cmp -s "$HISTOGRAM_SVG" "$STAGE/$HISTOGRAM_SVG"; then
+        diff -u --label "$HISTOGRAM_SVG" --label "$HISTOGRAM_SVG (regenerated)" \
+            "$HISTOGRAM_SVG" "$STAGE/$HISTOGRAM_SVG" || true
+        drift=1
+    fi
     for doc_path in ${marked_docs[@]+"${marked_docs[@]}"}; do
         if ! cmp -s "$doc_path" "$STAGE/$doc_path"; then
             diff -u --label "$doc_path" --label "$doc_path (regenerated)" \
@@ -560,8 +1148,8 @@ else
         fi
     done
     if [ "$drift" -eq 1 ]; then
-        die "$STATS_JSON or a marked Markdown block is out of date; run scripts/gen-stats.sh"
+        die "$STATS_JSON, $HISTOGRAM_SVG, or a marked Markdown block is out of date; run scripts/gen-stats.sh"
     fi
-    printf 'up to date: %s (%d marked Markdown file(s) checked)\n' \
-        "$STATS_JSON" "${#marked_docs[@]}"
+    printf 'up to date: %s, %s (%d marked Markdown file(s) checked)\n' \
+        "$STATS_JSON" "$HISTOGRAM_SVG" "${#marked_docs[@]}"
 fi
